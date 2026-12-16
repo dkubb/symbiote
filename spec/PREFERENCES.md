@@ -138,16 +138,16 @@ or Verus gates over time. Every ratified entry carries structured provenance
       `crates/symbiote-sim`) (`planned (T-VERIFY-SIM-EXHAUSTIVE-MATCH)`).
     - `Revisit when:` `crates/symbiote-sim` enables the lint as active or
       replaces hand-written dispatch matches with generated exhaustive tables.
-- **Mechanical `@DST` contract tags — planned (`T-VERIFY-DST-FEATURE-TAGS`):**
-    Tag observable contract scenarios governed by DST oracles (exit codes,
-    refusal semantics, status or disposition classification, caps and limits,
-    and recovery outcomes) with `@DST` alongside their scenario `@TAG` ID in
-    `spec/features/*.feature`. Once active, any change to a `@DST`-tagged
-    scenario requires updating and verifying the bound `crates/symbiote-sim`
-    oracle in the same task, enforced mechanically by `cargo xtask verify`.
+- **Mechanical `@DST` contract tags:** Tag observable contract scenarios
+    governed by DST oracles (exit codes, refusal semantics, status or
+    disposition classification, caps and limits, and recovery outcomes) with
+    `@DST` alongside their scenario `@TAG` ID in `spec/features/*.feature`.
+    Any change to a `@DST`-tagged scenario requires updating and verifying the
+    bound `crates/symbiote-sim` oracle in the same task, enforced mechanically
+    by `cargo xtask verify`.
     - `origin_task`: `T-VERIFY-DST-FEATURE-TAGS` (ratified in `0e6ece44`).
     - `enforcement_owner`: `xtask verify` (`check_gherkin_scenario_tag_parity`
-      `@DST` linkage) (`planned (T-VERIFY-DST-FEATURE-TAGS)`).
+      `@DST` linkage) (`active`).
     - `Revisit when:` DST oracles are generated directly from Gherkin
       `.feature` scenarios rather than bound via explicit `@DST` tags.
 - **Shared constructive and bimodal generators:** Place constructive and

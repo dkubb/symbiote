@@ -10,7 +10,7 @@ commit, PR handoff, or periodic drift audit.
 | --- | --- | --- |
 | **Inner edit loop** (rapid iteration on one type or function) | Narrowest targeted check: `cargo xtask check`, targeted `cargo nextest run` (or `cargo test --doc` for doctests), or single-function RTI (`--function <REL_FILE_PATH> <MOD_PATH::FN_NAME>`). | `cargo xtask ci`, full `coverage`, `rti-all`, `dst-cov`. |
 | **`provisional` / `[WIP]` checkpoint** (exploratory or in-progress commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `dst-cov`. |
-| **`publishable` commit** (every retained atomic commit ready for publication) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (exhaustive enum matching in `symbiote-sim`: planned `T-VERIFY-SIM-EXHAUSTIVE-MATCH`), `cargo xtask verify` (port parity and composition-root isolation; `@DST` tag check: planned `T-VERIFY-DST-FEATURE-TAGS`), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed production functions (0 survivors). | Full-workspace `rti-all`, `dst-cov` (unless explicitly requested). |
+| **`publishable` commit** (every retained atomic commit ready for publication) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (exhaustive enum matching in `symbiote-sim`: planned `T-VERIFY-SIM-EXHAUSTIVE-MATCH`), `cargo xtask verify` (port parity, composition-root isolation, and `@DST` tag linkage), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed production functions (0 survivors). | Full-workspace `rti-all`, `dst-cov` (unless explicitly requested). |
 | **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci` (including bounded `symbiote-sim` tracks under `.config/nextest.toml` seed windows), `cargo xtask coverage --floor` (enforcing the ratcheted workspace and standalone `xtask` 4-axis floors; switch to strict `cargo xtask coverage` 100.00% once `T-TEST-COVERAGE-100-BURNDOWN` closes), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` commits, valid `Task:` trailers, and reconciled `plan.yaml`. After pushing to `main`, confirm the hosted Linux GitHub Actions CI run for the pushed SHA is green before starting the next wave. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
 | **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask primitive-audit`; planned opt-in subcommands: `dst-mutants` (`T-DST-DIFF-MUTANTS`) and deep `dst` sweep (`T-DST-GEN-AND-ORACLE-HARDENING`). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
 
@@ -267,11 +267,10 @@ fast commit-time gates instead of running full DST sweeps on every commit:
    real-world port implementations (`SystemClock`, OS process runners, HTTP
    transports, and file-backed stores) is restricted to explicit composition
    roots.
-1. **`@DST` Gherkin contract linkage (`cargo xtask verify`, planned
-   `T-VERIFY-DST-FEATURE-TAGS`)**: observable contract scenarios checked by DST
-   oracles carry `@DST` alongside their `@TAG` ID in `spec/features/*.feature`,
-   and `cargo xtask verify` confirms each `@DST` scenario's `@TAG` ID is
-   referenced in `crates/symbiote-sim`.
+1. **`@DST` Gherkin contract linkage (`cargo xtask verify`)**: observable
+   contract scenarios checked by DST oracles carry `@DST` alongside their
+   `@TAG` ID in `spec/features/*.feature`, and `cargo xtask verify` confirms
+   each `@DST` scenario's `@TAG` ID is referenced in `crates/symbiote-sim`.
 1. **Independent oracles (no circular production reuse)**: simulation and
    conformance oracles must never validate a component by calling that
    component's own production decision function (for example, sharing a
