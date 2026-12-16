@@ -565,7 +565,7 @@ impl InMemoryEventLogStore {
     /// Override the maximum number of standalone durable `ReportCursor` records permitted.
     #[inline]
     #[must_use]
-    pub const fn with_report_cursor_limit(mut self, max_report_cursor_records: usize) -> Self {
+    pub fn with_report_cursor_limit(mut self, max_report_cursor_records: usize) -> Self {
         self.max_report_cursor_records = max_report_cursor_records;
         self
     }

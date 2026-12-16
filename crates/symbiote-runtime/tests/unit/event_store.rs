@@ -330,6 +330,30 @@ mod accepted_report_metadata {
 mod in_memory_event_log_store {
     use super::*;
 
+    mod with_report_cursor_limit {
+        use super::*;
+
+        #[test]
+        fn caps_standalone_cursor_records_at_configured_limit() {
+            let j1 = JobId::const_new::<1>();
+            let mut store = InMemoryEventLogStore::new().with_report_cursor_limit(1);
+            assert_eq!(
+                store.persist_job_report_cursor(
+                    j1,
+                    JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+                ),
+                Ok(())
+            );
+            assert!(matches!(
+                store.persist_job_report_cursor(
+                    j1,
+                    JobReportCursor::Next(JobReportSeq::const_new::<3>()),
+                ),
+                Err(StoreError::Backend(_))
+            ));
+        }
+    }
+
     mod event_log_store {
         use symbiote_atlas::{PatternId, PatternVersion};
 
