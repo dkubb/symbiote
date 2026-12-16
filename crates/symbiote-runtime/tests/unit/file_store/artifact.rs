@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use symbiote_kernel::ArtifactDigest;
 
-use super::{ARTIFACTS_DIR_NAME, FileArtifactStore};
-use crate::artifact_store::{
-    ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,
+use super::{
+    ARTIFACTS_DIR_NAME, AdmittedArtifactUsage, ArtifactAdmissionError, FileArtifactStore,
+    check_artifact_store_admission,
 };
+use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
 use crate::domain::ArtifactStatus;
 use crate::file_store::SessionPersistence;
 
@@ -45,7 +46,11 @@ mod file_artifact_store {
 
             let mut store = persistence.open_artifact_store().ok()?;
             assert_eq!(store.dir(), persistence.artifacts_dir().as_path());
-            assert_eq!(store.max_bytes(), DEFAULT_MAX_ARTIFACT_BYTES);
+            assert_eq!(store.max_bytes(), FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES);
+            assert_eq!(store.max_artifacts(), FileArtifactStore::DEFAULT_MAX_ARTIFACTS);
+            assert_eq!(store.max_total_bytes(), FileArtifactStore::DEFAULT_MAX_TOTAL_BYTES);
+            assert_eq!(store.stored_artifacts(), 0);
+            assert_eq!(store.stored_total_bytes(), 0);
             assert!(!store.is_read_only());
 
             let payload = br#"{"format_version":1,"provider":"codex"}"#;
@@ -385,6 +390,87 @@ mod file_artifact_store {
             let res_500 = FileArtifactStore::open_readonly(&ro_dir).check_directory_health();
             fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).ok()?;
             assert!(res_500.is_ok());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn enforces_calibrated_per_artifact_file_count_and_total_byte_bounds() {
+        let dir = TempDir::new("aggregate-bounds");
+        let checked = (|| -> Option<()> {
+            // 1. Calibrated default per-artifact cap is 256 KiB.
+            assert_eq!(FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES, 256 * 1024);
+            assert_eq!(FileArtifactStore::DEFAULT_MAX_ARTIFACTS, 65_536);
+            assert_eq!(FileArtifactStore::DEFAULT_MAX_TOTAL_BYTES, 128 * 1024 * 1024);
+
+            // 2. Direct Verus-verified admission checks cover every rejection branch and overflow safety.
+            assert_eq!(
+                check_artifact_store_admission(0, 0, 17, 16, 4, 64),
+                Err(ArtifactAdmissionError::PayloadTooLarge)
+            );
+            assert_eq!(
+                check_artifact_store_admission(4, 10, 4, 16, 4, 64),
+                Err(ArtifactAdmissionError::FileCountLimitExceeded)
+            );
+            assert_eq!(
+                check_artifact_store_admission(1, 65, 1, 16, 4, 64),
+                Err(ArtifactAdmissionError::TotalBytesLimitExceeded)
+            );
+            assert_eq!(
+                check_artifact_store_admission(1, u64::MAX - 2, 10, 16, 4, u64::MAX),
+                Err(ArtifactAdmissionError::TotalBytesLimitExceeded)
+            );
+            assert_eq!(
+                check_artifact_store_admission(1, 10, 6, 16, 4, 16),
+                Ok(AdmittedArtifactUsage { next_files: 2, next_total_bytes: 16 })
+            );
+
+            // 3. Aggregate file-count ceiling rejects fresh writes while permitting dedup hits.
+            let count_dir = dir.path.join("count-cap");
+            let mut count_store =
+                FileArtifactStore::open_with_limits(&count_dir, 64, 2, 1024).ok()?;
+            let d1 = count_store.put(b"alpha").ok()?;
+            let d2 = count_store.put(b"bravo").ok()?;
+            assert_eq!(count_store.stored_artifacts(), 2);
+            assert_eq!(count_store.stored_total_bytes(), 10);
+            // Dedup hit still succeeds at exact file-count cap.
+            assert_eq!(count_store.put(b"alpha"), Ok(d1.clone()));
+            assert_eq!(count_store.put(b"bravo"), Ok(d2));
+            // Third distinct artifact fails closed without writing a file.
+            assert!(matches!(
+                count_store.put(b"charlie"),
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("maximum 2 files")
+            ));
+            assert_eq!(count_store.stored_artifacts(), 2);
+
+            // Reopening rescans existing files and still enforces the count cap.
+            let mut reopened_count =
+                FileArtifactStore::open_with_limits(&count_dir, 64, 2, 1024).ok()?;
+            assert_eq!(reopened_count.stored_artifacts(), 2);
+            assert_eq!(reopened_count.stored_total_bytes(), 10);
+            assert_eq!(reopened_count.put(b"alpha"), Ok(d1));
+            assert!(matches!(
+                reopened_count.put(b"delta"),
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("maximum 2 files")
+            ));
+
+            // 4. Aggregate total-byte ceiling rejects fresh writes exceeding remaining bytes.
+            let byte_dir = dir.path.join("byte-cap");
+            let mut byte_store = FileArtifactStore::open_with_limits(&byte_dir, 16, 10, 12).ok()?;
+            let b1 = byte_store.put(b"12345678").ok()?;
+            assert_eq!(byte_store.stored_total_bytes(), 8);
+            assert!(matches!(
+                byte_store.put(b"12345"),
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("maximum 12 total bytes")
+            ));
+            assert!(byte_store.put(b"1234").is_ok());
+            assert_eq!(byte_store.stored_total_bytes(), 12);
+            assert_eq!(byte_store.put(b"12345678"), Ok(b1));
+            assert!(matches!(
+                byte_store.put(b"x"),
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("maximum 12 total bytes")
+            ));
             Some(())
         })();
         assert_eq!(checked, Some(()));

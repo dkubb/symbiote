@@ -7039,3 +7039,54 @@ fn rt_31_durable_artifact_store_syncs_dedup_hits_and_rejects_unhealthy_artifact_
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/runtime.feature` (`@RT-32`).
+#[test]
+fn rt_32_durable_artifact_store_enforces_calibrated_per_artifact_and_aggregate_bounds() {
+    use std::fs;
+
+    use symbiote_runtime::{ArtifactStore, ArtifactStoreError, FileArtifactStore};
+
+    let checked = (|| -> Option<()> {
+        let base = std::env::temp_dir()
+            .join(format!("symbiote-rt32-artifact-bounds-{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+
+        // 1. Default store uses calibrated 256 KiB per-artifact bound and rejects 256 KiB + 1.
+        let default_dir = base.join("default");
+        let mut default_store = FileArtifactStore::open(&default_dir).ok()?;
+        assert_eq!(default_store.max_bytes(), 256 * 1024);
+        assert_eq!(default_store.max_artifacts(), 65_536);
+        assert_eq!(default_store.max_total_bytes(), 128 * 1024 * 1024);
+        let max_blob = vec![b'a'; FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES];
+        let max_digest = default_store.put(&max_blob).ok()?;
+        assert_eq!(default_store.put(&max_blob), Ok(max_digest));
+        let oversize_blob = vec![b'b'; FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES + 1];
+        assert_eq!(
+            default_store.put(&oversize_blob),
+            Err(ArtifactStoreError::PayloadTooLarge {
+                size: FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES + 1,
+                max_bytes: FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES,
+            })
+        );
+
+        // 2. Bounded store enforces aggregate file-count and total-byte caps across reopen,
+        //    while allowing deduplication hits at exact capacity.
+        let bounded_dir = base.join("bounded");
+        let mut bounded = FileArtifactStore::open_with_limits(&bounded_dir, 64, 2, 20).ok()?;
+        let d1 = bounded.put(b"0123456789").ok()?;
+        let d2 = bounded.put(b"abcdefghij").ok()?;
+        assert_eq!(bounded.put(b"0123456789"), Ok(d1));
+        assert!(matches!(bounded.put(b"z"), Err(ArtifactStoreError::Backend(_))));
+
+        let mut reopened = FileArtifactStore::open_with_limits(&bounded_dir, 64, 3, 20).ok()?;
+        assert_eq!(reopened.stored_artifacts(), 2);
+        assert_eq!(reopened.stored_total_bytes(), 20);
+        assert_eq!(reopened.put(b"abcdefghij"), Ok(d2));
+        assert!(matches!(reopened.put(b"1"), Err(ArtifactStoreError::Backend(_))));
+
+        drop(fs::remove_dir_all(&base));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

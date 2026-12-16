@@ -104,5 +104,53 @@ mod file_artifact_store {
                 prop_assert_eq!(calls, fail_count + 1);
             }
         }
+
+        #[test]
+        fn aggregate_bounds_match_verus_admission_oracle_across_payload_sequences(
+            max_bytes in 4usize..=32,
+            max_artifacts in 1usize..=5,
+            max_total_bytes in 8u64..=96,
+            payloads in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..=40), 1..=10),
+        ) {
+            let dir = PropTempDir::new();
+            let opened =
+                FileArtifactStore::open_with_limits(&dir.path, max_bytes, max_artifacts, max_total_bytes);
+            prop_assert!(opened.is_ok());
+            if let Ok(mut store) = opened {
+                let mut seen = std::collections::BTreeSet::new();
+                for payload in &payloads {
+                    let digest = ArtifactDigest::from_bytes(payload).ok();
+                    let is_dup = digest.as_ref().is_some_and(|d| seen.contains(d));
+                    let before_files = store.stored_artifacts();
+                    let before_bytes = store.stored_total_bytes();
+                    let res = store.put(payload);
+                    if payload.len() > max_bytes {
+                        let is_too_large = matches!(
+                            res,
+                            Err(crate::artifact_store::ArtifactStoreError::PayloadTooLarge { .. })
+                        );
+                        prop_assert!(is_too_large);
+                    } else if is_dup {
+                        prop_assert_eq!(res.ok(), digest);
+                    } else {
+                        let expected_ok = super::super::check_artifact_store_admission(
+                            before_files,
+                            before_bytes,
+                            u64::try_from(payload.len()).unwrap_or(u64::MAX),
+                            u64::try_from(max_bytes).unwrap_or(u64::MAX),
+                            max_artifacts,
+                            max_total_bytes,
+                        )
+                        .is_ok();
+                        prop_assert_eq!(res.is_ok(), expected_ok);
+                        if let Ok(d) = res {
+                            let _ = seen.insert(d);
+                        }
+                    }
+                    prop_assert!(store.stored_artifacts() <= max_artifacts);
+                    prop_assert!(store.stored_total_bytes() <= max_total_bytes);
+                }
+            }
+        }
     }
 }

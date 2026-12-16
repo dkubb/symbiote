@@ -5,11 +5,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use symbiote_event_log::DEFAULT_MAX_EVENTS;
 use symbiote_kernel::ArtifactDigest;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::int;
 
-use crate::artifact_store::{
-    ArtifactLookup, ArtifactStore, ArtifactStoreError, DEFAULT_MAX_ARTIFACT_BYTES,
-};
+use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
 use crate::domain::ArtifactStatus;
 use crate::event_store::StoreError;
 
@@ -18,6 +19,101 @@ use super::platform::sync_dir;
 
 /// Directory name holding content-addressed durable artifacts inside a `Session` directory.
 pub const ARTIFACTS_DIR_NAME: &str = "artifacts";
+
+verin::verus! {
+    /// Calibrated default maximum payload byte length per durable file artifact (`256 KiB`).
+    ///
+    /// Sized to 2x the `128 KiB` outbound prompt ceiling so every valid prompt,
+    /// standing instruction policy, and `ProducerDescriptor` fits with headroom
+    /// while preventing single-blob disk abuse.
+    pub const DEFAULT_MAX_FILE_ARTIFACT_BYTES: usize = 256 * 1024;
+
+    /// Calibrated default maximum persisted artifact file count in one `Session`
+    /// artifact directory (`65,536`, matching `DEFAULT_MAX_EVENTS`).
+    pub const DEFAULT_MAX_FILE_ARTIFACTS: usize = 65_536;
+
+    /// Calibrated default maximum aggregate byte volume across one `Session`
+    /// artifact directory (`128 MiB`, 2x `MAX_CONTEXTS_FILE_BYTES`).
+    pub const DEFAULT_MAX_FILE_ARTIFACT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+    /// Closed classification of an artifact store write-bound violation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ArtifactAdmissionError {
+        PayloadTooLarge,
+        FileCountLimitExceeded,
+        TotalBytesLimitExceeded,
+    }
+
+    /// Verified post-admission aggregate counters for a durable artifact store.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct AdmittedArtifactUsage {
+        pub(crate) next_files: usize,
+        pub(crate) next_total_bytes: u64,
+    }
+
+    /// Check per-artifact byte, aggregate file-count, and aggregate total-byte
+    /// bounds without arithmetic overflow before writing a fresh artifact file.
+    pub(crate) const fn check_artifact_store_admission(
+        current_files: usize,
+        current_total_bytes: u64,
+        payload_bytes: u64,
+        max_bytes: u64,
+        max_artifacts: usize,
+        max_total_bytes: u64,
+    ) -> (out: Result<AdmittedArtifactUsage, ArtifactAdmissionError>)
+        ensures
+            payload_bytes > max_bytes
+                ==> out == Err(ArtifactAdmissionError::PayloadTooLarge),
+            payload_bytes <= max_bytes && current_files >= max_artifacts
+                ==> out == Err(ArtifactAdmissionError::FileCountLimitExceeded),
+            payload_bytes <= max_bytes
+                && current_files < max_artifacts
+                && (current_total_bytes as int) + (payload_bytes as int)
+                    > (max_total_bytes as int)
+                ==> out == Err(ArtifactAdmissionError::TotalBytesLimitExceeded),
+            payload_bytes <= max_bytes
+                && current_files < max_artifacts
+                && (current_total_bytes as int) + (payload_bytes as int)
+                    <= (max_total_bytes as int)
+                ==> match out {
+                    Ok(usage) => {
+                        usage.next_files == current_files + 1
+                            && usage.next_files <= max_artifacts
+                            && (usage.next_total_bytes as int)
+                                == (current_total_bytes as int) + (payload_bytes as int)
+                            && usage.next_total_bytes <= max_total_bytes
+                    }
+                    Err(_) => false,
+                },
+    {
+        if payload_bytes > max_bytes {
+            return Err(ArtifactAdmissionError::PayloadTooLarge);
+        }
+        if current_files >= max_artifacts {
+            return Err(ArtifactAdmissionError::FileCountLimitExceeded);
+        }
+        if current_total_bytes > max_total_bytes {
+            return Err(ArtifactAdmissionError::TotalBytesLimitExceeded);
+        }
+        let remaining = max_total_bytes - current_total_bytes;
+        if payload_bytes > remaining {
+            return Err(ArtifactAdmissionError::TotalBytesLimitExceeded);
+        }
+        Ok(AdmittedArtifactUsage {
+            next_files: current_files + 1,
+            next_total_bytes: current_total_bytes + payload_bytes,
+        })
+    }
+}
+
+const _: () = assert!(
+    DEFAULT_MAX_FILE_ARTIFACTS == DEFAULT_MAX_EVENTS,
+    "DEFAULT_MAX_FILE_ARTIFACTS must match DEFAULT_MAX_EVENTS"
+);
+const _: () = assert!(
+    (DEFAULT_MAX_FILE_ARTIFACT_BYTES as u64) <= DEFAULT_MAX_FILE_ARTIFACT_TOTAL_BYTES,
+    "per-artifact byte ceiling must fit within aggregate byte ceiling"
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArtifactStoreAccessMode {
@@ -32,24 +128,43 @@ enum ArtifactStoreAccessMode {
 pub struct FileArtifactStore {
     dir: PathBuf,
     max_bytes: usize,
+    max_artifacts: usize,
+    max_total_bytes: u64,
+    stored_artifacts: usize,
+    stored_total_bytes: u64,
     mode: ArtifactStoreAccessMode,
     next_tmp_seq: u64,
     synced_digests: BTreeSet<ArtifactDigest>,
 }
 
 impl FileArtifactStore {
+    /// Calibrated default maximum payload byte length per durable file artifact (`256 KiB`).
+    pub const DEFAULT_MAX_ARTIFACT_BYTES: usize = DEFAULT_MAX_FILE_ARTIFACT_BYTES;
+
+    /// Calibrated default maximum persisted artifact file count per directory (`65,536`).
+    pub const DEFAULT_MAX_ARTIFACTS: usize = DEFAULT_MAX_FILE_ARTIFACTS;
+
+    /// Calibrated default maximum aggregate byte volume per directory (`128 MiB`).
+    pub const DEFAULT_MAX_TOTAL_BYTES: u64 = DEFAULT_MAX_FILE_ARTIFACT_TOTAL_BYTES;
+
     /// Open or initialize a writable [`FileArtifactStore`] rooted at `dir` with
-    /// [`DEFAULT_MAX_ARTIFACT_BYTES`].
+    /// calibrated default per-artifact (`256 KiB`), file-count (`65,536`), and
+    /// aggregate total-byte (`128 MiB`) bounds.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Backend`] when `dir` is invalid or cannot be created.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::open_with_max_bytes(dir, DEFAULT_MAX_ARTIFACT_BYTES)
+        Self::open_with_limits(
+            dir,
+            Self::DEFAULT_MAX_ARTIFACT_BYTES,
+            Self::DEFAULT_MAX_ARTIFACTS,
+            Self::DEFAULT_MAX_TOTAL_BYTES,
+        )
     }
 
     /// Open or initialize a writable [`FileArtifactStore`] rooted at `dir` with an
-    /// explicit per-artifact byte cap.
+    /// explicit per-artifact byte cap and default aggregate limits.
     ///
     /// # Errors
     ///
@@ -58,17 +173,47 @@ impl FileArtifactStore {
         dir: impl AsRef<Path>,
         max_bytes: usize,
     ) -> Result<Self, StoreError> {
+        let min_total = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        Self::open_with_limits(
+            dir,
+            max_bytes,
+            Self::DEFAULT_MAX_ARTIFACTS,
+            Self::DEFAULT_MAX_TOTAL_BYTES.max(min_total),
+        )
+    }
+
+    /// Open or initialize a writable [`FileArtifactStore`] rooted at `dir` with
+    /// explicit per-artifact byte, aggregate file-count, and aggregate total-byte
+    /// ceilings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is invalid, cannot be created,
+    /// or cannot be read and synced.
+    pub fn open_with_limits(
+        dir: impl AsRef<Path>,
+        max_bytes: usize,
+        max_artifacts: usize,
+        max_total_bytes: u64,
+    ) -> Result<Self, StoreError> {
         let dir = dir.as_ref().to_path_buf();
         ensure_session_dir(&dir)?;
         sync_dir(&dir)?;
-        let store = Self {
+        let mut store = Self {
             dir,
             max_bytes,
+            max_artifacts,
+            max_total_bytes,
+            stored_artifacts: 0,
+            stored_total_bytes: 0,
             mode: ArtifactStoreAccessMode::ReadWrite,
             next_tmp_seq: 0,
             synced_digests: BTreeSet::new(),
         };
         store.check_directory_health()?;
+        let (stored_artifacts, stored_total_bytes) = scan_directory_usage(&store.dir)?;
+        store.stored_artifacts = stored_artifacts;
+        store.stored_total_bytes = stored_total_bytes;
         Ok(store)
     }
 
@@ -81,7 +226,7 @@ impl FileArtifactStore {
     #[inline]
     #[must_use]
     pub fn open_readonly(dir: impl AsRef<Path>) -> Self {
-        Self::open_readonly_with_max_bytes(dir, DEFAULT_MAX_ARTIFACT_BYTES)
+        Self::open_readonly_with_max_bytes(dir, Self::DEFAULT_MAX_ARTIFACT_BYTES)
     }
 
     /// Open a lock-free read-only [`FileArtifactStore`] rooted at `dir` with an
@@ -92,6 +237,10 @@ impl FileArtifactStore {
         Self {
             dir: dir.as_ref().to_path_buf(),
             max_bytes,
+            max_artifacts: Self::DEFAULT_MAX_ARTIFACTS,
+            max_total_bytes: Self::DEFAULT_MAX_TOTAL_BYTES,
+            stored_artifacts: 0,
+            stored_total_bytes: 0,
             mode: ArtifactStoreAccessMode::ReadOnly,
             next_tmp_seq: 0,
             synced_digests: BTreeSet::new(),
@@ -178,6 +327,34 @@ impl FileArtifactStore {
     #[must_use]
     pub const fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+
+    /// Return the configured maximum aggregate artifact file count.
+    #[inline]
+    #[must_use]
+    pub const fn max_artifacts(&self) -> usize {
+        self.max_artifacts
+    }
+
+    /// Return the configured maximum aggregate byte volume across all stored artifacts.
+    #[inline]
+    #[must_use]
+    pub const fn max_total_bytes(&self) -> u64 {
+        self.max_total_bytes
+    }
+
+    /// Return the tracked count of persisted entries in this artifact directory.
+    #[inline]
+    #[must_use]
+    pub const fn stored_artifacts(&self) -> usize {
+        self.stored_artifacts
+    }
+
+    /// Return the tracked aggregate byte volume across persisted files in this artifact directory.
+    #[inline]
+    #[must_use]
+    pub const fn stored_total_bytes(&self) -> u64 {
+        self.stored_total_bytes
     }
 
     /// Return `true` when this store was opened read-only.
@@ -293,6 +470,34 @@ impl FileArtifactStore {
             }
         }
 
+        let payload_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let max_bytes_u64 = u64::try_from(self.max_bytes).unwrap_or(u64::MAX);
+        let usage = check_artifact_store_admission(
+            self.stored_artifacts,
+            self.stored_total_bytes,
+            payload_u64,
+            max_bytes_u64,
+            self.max_artifacts,
+            self.max_total_bytes,
+        )
+        .map_err(|err| match err {
+            ArtifactAdmissionError::PayloadTooLarge => {
+                ArtifactStoreError::PayloadTooLarge { size: bytes.len(), max_bytes: self.max_bytes }
+            }
+            ArtifactAdmissionError::FileCountLimitExceeded => ArtifactStoreError::Backend(format!(
+                "artifact store `{}` reached maximum {} files",
+                self.dir.display(),
+                self.max_artifacts
+            )),
+            ArtifactAdmissionError::TotalBytesLimitExceeded => {
+                ArtifactStoreError::Backend(format!(
+                    "artifact store `{}` would exceed maximum {} total bytes",
+                    self.dir.display(),
+                    self.max_total_bytes
+                ))
+            }
+        })?;
+
         let tmp_path = self.allocate_temp_path(&digest);
         let tmp_file =
             OpenOptions::new().write(true).create_new(true).open(&tmp_path).map_err(|err| {
@@ -311,9 +516,42 @@ impl FileArtifactStore {
             &mut |src, dst| fs::rename(src, dst),
             sync_dir_fn,
         )?;
+        self.stored_artifacts = usage.next_files;
+        self.stored_total_bytes = usage.next_total_bytes;
         let _ = self.synced_digests.insert(digest.clone());
         Ok(digest)
     }
+}
+
+fn scan_directory_usage(dir: &Path) -> Result<(usize, u64), StoreError> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        StoreError::Backend(format!("failed to read artifact directory `{}`: {err}", dir.display()))
+    })?;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            StoreError::Backend(format!(
+                "failed to inspect entry in artifact directory `{}`: {err}",
+                dir.display()
+            ))
+        })?;
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(StoreError::Backend(format!(
+                    "failed to inspect artifact entry `{}`: {err}",
+                    entry.path().display()
+                )));
+            }
+        };
+        file_count = file_count.saturating_add(1);
+        if meta.file_type().is_file() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+    }
+    Ok((file_count, total_bytes))
 }
 
 impl ArtifactStore for FileArtifactStore {

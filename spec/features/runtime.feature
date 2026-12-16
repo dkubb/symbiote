@@ -328,3 +328,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When directory sync recovers and the caller retries storing the identical artifact bytes
       Then ArtifactStore syncs the artifact directory and returns the exact content-addressed ArtifactDigest
       And checking read-only artifact directory health accepts an absent or readable directory and fails closed when the path is a regular file, a dangling link, or an unreadable directory
+
+  Rule: Durable ArtifactStore enforces calibrated per-artifact and aggregate file-count and total-byte bounds
+
+    @RT-32
+    Scenario: Durable ArtifactStore enforces calibrated per-artifact, aggregate file-count, and aggregate total-byte limits while permitting deduplication hits at capacity
+      Given a durable ArtifactStore configured with calibrated default bounds and a second durable ArtifactStore configured with explicit file-count and total-byte limits
+      When storing fresh artifacts up to the exact per-artifact, file-count, and total-byte ceilings
+      Then every artifact within bounds persists cleanly and deduplication hits for already-stored bytes still succeed at exact capacity
+      And any fresh artifact exceeding the per-artifact byte ceiling fails closed with payload-too-large without creating files
+      And any fresh artifact exceeding the aggregate file-count or total-byte ceiling fails closed without creating files, including after reopening a populated artifact directory
