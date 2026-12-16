@@ -78,34 +78,49 @@ flowchart TB
   sched --> kernel
   plan --> petri
   plan --> kernel
+  runtime --> petri
+  runtime --> elog
+  runtime --> ctx
+  runtime --> atlas
   runtime --> kernel
   runtime --> sched
-  runtime --> atlas
-  pcontract --> runtime
-  pcontract --> atlas
-  pcontract --> kernel
   pcontract --> petri
   pcontract --> ctx
-  acli --> pcontract
-  acli --> runtime
-  acli --> atlas
-  acli --> kernel
+  pcontract --> atlas
+  pcontract --> kernel
+  pcontract --> runtime
   acli --> petri
   acli --> ctx
-  allm --> pcontract
-  allm --> runtime
+  acli --> atlas
+  acli --> kernel
+  acli --> runtime
+  acli --> pcontract
   allm --> atlas
   allm --> kernel
+  allm --> runtime
+  allm --> pcontract
   allm -. "narrow curl ProcessRunner debt" .-> acli
-  sim --> runtime
+  sim --> petri
+  sim --> elog
+  sim --> ctx
+  sim --> atlas
+  sim --> kernel
+  sim --> sched
   sim --> plan
+  sim --> runtime
   sim --> acli
   sim --> allm
-  app --> sim
-  app --> runtime
+  app --> petri
+  app --> elog
+  app --> ctx
+  app --> atlas
+  app --> kernel
+  app --> sched
   app --> plan
+  app --> runtime
   app --> acli
   app --> allm
+  app --> sim
 ```
 
 Tier 0 crates have zero dependencies on one another and zero harness
