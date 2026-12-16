@@ -1,33 +1,14 @@
-//! `plan.yaml` completed-task provenance ratchet (git OID reachability and
-//! non-empty evidence enforcement).
+//! `plan.yaml` completed-task provenance ratchet (`HEAD` branch-ancestry OID
+//! verification and non-empty string evidence enforcement).
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::domain::{GitOid, TaskId};
-
-/// Shrinking allow-list of completed `plan.yaml` tasks with pre-existing
-/// zero-padded unresolvable `git_head_revision` OIDs (emptied once all broken
-/// OIDs were repaired).
-///
-/// Origin task: `T-VERIFY-GATE-AND-DOC-HONESTY`.
-/// Revisit when: keep permanently empty; any non-empty entry would re-admit
-/// unresolvable `git_head_revision` debt.
-const PLAN_BROKEN_OID_ALLOWLIST: &[&str] = &[];
-
-/// Shrinking allow-list of pre-v3 completed `plan.yaml` tasks that predate the
-/// `evidence:` / `evidence_waived:` requirement (emptied once all 69 historical
-/// tasks received explicit waiver records under
-/// `T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY`).
-///
-/// Origin task: `T-VERIFY-GATE-AND-DOC-HONESTY`.
-/// Revisit when: keep permanently empty; no completed task may omit evidence.
-const PLAN_MISSING_EVIDENCE_ALLOWLIST: &[&str] = &[];
 
 enum ParsedPlanOid {
     Valid(GitOid),
@@ -41,22 +22,10 @@ struct CompletedPlanTask {
     is_decision_record: bool,
 }
 
-/// Enforce that every `completed` task in `plan.yaml` has a resolvable
-/// `git_head_revision` commit OID and a non-empty `evidence:` or
-/// `evidence_waived:` field, governed by shrinking allow-lists for pre-v3 debt.
+/// Enforce that every `completed` task in `plan.yaml` has a `git_head_revision`
+/// commit OID that is an ancestor of `HEAD` and a non-empty YAML string
+/// `evidence:` or `evidence_waived:` field (or complete `decision:` record).
 pub(crate) fn check_plan_yaml_provenance(repo_root: &Path) -> Result<(), String> {
-    check_plan_yaml_provenance_with(
-        repo_root,
-        PLAN_BROKEN_OID_ALLOWLIST,
-        PLAN_MISSING_EVIDENCE_ALLOWLIST,
-    )
-}
-
-pub(super) fn check_plan_yaml_provenance_with(
-    repo_root: &Path,
-    broken_oid_allowlist: &[&str],
-    missing_evidence_allowlist: &[&str],
-) -> Result<(), String> {
     let plan_path = repo_root.join("plan.yaml");
     if !plan_path.is_file() {
         return Err(format!("missing plan manifest `{}`", plan_path.display()));
@@ -65,32 +34,12 @@ pub(super) fn check_plan_yaml_provenance_with(
         .map_err(|err| format!("failed to read `{}`: {err}", plan_path.display()))?;
     let completed = parse_completed_plan_tasks(&plan_path, &content)?;
 
-    let missing_ev_allowed: BTreeSet<TaskId> = missing_evidence_allowlist
-        .iter()
-        .map(|raw| {
-            TaskId::try_new((*raw).to_owned()).map_err(|err| {
-                format!("invalid PLAN_MISSING_EVIDENCE_ALLOWLIST entry `{raw}`: {err}")
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let mut observed_missing_ev = BTreeSet::new();
     for task in &completed {
         if !task.has_evidence_or_waiver {
-            if missing_ev_allowed.contains(&task.id) {
-                observed_missing_ev.insert(task.id.clone());
-            } else {
-                return Err(format!(
-                    "completed task `{}` in `{}` lacks non-empty `evidence:` or `evidence_waived:`",
-                    task.id,
-                    plan_path.display(),
-                ));
-            }
-        }
-    }
-    for allowed in &missing_ev_allowed {
-        if !observed_missing_ev.contains(allowed) {
             return Err(format!(
-                "stale PLAN_MISSING_EVIDENCE_ALLOWLIST entry `{allowed}`: remove it from `xtask/src/verify_checks/plan_provenance.rs` to tighten the ratchet"
+                "completed task `{}` in `{}` lacks non-empty string `evidence:` or `evidence_waived:`",
+                task.id,
+                plan_path.display(),
             ));
         }
     }
@@ -103,20 +52,12 @@ pub(super) fn check_plan_yaml_provenance_with(
         })
         .collect();
     let is_shallow = is_git_shallow_repository(repo_root)?;
-    let resolved_commits: BTreeSet<GitOid> = if is_shallow {
+    let ancestor_commits: BTreeSet<GitOid> = if is_shallow {
         BTreeSet::new()
     } else {
-        resolve_git_commit_oids_batch(repo_root, &syntax_valid_oids)?
+        resolve_head_ancestor_oids_batch(repo_root, &syntax_valid_oids)?
     };
 
-    let broken_oid_allowed: BTreeSet<TaskId> = broken_oid_allowlist
-        .iter()
-        .map(|raw| {
-            TaskId::try_new((*raw).to_owned())
-                .map_err(|err| format!("invalid PLAN_BROKEN_OID_ALLOWLIST entry `{raw}`: {err}"))
-        })
-        .collect::<Result<_, _>>()?;
-    let mut observed_broken_oids = BTreeSet::new();
     for task in &completed {
         let oid_problem = match task.git_head_revision.as_ref() {
             None if task.is_decision_record => None,
@@ -125,25 +66,14 @@ pub(super) fn check_plan_yaml_provenance_with(
             Some(ParsedPlanOid::Valid(oid)) if is_shallow => oid
                 .is_zero_padded_placeholder()
                 .then(|| format!("zero-padded placeholder OID `{oid}`")),
-            Some(ParsedPlanOid::Valid(oid)) => (!resolved_commits.contains(oid))
-                .then(|| format!("unresolvable commit OID `{oid}`")),
+            Some(ParsedPlanOid::Valid(oid)) => (!ancestor_commits.contains(oid))
+                .then(|| format!("commit OID `{oid}` is not an ancestor of `HEAD`")),
         };
         if let Some(reason) = oid_problem {
-            if broken_oid_allowed.contains(&task.id) {
-                observed_broken_oids.insert(task.id.clone());
-            } else {
-                return Err(format!(
-                    "completed task `{}` in `{}` has invalid `git_head_revision`: {reason}",
-                    task.id,
-                    plan_path.display(),
-                ));
-            }
-        }
-    }
-    for allowed in &broken_oid_allowed {
-        if !observed_broken_oids.contains(allowed) {
             return Err(format!(
-                "stale PLAN_BROKEN_OID_ALLOWLIST entry `{allowed}`: remove it from `xtask/src/verify_checks/plan_provenance.rs` to tighten the ratchet"
+                "completed task `{}` in `{}` has invalid `git_head_revision`: {reason}",
+                task.id,
+                plan_path.display(),
             ));
         }
     }
@@ -151,14 +81,8 @@ pub(super) fn check_plan_yaml_provenance_with(
     Ok(())
 }
 
-fn yaml_value_is_non_empty(val: &Yaml) -> bool {
-    match val {
-        Yaml::String(s) => !s.trim().is_empty(),
-        Yaml::Array(arr) => !arr.is_empty(),
-        Yaml::Hash(map) => !map.is_empty(),
-        Yaml::Integer(_) | Yaml::Real(_) | Yaml::Boolean(_) => true,
-        Yaml::Null | Yaml::Alias(_) | Yaml::BadValue => false,
-    }
+fn yaml_value_is_non_empty_string(val: &Yaml) -> bool {
+    matches!(val, Yaml::String(s) if !s.trim().is_empty())
 }
 
 fn parse_completed_plan_tasks(
@@ -219,12 +143,12 @@ fn parse_completed_plan_tasks(
                     Err(_) => ParsedPlanOid::InvalidSyntax(raw.to_owned()),
                 },
             );
-        let has_evidence = map.get(&ev_key).is_some_and(yaml_value_is_non_empty);
-        let has_waiver = map.get(&waived_key).is_some_and(yaml_value_is_non_empty);
+        let has_evidence = map.get(&ev_key).is_some_and(yaml_value_is_non_empty_string);
+        let has_waiver = map.get(&waived_key).is_some_and(yaml_value_is_non_empty_string);
         let is_decision_record = map.get(&decision_key).and_then(Yaml::as_hash).is_some_and(|d| {
-            d.get(&answer_key).is_some_and(yaml_value_is_non_empty)
-                && d.get(&decision_maker_key).is_some_and(yaml_value_is_non_empty)
-                && d.get(&ev_key).is_some_and(yaml_value_is_non_empty)
+            d.get(&answer_key).is_some_and(yaml_value_is_non_empty_string)
+                && d.get(&decision_maker_key).is_some_and(yaml_value_is_non_empty_string)
+                && d.get(&ev_key).is_some_and(yaml_value_is_non_empty_string)
         });
         completed.push(CompletedPlanTask {
             id,
@@ -255,7 +179,17 @@ fn is_git_shallow_repository(repo_root: &Path) -> Result<bool, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
-fn resolve_git_commit_oids_batch(
+fn is_commit_ancestor_of_head(repo_root: &Path, oid: &GitOid) -> Result<bool, String> {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["merge-base", "--is-ancestor", oid.as_str(), "HEAD"])
+        .status()
+        .map_err(|err| format!("failed to run `git merge-base --is-ancestor`: {err}"))?;
+    Ok(status.success())
+}
+
+fn resolve_head_ancestor_oids_batch(
     repo_root: &Path,
     oids: &[&GitOid],
 ) -> Result<BTreeSet<GitOid>, String> {
@@ -270,43 +204,30 @@ fn resolve_git_commit_oids_batch(
         return Ok(BTreeSet::new());
     }
 
-    let mut child = Command::new("git")
+    let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["cat-file", "--batch-check=%(objecttype)"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("failed to spawn `git cat-file --batch-check`: {err}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        for oid in &unique {
-            writeln!(stdin, "{oid}")
-                .map_err(|err| format!("failed to write OID to `git cat-file`: {err}"))?;
-        }
-    }
-
-    let output =
-        child.wait_with_output().map_err(|err| format!("failed to await `git cat-file`: {err}"))?;
+        .args(["rev-list", "HEAD"])
+        .output()
+        .map_err(|err| format!("failed to run `git rev-list HEAD`: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`git cat-file --batch-check` failed: {}", stderr.trim()));
+        return Err(format!("`git rev-list HEAD` failed: {}", stderr.trim()));
     }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    if lines.len() != unique.len() {
-        return Err(format!(
-            "`git cat-file --batch-check` returned {} lines for {} OIDs",
-            lines.len(),
-            unique.len(),
-        ));
-    }
+    let head_ancestors: BTreeSet<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().to_ascii_lowercase())
+        .filter(|line| !line.is_empty())
+        .collect();
 
     let mut resolved = BTreeSet::new();
-    for (&oid, line) in unique.iter().zip(lines.iter()) {
-        if line.trim() == "commit" {
+    for &oid in &unique {
+        let is_ancestor = if oid.as_str().len() == 40 {
+            head_ancestors.contains(&oid.as_str().to_ascii_lowercase())
+        } else {
+            is_commit_ancestor_of_head(repo_root, oid)?
+        };
+        if is_ancestor {
             resolved.insert(oid.clone());
         }
     }

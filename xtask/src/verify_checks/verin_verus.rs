@@ -17,30 +17,11 @@ use super::syn_helpers::{
 };
 use super::verin_pin::parse_crate_verus_manifest;
 
-/// Inherited-debt allow-list of workspace packages using `#[verin::...]` macros
-/// that have not yet enabled `[package.metadata.verus] verify = true`.
-///
-/// `origin_task`: `T-AUDIT-VERIN` (commit `278de4ce`, emptied in
-/// `T-VERUS-REMAINING-CRATES-BURNDOWN`).
-/// `Revisit when:` keep permanently empty; remove only if historical allow-list
-/// ratchet test scaffolding is retired.
-const UNVERIFIED_VERIN_CRATE_ALLOWLIST: &[&str] = &[];
-
-/// Enforce that every workspace crate or app defining `#[verin::domain]`,
-/// `#[verin::model]`, or `#[verin::closed_set]` enables Verus verification
-/// (`[package.metadata.verus] verify = true`), using a shrinking allow-list for
-/// inherited debt and failing when any allow-list entry becomes stale.
+/// Enforce that every workspace crate, app, or `xtask` defining
+/// `#[verin::domain]`, `#[verin::model]`, or `#[verin::closed_set]` enables
+/// Verus verification (`[package.metadata.verus] verify = true`) with zero
+/// allowlist exemptions.
 pub(crate) fn check_verin_crates_enable_verus(repo_root: &Path) -> Result<(), String> {
-    check_verin_crates_enable_verus_with_allowlist(repo_root, UNVERIFIED_VERIN_CRATE_ALLOWLIST)
-}
-
-pub(super) fn check_verin_crates_enable_verus_with_allowlist(
-    repo_root: &Path,
-    allowlist: &[&str],
-) -> Result<(), String> {
-    let allowlist_set: BTreeSet<&str> = allowlist.iter().copied().collect();
-    let mut observed_debt = BTreeSet::new();
-
     let mut pkg_targets: Vec<(String, PathBuf)> = Vec::new();
     for root in ["crates", "apps"] {
         let root_dir = repo_root.join(root);
@@ -86,21 +67,9 @@ pub(super) fn check_verin_crates_enable_verus_with_allowlist(
             .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
 
         if !parsed.verus_verified {
-            if allowlist_set.contains(rel_key.as_str()) {
-                observed_debt.insert(rel_key);
-            } else {
-                return Err(format!(
-                    "`{rel_key}` defines `#[verin::...]` types without `[package.metadata.verus] verify = true` in `{}`",
-                    manifest_path.display(),
-                ));
-            }
-        }
-    }
-
-    for &allowed in allowlist {
-        if !observed_debt.contains(allowed) {
             return Err(format!(
-                "stale UNVERIFIED_VERIN_CRATE_ALLOWLIST entry `{allowed}`: remove it from `xtask/src/verify_checks/verin_verus.rs` to tighten the ratchet"
+                "`{rel_key}` defines `#[verin::...]` types without `[package.metadata.verus] verify = true` in `{}`",
+                manifest_path.display(),
             ));
         }
     }

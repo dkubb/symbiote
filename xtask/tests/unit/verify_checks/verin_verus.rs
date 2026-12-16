@@ -1,14 +1,14 @@
 use super::*;
 
 #[test]
-fn verin_verus_ratchet_enforces_metadata_and_rejects_stale_allowlist() -> Result<(), String> {
+fn verin_verus_ratchet_enforces_metadata_with_zero_allowlists() -> Result<(), String> {
     let dir = TempDir::new("verin-verus-ratchet")?;
 
     // Verified crate using `#[verin::domain]` passes.
     dir.write(
-            "crates/symbiote-ok/Cargo.toml",
-            "[package]\nname = \"symbiote-ok\"\nversion = \"0.0.0\"\n\n[package.metadata.verus]\nverify = true\n",
-        )?;
+        "crates/symbiote-ok/Cargo.toml",
+        "[package]\nname = \"symbiote-ok\"\nversion = \"0.0.0\"\n\n[package.metadata.verus]\nverify = true\n",
+    )?;
     dir.write("crates/symbiote-ok/src/lib.rs", "#[verin::domain(1..=10)]\npub struct N(u8);\n")?;
 
     // Plain crate whose only mention is in a doc comment passes.
@@ -20,40 +20,32 @@ fn verin_verus_ratchet_enforces_metadata_and_rejects_stale_allowlist() -> Result
         "crates/symbiote-plain/src/lib.rs",
         "/// Mentions #[verin::domain(1..=10)] in docs only.\npub struct Plain;\n",
     )?;
-    assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
+    assert_eq!(check_verin_crates_enable_verus(&dir.path), Ok(()));
 
-    // Unverified crate using `#[verin::model]` fails unless allowlisted.
+    // Unverified crate using `#[verin::model]` fails unconditionally with zero allowlists.
     dir.write(
         "crates/symbiote-debt/Cargo.toml",
         "[package]\nname = \"symbiote-debt\"\nversion = \"0.0.0\"\n",
     )?;
     dir.write("crates/symbiote-debt/src/lib.rs", "#[verin::model]\npub struct M { x: u8 }\n")?;
-    assert!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]).is_err());
-    assert_eq!(
-        check_verin_crates_enable_verus_with_allowlist(&dir.path, &["crates/symbiote-debt"]),
-        Ok(())
-    );
+    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
 
-    // Enabling Verus on an allowlisted crate must fail until the stale entry is removed.
+    // Enabling Verus metadata makes the crate pass.
     dir.write(
-            "crates/symbiote-debt/Cargo.toml",
-            "[package]\nname = \"symbiote-debt\"\nversion = \"0.0.0\"\n\n[package.metadata.verus]\nverify = true\n",
-        )?;
-    assert!(
-        check_verin_crates_enable_verus_with_allowlist(&dir.path, &["crates/symbiote-debt"])
-            .is_err()
-    );
-    assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
+        "crates/symbiote-debt/Cargo.toml",
+        "[package]\nname = \"symbiote-debt\"\nversion = \"0.0.0\"\n\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    assert_eq!(check_verin_crates_enable_verus(&dir.path), Ok(()));
 
     // `xtask` defining `#[verin::...]` types must also enable Verus verification.
     dir.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\nversion = \"0.0.0\"\n")?;
     dir.write("xtask/src/main.rs", "#[verin::closed_set]\nenum Mode { A }\n")?;
-    assert!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]).is_err());
+    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
     dir.write(
         "xtask/Cargo.toml",
         "[package]\nname = \"xtask\"\nversion = \"0.0.0\"\n\n[package.metadata.verus]\nverify = true\n",
     )?;
-    assert_eq!(check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]), Ok(()));
+    assert_eq!(check_verin_crates_enable_verus(&dir.path), Ok(()));
 
     Ok(())
 }
@@ -110,7 +102,7 @@ fn verin_verus_ratchet_handles_all_seven_ast_and_import_controls() -> Result<(),
         dir.write("crates/symbiote-audit-example/Cargo.toml", manifest_without_verus)?;
         dir.write("crates/symbiote-audit-example/src/lib.rs", src)?;
         assert!(
-            check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]).is_err(),
+            check_verin_crates_enable_verus(&dir.path).is_err(),
             "expected `{label}` without verus metadata to fail ratchet"
         );
     }
@@ -148,7 +140,7 @@ fn verin_verus_ratchet_handles_all_seven_ast_and_import_controls() -> Result<(),
         dir.write("crates/symbiote-audit-example/Cargo.toml", manifest_without_verus)?;
         dir.write("crates/symbiote-audit-example/src/lib.rs", src)?;
         assert_eq!(
-            check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]),
+            check_verin_crates_enable_verus(&dir.path),
             Ok(()),
             "expected `{label}` without verus metadata to pass ratchet"
         );
@@ -294,7 +286,7 @@ fn verin_scope_resolves_out_of_line_crate_path_aliases() -> Result<(), String> {
         "use crate::defs::bounded;\n#[bounded(1..=7)]\npub struct Count(u8);\n",
     )?;
     dir.write("crates/symbiote-out/src/lib.rs", "mod defs;\nmod consumer;\n")?;
-    let err = check_verin_crates_enable_verus_with_allowlist(&dir.path, &[]);
+    let err = check_verin_crates_enable_verus(&dir.path);
     assert!(
         err.as_ref().is_err_and(|msg| msg.contains("crates/symbiote-out")),
         "expected out-of-line crate::defs::bounded to require verus metadata, got: {err:?}"

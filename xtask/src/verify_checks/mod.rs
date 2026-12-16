@@ -59,8 +59,6 @@ pub(crate) use json_schema::check_generic_json_schema_id;
 #[cfg(test)]
 use json_schema::find_generic_json_schema_impl_missing_schema_id;
 pub(crate) use plan_provenance::check_plan_yaml_provenance;
-#[cfg(test)]
-use plan_provenance::check_plan_yaml_provenance_with;
 pub(crate) use port_parity::check_port_parity;
 #[cfg(test)]
 use port_parity::{
@@ -91,7 +89,7 @@ use verin_pin::parse_crate_verus_manifest;
 pub(crate) use verin_pin::{check_verin_pin_parity, check_verus_feature_forwarding};
 pub(crate) use verin_verus::check_verin_crates_enable_verus;
 #[cfg(test)]
-use verin_verus::{check_verin_crates_enable_verus_with_allowlist, source_uses_verin_macros};
+use verin_verus::source_uses_verin_macros;
 pub(crate) use workflows::check_github_workflows_pinned;
 #[cfg(test)]
 use workflows::find_workflow_pinning_violation;
@@ -274,13 +272,6 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
         revisit_when: "a sentence-level or POS-aware doc checker replaces token matching or core prose eliminates the remaining polysemous terms",
     },
     AllowlistProvenanceDescriptor {
-        name: "UNVERIFIED_VERIN_CRATE_ALLOWLIST",
-        source_file: "xtask/src/verify_checks/verin_verus.rs",
-        origin_task: "T-AUDIT-VERIN (commit 278de4ce, emptied in T-VERUS-REMAINING-CRATES-BURNDOWN)",
-        enforcement_owner: "xtask verify (check_verin_crates_enable_verus) (active)",
-        revisit_when: "keep permanently empty; remove only if historical allow-list ratchet test scaffolding is retired",
-    },
-    AllowlistProvenanceDescriptor {
         name: "COMPOSITION_ROOT_ALLOWLIST",
         source_file: "xtask/src/verify_checks/composition_root/mod.rs",
         origin_task: "T-VERIFY-PORT-PARITY (updated in T-SEAM-CLOCK-AND-PROCESS-CONTROL and T-VERIFY-COMPOSITION-ROOT-AND-COVERAGE-FLOOR)",
@@ -293,20 +284,6 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
         origin_task: "T-VERIFY-COMPOSITION-ROOT-AND-COVERAGE-FLOOR",
         enforcement_owner: "xtask verify (check_composition_root_isolation) (active)",
         revisit_when: "compiler-enforced port markers or sealed capability tokens distinguish pure/in-memory port implementations from real-world I/O ports without a manual classification table",
-    },
-    AllowlistProvenanceDescriptor {
-        name: "PLAN_BROKEN_OID_ALLOWLIST",
-        source_file: "xtask/src/verify_checks/plan_provenance.rs",
-        origin_task: "T-VERIFY-GATE-AND-DOC-HONESTY (emptied in T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY)",
-        enforcement_owner: "xtask verify (check_plan_yaml_provenance) (active)",
-        revisit_when: "keep permanently empty; remove only if historical OID waiver test scaffolding is retired",
-    },
-    AllowlistProvenanceDescriptor {
-        name: "PLAN_MISSING_EVIDENCE_ALLOWLIST",
-        source_file: "xtask/src/verify_checks/plan_provenance.rs",
-        origin_task: "T-VERIFY-GATE-AND-DOC-HONESTY (emptied in T-AUDIT-COMPLETED-PLAN-CLAUSE-PARITY)",
-        enforcement_owner: "xtask verify (check_plan_yaml_provenance) (active)",
-        revisit_when: "keep permanently empty; remove only if historical evidence waiver test scaffolding is retired",
     },
     AllowlistProvenanceDescriptor {
         name: "ALLOWED_INTRA_TIER_DESIGN_EDGES",
