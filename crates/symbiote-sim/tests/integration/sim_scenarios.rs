@@ -1047,6 +1047,167 @@ fn same_transition_sibling_splices_stay_isolated_in_all_and_first_only_modes() {
     }
 }
 
+#[cfg(feature = "adapters")]
+fn sim_20_verify_non_empty_stdin_delivery_and_broken_pipe() {
+    use std::sync::Arc;
+
+    use symbiote_adapter_cli::{
+        CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessExit, ProcessRunner,
+        ProgramName, StdProcessRunner, StdinDeliveryState,
+    };
+    use symbiote_sim::{SimChildScript, SimClock, SimProcessControlPort, SimStdinPlan};
+
+    let stdin_res = CommandStdin::try_new("non-empty sim-20 prompt payload".to_owned());
+    assert!(stdin_res.is_ok());
+    let Ok(stdin) = stdin_res else {
+        return;
+    };
+    let spec = CommandSpec {
+        program: ProgramName::CODEX,
+        args: CommandArgs::empty(),
+        stdin,
+        working_dir: None,
+    };
+    let mut control = SimProcessControlPort::new();
+    control.push_child(SimChildScript::completed(
+        ProcessExit::SUCCESS,
+        b"delivered-ok".to_vec(),
+        Vec::new(),
+    ));
+    let mut early =
+        SimChildScript::completed(ProcessExit::SUCCESS, b"broken-pipe-ok".to_vec(), Vec::new());
+    early.stdin_plan = SimStdinPlan::BrokenPipe;
+    control.push_child(early);
+
+    let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::new(SimClock::new()),
+        control,
+        CliTimeoutSecs::const_new::<2>(),
+    );
+    let delivered = runner.run(&spec);
+    assert!(delivered.is_ok(), "delivered stdin run failed: {delivered:?}");
+    if let Ok(out) = delivered {
+        assert_eq!(out.stdout, "delivered-ok");
+        assert_eq!(out.stdin_delivery, StdinDeliveryState::Delivered);
+    }
+    let broken = runner.run(&spec);
+    assert!(broken.is_ok(), "broken-pipe stdin run failed: {broken:?}");
+    if let Ok(out) = broken {
+        assert_eq!(out.stdout, "broken-pipe-ok");
+        assert_eq!(out.stdin_delivery, StdinDeliveryState::ChildExitedEarly);
+    }
+    let recorded = runner.control().recorded_specs();
+    assert_eq!(recorded.len(), 2);
+    assert!(!recorded[0].stdin.is_empty());
+    assert!(!recorded[1].stdin.is_empty());
+}
+
+#[cfg(feature = "adapters")]
+fn sim_20_verify_capacity_retention_until_confirmed_stop() {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use symbiote_adapter_cli::{
+        CliProviderConfig, CliTimeoutSecs, ConcurrentCliWorkerPort, GroupKillOutcome,
+        GroupProbeStatus, ProcessExit, StdProcessRunner,
+    };
+    use symbiote_context::EffectiveInput;
+    use symbiote_kernel::CapabilityId;
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{
+        DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    };
+    use symbiote_sim::{SimChildScript, SimClock, SimProcessControlPort};
+
+    let clock = Arc::new(SimClock::new());
+    let mut control = SimProcessControlPort::new();
+    let mut stuck = SimChildScript::running();
+    stuck.group_kill_outcomes = VecDeque::from([
+        Err("transient EPERM 1".to_owned()),
+        Err("transient EPERM 2".to_owned()),
+        Ok(GroupKillOutcome::Signaled),
+    ]);
+    stuck.group_probe_outcomes = VecDeque::from([
+        Ok(GroupProbeStatus::LiveMembersRemain),
+        Ok(GroupProbeStatus::NoLiveMembers),
+    ]);
+    control.push_child(stuck);
+    let ok_codex = serde_json::json!({
+        "type": "item.completed",
+        "item": {
+            "type": "agent_message",
+            "text": serde_json::json!({ "outcome": 1, "context_delta": ["after-release"] }).to_string()
+        }
+    })
+    .to_string()
+    .into_bytes();
+    control.push_child(SimChildScript::completed(ProcessExit::SUCCESS, ok_codex, Vec::new()));
+
+    let runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&clock),
+        control.clone(),
+        CliTimeoutSecs::const_new::<5>(),
+    );
+    let mut worker = ConcurrentCliWorkerPort::with_clock(
+        CliProviderConfig::codex(),
+        runner,
+        Arc::clone(&clock),
+        Vec::new(),
+    );
+
+    let job_1 = JobId::const_new::<1>();
+    let job_2 = JobId::const_new::<2>();
+    let make_job = |job_id: JobId, tag: &str| DispatchedJob {
+        job_id,
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(
+            CapabilityId::const_new::<1>(),
+            Context::singleton(tag.to_owned()),
+        ),
+        deadline_epoch_ms: None,
+    };
+
+    assert_eq!(worker.dispatch(make_job(job_1, "stuck-job")), Ok(()));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: job_1 }));
+    worker.send_cancel(job_1);
+
+    // Unconfirmed stop MUST retain worker capacity and ownership before confirmation arrives.
+    assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+    assert_eq!(worker.job_ownership(job_1), WorkerJobOwnership::Owned);
+    assert_eq!(worker.poll_report(), None);
+    assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+    assert_eq!(worker.job_ownership(job_1), WorkerJobOwnership::Owned);
+    assert_eq!(control.spawn_count(), 1);
+
+    // Once kill and group-probe confirm termination, CancelAcknowledged and its
+    // terminal Cancelled failure report are emitted before capacity releases.
+    assert_eq!(worker.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_1 }));
+    assert_eq!(worker.job_ownership(job_1), WorkerJobOwnership::Owned);
+    assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+    assert_eq!(
+        worker.poll_report(),
+        Some(WorkerReport::Failed { job: job_1, reason: FailureKind::Cancelled })
+    );
+    assert_eq!(worker.job_ownership(job_1), WorkerJobOwnership::Unknown);
+    assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+
+    // Released capacity admits the follow-up job and completes with non-empty stdin prompt.
+    assert_eq!(worker.dispatch(make_job(job_2, "follow-up")), Ok(()));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: job_2 }));
+    assert_eq!(
+        worker.poll_report(),
+        Some(WorkerReport::Succeeded {
+            job: job_2,
+            outcome: GuardTag::const_new::<1>(),
+            context_delta: vec!["after-release".to_owned()],
+            expansion: None,
+        })
+    );
+    assert_eq!(control.spawn_count(), 2);
+    assert!(control.recorded_specs().iter().all(|s| !s.stdin.is_empty()));
+}
+
 /// Bound to `spec/features/sim.feature` (`@SIM-20`).
 #[cfg(feature = "adapters")]
 #[test]
@@ -1071,6 +1232,8 @@ fn sim_20_process_control_fault_injection_preserves_coordinator_safety_and_confl
             assert_eq!(r.confluence_trials_passed, 8);
         }
     }
+    sim_20_verify_non_empty_stdin_delivery_and_broken_pipe();
+    sim_20_verify_capacity_retention_until_confirmed_stop();
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-21`).
