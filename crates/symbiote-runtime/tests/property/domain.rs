@@ -771,11 +771,11 @@ mod format_version {
 
     proptest! {
         #[test]
-        fn try_new_accepts_only_zero_one_and_two(raw in any::<u16>()) {
+        fn try_new_accepts_only_zero_one_and_two(raw in any::<u8>()) {
             let parsed = FormatVersion::try_new(raw);
             prop_assert_eq!(parsed.is_ok(), raw <= 2);
             if let Ok(ver) = parsed {
-                prop_assert_eq!(ver.as_u16(), raw);
+                prop_assert_eq!(ver.as_u8(), raw);
                 prop_assert_eq!(ver.is_legacy(), raw == 0);
                 prop_assert_eq!(ver.is_current(), raw == 2);
             }
@@ -789,7 +789,7 @@ mod format_version {
             #[test]
             fn always_equals_zero(artifact_idx in 0usize..5) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
-                prop_assert_eq!(FormatVersion::legacy_v0().as_u16(), 0);
+                prop_assert_eq!(FormatVersion::legacy_v0().as_u8(), 0);
                 prop_assert_eq!(
                     FormatVersion::decode_optional(artifact, None),
                     Ok(FormatVersion::legacy_v0())
@@ -805,7 +805,7 @@ mod format_version {
             #[test]
             fn always_equals_two(artifact_idx in 0usize..5) {
                 let artifact = PersistedArtifactKind::members()[artifact_idx];
-                prop_assert_eq!(FormatVersion::current().as_u16(), 2);
+                prop_assert_eq!(FormatVersion::current().as_u8(), 2);
                 prop_assert_eq!(
                     FormatVersion::decode_optional(artifact, Some(2)),
                     Ok(FormatVersion::current())
@@ -814,14 +814,14 @@ mod format_version {
         }
     }
 
-    mod as_u16 {
+    mod as_u8 {
         use super::*;
 
         proptest! {
             #[test]
-            fn matches_raw_domain_value(raw in 0u16..=2) {
+            fn matches_raw_domain_value(raw in 0u8..=2) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
-                    prop_assert_eq!(ver.as_u16(), raw);
+                    prop_assert_eq!(ver.as_u8(), raw);
                 }
             }
         }
@@ -832,7 +832,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn holds_iff_zero(raw in 0u16..=2) {
+            fn holds_iff_zero(raw in 0u8..=2) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
                     prop_assert_eq!(ver.is_legacy(), raw == 0);
                 }
@@ -845,7 +845,7 @@ mod format_version {
 
         proptest! {
             #[test]
-            fn holds_iff_two(raw in 0u16..=2) {
+            fn holds_iff_two(raw in 0u8..=2) {
                 if let Ok(ver) = FormatVersion::try_new(raw) {
                     prop_assert_eq!(ver.is_current(), raw == 2);
                 }

@@ -910,7 +910,7 @@ mod format_version {
         assert_eq!(FormatVersion::try_new(2), Ok(FormatVersion::CURRENT));
         assert!(FormatVersion::try_new(3).is_err());
         assert!(FormatVersion::try_new(99).is_err());
-        assert!(FormatVersion::try_new(u16::MAX).is_err());
+        assert!(FormatVersion::try_new(u8::MAX).is_err());
         assert_eq!(FormatVersion::from_str("0"), Ok(FormatVersion::LEGACY_V0));
         assert_eq!(FormatVersion::from_str("1"), Ok(FormatVersion::V1));
         assert_eq!(FormatVersion::from_str("2"), Ok(FormatVersion::CURRENT));
@@ -924,7 +924,7 @@ mod format_version {
 
         #[test]
         fn returns_zero_version() {
-            assert_eq!(FormatVersion::legacy_v0().as_u16(), 0);
+            assert_eq!(FormatVersion::legacy_v0().as_u8(), 0);
         }
     }
 
@@ -933,18 +933,18 @@ mod format_version {
 
         #[test]
         fn returns_two_version() {
-            assert_eq!(FormatVersion::current().as_u16(), 2);
+            assert_eq!(FormatVersion::current().as_u8(), 2);
         }
     }
 
-    mod as_u16 {
+    mod as_u8 {
         use super::*;
 
         #[test]
         fn returns_underlying_numeric_version() {
-            assert_eq!(FormatVersion::LEGACY_V0.as_u16(), 0);
-            assert_eq!(FormatVersion::V1.as_u16(), 1);
-            assert_eq!(FormatVersion::CURRENT.as_u16(), 2);
+            assert_eq!(FormatVersion::LEGACY_V0.as_u8(), 0);
+            assert_eq!(FormatVersion::V1.as_u8(), 1);
+            assert_eq!(FormatVersion::CURRENT.as_u8(), 2);
         }
     }
 

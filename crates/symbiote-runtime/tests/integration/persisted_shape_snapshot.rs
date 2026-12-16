@@ -248,9 +248,9 @@ fn build_all_fact_samples() -> Option<Vec<Fact>> {
 
 #[test]
 fn format_version_current_is_locked_at_v2() {
-    assert_eq!(FormatVersion::LEGACY_V0.as_u16(), 0);
-    assert_eq!(FormatVersion::V1.as_u16(), 1);
-    assert_eq!(FormatVersion::CURRENT.as_u16(), 2);
+    assert_eq!(FormatVersion::LEGACY_V0.as_u8(), 0);
+    assert_eq!(FormatVersion::V1.as_u8(), 1);
+    assert_eq!(FormatVersion::CURRENT.as_u8(), 2);
 }
 
 #[test]
@@ -349,7 +349,7 @@ fn event_log_record_persisted_shape_snapshot() {
             .collect();
         assert_eq!(lines.len(), 5);
         for line in &lines {
-            assert_eq!(line["format_version"], Value::from(FormatVersion::CURRENT.as_u16()));
+            assert_eq!(line["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
         }
 
         assert_eq!(sorted_object_keys(&lines[0]), vec!["event", "format_version", "kind"]);
@@ -420,15 +420,15 @@ fn context_log_and_snapshot_persisted_shape_snapshot() {
             vec!["context", "format_version", "id", "kind"]
         );
         assert_eq!(log_lines[0]["kind"], "entry");
-        assert_eq!(log_lines[0]["format_version"], Value::from(FormatVersion::CURRENT.as_u16()));
+        assert_eq!(log_lines[0]["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
 
         assert_eq!(sorted_object_keys(&log_lines[1]), vec!["format_version", "kind", "next_id"]);
         assert_eq!(log_lines[1]["kind"], "watermark");
-        assert_eq!(log_lines[1]["format_version"], Value::from(FormatVersion::CURRENT.as_u16()));
+        assert_eq!(log_lines[1]["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
 
         let snap: Value = serde_json::from_slice(&fs::read(&snap_path).ok()?).ok()?;
         assert_eq!(sorted_object_keys(&snap), vec!["entries", "format_version", "next_id"]);
-        assert_eq!(snap["format_version"], Value::from(FormatVersion::CURRENT.as_u16()));
+        assert_eq!(snap["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
         assert_eq!(sorted_object_keys(&snap["entries"][0]), vec!["context", "id"]);
 
         drop(fs::remove_dir_all(&dir));
@@ -450,7 +450,7 @@ fn producer_descriptor_persisted_shape_snapshot() {
         assert_eq!(serde_json::to_vec(&minimal).ok(), Some(min_bytes.clone()));
         let min_val: Value = serde_json::from_slice(&min_bytes).ok()?;
         assert_eq!(sorted_object_keys(&min_val), vec!["format_version", "provider"]);
-        assert_eq!(min_val["format_version"], Value::from(FormatVersion::CURRENT.as_u16()));
+        assert_eq!(min_val["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
 
         let full = ProducerDescriptor::new(
             ProviderName::try_new("codex".to_owned()).ok()?,
@@ -476,7 +476,7 @@ fn producer_descriptor_persisted_shape_snapshot() {
                 "provider",
             ]
         );
-        assert_eq!(full_val["format_version"], Value::from(FormatVersion::CURRENT.as_u16()));
+        assert_eq!(full_val["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
         assert_eq!(sorted_object_keys(&full_val["pattern"]), vec!["id", "version"]);
         Some(())
     })();

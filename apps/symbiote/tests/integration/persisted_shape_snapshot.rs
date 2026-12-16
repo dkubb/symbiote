@@ -116,7 +116,7 @@ fn run_diamond_plan_for_snapshot(dir: &std::path::Path) -> Option<std::path::Pat
 #[test]
 fn plan_bindings_persisted_shape_snapshot() {
     let checked = (|| -> Option<()> {
-        assert_eq!(FormatVersion::CURRENT.as_u16(), 2);
+        assert_eq!(FormatVersion::CURRENT.as_u8(), 2);
 
         let dir = std::env::temp_dir()
             .join(format!("symbiote-snapshot-plan-bindings-{}", std::process::id()));
@@ -138,7 +138,7 @@ fn plan_bindings_persisted_shape_snapshot() {
                 "worker_mode",
             ]
         );
-        assert_eq!(persisted["format_version"], Value::from(FormatVersion::CURRENT.as_u16()));
+        assert_eq!(persisted["format_version"], Value::from(FormatVersion::CURRENT.as_u8()));
 
         let bindings = persisted["bindings"].as_array()?;
         let mut kinds = BTreeSet::new();

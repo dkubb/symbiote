@@ -118,7 +118,9 @@ pub enum LogTailHealth {
 /// [`FormatVersion`] and fails closed during decoding.
 #[verin::domain(0..=2)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FormatVersion(u16);
+pub struct FormatVersion(u8);
+
+const _: () = assert!(core::mem::size_of::<FormatVersion>() == core::mem::size_of::<u8>());
 
 impl FormatVersion {
     /// Legacy pre-versioning format (`0`), assigned when a persisted artifact
@@ -1051,13 +1053,13 @@ verin::verus! {
             Self::const_new::<2>()
         }
 
-        /// Return the numeric `u16` value of this [`FormatVersion`].
+        /// Return the numeric `u8` value of this [`FormatVersion`].
         #[inline]
         #[must_use]
-        pub const fn as_u16(self) -> (out: u16)
+        pub const fn as_u8(self) -> (out: u8)
             ensures
                 out as int == self@,
-                out <= 2u16,
+                out <= 2u8,
         {
             *self.as_inner()
         }
@@ -1069,7 +1071,7 @@ verin::verus! {
             ensures
                 out <==> self@ == 0int,
         {
-            self.as_u16() == 0
+            self.as_u8() == 0
         }
 
         /// Return `true` when this [`FormatVersion`] is the current format (`2`).
@@ -1079,7 +1081,7 @@ verin::verus! {
             ensures
                 out <==> self@ == 2int,
         {
-            self.as_u16() == 2
+            self.as_u8() == 2
         }
 
         /// Decode an optional raw `format_version` discriminator for `artifact`.
@@ -1147,7 +1149,7 @@ impl fmt::Display for UnsupportedFormatVersion {
             "unsupported format_version {} in `{}` (maximum supported: {})",
             self.found,
             self.artifact.as_str(),
-            self.max_supported.as_u16()
+            self.max_supported.as_u8()
         )
     }
 }
