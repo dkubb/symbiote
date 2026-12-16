@@ -264,28 +264,30 @@ impl ProducerDescriptor {
 /// before `Coordinator` admits `Command::SubmitJob`.
 ///
 /// Pairing the provider, optional [`ModelName`], optional standing instruction
-/// policy bytes, optional rendered outbound prompt bytes, and optional versioned
-/// [`ProducerPatternRef`] guarantees by construction that every `instruction_digest`
-/// and `prompt_digest` recorded on [`ProducerDescriptor`] matches the exact artifact
-/// bytes persisted in [`ArtifactStore`].
+/// policy bytes, required rendered outbound prompt bytes, and optional versioned
+/// [`ProducerPatternRef`] guarantees by construction that every newly written
+/// [`ProducerDescriptor`] records a persisted `prompt_digest` (and matching
+/// `instruction_digest` when supplied) backed by exact artifact bytes in
+/// [`ArtifactStore`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RecordedProducer {
     provider: ProviderName,
     model: Option<ModelName>,
     instructions: Option<Vec<u8>>,
-    prompt: Option<Vec<u8>>,
+    prompt: Vec<u8>,
     pattern: Option<ProducerPatternRef>,
 }
 
 impl RecordedProducer {
-    /// Construct a [`RecordedProducer`] without a `Pattern` reference.
+    /// Construct a [`RecordedProducer`] with required rendered outbound prompt
+    /// bytes and no `Pattern` reference.
     #[inline]
     #[must_use]
     pub const fn new(
         provider: ProviderName,
         model: Option<ModelName>,
         instructions: Option<Vec<u8>>,
-        prompt: Option<Vec<u8>>,
+        prompt: Vec<u8>,
     ) -> Self {
         Self { provider, model, instructions, prompt, pattern: None }
     }
@@ -319,11 +321,11 @@ impl RecordedProducer {
         self.instructions.as_deref()
     }
 
-    /// Borrow the optional rendered outbound prompt bytes.
+    /// Borrow the required rendered outbound prompt bytes.
     #[inline]
     #[must_use]
-    pub fn prompt(&self) -> Option<&[u8]> {
-        self.prompt.as_deref()
+    pub fn prompt(&self) -> &[u8] {
+        &self.prompt
     }
 
     /// Borrow the optional versioned [`ProducerPatternRef`].
@@ -344,10 +346,7 @@ impl RecordedProducer {
             Some(bytes) => Some(ArtifactDigest::from_bytes(bytes)?),
             None => None,
         };
-        let prompt_digest = match &self.prompt {
-            Some(bytes) => Some(ArtifactDigest::from_bytes(bytes)?),
-            None => None,
-        };
+        let prompt_digest = Some(ArtifactDigest::from_bytes(&self.prompt)?);
         let mut descriptor = ProducerDescriptor::new(
             self.provider.clone(),
             self.model.clone(),
@@ -360,7 +359,7 @@ impl RecordedProducer {
         Ok(descriptor)
     }
 
-    /// Persist optional standing instruction bytes, optional rendered outbound
+    /// Persist optional standing instruction bytes, required rendered outbound
     /// prompt bytes, and the resulting canonical [`ProducerDescriptor`] JSON into
     /// `artifacts` before job submission, returning the descriptor's content-addressed
     /// [`ArtifactDigest`].
@@ -377,10 +376,7 @@ impl RecordedProducer {
             Some(bytes) => Some(artifacts.put(bytes)?),
             None => None,
         };
-        let prompt_digest = match &self.prompt {
-            Some(bytes) => Some(artifacts.put(bytes)?),
-            None => None,
-        };
+        let prompt_digest = Some(artifacts.put(&self.prompt)?);
         let mut descriptor = ProducerDescriptor::new(
             self.provider.clone(),
             self.model.clone(),

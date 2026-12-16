@@ -976,7 +976,7 @@ fn build_cli_producer_provenance(
         provider,
         config.model.clone(),
         standing_instructions,
-        Some(prompt.into_bytes()),
+        prompt.into_bytes(),
     ))
 }
 

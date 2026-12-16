@@ -1072,7 +1072,7 @@ mod sim_worker {
                     };
 
                     assert!(rec_single.instructions().is_some());
-                    assert!(rec_single.prompt().is_some());
+                    assert_ne!(rec_single.prompt(), b"");
                     assert_ne!(rec_single.prompt(), rec_split.prompt());
 
                     let desc_single = rec_single.to_descriptor().ok()?;

@@ -808,7 +808,7 @@ impl WorkerPort<String> for SimWorker {
             }
 
             let mut recorded =
-                RecordedProducer::new(provider, model, Some(instruction_bytes), Some(prompt_bytes));
+                RecordedProducer::new(provider, model, Some(instruction_bytes), prompt_bytes);
             if let Some(ExpansionProposal::PatternRef { id, version: Some(version) }) =
                 self.behaviors.get(&cap).and_then(|behavior| behavior.expansion.as_ref())
             {

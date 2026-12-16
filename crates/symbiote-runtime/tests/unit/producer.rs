@@ -61,7 +61,7 @@ fn sample_recorded(flags: u8) -> Option<RecordedProducer> {
     } else {
         None
     };
-    let prompt = if flags & FLAG_PROMPT != 0 { Some(b"rendered-prompt-v2".to_vec()) } else { None };
+    let prompt = b"rendered-prompt-v2".to_vec();
     let mut recorded = RecordedProducer::new(provider, model, instructions, prompt);
     if flags & FLAG_PATTERN != 0 {
         let pattern = ProducerPatternRef::new(
@@ -645,7 +645,7 @@ mod recorded_producer {
             assert_eq!(full.provider().as_str(), "codex");
             assert_eq!(full.model().map(ModelName::as_str), Some("gpt-5"));
             assert_eq!(full.instructions(), Some(b"standing-instruction-policy-v2".as_slice()));
-            assert_eq!(full.prompt(), Some(b"rendered-prompt-v2".as_slice()));
+            assert_eq!(full.prompt(), b"rendered-prompt-v2");
             assert_eq!(
                 full.pattern().map(|p| (p.id().as_str(), *p.version().as_inner())),
                 Some(("remediation", 2))
@@ -655,9 +655,9 @@ mod recorded_producer {
             let minimal = sample_recorded(FLAGS_MINIMAL)?;
             assert_eq!(minimal.model(), None);
             assert_eq!(minimal.instructions(), None);
-            assert_eq!(minimal.prompt(), None);
+            assert_eq!(minimal.prompt(), b"rendered-prompt-v2");
             assert_eq!(minimal.pattern(), None);
-            assert_eq!(minimal.to_descriptor().ok(), sample_descriptor(FLAGS_MINIMAL));
+            assert_eq!(minimal.to_descriptor().ok(), sample_descriptor(FLAG_PROMPT));
 
             assert_eq!(
                 ProducerProvenance::Recorded(full.clone()),
@@ -677,7 +677,7 @@ mod recorded_producer {
             let checked = (|| -> Option<()> {
                 for flags in 0u8..16 {
                     let recorded = sample_recorded(flags)?;
-                    let expected = sample_descriptor(flags)?;
+                    let expected = sample_descriptor(flags | FLAG_PROMPT)?;
                     assert_eq!(recorded.to_descriptor(), Ok(expected));
                 }
                 Some(())
@@ -713,11 +713,11 @@ mod recorded_producer {
                     ProducerDescriptorLookup::Available(expected_desc)
                 );
 
-                // Minimal without instruction or prompt stores only the descriptor blob.
+                // Minimal without instruction still stores the required prompt and descriptor blobs.
                 let minimal = sample_recorded(FLAGS_MINIMAL)?;
                 let mut min_store = InMemoryArtifactStore::new();
                 let min_digest = minimal.store_in(&mut min_store).ok()?;
-                assert_eq!(min_store.len(), 1);
+                assert_eq!(min_store.len(), 2);
                 assert_eq!(Some(min_digest), minimal.to_descriptor().ok()?.content_digest().ok());
 
                 // Payload limit errors on instruction, prompt, or descriptor fail closed.
@@ -732,7 +732,7 @@ mod recorded_producer {
                     ProviderName::try_new("codex".to_owned()).ok()?,
                     None,
                     Some(b"short".to_vec()),
-                    Some(b"this prompt exceeds sixteen bytes".to_vec()),
+                    b"this prompt exceeds sixteen bytes".to_vec(),
                 );
                 assert!(matches!(
                     prompt_only.store_in(&mut tiny_for_prompt),

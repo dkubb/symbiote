@@ -71,7 +71,7 @@ fn build_open_responses_producer_provenance(
         provider,
         Some(config.model.clone()),
         standing_instructions,
-        Some(outbound_prompt),
+        outbound_prompt,
     ))
 }
 

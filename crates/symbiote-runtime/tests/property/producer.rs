@@ -209,7 +209,7 @@ mod recorded_producer {
                 provider_raw in "[a-z0-9_-]{1,24}",
                 model_raw in prop::option::of("[A-Za-z0-9._:/-]{1,32}"),
                 instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
-                prompt_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
+                prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
                 pattern_opt in prop::option::of(("[a-z0-9_/-]{1,24}", 1u16..=65535u16)),
             ) {
                 if let Ok(provider) = ProviderName::try_new(provider_raw) {
@@ -224,7 +224,7 @@ mod recorded_producer {
                         provider,
                         model,
                         instr_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok()),
-                        prompt_bytes.as_deref().and_then(|b| ArtifactDigest::from_bytes(b).ok()),
+                        ArtifactDigest::from_bytes(&prompt_bytes).ok(),
                     );
                     if let Some((pat_raw, ver_raw)) = pattern_opt
                         && let (Ok(pat_id), Ok(pat_ver)) =
@@ -249,7 +249,7 @@ mod recorded_producer {
                 provider_raw in "[a-z0-9_-]{1,24}",
                 model_raw in prop::option::of("[A-Za-z0-9._:/-]{1,32}"),
                 instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
-                prompt_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
+                prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
                 pattern_opt in prop::option::of(("[a-z0-9_/-]{1,24}", 1u16..=65535u16)),
             ) {
                 if let Ok(provider) = ProviderName::try_new(provider_raw) {
@@ -277,10 +277,11 @@ mod recorded_producer {
                         {
                             prop_assert_eq!(store.get(instr_d), ArtifactLookup::Available(bytes));
                         }
-                        if let (Some(bytes), Some(prompt_d)) =
-                            (prompt_bytes, expected_desc.prompt_digest())
-                        {
-                            prop_assert_eq!(store.get(prompt_d), ArtifactLookup::Available(bytes));
+                        if let Some(prompt_d) = expected_desc.prompt_digest() {
+                            prop_assert_eq!(
+                                store.get(prompt_d),
+                                ArtifactLookup::Available(prompt_bytes)
+                            );
                         }
                         prop_assert_eq!(
                             ProducerDescriptor::load_canonical_from(&store, &digest),

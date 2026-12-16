@@ -6690,7 +6690,7 @@ fn rt_29_coordinator_persists_producer_descriptor_in_artifact_store_before_job_s
             ProviderName::try_new("codex".to_owned()).ok()?,
             Some(ModelName::try_new("gpt-5".to_owned()).ok()?),
             Some(instruction_bytes.clone()),
-            Some(prompt_bytes.clone()),
+            prompt_bytes.clone(),
         )
         .with_pattern(ProducerPatternRef::new(
             PatternId::try_new("remediation".to_owned()).ok()?,
