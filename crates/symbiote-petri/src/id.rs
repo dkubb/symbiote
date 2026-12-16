@@ -80,6 +80,31 @@ verin::verus! {
         {
             self.as_u8() as usize
         }
+
+        /// Clamp `raw` into the valid positive exit output fan-out range `1..=64` (`ONE..=MAX`).
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Verus proves raw <= 255 before narrowing usize to u8"
+        )]
+        pub const fn saturating_from_usize(raw: usize) -> (out: Self)
+            ensures
+                raw == 0 ==> out@ == 1,
+                1 <= raw && raw <= 64 ==> out@ == raw,
+                raw > 64 ==> out@ == 64,
+        {
+            if raw > 255 {
+                return Self::const_new::<64>();
+            }
+            match NonZeroU8::new(raw as u8) {
+                None => Self::const_new::<1>(),
+                Some(nz) => match Self::try_new(nz) {
+                    Ok(val) => val,
+                    Err(_) => Self::const_new::<64>(),
+                },
+            }
+        }
     }
 }
 

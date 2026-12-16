@@ -96,6 +96,23 @@ verin::verus! {
             Self { items: Vec::new() }
         }
 
+        /// Returns a [`Context`] containing a single `item`.
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::vec_init_then_push,
+            reason = "Verus verifies Vec::with_capacity + push directly without vec! macro expansion"
+        )]
+        pub fn singleton(item: Item) -> (out: Self)
+            ensures
+                out@.len() == 1,
+                out@[0] == item,
+        {
+            let mut items = Vec::with_capacity(1);
+            items.push(item);
+            Self { items }
+        }
+
         /// Constructs a [`Context`] when `items.len() <= MAX_CONTEXT_ITEMS`.
         ///
         /// # Errors

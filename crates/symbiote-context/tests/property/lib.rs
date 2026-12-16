@@ -63,6 +63,20 @@ mod check_slices_byte_limit {
 mod context {
     use super::*;
 
+    mod singleton {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_holds_single_item(item in any::<u64>()) {
+                let ctx = Context::singleton(item);
+                prop_assert_eq!(ctx.len(), 1);
+                prop_assert!(!ctx.is_empty());
+                prop_assert_eq!(ctx.items(), &[item]);
+            }
+        }
+    }
+
     mod extend_checked_bytes {
         use super::*;
 

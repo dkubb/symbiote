@@ -24,6 +24,18 @@ mod percent {
             prop_assert_eq!(pct.is_nonzero(), pct.as_u8() > 0);
         }
     }
+
+    mod saturating_from_u8 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn clamps_every_u8_to_zero_through_hundred(raw in any::<u8>()) {
+                let pct = Percent::saturating_from_u8(raw);
+                prop_assert_eq!(pct.as_u8(), raw.min(100));
+            }
+        }
+    }
 }
 
 mod fault_profile {

@@ -68,6 +68,20 @@ verin::verus! {
         {
             *self.as_inner() > 0
         }
+
+        /// Clamp `raw` into the valid percentage domain `0..=100`.
+        #[inline]
+        #[must_use]
+        pub const fn saturating_from_u8(raw: u8) -> (out: Self)
+            ensures
+                raw <= 100 ==> out@ == raw,
+                raw > 100 ==> out@ == 100,
+        {
+            match Self::try_new(raw) {
+                Ok(val) => val,
+                Err(_) => Self::const_new::<100>(),
+            }
+        }
     }
 }
 

@@ -69,4 +69,17 @@ mod exit_output_fanout {
             }
         }
     }
+
+    mod saturating_from_usize {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn clamps_every_usize_into_1_to_64(raw in prop_oneof![0usize..=512usize, any::<usize>()]) {
+                let fanout = ExitOutputFanout::saturating_from_usize(raw);
+                let expected = raw.clamp(1, 64);
+                prop_assert_eq!(fanout.as_usize(), expected);
+            }
+        }
+    }
 }

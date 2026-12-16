@@ -477,6 +477,18 @@ mod context {
 
     use super::*;
 
+    mod singleton {
+        use super::Context;
+
+        #[test]
+        fn creates_single_item_context_infallibly() {
+            let ctx = Context::singleton("goal");
+            assert_eq!(ctx.len(), 1);
+            assert!(!ctx.is_empty());
+            assert_eq!(ctx.items(), &["goal"]);
+        }
+    }
+
     #[derive(Debug)]
     struct CountedItem {
         tag: u8,

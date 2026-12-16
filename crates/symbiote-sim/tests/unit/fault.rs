@@ -47,6 +47,19 @@ mod percent {
             assert!(count > 0, "expected every bimodal bucket to be hit: {buckets:?}");
         }
     }
+
+    mod saturating_from_u8 {
+        use super::*;
+
+        #[test]
+        fn preserves_0_through_100_and_clamps_above_hundred() {
+            assert_eq!(Percent::saturating_from_u8(0), Percent::ZERO);
+            assert_eq!(Percent::saturating_from_u8(42), Percent::const_new::<42>());
+            assert_eq!(Percent::saturating_from_u8(100), Percent::HUNDRED);
+            assert_eq!(Percent::saturating_from_u8(101), Percent::HUNDRED);
+            assert_eq!(Percent::saturating_from_u8(u8::MAX), Percent::HUNDRED);
+        }
+    }
 }
 
 mod fault_profile {

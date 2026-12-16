@@ -10,6 +10,25 @@ use super::{
     ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
 
+mod capability_id {
+    use super::CapabilityId;
+
+    mod saturating_from_u16 {
+        use super::CapabilityId;
+
+        #[test]
+        fn clamps_zero_to_one_and_preserves_positive_values() {
+            assert_eq!(CapabilityId::saturating_from_u16(0), CapabilityId::const_new::<1>());
+            assert_eq!(CapabilityId::saturating_from_u16(1), CapabilityId::const_new::<1>());
+            assert_eq!(CapabilityId::saturating_from_u16(1000), CapabilityId::const_new::<1000>());
+            assert_eq!(
+                CapabilityId::saturating_from_u16(u16::MAX),
+                CapabilityId::const_new::<65_535>()
+            );
+        }
+    }
+}
+
 mod epoch_millis {
     use super::EpochMillis;
 

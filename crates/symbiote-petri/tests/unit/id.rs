@@ -173,6 +173,25 @@ mod exit_output_fanout {
             assert!(matches!(over, Some(Err(_))));
         }
     }
+
+    mod saturating_from_usize {
+        use super::*;
+
+        #[test]
+        fn clamps_zero_to_one_and_overflow_to_max() {
+            assert_eq!(ExitOutputFanout::saturating_from_usize(0), ExitOutputFanout::ONE);
+            assert_eq!(ExitOutputFanout::saturating_from_usize(1), ExitOutputFanout::ONE);
+            assert_eq!(
+                ExitOutputFanout::saturating_from_usize(40),
+                ExitOutputFanout::const_new::<40>()
+            );
+            assert_eq!(ExitOutputFanout::saturating_from_usize(64), ExitOutputFanout::MAX);
+            assert_eq!(ExitOutputFanout::saturating_from_usize(65), ExitOutputFanout::MAX);
+            assert_eq!(ExitOutputFanout::saturating_from_usize(255), ExitOutputFanout::MAX);
+            assert_eq!(ExitOutputFanout::saturating_from_usize(256), ExitOutputFanout::MAX);
+            assert_eq!(ExitOutputFanout::saturating_from_usize(usize::MAX), ExitOutputFanout::MAX);
+        }
+    }
 }
 
 #[cfg(feature = "serde")]

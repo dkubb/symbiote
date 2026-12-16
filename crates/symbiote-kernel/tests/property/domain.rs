@@ -8,6 +8,22 @@ use super::{
 
 const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
 
+mod capability_id {
+    use super::*;
+
+    mod saturating_from_u16 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn clamps_zero_to_one_and_preserves_positive_u16(raw in any::<u16>()) {
+                let cap = CapabilityId::saturating_from_u16(raw);
+                prop_assert_eq!(cap.as_u16(), raw.max(1));
+            }
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn u64_domain_ids_match_positive_i64_range(raw in any::<u64>()) {

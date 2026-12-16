@@ -655,6 +655,20 @@ verin::verus! {
         {
             *self.as_inner()
         }
+
+        /// Clamp `raw` into the valid positive capability domain `1..=65535`.
+        #[inline]
+        #[must_use]
+        pub const fn saturating_from_u16(raw: u16) -> (out: Self)
+            ensures
+                raw == 0 ==> out@ == 1,
+                raw >= 1 ==> out@ == raw,
+        {
+            match Self::try_new(raw) {
+                Ok(id) => id,
+                Err(_) => Self::const_new::<1>(),
+            }
+        }
     }
 
     impl LateNotificationCount {
