@@ -169,12 +169,11 @@ pub(super) fn parse_ps_group_has_only_zombies(stdout: &str, leader_pid: u32) -> 
     let mut saw_leader_zombie = false;
     let mut saw_any_row = false;
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
             continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let member_pid = parts.next()?.parse::<u32>().ok()?;
+        };
+        let member_pid = first.parse::<u32>().ok()?;
         let group_id = parts.next()?.parse::<u32>().ok()?;
         let stat = parts.next()?;
         if parts.next().is_some() || group_id != leader_pid {
@@ -195,12 +194,11 @@ pub(super) fn parse_ps_group_has_only_zombies(stdout: &str, leader_pid: u32) -> 
 pub(super) fn parse_ps_group_stop_state(stdout: &str, pgid: u32) -> Option<GroupProbeStatus> {
     let mut saw_any_row = false;
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
             continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let _member_pid = parts.next()?.parse::<u32>().ok()?;
+        };
+        let _member_pid = first.parse::<u32>().ok()?;
         let group_id = parts.next()?.parse::<u32>().ok()?;
         let stat = parts.next()?;
         if parts.next().is_some() || group_id != pgid {
@@ -457,13 +455,15 @@ pub(super) fn parse_proc_status_is_waitable_zombie(status: &str) -> Option<bool>
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn parse_ps_linux_is_waitable_zombie(stdout: &str) -> Option<bool> {
-    let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
-    let row = lines.next()?;
-    if lines.next().is_some() {
+    let mut rows = stdout.lines().filter_map(|line| {
+        let mut parts = line.split_whitespace();
+        let stat = parts.next()?;
+        Some((stat, parts))
+    });
+    let (stat, mut parts) = rows.next()?;
+    if rows.next().is_some() {
         return None;
     }
-    let mut parts = row.split_whitespace();
-    let stat = parts.next()?;
     let nlwp = parts.next()?.parse::<u32>().ok().filter(|&count| count > 0)?;
     if parts.next().is_some() {
         return None;

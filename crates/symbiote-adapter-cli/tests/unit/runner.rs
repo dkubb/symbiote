@@ -75,6 +75,16 @@ mod program_name {
         assert_eq!(encoded.as_deref().ok(), Some("\"agy\""));
         assert_eq!(serde_json::from_str::<ProgramName>("\"agy\"").ok(), Some(ProgramName::AGY));
         assert!(serde_json::from_str::<ProgramName>("\"bad\\nline\"").is_err());
+        assert!(serde_json::from_str::<ProgramName>("123").is_err());
+        assert_eq!(
+            ProgramName::AGY.partial_cmp(&ProgramName::CODEX),
+            Some(core::cmp::Ordering::Less)
+        );
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        core::hash::Hash::hash(&ProgramName::AGY, &mut h1);
+        let mut h2 = std::collections::hash_map::DefaultHasher::new();
+        core::hash::Hash::hash(&ProgramName::AGY, &mut h2);
+        assert_eq!(core::hash::Hasher::finish(&h1), core::hash::Hasher::finish(&h2));
         assert!(schemars::schema_for!(ProgramName).as_object().is_some());
     }
 }
@@ -90,6 +100,7 @@ mod working_dir {
         assert!(WorkingDir::try_new("   ".to_owned()).is_err());
         assert!(WorkingDir::try_new("/bad\npath".to_owned()).is_err());
         assert!(WorkingDir::try_new("a".repeat(4097)).is_err());
+        assert!(serde_json::from_str::<WorkingDir>("123").is_err());
         assert!(schemars::schema_for!(WorkingDir).as_object().is_some());
     }
 }
@@ -210,6 +221,10 @@ mod command_stdin {
                 assert_eq!(via_from_ref, from_ref);
                 assert_eq!(via_from_owned, from_ref);
             }
+            assert!(
+                serde_json::from_str::<super::super::super::ValidCommandStdin>("\"ok\"").is_ok()
+            );
+            assert!(serde_json::from_str::<super::super::super::ValidCommandStdin>("123").is_err());
         }
     }
 }
@@ -297,6 +312,7 @@ mod stdin_delivery_state {
                 Some(state)
             );
         }
+        assert!(serde_json::from_str::<StdinDeliveryState>("123").is_err());
         assert!(schemars::schema_for!(StdinDeliveryState).as_object().is_some());
     }
 }
@@ -422,6 +438,7 @@ mod containment_tier {
                     .resolve_escape_status(SessionEscapeStatus::EscapeDetected),
                 (ContainmentTier::ProcessGroupOnly, SessionEscapeStatus::EscapeDetected)
             );
+            assert!(serde_json::from_str::<ContainmentTier>("123").is_err());
         }
     }
 }
@@ -464,6 +481,7 @@ mod session_escape_status {
                     Some(status)
                 );
             }
+            assert!(serde_json::from_str::<SessionEscapeStatus>("123").is_err());
             assert!(schemars::schema_for!(SessionEscapeStatus).as_object().is_some());
         }
     }
@@ -530,6 +548,7 @@ mod termination_proof_basis {
                 Some(basis)
             );
         }
+        assert!(serde_json::from_str::<TerminationProofBasis>("123").is_err());
         assert!(schemars::schema_for!(TerminationProofBasis).as_object().is_some());
     }
 }
@@ -709,6 +728,10 @@ mod cli_timeout_secs {
         assert!(invalid.is_err());
         let too_large: Result<CliTimeoutSecs, _> = serde_json::from_str("3601");
         assert!(too_large.is_err());
+        assert_eq!(CliTimeoutSecs::from_str("10"), Ok(CliTimeoutSecs::const_new::<10>()));
+        assert!(CliTimeoutSecs::from_str("0").is_err());
+        assert!(CliTimeoutSecs::from_str("abc").is_err());
+        assert!(serde_json::from_str::<CliTimeoutSecs>("\"bad\"").is_err());
     }
 }
 
@@ -748,6 +771,7 @@ mod group_kill_outcome {
         assert!(GroupKillOutcome::Signaled.requires_direct_child_kill());
         assert!(GroupKillOutcome::NoSuchProcessGroup.requires_direct_child_kill());
         assert!(GroupKillOutcome::PermissionDenied.requires_zombie_probe());
+        assert!(serde_json::from_str::<GroupKillOutcome>("123").is_err());
     }
 }
 
@@ -769,6 +793,7 @@ mod group_probe_status {
         assert!(GroupProbeStatus::NoLiveMembers.confirms_no_live_members());
         assert!(!GroupProbeStatus::LiveMembersRemain.confirms_no_live_members());
         assert!(GroupProbeStatus::RestrictedVisibility.requires_post_reap_absence_probe());
+        assert!(serde_json::from_str::<GroupProbeStatus>("123").is_err());
     }
 }
 
@@ -832,6 +857,92 @@ mod child_output_stream {
 
         let reader = ChildOutputStream::from_reader(std::io::Cursor::new(b"cursor".to_vec()));
         assert!(reader.is_ok());
+    }
+
+    #[test]
+    fn covers_bounded_stream_reader_and_stdin_slot_error_branches() {
+        use std::collections::VecDeque;
+        use std::io;
+        use std::sync::mpsc;
+
+        use super::super::{StreamChunk, StreamSlot, StreamSlots, read_bounded_stream_chunks};
+
+        struct ScriptedRead {
+            steps: VecDeque<io::Result<Vec<u8>>>,
+        }
+
+        impl io::Read for ScriptedRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(data)) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let (tx1, rx1) = mpsc::channel::<StreamChunk>();
+        read_bounded_stream_chunks(
+            ScriptedRead {
+                steps: VecDeque::from([
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "retry")),
+                    Ok(b"hi".to_vec()),
+                ]),
+            },
+            16,
+            &tx1,
+        );
+        assert!(matches!(rx1.try_recv(), Ok(StreamChunk::Data(ref b)) if b == b"hi"));
+        assert!(matches!(rx1.try_recv(), Ok(StreamChunk::Eof)));
+
+        let (tx2, rx2) = mpsc::channel::<StreamChunk>();
+        read_bounded_stream_chunks(
+            ScriptedRead { steps: VecDeque::from([Ok(b"12345".to_vec())]) },
+            4,
+            &tx2,
+        );
+        assert!(
+            matches!(rx2.try_recv(), Ok(StreamChunk::Err(ref e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
+
+        let (tx3, rx3) = mpsc::channel::<StreamChunk>();
+        drop(rx3);
+        read_bounded_stream_chunks(
+            ScriptedRead { steps: VecDeque::from([Ok(b"drop".to_vec())]) },
+            16,
+            &tx3,
+        );
+
+        let (tx4, rx4) = mpsc::channel::<StreamChunk>();
+        read_bounded_stream_chunks(
+            ScriptedRead { steps: VecDeque::from([Err(io::Error::other("read-fail"))]) },
+            16,
+            &tx4,
+        );
+        assert!(matches!(rx4.try_recv(), Ok(StreamChunk::Err(_))));
+
+        let mut slots_bp = StreamSlots {
+            stdin: Some(StreamSlot::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "bp")))),
+            stdout: None,
+            stderr: None,
+        };
+        assert!(matches!(slots_bp.poll_all(), Ok(status) if status.all_ready()));
+
+        let (stx, srx) = mpsc::sync_channel::<io::Result<()>>(1);
+        drop(stx.send(Err(io::Error::other("write-fail"))));
+        let mut slots_err =
+            StreamSlots { stdin: Some(StreamSlot::Pending(srx)), stdout: None, stderr: None };
+        assert!(matches!(slots_err.poll_all(), Err(ProcessError::IoFailed(_))));
+
+        let (dtx, drx) = mpsc::sync_channel::<io::Result<()>>(1);
+        drop(dtx);
+        let mut slots_disc =
+            StreamSlots { stdin: Some(StreamSlot::Pending(drx)), stdout: None, stderr: None };
+        assert!(matches!(slots_disc.poll_all(), Err(ProcessError::IoFailed(_))));
     }
 }
 
@@ -959,6 +1070,109 @@ mod os_process_control {
         let full_default = FullTierDefaultChild;
         assert_eq!(full_default.containment_tier(), ContainmentTier::FullContainment);
         assert_eq!(full_default.session_escape_status(), SessionEscapeStatus::Contained);
+        assert_eq!(
+            ToggleTierChild { full: true }.session_escape_status(),
+            SessionEscapeStatus::Contained
+        );
+        assert_eq!(
+            ToggleTierChild { full: false }.session_escape_status(),
+            SessionEscapeStatus::UnverifiedProcessGroupOnly
+        );
+    }
+
+    struct ToggleTierChild {
+        full: bool,
+    }
+
+    impl ManagedChildPort for ToggleTierChild {
+        fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+            Ok(LeaderPollStatus::Running)
+        }
+        fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+            Ok(None)
+        }
+        fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+            Ok(GroupKillOutcome::Signaled)
+        }
+        fn kill_direct_child(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn containment_tier(&self) -> ContainmentTier {
+            if self.full {
+                ContainmentTier::FullContainment
+            } else {
+                ContainmentTier::ProcessGroupOnly
+            }
+        }
+    }
+
+    #[test]
+    fn covers_process_group_parsers_and_safe_unix_error_paths() {
+        #[cfg(target_os = "macos")]
+        use super::super::process_group_has_only_zombies;
+        #[cfg(unix)]
+        use super::super::{
+            kill_process_group, probe_leader_is_zombie, probe_process_group_stopped,
+            process_group_is_absent_via_kill_zero,
+        };
+        use super::super::{
+            parse_ps_group_has_only_zombies, parse_ps_group_stop_state, parse_ps_leader_is_zombie,
+            parse_ps_linux_is_waitable_zombie,
+        };
+
+        assert_eq!(parse_ps_group_has_only_zombies("\n  \n10 10 Z\n", 10), Some(true));
+        assert_eq!(parse_ps_group_has_only_zombies("abc 10 Z\n", 10), None);
+        assert_eq!(parse_ps_group_has_only_zombies("10\n", 10), None);
+        assert_eq!(parse_ps_group_has_only_zombies("10 abc Z\n", 10), None);
+        assert_eq!(parse_ps_group_has_only_zombies("10 10\n", 10), None);
+        assert_eq!(parse_ps_group_has_only_zombies("10 10 Z extra\n", 10), None);
+
+        assert_eq!(
+            parse_ps_group_stop_state("\n  \n10 10 Z\n", 10),
+            Some(GroupProbeStatus::NoLiveMembers)
+        );
+        assert_eq!(parse_ps_group_stop_state("abc 10 Z\n", 10), None);
+        assert_eq!(parse_ps_group_stop_state("10\n", 10), None);
+        assert_eq!(parse_ps_group_stop_state("10 abc Z\n", 10), None);
+        assert_eq!(parse_ps_group_stop_state("10 10\n", 10), None);
+        assert_eq!(parse_ps_group_stop_state("10 10 Z extra\n", 10), None);
+
+        assert_eq!(parse_ps_leader_is_zombie("Z\nS\n"), None);
+        assert_eq!(parse_ps_linux_is_waitable_zombie("\n  \nZ 1\n"), Some(true));
+        assert_eq!(parse_ps_linux_is_waitable_zombie("Z 1\nS 1\n"), None);
+        assert_eq!(parse_ps_linux_is_waitable_zombie("Z 1 extra\n"), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            use std::process::{Command, Stdio};
+
+            assert!(kill_process_group(u32::MAX).is_err());
+            assert!(process_group_is_absent_via_kill_zero(u32::MAX).is_err());
+            assert!(probe_process_group_stopped(u32::MAX).is_err());
+            assert!(probe_leader_is_zombie(999_999).is_err());
+            assert_eq!(
+                probe_process_group_stopped(999_999).ok(),
+                Some(GroupProbeStatus::NoLiveMembers)
+            );
+            #[cfg(target_os = "macos")]
+            assert_eq!(process_group_has_only_zombies(999_999).ok(), Some(false));
+
+            let spawned = Command::new("/bin/sleep")
+                .arg("5")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn();
+            assert!(spawned.is_ok());
+            if let Ok(mut child) = spawned {
+                let pgid = child.id();
+                assert_eq!(process_group_is_absent_via_kill_zero(pgid).ok(), Some(false));
+                drop(child.kill());
+                drop(child.wait());
+            }
+        }
     }
 }
 
@@ -2918,7 +3132,12 @@ mod std_process_runner {
             .with_group_checks(vec![Ok(GroupProbeStatus::RestrictedVisibility)])
             .with_reaped_group_absent_checks(vec![Ok(true)]);
             let mut poll_ok_managed = managed_for_test(poll_ok_child);
-            if let Some(ActiveChild::Running(child)) = poll_ok_managed.lifecycle.take_active() {
+            if let super::super::super::ManagedLifecycle::Active(ActiveChild::Running(child)) =
+                core::mem::replace(
+                    &mut poll_ok_managed.lifecycle,
+                    super::super::super::ManagedLifecycle::OrphanAdopted,
+                )
+            {
                 poll_ok_managed.lifecycle = super::super::super::ManagedLifecycle::Active(
                     ActiveChild::RunningAfterGroupKill(child),
                 );
@@ -2982,7 +3201,12 @@ mod std_process_runner {
             .with_group_checks(vec![Ok(GroupProbeStatus::RestrictedVisibility)])
             .with_reaped_group_absent_checks(vec![Err(io::Error::other("eperm")), Ok(true)]);
             let mut poll_eperm_managed = managed_for_test(poll_eperm_child);
-            if let Some(ActiveChild::Running(child)) = poll_eperm_managed.lifecycle.take_active() {
+            if let super::super::super::ManagedLifecycle::Active(ActiveChild::Running(child)) =
+                core::mem::replace(
+                    &mut poll_eperm_managed.lifecycle,
+                    super::super::super::ManagedLifecycle::OrphanAdopted,
+                )
+            {
                 poll_eperm_managed.lifecycle = super::super::super::ManagedLifecycle::Active(
                     ActiveChild::RunningAfterGroupKill(child),
                 );
@@ -4345,6 +4569,1056 @@ mod std_process_runner {
             assert!(!managed_drop.is_active());
             assert_eq!(managed_drop.poll_stop_status(), ProcessStopStatus::Inconclusive);
         }
+
+        struct MatrixChildState {
+            clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+            leader_polls: std::collections::VecDeque<(
+                u64,
+                std::io::Result<super::super::super::LeaderPollStatus>,
+            )>,
+            on_leader_poll: std::collections::VecDeque<Option<Box<dyn FnOnce() + Send>>>,
+            wait_exits: std::collections::VecDeque<(u64, std::io::Result<Option<ProcessExit>>)>,
+            group_kills: std::collections::VecDeque<std::io::Result<GroupKillOutcome>>,
+            direct_kills: std::collections::VecDeque<std::io::Result<()>>,
+            group_probes: std::collections::VecDeque<std::io::Result<GroupProbeStatus>>,
+            absent_probes: std::collections::VecDeque<std::io::Result<bool>>,
+            finalize_results: std::collections::VecDeque<std::io::Result<()>>,
+            adopt_on_drop: bool,
+        }
+
+        impl MatrixChildState {
+            fn new(clock: std::sync::Arc<symbiote_runtime::ManualClock>) -> Self {
+                Self {
+                    clock,
+                    leader_polls: std::collections::VecDeque::new(),
+                    on_leader_poll: std::collections::VecDeque::new(),
+                    wait_exits: std::collections::VecDeque::new(),
+                    group_kills: std::collections::VecDeque::new(),
+                    direct_kills: std::collections::VecDeque::new(),
+                    group_probes: std::collections::VecDeque::new(),
+                    absent_probes: std::collections::VecDeque::new(),
+                    finalize_results: std::collections::VecDeque::new(),
+                    adopt_on_drop: false,
+                }
+            }
+        }
+
+        struct MatrixManagedChild(std::sync::Arc<std::sync::Mutex<MatrixChildState>>);
+
+        impl ManagedChildPort for MatrixManagedChild {
+            fn poll_leader_state(
+                &mut self,
+            ) -> std::io::Result<super::super::super::LeaderPollStatus> {
+                let (hook, step) = self.0.lock().map_or((None, None), |mut s| {
+                    let hook = s.on_leader_poll.pop_front().flatten();
+                    let next = s.leader_polls.pop_front().map(|(adv, res)| {
+                        if adv > 0 {
+                            let _ = s.clock.advance_millis(adv);
+                        }
+                        res
+                    });
+                    (hook, next)
+                });
+                if let Some(run_hook) = hook {
+                    run_hook();
+                }
+                step.unwrap_or(Ok(super::super::super::LeaderPollStatus::Running))
+            }
+
+            fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                let step = self.0.lock().ok().and_then(|mut s| {
+                    let next = s.wait_exits.pop_front();
+                    next.map(|(adv, res)| {
+                        if adv > 0 {
+                            let _ = s.clock.advance_millis(adv);
+                        }
+                        res
+                    })
+                });
+                step.unwrap_or(Ok(Some(ProcessExit::SUCCESS)))
+            }
+
+            fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                let step = self.0.lock().ok().and_then(|mut s| s.group_kills.pop_front());
+                step.unwrap_or(Ok(GroupKillOutcome::Signaled))
+            }
+
+            fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                let step = self.0.lock().ok().and_then(|mut s| s.direct_kills.pop_front());
+                step.unwrap_or(Ok(()))
+            }
+
+            fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+                let step = self.0.lock().ok().and_then(|mut s| s.group_probes.pop_front());
+                step.unwrap_or(Ok(GroupProbeStatus::NoLiveMembers))
+            }
+
+            fn probe_reaped_group_absent(&mut self) -> std::io::Result<bool> {
+                let step = self.0.lock().ok().and_then(|mut s| s.absent_probes.pop_front());
+                step.unwrap_or(Ok(true))
+            }
+
+            fn adopt_orphan_on_drop(&self) -> bool {
+                self.0.lock().is_ok_and(|s| s.adopt_on_drop)
+            }
+
+            fn finalize_containment(&mut self) -> std::io::Result<()> {
+                let step = self.0.lock().ok().and_then(|mut s| s.finalize_results.pop_front());
+                step.unwrap_or(Ok(()))
+            }
+        }
+
+        struct MatrixSpawnStep {
+            child: std::io::Result<MatrixManagedChild>,
+            stdin: std::io::Result<Option<ChildStdinStream>>,
+            stdout: std::io::Result<Option<ChildOutputStream>>,
+            stderr: std::io::Result<Option<ChildOutputStream>>,
+        }
+
+        struct MatrixProcessControl {
+            steps: std::collections::VecDeque<MatrixSpawnStep>,
+            current: Option<MatrixSpawnStep>,
+        }
+
+        impl ProcessControlPort for MatrixProcessControl {
+            type Child = MatrixManagedChild;
+
+            fn spawn_child(
+                &mut self,
+                _spec: &CommandSpec,
+                _env_policy: &ChildEnvPolicy,
+            ) -> std::io::Result<Self::Child> {
+                self.current = self.steps.pop_front();
+                match self.current.as_mut() {
+                    Some(step) => {
+                        core::mem::replace(&mut step.child, Err(std::io::Error::other("consumed")))
+                    }
+                    None => Err(std::io::Error::other("no scripted spawn")),
+                }
+            }
+
+            fn start_stdin(
+                &mut self,
+                _child: &mut Self::Child,
+                _stdin: &CommandStdin,
+            ) -> std::io::Result<Option<ChildStdinStream>> {
+                match self.current.as_mut() {
+                    Some(step) => core::mem::replace(&mut step.stdin, Ok(None)),
+                    None => Ok(None),
+                }
+            }
+
+            fn start_stdout(
+                &mut self,
+                _child: &mut Self::Child,
+            ) -> std::io::Result<Option<ChildOutputStream>> {
+                match self.current.as_mut() {
+                    Some(step) => core::mem::replace(&mut step.stdout, Ok(None)),
+                    None => Ok(None),
+                }
+            }
+
+            fn start_stderr(
+                &mut self,
+                _child: &mut Self::Child,
+            ) -> std::io::Result<Option<ChildOutputStream>> {
+                match self.current.take() {
+                    Some(step) => step.stderr,
+                    None => Ok(None),
+                }
+            }
+        }
+
+        fn make_managed(
+            child: MatrixManagedChild,
+            streams: super::super::super::StreamSlots,
+            clock: std::sync::Arc<symbiote_runtime::ManualClock>,
+            deadline_ms: u64,
+        ) -> super::super::super::ManagedProcess<
+            MatrixManagedChild,
+            std::sync::Arc<symbiote_runtime::ManualClock>,
+        > {
+            use symbiote_runtime::ClockPort as _;
+
+            let now = clock.now();
+            super::super::super::ManagedProcess {
+                lifecycle: super::super::super::ManagedLifecycle::Active(
+                    super::super::super::ActiveChild::Running(child),
+                ),
+                streams,
+                clock,
+                deadline: now.saturating_add_millis(deadline_ms),
+                timeout: CliTimeoutSecs::const_new::<2>(),
+                post_exit_grace_ms: 100,
+                leader_probe_interval_ms: 25,
+                last_leader_probe: None,
+            }
+        }
+
+        fn push_ok_matrix_child(
+            runner: &mut StdProcessRunner<
+                std::sync::Arc<symbiote_runtime::ManualClock>,
+                MatrixProcessControl,
+            >,
+            clock: &std::sync::Arc<symbiote_runtime::ManualClock>,
+        ) {
+            let mut st = MatrixChildState::new(std::sync::Arc::clone(clock));
+            st.leader_polls
+                .push_back((0, Ok(super::super::super::LeaderPollStatus::ExitedUnreaped)));
+            runner.control_mut().steps.push_back(MatrixSpawnStep {
+                child: Ok(MatrixManagedChild(std::sync::Arc::new(std::sync::Mutex::new(st)))),
+                stdin: Ok(Some(ChildStdinStream::ready(Ok(())))),
+                stdout: Ok(Some(ChildOutputStream::ready(b"ok".to_vec()))),
+                stderr: Ok(Some(ChildOutputStream::ready(Vec::new()))),
+            });
+        }
+
+        #[test]
+        fn covers_std_runner_run_and_spawn_env_policy_matrix() {
+            use std::collections::VecDeque;
+            use std::sync::atomic::AtomicBool;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{LeaderPollStatus, ProcessFailure};
+
+            let checked = sample_spec("matrix-cli", &[], "hi").map(|spec| {
+                let clock = Arc::new(ManualClock::new());
+                let control = MatrixProcessControl { steps: VecDeque::new(), current: None };
+                let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(&clock),
+                    control,
+                    CliTimeoutSecs::const_new::<5>(),
+                );
+                assert_eq!(
+                    ProcessSpawner::max_timeout(&runner),
+                    Some(CliTimeoutSecs::const_new::<5>())
+                );
+
+                push_ok_matrix_child(&mut runner, &clock);
+                assert!(runner.run(&spec).is_ok());
+                push_ok_matrix_child(&mut runner, &clock);
+                assert!(matches!(
+                    runner.run_cancellable(&spec, &AtomicBool::new(false)),
+                    Ok(Some(_))
+                ));
+                push_ok_matrix_child(&mut runner, &clock);
+                assert!(matches!(
+                    runner.run_cancellable_with_timeout(
+                        &spec,
+                        CliTimeoutSecs::const_new::<2>(),
+                        &AtomicBool::new(false),
+                    ),
+                    Ok(Some(_))
+                ));
+                push_ok_matrix_child(&mut runner, &clock);
+                assert!(matches!(
+                    runner.run_cancellable_with_timeout(
+                        &spec,
+                        CliTimeoutSecs::const_new::<10>(),
+                        &AtomicBool::new(false),
+                    ),
+                    Ok(Some(_))
+                ));
+
+                assert!(matches!(
+                    runner.run_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::minimal(),
+                        None,
+                        Some(0),
+                        None,
+                    ),
+                    Err(ProcessFailure::Terminal(ProcessError::TimedOut { .. }))
+                ));
+                assert!(matches!(
+                    runner.run_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::minimal(),
+                        None,
+                        None,
+                        Some(&AtomicBool::new(true)),
+                    ),
+                    Ok(None)
+                ));
+                assert!(matches!(
+                    runner.run_with_env_policy(&spec, &ChildEnvPolicy::minimal(), None, None, None),
+                    Err(ProcessFailure::Terminal(ProcessError::SpawnFailed { .. }))
+                ));
+
+                let mut st_late_confirm = MatrixChildState::new(Arc::clone(&clock));
+                st_late_confirm.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+                st_late_confirm.wait_exits.push_back((6_000, Ok(Some(ProcessExit::SUCCESS))));
+                runner.control_mut().steps.push_back(MatrixSpawnStep {
+                    child: Ok(MatrixManagedChild(Arc::new(Mutex::new(st_late_confirm)))),
+                    stdin: Ok(None),
+                    stdout: Ok(None),
+                    stderr: Ok(None),
+                });
+                assert!(matches!(
+                    runner.run_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::minimal(),
+                        None,
+                        Some(500),
+                        None,
+                    ),
+                    Err(ProcessFailure::Terminal(ProcessError::TimedOut { .. }))
+                ));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn covers_std_runner_init_errors() {
+            use std::collections::VecDeque;
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{LeaderPollStatus, ProcessFailure};
+
+            let checked = sample_spec("matrix-cli-init", &[], "hi").map(|spec| {
+                let clock = Arc::new(ManualClock::new());
+                let control = MatrixProcessControl { steps: VecDeque::new(), current: None };
+                let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(&clock),
+                    control,
+                    CliTimeoutSecs::const_new::<5>(),
+                );
+
+                assert!(matches!(
+                    runner.spawn_with_env_policy(&spec, &ChildEnvPolicy::minimal(), None, Some(0)),
+                    Err(ProcessFailure::Terminal(ProcessError::TimedOut { .. }))
+                ));
+                assert!(matches!(
+                    runner.spawn_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::minimal(),
+                        None,
+                        Some(500),
+                    ),
+                    Err(ProcessFailure::Terminal(ProcessError::SpawnFailed { .. }))
+                ));
+
+                let st_stdin = MatrixChildState::new(Arc::clone(&clock));
+                runner.control_mut().steps.push_back(MatrixSpawnStep {
+                    child: Ok(MatrixManagedChild(Arc::new(Mutex::new(st_stdin)))),
+                    stdin: Err(io::Error::other("stdin-init-fail")),
+                    stdout: Ok(None),
+                    stderr: Ok(None),
+                });
+                assert!(matches!(
+                    runner.spawn_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::minimal(),
+                        None,
+                        Some(500),
+                    ),
+                    Err(ProcessFailure::Terminal(ProcessError::IoFailed(_)))
+                ));
+
+                let mut st_stdout = MatrixChildState::new(Arc::clone(&clock));
+                for _ in 0..40 {
+                    st_stdout.group_kills.push_back(Err(io::Error::other("eperm")));
+                    st_stdout.leader_polls.push_back((0, Ok(LeaderPollStatus::Running)));
+                }
+                runner.control_mut().steps.push_back(MatrixSpawnStep {
+                    child: Ok(MatrixManagedChild(Arc::new(Mutex::new(st_stdout)))),
+                    stdin: Ok(None),
+                    stdout: Err(io::Error::other("stdout-init-fail")),
+                    stderr: Ok(None),
+                });
+                assert!(matches!(
+                    runner.spawn_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::minimal(),
+                        None,
+                        Some(500),
+                    ),
+                    Err(ProcessFailure::Unconfirmed { stop_handle: Some(_), .. })
+                ));
+
+                let st_stderr = MatrixChildState::new(Arc::clone(&clock));
+                runner.control_mut().steps.push_back(MatrixSpawnStep {
+                    child: Ok(MatrixManagedChild(Arc::new(Mutex::new(st_stderr)))),
+                    stdin: Ok(None),
+                    stdout: Ok(None),
+                    stderr: Err(io::Error::other("stderr-init-fail")),
+                });
+                assert!(matches!(
+                    runner.spawn_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::minimal(),
+                        None,
+                        Some(500),
+                    ),
+                    Err(ProcessFailure::Terminal(ProcessError::IoFailed(_)))
+                ));
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn covers_std_runner_active_failure_and_drop_adoption() {
+            use std::collections::VecDeque;
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::{ManualClock, MonotonicInstant, SystemClock};
+
+            use super::super::super::{
+                ActiveChild, LeaderPollStatus, ManagedLifecycle, ManagedProcess,
+                OrphanStopHandle as _, ProcessFailure, StreamSlots,
+            };
+
+            let checked = sample_spec("matrix-cli-drop", &[], "hi").map(|spec| {
+                let clock = Arc::new(ManualClock::new());
+                let control = MatrixProcessControl { steps: VecDeque::new(), current: None };
+                let mut runner = StdProcessRunner::with_clock_control_and_timeout(
+                    Arc::clone(&clock),
+                    control,
+                    CliTimeoutSecs::const_new::<5>(),
+                );
+
+                let mut st_unconf = MatrixChildState::new(Arc::clone(&clock));
+                for _ in 0..40 {
+                    st_unconf.group_kills.push_back(Err(io::Error::other("eperm")));
+                    st_unconf.leader_polls.push_back((0, Ok(LeaderPollStatus::Running)));
+                }
+                runner.control_mut().steps.push_back(MatrixSpawnStep {
+                    child: Ok(MatrixManagedChild(Arc::new(Mutex::new(st_unconf)))),
+                    stdin: Ok(None),
+                    stdout: Ok(Some(ChildOutputStream::ready_error("broken-pipe"))),
+                    stderr: Ok(None),
+                });
+                assert!(matches!(
+                    runner.run_with_env_policy(
+                        &spec,
+                        &ChildEnvPolicy::minimal(),
+                        None,
+                        Some(500),
+                        None,
+                    ),
+                    Err(ProcessFailure::Unconfirmed { stop_handle: Some(_), .. })
+                ));
+
+                push_ok_matrix_child(&mut runner, &clock);
+                if let Ok(mut h) = runner.spawn(&spec) {
+                    assert!(matches!(h.try_wait(), Ok(Some(_))));
+                    drop(h);
+                }
+                let st_drop_ok = MatrixChildState::new(Arc::clone(&clock));
+                runner.control_mut().steps.push_back(MatrixSpawnStep {
+                    child: Ok(MatrixManagedChild(Arc::new(Mutex::new(st_drop_ok)))),
+                    stdin: Ok(None),
+                    stdout: Ok(None),
+                    stderr: Ok(None),
+                });
+                if let Ok(h) = runner.spawn(&spec) {
+                    drop(h);
+                }
+                let mut st_adopt = MatrixChildState::new(Arc::clone(&clock));
+                st_adopt.adopt_on_drop = true;
+                st_adopt.group_kills.push_back(Err(io::Error::other("eperm-once")));
+                st_adopt.group_kills.push_back(Err(io::Error::other("eperm-twice")));
+                st_adopt
+                    .leader_polls
+                    .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+                runner.control_mut().steps.push_back(MatrixSpawnStep {
+                    child: Ok(MatrixManagedChild(Arc::new(Mutex::new(st_adopt)))),
+                    stdin: Ok(None),
+                    stdout: Ok(None),
+                    stderr: Ok(None),
+                });
+                if let Ok(h) = runner.spawn(&spec) {
+                    drop(h);
+                }
+                let mut sys_managed = ManagedProcess {
+                    lifecycle: ManagedLifecycle::Active(ActiveChild::Running(MatrixManagedChild(
+                        Arc::new(Mutex::new(MatrixChildState::new(Arc::clone(&clock)))),
+                    ))),
+                    streams: StreamSlots::empty(),
+                    clock: SystemClock::new(),
+                    deadline: MonotonicInstant::ZERO,
+                    timeout: CliTimeoutSecs::const_new::<1>(),
+                    post_exit_grace_ms: 100,
+                    leader_probe_interval_ms: 25,
+                    last_leader_probe: None,
+                };
+                assert!(sys_managed.try_confirm_stopped());
+            });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn covers_managed_try_wait_stream_leader_and_post_exit_paths() {
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{LeaderPollStatus, StreamSlots};
+
+            let clock = Arc::new(ManualClock::new());
+            let st_expired = Arc::new(Mutex::new(MatrixChildState::new(Arc::clone(&clock))));
+            let mut m_expired = make_managed(
+                MatrixManagedChild(st_expired),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                10,
+            );
+            let _ = clock.advance_millis(20);
+            assert!(matches!(m_expired.try_wait(), Err(ProcessError::TimedOut { .. })));
+            assert!(matches!(m_expired.try_wait(), Err(ProcessError::IoFailed(_))));
+            assert_eq!(m_expired.kill(), Ok(()));
+
+            let mut m_stream_ok = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(MatrixChildState::new(Arc::clone(&clock))))),
+                StreamSlots {
+                    stdin: None,
+                    stdout: Some(ChildOutputStream::ready_error("entry-err").into_slot()),
+                    stderr: None,
+                },
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_stream_ok.try_wait(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_stream_err = MatrixChildState::new(Arc::clone(&clock));
+            st_stream_err.group_kills.push_back(Err(io::Error::other("abort-fail")));
+            let mut m_stream_err = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_stream_err))),
+                StreamSlots {
+                    stdin: None,
+                    stdout: Some(ChildOutputStream::ready_error("entry-err-2").into_slot()),
+                    stderr: None,
+                },
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_stream_err.try_wait(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_poll_err = MatrixChildState::new(Arc::clone(&clock));
+            st_poll_err.leader_polls.push_back((0, Err(io::Error::other("ps-fail"))));
+            let mut m_poll_err = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_poll_err))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_poll_err.try_wait(), Err(ProcessError::IoFailed(_))));
+
+            let (_tx_run, out_run) = ChildOutputStream::paired();
+            let mut st_run = MatrixChildState::new(Arc::clone(&clock));
+            st_run.leader_polls.push_back((0, Ok(LeaderPollStatus::Running)));
+            st_run.leader_polls.push_back((500, Ok(LeaderPollStatus::Running)));
+            let mut m_run = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_run))),
+                StreamSlots { stdin: None, stdout: Some(out_run.into_slot()), stderr: None },
+                Arc::clone(&clock),
+                400,
+            );
+            assert_eq!(m_run.try_wait(), Ok(None));
+            assert_eq!(m_run.try_wait(), Ok(None));
+            let _ = clock.advance_millis(30);
+            assert!(matches!(m_run.try_wait(), Err(ProcessError::TimedOut { .. })));
+
+            let (tx_ragk, out_ragk) = ChildOutputStream::paired();
+            let mut st_ragk = MatrixChildState::new(Arc::clone(&clock));
+            st_ragk.group_kills.push_back(Ok(GroupKillOutcome::Signaled));
+            st_ragk.group_probes.push_back(Err(io::Error::other("probe-fail-1")));
+            st_ragk.group_kills.push_back(Ok(GroupKillOutcome::Signaled));
+            st_ragk.group_probes.push_back(Err(io::Error::other("probe-fail-2")));
+            st_ragk.leader_polls.push_back((500, Ok(LeaderPollStatus::ExitedUnreaped)));
+            let mut m_ragk = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_ragk))),
+                StreamSlots { stdin: None, stdout: Some(out_ragk.into_slot()), stderr: None },
+                Arc::clone(&clock),
+                400,
+            );
+            assert!(m_ragk.kill().is_err());
+            assert!(m_ragk.kill().is_err());
+            tx_ragk.finish();
+            assert!(matches!(m_ragk.try_wait(), Err(ProcessError::TimedOut { .. })));
+        }
+
+        #[test]
+        fn covers_managed_post_exit_repoll_and_draining() {
+            use std::io;
+            use std::sync::{Arc, Mutex, mpsc};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{LeaderPollStatus, StreamSlots};
+
+            let clock = Arc::new(ManualClock::new());
+            let (tx_ok, out_ok) = ChildOutputStream::paired();
+            let mut st_ok = MatrixChildState::new(Arc::clone(&clock));
+            st_ok.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_ok.on_leader_poll.push_back(Some(Box::new(move || tx_ok.finish())));
+            let mut m_ok = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_ok))),
+                StreamSlots { stdin: None, stdout: Some(out_ok.into_slot()), stderr: None },
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_ok.try_wait(), Ok(Some(_))));
+
+            let (tx_fail, out_fail) = ChildOutputStream::paired();
+            let mut st_fail = MatrixChildState::new(Arc::clone(&clock));
+            st_fail.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_fail.on_leader_poll.push_back(Some(Box::new(move || {
+                tx_fail.fail(io::Error::other("post-exit-fail"));
+            })));
+            let mut m_fail = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_fail))),
+                StreamSlots { stdin: None, stdout: Some(out_fail.into_slot()), stderr: None },
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_fail.try_wait(), Err(ProcessError::IoFailed(_))));
+
+            let (tx_abort, out_abort) = ChildOutputStream::paired();
+            let mut st_abort = MatrixChildState::new(Arc::clone(&clock));
+            st_abort.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_abort.on_leader_poll.push_back(Some(Box::new(move || {
+                tx_abort.fail(io::Error::other("post-exit-fail-2"));
+            })));
+            st_abort.group_kills.push_back(Err(io::Error::other("abort-err-post-exit")));
+            let mut m_abort = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_abort))),
+                StreamSlots { stdin: None, stdout: Some(out_abort.into_slot()), stderr: None },
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_abort.try_wait(), Err(ProcessError::IoFailed(_))));
+
+            let (_tx_dr, out_dr) = ChildOutputStream::paired();
+            let mut st_dr = MatrixChildState::new(Arc::clone(&clock));
+            st_dr.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_dr.group_kills.push_back(Err(io::Error::other("kill-while-draining")));
+            st_dr.group_kills.push_back(Err(io::Error::other("reap-err-in-try-wait")));
+            let mut m_dr = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_dr))),
+                StreamSlots { stdin: None, stdout: Some(out_dr.into_slot()), stderr: None },
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_dr.try_wait(), Ok(None));
+            assert_eq!(m_dr.try_wait(), Ok(None));
+            assert!(m_dr.kill().is_err());
+            let _ = clock.advance_millis(150);
+            assert!(matches!(m_dr.try_wait(), Err(ProcessError::IoFailed(_))));
+
+            let (_stdin_tx, stdin_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+            let mut st_stdin_pend = MatrixChildState::new(Arc::clone(&clock));
+            st_stdin_pend.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            let mut m_stdin_pend = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_stdin_pend))),
+                StreamSlots {
+                    stdin: Some(ChildStdinStream::pending(stdin_rx).into_slot()),
+                    stdout: None,
+                    stderr: None,
+                },
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_stdin_pend.try_wait(), Ok(None));
+            let _ = clock.advance_millis(150);
+            assert!(matches!(m_stdin_pend.try_wait(), Err(ProcessError::IoFailed(_))));
+        }
+
+        #[test]
+        fn covers_managed_reaped_finalization_and_late_reap() {
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{LeaderPollStatus, StreamSlots};
+
+            let clock = Arc::new(ManualClock::new());
+            let mut st_reaped_ok = MatrixChildState::new(Arc::clone(&clock));
+            st_reaped_ok
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            let mut m_reaped_ok = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_reaped_ok))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_reaped_ok.try_wait(), Ok(Some(_))));
+
+            let mut st_reaped_err = MatrixChildState::new(Arc::clone(&clock));
+            st_reaped_err
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            st_reaped_err.finalize_results.push_back(Err(io::Error::other("rmdir-ebusy")));
+            st_reaped_err.finalize_results.push_back(Err(io::Error::other("rmdir-ebusy-2")));
+            let mut m_reaped_err = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_reaped_err))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_reaped_err.try_wait(), Err(ProcessError::IoFailed(_))));
+            assert!(matches!(m_reaped_err.kill(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_late_reap = MatrixChildState::new(Arc::clone(&clock));
+            st_late_reap.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_late_reap.wait_exits.push_back((600, Ok(Some(ProcessExit::SUCCESS))));
+            let mut m_late_reap = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_late_reap))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_late_reap.try_wait(), Err(ProcessError::TimedOut { .. })));
+        }
+
+        #[test]
+        fn covers_managed_reap_after_group_kill_matrix() {
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::StreamSlots;
+
+            let clock = Arc::new(ManualClock::new());
+            let mut st_rv_fin = MatrixChildState::new(Arc::clone(&clock));
+            st_rv_fin.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_rv_fin.wait_exits.push_back((0, Ok(Some(ProcessExit::SUCCESS))));
+            st_rv_fin.absent_probes.push_back(Ok(true));
+            st_rv_fin.finalize_results.push_back(Err(io::Error::other("fin-fail")));
+            let mut m_rv_fin = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_rv_fin))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_rv_fin.kill(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_nl_fin = MatrixChildState::new(Arc::clone(&clock));
+            st_nl_fin.group_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+            st_nl_fin.wait_exits.push_back((0, Ok(Some(ProcessExit::SUCCESS))));
+            st_nl_fin.finalize_results.push_back(Err(io::Error::other("fin-nl-fail")));
+            let mut m_nl_fin = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_nl_fin))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_nl_fin.kill(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_wait_err = MatrixChildState::new(Arc::clone(&clock));
+            st_wait_err.group_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+            st_wait_err.wait_exits.push_back((0, Err(io::Error::other("wait-fail"))));
+            let mut m_wait_err = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_wait_err))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_wait_err.kill(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_reap_window = MatrixChildState::new(Arc::clone(&clock));
+            st_reap_window.group_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+            for _ in 0..55 {
+                st_reap_window.wait_exits.push_back((0, Ok(None)));
+            }
+            let mut m_reap_window = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_reap_window))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_reap_window.kill(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_live_exh = MatrixChildState::new(Arc::clone(&clock));
+            for _ in 0..55 {
+                st_live_exh.group_probes.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+            }
+            let mut m_live_exh = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_live_exh))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_live_exh.kill(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_rv_wait = MatrixChildState::new(Arc::clone(&clock));
+            st_rv_wait.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_rv_wait.wait_exits.push_back((0, Ok(None)));
+            st_rv_wait.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_rv_wait.wait_exits.push_back((0, Err(io::Error::other("rv-wait-err"))));
+            let mut m_rv_wait = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_rv_wait))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_rv_wait.kill(), Err(ProcessError::IoFailed(_))));
+
+            let mut st_abs_ok = MatrixChildState::new(Arc::clone(&clock));
+            st_abs_ok.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_abs_ok.wait_exits.push_back((0, Ok(Some(ProcessExit::SUCCESS))));
+            st_abs_ok.absent_probes.push_back(Ok(false));
+            st_abs_ok.absent_probes.push_back(Ok(true));
+            let mut m_abs_ok = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_abs_ok))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_abs_ok.kill(), Ok(()));
+
+            let mut st_abs_err = MatrixChildState::new(Arc::clone(&clock));
+            st_abs_err.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_abs_err.wait_exits.push_back((0, Ok(Some(ProcessExit::SUCCESS))));
+            st_abs_err.absent_probes.push_back(Err(io::Error::other("abs-err")));
+            let mut m_abs_err = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_abs_err))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(m_abs_err.kill(), Err(ProcessError::IoFailed(_))));
+        }
+
+        #[test]
+        fn covers_managed_poll_stop_status_basic_and_orphan() {
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{
+                LeaderPollStatus, ManagedLifecycle, ProcessStopStatus, StreamSlots,
+            };
+
+            let clock = Arc::new(ManualClock::new());
+            let mut st_basic = MatrixChildState::new(Arc::clone(&clock));
+            st_basic.leader_polls.push_back((0, Err(io::Error::other("poll-err"))));
+            st_basic.leader_polls.push_back((0, Ok(LeaderPollStatus::Running)));
+            st_basic.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_basic.group_probes.push_back(Err(io::Error::other("gp-err")));
+            st_basic.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_basic.group_probes.push_back(Ok(GroupProbeStatus::LiveMembersRemain));
+            st_basic.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_basic.group_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+            st_basic.wait_exits.push_back((0, Ok(None)));
+            st_basic.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_basic.group_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+            st_basic.wait_exits.push_back((0, Err(io::Error::other("wait-err"))));
+            st_basic.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_basic.group_probes.push_back(Ok(GroupProbeStatus::NoLiveMembers));
+            st_basic.wait_exits.push_back((0, Ok(Some(ProcessExit::SUCCESS))));
+            let mut m_basic = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_basic))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_basic.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert_eq!(m_basic.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_basic.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert_eq!(m_basic.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_basic.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_basic.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert!(m_basic.poll_stop_status().is_confirmed());
+            assert!(m_basic.poll_stop_status().is_confirmed());
+            m_basic.lifecycle = ManagedLifecycle::OrphanAdopted;
+            assert_eq!(m_basic.poll_stop_status(), ProcessStopStatus::Inconclusive);
+        }
+
+        #[test]
+        fn covers_managed_poll_stop_status_restricted_and_finalization() {
+            use std::io;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{LeaderPollStatus, ProcessStopStatus, StreamSlots};
+
+            let clock = Arc::new(ManualClock::new());
+            let mut st_rv = MatrixChildState::new(Arc::clone(&clock));
+            st_rv.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_rv.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_rv.group_kills.push_back(Ok(GroupKillOutcome::Signaled));
+            st_rv.group_probes.push_back(Err(io::Error::other("enter-ragk")));
+            st_rv.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_rv.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_rv.wait_exits.push_back((0, Ok(None)));
+            st_rv.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_rv.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_rv.wait_exits.push_back((0, Err(io::Error::other("wait-rv"))));
+            st_rv.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_rv.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            st_rv.wait_exits.push_back((0, Ok(Some(ProcessExit::SUCCESS))));
+            st_rv.absent_probes.push_back(Ok(false));
+            st_rv.absent_probes.push_back(Ok(false));
+            st_rv.absent_probes.push_back(Err(io::Error::other("abs-err")));
+            st_rv.absent_probes.push_back(Ok(true));
+            let mut m_rv = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_rv))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_rv.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert!(m_rv.kill().is_err());
+            assert_eq!(m_rv.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_rv.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert_eq!(m_rv.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_rv.poll_stop_status(), ProcessStopStatus::StillRunning);
+            assert_eq!(m_rv.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert!(m_rv.poll_stop_status().is_confirmed());
+
+            let mut st_dr_fin = MatrixChildState::new(Arc::clone(&clock));
+            st_dr_fin
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            st_dr_fin.finalize_results.push_back(Err(io::Error::other("fin-pending")));
+            st_dr_fin.finalize_results.push_back(Ok(()));
+            let mut m_dr_fin = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_dr_fin))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(m_dr_fin.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            assert!(m_dr_fin.poll_stop_status().is_confirmed());
+
+            for immediate in [Ok(true), Err(io::Error::other("imm-err"))] {
+                let mut st_imm = MatrixChildState::new(Arc::clone(&clock));
+                st_imm.group_kills.push_back(Ok(GroupKillOutcome::Signaled));
+                st_imm.group_probes.push_back(Err(io::Error::other("enter-ragk")));
+                st_imm.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+                st_imm.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+                st_imm.wait_exits.push_back((0, Ok(Some(ProcessExit::SUCCESS))));
+                st_imm.absent_probes.push_back(immediate);
+                let mut m_imm = make_managed(
+                    MatrixManagedChild(Arc::new(Mutex::new(st_imm))),
+                    StreamSlots::empty(),
+                    Arc::clone(&clock),
+                    500,
+                );
+                assert!(m_imm.kill().is_err());
+                drop(m_imm.poll_stop_status());
+            }
+        }
+
+        #[test]
+        fn covers_confirm_managed_abort_and_drive_managed_to_completion_matrix() {
+            use std::io;
+            use std::sync::atomic::AtomicBool;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{
+                LeaderPollStatus, ManagedLifecycle, StreamSlots, confirm_managed_abort,
+                drive_managed_to_completion,
+            };
+
+            let clock = Arc::new(ManualClock::new());
+            let mut m_inactive = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(MatrixChildState::new(Arc::clone(&clock))))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            m_inactive.lifecycle = ManagedLifecycle::OrphanAdopted;
+            assert_eq!(confirm_managed_abort(&mut m_inactive, None), Ok(()));
+
+            let mut st_confirm_poll = MatrixChildState::new(Arc::clone(&clock));
+            st_confirm_poll.group_kills.push_back(Err(io::Error::other("eperm")));
+            st_confirm_poll
+                .leader_polls
+                .push_back((0, Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))));
+            let mut m_confirm_poll = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_confirm_poll))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(confirm_managed_abort(&mut m_confirm_poll, None), Ok(()));
+
+            let mut st_yield = MatrixChildState::new(Arc::clone(&clock));
+            for _ in 0..10 {
+                st_yield.leader_polls.push_back((0, Ok(LeaderPollStatus::Running)));
+            }
+            st_yield.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            let mut m_yield = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_yield))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(drive_managed_to_completion(&mut m_yield, None), Ok(Some(_))));
+
+            let mut st_io = MatrixChildState::new(Arc::clone(&clock));
+            st_io.leader_polls.push_back((0, Err(io::Error::other("poll-io"))));
+            let mut m_io = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_io))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(
+                drive_managed_to_completion(&mut m_io, None),
+                Err(ProcessError::IoFailed(_))
+            ));
+
+            let mut st_timeout = MatrixChildState::new(Arc::clone(&clock));
+            st_timeout.leader_polls.push_back((600, Err(io::Error::other("poll-io-late"))));
+            let mut m_timeout = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_timeout))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(
+                drive_managed_to_completion(&mut m_timeout, None),
+                Err(ProcessError::TimedOut { .. })
+            ));
+            assert!(matches!(
+                drive_managed_to_completion(&mut m_timeout, None),
+                Err(ProcessError::IoFailed(_))
+            ));
+
+            let mut m_cancel_ok = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(MatrixChildState::new(Arc::clone(&clock))))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert_eq!(
+                drive_managed_to_completion(&mut m_cancel_ok, Some(&AtomicBool::new(true))),
+                Ok(None)
+            );
+
+            let mut st_cancel_err = MatrixChildState::new(Arc::clone(&clock));
+            for _ in 0..25 {
+                st_cancel_err.group_kills.push_back(Err(io::Error::other("eperm")));
+                st_cancel_err.leader_polls.push_back((0, Ok(LeaderPollStatus::Running)));
+            }
+            let mut m_cancel_err = make_managed(
+                MatrixManagedChild(Arc::new(Mutex::new(st_cancel_err))),
+                StreamSlots::empty(),
+                Arc::clone(&clock),
+                500,
+            );
+            assert!(matches!(
+                drive_managed_to_completion(&mut m_cancel_err, Some(&AtomicBool::new(true))),
+                Err(ProcessError::UnconfirmedTermination(_))
+            ));
+        }
     }
 }
 
@@ -5593,6 +6867,242 @@ mod threaded_process_spawner {
         });
         assert_eq!(checked, Some(()));
     }
+
+    struct DelayedBoxedProc {
+        polls: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    impl SpawnedProcess for DelayedBoxedProc {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Err(ProcessError::IoFailed("busy".to_owned()))
+        }
+
+        fn poll_stop_status(&mut self) -> super::super::ProcessStopStatus {
+            if self.polls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                super::super::ProcessStopStatus::StillRunning
+            } else {
+                super::super::ProcessStopStatus::ConfirmedStopped(
+                    super::super::ConfirmedTermination::from_threaded_worker_exit(),
+                )
+            }
+        }
+    }
+
+    struct ControllableProcStop {
+        kill_ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        status: std::sync::Arc<std::sync::Mutex<super::super::ProcessStopStatus>>,
+    }
+
+    impl SpawnedProcess for ControllableProcStop {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            if self.kill_ok.load(std::sync::atomic::Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(ProcessError::IoFailed("busy".to_owned()))
+            }
+        }
+
+        fn poll_stop_status(&mut self) -> super::super::ProcessStopStatus {
+            self.status.lock().map_or(super::super::ProcessStopStatus::Inconclusive, |g| g.clone())
+        }
+    }
+
+    #[derive(Clone)]
+    enum ProcMode {
+        OkOut,
+        OkNone,
+        TerminalErr,
+        Unconfirmed {
+            kill_ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            status: std::sync::Arc<std::sync::Mutex<super::super::ProcessStopStatus>>,
+        },
+        WaitCancel {
+            entered: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+            release: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        },
+    }
+
+    #[derive(Clone)]
+    struct MatrixThreadedRunner {
+        modes: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ProcMode>>>,
+    }
+
+    impl ProcessRunner for MatrixThreadedRunner {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            Err(ProcessError::NoScriptedResponse)
+        }
+
+        fn run_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, super::super::ProcessFailure> {
+            match self.modes.lock().ok().and_then(|mut q| q.pop_front()) {
+                Some(ProcMode::OkOut) => {
+                    Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "ok", "")))
+                }
+                Some(ProcMode::OkNone) => Ok(None),
+                Some(ProcMode::TerminalErr) => Err(super::super::ProcessFailure::Terminal(
+                    ProcessError::IoFailed("term".to_owned()),
+                )),
+                Some(ProcMode::Unconfirmed { kill_ok, status }) => {
+                    Err(super::super::ProcessFailure::with_unconfirmed_stop(
+                        ProcessError::UnconfirmedTermination("unconf".to_owned()),
+                        super::super::BoxedSpawnedProcess::new(Box::new(ControllableProcStop {
+                            kill_ok,
+                            status,
+                        })),
+                    ))
+                }
+                Some(ProcMode::WaitCancel { entered, release }) => {
+                    if let Some(tx) = entered.lock().ok().and_then(|mut s| s.take()) {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.lock().ok().and_then(|mut s| s.take()) {
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                    Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "suppressed", "")))
+                }
+                None => {
+                    Err(super::super::ProcessFailure::Terminal(ProcessError::NoScriptedResponse))
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn covers_orphan_reaper_loop_and_adopt_failure_without_stop_handle() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+
+        use symbiote_runtime::{ClockPort, ManualClock, MonotonicInstant};
+
+        use super::super::{
+            BoxedSpawnedProcess, ProcessFailure, adopt_failure_stop_handle,
+            drive_orphan_stop_cleanup,
+        };
+
+        assert_eq!(
+            adopt_failure_stop_handle(ProcessFailure::Unconfirmed {
+                error: ProcessError::UnconfirmedTermination("none".to_owned()),
+                stop_handle: None,
+            }),
+            ProcessError::UnconfirmedTermination("none".to_owned())
+        );
+
+        let polls = Arc::new(AtomicU8::new(0));
+        let boxed =
+            BoxedSpawnedProcess::new(Box::new(DelayedBoxedProc { polls: Arc::clone(&polls) }));
+        let clock = ManualClock::new();
+        drive_orphan_stop_cleanup(boxed, &clock);
+        assert!(polls.load(AtomicOrdering::Acquire) >= 2);
+        assert!(clock.now() > MonotonicInstant::ZERO);
+    }
+
+    #[test]
+    fn covers_threaded_process_handle_matrix() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use super::super::{
+            ConfirmedTermination, ProcessStopStatus, ThreadedProcessHandle, ThreadedProcessSpawner,
+        };
+
+        let wait_done =
+            |h: &mut ThreadedProcessHandle| -> Result<Option<ProcessOutput>, ProcessError> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match h.try_wait() {
+                        Ok(None) => {
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        other => return other,
+                    }
+                }
+            };
+
+        let checked = sample_spec("threaded-matrix", &[], "").map(|spec| {
+            let kill_confirmed = Arc::new(AtomicBool::new(true));
+            let stop_confirmed = Arc::new(Mutex::new(ProcessStopStatus::ConfirmedStopped(
+                ConfirmedTermination::from_threaded_worker_exit(),
+            )));
+            let kill_fallback = Arc::new(AtomicBool::new(true));
+            let stop_fallback = Arc::new(Mutex::new(ProcessStopStatus::StillRunning));
+            let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+            let modes = Arc::new(Mutex::new(VecDeque::from([
+                ProcMode::OkOut,
+                ProcMode::OkOut,
+                ProcMode::TerminalErr,
+                ProcMode::OkNone,
+                ProcMode::Unconfirmed { kill_ok: kill_confirmed, status: stop_confirmed },
+                ProcMode::Unconfirmed { kill_ok: kill_fallback, status: stop_fallback },
+                ProcMode::WaitCancel {
+                    entered: Arc::new(Mutex::new(Some(entered_tx))),
+                    release: Arc::new(Mutex::new(Some(release_rx))),
+                },
+            ])));
+            let mut spawner = ThreadedProcessSpawner::new(MatrixThreadedRunner { modes });
+
+            if let Ok(mut h) = spawner.spawn(&spec) {
+                assert!(format!("{h:?}").contains("ThreadedProcessHandle"));
+                assert!(matches!(wait_done(&mut h), Ok(Some(_))));
+                assert!(format!("{h:?}").contains("completed: true"));
+                let (dtx, drx) = mpsc::channel::<Box<dyn core::any::Any + Send>>();
+                drop(drx);
+                h.resource_tx = Some(dtx);
+                assert!(h.retain_resource(Box::new(123u32)).is_some());
+            }
+            if let Ok(mut h) = spawner.spawn_with_timeout(&spec, CliTimeoutSecs::const_new::<2>()) {
+                assert!(matches!(wait_done(&mut h), Ok(Some(_))));
+            }
+            if let Ok(mut h) = spawner.spawn(&spec) {
+                assert!(matches!(wait_done(&mut h), Err(ProcessError::IoFailed(_))));
+            }
+            if let Ok(mut h) = spawner.spawn(&spec) {
+                assert!(matches!(wait_done(&mut h), Err(ProcessError::IoFailed(_))));
+            }
+            if let Ok(mut h) = spawner.spawn(&spec) {
+                assert!(matches!(wait_done(&mut h), Err(ProcessError::UnconfirmedTermination(_))));
+                assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
+                assert_eq!(h.kill(), Ok(()));
+            }
+            if let Ok(mut h) = spawner.spawn(&spec) {
+                assert!(matches!(wait_done(&mut h), Err(ProcessError::UnconfirmedTermination(_))));
+                assert_eq!(h.kill(), Ok(()));
+            }
+            if let Ok(mut h) = spawner.spawn(&spec) {
+                assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                assert!(h.kill().is_err());
+                let _ = release_tx.send(());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !h.poll_stop_status().is_confirmed() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if let Ok(mut h) = spawner.spawn_with_budget(&spec, CliTimeoutSecs::const_new::<1>(), 0)
+            {
+                assert!(matches!(wait_done(&mut h), Err(ProcessError::TimedOut { .. })));
+            }
+        });
+        assert_eq!(checked, Some(()));
+    }
 }
 
 mod fake_process_runner {
@@ -6231,6 +7741,17 @@ mod shared_process_runner {
                     let recorded =
                         shared.inspect(|inner| inner.recorded_env_policies().to_vec()).ok();
                     assert_eq!(recorded, Some(vec![policy_direct, policy_threaded]));
+
+                    let mut f1 = FakeProcessRunner::new();
+                    f1.push_stdout("instant");
+                    let mut s1 = SharedProcessRunner::new(f1);
+                    assert!(s1.run(&spec).is_ok());
+
+                    let mut f2 = FakeProcessRunner::new();
+                    f2.push_stdout("manual");
+                    let clk = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
+                    let mut s2 = SharedProcessRunner::new(f2).with_test_clock(clk);
+                    assert!(s2.run(&spec).is_ok());
                 });
                 assert_eq!(checked, Some(()));
             }
@@ -6337,6 +7858,35 @@ mod process_runner {
                     spy.run_with_stop_handle(&spec, None, Some(0), Some(&AtomicBool::new(true))),
                     Ok(None)
                 ));
+
+                // Exercise all 8 arms + cancelled + budget_ms=0 on FakeProcessRunner.
+                let mut fake = FakeProcessRunner::new();
+                for _ in 0..8 {
+                    fake.push_stdout("ok");
+                }
+                let cancelled = AtomicBool::new(true);
+                let active = AtomicBool::new(false);
+                let t = CliTimeoutSecs::const_new::<5>();
+                assert!(matches!(
+                    fake.run_with_stop_handle(&spec, None, None, Some(&cancelled)),
+                    Ok(None)
+                ));
+                assert!(matches!(
+                    fake.run_with_stop_handle(&spec, Some(t), Some(0), None),
+                    Err(crate::runner::ProcessFailure::Terminal(ProcessError::TimedOut { .. }))
+                ));
+                for (c, lim, bud) in [
+                    (Some(&active), Some(t), Some(500)),
+                    (Some(&active), None, Some(500)),
+                    (Some(&active), Some(t), None),
+                    (Some(&active), None, None),
+                    (None, Some(t), Some(500)),
+                    (None, None, Some(500)),
+                    (None, Some(t), None),
+                    (None, None, None),
+                ] {
+                    assert!(matches!(fake.run_with_stop_handle(&spec, lim, bud, c), Ok(Some(_))));
+                }
             });
             assert_eq!(checked, Some(()));
         }
@@ -6434,6 +7984,13 @@ mod process_spawner {
                 assert!(spy.spawn_with_stop_handle(&spec, None, Some(5_000)).is_ok());
                 assert_eq!(spy.last_budget_ms, Some(5_000));
                 assert_eq!(spy.last_timeout, Some(ceiling));
+
+                let t = CliTimeoutSecs::const_new::<5>();
+                for (lim, bud) in
+                    [(Some(t), Some(500)), (None, Some(500)), (Some(t), None), (None, None)]
+                {
+                    assert!(spy.spawn_with_stop_handle(&spec, lim, bud).is_ok());
+                }
             });
             assert_eq!(checked, Some(()));
         }

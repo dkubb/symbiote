@@ -895,7 +895,7 @@ enum ThreadedStopState {
 pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<ThreadedProcessOutcome>>,
     state: ThreadedStopState,
-    exited_rx: Option<mpsc::Receiver<()>>,
+    exited_rx: mpsc::Receiver<()>,
     resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -926,11 +926,7 @@ impl ThreadedProcessHandle {
     }
 
     fn check_thread_exited(&mut self) -> bool {
-        let Some(exited_rx) = self.exited_rx.as_ref() else {
-            return true;
-        };
-        if exited_rx.try_recv().is_ok() {
-            self.exited_rx = None;
+        if self.exited_rx.try_recv().is_ok() {
             self.resource_tx = None;
             true
         } else {
@@ -1307,7 +1303,7 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         Ok(ThreadedProcessHandle {
             receiver: Some(rx),
             state: ThreadedStopState::Running,
-            exited_rx: Some(exited_rx),
+            exited_rx,
             resource_tx: Some(resource_tx),
             cancelled,
         })
