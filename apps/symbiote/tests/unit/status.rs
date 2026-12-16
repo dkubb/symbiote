@@ -1426,7 +1426,8 @@ mod inspect_session_status {
                 }) if diag.as_str().contains("prompt artifact")
             ));
 
-            // 6. Store returning mismatched bytes for a leaf fails digest integrity with Invalid.
+            // 6. Store returning mismatched bytes for a leaf fails digest integrity with Invalid,
+            //    and missing leaves on the same store surface DurablyMissing.
             store.clear_status_override(&prompt_digest);
             let corrupt_store = CorruptingLeafStore { inner: store, corrupt_target: prompt_digest };
             assert!(matches!(
@@ -1436,6 +1437,11 @@ mod inspect_session_status {
                     ..
                 })
             ));
+            let missing_digest = ArtifactDigest::from_bytes(b"never-stored-leaf").ok()?;
+            assert_eq!(
+                super::super::verify_leaf_artifact(&corrupt_store, &missing_digest),
+                Some(ArtifactStatus::DurablyMissing)
+            );
             assert_eq!(super::super::artifact_status_severity(ArtifactStatus::Available), 0);
             Some(())
         })();
@@ -1516,6 +1522,276 @@ mod inspect_session_status {
                 Err(super::super::OpenReadOnlyRegularError::NonRegular)
             ));
             assert!(start.elapsed() < Duration::from_secs(2));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn open_readonly_regular_file_and_nonblocking_cover_missing_io_and_valid_symlink_paths() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("regular-file-guards").ok()?;
+            let regular_file = tmp.path.join("regular.txt");
+            fs::write(&regular_file, b"ok").ok()?;
+            let missing_file = tmp.path.join("absent.txt");
+            let not_a_dir_child = regular_file.join("child");
+
+            assert!(matches!(
+                super::super::open_readonly_nonblocking_verified(&missing_file),
+                Err(super::super::OpenReadOnlyRegularError::NotFound)
+            ));
+            assert!(matches!(
+                super::super::open_readonly_nonblocking_verified(&not_a_dir_child),
+                Err(super::super::OpenReadOnlyRegularError::Io(_))
+            ));
+            assert!(matches!(
+                super::super::open_readonly_regular_file(&not_a_dir_child),
+                Err(super::super::OpenReadOnlyRegularError::Io(_))
+            ));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                // Symlink to a valid regular file succeeds.
+                let link_to_regular = tmp.path.join("link-to-regular");
+                symlink(&regular_file, &link_to_regular).ok()?;
+                assert!(super::super::open_readonly_regular_file(&link_to_regular).is_ok());
+
+                // Cyclic symlink triggers non-NotFound metadata Io error.
+                let loop_a = tmp.path.join("loop-a");
+                let loop_b = tmp.path.join("loop-b");
+                symlink(&loop_b, &loop_a).ok()?;
+                symlink(&loop_a, &loop_b).ok()?;
+                assert!(matches!(
+                    super::super::open_readonly_regular_file(&loop_a),
+                    Err(super::super::OpenReadOnlyRegularError::Io(_))
+                ));
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_file_store_invalid_producer_and_nonregular_context_log() {
+        use symbiote_kernel::ExecutionState;
+        use symbiote_runtime::{ArtifactStatus, ArtifactStore as _, FileArtifactStore};
+
+        let checked = (|| -> Option<()> {
+            // 1. FileArtifactStore with valid digest pointing to invalid descriptor JSON.
+            let tmp = TempStatusDir::new("file-store-invalid-desc").ok()?;
+            let state_dir = tmp.state_dir()?;
+            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let (ev_store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+            let mut coord = Coordinator::with_context_sink(
+                ev_store,
+                InMemoryPatternCatalog::new(),
+                ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        one_step_workflow(None)?,
+                        Context::try_new(vec!["goal".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            drop(coord.tick().ok()?);
+            let accepted_events = coord.view().event_log().accepted().to_vec();
+            drop(coord);
+
+            let mut file_store = persistence.open_artifact_store().ok()?;
+            let bad_digest = file_store.put(b"not-valid-descriptor-json").ok()?;
+            assert_eq!(
+                super::super::resolve_job_producer::<FileArtifactStore>(None, Some(&bad_digest)),
+                Ok(super::super::JobProducerProvenance::Unrecorded)
+            );
+            let missing_digest =
+                symbiote_kernel::ArtifactDigest::from_bytes(b"missing-file-store-desc").ok()?;
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&file_store), Some(&missing_digest)),
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::DurablyMissing,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                super::super::resolve_job_producer(Some(&file_store), Some(&bad_digest)),
+                Ok(super::super::JobProducerProvenance::Unavailable {
+                    status: ArtifactStatus::Invalid,
+                    diagnostic: Some(ref diag),
+                    ..
+                }) if diag.as_str().contains("is invalid:")
+            ));
+
+            // 2. collect_job_summaries ignores job IDs absent from the replayed ExecutionView.
+            let empty_state = ExecutionState::new();
+            let empty_jobs = super::super::collect_job_summaries::<FileArtifactStore>(
+                &accepted_events,
+                empty_state.view(),
+                None,
+            )
+            .ok()?;
+            assert!(empty_jobs.is_empty());
+
+            // 3. Directory replacing contexts.jsonl marks context log Unreadable/NonRegular
+            //    and classifies session status as Corrupt.
+            let ctx_path = persistence.context_log_path();
+            fs::remove_file(&ctx_path).ok()?;
+            fs::create_dir(&ctx_path).ok()?;
+            let nonreg_status = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(nonreg_status.context_status, ContextRecoveryStatus::Unavailable);
+            assert_eq!(nonreg_status.context_log_tail_health, ContextLogTailHealth::Unknown);
+            assert_eq!(nonreg_status.disposition, StatusDisposition::Corrupt);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn propagates_kernel_replay_errors_across_context_log_states() {
+        use symbiote_kernel::ExecutionState;
+
+        let checked = (|| -> Option<()> {
+            // Unreplayable kernel event log (duplicate SessionStarted) propagates KernelError
+            // across NonRegular, Missing, and Present contexts.jsonl branches.
+            let bad_tmp = TempStatusDir::new("kernel-replay-err").ok()?;
+            let bad_dir = bad_tmp.state_dir()?;
+            let bad_persistence = SessionPersistence::open(bad_dir.as_str()).ok()?;
+            let mut bad_ev_store = bad_persistence.open_event_log().ok()?;
+            let wf = one_step_workflow(None)?;
+            let mut s1 = ExecutionState::new();
+            let ev1 = s1
+                .apply(symbiote_event_log::Proposal::new(
+                    symbiote_event_log::EventId::try_new(1, 1).ok()?,
+                    symbiote_kernel::Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf.clone(),
+                        initial_context_id: symbiote_context::ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                ))
+                .ok()?;
+            let mut s2 = ExecutionState::new();
+            let ev2 = s2
+                .apply(symbiote_event_log::Proposal::new(
+                    symbiote_event_log::EventId::try_new(1, 2).ok()?,
+                    symbiote_kernel::Command::StartSession {
+                        session: SessionId::const_new::<2>(),
+                        workflow: wf,
+                        initial_context_id: symbiote_context::ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                ))
+                .ok()?;
+            symbiote_runtime::EventLogStore::persist_accepted(&mut bad_ev_store, &ev1).ok()?;
+            symbiote_runtime::EventLogStore::persist_accepted(&mut bad_ev_store, &ev2).ok()?;
+            drop(bad_ev_store);
+
+            // 1. contexts.jsonl is a directory (Unreadable -> replay error).
+            let bad_ctx_path = bad_persistence.context_log_path();
+            fs::create_dir(&bad_ctx_path).ok()?;
+            assert!(matches!(
+                inspect_session_status(&bad_dir),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(_)))
+            ));
+
+            // 2. contexts.jsonl is Missing -> replay_with_context_fallback error.
+            fs::remove_dir(&bad_ctx_path).ok()?;
+            assert!(matches!(
+                inspect_session_status(&bad_dir),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(_)))
+            ));
+
+            // 3. contexts.jsonl is Present (empty regular file) -> replay_with_context_fallback error.
+            fs::write(&bad_ctx_path, b"").ok()?;
+            assert!(matches!(
+                inspect_session_status(&bad_dir),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(_)))
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn propagates_unsupported_context_and_producer_descriptor_format_versions() {
+        use symbiote_event_log::{EventId, Proposal};
+        use symbiote_kernel::{Command, ExecutionState};
+        use symbiote_runtime::{ArtifactStore as _, EventLogStore as _, RuntimeError, StoreError};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("unsupported-format-versions").ok()?;
+            let state_dir = tmp.state_dir()?;
+            let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let (ev_store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+            let mut coord = Coordinator::with_context_sink(
+                ev_store,
+                InMemoryPatternCatalog::new(),
+                ScriptedStatusWorker::new(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        one_step_workflow(None)?,
+                        Context::try_new(vec!["goal".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            drop(coord.tick().ok()?);
+            let accepted = coord.view().event_log().accepted().to_vec();
+            drop(coord);
+
+            // 1. Future format_version in contexts.jsonl propagates UnsupportedFormatVersion.
+            let ctx_path = persistence.context_log_path();
+            let orig_ctx = fs::read(&ctx_path).ok()?;
+            fs::write(&ctx_path, b"{\"format_version\":99}\n").ok()?;
+            assert!(matches!(
+                inspect_session_status(&state_dir),
+                Err(AppError::Runtime(RuntimeError::Store(StoreError::UnsupportedFormatVersion(
+                    _
+                ))))
+            ));
+            fs::write(&ctx_path, orig_ctx).ok()?;
+
+            // 2. Future format_version in a JobSubmitted producer descriptor propagates
+            //    AppError::UnsupportedFormatVersion through collect_job_summaries.
+            let mut file_store = persistence.open_artifact_store().ok()?;
+            let future_digest = file_store.put(br#"{"format_version":99}"#).ok()?;
+            let mut state = ExecutionState::replay(&accepted).ok()?;
+            let submitted = state
+                .apply(Proposal::new(
+                    EventId::try_new(1, 3).ok()?,
+                    Command::SubmitJob {
+                        job: JobId::const_new::<1>(),
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: Some(future_digest),
+                    },
+                ))
+                .ok()?;
+            let mut ev_store = persistence.open_event_log().ok()?;
+            ev_store.persist_accepted(&submitted).ok()?;
+            drop(ev_store);
+
+            assert!(matches!(
+                inspect_session_status(&state_dir),
+                Err(AppError::UnsupportedFormatVersion(_))
+            ));
             Some(())
         })();
         assert_eq!(checked, Some(()));
