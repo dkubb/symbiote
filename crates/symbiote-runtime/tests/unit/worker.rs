@@ -232,6 +232,34 @@ mod worker_port {
         assert_eq!(worker.poll_durable_report(), None);
         assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
     }
+
+    #[test]
+    fn default_retention_state_returns_retaining_work_when_unacknowledged_report_is_present() {
+        struct UnackedWorker(JobId);
+
+        impl WorkerPort<u8> for UnackedWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId) {}
+
+            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                None
+            }
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
+                Some(WorkerReport::Started { job: self.0 })
+            }
+
+            fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
+        }
+
+        let worker = UnackedWorker(JobId::const_new::<9>());
+        assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+    }
 }
 
 mod per_job_report_orderer {

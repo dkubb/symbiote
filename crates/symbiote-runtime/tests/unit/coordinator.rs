@@ -5625,43 +5625,79 @@ pub(in crate::coordinator) mod coordinator {
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
                 let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
                 let witness_a = RetryWitnessId::const_new::<1>();
                 let witness_b = RetryWitnessId::const_new::<2>();
-                let mut coord = make_coordinator(2);
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let t1 = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let t2 = Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?;
+                let t3 = Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?;
+                let net = PetriNet::try_new(vec![p1, p2, p3, p4], vec![t1, t2, t3]).ok()?;
+                let wf = WorkflowNet::try_new(net, p1, p4, Vec::new()).ok()?;
+
+                let mut coord = make_coordinator(4);
                 drop(
                     coord
-                        .start_session(
-                            SessionId::const_new::<90>(),
-                            sequence(vec![CapabilityId::const_new::<1>()]).ok()?,
-                            Context::empty(),
-                            tag,
-                        )
+                        .start_session(SessionId::const_new::<90>(), wf, Context::empty(), tag)
                         .ok()?,
                 );
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+                for _ in 0..6 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
                 let ev_a = RetrySafetyEvidence::typed_semantics(witness_a);
                 let ev_b = RetrySafetyEvidence::explicit_policy(witness_b);
-                assert!(!crate::coordinator::has_retry_evidence_in_current_in_doubt(
-                    coord.view().event_log().accepted(),
-                    j1,
-                    ev_a,
-                ));
-                assert!(coord.mark_in_doubt(j1).is_ok());
                 assert!(!crate::coordinator::has_retry_evidence_in_current_in_doubt(
                     coord.view().event_log().accepted(),
                     j2,
                     ev_a,
                 ));
-                assert!(coord.record_retry_evidence(j1, ev_b).is_ok());
+                assert!(coord.mark_in_doubt(j2).is_ok());
+                assert!(coord.mark_in_doubt(j3).is_ok());
+                assert!(coord.record_retry_evidence(j3, ev_a).is_ok());
                 assert!(!crate::coordinator::has_retry_evidence_in_current_in_doubt(
                     coord.view().event_log().accepted(),
-                    j1,
+                    j2,
+                    ev_a,
+                ));
+                assert!(coord.record_retry_evidence(j2, ev_b).is_ok());
+                assert!(!crate::coordinator::has_retry_evidence_in_current_in_doubt(
+                    coord.view().event_log().accepted(),
+                    j2,
                     ev_a,
                 ));
                 assert!(crate::coordinator::has_retry_evidence_in_current_in_doubt(
                     coord.view().event_log().accepted(),
-                    j1,
+                    j2,
                     ev_b,
                 ));
                 Some(())
@@ -5886,12 +5922,13 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(val_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 val_coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(val_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                let missing_exp_report = WorkerReport::Succeeded {
-                    job: j1,
-                    outcome: tag,
-                    context_delta: Vec::new(),
-                    expansion: Some(missing_proposal),
+                let succ = |job, outcome, delta, exp| WorkerReport::Succeeded {
+                    job,
+                    outcome,
+                    context_delta: delta,
+                    expansion: exp,
                 };
+                let missing_exp_report = succ(j1, tag, Vec::new(), Some(missing_proposal.clone()));
                 val_coord.worker_mut().reports.push_back(missing_exp_report.clone());
                 assert_eq!(val_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
 
@@ -5909,41 +5946,42 @@ pub(in crate::coordinator) mod coordinator {
                 };
                 let ctxs = val_coord.contexts();
                 let mem = &val_coord.persisted_report_metadata;
-                let succ = |job, outcome, delta| WorkerReport::Succeeded {
-                    job,
-                    outcome,
-                    context_delta: delta,
-                    expansion: None,
-                };
-                assert!(!check_dup(ctxs, &empty_meta, &succ(j2, tag, Vec::new())));
-                assert!(!check_dup(ctxs, mem, &succ(j1, other_tag, Vec::new())));
+                assert!(!check_dup(ctxs, &empty_meta, &succ(j2, tag, Vec::new(), None)));
+                assert!(!check_dup(ctxs, mem, &succ(j1, other_tag, Vec::new(), None)));
+                assert!(!check_dup(
+                    ctxs,
+                    mem,
+                    &succ(j1, other_tag, Vec::new(), Some(missing_proposal.clone())),
+                ));
+                assert!(!check_dup(
+                    ctxs,
+                    mem,
+                    &succ(j1, tag, vec!["other".to_owned()], Some(missing_proposal)),
+                ));
                 assert!(check_dup(ctxs, &empty_meta, &missing_exp_report));
                 assert!(check_dup(
                     ctxs,
                     &empty_meta,
-                    &succ(j1, tag, vec!["x".to_owned(); MAX_CONTEXT_ITEMS + 1]),
+                    &succ(j1, tag, vec!["x".to_owned(); MAX_CONTEXT_ITEMS + 1], None),
                 ));
                 assert!(!check_dup(
                     &ContextStore::<String>::new(),
                     &empty_meta,
-                    &succ(j1, tag, Vec::new()),
-                ));
-                assert!(!check_dup(ctxs, &empty_meta, &succ(j1, tag, vec!["small".to_owned()])));
-                assert!(!check_dup(
-                    ctxs,
-                    mem,
-                    &WorkerReport::Failed { job: j1, reason: FailureKind::ValidationRejected },
+                    &succ(j1, tag, Vec::new(), None),
                 ));
                 assert!(!check_dup(
                     ctxs,
                     &empty_meta,
-                    &WorkerReport::Failed { job: j2, reason: FailureKind::ValidationRejected },
+                    &succ(j1, tag, vec!["small".to_owned()], None),
                 ));
+                let failed = |job, reason| WorkerReport::Failed { job, reason };
+                assert!(!check_dup(ctxs, mem, &failed(j1, FailureKind::ValidationRejected)));
                 assert!(!check_dup(
                     ctxs,
                     &empty_meta,
-                    &WorkerReport::Failed { job: j1, reason: FailureKind::CapabilityError },
+                    &failed(j2, FailureKind::ValidationRejected)
                 ));
+                assert!(!check_dup(ctxs, &empty_meta, &failed(j1, FailureKind::CapabilityError)));
                 let retry_ev =
                     RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<3>());
                 assert!(!check_dup(
@@ -6055,6 +6093,87 @@ pub(in crate::coordinator) mod coordinator {
                         outcome: tag,
                         context_delta: Vec::new(),
                         expansion: None,
+                    },
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn cancel_ack_with_token_ignores_cancel_acknowledged_from_sibling_job() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let t1 = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let t2 = Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?;
+                let t3 = Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<3>(),
+                )
+                .ok()?;
+                let net = PetriNet::try_new(vec![p1, p2, p3, p4], vec![t1, t2, t3]).ok()?;
+                let wf = WorkflowNet::try_new(net, p1, p4, Vec::new()).ok()?;
+                let mut coord = make_coordinator(4);
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<111>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+                for _ in 0..6 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let cancel_j2 = coord.request_cancel(j2).ok()?;
+                let cancel_j3 = coord.request_cancel(j3).ok()?;
+                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledgedWithToken {
+                    job: j2,
+                    cancel_event: cancel_j2.id(),
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
+                let empty_meta = BTreeMap::new();
+                assert!(!crate::coordinator::is_unacknowledged_report_already_persisted(
+                    &coord.persisted,
+                    &catalog,
+                    coord.contexts(),
+                    &empty_meta,
+                    true,
+                    &WorkerReport::CancelAcknowledgedWithToken {
+                        job: j3,
+                        cancel_event: cancel_j3.id(),
                     },
                 ));
                 Some(())
@@ -10065,6 +10184,7 @@ pub(in crate::coordinator) mod coordinator {
         fn duplicate_event_on_worker_report_clears_cached_event_id_and_retries_cleanly() {
             struct DuplicateOnceStore {
                 inner: InMemoryEventLogStore,
+                fail_other_dup: bool,
                 duplicate_next: bool,
             }
 
@@ -10077,6 +10197,12 @@ pub(in crate::coordinator) mod coordinator {
                     &mut self,
                     event: &symbiote_event_log::Accepted<Fact>,
                 ) -> Result<(), StoreError> {
+                    if self.fail_other_dup && matches!(event.payload(), Fact::JobRunning { .. }) {
+                        self.fail_other_dup = false;
+                        if let Ok(other) = EventId::try_new(99, 99) {
+                            return Err(StoreError::DuplicateEvent(other));
+                        }
+                    }
                     if self.duplicate_next && matches!(event.payload(), Fact::JobRunning { .. }) {
                         self.duplicate_next = false;
                         return Err(StoreError::DuplicateEvent(event.id()));
@@ -10100,6 +10226,7 @@ pub(in crate::coordinator) mod coordinator {
                 let mut coord = Coordinator::new(
                     DuplicateOnceStore {
                         inner: InMemoryEventLogStore::new(),
+                        fail_other_dup: true,
                         duplicate_next: true,
                     },
                     InMemoryPatternCatalog::new(),
@@ -10116,6 +10243,10 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert!(matches!(
+                    coord.tick(),
+                    Err(RuntimeError::Store(StoreError::DuplicateEvent(_)))
+                ));
                 assert!(matches!(
                     coord.tick(),
                     Err(RuntimeError::Store(StoreError::DuplicateEvent(_)))
@@ -10335,6 +10466,88 @@ pub(in crate::coordinator) mod coordinator {
                     ),
                     Err((RuntimeError::EventLogCapacityExceeded, _))
                 ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn has_ready_structural_work_detects_pending_expansion_composite_entry_and_composite_exit()
+        {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                // 1) Ready composite entry & ready composite exit.
+                let comp_wf = control_only_composite_workflow()?;
+                let mut comp = make_coordinator(1);
+                drop(
+                    comp.start_session(
+                        SessionId::const_new::<108>(),
+                        comp_wf,
+                        Context::empty(),
+                        tag,
+                    )
+                    .ok()?,
+                );
+                assert!(comp.has_ready_structural_work());
+                // Enter composite, materialize child job, submit, start, succeed -> ready composite exit!
+                assert_eq!(comp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(comp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(comp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let j1 = JobId::const_new::<1>();
+                comp.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                comp.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+                assert_eq!(comp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(comp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(comp.view().ready_composite_exits().len(), 1);
+                assert!(comp.has_ready_structural_work());
+
+                // 2) Pending expansion.
+                let seq_wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let splice_child = sequence(vec![CapabilityId::const_new::<2>()]).ok()?;
+                let mut exp = make_coordinator(1);
+                drop(
+                    exp.start_session(SessionId::const_new::<109>(), seq_wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(exp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(exp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                exp.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                exp.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: Some(ExpansionProposal::Inline(splice_child)),
+                });
+                assert_eq!(exp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(exp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(exp.view().pending_expansions().len(), 1);
+                assert!(exp.has_ready_structural_work());
+
+                // 3) enter_ready_composite propagates non-AcceptedCompositeEntered refusal error
+                // when the composite command is refused by the kernel (e.g., duplicate scope ID).
+                let comp_wf2 = control_only_composite_workflow()?;
+                let mut stale = make_coordinator(1);
+                drop(
+                    stale
+                        .start_session(
+                            SessionId::const_new::<110>(),
+                            comp_wf2,
+                            Context::empty(),
+                            tag,
+                        )
+                        .ok()?,
+                );
+                let ready = stale.view().ready_composite_entries().into_iter().next()?;
+                // Enter once via tick so the token is consumed, then call enter_ready_composite
+                // with a colliding scope or stale ready transition.
+                assert_eq!(stale.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let err = stale.enter_ready_composite(ready);
+                assert!(err.is_err());
                 Some(())
             })();
             assert_eq!(checked, Some(()));

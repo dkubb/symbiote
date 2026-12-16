@@ -1462,6 +1462,25 @@ mod file_event_log_store {
         assert_eq!(checked, Some(()));
     }
 
+    #[test]
+    fn parse_event_log_fail_closed_rejects_trailing_line_without_newline() {
+        let truncated = b"{\"kind\":\"rejected\"}";
+        let res = super::super::parse_event_log_reader_with_policy(
+            std::io::Cursor::new(&truncated[..]),
+            Path::new("event_log.jsonl"),
+            super::super::EventLogReplayLimits {
+                line_bytes: 1024,
+                rejected_events: 16,
+                rejected_reason_bytes: 1024,
+            },
+            super::super::TrailingLinePolicy::FailClosed,
+        );
+        assert!(matches!(
+            res,
+            Err(StoreError::Backend(ref msg)) if msg.contains("truncated without trailing newline")
+        ));
+    }
+
     mod load_snapshot_readonly_with_health {
         use super::*;
 
@@ -2028,6 +2047,29 @@ mod session_persistence {
                 assert!(after_drop.try_lock_shared().is_ok());
                 drop(after_drop.unlock());
                 drop(after_drop);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn fails_closed_on_corrupt_event_log_or_context_log_line() {
+            let checked = (|| -> Option<()> {
+                let dir_event = TempSessionDir::new("session-logs-corrupt-event").ok()?;
+                let persistence_event = SessionPersistence::open(dir_event.path()).ok()?;
+                fs::write(dir_event.path().join("event_log.jsonl"), b"{not-json}\n").ok()?;
+                assert!(matches!(
+                    persistence_event.open_session_logs::<String>(),
+                    Err(StoreError::Backend(_))
+                ));
+
+                let dir_ctx = TempSessionDir::new("session-logs-corrupt-ctx").ok()?;
+                let persistence_ctx = SessionPersistence::open(dir_ctx.path()).ok()?;
+                fs::write(dir_ctx.path().join("contexts.jsonl"), b"{not-json}\n").ok()?;
+                assert!(matches!(
+                    persistence_ctx.open_session_logs::<String>(),
+                    Err(StoreError::Backend(_))
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
