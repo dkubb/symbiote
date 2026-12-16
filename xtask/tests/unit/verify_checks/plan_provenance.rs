@@ -47,11 +47,11 @@ fn plan_yaml_provenance_enforces_evidence_and_duplicate_task_ids() -> Result<(),
                 "tasks:\n",
                 "- id: T-OK-EVIDENCE\n",
                 "  status: completed\n",
-                "  git_head_revision: {head_oid}\n",
+                "  git_head_revision: '{head_oid}'\n",
                 "  evidence: 'HEAD {head_oid}: cargo xtask ci PASS'\n",
                 "- id: T-OK-WAIVED\n",
                 "  status: completed\n",
-                "  git_head_revision: {short_head_oid}\n",
+                "  git_head_revision: '{short_head_oid}'\n",
                 "  evidence_waived: 'docs-only migration'\n",
                 "- id: T-OK-DECISION\n",
                 "  status: completed\n",
@@ -229,7 +229,7 @@ fn plan_yaml_provenance_enforces_head_branch_ancestry_with_zero_allowlists() -> 
         dir.write(
             "plan.yaml",
             &format!(
-                "tasks:\n- id: T-DETACHED\n  status: completed\n  git_head_revision: {oid}\n  evidence: 'ok'\n"
+                "tasks:\n- id: T-DETACHED\n  status: completed\n  git_head_revision: '{oid}'\n  evidence: 'ok'\n"
             ),
         )?;
         let res = super::check_plan_yaml_provenance(&dir.path);
