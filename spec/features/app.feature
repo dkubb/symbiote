@@ -291,3 +291,15 @@ Feature: Symbiote composition root and CLI/session policy binary
       When a POSIX FIFO is planted at each of the four state paths (artifact digest, plan bindings, event log, and context log) in turn
       Then sym status returns fail-closed immediately within bounded time on every path without hanging
       And a FIFO at the event log or plan bindings fails closed with an error while a FIFO at the context log or a referenced artifact reports corrupt disposition
+
+  Rule: Durable plan_bindings.json enforces typed run configuration parity across run-plan --resume, sym status, and sym reconcile
+
+    @APP-31
+    Scenario: Typed persisted run configuration refuses mismatched resume flags without mutating state, rejects invalid persisted fields across all readers, and restores persisted capacity on plain --resume
+      Given a durable run-plan Session started with pinned provider, ModelName, worker mode, catalog, and capacity 3 that pauses at a resumable tick budget
+      When run-plan --resume is invoked with mismatched provider, ModelName, worker mode, catalog, filter, or explicit capacity
+      Then every mismatched resume invocation fails closed with a typed configuration error and leaves the state directory unchanged
+      When plan_bindings.json is tampered with an unsupported provider, invalid ModelName, empty base directory, or out-of-range capacity
+      Then run-plan --resume, sym status, and sym reconcile all fail closed without accepting invalid configuration fields
+      When plain run-plan --resume executes without an explicit capacity flag against the intact state directory
+      Then run-plan --resume restores persisted capacity 3 and completes the Session to Completed

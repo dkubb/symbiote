@@ -4772,3 +4772,185 @@ fn app_30_sym_status_rejects_fifos_at_all_four_state_paths_without_blocking() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn app_31_assert_mismatched_resume_refusals(
+    state_path: &std::path::Path,
+    base_resume: &RunPlanOptions,
+) -> Option<()> {
+    let before_events = fs::read(state_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME)).ok()?;
+    let before_bindings = fs::read(state_path.join("plan_bindings.json")).ok()?;
+    let cases: [(&str, RunPlanOptions); 6] = [
+        ("provider", RunPlanOptions { provider: CliProviderChoice::Codex, ..base_resume.clone() }),
+        (
+            "model",
+            RunPlanOptions {
+                model: Some(symbiote_atlas::ModelName::try_new("other-model".to_owned()).ok()?),
+                ..base_resume.clone()
+            },
+        ),
+        (
+            "worker_mode",
+            RunPlanOptions { worker_mode: CliExecutionMode::WorkspaceWrite, ..base_resume.clone() },
+        ),
+        ("catalog", RunPlanOptions { catalog: CatalogMode::Starter, ..base_resume.clone() }),
+        (
+            "capacity",
+            RunPlanOptions {
+                capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
+                ..base_resume.clone()
+            },
+        ),
+        ("plan_path", RunPlanOptions { filter: PlanFilterMode::All, ..base_resume.clone() }),
+    ];
+    for (expected_field, opts) in cases {
+        let res = execute_plan_with_spawner(
+            &opts,
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            |_| {},
+            |_| {},
+        );
+        assert!(
+            matches!(res, Err(AppError::InvalidConfig { field, .. }) if field == expected_field),
+            "expected InvalidConfig({expected_field}), got {res:?}"
+        );
+        assert_eq!(
+            fs::read(state_path.join(symbiote_runtime::EVENT_LOG_FILE_NAME)).ok().as_deref(),
+            Some(before_events.as_slice())
+        );
+        assert_eq!(
+            fs::read(state_path.join("plan_bindings.json")).ok().as_deref(),
+            Some(before_bindings.as_slice())
+        );
+    }
+    Some(())
+}
+
+fn app_31_assert_tampered_bindings_rejected(
+    state_path: &std::path::Path,
+    state_dir: &StateDirPath,
+    plain_resume: &RunPlanOptions,
+) -> Option<()> {
+    let bindings_path = state_path.join("plan_bindings.json");
+    let orig_bindings = fs::read(&bindings_path).ok()?;
+    let reconcile_opts = symbiote::ReconcileOptions {
+        state_dir: state_dir.clone(),
+        target: symbiote::ReconcileTarget::All,
+        evidence: symbiote::ReconcileEvidence::from_str("operator check").ok()?,
+        format: OutputFormat::Json,
+    };
+    for (tampered, expected_field) in [
+        (
+            r#"{"format_version":2,"filter":"runnable","provider":"openresponses","base_dir":"/tmp","capacity":3,"bindings":[]}"#,
+            "state_dir",
+        ),
+        (
+            r#"{"format_version":2,"filter":"runnable","provider":"agy","model":"bad model","base_dir":"/tmp","capacity":3,"bindings":[]}"#,
+            "state_dir",
+        ),
+        (
+            r#"{"format_version":2,"filter":"runnable","provider":"agy","base_dir":"","capacity":3,"bindings":[]}"#,
+            "state_dir",
+        ),
+        (
+            r#"{"format_version":2,"filter":"runnable","provider":"agy","base_dir":"/tmp","capacity":65,"bindings":[]}"#,
+            "capacity",
+        ),
+    ] {
+        fs::write(&bindings_path, tampered).ok()?;
+        assert!(matches!(
+            inspect_session_status(state_dir),
+            Err(AppError::InvalidConfig { field, .. }) if field == expected_field
+        ));
+        assert!(matches!(
+            symbiote::reconcile_session_jobs(&reconcile_opts),
+            Err(AppError::InvalidConfig { field, .. }) if field == expected_field
+        ));
+        assert!(matches!(
+            execute_plan_with_spawner(
+                plain_resume,
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                |_| {},
+                |_| {},
+            ),
+            Err(AppError::InvalidConfig { field, .. }) if field == expected_field
+        ));
+    }
+    fs::write(&bindings_path, orig_bindings).ok()?;
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-31`).
+#[test]
+fn app_31_typed_session_run_config_enforces_structural_resume_and_shared_validation() {
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app31-session-run-config").ok()?;
+        let plan_file = tmp.0.join("two_step.yaml");
+        fs::write(
+            &plan_file,
+            "tasks:\n- id: T-1\n  title: First\n  status: pending\n- id: T-2\n  title: Second\n  status: pending\n  depends_on:\n  - T-1\n",
+        )
+        .ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_path = tmp.0.join("state");
+        let state_dir = StateDirPath::from_str(state_path.to_str()?).ok()?;
+        let fresh_opts = RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            model: Some(symbiote_atlas::ModelName::try_new("gemini-3.1-pro".to_owned()).ok()?),
+            capacity: PlanCapacity::Explicit(Capacity::const_new::<3>()),
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<4>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            format: OutputFormat::Json,
+        };
+        let mut first_runner = FakeProcessRunner::new();
+        first_runner.push_stdout(agy_success_stdout("step-1-done"));
+        assert_eq!(
+            execute_plan_with_spawner(
+                &fresh_opts,
+                ThreadedProcessSpawner::new(first_runner),
+                std::thread::sleep,
+                |_| {},
+            ),
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<4>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
+        );
+
+        let plain_resume = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            capacity: PlanCapacity::Default,
+            max_ticks: MaxTicks::const_new::<64>(),
+            ..fresh_opts
+        };
+        app_31_assert_mismatched_resume_refusals(&state_path, &plain_resume)?;
+        app_31_assert_tampered_bindings_rejected(&state_path, &state_dir, &plain_resume)?;
+
+        let mut second_runner = FakeProcessRunner::new();
+        second_runner.push_stdout(agy_success_stdout("step-2-done"));
+        let resumed = execute_plan_with_spawner(
+            &plain_resume,
+            ThreadedProcessSpawner::new(second_runner),
+            std::thread::sleep,
+            |_| {},
+        )
+        .ok()?;
+        let PlanExecutionOutput::Executed(summary) = resumed else {
+            return None;
+        };
+        assert_eq!(summary.capacity, Capacity::const_new::<3>());
+        assert_eq!(
+            inspect_session_status(&state_dir).ok()?.disposition,
+            StatusDisposition::Completed
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
