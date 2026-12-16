@@ -5150,6 +5150,139 @@ mod concurrent_cli_worker_port {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn enforces_exact_max_prompt_bytes_boundary_in_producer_provenance() {
+            let checked = (|| -> Option<()> {
+                let cap = CapabilityId::const_new::<1>();
+                let mut router = CapabilityTaskRouter::new();
+                let instr = PromptText::try_new("Standing review instructions.".to_owned()).ok()?;
+                drop(
+                    router
+                        .insert(
+                            TaskRouteKey::root(TransitionId::const_new::<1>(), cap),
+                            TaskRoute::Cli(CliTaskRoute::with_instructions(instr)),
+                        )
+                        .ok()?,
+                );
+                let mut cfg = CliProviderConfig::codex();
+                cfg.model = Some(symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?);
+                let sync_port =
+                    CliWorkerPort::new(cfg.clone(), FakeProcessRunner::new(), Vec::new())
+                        .with_task_router(router.clone());
+                let conc_port =
+                    ConcurrentCliWorkerPort::from_runner(cfg, FakeProcessRunner::new(), Vec::new())
+                        .with_task_router(router);
+
+                let probe_job = make_job(JobId::const_new::<1>(), cap, vec![""]);
+                let overhead = match sync_port.producer_provenance(&probe_job) {
+                    ProducerProvenance::Recorded(rec) => rec.prompt().len(),
+                    ProducerProvenance::Synthetic => return None,
+                };
+                let exact_fill = "a"
+                    .repeat(symbiote_provider_contract::MAX_PROMPT_BYTES.saturating_sub(overhead));
+                let exact_job = make_job(JobId::const_new::<2>(), cap, vec![exact_fill.as_str()]);
+                let exact_prov = sync_port.producer_provenance(&exact_job);
+                assert_eq!(exact_prov, conc_port.producer_provenance(&exact_job));
+                assert!(matches!(
+                    exact_prov,
+                    ProducerProvenance::Recorded(ref rec)
+                        if rec.prompt().len() == symbiote_provider_contract::MAX_PROMPT_BYTES
+                ));
+
+                let oversize_fill = "a".repeat(
+                    symbiote_provider_contract::MAX_PROMPT_BYTES.saturating_sub(overhead) + 1,
+                );
+                let oversize_job =
+                    make_job(JobId::const_new::<3>(), cap, vec![oversize_fill.as_str()]);
+                assert_eq!(
+                    sync_port.producer_provenance(&oversize_job),
+                    ProducerProvenance::Synthetic
+                );
+                assert_eq!(
+                    conc_port.producer_provenance(&oversize_job),
+                    ProducerProvenance::Synthetic
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn coordinator_skips_artifact_writes_and_fails_validation_rejected_for_oversize_prompt() {
+            use symbiote_atlas::InMemoryPatternCatalog;
+            use symbiote_context::{Context, ContextStore};
+            use symbiote_kernel::{Fact, JobPhase, SessionId};
+            use symbiote_runtime::{
+                Coordinator, DeterministicEnv, InMemoryArtifactStore, InMemoryEventLogStore,
+            };
+            use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+            let checked = (|| -> Option<()> {
+                let cap = CapabilityId::const_new::<1>();
+                let mut router = CapabilityTaskRouter::new();
+                let instr = PromptText::try_new("Standing review instructions.".to_owned()).ok()?;
+                drop(
+                    router
+                        .insert(
+                            TaskRouteKey::root(TransitionId::const_new::<1>(), cap),
+                            TaskRoute::Cli(CliTaskRoute::with_instructions(instr)),
+                        )
+                        .ok()?,
+                );
+                let mut cfg = CliProviderConfig::codex();
+                cfg.model = Some(symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?);
+                let worker = CliWorkerPort::new(cfg, FakeProcessRunner::new(), Vec::new())
+                    .with_task_router(router);
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::new(),
+                )
+                .with_artifact_store(InMemoryArtifactStore::with_max_bytes(
+                    symbiote_provider_contract::MAX_PROMPT_BYTES,
+                ));
+                let wf = symbiote_atlas::sequence(vec![cap]).ok()?;
+                let huge = "a".repeat(symbiote_provider_contract::MAX_PROMPT_BYTES + 32);
+                let init_ctx = Context::try_new(vec![huge]).ok()?;
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            init_ctx,
+                            GuardTag::const_new::<1>(),
+                        )
+                        .ok()?,
+                );
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                assert!(coord.artifacts().is_empty());
+                assert!(coord.view().event_log().accepted().iter().any(|ev| matches!(
+                    ev.payload(),
+                    Fact::JobSubmitted { producer_descriptor_id: None, .. }
+                )));
+                drop(coord.tick().ok()?);
+                drop(coord.tick().ok()?);
+                assert_eq!(
+                    coord.view().job(JobId::const_new::<1>()).map(|j| j.phase),
+                    Some(JobPhase::Failed)
+                );
+                assert_eq!(
+                    coord
+                        .worker()
+                        .failure_diagnostic(JobId::const_new::<1>())
+                        .map(CliFailureDiagnostic::class),
+                    Some(CliFailureClass::PromptTooLarge)
+                );
+                assert!(coord.artifacts().is_empty());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 
     struct MatrixHandleState {

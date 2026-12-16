@@ -777,3 +777,58 @@ mod concurrent_cli_worker_port {
         }
     }
 }
+
+mod producer_provenance_preflight {
+    use symbiote_provider_contract::{MAX_PROMPT_BYTES, PromptText};
+    use symbiote_runtime::ProducerProvenance;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn oversize_rendered_prompts_always_classify_as_synthetic_without_recording(
+            extra_bytes in 1usize..=4096,
+            use_codex in any::<bool>(),
+        ) {
+            let cap = CapabilityId::const_new::<1>();
+            let cfg = if use_codex {
+                CliProviderConfig::codex()
+            } else {
+                CliProviderConfig::agy()
+            };
+            let mut router = CapabilityTaskRouter::new();
+            let Ok(instr) = PromptText::try_new("Check bounds.".to_owned()) else {
+                return Err(TestCaseError::fail("valid instruction failed"));
+            };
+            prop_assert!(
+                router
+                    .insert(
+                        TaskRouteKey::root(TransitionId::const_new::<1>(), cap),
+                        TaskRoute::Cli(CliTaskRoute::with_instructions(instr)),
+                    )
+                    .is_ok()
+            );
+            let sync_port = CliWorkerPort::new(cfg.clone(), FakeProcessRunner::new(), Vec::new())
+                .with_task_router(router.clone());
+            let conc_port =
+                ConcurrentCliWorkerPort::from_runner(cfg, FakeProcessRunner::new(), Vec::new())
+                    .with_task_router(router);
+
+            let huge = "x".repeat(MAX_PROMPT_BYTES + extra_bytes);
+            let Ok(ctx) = Context::try_new(vec![huge]) else {
+                return Err(TestCaseError::fail("oversize context failed"));
+            };
+            let job = DispatchedJob {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(cap, ctx),
+                deadline_epoch_ms: None,
+            };
+            prop_assert_eq!(sync_port.producer_provenance(&job), ProducerProvenance::Synthetic);
+            prop_assert_eq!(conc_port.producer_provenance(&job), ProducerProvenance::Synthetic);
+        }
+    }
+}
