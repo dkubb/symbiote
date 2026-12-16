@@ -507,9 +507,73 @@ enum IncludedSource {
     ModPath { path: PathBuf, require_syn_file: bool },
 }
 
+fn is_crate_root_source(repo_root: &Path, file: &Path) -> bool {
+    let rel = file.strip_prefix(repo_root).unwrap_or(file);
+    let parts: Vec<&str> = rel
+        .components()
+        .filter_map(|comp| match comp {
+            std::path::Component::Normal(seg) => seg.to_str(),
+            _ => None,
+        })
+        .collect();
+    match parts.as_slice() {
+        ["crates" | "apps", _, "src", "lib.rs" | "main.rs"]
+        | ["crates" | "apps", _, "src", "bin", _]
+        | ["crates" | "apps", _, "src", "bin", _, "main.rs"]
+        | ["xtask", "src", "lib.rs" | "main.rs"]
+        | ["xtask", "src", "bin", _]
+        | ["xtask", "src", "bin", _, "main.rs"] => {
+            file.extension().and_then(|e| e.to_str()) == Some("rs")
+        }
+        _ => false,
+    }
+}
+
+fn file_has_forbid_unsafe_code(file: &syn::File) -> bool {
+    for attr in &file.attrs {
+        if !matches!(attr.style, syn::AttrStyle::Inner(_)) {
+            continue;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            continue;
+        };
+        let path_segs: Vec<String> =
+            list.path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+        if path_segs.as_slice() != ["forbid"] {
+            continue;
+        }
+        let mut found = false;
+        drop(list.parse_nested_meta(|meta| {
+            let segs: Vec<String> =
+                meta.path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+            if segs.as_slice() == ["unsafe_code"] {
+                found = true;
+            }
+            Ok(())
+        }));
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+struct VisitedFileState {
+    require_syn_file: bool,
+    require_forbid_unsafe: bool,
+    namespaces: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+struct HygieneScanFlags {
+    require_syn_file: bool,
+    require_forbid_unsafe: bool,
+    is_path_attr_mod: bool,
+}
+
 pub(crate) fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
     let mut violations = Vec::new();
-    let mut visited: BTreeMap<PathBuf, Vec<(bool, BTreeSet<String>)>> = BTreeMap::new();
+    let mut visited: BTreeMap<PathBuf, Vec<VisitedFileState>> = BTreeMap::new();
     let empty_namespaces = BTreeSet::new();
     for root in ["crates", "apps", "xtask"] {
         let mut files = Vec::new();
@@ -519,11 +583,15 @@ pub(crate) fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
             if file.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
+            let flags = HygieneScanFlags {
+                require_syn_file: true,
+                require_forbid_unsafe: is_crate_root_source(repo_root, &file),
+                is_path_attr_mod: false,
+            };
             scan_rust_file_hygiene(
                 repo_root,
                 &file,
-                true,
-                false,
+                flags,
                 &empty_namespaces,
                 &mut visited,
                 &mut violations,
@@ -558,20 +626,25 @@ fn find_crate_manifest_dir(file: &Path, repo_root: &Path) -> Option<PathBuf> {
 fn scan_rust_file_hygiene(
     repo_root: &Path,
     file: &Path,
-    require_syn_file: bool,
-    is_path_attr_mod: bool,
+    flags: HygieneScanFlags,
     inherited_namespaces: &BTreeSet<String>,
-    visited: &mut BTreeMap<PathBuf, Vec<(bool, BTreeSet<String>)>>,
+    visited: &mut BTreeMap<PathBuf, Vec<VisitedFileState>>,
     violations: &mut Vec<String>,
 ) -> Result<(), String> {
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let seen_states = visited.entry(canonical).or_default();
-    if seen_states.iter().any(|(prev_req_syn, prev_ns)| {
-        (!require_syn_file || *prev_req_syn) && inherited_namespaces.is_subset(prev_ns)
+    if seen_states.iter().any(|prev| {
+        (!flags.require_syn_file || prev.require_syn_file)
+            && (!flags.require_forbid_unsafe || prev.require_forbid_unsafe)
+            && inherited_namespaces.is_subset(&prev.namespaces)
     }) {
         return Ok(());
     }
-    seen_states.push((require_syn_file, inherited_namespaces.clone()));
+    seen_states.push(VisitedFileState {
+        require_syn_file: flags.require_syn_file,
+        require_forbid_unsafe: flags.require_forbid_unsafe,
+        namespaces: inherited_namespaces.clone(),
+    });
     let content = fs::read_to_string(file)
         .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
     let stream = match TokenStream::from_str(&content) {
@@ -581,14 +654,18 @@ fn scan_rust_file_hygiene(
             return Ok(());
         }
     };
-    let (verus_namespaces, file_violations) =
-        match scan_stream_hygiene(&stream, require_syn_file, inherited_namespaces) {
-            Ok(result) => result,
-            Err(err) => {
-                violations.push(format!("{}: {err}", file.display()));
-                return Ok(());
-            }
-        };
+    let (verus_namespaces, file_violations) = match scan_stream_hygiene(
+        &stream,
+        flags.require_syn_file,
+        flags.require_forbid_unsafe,
+        inherited_namespaces,
+    ) {
+        Ok(result) => result,
+        Err(err) => {
+            violations.push(format!("{}: {err}", file.display()));
+            return Ok(());
+        }
+    };
     for msg in file_violations {
         violations.push(format!("{}: {msg}", file.display()));
     }
@@ -596,7 +673,7 @@ fn scan_rust_file_hygiene(
     let mut included = Vec::new();
     let parent_dir = file.parent().unwrap_or_else(|| Path::new(""));
     let manifest_dir = find_crate_manifest_dir(file, repo_root);
-    let (path_attr_dir, submod_dir) = module_search_dirs(file, is_path_attr_mod);
+    let (path_attr_dir, submod_dir) = module_search_dirs(file, flags.is_path_attr_mod);
     let ctx = IncludeScanContext {
         file_dir: parent_dir,
         manifest_dir: manifest_dir.as_deref(),
@@ -608,11 +685,15 @@ fn scan_rust_file_hygiene(
     for target in included {
         match target {
             IncludedSource::Include(path) => {
+                let child_flags = HygieneScanFlags {
+                    require_syn_file: false,
+                    require_forbid_unsafe: false,
+                    is_path_attr_mod: flags.is_path_attr_mod,
+                };
                 scan_rust_file_hygiene(
                     repo_root,
                     &path,
-                    false,
-                    is_path_attr_mod,
+                    child_flags,
                     &verus_namespaces,
                     visited,
                     violations,
@@ -620,15 +701,12 @@ fn scan_rust_file_hygiene(
             }
             IncludedSource::ModPath { path, require_syn_file: mod_requires_syn } => {
                 let empty = BTreeSet::new();
-                scan_rust_file_hygiene(
-                    repo_root,
-                    &path,
-                    mod_requires_syn,
-                    true,
-                    &empty,
-                    visited,
-                    violations,
-                )?;
+                let child_flags = HygieneScanFlags {
+                    require_syn_file: mod_requires_syn,
+                    require_forbid_unsafe: false,
+                    is_path_attr_mod: true,
+                };
+                scan_rust_file_hygiene(repo_root, &path, child_flags, &empty, visited, violations)?;
             }
         }
     }
@@ -771,15 +849,20 @@ fn collect_included_sources(
 fn scan_stream_hygiene(
     stream: &TokenStream,
     require_syn_file: bool,
+    require_forbid_unsafe: bool,
     inherited_namespaces: &BTreeSet<String>,
 ) -> Result<(BTreeSet<String>, Vec<String>), String> {
+    let mut violations = Vec::new();
     if require_syn_file {
-        let _parsed = syn::parse2::<syn::File>(stream.clone())
+        let parsed = syn::parse2::<syn::File>(stream.clone())
             .map_err(|err| format!("failed to parse Rust AST: {err}"))?;
+        if require_forbid_unsafe && !file_has_forbid_unsafe_code(&parsed) {
+            violations
+                .push("missing crate-root `#![forbid(unsafe_code)]` inner attribute".to_owned());
+        }
     }
 
     let verus_namespaces = collect_verus_namespaces(stream.clone(), inherited_namespaces);
-    let mut violations = Vec::new();
     scan_code_tokens(
         stream.clone(),
         TokenScope::TopLevel,
@@ -794,7 +877,7 @@ fn scan_stream_hygiene(
 pub(crate) fn find_rust_hygiene_violations(source: &str) -> Result<Vec<String>, String> {
     let stream =
         TokenStream::from_str(source).map_err(|err| format!("failed to lex Rust source: {err}"))?;
-    let (_, violations) = scan_stream_hygiene(&stream, true, &BTreeSet::new())?;
+    let (_, violations) = scan_stream_hygiene(&stream, true, false, &BTreeSet::new())?;
     Ok(violations)
 }
 

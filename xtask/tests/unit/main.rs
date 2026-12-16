@@ -1239,6 +1239,7 @@ fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String>
     clean.write(
         "crates/demo/src/lib.rs",
         concat!(
+            "#![forbid(unsafe_code)]\n",
             "const IGNORED: &str = \"include!(\\\"missing.inc\\\")\";\n",
             "const INERT: &str = stringify!(include!(\"missing.inc\"));\n",
             "include!(\"a.inc\");\n",
@@ -1253,7 +1254,8 @@ fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String>
 
     // 2. include!("...") and trailing-comma include!("...",) carrying #[coverage(off)] are caught.
     let cov_inc = TestTempDir::new("hygiene-inc-cov")?;
-    cov_inc.write("crates/demo/src/lib.rs", "include!(\"hidden.inc\");\n")?;
+    cov_inc
+        .write("crates/demo/src/lib.rs", "#![forbid(unsafe_code)]\ninclude!(\"hidden.inc\");\n")?;
     cov_inc.write("crates/demo/src/hidden.inc", "#[coverage(off)]\nfn f() {}\n")?;
     let err = check_rust_hygiene(&cov_inc.path);
     assert!(
@@ -1262,7 +1264,8 @@ fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String>
     );
 
     let trailing_comma_inc = TestTempDir::new("hygiene-inc-trailing-comma")?;
-    trailing_comma_inc.write("crates/demo/src/lib.rs", "include!(\"hidden.inc\",);\n")?;
+    trailing_comma_inc
+        .write("crates/demo/src/lib.rs", "#![forbid(unsafe_code)]\ninclude!(\"hidden.inc\",);\n")?;
     trailing_comma_inc.write("crates/demo/src/hidden.inc", "#[coverage(off)]\nfn f() {}\n")?;
     let err = check_rust_hygiene(&trailing_comma_inc.path);
     assert!(
@@ -1288,7 +1291,7 @@ fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String>
     let expr_inc = TestTempDir::new("hygiene-inc-expr")?;
     expr_inc.write(
             "crates/demo/src/lib.rs",
-            "use vstd::prelude as EventLog;\nfn f() { core::include!(concat!(\"sub/\", \"body.inc\")) }\n",
+            "#![forbid(unsafe_code)]\nuse vstd::prelude as EventLog;\nfn f() { core::include!(concat!(\"sub/\", \"body.inc\")) }\n",
         )?;
     expr_inc.write("crates/demo/src/sub/body.inc", "EventLog::admit();\n")?;
     let err = check_rust_hygiene(&expr_inc.path);
@@ -1301,7 +1304,7 @@ fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String>
     let mod_inc = TestTempDir::new("hygiene-mod-path")?;
     mod_inc.write(
             "crates/demo/src/lib.rs",
-            "#[path = \"sub\"]\nmod outer {\n    #[cfg_attr(all(), path = \"escape.inc\")]\n    pub(crate) mod inner;\n}\n",
+            "#![forbid(unsafe_code)]\n#[path = \"sub\"]\nmod outer {\n    #[cfg_attr(all(), path = \"escape.inc\")]\n    pub(crate) mod inner;\n}\n",
         )?;
     mod_inc.write(
         "crates/demo/src/sub/escape.inc",
@@ -1317,7 +1320,7 @@ fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String>
     // 5. Top-level #[path = "part.inc"] in src/a.rs resolves src/part.inc (not src/a/part.inc),
     //    while un-attributed inline `mod inner` resolves src/a/inner/leaf.inc.
     let sibling_precedence = TestTempDir::new("hygiene-mod-path-precedence")?;
-    sibling_precedence.write("crates/demo/src/lib.rs", "pub mod a;\n")?;
+    sibling_precedence.write("crates/demo/src/lib.rs", "#![forbid(unsafe_code)]\npub mod a;\n")?;
     sibling_precedence.write("crates/demo/src/a.rs", "#[path = \"part.inc\"] pub mod part;\n")?;
     sibling_precedence.write("crates/demo/src/a/part.inc", "pub fn clean_decoy() {}\n")?;
     sibling_precedence.write("crates/demo/src/part.inc", "#[coverage(off)]\npub fn bad() {}\n")?;
@@ -1328,7 +1331,7 @@ fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String>
     );
 
     let inline_submod = TestTempDir::new("hygiene-inline-submod-path")?;
-    inline_submod.write("crates/demo/src/lib.rs", "pub mod a;\n")?;
+    inline_submod.write("crates/demo/src/lib.rs", "#![forbid(unsafe_code)]\npub mod a;\n")?;
     inline_submod.write(
         "crates/demo/src/a.rs",
         "pub mod inner { #[path = \"leaf.inc\"] pub mod leaf; }\n",
@@ -1348,13 +1351,59 @@ fn hygiene_follows_included_and_path_non_rs_source_files() -> Result<(), String>
 #[test]
 fn hygiene_propagates_inherited_verus_aliases_through_local_realiases() -> Result<(), String> {
     let dir = TestTempDir::new("hygiene-inherited-realias")?;
-    dir.write("crates/demo/src/lib.rs", "use vstd::prelude as V;\ninclude!(\"child.inc\");\n")?;
+    dir.write(
+        "crates/demo/src/lib.rs",
+        "#![forbid(unsafe_code)]\nuse vstd::prelude as V;\ninclude!(\"child.inc\");\n",
+    )?;
     dir.write("crates/demo/src/child.inc", "use V as X;\npub fn bypass() { X::admit(); }\n")?;
     let err = check_rust_hygiene(&dir.path);
     assert!(
         err.as_ref().is_err_and(|m| m.contains("child.inc") && m.contains("`admit`")),
         "expected inherited realias violation in child.inc, got: {err:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn hygiene_requires_forbid_unsafe_code_on_all_crate_roots() -> Result<(), String> {
+    let clean = TestTempDir::new("hygiene-forbid-unsafe-clean")?;
+    clean.write("crates/demo/src/lib.rs", "#![forbid(unsafe_code)]\npub mod sub;\n")?;
+    clean.write("crates/demo/src/sub.rs", "pub fn ok() {}\n")?;
+    clean.write("apps/cli/src/main.rs", "#![forbid(unsafe_code)]\nfn main() {}\n")?;
+    clean.write("apps/cli/src/bin/alias.rs", "#![forbid(unsafe_code)]\nfn main() {}\n")?;
+    clean.write("xtask/src/main.rs", "#![forbid(unsafe_code)]\nfn main() {}\n")?;
+    assert_eq!(check_rust_hygiene(&clean.path), Ok(()));
+
+    for (label, rel_path, content) in [
+        ("missing in crate lib.rs", "crates/demo/src/lib.rs", "pub fn ok() {}\n"),
+        ("missing in app main.rs", "apps/cli/src/main.rs", "fn main() {}\n"),
+        ("missing in app bin target", "apps/cli/src/bin/alias.rs", "fn main() {}\n"),
+        ("missing in xtask main.rs", "xtask/src/main.rs", "fn main() {}\n"),
+        (
+            "conditional cfg_attr forbid",
+            "crates/demo/src/lib.rs",
+            "#![cfg_attr(not(test), forbid(unsafe_code))]\npub fn ok() {}\n",
+        ),
+        (
+            "outer forbid attribute",
+            "crates/demo/src/lib.rs",
+            "#[forbid(unsafe_code)]\npub fn ok() {}\n",
+        ),
+        (
+            "commented out forbid",
+            "crates/demo/src/lib.rs",
+            "// #![forbid(unsafe_code)]\npub fn ok() {}\n",
+        ),
+    ] {
+        let dir = TestTempDir::new("hygiene-forbid-unsafe-bad")?;
+        dir.write(rel_path, content)?;
+        let err = check_rust_hygiene(&dir.path);
+        assert!(
+            err.as_ref().is_err_and(|m| m.contains("missing crate-root `#![forbid(unsafe_code)]`")),
+            "case `{label}` expected missing forbid(unsafe_code) error, got: {err:?}"
+        );
+    }
+
     Ok(())
 }
 
