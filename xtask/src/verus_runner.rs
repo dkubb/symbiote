@@ -1,11 +1,14 @@
-//! Verus formal verification discovery and execution (`cargo xtask verus`).
+//! Verus formal verification discovery, obligation floors, and execution
+//! (`cargo xtask verus`).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
 
+use proc_macro2::{Delimiter, Spacing, TokenTree};
 use regex_lite::Regex;
 use yaml_rust2::YamlLoader;
 
@@ -35,6 +38,329 @@ static VERUS_CLI_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*Version:[ \t]*([0-9A-Za-z._-]{1,64})[ \t]*$")
         .expect("VERUS_CLI_VERSION_RE must compile")
 });
+
+// Anchored line matcher for Verus verification summaries
+// (`verification results:: <verified> verified, <errors> errors`).
+static VERUS_RESULTS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::expect_used,
+        reason = "compile-time static regex literal verified by unit tests"
+    )]
+    Regex::new(
+        r"(?m)^[ \t]*verification results::[ \t]*([0-9]{1,9})[ \t]+verified,[ \t]*([0-9]{1,9})[ \t]+errors[ \t]*$",
+    )
+    .expect("VERUS_RESULTS_RE must compile")
+});
+
+/// Per-package Verus verified-obligation minimum floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerusObligationFloor {
+    /// Cargo package name (`[package].name`).
+    pub(crate) package: &'static str,
+    /// Minimum verified obligation count required under base `verus` features.
+    pub(crate) min_verified: usize,
+    /// Optional higher floor when the non-default `routing` feature is enabled.
+    pub(crate) routing_min_verified: Option<usize>,
+}
+
+/// Checked-in per-package Verus verified-obligation minimum floors across all
+/// 14 verified packages (`crates/*`, `apps/symbiote`, and `xtask`).
+///
+/// Enforced as `verified >= floor` so parallel additions pass cleanly while
+/// proof deletions or regressions fail `cargo xtask verus` closed.
+pub(crate) const VERUS_OBLIGATION_FLOORS: &[VerusObligationFloor] = &[
+    VerusObligationFloor { package: "symbiote", min_verified: 482, routing_min_verified: None },
+    VerusObligationFloor {
+        package: "symbiote-adapter-cli",
+        min_verified: 483,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-adapter-llm",
+        min_verified: 144,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-atlas",
+        min_verified: 59,
+        routing_min_verified: Some(223),
+    },
+    VerusObligationFloor {
+        package: "symbiote-context",
+        min_verified: 77,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-event-log",
+        min_verified: 67,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-kernel",
+        min_verified: 343,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-petri",
+        min_verified: 135,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-plan",
+        min_verified: 199,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-provider-contract",
+        min_verified: 24,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-runtime",
+        min_verified: 240,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor {
+        package: "symbiote-scheduler",
+        min_verified: 148,
+        routing_min_verified: None,
+    },
+    VerusObligationFloor { package: "symbiote-sim", min_verified: 14, routing_min_verified: None },
+    VerusObligationFloor { package: "xtask", min_verified: 419, routing_min_verified: None },
+];
+
+/// Reviewed snapshot entry for an exported verified helper's `ensures` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExportedHelperEnsures {
+    /// Repository-relative path to the Rust source file.
+    pub(crate) rel_path: &'static str,
+    /// Exported (`pub` or `pub(crate)`) verified exec function identifier.
+    pub(crate) fn_name: &'static str,
+    /// Canonicalized `ensures` token stream snapshot.
+    pub(crate) ensures: &'static str,
+}
+
+pub(crate) fn required_verus_obligation_floor(pkg: &str, features: &str) -> Result<usize, String> {
+    let entry = VERUS_OBLIGATION_FLOORS.iter().find(|entry| entry.package == pkg).ok_or_else(
+        || {
+            format!(
+                "no checked-in Verus verified-obligation floor for package `{pkg}`; add an entry to `VERUS_OBLIGATION_FLOORS`"
+            )
+        },
+    )?;
+    let has_routing = features.split(',').any(|feat| feat.trim() == "routing");
+    Ok(if has_routing {
+        entry.routing_min_verified.unwrap_or(entry.min_verified)
+    } else {
+        entry.min_verified
+    })
+}
+
+fn parse_ascii_digits(raw: &str) -> usize {
+    let mut acc = 0usize;
+    for b in raw.bytes() {
+        acc = acc.saturating_mul(10).saturating_add(usize::from(b.saturating_sub(b'0')));
+    }
+    acc
+}
+
+pub(crate) fn parse_verus_verified_count(
+    stdout: &str,
+    pkg: &str,
+    features: &str,
+) -> Result<usize, String> {
+    let mut matched = false;
+    let mut total_verified = 0usize;
+    for caps in VERUS_RESULTS_RE.captures_iter(stdout) {
+        let verified = parse_ascii_digits(&caps[1]);
+        let errors = parse_ascii_digits(&caps[2]);
+        if errors != 0 {
+            return Err(format!(
+                "Verus reported {errors} verification error(s) for `{pkg}` (`{features}`)"
+            ));
+        }
+        total_verified = total_verified.saturating_add(verified);
+        matched = true;
+    }
+    if !matched {
+        return Err(format!(
+            "missing Verus `verification results:: <N> verified, 0 errors` output for `{pkg}` (`{features}`)"
+        ));
+    }
+    Ok(total_verified)
+}
+
+pub(crate) fn check_verus_obligation_floor(
+    pkg: &str,
+    features: &str,
+    stdout: &str,
+) -> Result<(usize, usize), String> {
+    let floor = required_verus_obligation_floor(pkg, features)?;
+    let verified = parse_verus_verified_count(stdout, pkg, features)?;
+    if verified < floor {
+        return Err(format!(
+            "Verus verified-obligation regression for `{pkg}` (`{features}`): verified {verified} < floor {floor}"
+        ));
+    }
+    Ok((verified, floor))
+}
+
+fn is_ident(tt: &TokenTree, expected: &str) -> bool {
+    matches!(tt, TokenTree::Ident(id) if id == expected)
+}
+
+fn push_canonical_tokens(tokens: &[TokenTree], out: &mut String) {
+    let mut needs_space = false;
+    for tt in tokens {
+        if needs_space {
+            out.push(' ');
+        }
+        match tt {
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ('(', ')'),
+                    Delimiter::Brace => ('{', '}'),
+                    Delimiter::Bracket | Delimiter::None => ('[', ']'),
+                };
+                out.push(open);
+                let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+                push_canonical_tokens(&inner, out);
+                out.push(close);
+                needs_space = true;
+            }
+            TokenTree::Punct(punct) => {
+                out.push(punct.as_char());
+                needs_space = punct.spacing() == Spacing::Alone;
+            }
+            TokenTree::Ident(ident) => {
+                out.push_str(&ident.to_string());
+                needs_space = true;
+            }
+            TokenTree::Literal(lit) => {
+                out.push_str(&lit.to_string());
+                needs_space = true;
+            }
+        }
+    }
+}
+
+fn collect_exported_fn_ensures(tokens: &[TokenTree], out: &mut BTreeMap<String, String>) {
+    let mut i = 0;
+    while i < tokens.len() {
+        if !is_ident(&tokens[i], "pub") {
+            i += 1;
+            continue;
+        }
+        let mut cursor = i + 1;
+        if tokens.get(cursor).is_some_and(
+            |tt| matches!(tt, TokenTree::Group(g) if g.delimiter() == Delimiter::Parenthesis),
+        ) {
+            cursor += 1;
+        }
+        if tokens.get(cursor).is_some_and(|tt| is_ident(tt, "const")) {
+            cursor += 1;
+        }
+        if !tokens.get(cursor).is_some_and(|tt| is_ident(tt, "fn")) {
+            i += 1;
+            continue;
+        }
+        cursor += 1;
+        let Some(TokenTree::Ident(fn_ident)) = tokens.get(cursor) else {
+            i = cursor;
+            continue;
+        };
+        let fn_name = fn_ident.to_string();
+        cursor += 1;
+
+        let mut ensures_tokens = Vec::new();
+        let mut in_ensures = false;
+        let mut expecting_expr_brace = false;
+        while cursor < tokens.len() {
+            let tt = &tokens[cursor];
+            if matches!(tt, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace) {
+                if in_ensures && expecting_expr_brace {
+                    ensures_tokens.push(tt.clone());
+                    expecting_expr_brace = false;
+                    cursor += 1;
+                    continue;
+                }
+                cursor += 1;
+                break;
+            }
+            if is_ident(tt, "ensures") {
+                in_ensures = true;
+                expecting_expr_brace = false;
+            } else if is_ident(tt, "decreases") || is_ident(tt, "opens_invariants") {
+                in_ensures = false;
+                expecting_expr_brace = false;
+            } else if in_ensures {
+                if is_ident(tt, "match") || is_ident(tt, "if") || is_ident(tt, "else") {
+                    expecting_expr_brace = true;
+                } else if matches!(tt, TokenTree::Punct(p) if p.as_char() == ',') {
+                    expecting_expr_brace = false;
+                }
+                ensures_tokens.push(tt.clone());
+            }
+            cursor += 1;
+        }
+
+        let mut canonical = String::new();
+        push_canonical_tokens(&ensures_tokens, &mut canonical);
+        let trimmed = canonical.trim().trim_end_matches(',').trim().to_owned();
+        out.insert(fn_name, trimmed);
+        i = cursor;
+    }
+}
+
+pub(crate) fn extract_exported_helper_ensures(
+    source: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let file =
+        syn::parse_file(source).map_err(|err| format!("failed to parse Rust source: {err}"))?;
+    let mut out = BTreeMap::new();
+    for item in file.items {
+        let syn::Item::Macro(item_macro) = item else {
+            continue;
+        };
+        if item_macro.mac.path.segments.last().is_none_or(|seg| seg.ident != "verus") {
+            continue;
+        }
+        let tokens: Vec<TokenTree> = item_macro.mac.tokens.into_iter().collect();
+        collect_exported_fn_ensures(&tokens, &mut out);
+    }
+    Ok(out)
+}
+
+pub(crate) fn verify_exported_helper_ensures(
+    repo_root: &Path,
+    expected: &[ExportedHelperEnsures],
+) -> Result<(), String> {
+    let mut parsed_files: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
+    for entry in expected {
+        if !parsed_files.contains_key(entry.rel_path) {
+            let path = repo_root.join(entry.rel_path);
+            let source = fs::read_to_string(&path)
+                .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+            let extracted = extract_exported_helper_ensures(&source)
+                .map_err(|err| format!("in `{}`: {err}", path.display()))?;
+            parsed_files.insert(entry.rel_path, extracted);
+        }
+        let Some(actual) = parsed_files.get(entry.rel_path).and_then(|m| m.get(entry.fn_name))
+        else {
+            return Err(format!(
+                "missing exported verified helper `{}` in `{}`",
+                entry.fn_name, entry.rel_path,
+            ));
+        };
+        if actual != entry.ensures {
+            return Err(format!(
+                "weakened or modified `ensures` clause for `{}` in `{}`:\n  expected: {}\n  actual:   {}",
+                entry.fn_name, entry.rel_path, entry.ensures, actual,
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn extract_ci_verus_pin(ci_yml: &str) -> Result<String, String> {
     let mut pinned: Option<String> = None;
@@ -257,7 +583,209 @@ pub(crate) fn discover_xtask_verus_enabled(repo_root: &Path) -> Result<bool, Str
     Ok(table_has_verus_verify(&table))
 }
 
+fn verus_partial_target_dir(repo_root: &Path, manifest_path: Option<&str>) -> PathBuf {
+    let base = match (env::var_os("CARGO_TARGET_DIR"), manifest_path) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(mp)) => repo_root.join(mp).parent().unwrap_or(repo_root).join("target"),
+        (None, None) => repo_root.join("target"),
+    };
+    base.join("verus-partial")
+}
+
+fn clean_verus_partial_package(
+    repo_root: &Path,
+    manifest_path: Option<&str>,
+    pkg: &str,
+) -> Result<(), String> {
+    let target_dir = verus_partial_target_dir(repo_root, manifest_path);
+    if !target_dir.is_dir() {
+        return Ok(());
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(repo_root).arg("clean");
+    if let Some(mp) = manifest_path {
+        cmd.args(["--manifest-path", mp]);
+    }
+    cmd.arg("--target-dir").arg(&target_dir).args(["-p", pkg]);
+    let output = cmd
+        .output()
+        .map_err(|err| format!("failed to run `cargo clean -p {pkg}` for verus-partial: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`cargo clean -p {pkg}` failed in `{}`: {}",
+            target_dir.display(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Reviewed snapshot of exported verified helper `ensures` clauses across the
+/// five core crates (`symbiote-petri`, `symbiote-event-log`, `symbiote-context`,
+/// `symbiote-kernel`, `symbiote-scheduler`).
+///
+/// Deleting or weakening any snapshotted `ensures` clause fails both
+/// `cargo nextest run --manifest-path xtask/Cargo.toml` and `cargo xtask verus`.
+pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-petri/src/proofs.rs",
+        fn_name: "allocate_fresh_place_ids",
+        ensures: "out @. len () <= count , out @. len () == (if spec_fresh_count_in_range (existing_raw @, 1 , 4096) <= count as nat {spec_fresh_count_in_range (existing_raw @, 1 , 4096)} else {count as nat}) , existing_raw @. len () + count <= 4096 ==> out @. len () == count , forall | a : int , b : int | 0 <= a < b < out @. len () ==> (# [trigger] out @ [a]) @ < (# [trigger] out @ [b]) @, forall | k : int , e : int | 0 <= k < out @. len () && 0 <= e < existing_raw @. len () ==> (# [trigger] out @ [k]) @ != (# [trigger] existing_raw @ [e])",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-petri/src/proofs.rs",
+        fn_name: "allocate_fresh_transition_ids",
+        ensures: "out @. len () <= count , out @. len () == (if spec_fresh_count_in_range (existing_raw @, 1 , 4096) <= count as nat {spec_fresh_count_in_range (existing_raw @, 1 , 4096)} else {count as nat}) , existing_raw @. len () + count <= 4096 ==> out @. len () == count , forall | a : int , b : int | 0 <= a < b < out @. len () ==> (# [trigger] out @ [a]) @ < (# [trigger] out @ [b]) @, forall | k : int , e : int | 0 <= k < out @. len () && 0 <= e < existing_raw @. len () ==> (# [trigger] out @ [k]) @ != (# [trigger] existing_raw @ [e])",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-petri/src/proofs.rs",
+        fn_name: "allocate_fresh_u16_ids",
+        ensures: "out @. len () == (if spec_fresh_count_in_range (existing @, 1 , max_id as int) <= count as nat {spec_fresh_count_in_range (existing @, 1 , max_id as int)} else {count as nat}) , out @. len () <= count , existing @. len () + count <= max_id as int ==> out @. len () == count , spec_fresh_ids (out @, existing @, max_id)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-petri/src/proofs.rs",
+        fn_name: "count_place_occurrences",
+        ensures: "out as nat == spec_count_in_seq (places @, target)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-petri/src/proofs.rs",
+        fn_name: "find_conflict_arc_pair",
+        ensures: "out . is_none () <==> spec_arcs_conflict_resolved (arcs @) , out matches Some ((i , j)) ==> (i < arcs @. len () && j < arcs @. len () && i < j && spec_pair_has_conflict (arcs @ [i as int] , arcs @ [j as int]))",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-petri/src/proofs.rs",
+        fn_name: "slice_contains_u16",
+        ensures: "out <==> (exists | i : int | 0 <= i < haystack @. len () && (# [trigger] haystack @ [i]) == needle)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-event-log/src/log.rs",
+        fn_name: "can_record_rejected",
+        ensures: "out <==> (rejected_len < max_rejected)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-event-log/src/log.rs",
+        fn_name: "compute_next_depth",
+        ensures: "cause_depths @. len () == 0 ==> (out matches Some (d) && d @ == 0) , cause_depths @. len () > 0 ==> match out {Some (d) => (forall | i : int | 0 <= i < cause_depths @. len () ==> (# [trigger] cause_depths @ [i]) @ < d @) && (exists | i : int | 0 <= i < cause_depths @. len () && d @ == (# [trigger] cause_depths @ [i]) @ + 1) , None => exists | i : int | 0 <= i < cause_depths @. len () && (# [trigger] cause_depths @ [i]) @ == 65_535 ,}",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-context/src/lib.rs",
+        fn_name: "check_store_capacity",
+        ensures: "out matches Ok (next_len) ==> (current_len < MAX_CONTEXT_STORE_ENTRIES && next_len == current_len + 1 && next_len <= MAX_CONTEXT_STORE_ENTRIES) , out matches Err (err) ==> (err == ContextError :: StoreCapacityExceeded && current_len >= MAX_CONTEXT_STORE_ENTRIES)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-context/src/lib.rs",
+        fn_name: "checked_add_payload_bytes",
+        ensures: "out matches Ok (next) ==> (next as nat == total as nat + item_bytes as nat && next <= MAX_CONTEXT_TOTAL_BYTES) , out matches Err (err) ==> (err == ContextError :: ByteLimitExceeded && total as nat + item_bytes as nat > MAX_CONTEXT_TOTAL_BYTES)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-context/src/lib.rs",
+        fn_name: "checked_total_payload_bytes",
+        ensures: "out matches Ok (total) ==> (total as nat == spec_sum_bytes (sizes @, sizes @. len ()) && total <= MAX_CONTEXT_TOTAL_BYTES) , out matches Err (err) ==> (err == ContextError :: ByteLimitExceeded && spec_sum_bytes (sizes @, sizes @. len ()) > MAX_CONTEXT_TOTAL_BYTES)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-context/src/verus_proofs.rs",
+        fn_name: "context_id_next_raw",
+        ensures: "2 <= out && out <= 9_223_372_036_854_775_808 , out == id @ + 1",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-context/src/verus_proofs.rs",
+        fn_name: "exec_common_prefix_len_u64",
+        ensures: "inputs @. len () == 0 ==> out == 0 , inputs @. len () > 0 ==> (out as int == spec_common_prefix_len (spec_slice_views (inputs @)) && spec_is_common_prefix (spec_slice_views (inputs @) , out as int) && spec_is_maximal_common_prefix (spec_slice_views (inputs @) , out as int))",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-context/src/verus_proofs.rs",
+        fn_name: "exec_extend_u64",
+        ensures: "out matches Ok (ctx) ==> (ctx @ =~= base @ + suffix @ && ctx @. len () <= MAX_CONTEXT_ITEMS) , out matches Err (err) ==> (err == ContextError :: LimitExceeded && base @. len () + suffix @. len () > MAX_CONTEXT_ITEMS)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-context/src/verus_proofs.rs",
+        fn_name: "exec_join_u64",
+        ensures: "inputs_in_port_order @. len () == 0 ==> out == Err (ContextError :: EmptyJoin) , out matches Err (ContextError :: EmptyJoin) ==> inputs_in_port_order @. len () == 0 , out matches Err (ContextError :: LimitExceeded) ==> (inputs_in_port_order @. len () > 0 && spec_join (spec_context_views (inputs_in_port_order @)) . len () > MAX_CONTEXT_ITEMS) , out matches Ok (ctx) ==> (inputs_in_port_order @. len () > 0 && ctx @. len () <= MAX_CONTEXT_ITEMS && ctx @ =~= spec_join (spec_context_views (inputs_in_port_order @)) && ({let views = spec_context_views (inputs_in_port_order @) ; let p = spec_common_prefix_len (views) ; p <= ctx @. len () && ctx @. subrange (0 , p) =~= views [0] . subrange (0 , p) && ctx @. subrange (p , ctx @. len () as int) =~= spec_suffix_concat (views , p)}) && (inputs_in_port_order @. len () == 1 ==> ctx @ =~= inputs_in_port_order @ [0] @))",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_composite_entry_outcome",
+        ensures: "out == spec_composite_entry_outcome_from_first (first_consumed_tag , default_outcome) , first_consumed_tag matches Some (tag) ==> out == tag , first_consumed_tag is None ==> out == default_outcome",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_expansion_resolution",
+        ensures: "out == spec_valid_expansion_resolution (state , structural_admissibility , highest_revision , action ,) , state . spec_is_resolved () ==> out is None , (action == ExpansionAction :: Admit && (! structural_admissibility . spec_is_admissible () || ! highest_revision . spec_has_next ())) ==> out is None , (action == ExpansionAction :: Reject && structural_admissibility . spec_is_admissible () && highest_revision . spec_has_next ()) ==> out is None , out matches Some (next) ==> (state == ExpansionState :: Pending && next . spec_is_resolved ())",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_late_notification_allowed",
+        ensures: "spec_valid_late_notification (phase , recorded_count) <==> out is Some , out matches Some (next) ==> (spec_accepts_late_notification_phase (phase) && next @ == recorded_count @ + 1 && next @ <= 64) , ! spec_accepts_late_notification_phase (phase) ==> out is None , ! recorded_count . spec_can_record () ==> out is None",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_phase_transition",
+        ensures: "out == spec_valid_transition (phase , cancel_requested , has_retry_evidence , action) , out matches Some (res) ==> (res . emits_data_tokens ==> action == LifecycleAction :: Succeed) , (phase == JobPhase :: CancelObserved && action == LifecycleAction :: Succeed) ==> out is None , (phase == JobPhase :: CancelObserved && action == LifecycleAction :: MarkInDoubt) ==> out is None , (action == LifecycleAction :: Retry && ! has_retry_evidence) ==> out is None , (action == LifecycleAction :: Retry && cancel_requested) ==> out is None , out matches Some (res) ==> (res . next_phase == JobPhase :: Running ==> (phase == JobPhase :: Submitted || phase == JobPhase :: InDoubt)) , out matches Some (res) ==> (spec_admitted_weight (res . next_phase) - spec_admitted_weight (phase) == res . admission_delta as int)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_retry_evidence_allowed",
+        ensures: "spec_valid_retry_evidence (phase , cancel_requested , recorded_count) <==> out is Some , out matches Some (next) ==> (matches ! (phase , JobPhase :: InDoubt) && ! cancel_requested && next @ == recorded_count @ + 1 && next @ <= 16) , ! matches ! (phase , JobPhase :: InDoubt) ==> out is None , cancel_requested ==> out is None , ! recorded_count . spec_can_record () ==> out is None",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_revision_strictly_increasing",
+        ensures: "out <==> proposed @ > current @",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_scope_action",
+        ensures: "out == spec_valid_scope_action (output_state , role , action) , (action == ScopeAction :: ExitComposite && role == ScopeRole :: Root) ==> out is None , (action == ScopeAction :: ExitComposite && role == ScopeRole :: Child) ==> out == Some (ScopeOutputState :: Returned) , (action != ScopeAction :: ExitComposite) ==> out == Some (output_state)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_session_late_notification_allowed",
+        ensures: "spec_valid_session_late_notification (phase , job_count , session_count) <==> out is Some , out matches Some ((next_job , next_session)) ==> (spec_accepts_late_notification_phase (phase) && next_job @ == job_count @ + 1 && next_job @ <= 64 && next_session @ == session_count @ + 1 && next_session @ <= 512) , ! spec_accepts_late_notification_phase (phase) ==> out is None , ! job_count . spec_can_record () ==> out is None , ! session_count . spec_can_record () ==> out is None",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_splice_admissibility",
+        ensures: "out . spec_is_admissible () <==> (structural_admissibility . spec_is_admissible () && highest_revision . spec_has_next ())",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "checked_provenance_join_len",
+        ensures: "out matches Some (total) ==> (total as int == spec_sum (delta_lens @) && total <= KERNEL_MAX_CONTEXT_ITEMS) , out is None ==> spec_sum (delta_lens @) > KERNEL_MAX_CONTEXT_ITEMS",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-scheduler/src/proofs.rs",
+        fn_name: "classify_disposition",
+        ensures: "out == spec_classify_disposition (created_queue , available_capacity @ as int , admitted @ as int , unmatched_tokens , ready_work ,) , (created_queue == CreatedQueueState :: NonEmpty && available_capacity @ > 0) <==> (out == DispositionKind :: Selected) , (! (created_queue == CreatedQueueState :: NonEmpty && available_capacity @ > 0) && (created_queue == CreatedQueueState :: NonEmpty || admitted @ > 0)) <==> (out == DispositionKind :: Blocked) , (created_queue == CreatedQueueState :: Empty && admitted @ == 0 && unmatched_tokens == UnmatchedTokenState :: Present && ready_work == ReadyWorkState :: None) <==> (out == DispositionKind :: Stuck) , (created_queue == CreatedQueueState :: Empty && admitted @ == 0 && (unmatched_tokens == UnmatchedTokenState :: None || ready_work == ReadyWorkState :: Available)) <==> (out == DispositionKind :: Waiting)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-scheduler/src/proofs.rs",
+        fn_name: "compare_tie_break",
+        ensures: "out == spec_tie_break_lt (lhs , rhs)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-scheduler/src/proofs.rs",
+        fn_name: "remaining_capacity",
+        ensures: "out == spec_remaining_capacity (capacity @ as int , admitted @ as int) , admitted @ <= capacity @ ==> out == capacity @ - admitted @, admitted @ >= capacity @ ==> out == 0 , out <= capacity @, out <= 1024",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-scheduler/src/proofs.rs",
+        fn_name: "selected_batch_limit",
+        ensures: "out . is_some () <==> (created @ > 0 && spec_remaining_capacity (capacity @ as int , admitted @ as int) > 0) , out matches Some (limit) ==> (limit @ == spec_selected_count (capacity @ as int , admitted @ as int , created @ as int ,) && 1 <= limit @ && limit @ <= 1024 && limit @ <= created @)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-scheduler/src/proofs.rs",
+        fn_name: "selected_count",
+        ensures: "out == spec_selected_count (capacity @ as int , admitted @ as int , created @ as int ,) , out <= spec_remaining_capacity (capacity @ as int , admitted @ as int) , out <= created @, out <= capacity @, out <= 1024 , admitted @ <= capacity @ ==> out + admitted @ <= capacity @",
+    },
+];
+
+pub(crate) fn verify_core_helper_ensures_manifest(repo_root: &Path) -> Result<(), String> {
+    verify_exported_helper_ensures(repo_root, CORE_HELPER_ENSURES_MANIFEST)
+}
+
 pub(crate) fn run_verus(repo_root: &Path) -> Result<(), String> {
+    verify_core_helper_ensures_manifest(repo_root)?;
     let packages = discover_verus_packages(repo_root)?;
     let xtask_verus_enabled = discover_xtask_verus_enabled(repo_root)?;
     if packages.is_empty() && !xtask_verus_enabled {
@@ -276,11 +804,13 @@ pub(crate) fn run_verus(repo_root: &Path) -> Result<(), String> {
     };
 
     for pkg in packages {
+        clean_verus_partial_package(repo_root, None, &pkg.name)?;
         for features in plan_verus_feature_sets(&pkg) {
             run_verus_for_features(repo_root, &program, &envs, &pkg.name, features)?;
         }
     }
     if xtask_verus_enabled {
+        clean_verus_partial_package(repo_root, Some("xtask/Cargo.toml"), "xtask")?;
         run_verus_for_manifest(repo_root, &program, &envs, "xtask/Cargo.toml", "xtask", "verus")?;
     }
     Ok(())
@@ -293,7 +823,7 @@ fn run_verus_for_features(
     pkg: &str,
     features: &str,
 ) -> Result<(), String> {
-    let args = ["verify", "--features", features, "--no-default-features", "--package", pkg];
+    let args = ["focus", "--features", features, "--no-default-features", "--package", pkg];
     run_verus_command(repo_root, program, envs, &args, pkg, features)
 }
 
@@ -306,7 +836,7 @@ fn run_verus_for_manifest(
     features: &str,
 ) -> Result<(), String> {
     let args = [
-        "verify",
+        "focus",
         "--manifest-path",
         manifest_path,
         "--features",
@@ -346,6 +876,8 @@ fn run_verus_command(
             "`{pkg}` emitted Verus auto-chosen trigger notes with `--features {features}`"
         ));
     }
+    let (verified, floor) = check_verus_obligation_floor(pkg, features, &stdout)?;
+    println!("verus floor: `{pkg}` (`{features}`) verified {verified} >= floor {floor}");
     Ok(())
 }
 

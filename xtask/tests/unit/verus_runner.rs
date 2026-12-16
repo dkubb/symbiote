@@ -213,7 +213,32 @@ fn read_local_verus_version_falls_back_to_verus_cli_and_fails_closed_when_absent
         fs::set_permissions(&verus_script, perms).map_err(|err| format!("chmod failed: {err}"))?;
 
         assert_eq!(read_local_verus_version(&dir.path)?, "0.2026.12.06.d8ac11a".to_owned());
+
+        dir.write("verus", "#!/bin/sh\nprintf 'no version line\\n'\n")?;
+        assert!(
+            read_local_verus_version(&dir.path)
+                .as_ref()
+                .is_err_and(|m| m.contains("could not parse `Version:`"))
+        );
+
+        dir.write("verus", "#!/bin/sh\nexit 1\n")?;
+        assert!(
+            read_local_verus_version(&dir.path)
+                .as_ref()
+                .is_err_and(|m| m.contains("--version` exited with"))
+        );
     }
+
+    dir.write("version.json", "{}")?;
+    assert!(
+        read_local_verus_version(&dir.path)
+            .as_ref()
+            .is_err_and(|m| m.contains("missing non-empty `verus.version`"))
+    );
+    dir.write("version.json", ":::invalid:::\n  [")?;
+    assert!(
+        read_local_verus_version(&dir.path).as_ref().is_err_and(|m| m.contains("failed to parse"))
+    );
 
     Ok(())
 }
@@ -251,4 +276,283 @@ fn plans_verus_feature_matrix_including_schemars_and_routing_combinations() {
             "verus,serde,schemars,routing",
         ]
     );
+}
+
+#[test]
+fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missing_output() {
+    // Exact floor and above-floor counts pass (minimum floor allows parallel additions).
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-petri",
+            "verus",
+            "verification results:: 135 verified, 0 errors\n"
+        ),
+        Ok((135, 135))
+    );
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-petri",
+            "verus,serde",
+            "verification results:: 142 verified, 0 errors\n"
+        ),
+        Ok((142, 135))
+    );
+    // Multi-target package (`apps/symbiote`: lib + thin bins) sums verified counts.
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote",
+            "verus",
+            "verification results:: 482 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
+        ),
+        Ok((482, 482))
+    );
+    // Feature-sensitive floor (`symbiote-atlas` with `routing` requires >= 223).
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-atlas",
+            "verus",
+            "verification results:: 59 verified, 0 errors\n"
+        ),
+        Ok((59, 59))
+    );
+    assert_eq!(
+        super::check_verus_obligation_floor(
+            "symbiote-atlas",
+            "verus,serde,routing",
+            "verification results:: 223 verified, 0 errors\n"
+        ),
+        Ok((223, 223))
+    );
+    assert_eq!(super::required_verus_obligation_floor("symbiote-petri", "verus,routing"), Ok(135));
+
+    // Dropping below the floor fails closed.
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-petri",
+            "verus",
+            "verification results:: 134 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(
+            |m| m.contains("verified-obligation regression") && m.contains("134 < floor 135")
+        )
+    );
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-atlas",
+            "verus,routing",
+            "verification results:: 59 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("59 < floor 223"))
+    );
+
+    // Missing Verus summary output fails closed.
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-petri",
+            "verus",
+            "    Finished `dev` profile target(s) in 0.10s\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("missing Verus `verification results::"))
+    );
+
+    // Non-zero Verus errors fail closed even if verified count meets floor.
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-petri",
+            "verus",
+            "verification results:: 135 verified, 1 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("reported 1 verification error"))
+    );
+
+    // Unknown package fails closed.
+    assert!(
+        super::check_verus_obligation_floor(
+            "symbiote-unknown",
+            "verus",
+            "verification results:: 10 verified, 0 errors\n",
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("no checked-in Verus verified-obligation floor"))
+    );
+}
+
+fn repo_root_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map_or_else(PathBuf::new, std::path::Path::to_path_buf)
+}
+
+#[test]
+fn verus_obligation_floors_cover_every_discovered_workspace_package_and_xtask() -> Result<(), String>
+{
+    let repo_root = repo_root_dir();
+
+    let mut expected_pkgs: Vec<String> =
+        super::discover_verus_packages(&repo_root)?.into_iter().map(|p| p.name).collect();
+    if super::discover_xtask_verus_enabled(&repo_root)? {
+        expected_pkgs.push("xtask".to_owned());
+    }
+    expected_pkgs.sort();
+
+    let mut floor_pkgs: Vec<String> =
+        super::VERUS_OBLIGATION_FLOORS.iter().map(|entry| entry.package.to_owned()).collect();
+    floor_pkgs.sort();
+
+    assert_eq!(floor_pkgs, expected_pkgs);
+    assert!(super::VERUS_OBLIGATION_FLOORS.iter().all(|entry| entry.min_verified > 0));
+    Ok(())
+}
+
+#[test]
+fn core_helper_ensures_manifest_matches_repo_and_detects_deletion_or_weakening()
+-> Result<(), String> {
+    let repo_root = repo_root_dir();
+
+    // Live repo verification across all 5 core crates.
+    assert_eq!(super::verify_core_helper_ensures_manifest(&repo_root), Ok(()));
+
+    // Synthetic fixture covering match/if/else/decreases/opens_invariants, non-fn pub items,
+    // non-verus macros, extra helpers, deletion, and weakening.
+    let dir = VerusTempDir::new("ensures-manifest")?;
+    dir.write(
+        "src/proofs.rs",
+        concat!(
+            "macro_rules! other { () => {}; }\n",
+            "other!();\n",
+            "verin::verus! {\n",
+            "    pub struct Ignored;\n",
+            "    pub fn ();\n",
+            "    pub open spec fn ignored_spec(x: int) -> bool { x >= 0 }\n",
+            "    pub fn no_ident_guard() -> (out: bool)\n",
+            "        ensures\n",
+            "            if out { true } else { false },\n",
+            "            match out { true => true, false => false },\n",
+            "        decreases 0int,\n",
+            "        opens_invariants none,\n",
+            "    {\n",
+            "        true\n",
+            "    }\n",
+            "    pub(crate) const fn bounded(x: u8) -> (out: u8)\n",
+            "        ensures\n",
+            "            out == x,\n",
+            "            out <= 10,\n",
+            "    {\n",
+            "        x\n",
+            "    }\n",
+            "    pub fn extra_helper() -> bool { true }\n",
+            "}\n",
+        ),
+    )?;
+    let expected = [
+        super::ExportedHelperEnsures {
+            rel_path: "src/proofs.rs",
+            fn_name: "no_ident_guard",
+            ensures: "if out {true} else {false} , match out {true => true , false => false}",
+        },
+        super::ExportedHelperEnsures {
+            rel_path: "src/proofs.rs",
+            fn_name: "bounded",
+            ensures: "out == x , out <= 10",
+        },
+    ];
+    assert_eq!(super::verify_exported_helper_ensures(&dir.path, &expected), Ok(()));
+
+    // Weakened ensures clause fails closed.
+    dir.write(
+        "src/proofs.rs",
+        "verin::verus! {\n    pub(crate) const fn bounded(x: u8) -> (out: u8)\n        ensures out <= 10,\n    { x }\n}\n",
+    )?;
+    assert!(
+        super::verify_exported_helper_ensures(&dir.path, &expected[1..])
+            .as_ref()
+            .is_err_and(|m| m.contains("weakened or modified `ensures` clause"))
+    );
+
+    // Deleted ensures clause fails closed.
+    dir.write(
+        "src/proofs.rs",
+        "verin::verus! {\n    pub(crate) const fn bounded(x: u8) -> u8 { x }\n}\n",
+    )?;
+    assert!(
+        super::verify_exported_helper_ensures(&dir.path, &expected[1..])
+            .as_ref()
+            .is_err_and(|m| m.contains("weakened or modified `ensures` clause"))
+    );
+
+    // Deleted helper function fails closed.
+    dir.write("src/proofs.rs", "verin::verus! {}\n")?;
+    assert!(
+        super::verify_exported_helper_ensures(&dir.path, &expected[1..])
+            .as_ref()
+            .is_err_and(|m| m.contains("missing exported verified helper `bounded`"))
+    );
+
+    // Invalid Rust syntax and missing source file fail closed.
+    dir.write("src/proofs.rs", "fn broken( {")?;
+    assert!(
+        super::verify_exported_helper_ensures(&dir.path, &expected[1..])
+            .as_ref()
+            .is_err_and(|m| m.contains("failed to parse Rust source"))
+    );
+
+    let missing_file = [super::ExportedHelperEnsures {
+        rel_path: "src/absent.rs",
+        fn_name: "bounded",
+        ensures: "out == x",
+    }];
+    assert!(
+        super::verify_exported_helper_ensures(&dir.path, &missing_file)
+            .as_ref()
+            .is_err_and(|m| m.contains("failed to read"))
+    );
+
+    Ok(())
+}
+
+#[test]
+fn cleans_verus_partial_package_skips_absent_and_cleans_existing_dir() -> Result<(), String> {
+    let dir = VerusTempDir::new("verus-cmd-clean")?;
+
+    // Non-existent verus-partial directory skips clean cleanly for workspace and manifest roots.
+    assert_eq!(super::clean_verus_partial_package(&dir.path, None, "demo"), Ok(()));
+    assert_eq!(
+        super::clean_verus_partial_package(&dir.path, Some("xtask/Cargo.toml"), "xtask"),
+        Ok(())
+    );
+
+    // Existing verus-partial directory invokes `cargo clean` and propagates errors cleanly.
+    dir.write(
+        "target/verus-partial/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )?;
+    assert!(
+        super::clean_verus_partial_package(&dir.path, None, "demo")
+            .as_ref()
+            .is_err_and(|m| m.contains("`cargo clean -p demo` failed"))
+    );
+
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )?;
+    dir.write("src/lib.rs", "")?;
+    assert_eq!(super::clean_verus_partial_package(&dir.path, None, "demo"), Ok(()));
+    assert_eq!(super::clean_verus_partial_package(&dir.path, Some("Cargo.toml"), "demo"), Ok(()));
+
+    // Empty workspace discovery handles missing crates/apps and non-manifest entries.
+    assert_eq!(super::discover_verus_packages(&dir.path), Ok(Vec::new()));
+    dir.write("crates/non-crate/README.md", "ignored\n")?;
+    assert_eq!(super::discover_verus_packages(&dir.path), Ok(Vec::new()));
+    dir.write("crates/unnamed/Cargo.toml", "[package.metadata.verus]\nverify = true\n")?;
+    assert!(
+        super::discover_verus_packages(&dir.path)
+            .as_ref()
+            .is_err_and(|m| m.contains("missing package name"))
+    );
+    Ok(())
 }
