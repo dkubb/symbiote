@@ -723,6 +723,105 @@ mod job_report_seq {
     }
 }
 
+mod job_report_cursor {
+    use proptest::prelude::*;
+
+    use super::super::{JobReportCursor, JobReportSeq};
+
+    fn cursor_strategy() -> impl Strategy<Value = JobReportCursor> {
+        prop::option::of(1u64..=9_223_372_036_854_775_807).prop_map(|opt| {
+            opt.and_then(|raw| JobReportSeq::try_new(raw).ok())
+                .map_or(JobReportCursor::Exhausted, JobReportCursor::Next)
+        })
+    }
+
+    mod after_consumed {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_marks_consumed_seq_and_exhausts_iff_max(
+                raw in 1u64..=9_223_372_036_854_775_807
+            ) {
+                let Ok(seq) = JobReportSeq::try_new(raw) else {
+                    return Err(TestCaseError::fail("valid seq raw"));
+                };
+                let cursor = JobReportCursor::after_consumed(seq);
+                prop_assert!(cursor.is_consumed(seq));
+                prop_assert_eq!(cursor.is_exhausted(), seq == JobReportSeq::MAX);
+                prop_assert_eq!(cursor.next_seq(), seq.next());
+            }
+        }
+    }
+
+    mod is_consumed {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_strict_less_than_next_or_true_when_exhausted(
+                cursor in cursor_strategy(),
+                raw in 1u64..=9_223_372_036_854_775_807,
+            ) {
+                let Ok(seq) = JobReportSeq::try_new(raw) else {
+                    return Err(TestCaseError::fail("valid seq raw"));
+                };
+                let expected = match cursor {
+                    JobReportCursor::Next(next) => seq < next,
+                    JobReportCursor::Exhausted => true,
+                };
+                prop_assert_eq!(cursor.is_consumed(seq), expected);
+            }
+        }
+    }
+
+    mod next_seq {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_with_variant(cursor in cursor_strategy()) {
+                match cursor {
+                    JobReportCursor::Next(seq) => prop_assert_eq!(cursor.next_seq(), Some(seq)),
+                    JobReportCursor::Exhausted => prop_assert_eq!(cursor.next_seq(), None),
+                }
+            }
+        }
+    }
+
+    mod is_exhausted {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_next_seq_none(cursor in cursor_strategy()) {
+                prop_assert_eq!(cursor.is_exhausted(), cursor.next_seq().is_none());
+            }
+        }
+    }
+
+    mod max_cursor {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn is_commutative_matches_ord_and_unions_consumed_sets(
+                a in cursor_strategy(),
+                b in cursor_strategy(),
+                raw in 1u64..=9_223_372_036_854_775_807,
+            ) {
+                let Ok(seq) = JobReportSeq::try_new(raw) else {
+                    return Err(TestCaseError::fail("valid seq raw"));
+                };
+                let merged = a.max_cursor(b);
+                prop_assert_eq!(merged, b.max_cursor(a));
+                prop_assert_eq!(merged, a.max(b));
+                prop_assert_eq!(merged.is_consumed(seq), a.is_consumed(seq) || b.is_consumed(seq));
+            }
+        }
+    }
+}
+
 mod check_report_seq {
     use proptest::prelude::*;
 

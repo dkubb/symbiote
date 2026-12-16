@@ -38,8 +38,8 @@ pub use crate::coordinator::{
 };
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, FormatVersion, FormatVersionError,
-    JobReportSeq, LogTailHealth, PersistedArtifactKind, ReportSeqDisposition, SessionBinding,
-    SessionOriginDigest, SessionRunSalt, SessionRunSaltError, TickKind, TickMode,
+    JobReportCursor, JobReportSeq, LogTailHealth, PersistedArtifactKind, ReportSeqDisposition,
+    SessionBinding, SessionOriginDigest, SessionRunSalt, SessionRunSaltError, TickKind, TickMode,
     UnsupportedFormatVersion, WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState,
     WorkerSessionError, WorkerSessionSlot, check_report_seq, fnv1a_128_hex,
 };

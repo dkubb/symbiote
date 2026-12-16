@@ -811,6 +811,95 @@ mod job_report_seq {
     }
 }
 
+mod job_report_cursor {
+    use super::super::{JobReportCursor, JobReportSeq};
+
+    mod after_consumed {
+        use super::*;
+
+        #[test]
+        fn advances_within_bounds_and_exhausts_at_max() {
+            assert_eq!(
+                JobReportCursor::after_consumed(JobReportSeq::INITIAL),
+                JobReportCursor::Next(JobReportSeq::const_new::<2>())
+            );
+            assert_eq!(
+                JobReportCursor::after_consumed(JobReportSeq::MAX),
+                JobReportCursor::Exhausted
+            );
+        }
+    }
+
+    mod is_consumed {
+        use super::*;
+
+        #[test]
+        fn classifies_sequences_before_next_and_all_sequences_when_exhausted() {
+            let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+            assert!(c2.is_consumed(JobReportSeq::INITIAL));
+            assert!(!c2.is_consumed(JobReportSeq::const_new::<2>()));
+            assert!(!c2.is_consumed(JobReportSeq::MAX));
+            assert!(JobReportCursor::Exhausted.is_consumed(JobReportSeq::INITIAL));
+            assert!(JobReportCursor::Exhausted.is_consumed(JobReportSeq::MAX));
+        }
+    }
+
+    mod next_seq {
+        use super::*;
+
+        #[test]
+        fn returns_some_for_next_and_none_for_exhausted() {
+            let s3 = JobReportSeq::const_new::<3>();
+            assert_eq!(JobReportCursor::Next(s3).next_seq(), Some(s3));
+            assert_eq!(JobReportCursor::Exhausted.next_seq(), None);
+        }
+    }
+
+    mod is_exhausted {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_exhausted() {
+            assert!(!JobReportCursor::INITIAL.is_exhausted());
+            assert!(!JobReportCursor::Next(JobReportSeq::MAX).is_exhausted());
+            assert!(JobReportCursor::Exhausted.is_exhausted());
+        }
+    }
+
+    mod max_cursor {
+        use super::*;
+
+        #[test]
+        fn orders_exhausted_strictly_above_every_next_cursor() {
+            let c1 = JobReportCursor::INITIAL;
+            let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+            let c_max = JobReportCursor::Next(JobReportSeq::MAX);
+            assert_eq!(c1.max_cursor(c2), c2);
+            assert_eq!(c2.max_cursor(c1), c2);
+            assert_eq!(c_max.max_cursor(JobReportCursor::Exhausted), JobReportCursor::Exhausted);
+            assert_eq!(JobReportCursor::Exhausted.max_cursor(c_max), JobReportCursor::Exhausted);
+            assert!(c_max < JobReportCursor::Exhausted);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_as_integer_or_null() {
+        let c5 = JobReportCursor::Next(JobReportSeq::const_new::<5>());
+        assert_eq!(serde_json::to_string(&c5).ok().as_deref(), Some("5"));
+        assert_eq!(serde_json::from_str::<JobReportCursor>("5").ok(), Some(c5));
+        assert_eq!(
+            serde_json::to_string(&JobReportCursor::Exhausted).ok().as_deref(),
+            Some("null")
+        );
+        assert_eq!(
+            serde_json::from_str::<JobReportCursor>("null").ok(),
+            Some(JobReportCursor::Exhausted)
+        );
+        assert!(serde_json::from_str::<JobReportCursor>("0").is_err());
+    }
+}
+
 mod report_seq_disposition {
     #[cfg(feature = "serde")]
     use super::super::ReportSeqDisposition;

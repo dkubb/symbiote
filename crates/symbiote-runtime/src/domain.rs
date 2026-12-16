@@ -905,6 +905,105 @@ verin::verus! {
     {
     }
 
+    /// Monotonic durable per-job worker report cursor tracking either the next
+    /// expected [`JobReportSeq`] or sequence exhaustion after consuming
+    /// [`JobReportSeq::MAX`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum JobReportCursor {
+        /// Next expected monotonic [`JobReportSeq`].
+        Next(JobReportSeq),
+        /// Sequence space ([`JobReportSeq::MAX`]) was consumed; no further sequences exist.
+        Exhausted,
+    }
+
+    impl JobReportCursor {
+        /// Spec predicate: `true` when `seq` has already been consumed according to `self`.
+        pub open spec fn spec_is_consumed(self, seq: JobReportSeq) -> bool {
+            match self {
+                Self::Next(next_expected) => seq@ < next_expected@,
+                Self::Exhausted => true,
+            }
+        }
+
+        /// Advance past a consumed [`JobReportSeq`], returning [`Self::Exhausted`]
+        /// when `seq` is [`JobReportSeq::MAX`].
+        #[inline]
+        #[must_use]
+        pub fn after_consumed(seq: JobReportSeq) -> (out: Self)
+            ensures
+                seq.spec_has_next() <==> (out matches JobReportCursor::Next(_)),
+                out matches JobReportCursor::Next(next) ==> (next@ == seq@ + 1 && next@ <= 9_223_372_036_854_775_807),
+                (out is Exhausted) <==> (seq@ == 9_223_372_036_854_775_807),
+                out.spec_is_consumed(seq),
+        {
+            match seq.next() {
+                Some(next) => Self::Next(next),
+                None => Self::Exhausted,
+            }
+        }
+
+        /// Return `true` when `seq` has already been consumed according to `self`.
+        #[inline]
+        #[must_use]
+        pub const fn is_consumed(self, seq: JobReportSeq) -> (out: bool)
+            ensures
+                out == self.spec_is_consumed(seq),
+        {
+            match self {
+                Self::Next(next_expected) => seq.as_u64() < next_expected.as_u64(),
+                Self::Exhausted => true,
+            }
+        }
+
+        /// Return the next expected [`JobReportSeq`], or `None` when [`Self::Exhausted`].
+        #[inline]
+        #[must_use]
+        pub const fn next_seq(self) -> (out: Option<JobReportSeq>)
+            ensures
+                match self {
+                    JobReportCursor::Next(seq) => out == Some(seq),
+                    JobReportCursor::Exhausted => out is None,
+                },
+        {
+            match self {
+                Self::Next(seq) => Some(seq),
+                Self::Exhausted => None,
+            }
+        }
+
+        /// Return `true` when sequence space is exhausted ([`JobReportSeq::MAX`] consumed).
+        #[inline]
+        #[must_use]
+        pub const fn is_exhausted(self) -> (out: bool)
+            ensures
+                out <==> (self is Exhausted),
+        {
+            matches!(self, Self::Exhausted)
+        }
+
+        /// Return the monotonic maximum of `self` and `other`, treating
+        /// [`Self::Exhausted`] as strictly greater than every [`Self::Next`].
+        #[inline]
+        #[must_use]
+        pub const fn max_cursor(self, other: Self) -> (out: Self)
+            ensures
+                forall|seq: JobReportSeq|
+                    #[trigger] out.spec_is_consumed(seq)
+                        <==> (self.spec_is_consumed(seq) || other.spec_is_consumed(seq)),
+        {
+            match (self, other) {
+                (Self::Exhausted, _) | (_, Self::Exhausted) => Self::Exhausted,
+                (Self::Next(a), Self::Next(b)) => {
+                    if a.as_u64() >= b.as_u64() {
+                        Self::Next(a)
+                    } else {
+                        Self::Next(b)
+                    }
+                }
+            }
+        }
+    }
+
     impl WorkerJobOwnership {
         /// Return `true` when the worker actively owns in-flight state or an unacknowledged report for the `Job`.
         #[inline]
@@ -1256,6 +1355,28 @@ impl<'de> serde::Deserialize<'de> for WorkerSessionSlot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = WorkerSessionSlotWire::deserialize(deserializer)?;
         Ok(Self { bound: wire.bound })
+    }
+}
+
+impl JobReportCursor {
+    /// Initial cursor expecting [`JobReportSeq::INITIAL`] (`1`).
+    pub const INITIAL: Self = Self::Next(JobReportSeq::INITIAL);
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for JobReportCursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.next_seq().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for JobReportCursor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<JobReportSeq>::deserialize(deserializer)? {
+            Some(seq) => Ok(Self::Next(seq)),
+            None => Ok(Self::Exhausted),
+        }
     }
 }
 
