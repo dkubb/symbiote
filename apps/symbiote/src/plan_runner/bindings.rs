@@ -807,7 +807,13 @@ fn load_plan_bindings_optional(
     let path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
     let file = match File::open(&path) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|meta_err| meta_err.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
         Err(err) => {
             return Err(AppError::Io {
                 operation: "open plan bindings file",

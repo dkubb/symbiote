@@ -486,7 +486,13 @@ fn load_readonly_context_log(
 ) -> LoadedContextLog {
     let path = persistence.context_log_path();
     match std::fs::File::open(&path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => LoadedContextLog::Missing,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|meta_err| meta_err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            LoadedContextLog::Missing
+        }
         Err(err) => LoadedContextLog::Unreadable(symbiote_runtime::StoreError::Backend(format!(
             "open context log `{}`: {err}",
             path.display()

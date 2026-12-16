@@ -1302,4 +1302,33 @@ mod inspect_session_status {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn fails_closed_on_dangling_symlinks_for_plan_bindings_and_context_log() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("dangling-symlinks").ok()?;
+            let state_dir = tmp.state_dir()?;
+            build_two_in_doubt_one_created_session(&state_dir)?;
+            let missing_target = tmp.path.join("does-not-exist");
+
+            let ctx_path = tmp.path.join("contexts.jsonl");
+            if ctx_path.exists() {
+                fs::remove_file(&ctx_path).ok()?;
+            }
+            std::os::unix::fs::symlink(&missing_target, &ctx_path).ok()?;
+            let status = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(status.context_log_tail_health, ContextLogTailHealth::Unknown);
+            assert_eq!(status.context_status, ContextRecoveryStatus::Unavailable);
+
+            let bindings_path = tmp.path.join("plan_bindings.json");
+            std::os::unix::fs::symlink(&missing_target, &bindings_path).ok()?;
+            assert!(matches!(
+                inspect_session_status(&state_dir),
+                Err(crate::session::AppError::Io { operation: "open plan bindings file", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
