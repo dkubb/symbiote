@@ -364,7 +364,7 @@
               },
               "payload": {
                 "fields": {
-                  "JobRunning": {
+                  "JobSucceeded": {
                     "fields": {
                       "causes": {
                         "items": [
@@ -378,7 +378,69 @@
                         ],
                         "type": "array"
                       },
-                      "job": "integer"
+                      "job": "integer",
+                      "outcome": "integer",
+                      "output_context_id": "integer",
+                      "proposed_expansion": {
+                        "fields": {
+                          "entry": "integer",
+                          "exit": "integer",
+                          "net": {
+                            "fields": {
+                              "places": {
+                                "items": [
+                                  "integer"
+                                ],
+                                "type": "array"
+                              },
+                              "transitions": {
+                                "items": [
+                                  {
+                                    "fields": {
+                                      "body": {
+                                        "fields": {
+                                          "Atomic": "integer"
+                                        },
+                                        "type": "object"
+                                      },
+                                      "id": "integer",
+                                      "inputs": {
+                                        "items": [
+                                          {
+                                            "fields": {
+                                              "kind": {
+                                                "const": "dependency",
+                                                "type": "string"
+                                              },
+                                              "place": "integer"
+                                            },
+                                            "type": "object"
+                                          }
+                                        ],
+                                        "type": "array"
+                                      },
+                                      "outputs": {
+                                        "items": [
+                                          "integer"
+                                        ],
+                                        "type": "array"
+                                      }
+                                    },
+                                    "type": "object"
+                                  }
+                                ],
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          "terminals": {
+                            "items": [],
+                            "type": "array"
+                          }
+                        },
+                        "type": "object"
+                      }
                     },
                     "type": "object"
                   }
@@ -484,6 +546,21 @@
             "type": "string"
           },
           "next_expected": "integer"
+        },
+        "type": "object"
+      },
+      "report_cursor_exhausted": {
+        "fields": {
+          "format_version": {
+            "const": 2,
+            "type": "integer"
+          },
+          "job": "integer",
+          "kind": {
+            "const": "report_cursor",
+            "type": "string"
+          },
+          "next_expected": "null"
         },
         "type": "object"
       }

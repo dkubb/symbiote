@@ -660,19 +660,60 @@ impl EventLogStore for FailOnceEventLogStore {
         &mut self,
         event: &symbiote_event_log::Accepted<Fact>,
     ) -> Result<(), StoreError> {
+        self.persist_accepted_with_metadata(
+            event,
+            &symbiote_runtime::AcceptedReportMetadata::default(),
+        )
+    }
+
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+        metadata: &symbiote_runtime::AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
         if self.fail_next_accept {
             self.fail_next_accept = false;
             return Err(StoreError::Backend("not saved".to_owned()));
         }
-        self.inner.persist_accepted(event)
+        self.inner.persist_accepted_with_metadata(event, metadata)
+    }
+
+    fn accepted_report_metadata(
+        &self,
+        event_id: EventId,
+    ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+        self.inner.accepted_report_metadata(event_id)
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        self.persist_rejected_with_cursor(id, reason, None)
+    }
+
+    fn persist_rejected_with_cursor(
+        &mut self,
+        id: EventId,
+        reason: &str,
+        cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+    ) -> Result<(), StoreError> {
         if self.fail_next_reject {
             self.fail_next_reject = false;
             return Err(StoreError::Backend("rejection not saved".to_owned()));
         }
-        self.inner.persist_rejected(id, reason)
+        self.inner.persist_rejected_with_cursor(id, reason, cursor)
+    }
+
+    fn persist_job_report_cursor(
+        &mut self,
+        job: JobId,
+        cursor: symbiote_runtime::JobReportCursor,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_job_report_cursor(job, cursor)
+    }
+
+    fn job_report_cursors(
+        &self,
+    ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+        self.inner.job_report_cursors()
     }
 }
 
@@ -746,44 +787,85 @@ fn rt_09_failed_event_log_persist_leaves_execution_state_unchanged_and_replayabl
 }
 
 /// Bound to `spec/features/runtime.feature` (`@RT-09`).
+#[derive(Default)]
+struct ScriptedFaultStore {
+    inner: InMemoryEventLogStore,
+    fail_accept_countdown: usize,
+    fail_reject_countdown: usize,
+}
+
+impl EventLogStore for ScriptedFaultStore {
+    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+        self.inner.load_snapshot()
+    }
+
+    fn persist_accepted(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+    ) -> Result<(), StoreError> {
+        self.persist_accepted_with_metadata(
+            event,
+            &symbiote_runtime::AcceptedReportMetadata::default(),
+        )
+    }
+
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+        metadata: &symbiote_runtime::AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
+        if self.fail_accept_countdown > 0 {
+            self.fail_accept_countdown -= 1;
+            if self.fail_accept_countdown == 0 {
+                return Err(StoreError::Backend("transient accept".to_owned()));
+            }
+        }
+        self.inner.persist_accepted_with_metadata(event, metadata)
+    }
+
+    fn accepted_report_metadata(
+        &self,
+        event_id: EventId,
+    ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+        self.inner.accepted_report_metadata(event_id)
+    }
+
+    fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        self.persist_rejected_with_cursor(id, reason, None)
+    }
+
+    fn persist_rejected_with_cursor(
+        &mut self,
+        id: EventId,
+        reason: &str,
+        cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+    ) -> Result<(), StoreError> {
+        if self.fail_reject_countdown > 0 {
+            self.fail_reject_countdown -= 1;
+            if self.fail_reject_countdown == 0 {
+                return Err(StoreError::Backend("transient reject".to_owned()));
+            }
+        }
+        self.inner.persist_rejected_with_cursor(id, reason, cursor)
+    }
+
+    fn persist_job_report_cursor(
+        &mut self,
+        job: JobId,
+        cursor: symbiote_runtime::JobReportCursor,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_job_report_cursor(job, cursor)
+    }
+
+    fn job_report_cursors(
+        &self,
+    ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+        self.inner.job_report_cursors()
+    }
+}
+
 #[test]
 fn rt_09_transient_worker_report_persist_failure_retains_report_and_completes_session() {
-    #[derive(Default)]
-    struct ScriptedFaultStore {
-        inner: InMemoryEventLogStore,
-        fail_accept_countdown: usize,
-        fail_reject_countdown: usize,
-    }
-
-    impl EventLogStore for ScriptedFaultStore {
-        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-            self.inner.load_snapshot()
-        }
-
-        fn persist_accepted(
-            &mut self,
-            event: &symbiote_event_log::Accepted<Fact>,
-        ) -> Result<(), StoreError> {
-            if self.fail_accept_countdown > 0 {
-                self.fail_accept_countdown -= 1;
-                if self.fail_accept_countdown == 0 {
-                    return Err(StoreError::Backend("transient accept".to_owned()));
-                }
-            }
-            self.inner.persist_accepted(event)
-        }
-
-        fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
-            if self.fail_reject_countdown > 0 {
-                self.fail_reject_countdown -= 1;
-                if self.fail_reject_countdown == 0 {
-                    return Err(StoreError::Backend("transient reject".to_owned()));
-                }
-            }
-            self.inner.persist_rejected(id, reason)
-        }
-    }
-
     let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
     let init = Context::try_new(vec!["goal".to_owned()]).ok();
     let checked = wf.zip(init).map(|(wf, init_ctx)| {
@@ -1783,15 +1865,56 @@ impl<S: EventLogStore> EventLogStore for FailOnJobSucceededStore<S> {
         &mut self,
         event: &symbiote_event_log::Accepted<Fact>,
     ) -> Result<(), StoreError> {
+        self.persist_accepted_with_metadata(
+            event,
+            &symbiote_runtime::AcceptedReportMetadata::default(),
+        )
+    }
+
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+        metadata: &symbiote_runtime::AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
         if self.fail_once && matches!(event.payload(), Fact::JobSucceeded { .. }) {
             self.fail_once = false;
             return Err(StoreError::Backend("injected JobSucceeded persist failure".to_owned()));
         }
-        self.inner.persist_accepted(event)
+        self.inner.persist_accepted_with_metadata(event, metadata)
+    }
+
+    fn accepted_report_metadata(
+        &self,
+        event_id: EventId,
+    ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+        self.inner.accepted_report_metadata(event_id)
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
         self.inner.persist_rejected(id, reason)
+    }
+
+    fn persist_rejected_with_cursor(
+        &mut self,
+        id: EventId,
+        reason: &str,
+        cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_rejected_with_cursor(id, reason, cursor)
+    }
+
+    fn persist_job_report_cursor(
+        &mut self,
+        job: JobId,
+        cursor: symbiote_runtime::JobReportCursor,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_job_report_cursor(job, cursor)
+    }
+
+    fn job_report_cursors(
+        &self,
+    ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+        self.inner.job_report_cursors()
     }
 }
 
@@ -2095,15 +2218,56 @@ impl EventLogStore for FailOnceOnJobRunningStore {
         &mut self,
         event: &symbiote_event_log::Accepted<Fact>,
     ) -> Result<(), StoreError> {
+        self.persist_accepted_with_metadata(
+            event,
+            &symbiote_runtime::AcceptedReportMetadata::default(),
+        )
+    }
+
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+        metadata: &symbiote_runtime::AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
         if self.fail_once && matches!(event.payload(), Fact::JobRunning { .. }) {
             self.fail_once = false;
             return Err(StoreError::Backend("injected JobRunning persist failure".to_owned()));
         }
-        self.inner.persist_accepted(event)
+        self.inner.persist_accepted_with_metadata(event, metadata)
+    }
+
+    fn accepted_report_metadata(
+        &self,
+        event_id: EventId,
+    ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+        self.inner.accepted_report_metadata(event_id)
     }
 
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
         self.inner.persist_rejected(id, reason)
+    }
+
+    fn persist_rejected_with_cursor(
+        &mut self,
+        id: EventId,
+        reason: &str,
+        cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_rejected_with_cursor(id, reason, cursor)
+    }
+
+    fn persist_job_report_cursor(
+        &mut self,
+        job: JobId,
+        cursor: symbiote_runtime::JobReportCursor,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_job_report_cursor(job, cursor)
+    }
+
+    fn job_report_cursors(
+        &self,
+    ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+        self.inner.job_report_cursors()
     }
 }
 
@@ -2124,12 +2288,50 @@ impl EventLogStore for FailOnceOnRejectStore {
         self.inner.persist_accepted(event)
     }
 
+    fn persist_accepted_with_metadata(
+        &mut self,
+        event: &symbiote_event_log::Accepted<Fact>,
+        metadata: &symbiote_runtime::AcceptedReportMetadata,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_accepted_with_metadata(event, metadata)
+    }
+
+    fn accepted_report_metadata(
+        &self,
+        event_id: EventId,
+    ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+        self.inner.accepted_report_metadata(event_id)
+    }
+
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+        self.persist_rejected_with_cursor(id, reason, None)
+    }
+
+    fn persist_rejected_with_cursor(
+        &mut self,
+        id: EventId,
+        reason: &str,
+        cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+    ) -> Result<(), StoreError> {
         if self.fail_once {
             self.fail_once = false;
             return Err(StoreError::Backend("injected refusal persist failure".to_owned()));
         }
-        self.inner.persist_rejected(id, reason)
+        self.inner.persist_rejected_with_cursor(id, reason, cursor)
+    }
+
+    fn persist_job_report_cursor(
+        &mut self,
+        job: JobId,
+        cursor: symbiote_runtime::JobReportCursor,
+    ) -> Result<(), StoreError> {
+        self.inner.persist_job_report_cursor(job, cursor)
+    }
+
+    fn job_report_cursors(
+        &self,
+    ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+        self.inner.job_report_cursors()
     }
 }
 
@@ -2907,15 +3109,56 @@ fn buffered_cancel_ack_committed_after_worker_swap_reconciles_orphan() {
             &mut self,
             event: &symbiote_event_log::Accepted<Fact>,
         ) -> Result<(), StoreError> {
+            self.persist_accepted_with_metadata(
+                event,
+                &symbiote_runtime::AcceptedReportMetadata::default(),
+            )
+        }
+
+        fn persist_accepted_with_metadata(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+            metadata: &symbiote_runtime::AcceptedReportMetadata,
+        ) -> Result<(), StoreError> {
             if !self.failed_once && matches!(event.payload(), Fact::CancelAcknowledged { .. }) {
                 self.failed_once = true;
                 return Err(StoreError::Backend("transient cancel ack persist error".to_owned()));
             }
-            self.inner.persist_accepted(event)
+            self.inner.persist_accepted_with_metadata(event, metadata)
+        }
+
+        fn accepted_report_metadata(
+            &self,
+            event_id: EventId,
+        ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+            self.inner.accepted_report_metadata(event_id)
         }
 
         fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
             self.inner.persist_rejected(id, reason)
+        }
+
+        fn persist_rejected_with_cursor(
+            &mut self,
+            id: EventId,
+            reason: &str,
+            cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_rejected_with_cursor(id, reason, cursor)
+        }
+
+        fn persist_job_report_cursor(
+            &mut self,
+            job: JobId,
+            cursor: symbiote_runtime::JobReportCursor,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_job_report_cursor(job, cursor)
+        }
+
+        fn job_report_cursors(
+            &self,
+        ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+            self.inner.job_report_cursors()
         }
     }
 
@@ -6558,7 +6801,9 @@ fn verify_fresh_runtime_files_write_format_version_v1(base: &std::path::Path) ->
     ev_store
         .persist_job_report_cursor(
             JobId::const_new::<1>(),
-            symbiote_runtime::JobReportSeq::const_new::<2>(),
+            symbiote_runtime::JobReportCursor::Next(
+                symbiote_runtime::JobReportSeq::const_new::<2>(),
+            ),
         )
         .ok()?;
     drop(ev_store);

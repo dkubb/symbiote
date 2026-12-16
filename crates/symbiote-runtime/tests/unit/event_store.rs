@@ -11,38 +11,59 @@ use super::{
     AcceptedReportMetadata, EventLogSnapshot, EventLogStore, ExpansionProposalIdentity,
     InMemoryEventLogStore, StoreError,
 };
-use crate::domain::{JobReportSeq, WorkerReportDigest};
+use crate::domain::{JobReportCursor, JobReportSeq, WorkerReportDigest};
 use crate::worker::ExpansionProposal;
 
-fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
+fn sample_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let p1 = PlaceId::const_new::<1>();
     let p2 = PlaceId::const_new::<2>();
     let t1 = TransitionId::const_new::<1>();
-    Transition::try_atomic(
+    let tr = Transition::try_atomic(
         t1,
         vec![InputPort::dependency(p1, None)],
         vec![p2],
         CapabilityId::const_new::<1>(),
     )
-    .ok()
-    .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
-    .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok())
-    .zip(EventId::try_new(1, seq).ok())
-    .and_then(|(workflow, id)| {
-        let mut state = ExecutionState::new();
-        state
-            .apply(Proposal::new(
-                id,
-                Command::StartSession {
-                    session: SessionId::const_new::<1>(),
-                    workflow,
-                    initial_context_id: ContextId::const_new::<1>(),
-                    entry_outcome: GuardTag::const_new::<1>(),
-                    run_salt: None,
-                },
-            ))
-            .ok()
-    })
+    .ok()?;
+    let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+    WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+}
+
+fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
+    let workflow = sample_workflow()?;
+    let id = EventId::try_new(1, seq).ok()?;
+    let mut state = ExecutionState::new();
+    state
+        .apply(Proposal::new(
+            id,
+            Command::StartSession {
+                session: SessionId::const_new::<1>(),
+                workflow,
+                initial_context_id: ContextId::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(),
+                run_salt: None,
+            },
+        ))
+        .ok()
+}
+
+fn sample_worker_succeeded(
+    seq: u64,
+    job: JobId,
+    outcome: GuardTag,
+    with_expansion: bool,
+) -> Option<Accepted<Fact>> {
+    let wf = sample_workflow()?;
+    let id = EventId::try_new(2, seq).ok()?;
+    let mut log = symbiote_event_log::EventLog::<Fact>::new();
+    let fact = Fact::JobSucceeded {
+        job,
+        outcome,
+        output_context_id: ContextId::const_new::<2>(),
+        proposed_expansion: with_expansion.then_some(wf),
+        causes: Vec::new(),
+    };
+    log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()
 }
 
 mod event_log_store {
@@ -69,27 +90,99 @@ mod event_log_store {
         }
     }
 
-    #[test]
-    fn default_methods_delegate_cleanly_on_minimal_store() {
-        let checked = (|| -> Option<()> {
-            let ev = sample_accepted(1)?;
-            let rej = EventId::try_new(2, 1).ok()?;
-            let j1 = JobId::const_new::<1>();
-            let s2 = JobReportSeq::const_new::<2>();
+    mod persist_accepted_with_metadata {
+        use super::*;
+
+        #[test]
+        fn delegates_empty_metadata_and_fails_closed_on_non_empty_metadata() {
+            let checked = (|| -> Option<()> {
+                let ev = sample_accepted(1)?;
+                let succ = sample_worker_succeeded(
+                    1,
+                    JobId::const_new::<1>(),
+                    GuardTag::const_new::<1>(),
+                    false,
+                )?;
+                let mut store = MinimalStore { accepted: Vec::new(), rejected: Vec::new() };
+                assert_eq!(
+                    store.persist_accepted_with_metadata(&ev, &AcceptedReportMetadata::default()),
+                    Ok(())
+                );
+                assert_eq!(store.accepted, vec![ev.id()]);
+
+                let non_empty = AcceptedReportMetadata {
+                    report_digest: Some(WorkerReportDigest::from_u128(7)),
+                    ..AcceptedReportMetadata::default()
+                };
+                assert!(matches!(
+                    store.persist_accepted_with_metadata(&succ, &non_empty),
+                    Err(StoreError::Backend(_))
+                ));
+                assert_eq!(store.accepted, vec![ev.id()]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod accepted_report_metadata {
+        use super::*;
+
+        #[test]
+        fn defaults_to_none_on_minimal_store() {
+            let checked = EventId::try_new(2, 1).ok().map(|id| {
+                let store = MinimalStore { accepted: Vec::new(), rejected: Vec::new() };
+                assert_eq!(store.accepted_report_metadata(id), None);
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod persist_rejected_with_cursor {
+        use super::*;
+
+        #[test]
+        fn delegates_none_cursor_and_fails_closed_on_some_cursor() {
+            let checked = EventId::try_new(2, 1).ok().map(|rej| {
+                let j1 = JobId::const_new::<1>();
+                let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+                let mut store = MinimalStore { accepted: Vec::new(), rejected: Vec::new() };
+                assert_eq!(store.persist_rejected_with_cursor(rej, "refused", None), Ok(()));
+                assert_eq!(store.rejected, vec![(rej, "refused".to_owned())]);
+                assert!(matches!(
+                    store.persist_rejected_with_cursor(rej, "refused", Some((j1, c2))),
+                    Err(StoreError::Backend(_))
+                ));
+                assert_eq!(store.rejected.len(), 1);
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod persist_job_report_cursor {
+        use super::*;
+
+        #[test]
+        fn fails_closed_on_minimal_store() {
             let mut store = MinimalStore { accepted: Vec::new(), rejected: Vec::new() };
-            assert_eq!(
-                store.persist_accepted_with_metadata(&ev, &AcceptedReportMetadata::default()),
-                Ok(())
-            );
-            assert_eq!(store.accepted_report_metadata(ev.id()), None);
-            assert_eq!(store.persist_rejected_with_cursor(rej, "refused", Some((j1, s2))), Ok(()));
-            assert_eq!(store.persist_job_report_cursor(j1, s2), Ok(()));
+            assert!(matches!(
+                store.persist_job_report_cursor(
+                    JobId::const_new::<1>(),
+                    JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+                ),
+                Err(StoreError::Backend(_))
+            ));
+        }
+    }
+
+    mod job_report_cursors {
+        use super::*;
+
+        #[test]
+        fn defaults_to_empty_map_on_minimal_store() {
+            let store = MinimalStore { accepted: Vec::new(), rejected: Vec::new() };
             assert!(store.job_report_cursors().is_empty());
-            assert_eq!(store.accepted, vec![ev.id()]);
-            assert_eq!(store.rejected, vec![(rej, "refused".to_owned())]);
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
+        }
     }
 }
 
@@ -211,7 +304,7 @@ mod accepted_report_metadata {
             );
             assert!(
                 !AcceptedReportMetadata {
-                    job_report_cursor: Some((JobId::const_new::<1>(), JobReportSeq::INITIAL)),
+                    job_report_cursor: Some((JobId::const_new::<1>(), JobReportCursor::INITIAL)),
                     ..AcceptedReportMetadata::default()
                 }
                 .is_empty()
@@ -250,29 +343,55 @@ mod in_memory_event_log_store {
             use super::*;
 
             #[test]
-            fn stores_metadata_atomically_on_success_and_rejects_duplicates() {
+            fn stores_metadata_atomically_on_success_and_rejects_duplicates_or_mismatches() {
                 let checked = (|| -> Option<()> {
-                    let ev = sample_accepted(1)?;
-                    let pid = PatternId::try_new("pat/a".to_owned()).ok()?;
                     let j1 = JobId::const_new::<1>();
-                    let s2 = JobReportSeq::const_new::<2>();
+                    let j2 = JobId::const_new::<2>();
+                    let outcome = GuardTag::const_new::<2>();
+                    let ev = sample_worker_succeeded(1, j1, outcome, true)?;
+                    let pid = PatternId::try_new("pat/a".to_owned()).ok()?;
+                    let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
                     let meta = AcceptedReportMetadata {
                         report_digest: Some(WorkerReportDigest::from_parts(7, 9)),
                         expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
                             id: pid,
                             version: Some(PatternVersion::const_new::<1>()),
                         }),
-                        succeeded_outcome: Some(GuardTag::const_new::<2>()),
-                        job_report_cursor: Some((j1, s2)),
+                        succeeded_outcome: Some(outcome),
+                        job_report_cursor: Some((j1, c2)),
                     };
                     let mut store = InMemoryEventLogStore::new();
                     assert_eq!(store.persist_accepted_with_metadata(&ev, &meta), Ok(()));
                     assert_eq!(store.accepted_report_metadata(ev.id()), Some(meta.clone()));
-                    assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, s2)]));
+                    assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, c2)]));
                     assert_eq!(
                         store.persist_accepted_with_metadata(&ev, &meta),
                         Err(StoreError::DuplicateEvent(ev.id()))
                     );
+
+                    // Rejects non-worker producer, non-worker fact, wrong job cursor, and mismatched outcome.
+                    let coord_ev = sample_accepted(1)?;
+                    let mut invalid = InMemoryEventLogStore::new();
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&coord_ev, &meta),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    let wrong_job = AcceptedReportMetadata {
+                        job_report_cursor: Some((j2, c2)),
+                        ..meta.clone()
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&ev, &wrong_job),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    let wrong_outcome = AcceptedReportMetadata {
+                        succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                        ..meta
+                    };
+                    assert!(matches!(
+                        invalid.persist_accepted_with_metadata(&ev, &wrong_outcome),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -285,8 +404,10 @@ mod in_memory_event_log_store {
             #[test]
             fn returns_none_for_unknown_or_empty_metadata_and_some_when_recorded() {
                 let checked = (|| -> Option<()> {
+                    let j1 = JobId::const_new::<1>();
+                    let tag = GuardTag::const_new::<1>();
                     let ev1 = sample_accepted(1)?;
-                    let ev2 = sample_accepted(2)?;
+                    let ev2 = sample_worker_succeeded(2, j1, tag, true)?;
                     let mut store = InMemoryEventLogStore::new();
                     assert_eq!(store.accepted_report_metadata(ev1.id()), None);
                     assert_eq!(store.persist_accepted(&ev1), Ok(()));
@@ -296,7 +417,7 @@ mod in_memory_event_log_store {
                     let meta = AcceptedReportMetadata {
                         report_digest: Some(WorkerReportDigest::from_u128(42)),
                         expansion_identity: Some(ExpansionProposalIdentity::Inline),
-                        succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                        succeeded_outcome: Some(tag),
                         job_report_cursor: None,
                     };
                     assert_eq!(store2.persist_accepted_with_metadata(&ev2, &meta), Ok(()));
@@ -311,26 +432,31 @@ mod in_memory_event_log_store {
             use super::*;
 
             #[test]
-            fn advances_cursor_atomically_on_new_and_duplicate_rejections() {
+            fn advances_cursor_atomically_on_new_and_duplicate_rejections_and_validates_producer() {
                 let checked = (|| -> Option<()> {
                     let j1 = JobId::const_new::<1>();
-                    let s2 = JobReportSeq::const_new::<2>();
-                    let s3 = JobReportSeq::const_new::<3>();
+                    let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+                    let c3 = JobReportCursor::Next(JobReportSeq::const_new::<3>());
                     let e1 = EventId::try_new(2, 1).ok()?;
+                    let coord_id = EventId::try_new(1, 1).ok()?;
                     let mut store = InMemoryEventLogStore::new();
 
+                    assert!(matches!(
+                        store.persist_rejected_with_cursor(coord_id, "bad-prod", Some((j1, c2))),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
                     assert_eq!(
-                        store.persist_rejected_with_cursor(e1, "stale", Some((j1, s2))),
+                        store.persist_rejected_with_cursor(e1, "stale", Some((j1, c2))),
                         Ok(())
                     );
-                    assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, s2)]));
+                    assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, c2)]));
 
                     // Duplicate rejected ID still advances cursor monotonically.
                     assert_eq!(
-                        store.persist_rejected_with_cursor(e1, "stale", Some((j1, s3))),
+                        store.persist_rejected_with_cursor(e1, "stale", Some((j1, c3))),
                         Ok(())
                     );
-                    assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, s3)]));
+                    assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, c3)]));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -341,15 +467,25 @@ mod in_memory_event_log_store {
             use super::*;
 
             #[test]
-            fn advances_per_job_cursor_monotonically_without_regression() {
+            fn advances_per_job_cursor_monotonically_and_enforces_record_limit() {
                 let j1 = JobId::const_new::<1>();
-                let s2 = JobReportSeq::const_new::<2>();
-                let s5 = JobReportSeq::const_new::<5>();
-                let mut store = InMemoryEventLogStore::new();
+                let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+                let c5 = JobReportCursor::Next(JobReportSeq::const_new::<5>());
+                let mut store = InMemoryEventLogStore::new().with_report_cursor_limit(2);
 
-                assert_eq!(store.persist_job_report_cursor(j1, s5), Ok(()));
-                assert_eq!(store.persist_job_report_cursor(j1, s2), Ok(()));
-                assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, s5)]));
+                assert_eq!(store.persist_job_report_cursor(j1, c5), Ok(()));
+                // Non-advancing cursor is an idempotent no-op and consumes zero slots.
+                assert_eq!(store.persist_job_report_cursor(j1, c2), Ok(()));
+                assert_eq!(store.persist_job_report_cursor(j1, JobReportCursor::Exhausted), Ok(()));
+                assert_eq!(
+                    store.job_report_cursors(),
+                    BTreeMap::from([(j1, JobReportCursor::Exhausted)])
+                );
+                // Third advancing record fails closed at limit 2.
+                assert!(matches!(
+                    store.persist_job_report_cursor(JobId::const_new::<2>(), c2),
+                    Err(StoreError::Backend(_))
+                ));
             }
         }
 
@@ -361,25 +497,25 @@ mod in_memory_event_log_store {
                 let checked = (|| -> Option<()> {
                     let j1 = JobId::const_new::<1>();
                     let j2 = JobId::const_new::<2>();
-                    let s2 = JobReportSeq::const_new::<2>();
-                    let s3 = JobReportSeq::const_new::<3>();
-                    let s4 = JobReportSeq::const_new::<4>();
-                    let ev = sample_accepted(1)?;
-                    let rej = EventId::try_new(2, 1).ok()?;
+                    let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+                    let c3 = JobReportCursor::Next(JobReportSeq::const_new::<3>());
+                    let c4 = JobReportCursor::Next(JobReportSeq::const_new::<4>());
+                    let ev = sample_worker_succeeded(1, j1, GuardTag::const_new::<1>(), false)?;
+                    let rej = EventId::try_new(2, 2).ok()?;
                     let mut store = InMemoryEventLogStore::new();
                     assert!(store.job_report_cursors().is_empty());
 
                     let meta = AcceptedReportMetadata {
-                        job_report_cursor: Some((j1, s2)),
+                        job_report_cursor: Some((j1, c2)),
                         ..AcceptedReportMetadata::default()
                     };
                     assert_eq!(store.persist_accepted_with_metadata(&ev, &meta), Ok(()));
                     assert_eq!(
-                        store.persist_rejected_with_cursor(rej, "refused", Some((j1, s3))),
+                        store.persist_rejected_with_cursor(rej, "refused", Some((j1, c3))),
                         Ok(())
                     );
-                    assert_eq!(store.persist_job_report_cursor(j2, s4), Ok(()));
-                    assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, s3), (j2, s4)]));
+                    assert_eq!(store.persist_job_report_cursor(j2, c4), Ok(()));
+                    assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, c3), (j2, c4)]));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));

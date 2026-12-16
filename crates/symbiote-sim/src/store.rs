@@ -308,6 +308,7 @@ pub struct FaultyEventLogStore {
     consecutive_faults: usize,
     injected_accepted_faults: usize,
     injected_rejected_faults: usize,
+    injected_cursor_faults: usize,
 }
 
 impl FaultyEventLogStore {
@@ -323,6 +324,7 @@ impl FaultyEventLogStore {
             consecutive_faults: 0,
             injected_accepted_faults: 0,
             injected_rejected_faults: 0,
+            injected_cursor_faults: 0,
         }
     }
 
@@ -362,11 +364,18 @@ impl FaultyEventLogStore {
         self.injected_rejected_faults
     }
 
-    /// Return total transient persistence faults injected across accepted and rejected writes.
+    /// Return how many transient faults were injected during standalone `persist_job_report_cursor`.
+    #[inline]
+    #[must_use]
+    pub const fn injected_cursor_faults(&self) -> usize {
+        self.injected_cursor_faults
+    }
+
+    /// Return total transient persistence faults injected across accepted, rejected, and cursor writes.
     #[inline]
     #[must_use]
     pub const fn total_injected_faults(&self) -> usize {
-        self.injected_accepted_faults + self.injected_rejected_faults
+        self.injected_accepted_faults + self.injected_rejected_faults + self.injected_cursor_faults
     }
 
     const fn should_inject_fault(&mut self) -> bool {
@@ -429,7 +438,7 @@ impl EventLogStore for FaultyEventLogStore {
         &mut self,
         id: EventId,
         reason: &str,
-        cursor: Option<(symbiote_kernel::JobId, symbiote_runtime::JobReportSeq)>,
+        cursor: Option<(symbiote_kernel::JobId, symbiote_runtime::JobReportCursor)>,
     ) -> Result<(), StoreError> {
         if self.should_inject_fault() {
             self.injected_rejected_faults += 1;
@@ -443,10 +452,10 @@ impl EventLogStore for FaultyEventLogStore {
     fn persist_job_report_cursor(
         &mut self,
         job: symbiote_kernel::JobId,
-        next_expected: symbiote_runtime::JobReportSeq,
+        next_expected: symbiote_runtime::JobReportCursor,
     ) -> Result<(), StoreError> {
         if self.should_inject_fault() {
-            self.injected_rejected_faults += 1;
+            self.injected_cursor_faults += 1;
             return Err(StoreError::Backend(format!(
                 "simulated transient store I/O failure persisting report cursor for job {}",
                 job.as_u64()
@@ -457,7 +466,7 @@ impl EventLogStore for FaultyEventLogStore {
 
     fn job_report_cursors(
         &self,
-    ) -> std::collections::BTreeMap<symbiote_kernel::JobId, symbiote_runtime::JobReportSeq> {
+    ) -> std::collections::BTreeMap<symbiote_kernel::JobId, symbiote_runtime::JobReportCursor> {
         self.inner.job_report_cursors()
     }
 }

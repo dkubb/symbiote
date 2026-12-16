@@ -42,7 +42,7 @@ mod persisted {
     };
 
     use crate::coordinator::RuntimeError;
-    use crate::domain::JobReportSeq;
+    use crate::domain::JobReportCursor;
     use crate::event_store::{AcceptedReportMetadata, EventLogStore};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,9 +260,9 @@ mod persisted {
         pub(super) fn persist_job_report_cursor(
             &mut self,
             job: JobId,
-            next_expected: JobReportSeq,
+            cursor: JobReportCursor,
         ) -> Result<(), RuntimeError> {
-            self.store.persist_job_report_cursor(job, next_expected).map_err(RuntimeError::Store)
+            self.store.persist_job_report_cursor(job, cursor).map_err(RuntimeError::Store)
         }
     }
 }
@@ -1648,8 +1648,8 @@ where
             }
             Some(_) => {}
         }
-        if let Some((job, next_expected)) = next_cursor_for(&completed.report, completed.seq) {
-            self.worker.restore_job_report_cursor(job, JobReportCursor::Next(next_expected));
+        if let Some((job, cursor)) = next_cursor_for(&completed.report, completed.seq) {
+            self.worker.restore_job_report_cursor(job, cursor);
         }
     }
 
@@ -1970,7 +1970,7 @@ fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
     }
 }
 
-const fn fact_worker_report_job(fact: &Fact) -> Option<JobId> {
+pub(crate) const fn fact_worker_report_job(fact: &Fact) -> Option<JobId> {
     match fact {
         Fact::JobRunning { job, .. }
         | Fact::JobInDoubt { job, .. }
@@ -2009,22 +2009,20 @@ fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
             let _ = counts.entry(job).and_modify(|count| *count = count.saturating_add(1));
         }
     }
-    let mut cursors: BTreeMap<JobId, JobReportSeq> = counts
+    let mut cursors: BTreeMap<JobId, JobReportCursor> = counts
         .into_iter()
         .map(|(job, persisted_reports)| {
-            let next_expected = JobReportSeq::try_new(persisted_reports.saturating_add(1))
-                .unwrap_or(JobReportSeq::MAX);
-            (job, next_expected)
+            let cursor = JobReportSeq::try_new(persisted_reports.saturating_add(1))
+                .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
+            (job, cursor)
         })
         .collect();
-    for (job, next_expected) in persisted.store().job_report_cursors() {
-        let _ = cursors
-            .entry(job)
-            .and_modify(|cur| *cur = (*cur).max(next_expected))
-            .or_insert(next_expected);
+    for (job, cursor) in persisted.store().job_report_cursors() {
+        let _ =
+            cursors.entry(job).and_modify(|cur| *cur = cur.max_cursor(cursor)).or_insert(cursor);
     }
-    for (job, next_expected) in cursors {
-        worker.restore_job_report_cursor(job, JobReportCursor::Next(next_expected));
+    for (job, cursor) in cursors {
+        worker.restore_job_report_cursor(job, cursor);
     }
 }
 
@@ -2102,8 +2100,8 @@ fn has_retry_evidence_in_current_in_doubt(
 fn next_cursor_for<Item>(
     report: &WorkerReport<Item>,
     seq: Option<JobReportSeq>,
-) -> Option<(JobId, JobReportSeq)> {
-    seq.map(|s| (report.job_id(), s.next().unwrap_or(JobReportSeq::MAX)))
+) -> Option<(JobId, JobReportCursor)> {
+    seq.map(|s| (report.job_id(), JobReportCursor::after_consumed(s)))
 }
 
 fn persist_consumed_cursor<Item, S: EventLogStore>(
@@ -2111,8 +2109,8 @@ fn persist_consumed_cursor<Item, S: EventLogStore>(
     report: &WorkerReport<Item>,
     seq: Option<JobReportSeq>,
 ) -> Result<(), RuntimeError> {
-    if let Some((job, next_expected)) = next_cursor_for(report, seq) {
-        persisted.persist_job_report_cursor(job, next_expected)?;
+    if let Some((job, cursor)) = next_cursor_for(report, seq) {
+        persisted.persist_job_report_cursor(job, cursor)?;
     }
     Ok(())
 }

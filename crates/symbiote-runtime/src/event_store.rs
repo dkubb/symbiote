@@ -8,14 +8,18 @@ use symbiote_context::{Context, ContextId};
 use symbiote_event_log::{
     Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventId, EventLog, Proposal,
 };
-use symbiote_kernel::{Fact, JobId};
+use symbiote_kernel::{Fact, FailureKind, JobId};
 use symbiote_petri::GuardTag;
 
-use crate::domain::{JobReportSeq, UnsupportedFormatVersion, WorkerReportDigest};
+use crate::coordinator::{WORKER_PRODUCER, fact_worker_report_job};
+use crate::domain::{JobReportCursor, UnsupportedFormatVersion, WorkerReportDigest};
 use crate::worker::ExpansionProposal;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one event log store.
 pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_REJECTED;
+
+/// Maximum number of standalone capped-drop `ReportCursor` records permitted in one event log store.
+pub const MAX_REPORT_CURSOR_RECORDS: usize = DEFAULT_MAX_EVENTS;
 
 /// Maximum permitted raw UTF-8 byte length of one persisted rejected refusal reason.
 pub const MAX_REJECTED_REASON_BYTES: usize = 1024 * 1024;
@@ -194,8 +198,8 @@ pub struct AcceptedReportMetadata {
     pub expansion_identity: Option<ExpansionProposalIdentity>,
     /// Exact output `GuardTag` for [`crate::WorkerReport::Succeeded`] reports.
     pub succeeded_outcome: Option<GuardTag>,
-    /// Consumed per-job `(JobId, next_expected)` cursor when emitted by a sequenced worker.
-    pub job_report_cursor: Option<(JobId, JobReportSeq)>,
+    /// Consumed per-job `(JobId, next_cursor)` cursor when emitted by a sequenced worker.
+    pub job_report_cursor: Option<(JobId, JobReportCursor)>,
 }
 
 impl AcceptedReportMetadata {
@@ -208,6 +212,93 @@ impl AcceptedReportMetadata {
             && self.succeeded_outcome.is_none()
             && self.job_report_cursor.is_none()
     }
+}
+
+pub(crate) fn validate_accepted_report_metadata(
+    event: &Accepted<Fact>,
+    metadata: &AcceptedReportMetadata,
+) -> Result<(), String> {
+    if metadata.is_empty() {
+        return Ok(());
+    }
+    if event.id().producer() != WORKER_PRODUCER.as_inner() {
+        return Err(format!(
+            "accepted report metadata for {} requires worker producer {}, found {}",
+            event.id(),
+            WORKER_PRODUCER.as_inner(),
+            event.id().producer()
+        ));
+    }
+    let Some(fact_job) = fact_worker_report_job(event.payload()) else {
+        return Err(format!(
+            "accepted report metadata is not permitted for non-worker fact {}",
+            event.id()
+        ));
+    };
+    if let Some((cursor_job, _)) = metadata.job_report_cursor
+        && cursor_job != fact_job
+    {
+        return Err(format!(
+            "accepted report cursor job {} does not match fact job {} for {}",
+            cursor_job.as_u64(),
+            fact_job.as_u64(),
+            event.id()
+        ));
+    }
+    match event.payload() {
+        Fact::JobSucceeded { outcome, proposed_expansion, .. } => {
+            if let Some(meta_outcome) = metadata.succeeded_outcome
+                && meta_outcome != *outcome
+            {
+                return Err(format!(
+                    "accepted report succeeded_outcome {} does not match Fact::JobSucceeded outcome {} for {}",
+                    meta_outcome.as_inner(),
+                    outcome.as_inner(),
+                    event.id()
+                ));
+            }
+            if let Some(exp_id) = &metadata.expansion_identity {
+                let expects_expansion = !matches!(exp_id, ExpansionProposalIdentity::None);
+                if expects_expansion != proposed_expansion.is_some() {
+                    return Err(format!(
+                        "accepted report expansion_identity does not match Fact::JobSucceeded proposed_expansion presence for {}",
+                        event.id()
+                    ));
+                }
+            }
+        }
+        Fact::JobFailed { reason: FailureKind::ValidationRejected, .. } => {
+            if metadata.expansion_identity.is_some() != metadata.succeeded_outcome.is_some() {
+                return Err(format!(
+                    "ValidationRejected report metadata must pair expansion_identity and succeeded_outcome for {}",
+                    event.id()
+                ));
+            }
+        }
+        _ => {
+            if metadata.expansion_identity.is_some() || metadata.succeeded_outcome.is_some() {
+                return Err(format!(
+                    "expansion_identity and succeeded_outcome metadata are only valid on JobSucceeded or ValidationRejected for {}",
+                    event.id()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_rejected_cursor(
+    id: EventId,
+    cursor: Option<(JobId, JobReportCursor)>,
+) -> Result<(), String> {
+    if cursor.is_some() && id.producer() != WORKER_PRODUCER.as_inner() {
+        return Err(format!(
+            "rejected report cursor for {id} requires worker producer {}, found {}",
+            WORKER_PRODUCER.as_inner(),
+            id.producer()
+        ));
+    }
+    Ok(())
 }
 
 /// Injectable persistence boundary for accepted [`Fact`]s and rejected [`EventId`]s.
@@ -229,19 +320,28 @@ pub trait EventLogStore {
     /// Durably append one sealed [`Accepted`] [`Fact`] atomically with any
     /// originating [`AcceptedReportMetadata`].
     ///
-    /// Defaults to delegating to [`Self::persist_accepted`] for lightweight mocks;
-    /// durable stores override this to persist `event` and `metadata` atomically
-    /// in a single write with zero crash window.
+    /// Delegates to [`Self::persist_accepted`] only when `metadata.is_empty()`;
+    /// fails closed with [`StoreError::Backend`] for non-empty metadata unless
+    /// overridden by a durable implementation so report provenance and cursors
+    /// are never silently discarded.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when persistence fails or the [`EventId`] conflicts.
+    /// Returns [`StoreError`] when persistence fails, metadata is unsupported or
+    /// invalid, or the [`EventId`] conflicts.
     fn persist_accepted_with_metadata(
         &mut self,
         event: &Accepted<Fact>,
-        _metadata: &AcceptedReportMetadata,
+        metadata: &AcceptedReportMetadata,
     ) -> Result<(), StoreError> {
-        self.persist_accepted(event)
+        if metadata.is_empty() {
+            self.persist_accepted(event)
+        } else {
+            Err(StoreError::Backend(
+                "event log store does not implement durable accepted report metadata persistence"
+                    .to_owned(),
+            ))
+        }
     }
 
     /// Return any [`AcceptedReportMetadata`] durably recorded alongside `event_id`.
@@ -258,41 +358,55 @@ pub trait EventLogStore {
     fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError>;
 
     /// Durably record one permanently rejected [`EventId`], refusal reason, and
-    /// optional consumed per-job `(JobId, next_expected)` report cursor atomically.
+    /// optional consumed per-job `(JobId, next_cursor)` report cursor atomically.
     ///
-    /// Defaults to delegating to [`Self::persist_rejected`] for lightweight mocks;
-    /// durable stores override this to persist the refusal and cursor in one write.
+    /// Delegates to [`Self::persist_rejected`] only when `cursor.is_none()`;
+    /// fails closed with [`StoreError::Backend`] when `cursor.is_some()` unless
+    /// overridden by a durable implementation so consumed sequence cursors are
+    /// never silently discarded.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when persistence fails or the [`EventId`] is already accepted.
+    /// Returns [`StoreError`] when persistence fails, cursor persistence is
+    /// unsupported or invalid, or the [`EventId`] is already accepted.
     fn persist_rejected_with_cursor(
         &mut self,
         id: EventId,
         reason: &str,
-        _cursor: Option<(JobId, JobReportSeq)>,
+        cursor: Option<(JobId, JobReportCursor)>,
     ) -> Result<(), StoreError> {
-        self.persist_rejected(id, reason)
+        if cursor.is_none() {
+            self.persist_rejected(id, reason)
+        } else {
+            Err(StoreError::Backend(
+                "event log store does not implement durable rejected report cursor persistence"
+                    .to_owned(),
+            ))
+        }
     }
 
-    /// Durably advance the consumed per-job [`JobReportSeq`] cursor when an
+    /// Durably advance the consumed per-job [`JobReportCursor`] when an
     /// intentionally dropped capped report consumes a sequence number without
     /// writing an accepted or rejected `EventId`.
     ///
+    /// Fails closed by default unless overridden by a durable implementation.
+    ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] when durable cursor persistence fails.
+    /// Returns [`StoreError`] when durable cursor persistence fails or is unsupported.
     fn persist_job_report_cursor(
         &mut self,
         _job: JobId,
-        _next_expected: JobReportSeq,
+        _cursor: JobReportCursor,
     ) -> Result<(), StoreError> {
-        Ok(())
+        Err(StoreError::Backend(
+            "event log store does not implement durable job report cursor persistence".to_owned(),
+        ))
     }
 
-    /// Return all durably persisted per-job `(JobId -> next_expected)` report cursors.
+    /// Return all durably persisted per-job `(JobId -> next_cursor)` report cursors.
     #[must_use]
-    fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportSeq> {
+    fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
         BTreeMap::new()
     }
 }
@@ -353,8 +467,10 @@ pub struct InMemoryEventLogStore {
     rejected_reason_bytes: usize,
     max_rejected_events: usize,
     max_rejected_reason_bytes: usize,
+    report_cursor_records: usize,
+    max_report_cursor_records: usize,
     accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
-    job_report_cursors: BTreeMap<JobId, JobReportSeq>,
+    job_report_cursors: BTreeMap<JobId, JobReportCursor>,
 }
 
 impl Default for InMemoryEventLogStore {
@@ -364,8 +480,8 @@ impl Default for InMemoryEventLogStore {
 }
 
 impl InMemoryEventLogStore {
-    /// Create an empty [`InMemoryEventLogStore`] using default [`MAX_REJECTED_EVENTS`]
-    /// and [`MAX_REJECTED_REASON_TOTAL_BYTES`] rejection bounds.
+    /// Create an empty [`InMemoryEventLogStore`] using default [`MAX_REJECTED_EVENTS`],
+    /// [`MAX_REJECTED_REASON_TOTAL_BYTES`], and [`MAX_REPORT_CURSOR_RECORDS`] bounds.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
@@ -386,9 +502,19 @@ impl InMemoryEventLogStore {
             rejected_reason_bytes: 0,
             max_rejected_events,
             max_rejected_reason_bytes,
+            report_cursor_records: 0,
+            max_report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             accepted_metadata: BTreeMap::new(),
             job_report_cursors: BTreeMap::new(),
         }
+    }
+
+    /// Override the maximum number of standalone durable `ReportCursor` records permitted.
+    #[inline]
+    #[must_use]
+    pub const fn with_report_cursor_limit(mut self, max_report_cursor_records: usize) -> Self {
+        self.max_report_cursor_records = max_report_cursor_records;
+        self
     }
 
     /// Borrow all persisted [`Accepted`] [`Fact`]s in append order.
@@ -430,6 +556,7 @@ impl EventLogStore for InMemoryEventLogStore {
         event: &Accepted<Fact>,
         metadata: &AcceptedReportMetadata,
     ) -> Result<(), StoreError> {
+        validate_accepted_report_metadata(event, metadata).map_err(StoreError::InvalidRecord)?;
         let id = event.id();
         if self.causal_log.contains_accepted(id) || self.causal_log.contains_rejected(id) {
             return Err(StoreError::DuplicateEvent(id));
@@ -480,14 +607,15 @@ impl EventLogStore for InMemoryEventLogStore {
         &mut self,
         id: EventId,
         reason: &str,
-        cursor: Option<(JobId, JobReportSeq)>,
+        cursor: Option<(JobId, JobReportCursor)>,
     ) -> Result<(), StoreError> {
+        validate_rejected_cursor(id, cursor).map_err(StoreError::InvalidRecord)?;
         if self.causal_log.contains_accepted(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
         if self.causal_log.contains_rejected(id) {
             if let Some((job, next_expected)) = cursor {
-                advance_cursor(&mut self.job_report_cursors, job, next_expected);
+                return self.persist_job_report_cursor(job, next_expected);
             }
             return Ok(());
         }
@@ -511,26 +639,33 @@ impl EventLogStore for InMemoryEventLogStore {
     fn persist_job_report_cursor(
         &mut self,
         job: JobId,
-        next_expected: JobReportSeq,
+        cursor: JobReportCursor,
     ) -> Result<(), StoreError> {
-        advance_cursor(&mut self.job_report_cursors, job, next_expected);
+        if self.job_report_cursors.get(&job).is_some_and(|&cur| cur >= cursor) {
+            return Ok(());
+        }
+        if self.report_cursor_records >= self.max_report_cursor_records {
+            return Err(StoreError::Backend(format!(
+                "standalone report cursor record count exceeds maximum {}",
+                self.max_report_cursor_records
+            )));
+        }
+        self.report_cursor_records = self.report_cursor_records.saturating_add(1);
+        advance_cursor(&mut self.job_report_cursors, job, cursor);
         Ok(())
     }
 
-    fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportSeq> {
+    fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
         self.job_report_cursors.clone()
     }
 }
 
 pub(crate) fn advance_cursor(
-    cursors: &mut BTreeMap<JobId, JobReportSeq>,
+    cursors: &mut BTreeMap<JobId, JobReportCursor>,
     job: JobId,
-    next_expected: JobReportSeq,
+    cursor: JobReportCursor,
 ) {
-    let _ = cursors
-        .entry(job)
-        .and_modify(|cur| *cur = (*cur).max(next_expected))
-        .or_insert(next_expected);
+    let _ = cursors.entry(job).and_modify(|cur| *cur = cur.max_cursor(cursor)).or_insert(cursor);
 }
 
 #[cfg(test)]

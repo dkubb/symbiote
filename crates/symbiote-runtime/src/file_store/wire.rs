@@ -13,11 +13,11 @@ use symbiote_kernel::{Fact, JobId};
 use symbiote_petri::GuardTag;
 
 use crate::domain::{
-    FormatVersion, JobReportSeq, LogTailHealth, PersistedArtifactKind, WorkerReportDigest,
+    FormatVersion, JobReportCursor, LogTailHealth, PersistedArtifactKind, WorkerReportDigest,
 };
 use crate::event_store::{
     AcceptedReportMetadata, ExpansionProposalIdentity, StoreError, advance_cursor,
-    check_rejected_bounds,
+    check_rejected_bounds, validate_accepted_report_metadata, validate_rejected_cursor,
 };
 use crate::format_version::{FormatVersionProbeError, probe_json_format_version};
 
@@ -72,19 +72,19 @@ pub(super) enum EventLogLineRef<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         succeeded_outcome: Option<GuardTag>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        job_report_cursor: Option<(JobId, JobReportSeq)>,
+        job_report_cursor: Option<(JobId, JobReportCursor)>,
     },
     Rejected {
         format_version: FormatVersion,
         id: EventId,
         reason: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
-        job_report_cursor: Option<(JobId, JobReportSeq)>,
+        job_report_cursor: Option<(JobId, JobReportCursor)>,
     },
     ReportCursor {
         format_version: FormatVersion,
         job: JobId,
-        next_expected: JobReportSeq,
+        next_expected: JobReportCursor,
     },
 }
 
@@ -110,7 +110,7 @@ pub(super) enum EventLogLine {
         #[serde(default)]
         succeeded_outcome: Option<GuardTag>,
         #[serde(default)]
-        job_report_cursor: Option<(JobId, JobReportSeq)>,
+        job_report_cursor: Option<(JobId, JobReportCursor)>,
     },
     Rejected {
         #[serde(default = "FormatVersion::legacy_v0")]
@@ -118,13 +118,13 @@ pub(super) enum EventLogLine {
         id: EventId,
         reason: String,
         #[serde(default)]
-        job_report_cursor: Option<(JobId, JobReportSeq)>,
+        job_report_cursor: Option<(JobId, JobReportCursor)>,
     },
     ReportCursor {
         #[serde(default = "FormatVersion::legacy_v0")]
         format_version: FormatVersion,
         job: JobId,
-        next_expected: JobReportSeq,
+        next_expected: JobReportCursor,
     },
 }
 
@@ -132,8 +132,9 @@ pub(super) struct ReplayedLog {
     pub(super) causal_log: EventLog<Fact>,
     pub(super) rejected: Vec<(EventId, String)>,
     pub(super) rejected_reason_bytes: usize,
+    pub(super) report_cursor_records: usize,
     pub(super) accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
-    pub(super) job_report_cursors: BTreeMap<JobId, JobReportSeq>,
+    pub(super) job_report_cursors: BTreeMap<JobId, JobReportCursor>,
     pub(super) committed_len: u64,
     pub(super) tail_health: LogTailHealth,
 }
@@ -144,6 +145,7 @@ impl ReplayedLog {
             causal_log: EventLog::new(),
             rejected: Vec::new(),
             rejected_reason_bytes: 0,
+            report_cursor_records: 0,
             accepted_metadata: BTreeMap::new(),
             job_report_cursors: BTreeMap::new(),
             committed_len: 0,
@@ -206,6 +208,7 @@ pub(super) struct EventLogReplayLimits {
     pub(super) line_bytes: usize,
     pub(super) rejected_events: usize,
     pub(super) rejected_reason_bytes: usize,
+    pub(super) report_cursor_records: usize,
 }
 
 #[cfg(test)]
@@ -325,6 +328,12 @@ pub(super) fn apply_replayed_event_log_line(
                 succeeded_outcome,
                 job_report_cursor,
             };
+            validate_accepted_report_metadata(&restored, &metadata).map_err(|msg| {
+                StoreError::Backend(format!(
+                    "invalid event log `{}` line {line_num}: {msg}",
+                    path.display()
+                ))
+            })?;
             if !metadata.is_empty() {
                 drop(replayed.accepted_metadata.insert(event.id, metadata));
             }
@@ -334,6 +343,12 @@ pub(super) fn apply_replayed_event_log_line(
         }
         EventLogLine::Rejected { format_version, id, reason, job_report_cursor } => {
             let _ = format_version;
+            validate_rejected_cursor(id, job_report_cursor).map_err(|msg| {
+                StoreError::Backend(format!(
+                    "invalid event log `{}` line {line_num}: {msg}",
+                    path.display()
+                ))
+            })?;
             if replayed.causal_log.contains_accepted(id)
                 || replayed.causal_log.contains_rejected(id)
             {
@@ -357,6 +372,14 @@ pub(super) fn apply_replayed_event_log_line(
         }
         EventLogLine::ReportCursor { format_version, job, next_expected } => {
             let _ = format_version;
+            if replayed.report_cursor_records >= limits.report_cursor_records {
+                return Err(StoreError::Backend(format!(
+                    "event log `{}` line {line_num}: standalone report cursor record count exceeds maximum {}",
+                    path.display(),
+                    limits.report_cursor_records
+                )));
+            }
+            replayed.report_cursor_records = replayed.report_cursor_records.saturating_add(1);
             advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
         }
     }
@@ -427,7 +450,7 @@ pub(super) fn encode_jsonl_line<T: serde::Serialize>(
 pub(super) fn encode_rejected_line_bounded(
     id: EventId,
     reason: &str,
-    job_report_cursor: Option<(JobId, JobReportSeq)>,
+    job_report_cursor: Option<(JobId, JobReportCursor)>,
     max_line_bytes: usize,
 ) -> Result<(String, Vec<u8>), StoreError> {
     match encode_jsonl_line(

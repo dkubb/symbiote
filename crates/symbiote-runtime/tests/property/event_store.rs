@@ -8,10 +8,10 @@ use symbiote_kernel::{CapabilityId, Command, ExecutionState, Fact, JobId, Sessio
 use symbiote_petri::GuardTag;
 
 use super::{
-    AcceptedReportMetadata, EventLogStore, ExpansionProposalIdentity, InMemoryEventLogStore,
-    StoreError,
+    AcceptedReportMetadata, EventLogSnapshot, EventLogStore, ExpansionProposalIdentity,
+    InMemoryEventLogStore, StoreError,
 };
-use crate::domain::{JobReportSeq, WorkerReportDigest};
+use crate::domain::{JobReportCursor, JobReportSeq, WorkerReportDigest};
 use crate::worker::ExpansionProposal;
 
 fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
@@ -30,6 +30,144 @@ fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
             },
         ))
         .ok()
+}
+
+fn sample_worker_succeeded(
+    seq: u64,
+    job: JobId,
+    outcome: GuardTag,
+    with_expansion: bool,
+) -> Option<Accepted<Fact>> {
+    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let id = EventId::try_new(2, seq).ok()?;
+    let mut log = symbiote_event_log::EventLog::<Fact>::new();
+    let fact = Fact::JobSucceeded {
+        job,
+        outcome,
+        output_context_id: ContextId::const_new::<2>(),
+        proposed_expansion: with_expansion.then_some(wf),
+        causes: Vec::new(),
+    };
+    log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()
+}
+
+mod event_log_store {
+    use super::*;
+
+    struct MinimalStore;
+
+    impl EventLogStore for MinimalStore {
+        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+            Ok(EventLogSnapshot::new())
+        }
+
+        fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn persist_rejected(&mut self, _id: EventId, _reason: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    mod persist_accepted_with_metadata {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn rejects_non_empty_metadata_and_accepts_empty(
+                seq in 1u64..=100,
+                digest in any::<u128>(),
+            ) {
+                if let Some(ev) = sample_worker_succeeded(seq, JobId::const_new::<1>(), GuardTag::const_new::<1>(), false) {
+                    let mut store = MinimalStore;
+                    prop_assert_eq!(
+                        store.persist_accepted_with_metadata(&ev, &AcceptedReportMetadata::default()),
+                        Ok(())
+                    );
+                    let meta = AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(digest)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    prop_assert!(matches!(
+                        store.persist_accepted_with_metadata(&ev, &meta),
+                        Err(StoreError::Backend(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    mod accepted_report_metadata {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_none_for_any_event_id(seq in 1u64..=1_000) {
+                if let Ok(id) = EventId::try_new(2, seq) {
+                    prop_assert_eq!(MinimalStore.accepted_report_metadata(id), None);
+                }
+            }
+        }
+    }
+
+    mod persist_rejected_with_cursor {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn rejects_non_none_cursor_and_accepts_none(
+                seq in 1u64..=100,
+                cursor_raw in prop::option::of(1u64..=64),
+            ) {
+                if let Ok(id) = EventId::try_new(2, seq) {
+                    let mut store = MinimalStore;
+                    prop_assert_eq!(store.persist_rejected_with_cursor(id, "r", None), Ok(()));
+                    let cursor = cursor_raw
+                        .and_then(|raw| JobReportSeq::try_new(raw).ok())
+                        .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
+                    prop_assert!(matches!(
+                        store.persist_rejected_with_cursor(id, "r", Some((JobId::const_new::<1>(), cursor))),
+                        Err(StoreError::Backend(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    mod persist_job_report_cursor {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn fails_closed_for_any_job_and_cursor(
+                job_raw in 1u64..=16,
+                cursor_raw in prop::option::of(1u64..=64),
+            ) {
+                if let Ok(job) = JobId::try_new(job_raw) {
+                    let cursor = cursor_raw
+                        .and_then(|raw| JobReportSeq::try_new(raw).ok())
+                        .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
+                    let mut store = MinimalStore;
+                    prop_assert!(matches!(
+                        store.persist_job_report_cursor(job, cursor),
+                        Err(StoreError::Backend(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    mod job_report_cursors {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn always_returns_empty_map(_dummy in 0u8..=4) {
+                prop_assert!(MinimalStore.job_report_cursors().is_empty());
+            }
+        }
+    }
 }
 
 mod expansion_proposal_identity {
@@ -90,7 +228,7 @@ mod accepted_report_metadata {
                     expansion_identity: has_exp.then_some(ExpansionProposalIdentity::None),
                     succeeded_outcome: has_outcome.then_some(GuardTag::const_new::<1>()),
                     job_report_cursor: has_cursor
-                        .then_some((JobId::const_new::<1>(), JobReportSeq::INITIAL)),
+                        .then_some((JobId::const_new::<1>(), JobReportCursor::INITIAL)),
                 };
                 prop_assert_eq!(
                     meta.is_empty(),
@@ -103,6 +241,33 @@ mod accepted_report_metadata {
 
 mod in_memory_event_log_store {
     use super::*;
+
+    mod with_report_cursor_limit {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn caps_advancing_standalone_cursor_records_at_configured_limit(
+                limit in 0usize..=8,
+                updates in 1usize..=16,
+            ) {
+                let mut store = InMemoryEventLogStore::new().with_report_cursor_limit(limit);
+                let j1 = JobId::const_new::<1>();
+                let mut accepted_advances = 0usize;
+                for idx in 1..=updates {
+                    if let Ok(seq) = JobReportSeq::try_new(idx as u64 + 1) {
+                        let res = store.persist_job_report_cursor(j1, JobReportCursor::Next(seq));
+                        if accepted_advances < limit {
+                            prop_assert_eq!(res, Ok(()));
+                            accepted_advances += 1;
+                        } else {
+                            prop_assert!(matches!(res, Err(StoreError::Backend(_))));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     mod event_log_store {
         use super::*;
@@ -136,24 +301,28 @@ mod in_memory_event_log_store {
                     high in any::<u64>(),
                     low in any::<u64>(),
                     outcome_raw in 1u16..=16,
-                    cursor_raw in 1u64..=100,
+                    cursor_raw in prop::option::of(1u64..=100),
                 ) {
-                    if let (Some(ev), Ok(outcome), Ok(cursor_seq)) = (
-                        sample_accepted(seq),
+                    let j1 = JobId::const_new::<1>();
+                    if let (Ok(outcome), Some(cursor)) = (
                         GuardTag::try_new(outcome_raw),
-                        JobReportSeq::try_new(cursor_raw),
-                    ) {
-                        let j1 = JobId::const_new::<1>();
+                        match cursor_raw {
+                            Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                            None => Some(JobReportCursor::Exhausted),
+                        },
+                    )
+                        && let Some(ev) = sample_worker_succeeded(seq, j1, outcome, true)
+                    {
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_parts(high, low)),
                             expansion_identity: Some(ExpansionProposalIdentity::Inline),
                             succeeded_outcome: Some(outcome),
-                            job_report_cursor: Some((j1, cursor_seq)),
+                            job_report_cursor: Some((j1, cursor)),
                         };
                         let mut store = InMemoryEventLogStore::new();
                         prop_assert_eq!(store.persist_accepted_with_metadata(&ev, &meta), Ok(()));
                         prop_assert_eq!(store.accepted_report_metadata(ev.id()), Some(meta.clone()));
-                        prop_assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, cursor_seq)]));
+                        prop_assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, cursor)]));
                         prop_assert_eq!(
                             store.persist_accepted_with_metadata(&ev, &meta),
                             Err(StoreError::DuplicateEvent(ev.id()))
@@ -173,9 +342,11 @@ mod in_memory_event_log_store {
                     seq_b in 501u64..=1_000,
                     raw_digest in any::<u128>(),
                 ) {
-                    if let (Some(ev_a), Ok(id_b)) =
-                        (sample_accepted(seq_a), EventId::try_new(1, seq_b))
-                    {
+                    let j1 = JobId::const_new::<1>();
+                    if let (Some(ev_a), Ok(id_b)) = (
+                        sample_worker_succeeded(seq_a, j1, GuardTag::const_new::<1>(), false),
+                        EventId::try_new(2, seq_b),
+                    ) {
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_u128(raw_digest)),
                             expansion_identity: Some(ExpansionProposalIdentity::None),
@@ -201,26 +372,28 @@ mod in_memory_event_log_store {
             proptest! {
                 #[test]
                 fn advances_cursor_to_maximum_across_rejected_events(
-                    seqs in prop::collection::vec((1u64..=16, 1u64..=64), 1..=16)
+                    seqs in prop::collection::vec((1u64..=16, prop::option::of(1u64..=64)), 1..=16)
                 ) {
                     let j1 = JobId::const_new::<1>();
                     let mut store = InMemoryEventLogStore::new();
-                    let mut max_cursor = None::<JobReportSeq>;
+                    let mut max_cursor = None::<JobReportCursor>;
                     for (ev_seq, cursor_raw) in seqs {
-                        if let (Ok(id), Ok(cursor_seq)) =
-                            (EventId::try_new(2, ev_seq), JobReportSeq::try_new(cursor_raw))
-                        {
+                        let cursor = match cursor_raw {
+                            Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                            None => Some(JobReportCursor::Exhausted),
+                        };
+                        if let (Ok(id), Some(cursor)) = (EventId::try_new(2, ev_seq), cursor) {
                             prop_assert_eq!(
                                 store.persist_rejected_with_cursor(
                                     id,
                                     "refused",
-                                    Some((j1, cursor_seq)),
+                                    Some((j1, cursor)),
                                 ),
                                 Ok(())
                             );
                             max_cursor = Some(match max_cursor {
-                                Some(prev) => prev.max(cursor_seq),
-                                None => cursor_seq,
+                                Some(prev) => prev.max_cursor(cursor),
+                                None => cursor,
                             });
                         }
                     }
@@ -240,19 +413,21 @@ mod in_memory_event_log_store {
             proptest! {
                 #[test]
                 fn monotonic_maximum_per_job(
-                    updates in prop::collection::vec((1u64..=4, 1u64..=64), 1..=20)
+                    updates in prop::collection::vec((1u64..=4, prop::option::of(1u64..=64)), 1..=20)
                 ) {
                     let mut store = InMemoryEventLogStore::new();
-                    let mut expected: BTreeMap<JobId, JobReportSeq> = BTreeMap::new();
+                    let mut expected: BTreeMap<JobId, JobReportCursor> = BTreeMap::new();
                     for (job_raw, seq_raw) in updates {
-                        if let (Ok(job), Ok(seq)) =
-                            (JobId::try_new(job_raw), JobReportSeq::try_new(seq_raw))
-                        {
-                            prop_assert_eq!(store.persist_job_report_cursor(job, seq), Ok(()));
+                        let cursor = match seq_raw {
+                            Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                            None => Some(JobReportCursor::Exhausted),
+                        };
+                        if let (Ok(job), Some(cursor)) = (JobId::try_new(job_raw), cursor) {
+                            prop_assert_eq!(store.persist_job_report_cursor(job, cursor), Ok(()));
                             let _ = expected
                                 .entry(job)
-                                .and_modify(|cur| *cur = (*cur).max(seq))
-                                .or_insert(seq);
+                                .and_modify(|cur| *cur = cur.max_cursor(cursor))
+                                .or_insert(cursor);
                         }
                     }
                     prop_assert_eq!(store.job_report_cursors(), expected);
@@ -266,19 +441,21 @@ mod in_memory_event_log_store {
             proptest! {
                 #[test]
                 fn returns_exact_persisted_cursor_map(
-                    pairs in prop::collection::vec((1u64..=4, 1u64..=64), 0..=16)
+                    pairs in prop::collection::vec((1u64..=4, prop::option::of(1u64..=64)), 0..=16)
                 ) {
                     let mut store = InMemoryEventLogStore::new();
-                    let mut expected: BTreeMap<JobId, JobReportSeq> = BTreeMap::new();
+                    let mut expected: BTreeMap<JobId, JobReportCursor> = BTreeMap::new();
                     for (job_raw, seq_raw) in pairs {
-                        if let (Ok(job), Ok(seq)) =
-                            (JobId::try_new(job_raw), JobReportSeq::try_new(seq_raw))
-                        {
-                            prop_assert_eq!(store.persist_job_report_cursor(job, seq), Ok(()));
+                        let cursor = match seq_raw {
+                            Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                            None => Some(JobReportCursor::Exhausted),
+                        };
+                        if let (Ok(job), Some(cursor)) = (JobId::try_new(job_raw), cursor) {
+                            prop_assert_eq!(store.persist_job_report_cursor(job, cursor), Ok(()));
                             let _ = expected
                                 .entry(job)
-                                .and_modify(|cur| *cur = (*cur).max(seq))
-                                .or_insert(seq);
+                                .and_modify(|cur| *cur = cur.max_cursor(cursor))
+                                .or_insert(cursor);
                         }
                     }
                     prop_assert_eq!(store.job_report_cursors(), expected);

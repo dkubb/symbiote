@@ -47,7 +47,8 @@ pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{
     AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore,
     ExpansionProposalIdentity, InMemoryEventLogStore, MAX_REJECTED_EVENTS,
-    MAX_REJECTED_REASON_BYTES, MAX_REJECTED_REASON_TOTAL_BYTES, NoopContextSink, StoreError,
+    MAX_REJECTED_REASON_BYTES, MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS,
+    NoopContextSink, StoreError,
 };
 #[cfg(feature = "serde")]
 pub use crate::file_store::{

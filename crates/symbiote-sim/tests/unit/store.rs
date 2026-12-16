@@ -39,6 +39,25 @@ fn sample_accepted(seq: u64) -> Option<Accepted<Fact>> {
         .ok()
 }
 
+fn sample_worker_succeeded(
+    seq: u64,
+    job: JobId,
+    outcome: GuardTag,
+    with_expansion: bool,
+) -> Option<Accepted<Fact>> {
+    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let id = EventId::try_new(2, seq).ok()?;
+    let mut log = symbiote_event_log::EventLog::<Fact>::new();
+    let fact = Fact::JobSucceeded {
+        job,
+        outcome,
+        output_context_id: ContextId::const_new::<2>(),
+        proposed_expansion: with_expansion.then_some(wf),
+        causes: Vec::new(),
+    };
+    log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()
+}
+
 mod faulty_event_log_store {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -53,34 +72,121 @@ mod faulty_event_log_store {
         retry_store_write, start_session_with_retries, step_tick_with_store_parity,
     };
 
-    #[test]
-    fn persist_accepted_with_metadata_only_records_metadata_after_fault_clears() {
-        let checked = sample_accepted(1).map(|ev| {
+    mod injected_cursor_faults {
+        use super::*;
+
+        #[test]
+        fn tracks_standalone_cursor_faults_separately_from_rejected_faults() {
             let j1 = JobId::const_new::<1>();
-            let s2 = symbiote_runtime::JobReportSeq::const_new::<2>();
-            let meta = symbiote_runtime::AcceptedReportMetadata {
-                report_digest: Some(symbiote_runtime::WorkerReportDigest::from_u128(12345)),
-                expansion_identity: Some(symbiote_runtime::ExpansionProposalIdentity::Inline),
-                succeeded_outcome: Some(GuardTag::const_new::<1>()),
-                job_report_cursor: Some((j1, s2)),
-            };
-            let mut flaky = FaultyEventLogStore::new(SimSeed(11), Percent::HUNDRED)
+            let c2 = symbiote_runtime::JobReportCursor::Next(
+                symbiote_runtime::JobReportSeq::const_new::<2>(),
+            );
+            let mut flaky = FaultyEventLogStore::new(SimSeed(23), Percent::HUNDRED)
                 .with_max_consecutive_faults(1);
-            assert!(matches!(
-                flaky.persist_accepted_with_metadata(&ev, &meta),
-                Err(StoreError::Backend(_))
-            ));
-            assert_eq!(flaky.accepted_report_metadata(ev.id()), None);
-            assert!(flaky.job_report_cursors().is_empty());
-            assert_eq!(flaky.persist_accepted_with_metadata(&ev, &meta), Ok(()));
-            assert_eq!(flaky.accepted_report_metadata(ev.id()), Some(meta));
-            assert_eq!(flaky.job_report_cursors().get(&j1), Some(&s2));
-        });
-        assert_eq!(checked, Some(()));
+            assert_eq!(flaky.injected_cursor_faults(), 0);
+            assert!(matches!(flaky.persist_job_report_cursor(j1, c2), Err(StoreError::Backend(_))));
+            assert_eq!(flaky.injected_cursor_faults(), 1);
+            assert_eq!(flaky.injected_rejected_faults(), 0);
+            assert_eq!(flaky.injected_accepted_faults(), 0);
+            assert_eq!(flaky.persist_job_report_cursor(j1, c2), Ok(()));
+            assert_eq!(flaky.injected_cursor_faults(), 1);
+        }
+    }
+
+    mod total_injected_faults {
+        use super::*;
+
+        #[test]
+        fn sums_accepted_rejected_and_cursor_faults() {
+            let checked =
+                sample_accepted(1).zip(EventId::try_new(2, 1).ok()).map(|(ev, rej_id)| {
+                    let j1 = JobId::const_new::<1>();
+                    let c2 = symbiote_runtime::JobReportCursor::Next(
+                        symbiote_runtime::JobReportSeq::const_new::<2>(),
+                    );
+                    let mut flaky = FaultyEventLogStore::new(SimSeed(29), Percent::HUNDRED)
+                        .with_max_consecutive_faults(1);
+                    assert!(flaky.persist_accepted(&ev).is_err());
+                    assert_eq!(flaky.persist_accepted(&ev), Ok(()));
+                    assert!(flaky.persist_rejected(rej_id, "r").is_err());
+                    assert_eq!(flaky.persist_rejected(rej_id, "r"), Ok(()));
+                    assert!(flaky.persist_job_report_cursor(j1, c2).is_err());
+                    assert_eq!(flaky.persist_job_report_cursor(j1, c2), Ok(()));
+                    assert_eq!(flaky.injected_accepted_faults(), 1);
+                    assert_eq!(flaky.injected_rejected_faults(), 1);
+                    assert_eq!(flaky.injected_cursor_faults(), 1);
+                    assert_eq!(flaky.total_injected_faults(), 3);
+                });
+            assert_eq!(checked, Some(()));
+        }
     }
 
     mod event_log_store {
         use super::*;
+
+        mod persist_accepted_with_metadata {
+            use super::*;
+
+            #[test]
+            fn only_records_metadata_after_fault_clears() {
+                let j1 = JobId::const_new::<1>();
+                let checked =
+                    sample_worker_succeeded(1, j1, GuardTag::const_new::<1>(), true).map(|ev| {
+                        let c2 = symbiote_runtime::JobReportCursor::Next(
+                            symbiote_runtime::JobReportSeq::const_new::<2>(),
+                        );
+                        let meta = symbiote_runtime::AcceptedReportMetadata {
+                            report_digest: Some(symbiote_runtime::WorkerReportDigest::from_u128(
+                                12345,
+                            )),
+                            expansion_identity: Some(
+                                symbiote_runtime::ExpansionProposalIdentity::Inline,
+                            ),
+                            succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                            job_report_cursor: Some((j1, c2)),
+                        };
+                        let mut flaky = FaultyEventLogStore::new(SimSeed(11), Percent::HUNDRED)
+                            .with_max_consecutive_faults(1);
+                        assert!(matches!(
+                            flaky.persist_accepted_with_metadata(&ev, &meta),
+                            Err(StoreError::Backend(_))
+                        ));
+                        assert_eq!(flaky.accepted_report_metadata(ev.id()), None);
+                        assert!(flaky.job_report_cursors().is_empty());
+                        assert_eq!(flaky.persist_accepted_with_metadata(&ev, &meta), Ok(()));
+                        assert_eq!(flaky.accepted_report_metadata(ev.id()), Some(meta));
+                        assert_eq!(flaky.job_report_cursors().get(&j1), Some(&c2));
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod accepted_report_metadata {
+            use super::*;
+
+            #[test]
+            fn returns_none_before_persist_and_exact_metadata_after_persist() {
+                let j1 = JobId::const_new::<1>();
+                let checked = sample_worker_succeeded(1, j1, GuardTag::const_new::<1>(), false)
+                    .map(|ev| {
+                        let meta = symbiote_runtime::AcceptedReportMetadata {
+                            report_digest: Some(symbiote_runtime::WorkerReportDigest::from_u128(
+                                99,
+                            )),
+                            expansion_identity: Some(
+                                symbiote_runtime::ExpansionProposalIdentity::None,
+                            ),
+                            succeeded_outcome: Some(GuardTag::const_new::<1>()),
+                            job_report_cursor: None,
+                        };
+                        let mut clean = FaultyEventLogStore::new(SimSeed(12), Percent::ZERO);
+                        assert_eq!(clean.accepted_report_metadata(ev.id()), None);
+                        assert_eq!(clean.persist_accepted_with_metadata(&ev, &meta), Ok(()));
+                        assert_eq!(clean.accepted_report_metadata(ev.id()), Some(meta));
+                    });
+                assert_eq!(checked, Some(()));
+            }
+        }
 
         mod persist_rejected_with_cursor {
             use super::*;
@@ -89,19 +195,23 @@ mod faulty_event_log_store {
             fn injects_fault_without_advancing_cursor_then_persists_on_retry() {
                 let checked = EventId::try_new(2, 1).ok().map(|rej_id| {
                     let j1 = JobId::const_new::<1>();
-                    let s3 = symbiote_runtime::JobReportSeq::const_new::<3>();
+                    let c3 = symbiote_runtime::JobReportCursor::Next(
+                        symbiote_runtime::JobReportSeq::const_new::<3>(),
+                    );
                     let mut flaky = FaultyEventLogStore::new(SimSeed(13), Percent::HUNDRED)
                         .with_max_consecutive_faults(1);
                     assert!(matches!(
-                        flaky.persist_rejected_with_cursor(rej_id, "refused", Some((j1, s3))),
+                        flaky.persist_rejected_with_cursor(rej_id, "refused", Some((j1, c3))),
                         Err(StoreError::Backend(_))
                     ));
                     assert!(flaky.job_report_cursors().is_empty());
+                    assert_eq!(flaky.injected_rejected_faults(), 1);
+                    assert_eq!(flaky.injected_cursor_faults(), 0);
                     assert_eq!(
-                        flaky.persist_rejected_with_cursor(rej_id, "refused", Some((j1, s3))),
+                        flaky.persist_rejected_with_cursor(rej_id, "refused", Some((j1, c3))),
                         Ok(())
                     );
-                    assert_eq!(flaky.job_report_cursors().get(&j1), Some(&s3));
+                    assert_eq!(flaky.job_report_cursors().get(&j1), Some(&c3));
                 });
                 assert_eq!(checked, Some(()));
             }
@@ -113,16 +223,20 @@ mod faulty_event_log_store {
             #[test]
             fn injects_fault_without_mutating_inner_then_persists_on_retry() {
                 let j1 = JobId::const_new::<1>();
-                let s4 = symbiote_runtime::JobReportSeq::const_new::<4>();
+                let c4 = symbiote_runtime::JobReportCursor::Next(
+                    symbiote_runtime::JobReportSeq::const_new::<4>(),
+                );
                 let mut flaky = FaultyEventLogStore::new(SimSeed(17), Percent::HUNDRED)
                     .with_max_consecutive_faults(1);
                 assert!(matches!(
-                    flaky.persist_job_report_cursor(j1, s4),
+                    flaky.persist_job_report_cursor(j1, c4),
                     Err(StoreError::Backend(_))
                 ));
                 assert!(flaky.job_report_cursors().is_empty());
-                assert_eq!(flaky.persist_job_report_cursor(j1, s4), Ok(()));
-                assert_eq!(flaky.job_report_cursors().get(&j1), Some(&s4));
+                assert_eq!(flaky.injected_cursor_faults(), 1);
+                assert_eq!(flaky.injected_rejected_faults(), 0);
+                assert_eq!(flaky.persist_job_report_cursor(j1, c4), Ok(()));
+                assert_eq!(flaky.job_report_cursors().get(&j1), Some(&c4));
             }
         }
 
@@ -132,11 +246,13 @@ mod faulty_event_log_store {
             #[test]
             fn reflects_only_successfully_persisted_cursors() {
                 let j1 = JobId::const_new::<1>();
-                let s2 = symbiote_runtime::JobReportSeq::const_new::<2>();
+                let c2 = symbiote_runtime::JobReportCursor::Next(
+                    symbiote_runtime::JobReportSeq::const_new::<2>(),
+                );
                 let mut clean = FaultyEventLogStore::new(SimSeed(19), Percent::ZERO);
                 assert!(clean.job_report_cursors().is_empty());
-                assert_eq!(clean.persist_job_report_cursor(j1, s2), Ok(()));
-                assert_eq!(clean.job_report_cursors().get(&j1), Some(&s2));
+                assert_eq!(clean.persist_job_report_cursor(j1, c2), Ok(()));
+                assert_eq!(clean.job_report_cursors().get(&j1), Some(&c2));
             }
         }
     }
@@ -505,14 +621,55 @@ mod faulty_event_log_store {
         }
 
         fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+            self.persist_accepted_with_metadata(
+                event,
+                &symbiote_runtime::AcceptedReportMetadata::default(),
+            )
+        }
+
+        fn persist_accepted_with_metadata(
+            &mut self,
+            event: &Accepted<Fact>,
+            metadata: &symbiote_runtime::AcceptedReportMetadata,
+        ) -> Result<(), StoreError> {
             if self.fail_next_persist.swap(false, core::sync::atomic::Ordering::AcqRel) {
                 return Err(StoreError::Backend("transient".to_owned()));
             }
-            self.inner.persist_accepted(event)
+            self.inner.persist_accepted_with_metadata(event, metadata)
+        }
+
+        fn accepted_report_metadata(
+            &self,
+            event_id: EventId,
+        ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+            self.inner.accepted_report_metadata(event_id)
         }
 
         fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
             self.inner.persist_rejected(id, reason)
+        }
+
+        fn persist_rejected_with_cursor(
+            &mut self,
+            id: EventId,
+            reason: &str,
+            cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_rejected_with_cursor(id, reason, cursor)
+        }
+
+        fn persist_job_report_cursor(
+            &mut self,
+            job: JobId,
+            cursor: symbiote_runtime::JobReportCursor,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_job_report_cursor(job, cursor)
+        }
+
+        fn job_report_cursors(
+            &self,
+        ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+            self.inner.job_report_cursors()
         }
     }
 
@@ -527,14 +684,55 @@ mod faulty_event_log_store {
         }
 
         fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+            self.persist_accepted_with_metadata(
+                event,
+                &symbiote_runtime::AcceptedReportMetadata::default(),
+            )
+        }
+
+        fn persist_accepted_with_metadata(
+            &mut self,
+            event: &Accepted<Fact>,
+            metadata: &symbiote_runtime::AcceptedReportMetadata,
+        ) -> Result<(), StoreError> {
             if self.fail_next.swap(false, core::sync::atomic::Ordering::AcqRel) {
                 return Err(StoreError::Backend("transient".to_owned()));
             }
-            self.inner.persist_accepted(event)
+            self.inner.persist_accepted_with_metadata(event, metadata)
+        }
+
+        fn accepted_report_metadata(
+            &self,
+            event_id: EventId,
+        ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+            self.inner.accepted_report_metadata(event_id)
         }
 
         fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
             self.inner.persist_rejected(id, reason)
+        }
+
+        fn persist_rejected_with_cursor(
+            &mut self,
+            id: EventId,
+            reason: &str,
+            cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_rejected_with_cursor(id, reason, cursor)
+        }
+
+        fn persist_job_report_cursor(
+            &mut self,
+            job: JobId,
+            cursor: symbiote_runtime::JobReportCursor,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_job_report_cursor(job, cursor)
+        }
+
+        fn job_report_cursors(
+            &self,
+        ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+            self.inner.job_report_cursors()
         }
     }
 

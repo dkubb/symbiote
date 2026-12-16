@@ -71,14 +71,34 @@ mod file_event_log_store {
         use std::collections::BTreeMap;
 
         use symbiote_atlas::{PatternId, PatternVersion, sequence};
-        use symbiote_event_log::Proposal;
-        use symbiote_kernel::{CapabilityId, Command, ExecutionState, JobId, SessionId};
+        use symbiote_event_log::{Accepted, EventLog, Proposal};
+        use symbiote_kernel::{CapabilityId, Fact, JobId};
         use symbiote_petri::GuardTag;
 
         use super::*;
         use crate::{
-            AcceptedReportMetadata, ExpansionProposalIdentity, JobReportSeq, WorkerReportDigest,
+            AcceptedReportMetadata, ExpansionProposalIdentity, JobReportCursor, JobReportSeq,
+            WorkerReportDigest,
         };
+
+        fn sample_worker_succeeded(
+            seq: u64,
+            job: JobId,
+            outcome: GuardTag,
+            with_expansion: bool,
+        ) -> Option<Accepted<Fact>> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let id = EventId::try_new(2, seq).ok()?;
+            let mut log = EventLog::<Fact>::new();
+            let fact = Fact::JobSucceeded {
+                job,
+                outcome,
+                output_context_id: ContextId::const_new::<2>(),
+                proposed_expansion: with_expansion.then_some(wf),
+                causes: Vec::new(),
+            };
+            log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()
+        }
 
         mod persist_accepted_with_metadata {
             use super::*;
@@ -93,31 +113,22 @@ mod file_event_log_store {
                     suffix in "[a-z0-9]{1,8}",
                     ver_raw in prop::option::of(1u16..=32),
                     outcome_raw in 1u16..=16,
-                    cursor_raw in 1u64..=64,
+                    cursor_raw in prop::option::of(1u64..=64),
                 ) {
-                    if let (Ok(dir), Ok(wf), Ok(pid), Ok(ev_id), Ok(outcome), Ok(cursor_seq)) = (
+                    let j1 = JobId::const_new::<1>();
+                    let cursor = match cursor_raw {
+                        Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                        None => Some(JobReportCursor::Exhausted),
+                    };
+                    if let (Ok(dir), Ok(pid), Ok(outcome), Some(cursor)) = (
                         PropTempDir::new(),
-                        sequence(vec![CapabilityId::const_new::<1>()]),
                         PatternId::try_new(format!("pat/{suffix}")),
-                        EventId::try_new(1, 1),
                         GuardTag::try_new(outcome_raw),
-                        JobReportSeq::try_new(cursor_raw),
-                    ) {
-                        let mut state = ExecutionState::new();
-                        let Ok(ev) = state.apply(Proposal::new(
-                            ev_id,
-                            Command::StartSession {
-                                session: SessionId::const_new::<1>(),
-                                workflow: wf,
-                                initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(),
-                                run_salt: None,
-                            },
-                        )) else {
-                            return Err(TestCaseError::fail("StartSession apply failed"));
-                        };
+                        cursor,
+                    )
+                        && let Some(ev) = sample_worker_succeeded(1, j1, outcome, true)
+                    {
                         let version = ver_raw.and_then(|v| PatternVersion::try_new(v).ok());
-                        let j1 = JobId::const_new::<1>();
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_parts(high, low)),
                             expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
@@ -125,7 +136,7 @@ mod file_event_log_store {
                                 version,
                             }),
                             succeeded_outcome: Some(outcome),
-                            job_report_cursor: Some((j1, cursor_seq)),
+                            job_report_cursor: Some((j1, cursor)),
                         };
                         {
                             let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
@@ -141,7 +152,7 @@ mod file_event_log_store {
                             );
                             prop_assert_eq!(
                                 store.job_report_cursors(),
-                                BTreeMap::from([(j1, cursor_seq)])
+                                BTreeMap::from([(j1, cursor)])
                             );
                         }
                         let Ok(reopened) = FileEventLogStore::open(dir.path()) else {
@@ -150,7 +161,7 @@ mod file_event_log_store {
                         prop_assert_eq!(reopened.accepted_report_metadata(ev.id()), Some(meta));
                         prop_assert_eq!(
                             reopened.job_report_cursors(),
-                            BTreeMap::from([(j1, cursor_seq)])
+                            BTreeMap::from([(j1, cursor)])
                         );
                     }
                 }
@@ -167,25 +178,13 @@ mod file_event_log_store {
                 fn returns_none_for_unrecorded_ids_and_exact_metadata_when_recorded(
                     raw_digest in any::<u128>(),
                 ) {
-                    if let (Ok(dir), Ok(wf), Ok(ev_id), Ok(other_id)) = (
+                    let j1 = JobId::const_new::<1>();
+                    if let (Ok(dir), Some(ev), Ok(other_id)) = (
                         PropTempDir::new(),
-                        sequence(vec![CapabilityId::const_new::<1>()]),
-                        EventId::try_new(1, 1),
+                        sample_worker_succeeded(1, j1, GuardTag::const_new::<1>(), true),
                         EventId::try_new(2, 99),
                     ) {
-                        let mut state = ExecutionState::new();
-                        let Ok(ev) = state.apply(Proposal::new(
-                            ev_id,
-                            Command::StartSession {
-                                session: SessionId::const_new::<1>(),
-                                workflow: wf,
-                                initial_context_id: ContextId::const_new::<1>(),
-                                entry_outcome: GuardTag::const_new::<1>(),
-                                run_salt: None,
-                            },
-                        )) else {
-                            return Err(TestCaseError::fail("StartSession apply failed"));
-                        };
+                        let ev_id = ev.id();
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_u128(raw_digest)),
                             expansion_identity: Some(ExpansionProposalIdentity::Inline),
@@ -211,6 +210,34 @@ mod file_event_log_store {
             }
         }
 
+        mod persist_rejected {
+            use super::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(12))]
+
+                #[test]
+                fn persists_rejected_idempotently_across_reopen(
+                    seq in 1u64..=64,
+                    reason in "[a-zA-Z0-9 _-]{0,32}",
+                ) {
+                    if let (Ok(dir), Ok(id)) = (PropTempDir::new(), EventId::try_new(2, seq)) {
+                        {
+                            let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
+                                return Err(TestCaseError::fail("open failed"));
+                            };
+                            prop_assert_eq!(store.persist_rejected(id, &reason), Ok(()));
+                            prop_assert_eq!(store.persist_rejected(id, &reason), Ok(()));
+                        }
+                        let Ok(reopened) = FileEventLogStore::open(dir.path()) else {
+                            return Err(TestCaseError::fail("reopen failed"));
+                        };
+                        prop_assert_eq!(reopened.rejected_reasons(), vec![(id, reason)]);
+                    }
+                }
+            }
+        }
+
         mod persist_rejected_with_cursor {
             use super::*;
 
@@ -219,31 +246,35 @@ mod file_event_log_store {
 
                 #[test]
                 fn persists_rejected_cursors_monotonically_across_reopen(
-                    updates in prop::collection::vec((1u64..=8, 1u64..=32), 1..=8)
+                    updates in prop::collection::vec((1u64..=8, prop::option::of(1u64..=32)), 1..=8)
                 ) {
                     if let Ok(dir) = PropTempDir::new() {
                         let j1 = JobId::const_new::<1>();
-                        let mut max_seq = None::<JobReportSeq>;
+                        let mut max_cursor = None::<JobReportCursor>;
                         {
                             let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
                                 return Err(TestCaseError::fail("open failed"));
                             };
                             for (ev_seq, cursor_raw) in updates {
-                                if let (Ok(id), Ok(seq)) = (
-                                    EventId::try_new(2, ev_seq),
-                                    JobReportSeq::try_new(cursor_raw),
-                                ) {
+                                let cursor = match cursor_raw {
+                                    Some(raw) => {
+                                        JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next)
+                                    }
+                                    None => Some(JobReportCursor::Exhausted),
+                                };
+                                if let (Ok(id), Some(cursor)) = (EventId::try_new(2, ev_seq), cursor)
+                                {
                                     prop_assert_eq!(
                                         store.persist_rejected_with_cursor(
                                             id,
                                             "refused",
-                                            Some((j1, seq)),
+                                            Some((j1, cursor)),
                                         ),
                                         Ok(())
                                     );
-                                    max_seq = Some(match max_seq {
-                                        Some(prev) => prev.max(seq),
-                                        None => seq,
+                                    max_cursor = Some(match max_cursor {
+                                        Some(prev) => prev.max_cursor(cursor),
+                                        None => cursor,
                                     });
                                 }
                             }
@@ -251,7 +282,7 @@ mod file_event_log_store {
                         let Ok(reopened) = FileEventLogStore::open(dir.path()) else {
                             return Err(TestCaseError::fail("reopen failed"));
                         };
-                        if let Some(expected) = max_seq {
+                        if let Some(expected) = max_cursor {
                             prop_assert_eq!(
                                 reopened.job_report_cursors().get(&j1).copied(),
                                 Some(expected)
@@ -270,26 +301,30 @@ mod file_event_log_store {
 
                 #[test]
                 fn persists_standalone_cursors_monotonically_across_reopen(
-                    updates in prop::collection::vec((1u64..=3, 1u64..=32), 1..=8)
+                    updates in prop::collection::vec((1u64..=3, prop::option::of(1u64..=32)), 1..=8)
                 ) {
                     if let Ok(dir) = PropTempDir::new() {
-                        let mut expected: BTreeMap<JobId, JobReportSeq> = BTreeMap::new();
+                        let mut expected: BTreeMap<JobId, JobReportCursor> = BTreeMap::new();
                         {
                             let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
                                 return Err(TestCaseError::fail("open failed"));
                             };
                             for (job_raw, seq_raw) in updates {
-                                if let (Ok(job), Ok(seq)) =
-                                    (JobId::try_new(job_raw), JobReportSeq::try_new(seq_raw))
-                                {
+                                let cursor = match seq_raw {
+                                    Some(raw) => {
+                                        JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next)
+                                    }
+                                    None => Some(JobReportCursor::Exhausted),
+                                };
+                                if let (Ok(job), Some(cursor)) = (JobId::try_new(job_raw), cursor) {
                                     prop_assert_eq!(
-                                        store.persist_job_report_cursor(job, seq),
+                                        store.persist_job_report_cursor(job, cursor),
                                         Ok(())
                                     );
                                     let _ = expected
                                         .entry(job)
-                                        .and_modify(|cur| *cur = (*cur).max(seq))
-                                        .or_insert(seq);
+                                        .and_modify(|cur| *cur = cur.max_cursor(cursor))
+                                        .or_insert(cursor);
                                 }
                             }
                         }
@@ -310,26 +345,30 @@ mod file_event_log_store {
 
                 #[test]
                 fn matches_maximum_persisted_cursor_after_reopen(
-                    pairs in prop::collection::vec((1u64..=3, 1u64..=32), 0..=8)
+                    pairs in prop::collection::vec((1u64..=3, prop::option::of(1u64..=32)), 0..=8)
                 ) {
                     if let Ok(dir) = PropTempDir::new() {
-                        let mut expected: BTreeMap<JobId, JobReportSeq> = BTreeMap::new();
+                        let mut expected: BTreeMap<JobId, JobReportCursor> = BTreeMap::new();
                         {
                             let Ok(mut store) = FileEventLogStore::open(dir.path()) else {
                                 return Err(TestCaseError::fail("open failed"));
                             };
                             for (job_raw, seq_raw) in pairs {
-                                if let (Ok(job), Ok(seq)) =
-                                    (JobId::try_new(job_raw), JobReportSeq::try_new(seq_raw))
-                                {
+                                let cursor = match seq_raw {
+                                    Some(raw) => {
+                                        JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next)
+                                    }
+                                    None => Some(JobReportCursor::Exhausted),
+                                };
+                                if let (Ok(job), Some(cursor)) = (JobId::try_new(job_raw), cursor) {
                                     prop_assert_eq!(
-                                        store.persist_job_report_cursor(job, seq),
+                                        store.persist_job_report_cursor(job, cursor),
                                         Ok(())
                                     );
                                     let _ = expected
                                         .entry(job)
-                                        .and_modify(|cur| *cur = (*cur).max(seq))
-                                        .or_insert(seq);
+                                        .and_modify(|cur| *cur = cur.max_cursor(cursor))
+                                        .or_insert(cursor);
                                 }
                             }
                         }

@@ -736,17 +736,53 @@ pub(in crate::coordinator) mod coordinator {
             &mut self,
             event: &symbiote_event_log::Accepted<Fact>,
         ) -> Result<(), StoreError> {
+            self.persist_accepted_with_metadata(event, &crate::AcceptedReportMetadata::default())
+        }
+
+        fn persist_accepted_with_metadata(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+            metadata: &crate::AcceptedReportMetadata,
+        ) -> Result<(), StoreError> {
             if self.fail_accept {
                 return Err(StoreError::Backend("accept failed".to_owned()));
             }
-            self.inner.persist_accepted(event)
+            self.inner.persist_accepted_with_metadata(event, metadata)
+        }
+
+        fn accepted_report_metadata(
+            &self,
+            event_id: EventId,
+        ) -> Option<crate::AcceptedReportMetadata> {
+            self.inner.accepted_report_metadata(event_id)
         }
 
         fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+            self.persist_rejected_with_cursor(id, reason, None)
+        }
+
+        fn persist_rejected_with_cursor(
+            &mut self,
+            id: EventId,
+            reason: &str,
+            cursor: Option<(JobId, crate::JobReportCursor)>,
+        ) -> Result<(), StoreError> {
             if self.fail_reject {
                 return Err(StoreError::Backend("reject failed".to_owned()));
             }
-            self.inner.persist_rejected(id, reason)
+            self.inner.persist_rejected_with_cursor(id, reason, cursor)
+        }
+
+        fn persist_job_report_cursor(
+            &mut self,
+            job: JobId,
+            cursor: crate::JobReportCursor,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_job_report_cursor(job, cursor)
+        }
+
+        fn job_report_cursors(&self) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+            self.inner.job_report_cursors()
         }
     }
 
@@ -1840,36 +1876,72 @@ pub(in crate::coordinator) mod coordinator {
         assert_eq!(checked, Some(()));
     }
 
+    struct CountdownFailStore {
+        inner: InMemoryEventLogStore,
+        fail_on_accept: usize,
+    }
+
+    impl EventLogStore for CountdownFailStore {
+        fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+            self.inner.load_snapshot()
+        }
+
+        fn persist_accepted(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+        ) -> Result<(), StoreError> {
+            self.persist_accepted_with_metadata(event, &crate::AcceptedReportMetadata::default())
+        }
+
+        fn persist_accepted_with_metadata(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+            metadata: &crate::AcceptedReportMetadata,
+        ) -> Result<(), StoreError> {
+            if self.fail_on_accept > 0 {
+                self.fail_on_accept -= 1;
+                if self.fail_on_accept == 0 {
+                    return Err(StoreError::Backend("transient failure write".to_owned()));
+                }
+            }
+            self.inner.persist_accepted_with_metadata(event, metadata)
+        }
+
+        fn accepted_report_metadata(
+            &self,
+            event_id: EventId,
+        ) -> Option<crate::AcceptedReportMetadata> {
+            self.inner.accepted_report_metadata(event_id)
+        }
+
+        fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+            self.inner.persist_rejected(id, reason)
+        }
+
+        fn persist_rejected_with_cursor(
+            &mut self,
+            id: EventId,
+            reason: &str,
+            cursor: Option<(JobId, crate::JobReportCursor)>,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_rejected_with_cursor(id, reason, cursor)
+        }
+
+        fn persist_job_report_cursor(
+            &mut self,
+            job: JobId,
+            cursor: crate::JobReportCursor,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_job_report_cursor(job, cursor)
+        }
+
+        fn job_report_cursors(&self) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+            self.inner.job_report_cursors()
+        }
+    }
+
     #[test]
     fn dispatch_rejection_retains_pending_failure_across_transient_store_error() {
-        struct CountdownFailStore {
-            inner: InMemoryEventLogStore,
-            fail_on_accept: usize,
-        }
-
-        impl EventLogStore for CountdownFailStore {
-            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                self.inner.load_snapshot()
-            }
-
-            fn persist_accepted(
-                &mut self,
-                event: &symbiote_event_log::Accepted<Fact>,
-            ) -> Result<(), StoreError> {
-                if self.fail_on_accept > 0 {
-                    self.fail_on_accept -= 1;
-                    if self.fail_on_accept == 0 {
-                        return Err(StoreError::Backend("transient failure write".to_owned()));
-                    }
-                }
-                self.inner.persist_accepted(event)
-            }
-
-            fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
-                self.inner.persist_rejected(id, reason)
-            }
-        }
-
         let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
         let checked = wf.map(|wf| {
             // 1=StartSession, 2=CreateJob, 3=SubmitJob, 4=ReportFailure(FAIL once).
@@ -2117,6 +2189,13 @@ pub(in crate::coordinator) mod coordinator {
             &mut self,
             event: &symbiote_event_log::Accepted<Fact>,
         ) -> Result<(), StoreError> {
+            self.persist_accepted_with_metadata(event, &crate::AcceptedReportMetadata::default())
+        }
+        fn persist_accepted_with_metadata(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+            metadata: &crate::AcceptedReportMetadata,
+        ) -> Result<(), StoreError> {
             let label = match event.payload() {
                 Fact::SessionStarted { initial_context_id, .. } => {
                     format!("fact:start:{initial_context_id}")
@@ -2127,10 +2206,34 @@ pub(in crate::coordinator) mod coordinator {
                 _ => "fact:other".to_owned(),
             };
             self.events.borrow_mut().push(label);
-            self.inner.persist_accepted(event)
+            self.inner.persist_accepted_with_metadata(event, metadata)
+        }
+        fn accepted_report_metadata(
+            &self,
+            event_id: EventId,
+        ) -> Option<crate::AcceptedReportMetadata> {
+            self.inner.accepted_report_metadata(event_id)
         }
         fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
             self.inner.persist_rejected(id, reason)
+        }
+        fn persist_rejected_with_cursor(
+            &mut self,
+            id: EventId,
+            reason: &str,
+            cursor: Option<(JobId, crate::JobReportCursor)>,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_rejected_with_cursor(id, reason, cursor)
+        }
+        fn persist_job_report_cursor(
+            &mut self,
+            job: JobId,
+            cursor: crate::JobReportCursor,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_job_report_cursor(job, cursor)
+        }
+        fn job_report_cursors(&self) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+            self.inner.job_report_cursors()
         }
     }
 
@@ -5995,8 +6098,39 @@ pub(in crate::coordinator) mod coordinator {
                 self.0.persist_accepted(event)
             }
 
+            fn persist_accepted_with_metadata(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+                _metadata: &crate::AcceptedReportMetadata,
+            ) -> Result<(), StoreError> {
+                self.0.persist_accepted(event)
+            }
+
             fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
                 self.0.persist_rejected(id, reason)
+            }
+
+            fn persist_rejected_with_cursor(
+                &mut self,
+                id: EventId,
+                reason: &str,
+                cursor: Option<(JobId, crate::JobReportCursor)>,
+            ) -> Result<(), StoreError> {
+                self.0.persist_rejected_with_cursor(id, reason, cursor)
+            }
+
+            fn persist_job_report_cursor(
+                &mut self,
+                job: JobId,
+                cursor: crate::JobReportCursor,
+            ) -> Result<(), StoreError> {
+                self.0.persist_job_report_cursor(job, cursor)
+            }
+
+            fn job_report_cursors(
+                &self,
+            ) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+                self.0.job_report_cursors()
             }
         }
 
@@ -7220,21 +7354,23 @@ pub(in crate::coordinator) mod coordinator {
                 &mut self,
                 id: EventId,
                 reason: &str,
-                cursor: Option<(JobId, crate::JobReportSeq)>,
+                cursor: Option<(JobId, crate::JobReportCursor)>,
             ) -> Result<(), StoreError> {
                 self.inner.persist_rejected_with_cursor(id, reason, cursor)
             }
             fn persist_job_report_cursor(
                 &mut self,
                 job: JobId,
-                next_expected: crate::JobReportSeq,
+                cursor: crate::JobReportCursor,
             ) -> Result<(), StoreError> {
                 if self.fail_cursor {
                     return Err(StoreError::Backend("cursor io".to_owned()));
                 }
-                self.inner.persist_job_report_cursor(job, next_expected)
+                self.inner.persist_job_report_cursor(job, cursor)
             }
-            fn job_report_cursors(&self) -> std::collections::BTreeMap<JobId, crate::JobReportSeq> {
+            fn job_report_cursors(
+                &self,
+            ) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
                 self.inner.job_report_cursors()
             }
         }
@@ -8215,17 +8351,53 @@ pub(in crate::coordinator) mod coordinator {
             &mut self,
             event: &symbiote_event_log::Accepted<Fact>,
         ) -> Result<(), StoreError> {
+            self.persist_accepted_with_metadata(event, &crate::AcceptedReportMetadata::default())
+        }
+
+        fn persist_accepted_with_metadata(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+            metadata: &crate::AcceptedReportMetadata,
+        ) -> Result<(), StoreError> {
             if self.fail_accepted_success && matches!(event.payload(), Fact::JobSucceeded { .. }) {
                 return Err(StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 });
             }
-            self.inner.persist_accepted(event)
+            self.inner.persist_accepted_with_metadata(event, metadata)
+        }
+
+        fn accepted_report_metadata(
+            &self,
+            event_id: EventId,
+        ) -> Option<crate::AcceptedReportMetadata> {
+            self.inner.accepted_report_metadata(event_id)
         }
 
         fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+            self.persist_rejected_with_cursor(id, reason, None)
+        }
+
+        fn persist_rejected_with_cursor(
+            &mut self,
+            id: EventId,
+            reason: &str,
+            cursor: Option<(JobId, crate::JobReportCursor)>,
+        ) -> Result<(), StoreError> {
             if self.fail_rejected {
                 return Err(StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 });
             }
-            self.inner.persist_rejected(id, reason)
+            self.inner.persist_rejected_with_cursor(id, reason, cursor)
+        }
+
+        fn persist_job_report_cursor(
+            &mut self,
+            job: JobId,
+            cursor: crate::JobReportCursor,
+        ) -> Result<(), StoreError> {
+            self.inner.persist_job_report_cursor(job, cursor)
+        }
+
+        fn job_report_cursors(&self) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+            self.inner.job_report_cursors()
         }
     }
 
@@ -8491,46 +8663,80 @@ pub(in crate::coordinator) mod coordinator {
     pub(in crate::coordinator) mod tick {
         use super::*;
 
+        struct SizeLimitedStore {
+            inner: InMemoryEventLogStore,
+            fail_next_failure_persist: bool,
+        }
+
+        impl EventLogStore for SizeLimitedStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                self.inner.load_snapshot()
+            }
+
+            fn persist_accepted(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+            ) -> Result<(), StoreError> {
+                self.persist_accepted_with_metadata(
+                    event,
+                    &crate::AcceptedReportMetadata::default(),
+                )
+            }
+
+            fn persist_accepted_with_metadata(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+                metadata: &crate::AcceptedReportMetadata,
+            ) -> Result<(), StoreError> {
+                if matches!(event.payload(), Fact::JobSucceeded { .. }) {
+                    return Err(StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 });
+                }
+                if self.fail_next_failure_persist
+                    && matches!(event.payload(), Fact::JobFailed { .. })
+                {
+                    self.fail_next_failure_persist = false;
+                    return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                }
+                self.inner.persist_accepted_with_metadata(event, metadata)
+            }
+
+            fn accepted_report_metadata(
+                &self,
+                event_id: EventId,
+            ) -> Option<crate::AcceptedReportMetadata> {
+                self.inner.accepted_report_metadata(event_id)
+            }
+
+            fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+                self.inner.persist_rejected(id, reason)
+            }
+
+            fn persist_rejected_with_cursor(
+                &mut self,
+                id: EventId,
+                reason: &str,
+                cursor: Option<(JobId, crate::JobReportCursor)>,
+            ) -> Result<(), StoreError> {
+                self.inner.persist_rejected_with_cursor(id, reason, cursor)
+            }
+
+            fn persist_job_report_cursor(
+                &mut self,
+                job: JobId,
+                cursor: crate::JobReportCursor,
+            ) -> Result<(), StoreError> {
+                self.inner.persist_job_report_cursor(job, cursor)
+            }
+
+            fn job_report_cursors(
+                &self,
+            ) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+                self.inner.job_report_cursors()
+            }
+        }
+
         #[test]
         fn record_too_large_on_succeeded_fact_retires_cleanly_across_transient_fallback_fault() {
-            struct SizeLimitedStore {
-                inner: InMemoryEventLogStore,
-                fail_next_failure_persist: bool,
-            }
-
-            impl EventLogStore for SizeLimitedStore {
-                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                    self.inner.load_snapshot()
-                }
-
-                fn persist_accepted(
-                    &mut self,
-                    event: &symbiote_event_log::Accepted<Fact>,
-                ) -> Result<(), StoreError> {
-                    if matches!(event.payload(), Fact::JobSucceeded { .. }) {
-                        return Err(StoreError::RecordTooLarge {
-                            actual: 5_000_000,
-                            limit: 4_194_304,
-                        });
-                    }
-                    if self.fail_next_failure_persist
-                        && matches!(event.payload(), Fact::JobFailed { .. })
-                    {
-                        self.fail_next_failure_persist = false;
-                        return Err(StoreError::Backend("transient io on fallback".to_owned()));
-                    }
-                    self.inner.persist_accepted(event)
-                }
-
-                fn persist_rejected(
-                    &mut self,
-                    id: EventId,
-                    reason: &str,
-                ) -> Result<(), StoreError> {
-                    self.inner.persist_rejected(id, reason)
-                }
-            }
-
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                 let tag = GuardTag::const_new::<1>();
@@ -8586,44 +8792,78 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(checked, Some(()));
         }
 
+        struct TransientFallbackStore {
+            inner: InMemoryEventLogStore,
+            fail_next_failure: bool,
+        }
+
+        impl EventLogStore for TransientFallbackStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                self.inner.load_snapshot()
+            }
+
+            fn persist_accepted(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+            ) -> Result<(), StoreError> {
+                self.persist_accepted_with_metadata(
+                    event,
+                    &crate::AcceptedReportMetadata::default(),
+                )
+            }
+
+            fn persist_accepted_with_metadata(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+                metadata: &crate::AcceptedReportMetadata,
+            ) -> Result<(), StoreError> {
+                if matches!(event.payload(), Fact::JobSucceeded { .. }) {
+                    return Err(StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 });
+                }
+                if self.fail_next_failure && matches!(event.payload(), Fact::JobFailed { .. }) {
+                    self.fail_next_failure = false;
+                    return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                }
+                self.inner.persist_accepted_with_metadata(event, metadata)
+            }
+
+            fn accepted_report_metadata(
+                &self,
+                event_id: EventId,
+            ) -> Option<crate::AcceptedReportMetadata> {
+                self.inner.accepted_report_metadata(event_id)
+            }
+
+            fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+                self.inner.persist_rejected(id, reason)
+            }
+
+            fn persist_rejected_with_cursor(
+                &mut self,
+                id: EventId,
+                reason: &str,
+                cursor: Option<(JobId, crate::JobReportCursor)>,
+            ) -> Result<(), StoreError> {
+                self.inner.persist_rejected_with_cursor(id, reason, cursor)
+            }
+
+            fn persist_job_report_cursor(
+                &mut self,
+                job: JobId,
+                cursor: crate::JobReportCursor,
+            ) -> Result<(), StoreError> {
+                self.inner.persist_job_report_cursor(job, cursor)
+            }
+
+            fn job_report_cursors(
+                &self,
+            ) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+                self.inner.job_report_cursors()
+            }
+        }
+
         #[test]
         fn transient_fallback_retry_preserves_uncommitted_event_id_at_final_local_seq() {
-            struct TransientFallbackStore {
-                inner: InMemoryEventLogStore,
-                fail_next_failure: bool,
-            }
-
-            impl EventLogStore for TransientFallbackStore {
-                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                    self.inner.load_snapshot()
-                }
-
-                fn persist_accepted(
-                    &mut self,
-                    event: &symbiote_event_log::Accepted<Fact>,
-                ) -> Result<(), StoreError> {
-                    if matches!(event.payload(), Fact::JobSucceeded { .. }) {
-                        return Err(StoreError::RecordTooLarge {
-                            actual: 5_000_000,
-                            limit: 4_194_304,
-                        });
-                    }
-                    if self.fail_next_failure && matches!(event.payload(), Fact::JobFailed { .. }) {
-                        self.fail_next_failure = false;
-                        return Err(StoreError::Backend("transient io on fallback".to_owned()));
-                    }
-                    self.inner.persist_accepted(event)
-                }
-
-                fn persist_rejected(
-                    &mut self,
-                    id: EventId,
-                    reason: &str,
-                ) -> Result<(), StoreError> {
-                    self.inner.persist_rejected(id, reason)
-                }
-            }
-
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                 let tag = GuardTag::const_new::<1>();
@@ -10369,39 +10609,76 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(checked, Some(()));
         }
 
+        struct CompositeFaultStore {
+            inner: InMemoryEventLogStore,
+            fail_composite_with: Option<StoreError>,
+        }
+
+        impl EventLogStore for CompositeFaultStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                self.inner.load_snapshot()
+            }
+
+            fn persist_accepted(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+            ) -> Result<(), StoreError> {
+                self.persist_accepted_with_metadata(
+                    event,
+                    &crate::AcceptedReportMetadata::default(),
+                )
+            }
+
+            fn persist_accepted_with_metadata(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+                metadata: &crate::AcceptedReportMetadata,
+            ) -> Result<(), StoreError> {
+                if matches!(event.payload(), Fact::CompositeEntered { .. })
+                    && let Some(err) = self.fail_composite_with.take()
+                {
+                    return Err(err);
+                }
+                self.inner.persist_accepted_with_metadata(event, metadata)
+            }
+
+            fn accepted_report_metadata(
+                &self,
+                event_id: EventId,
+            ) -> Option<crate::AcceptedReportMetadata> {
+                self.inner.accepted_report_metadata(event_id)
+            }
+
+            fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+                self.inner.persist_rejected(id, reason)
+            }
+
+            fn persist_rejected_with_cursor(
+                &mut self,
+                id: EventId,
+                reason: &str,
+                cursor: Option<(JobId, crate::JobReportCursor)>,
+            ) -> Result<(), StoreError> {
+                self.inner.persist_rejected_with_cursor(id, reason, cursor)
+            }
+
+            fn persist_job_report_cursor(
+                &mut self,
+                job: JobId,
+                cursor: crate::JobReportCursor,
+            ) -> Result<(), StoreError> {
+                self.inner.persist_job_report_cursor(job, cursor)
+            }
+
+            fn job_report_cursors(
+                &self,
+            ) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+                self.inner.job_report_cursors()
+            }
+        }
+
         #[test]
         fn composite_entry_maps_store_errors_and_falls_back_on_record_too_large() {
-            struct CompositeFaultStore {
-                inner: InMemoryEventLogStore,
-                fail_composite_with: Option<StoreError>,
-            }
-
-            impl EventLogStore for CompositeFaultStore {
-                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                    self.inner.load_snapshot()
-                }
-
-                fn persist_accepted(
-                    &mut self,
-                    event: &symbiote_event_log::Accepted<Fact>,
-                ) -> Result<(), StoreError> {
-                    if matches!(event.payload(), Fact::CompositeEntered { .. })
-                        && let Some(err) = self.fail_composite_with.take()
-                    {
-                        return Err(err);
-                    }
-                    self.inner.persist_accepted(event)
-                }
-
-                fn persist_rejected(
-                    &mut self,
-                    id: EventId,
-                    reason: &str,
-                ) -> Result<(), StoreError> {
-                    self.inner.persist_rejected(id, reason)
-                }
-            }
-
             let checked = (|| -> Option<()> {
                 let wf = control_only_composite_workflow()?;
                 let tag = GuardTag::const_new::<1>();
@@ -10535,45 +10812,82 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(checked, Some(()));
         }
 
+        struct DuplicateOnceStore {
+            inner: InMemoryEventLogStore,
+            fail_other_dup: bool,
+            duplicate_next: bool,
+        }
+
+        impl EventLogStore for DuplicateOnceStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                self.inner.load_snapshot()
+            }
+
+            fn persist_accepted(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+            ) -> Result<(), StoreError> {
+                self.persist_accepted_with_metadata(
+                    event,
+                    &crate::AcceptedReportMetadata::default(),
+                )
+            }
+
+            fn persist_accepted_with_metadata(
+                &mut self,
+                event: &symbiote_event_log::Accepted<Fact>,
+                metadata: &crate::AcceptedReportMetadata,
+            ) -> Result<(), StoreError> {
+                if self.fail_other_dup && matches!(event.payload(), Fact::JobRunning { .. }) {
+                    self.fail_other_dup = false;
+                    if let Ok(other) = EventId::try_new(99, 99) {
+                        return Err(StoreError::DuplicateEvent(other));
+                    }
+                }
+                if self.duplicate_next && matches!(event.payload(), Fact::JobRunning { .. }) {
+                    self.duplicate_next = false;
+                    return Err(StoreError::DuplicateEvent(event.id()));
+                }
+                self.inner.persist_accepted_with_metadata(event, metadata)
+            }
+
+            fn accepted_report_metadata(
+                &self,
+                event_id: EventId,
+            ) -> Option<crate::AcceptedReportMetadata> {
+                self.inner.accepted_report_metadata(event_id)
+            }
+
+            fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+                self.inner.persist_rejected(id, reason)
+            }
+
+            fn persist_rejected_with_cursor(
+                &mut self,
+                id: EventId,
+                reason: &str,
+                cursor: Option<(JobId, crate::JobReportCursor)>,
+            ) -> Result<(), StoreError> {
+                self.inner.persist_rejected_with_cursor(id, reason, cursor)
+            }
+
+            fn persist_job_report_cursor(
+                &mut self,
+                job: JobId,
+                cursor: crate::JobReportCursor,
+            ) -> Result<(), StoreError> {
+                self.inner.persist_job_report_cursor(job, cursor)
+            }
+
+            fn job_report_cursors(
+                &self,
+            ) -> std::collections::BTreeMap<JobId, crate::JobReportCursor> {
+                self.inner.job_report_cursors()
+            }
+        }
+
         #[test]
         fn duplicate_event_on_worker_report_clears_cached_event_id_and_retries_cleanly() {
-            struct DuplicateOnceStore {
-                inner: InMemoryEventLogStore,
-                fail_other_dup: bool,
-                duplicate_next: bool,
-            }
-
-            impl EventLogStore for DuplicateOnceStore {
-                fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                    self.inner.load_snapshot()
-                }
-
-                fn persist_accepted(
-                    &mut self,
-                    event: &symbiote_event_log::Accepted<Fact>,
-                ) -> Result<(), StoreError> {
-                    if self.fail_other_dup && matches!(event.payload(), Fact::JobRunning { .. }) {
-                        self.fail_other_dup = false;
-                        if let Ok(other) = EventId::try_new(99, 99) {
-                            return Err(StoreError::DuplicateEvent(other));
-                        }
-                    }
-                    if self.duplicate_next && matches!(event.payload(), Fact::JobRunning { .. }) {
-                        self.duplicate_next = false;
-                        return Err(StoreError::DuplicateEvent(event.id()));
-                    }
-                    self.inner.persist_accepted(event)
-                }
-
-                fn persist_rejected(
-                    &mut self,
-                    id: EventId,
-                    reason: &str,
-                ) -> Result<(), StoreError> {
-                    self.inner.persist_rejected(id, reason)
-                }
-            }
-
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                 let tag = GuardTag::const_new::<1>();

@@ -24,9 +24,9 @@ use symbiote_petri::{
 use symbiote_runtime::{
     AcceptedReportMetadata, CONTEXT_LOG_FILE_NAME, CONTEXTS_FILE_NAME, ContextStoreSink,
     EVENT_LOG_FILE_NAME, EventLogStore, ExpansionProposalIdentity, FileContextLog,
-    FileEventLogStore, FormatVersion, JobReportSeq, LogTailHealth, PersistedArtifactKind,
-    ProducerDescriptor, ProducerPatternRef, ProviderName, SessionPersistence, WorkerReportDigest,
-    save_context_store,
+    FileEventLogStore, FormatVersion, JobReportCursor, JobReportSeq, LogTailHealth,
+    PersistedArtifactKind, ProducerDescriptor, ProducerPatternRef, ProviderName,
+    SessionPersistence, WorkerReportDigest, save_context_store,
 };
 use verin::ClosedSet;
 
@@ -285,66 +285,82 @@ fn fact_persisted_shape_snapshot_covers_every_variant_exhaustively() {
     assert_eq!(checked, Some(()));
 }
 
+fn write_event_log_snapshot_records(dir: &std::path::Path) -> Option<()> {
+    let mut store = FileEventLogStore::open(dir).ok()?;
+
+    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let mut log = EventLog::<Fact>::new();
+    let ev1 = log
+        .admit(
+            Proposal::<Fact, ()>::new(
+                EventId::try_new(1, 1).ok()?,
+                Fact::SessionStarted {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf.clone(),
+                    initial_context_id: ContextId::const_new::<1>(),
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    run_salt: None,
+                    causes: Vec::new(),
+                },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .ok()?
+        .clone();
+    let ev2 = log
+        .admit(
+            Proposal::<Fact, ()>::new(
+                EventId::try_new(2, 1).ok()?,
+                Fact::JobSucceeded {
+                    job: JobId::const_new::<1>(),
+                    outcome: GuardTag::const_new::<1>(),
+                    output_context_id: ContextId::const_new::<2>(),
+                    proposed_expansion: Some(wf),
+                    causes: vec![ev1.id()],
+                },
+            ),
+            |_, _| Ok::<(), ()>(()),
+        )
+        .ok()?
+        .clone();
+
+    store.persist_accepted(&ev1).ok()?;
+    let meta = AcceptedReportMetadata {
+        report_digest: Some(WorkerReportDigest::from_u128(
+            0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+        )),
+        expansion_identity: Some(ExpansionProposalIdentity::Inline),
+        succeeded_outcome: Some(GuardTag::const_new::<1>()),
+        job_report_cursor: Some((
+            JobId::const_new::<1>(),
+            JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+        )),
+    };
+    store.persist_accepted_with_metadata(&ev2, &meta).ok()?;
+    store.persist_rejected(EventId::try_new(2, 2).ok()?, "stale").ok()?;
+    store
+        .persist_rejected_with_cursor(
+            EventId::try_new(2, 3).ok()?,
+            "stale-cursor",
+            Some((JobId::const_new::<1>(), JobReportCursor::Next(JobReportSeq::const_new::<3>()))),
+        )
+        .ok()?;
+    store
+        .persist_job_report_cursor(
+            JobId::const_new::<1>(),
+            JobReportCursor::Next(JobReportSeq::const_new::<4>()),
+        )
+        .ok()?;
+    Some(())
+}
+
 #[test]
 fn event_log_record_persisted_shape_snapshot() {
     let checked = (|| -> Option<()> {
         let dir =
             std::env::temp_dir().join(format!("symbiote-snapshot-evlog-{}", std::process::id()));
         drop(fs::remove_dir_all(&dir));
-        let mut store = FileEventLogStore::open(&dir).ok()?;
-
-        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-        let mut log = EventLog::<Fact>::new();
-        let ev1 = log
-            .admit(
-                Proposal::<Fact, ()>::new(
-                    EventId::try_new(1, 1).ok()?,
-                    Fact::SessionStarted {
-                        session: SessionId::const_new::<1>(),
-                        workflow: wf,
-                        initial_context_id: ContextId::const_new::<1>(),
-                        entry_outcome: GuardTag::const_new::<1>(),
-                        run_salt: None,
-                        causes: Vec::new(),
-                    },
-                ),
-                |_, _| Ok::<(), ()>(()),
-            )
-            .ok()?
-            .clone();
-        let ev2 = log
-            .admit(
-                Proposal::<Fact, ()>::new(
-                    EventId::try_new(1, 2).ok()?,
-                    Fact::JobRunning { job: JobId::const_new::<1>(), causes: vec![ev1.id()] },
-                ),
-                |_, _| Ok::<(), ()>(()),
-            )
-            .ok()?
-            .clone();
-
-        store.persist_accepted(&ev1).ok()?;
-        let meta = AcceptedReportMetadata {
-            report_digest: Some(WorkerReportDigest::from_u128(
-                0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
-            )),
-            expansion_identity: Some(ExpansionProposalIdentity::Inline),
-            succeeded_outcome: Some(GuardTag::const_new::<1>()),
-            job_report_cursor: Some((JobId::const_new::<1>(), JobReportSeq::const_new::<2>())),
-        };
-        store.persist_accepted_with_metadata(&ev2, &meta).ok()?;
-        store.persist_rejected(EventId::try_new(2, 1).ok()?, "stale").ok()?;
-        store
-            .persist_rejected_with_cursor(
-                EventId::try_new(2, 2).ok()?,
-                "stale-cursor",
-                Some((JobId::const_new::<1>(), JobReportSeq::const_new::<3>())),
-            )
-            .ok()?;
-        store
-            .persist_job_report_cursor(JobId::const_new::<1>(), JobReportSeq::const_new::<4>())
-            .ok()?;
-        drop(store);
+        write_event_log_snapshot_records(&dir)?;
 
         let lines: Vec<Value> = fs::read_to_string(dir.join(EVENT_LOG_FILE_NAME))
             .ok()?
@@ -865,7 +881,7 @@ fn build_event_log_record_shapes() -> Option<Value> {
                 EventId::try_new(1, 1).ok()?,
                 Fact::SessionStarted {
                     session: SessionId::const_new::<1>(),
-                    workflow: wf,
+                    workflow: wf.clone(),
                     initial_context_id: ContextId::const_new::<1>(),
                     entry_outcome: GuardTag::const_new::<1>(),
                     run_salt: None,
@@ -879,8 +895,14 @@ fn build_event_log_record_shapes() -> Option<Value> {
     let ev2 = log
         .admit(
             Proposal::<Fact, ()>::new(
-                EventId::try_new(1, 2).ok()?,
-                Fact::JobRunning { job: JobId::const_new::<1>(), causes: vec![ev1.id()] },
+                EventId::try_new(2, 1).ok()?,
+                Fact::JobSucceeded {
+                    job: JobId::const_new::<1>(),
+                    outcome: GuardTag::const_new::<1>(),
+                    output_context_id: ContextId::const_new::<2>(),
+                    proposed_expansion: Some(wf),
+                    causes: vec![ev1.id()],
+                },
             ),
             |_, _| Ok::<(), ()>(()),
         )
@@ -897,20 +919,27 @@ fn build_event_log_record_shapes() -> Option<Value> {
             version: Some(PatternVersion::const_new::<1>()),
         }),
         succeeded_outcome: Some(GuardTag::const_new::<1>()),
-        job_report_cursor: Some((JobId::const_new::<1>(), JobReportSeq::const_new::<2>())),
+        job_report_cursor: Some((
+            JobId::const_new::<1>(),
+            JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+        )),
     };
     store.persist_accepted_with_metadata(&ev2, &meta).ok()?;
-    store.persist_rejected(EventId::try_new(2, 1).ok()?, "stale").ok()?;
+    store.persist_rejected(EventId::try_new(2, 2).ok()?, "stale").ok()?;
     store
         .persist_rejected_with_cursor(
-            EventId::try_new(2, 2).ok()?,
+            EventId::try_new(2, 3).ok()?,
             "stale-cursor",
-            Some((JobId::const_new::<1>(), JobReportSeq::const_new::<3>())),
+            Some((JobId::const_new::<1>(), JobReportCursor::Next(JobReportSeq::const_new::<3>()))),
         )
         .ok()?;
     store
-        .persist_job_report_cursor(JobId::const_new::<1>(), JobReportSeq::const_new::<4>())
+        .persist_job_report_cursor(
+            JobId::const_new::<1>(),
+            JobReportCursor::Next(JobReportSeq::const_new::<4>()),
+        )
         .ok()?;
+    store.persist_job_report_cursor(JobId::const_new::<1>(), JobReportCursor::Exhausted).ok()?;
     drop(store);
 
     let lines: Vec<Value> = fs::read_to_string(dir.join(EVENT_LOG_FILE_NAME))
@@ -926,6 +955,7 @@ fn build_event_log_record_shapes() -> Option<Value> {
         "rejected": infer_recursive_shape(lines.get(2)?, None),
         "rejected_with_cursor": infer_recursive_shape(lines.get(3)?, None),
         "report_cursor": infer_recursive_shape(lines.get(4)?, None),
+        "report_cursor_exhausted": infer_recursive_shape(lines.get(5)?, None),
     }))
 }
 
@@ -1102,10 +1132,12 @@ fn build_all_facts_v2_jsonl() -> Option<String> {
     let mut log = EventLog::<Fact>::new();
     for (idx, fact) in facts.into_iter().enumerate() {
         let seq = u64::try_from(idx + 1).ok()?;
-        let id = EventId::try_new(1, seq).ok()?;
+        let has_metadata = matches!(fact, Fact::JobSucceeded { proposed_expansion: Some(_), .. });
+        let producer = if has_metadata { 2 } else { 1 };
+        let id = EventId::try_new(producer, seq).ok()?;
         let accepted =
             log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()?.clone();
-        if matches!(accepted.payload(), Fact::JobSucceeded { proposed_expansion: Some(_), .. }) {
+        if has_metadata {
             let meta = AcceptedReportMetadata {
                 report_digest: Some(WorkerReportDigest::from_u128(
                     0xc20c_cd32_66d5_4f95_6a0f_247c_9cf1_7986,
@@ -1115,7 +1147,10 @@ fn build_all_facts_v2_jsonl() -> Option<String> {
                     version: Some(PatternVersion::const_new::<1>()),
                 }),
                 succeeded_outcome: Some(GuardTag::const_new::<1>()),
-                job_report_cursor: Some((JobId::const_new::<1>(), JobReportSeq::const_new::<2>())),
+                job_report_cursor: Some((
+                    JobId::const_new::<1>(),
+                    JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+                )),
             };
             store.persist_accepted_with_metadata(&accepted, &meta).ok()?;
         } else {
@@ -1126,11 +1161,14 @@ fn build_all_facts_v2_jsonl() -> Option<String> {
         .persist_rejected_with_cursor(
             EventId::try_new(2, 1).ok()?,
             "v2-fixture-stale-report",
-            Some((JobId::const_new::<1>(), JobReportSeq::const_new::<3>())),
+            Some((JobId::const_new::<1>(), JobReportCursor::Next(JobReportSeq::const_new::<3>()))),
         )
         .ok()?;
     store
-        .persist_job_report_cursor(JobId::const_new::<1>(), JobReportSeq::const_new::<4>())
+        .persist_job_report_cursor(
+            JobId::const_new::<1>(),
+            JobReportCursor::Next(JobReportSeq::const_new::<4>()),
+        )
         .ok()?;
     drop(store);
 
@@ -1203,7 +1241,7 @@ fn v2_all_facts_event_log_fixture_covers_all_18_variants_and_round_trips() {
         assert_eq!(loaded.rejected.len(), 1);
         assert_eq!(
             store.job_report_cursors().get(&JobId::const_new::<1>()),
-            Some(&JobReportSeq::const_new::<4>())
+            Some(&JobReportCursor::Next(JobReportSeq::const_new::<4>()))
         );
 
         // Round-trip every decoded record back through a fresh FileEventLogStore.
@@ -1223,7 +1261,10 @@ fn v2_all_facts_event_log_fixture_covers_all_18_variants_and_round_trips() {
                 .persist_rejected_with_cursor(
                     *id,
                     reason,
-                    Some((JobId::const_new::<1>(), JobReportSeq::const_new::<3>())),
+                    Some((
+                        JobId::const_new::<1>(),
+                        JobReportCursor::Next(JobReportSeq::const_new::<3>()),
+                    )),
                 )
                 .ok()?;
         }

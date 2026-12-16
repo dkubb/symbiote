@@ -120,8 +120,32 @@ fn sample_two_accepted() -> Option<(Accepted<Fact>, Accepted<Fact>)> {
     Some((a1, a2))
 }
 
+fn sample_worker_succeeded(
+    seq: u64,
+    job: JobId,
+    outcome: GuardTag,
+    with_expansion: bool,
+) -> Option<Accepted<Fact>> {
+    let wf = symbiote_atlas::sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let id = EventId::try_new(2, seq).ok()?;
+    let mut log = symbiote_event_log::EventLog::<Fact>::new();
+    let fact = Fact::JobSucceeded {
+        job,
+        outcome,
+        output_context_id: ContextId::const_new::<2>(),
+        proposed_expansion: with_expansion.then_some(wf),
+        causes: Vec::new(),
+    };
+    log.admit(Proposal::<Fact, ()>::new(id, fact), |_, _| Ok::<(), ()>(())).ok()
+}
+
 const fn test_limits(line_bytes: usize) -> EventLogReplayLimits {
-    EventLogReplayLimits { line_bytes, rejected_events: 1024, rejected_reason_bytes: 64 * 1024 }
+    EventLogReplayLimits {
+        line_bytes,
+        rejected_events: 1024,
+        rejected_reason_bytes: 64 * 1024,
+        report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -163,7 +187,8 @@ mod file_event_log_store {
 
         use super::*;
         use crate::{
-            AcceptedReportMetadata, ExpansionProposalIdentity, JobReportSeq, WorkerReportDigest,
+            AcceptedReportMetadata, ExpansionProposalIdentity, JobReportCursor, JobReportSeq,
+            WorkerReportDigest,
         };
 
         mod persist_accepted_with_metadata {
@@ -173,10 +198,11 @@ mod file_event_log_store {
             fn persists_report_identity_atomically_across_reopen() {
                 let checked = (|| -> Option<()> {
                     let dir = TempSessionDir::new("event-metadata-roundtrip").ok()?;
-                    let (ev1, ev2) = sample_two_accepted()?;
-                    let pid = PatternId::try_new("pat/a".to_owned()).ok()?;
+                    let (ev1, _) = sample_two_accepted()?;
                     let j1 = JobId::const_new::<1>();
-                    let s2 = JobReportSeq::const_new::<2>();
+                    let ev2 = sample_worker_succeeded(1, j1, GuardTag::const_new::<1>(), true)?;
+                    let pid = PatternId::try_new("pat/a".to_owned()).ok()?;
+                    let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
                     let meta = AcceptedReportMetadata {
                         report_digest: Some(WorkerReportDigest::from_parts(11, 22)),
                         expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
@@ -184,7 +210,7 @@ mod file_event_log_store {
                             version: Some(PatternVersion::const_new::<3>()),
                         }),
                         succeeded_outcome: Some(GuardTag::const_new::<1>()),
-                        job_report_cursor: Some((j1, s2)),
+                        job_report_cursor: Some((j1, c2)),
                     };
                     {
                         let mut store = FileEventLogStore::open(dir.path()).ok()?;
@@ -192,12 +218,80 @@ mod file_event_log_store {
                         assert_eq!(store.persist_accepted_with_metadata(&ev2, &meta), Ok(()));
                         assert_eq!(store.accepted_report_metadata(ev1.id()), None);
                         assert_eq!(store.accepted_report_metadata(ev2.id()), Some(meta.clone()));
-                        assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, s2)]));
+                        assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, c2)]));
                     }
                     let reopened = FileEventLogStore::open(dir.path()).ok()?;
                     assert_eq!(reopened.accepted_report_metadata(ev1.id()), None);
                     assert_eq!(reopened.accepted_report_metadata(ev2.id()), Some(meta));
-                    assert_eq!(reopened.job_report_cursors(), BTreeMap::from([(j1, s2)]));
+                    assert_eq!(reopened.job_report_cursors(), BTreeMap::from([(j1, c2)]));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
+            fn rejects_mismatched_metadata_on_persist_and_replay() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("event-metadata-invalid").ok()?;
+                    let (ev1, _) = sample_two_accepted()?;
+                    let j1 = JobId::const_new::<1>();
+                    let j2 = JobId::const_new::<2>();
+                    let ev_worker =
+                        sample_worker_succeeded(1, j1, GuardTag::const_new::<1>(), false)?;
+                    let mut store = FileEventLogStore::open(dir.path()).ok()?;
+
+                    // Non-worker event with non-empty metadata fails closed.
+                    let non_worker_meta = AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(1)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        store.persist_accepted_with_metadata(&ev1, &non_worker_meta),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+
+                    // Wrong job cursor fails closed.
+                    let wrong_job_meta = AcceptedReportMetadata {
+                        job_report_cursor: Some((j2, JobReportCursor::INITIAL)),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        store.persist_accepted_with_metadata(&ev_worker, &wrong_job_meta),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+
+                    // Mismatched expansion identity fails closed.
+                    let wrong_exp_meta = AcceptedReportMetadata {
+                        expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                        ..AcceptedReportMetadata::default()
+                    };
+                    assert!(matches!(
+                        store.persist_accepted_with_metadata(&ev_worker, &wrong_exp_meta),
+                        Err(StoreError::InvalidRecord(_))
+                    ));
+                    assert_eq!(store.accepted(), []);
+                    drop(store);
+
+                    // Crafted corrupt replay line with metadata on non-worker producer fails closed.
+                    let corrupt_dir = TempSessionDir::new("event-metadata-replay-invalid").ok()?;
+                    fs::create_dir_all(corrupt_dir.path()).ok()?;
+                    let bad_line = encode_jsonl_line(
+                        &super::super::super::super::EventLogLineRef::Accepted {
+                            format_version: crate::FormatVersion::CURRENT,
+                            event: &ev1,
+                            report_digest: Some(WorkerReportDigest::from_u128(7).into()),
+                            expansion_identity: None,
+                            succeeded_outcome: None,
+                            job_report_cursor: None,
+                        },
+                        4096,
+                    )
+                    .ok()?;
+                    fs::write(corrupt_dir.path().join(EVENT_LOG_FILE_NAME), bad_line).ok()?;
+                    assert!(matches!(
+                        FileEventLogStore::open(corrupt_dir.path()),
+                        Err(StoreError::Backend(msg)) if msg.contains("accepted report metadata")
+                    ));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -211,7 +305,8 @@ mod file_event_log_store {
             fn returns_none_for_missing_and_exact_persisted_metadata_after_reopen() {
                 let checked = (|| -> Option<()> {
                     let dir = TempSessionDir::new("event-metadata-lookup").ok()?;
-                    let (ev1, _) = sample_two_accepted()?;
+                    let j1 = JobId::const_new::<1>();
+                    let ev1 = sample_worker_succeeded(1, j1, GuardTag::const_new::<2>(), true)?;
                     let meta = AcceptedReportMetadata {
                         report_digest: Some(WorkerReportDigest::from_u128(0xdead_beef)),
                         expansion_identity: Some(ExpansionProposalIdentity::Inline),
@@ -243,24 +338,30 @@ mod file_event_log_store {
                 let checked = (|| -> Option<()> {
                     let dir = TempSessionDir::new("event-rejected-cursor").ok()?;
                     let j1 = JobId::const_new::<1>();
-                    let s2 = JobReportSeq::const_new::<2>();
-                    let s4 = JobReportSeq::const_new::<4>();
+                    let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+                    let c4 = JobReportCursor::Next(JobReportSeq::const_new::<4>());
                     let rej = EventId::try_new(2, 1).ok()?;
+                    let non_worker = EventId::try_new(1, 1).ok()?;
                     {
                         let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                        // Non-worker producer with rejected cursor fails closed.
+                        assert!(matches!(
+                            store.persist_rejected_with_cursor(non_worker, "bad", Some((j1, c2))),
+                            Err(StoreError::InvalidRecord(_))
+                        ));
                         assert_eq!(
-                            store.persist_rejected_with_cursor(rej, "stale", Some((j1, s2))),
+                            store.persist_rejected_with_cursor(rej, "stale", Some((j1, c2))),
                             Ok(())
                         );
                         // Duplicate rejected ID with higher cursor still persists cursor advancement.
                         assert_eq!(
-                            store.persist_rejected_with_cursor(rej, "stale", Some((j1, s4))),
+                            store.persist_rejected_with_cursor(rej, "stale", Some((j1, c4))),
                             Ok(())
                         );
-                        assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, s4)]));
+                        assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, c4)]));
                     }
                     let reopened = FileEventLogStore::open(dir.path()).ok()?;
-                    assert_eq!(reopened.job_report_cursors(), BTreeMap::from([(j1, s4)]));
+                    assert_eq!(reopened.job_report_cursors(), BTreeMap::from([(j1, c4)]));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -271,57 +372,74 @@ mod file_event_log_store {
             use super::*;
 
             #[test]
-            fn persists_standalone_cursor_monotonically_across_reopen() {
+            fn persists_standalone_cursor_and_exhausted_monotonically_across_reopen() {
                 let checked = (|| -> Option<()> {
                     let dir = TempSessionDir::new("event-standalone-cursor").ok()?;
                     let j1 = JobId::const_new::<1>();
-                    let s3 = JobReportSeq::const_new::<3>();
-                    let s5 = JobReportSeq::const_new::<5>();
+                    let j2 = JobId::const_new::<2>();
+                    let c3 = JobReportCursor::Next(JobReportSeq::const_new::<3>());
+                    let c5 = JobReportCursor::Next(JobReportSeq::const_new::<5>());
                     {
                         let mut store = FileEventLogStore::open(dir.path()).ok()?;
-                        assert_eq!(store.persist_job_report_cursor(j1, s5), Ok(()));
+                        assert_eq!(store.persist_job_report_cursor(j1, c5), Ok(()));
                         // Non-advancing cursor is an idempotent no-op.
-                        assert_eq!(store.persist_job_report_cursor(j1, s3), Ok(()));
-                        assert_eq!(store.job_report_cursors(), BTreeMap::from([(j1, s5)]));
+                        assert_eq!(store.persist_job_report_cursor(j1, c3), Ok(()));
+                        // Sequence exhaustion persists and dominates finite cursors.
+                        assert_eq!(
+                            store.persist_job_report_cursor(j2, JobReportCursor::Exhausted),
+                            Ok(())
+                        );
+                        assert_eq!(store.persist_job_report_cursor(j2, c5), Ok(()));
+                        assert_eq!(
+                            store.job_report_cursors(),
+                            BTreeMap::from([(j1, c5), (j2, JobReportCursor::Exhausted)])
+                        );
                     }
                     let reopened = FileEventLogStore::open(dir.path()).ok()?;
-                    assert_eq!(reopened.job_report_cursors(), BTreeMap::from([(j1, s5)]));
+                    assert_eq!(
+                        reopened.job_report_cursors(),
+                        BTreeMap::from([(j1, c5), (j2, JobReportCursor::Exhausted)])
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
             }
-        }
-
-        mod job_report_cursors {
-            use super::*;
 
             #[test]
-            fn merges_accepted_rejected_and_standalone_cursors_across_reopen() {
+            fn enforces_standalone_cursor_record_limit_on_persist_and_replay() {
                 let checked = (|| -> Option<()> {
-                    let dir = TempSessionDir::new("event-merged-cursors").ok()?;
-                    let (ev1, _) = sample_two_accepted()?;
-                    let rej = EventId::try_new(2, 1).ok()?;
+                    let dir = TempSessionDir::new("event-cursor-cap").ok()?;
                     let j1 = JobId::const_new::<1>();
-                    let j2 = JobId::const_new::<2>();
-                    let s2 = JobReportSeq::const_new::<2>();
-                    let s3 = JobReportSeq::const_new::<3>();
-                    let s6 = JobReportSeq::const_new::<6>();
+                    let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+                    let c3 = JobReportCursor::Next(JobReportSeq::const_new::<3>());
+                    let c4 = JobReportCursor::Next(JobReportSeq::const_new::<4>());
                     {
                         let mut store = FileEventLogStore::open(dir.path()).ok()?;
-                        assert!(store.job_report_cursors().is_empty());
-                        let meta = AcceptedReportMetadata {
-                            job_report_cursor: Some((j1, s2)),
-                            ..AcceptedReportMetadata::default()
-                        };
-                        assert_eq!(store.persist_accepted_with_metadata(&ev1, &meta), Ok(()));
-                        assert_eq!(
-                            store.persist_rejected_with_cursor(rej, "refused", Some((j1, s3))),
-                            Ok(())
-                        );
-                        assert_eq!(store.persist_job_report_cursor(j2, s6), Ok(()));
+                        store.max_report_cursor_records = 2;
+                        assert_eq!(store.persist_job_report_cursor(j1, c2), Ok(()));
+                        assert_eq!(store.persist_job_report_cursor(j1, c3), Ok(()));
+                        // Idempotent non-advancing call does not consume budget.
+                        assert_eq!(store.persist_job_report_cursor(j1, c2), Ok(()));
+                        assert!(matches!(
+                            store.persist_job_report_cursor(j1, c4),
+                            Err(StoreError::Backend(msg)) if msg.contains("cursor record count")
+                        ));
                     }
-                    let reopened = FileEventLogStore::open(dir.path()).ok()?;
-                    assert_eq!(reopened.job_report_cursors(), BTreeMap::from([(j1, s3), (j2, s6)]));
+                    // Replay fails closed when ReportCursor records exceed replay cap.
+                    let raw = fs::read(dir.path().join(EVENT_LOG_FILE_NAME)).ok()?;
+                    assert!(matches!(
+                        parse_event_log_reader(
+                            Cursor::new(raw),
+                            Path::new("event_log.jsonl"),
+                            EventLogReplayLimits {
+                                line_bytes: 1024,
+                                rejected_events: 16,
+                                rejected_reason_bytes: 1024,
+                                report_cursor_records: 1,
+                            },
+                        ),
+                        Err(StoreError::Backend(msg)) if msg.contains("cursor record count")
+                    ));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -350,7 +468,7 @@ mod file_event_log_store {
                         ev_store
                             .persist_job_report_cursor(
                                 JobId::const_new::<1>(),
-                                JobReportSeq::const_new::<2>(),
+                                JobReportCursor::Next(JobReportSeq::const_new::<2>()),
                             )
                             .is_err()
                     );
@@ -361,10 +479,46 @@ mod file_event_log_store {
                     assert!(matches!(
                         tiny_ev.persist_job_report_cursor(
                             JobId::const_new::<1>(),
-                            JobReportSeq::const_new::<2>(),
+                            JobReportCursor::Next(JobReportSeq::const_new::<2>()),
                         ),
                         Err(StoreError::RecordTooLarge { limit: 8, .. })
                     ));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod job_report_cursors {
+            use super::*;
+
+            #[test]
+            fn merges_accepted_rejected_and_standalone_cursors_across_reopen() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("event-merged-cursors").ok()?;
+                    let j1 = JobId::const_new::<1>();
+                    let j2 = JobId::const_new::<2>();
+                    let ev1 = sample_worker_succeeded(1, j1, GuardTag::const_new::<1>(), false)?;
+                    let rej = EventId::try_new(2, 2).ok()?;
+                    let c2 = JobReportCursor::Next(JobReportSeq::const_new::<2>());
+                    let c3 = JobReportCursor::Next(JobReportSeq::const_new::<3>());
+                    let c6 = JobReportCursor::Next(JobReportSeq::const_new::<6>());
+                    {
+                        let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                        assert!(store.job_report_cursors().is_empty());
+                        let meta = AcceptedReportMetadata {
+                            job_report_cursor: Some((j1, c2)),
+                            ..AcceptedReportMetadata::default()
+                        };
+                        assert_eq!(store.persist_accepted_with_metadata(&ev1, &meta), Ok(()));
+                        assert_eq!(
+                            store.persist_rejected_with_cursor(rej, "refused", Some((j1, c3))),
+                            Ok(())
+                        );
+                        assert_eq!(store.persist_job_report_cursor(j2, c6), Ok(()));
+                    }
+                    let reopened = FileEventLogStore::open(dir.path()).ok()?;
+                    assert_eq!(reopened.job_report_cursors(), BTreeMap::from([(j1, c3), (j2, c6)]));
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -1208,6 +1362,7 @@ mod file_event_log_store {
                         line_bytes: 1024,
                         rejected_events: 1,
                         rejected_reason_bytes: 1024,
+                        report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
                     },
                 ),
                 Err(StoreError::Backend(msg)) if msg.contains("rejected event count")
@@ -1222,6 +1377,7 @@ mod file_event_log_store {
                         line_bytes: 1024,
                         rejected_events: 10,
                         rejected_reason_bytes: 6,
+                        report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
                     },
                 ),
                 Err(StoreError::Backend(msg)) if msg.contains("rejected reason byte total")
@@ -1476,6 +1632,7 @@ mod file_event_log_store {
                 line_bytes: 1024,
                 rejected_events: 16,
                 rejected_reason_bytes: 1024,
+                report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
             },
             super::super::TrailingLinePolicy::FailClosed,
         );

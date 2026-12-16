@@ -20,11 +20,12 @@ use symbiote_context::{
 use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal};
 use symbiote_kernel::{Fact, JobId};
 
-use crate::domain::{FormatVersion, JobReportSeq, LogTailHealth};
+use crate::domain::{FormatVersion, JobReportCursor, LogTailHealth};
 use crate::event_store::{
     AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore, MAX_REJECTED_EVENTS,
-    MAX_REJECTED_REASON_TOTAL_BYTES, StoreError, advance_cursor, bound_rejected_reason,
-    check_rejected_bounds,
+    MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS, StoreError, advance_cursor,
+    bound_rejected_reason, check_rejected_bounds, validate_accepted_report_metadata,
+    validate_rejected_cursor,
 };
 
 pub use self::artifact::{ARTIFACTS_DIR_NAME, FileArtifactStore};
@@ -139,11 +140,13 @@ pub struct FileEventLogStore {
     max_line_bytes: usize,
     max_rejected_events: usize,
     max_rejected_reason_bytes: usize,
+    report_cursor_records: usize,
+    max_report_cursor_records: usize,
     causal_log: EventLog<Fact>,
     rejected: Vec<(EventId, String)>,
     rejected_reason_bytes: usize,
     accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
-    job_report_cursors: BTreeMap<JobId, JobReportSeq>,
+    job_report_cursors: BTreeMap<JobId, JobReportCursor>,
 }
 
 impl FileEventLogStore {
@@ -178,6 +181,7 @@ impl FileEventLogStore {
                 line_bytes: MAX_EVENT_LOG_LINE_BYTES,
                 rejected_events: MAX_REJECTED_EVENTS,
                 rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
+                report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             },
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
@@ -208,6 +212,8 @@ impl FileEventLogStore {
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
             max_rejected_events: MAX_REJECTED_EVENTS,
             max_rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
+            report_cursor_records: replayed.report_cursor_records,
+            max_report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             causal_log: replayed.causal_log,
             rejected: replayed.rejected,
             rejected_reason_bytes: replayed.rejected_reason_bytes,
@@ -288,6 +294,7 @@ impl FileEventLogStore {
                 line_bytes: MAX_EVENT_LOG_LINE_BYTES,
                 rejected_events: MAX_REJECTED_EVENTS,
                 rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
+                report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             },
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
@@ -401,6 +408,7 @@ impl EventLogStore for FileEventLogStore {
         metadata: &AcceptedReportMetadata,
     ) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
+        validate_accepted_report_metadata(event, metadata).map_err(StoreError::InvalidRecord)?;
         let id = event.id();
         if self.causal_log.contains_accepted(id) || self.causal_log.contains_rejected(id) {
             return Err(StoreError::DuplicateEvent(id));
@@ -470,9 +478,10 @@ impl EventLogStore for FileEventLogStore {
         &mut self,
         id: EventId,
         reason: &str,
-        cursor: Option<(JobId, JobReportSeq)>,
+        cursor: Option<(JobId, JobReportCursor)>,
     ) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
+        validate_rejected_cursor(id, cursor).map_err(StoreError::InvalidRecord)?;
         if self.causal_log.contains_accepted(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
@@ -507,11 +516,18 @@ impl EventLogStore for FileEventLogStore {
     fn persist_job_report_cursor(
         &mut self,
         job: JobId,
-        next_expected: JobReportSeq,
+        next_expected: JobReportCursor,
     ) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
         if self.job_report_cursors.get(&job).is_some_and(|&cur| cur >= next_expected) {
             return Ok(());
+        }
+        if self.report_cursor_records >= self.max_report_cursor_records {
+            return Err(StoreError::Backend(format!(
+                "standalone report cursor record count exceeds maximum {} in `{}`",
+                self.max_report_cursor_records,
+                self.path.display()
+            )));
         }
         let line = encode_jsonl_line(
             &EventLogLineRef::ReportCursor {
@@ -524,11 +540,12 @@ impl EventLogStore for FileEventLogStore {
         self.append_with_op(line.len(), |file| {
             file.write_all(&line).and_then(|()| file.sync_data())
         })?;
+        self.report_cursor_records = self.report_cursor_records.saturating_add(1);
         advance_cursor(&mut self.job_report_cursors, job, next_expected);
         Ok(())
     }
 
-    fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportSeq> {
+    fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
         self.job_report_cursors.clone()
     }
 }
@@ -1453,6 +1470,7 @@ impl SessionPersistence {
                     line_bytes: MAX_EVENT_LOG_LINE_BYTES,
                     rejected_events: MAX_REJECTED_EVENTS,
                     rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
+                    report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
                 },
                 TrailingLinePolicy::IgnoreIncomplete,
             )?,
