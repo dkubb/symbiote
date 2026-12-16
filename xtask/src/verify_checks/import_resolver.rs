@@ -699,6 +699,8 @@ impl ImportScope {
         snapshot: &BTreeMap<String, Vec<ImportTarget>>,
         local_defs: &BTreeMap<String, Vec<ImportTarget>>,
         super_glob_aliases: &BTreeMap<String, Vec<ImportTarget>>,
+        globs_snapshot: &[ImportTarget],
+        is_glob_entry: bool,
         out: &mut Vec<ImportTarget>,
     ) -> Result<(), String> {
         if target.absolute {
@@ -728,6 +730,25 @@ impl ImportScope {
             }
             let remainder = CfgExpr::and(target.cfg.clone(), covered.negate());
             if remainder.is_possibly_satisfiable() {
+                let tail = &target.path[1..];
+                for glob in globs_snapshot {
+                    if glob.path.is_empty() || glob.path.first().map(String::as_str) == Some("self")
+                    {
+                        continue;
+                    }
+                    if is_glob_entry && glob.path.windows(tail.len()).any(|w| w == tail) {
+                        continue;
+                    }
+                    let combined = CfgExpr::and(remainder.clone(), glob.cfg.clone());
+                    if combined.is_possibly_satisfiable() {
+                        let mut rebuilt = glob.path.clone();
+                        rebuilt.extend(tail.iter().cloned());
+                        push_unique_target(
+                            out,
+                            ImportTarget { path: rebuilt, absolute: glob.absolute, cfg: combined },
+                        )?;
+                    }
+                }
                 push_unique_target(
                     out,
                     ImportTarget {
@@ -767,6 +788,7 @@ impl ImportScope {
         // Resolve chained module aliases (e.g. `use symbiote_runtime as rt; use rt::ClockPort;`).
         for _ in 0..8 {
             let snapshot = self.aliases.clone();
+            let globs_snapshot = self.globs.clone();
             let mut changed = false;
             for targets in self.aliases.values_mut() {
                 let mut rebuilt_all = Vec::new();
@@ -776,6 +798,8 @@ impl ImportScope {
                         &snapshot,
                         &self.local_defs,
                         &self.super_glob_aliases,
+                        &globs_snapshot,
+                        false,
                         &mut rebuilt_all,
                     )?;
                 }
@@ -791,6 +815,8 @@ impl ImportScope {
                     &snapshot,
                     &self.local_defs,
                     &self.super_glob_aliases,
+                    &globs_snapshot,
+                    true,
                     &mut rebuilt_globs,
                 )?;
             }

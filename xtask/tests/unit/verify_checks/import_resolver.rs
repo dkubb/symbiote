@@ -651,3 +651,68 @@ fn function_local_type_shadowing_does_not_hide_enclosing_module_self_paths() -> 
 
     Ok(())
 }
+
+#[test]
+fn self_qualified_aliases_and_globs_resolve_through_ordinary_globs() -> Result<(), String> {
+    let comp = setup_composition_root_fixture("self-ordinary-glob")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    for (label, snippet) in [
+        (
+            "self::SystemClock alias via ordinary glob",
+            "use demo_rt::*;\nuse self::SystemClock as Clock;\npub fn bad() { let _ = Clock::new(); }\n",
+        ),
+        (
+            "multi-segment self::clock::SystemClock via ordinary glob",
+            "use demo_rt::*;\nuse self::clock::SystemClock as Clock;\npub fn bad() { let _ = Clock::new(); }\n",
+        ),
+        (
+            "chained self::clock::* glob via ordinary glob",
+            "use demo_rt::*;\nuse self::clock::*;\npub fn bad() { let _ = SystemClock::new(); }\n",
+        ),
+    ] {
+        comp.write("crates/demo-core/src/lib.rs", snippet)?;
+        let err = super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-core/src/lib.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    // Explicit local declaration still shadows ordinary globs for `use self::SystemClock`.
+    comp.write(
+        "crates/demo-core/src/lib.rs",
+        concat!(
+            "use demo_rt::*;\n",
+            "struct SystemClock;\n",
+            "impl SystemClock { fn new() -> Self { Self } }\n",
+            "use self::SystemClock as LocalClock;\n",
+            "pub fn ok() { let _ = LocalClock::new(); }\n",
+        ),
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&comp.path, &concrete, &allowlist),
+        Ok(())
+    );
+
+    Ok(())
+}
