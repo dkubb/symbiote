@@ -1,7 +1,55 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde_json::{Value, json};
 use symbiote_adapter_cli::FakeProcessRunner;
 
 use super::{AppError, CliParseError, execute_command_with, parse_cli_args, run_cli};
+
+const MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS: usize = 64;
+
+struct ExclusiveTempDir {
+    path: PathBuf,
+}
+
+impl ExclusiveTempDir {
+    fn create_in(
+        base: &Path,
+        prefix: &str,
+        counter: &AtomicU64,
+        max_attempts: usize,
+    ) -> io::Result<Self> {
+        let pid = std::process::id();
+        for _ in 0..max_attempts {
+            let seq = counter.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("{prefix}-{pid}-{seq}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "failed to create exclusive temp dir `{prefix}` under `{}` after {max_attempts} attempts",
+                base.display()
+            ),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ExclusiveTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
 
 mod execute_command_with {
     use super::*;
@@ -747,26 +795,20 @@ mod execute_command_with {
 
     #[test]
     fn sync_runner_spawner_forwards_run_plan_provider_env_policies() {
-        use std::fs;
-        use std::path::PathBuf;
-        use std::sync::atomic::{AtomicU64, Ordering};
         use symbiote_adapter_cli::{ChildEnvPolicy, SharedProcessRunner};
 
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        struct ScopedDir(PathBuf);
-        impl Drop for ScopedDir {
-            fn drop(&mut self) {
-                drop(fs::remove_dir_all(&self.0));
-            }
-        }
-
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = ScopedDir(
-            std::env::temp_dir()
-                .join(format!("symbiote-lib-sync-spawner-env-{}-{seq}", std::process::id())),
+        let dir = ExclusiveTempDir::create_in(
+            &std::env::temp_dir(),
+            "symbiote-lib-sync-spawner-env",
+            &COUNTER,
+            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
         );
-        assert!(fs::create_dir_all(&dir.0).is_ok());
-        let plan_file = dir.0.join("plan.yaml");
+        assert!(dir.is_ok());
+        let Ok(dir) = dir else {
+            return;
+        };
+        let plan_file = dir.path().join("plan.yaml");
         assert!(
             fs::write(&plan_file, "tasks:\n- id: T-1\n  title: First\n  status: pending\n").is_ok()
         );
@@ -1028,10 +1070,18 @@ mod execute_plan_with_spawner {
 
     #[test]
     fn delegates_to_composition_root_system_clock_for_dry_run() {
-        let unique = std::process::id();
-        let dir = std::env::temp_dir().join(format!("symbiote-lib-exec-plan-{unique}"));
-        drop(std::fs::create_dir_all(&dir));
-        let plan_file = dir.join("plan.yaml");
+        static EXEC_PLAN_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = ExclusiveTempDir::create_in(
+            &std::env::temp_dir(),
+            "symbiote-lib-exec-plan",
+            &EXEC_PLAN_COUNTER,
+            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
+        );
+        assert!(dir.is_ok());
+        let Ok(dir) = dir else {
+            return;
+        };
+        let plan_file = dir.path().join("plan.yaml");
         let write_ok = std::fs::write(
             &plan_file,
             "tasks:\n  - id: T-1\n    title: Check\n    status: pending\n    depends_on: []\n",
@@ -1066,6 +1116,5 @@ mod execute_plan_with_spawner {
             );
             assert!(matches!(out, Ok(PlanExecutionOutput::DryRun(_))));
         }
-        drop(std::fs::remove_dir_all(&dir));
     }
 }
