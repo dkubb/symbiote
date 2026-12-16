@@ -35,9 +35,15 @@ verify:
 verus:
     cargo xtask verus
 
-# Run workspace LLVM-cov coverage report
-coverage:
-    cargo xtask coverage
+# Run workspace LLVM-cov coverage report (pass e.g. `--floor` or `--report-only`)
+[positional-arguments]
+coverage *args:
+    cargo xtask coverage "$@"
+
+# Run opt-in DST-only LLVM-cov coverage across production crates
+[positional-arguments]
+dst-cov *args:
+    cargo xtask dst-cov "$@"
 
 # Run cargo-deny supply-chain check
 deny:
