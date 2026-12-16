@@ -11,10 +11,10 @@ use super::{
     AppCommand, CatalogMode, CliCommand, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
     DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY, DEFAULT_PLAN_MAX_TICKS,
     DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions, DstOptions, ExecutionMode,
-    GoalText, MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode, PlanPath,
-    PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileOptions, ReconcileTarget,
-    ResumeMode, RunOptions, RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args,
-    parse_cli_args_os, usage_text,
+    GoalText, MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks, OutputFormat, PlanCapacity,
+    PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileOptions,
+    ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions, SeedCount, StateDirPath,
+    StatusOptions, parse_cli_args, parse_cli_args_os, usage_text,
 };
 
 mod output_format_and_demo_mode {
@@ -291,6 +291,44 @@ mod run_plan_types {
                 .map(|nz| MaxBlockedPolls::try_new(nz).is_err()),
             Some(true)
         );
+    }
+}
+
+mod plan_capacity {
+    use super::*;
+
+    mod resolve_fresh {
+        use super::*;
+
+        #[test]
+        fn returns_default_plan_capacity_or_explicit_value() {
+            assert_eq!(
+                PlanCapacity::Default.resolve_fresh(),
+                Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()
+            );
+            assert_eq!(
+                PlanCapacity::Explicit(Capacity::const_new::<7>()).resolve_fresh(),
+                Capacity::const_new::<7>()
+            );
+        }
+    }
+
+    mod resolve_resumed {
+        use super::*;
+
+        #[test]
+        fn restores_persisted_on_default_and_validates_explicit_parity() {
+            let persisted = Capacity::const_new::<3>();
+            assert_eq!(PlanCapacity::Default.resolve_resumed(persisted), Ok(persisted));
+            assert_eq!(
+                PlanCapacity::Explicit(Capacity::const_new::<3>()).resolve_resumed(persisted),
+                Ok(persisted)
+            );
+            assert_eq!(
+                PlanCapacity::Explicit(Capacity::const_new::<2>()).resolve_resumed(persisted),
+                Err(Capacity::const_new::<2>())
+            );
+        }
     }
 }
 
@@ -598,7 +636,7 @@ mod parse_cli_args {
                         provider: CliProviderChoice::Agy,
                         worker_mode: CliExecutionMode::ReadOnly,
                         model: None,
-                        capacity: Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
+                        capacity: PlanCapacity::Default,
                         filter: PlanFilterMode::Runnable,
                         catalog: CatalogMode::None,
                         state_dir: None,
@@ -642,7 +680,7 @@ mod parse_cli_args {
                         provider: CliProviderChoice::Codex,
                         worker_mode: CliExecutionMode::WorkspaceWrite,
                         model: Some(model),
-                        capacity: Capacity::const_new::<8>(),
+                        capacity: PlanCapacity::Explicit(Capacity::const_new::<8>()),
                         filter: PlanFilterMode::Pending,
                         catalog: CatalogMode::None,
                         state_dir: Some(state_dir),
@@ -670,7 +708,7 @@ mod parse_cli_args {
                         provider: CliProviderChoice::Agy,
                         worker_mode: CliExecutionMode::ReadOnly,
                         model: None,
-                        capacity: Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
+                        capacity: PlanCapacity::Default,
                         filter: PlanFilterMode::All,
                         catalog: CatalogMode::Starter,
                         state_dir: None,

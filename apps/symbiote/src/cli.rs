@@ -439,6 +439,76 @@ pub struct RunOptions {
     pub format: OutputFormat,
 }
 
+verin::verus! {
+    /// Closed scheduler capacity selection for `run-plan`.
+    ///
+    /// Distinguishes an omitted `--capacity` flag ([`Self::Default`], which
+    /// inherits persisted `plan_bindings.json` capacity on `--resume` or uses
+    /// [`DEFAULT_PLAN_CAPACITY`] on fresh runs) from an explicit `--capacity <N>`
+    /// selection ([`Self::Explicit`], which validates exact parity on `--resume`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum PlanCapacity {
+        /// Inherit persisted `plan_bindings.json` capacity on `--resume`, or use
+        /// [`DEFAULT_PLAN_CAPACITY`] (`2`) on fresh runs and `--dry-run`.
+        Default,
+        /// Explicitly requested scheduler [`Capacity`] (`1..=MAX_PLAN_CAPACITY`).
+        Explicit(Capacity),
+    }
+
+    impl PlanCapacity {
+        /// Resolve the effective [`Capacity`] for a fresh or dry-run invocation.
+        #[inline]
+        #[must_use]
+        pub const fn resolve_fresh(self) -> (out: Capacity)
+            ensures
+                match self {
+                    Self::Default => out@ == DEFAULT_PLAN_CAPACITY,
+                    Self::Explicit(cap) => out == cap,
+                },
+        {
+            match self {
+                Self::Default => Capacity::const_new::<DEFAULT_PLAN_CAPACITY>(),
+                Self::Explicit(cap) => cap,
+            }
+        }
+
+        /// Resolve or validate the effective [`Capacity`] against a persisted session capacity.
+        ///
+        /// Returns `Ok(persisted)` when [`Self::Default`] is selected or when
+        /// [`Self::Explicit`] matches `persisted`; returns `Err(cap)` when an
+        /// explicit capacity conflicts with `persisted`.
+        #[inline]
+        pub const fn resolve_resumed(self, persisted: Capacity) -> (out: Result<Capacity, Capacity>)
+            ensures
+                match self {
+                    Self::Default => out == Ok(persisted),
+                    Self::Explicit(cap) => {
+                        (cap@ == persisted@ ==> out == Ok(persisted))
+                            && (cap@ != persisted@ ==> out == Err(cap))
+                    }
+                },
+        {
+            match self {
+                Self::Default => Ok(persisted),
+                Self::Explicit(cap) => {
+                    if *cap.as_inner() == *persisted.as_inner() {
+                        Ok(persisted)
+                    } else {
+                        Err(cap)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Default for PlanCapacity {
+    #[inline]
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
 /// Validated options for the `run-plan` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunPlanOptions {
@@ -450,8 +520,8 @@ pub struct RunPlanOptions {
     pub worker_mode: CliExecutionMode,
     /// Optional validated model identifier forwarded to the CLI adapter.
     pub model: Option<ModelName>,
-    /// Concurrent `Job` admission capacity (`1..=64`).
-    pub capacity: Capacity,
+    /// Concurrent `Job` admission capacity selection (`Default` or explicit `1..=64`).
+    pub capacity: PlanCapacity,
     /// Subgraph selection filter applied before compilation.
     pub filter: PlanFilterMode,
     /// Built-in `PatternCatalog` registered for `PatternRef` dynamic `Splice` expansion.
@@ -1178,7 +1248,7 @@ fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliPa
         provider: args.provider.unwrap_or(CliProviderChoice::Agy),
         worker_mode,
         model: args.model,
-        capacity: args.capacity.unwrap_or(Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()),
+        capacity: args.capacity.map_or(PlanCapacity::Default, PlanCapacity::Explicit),
         filter: args.filter.unwrap_or(PlanFilterMode::Runnable),
         catalog,
         state_dir: args.state_dir,

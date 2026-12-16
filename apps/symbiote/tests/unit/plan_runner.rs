@@ -74,7 +74,8 @@ impl symbiote_runtime::ClockPort for SteppingTestClock {
 }
 use crate::cli::{
     CatalogMode, CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat,
-    PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions, StateDirPath,
+    PlanCapacity, PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions,
+    StateDirPath,
 };
 use crate::session::{
     AppError, BudgetStopResumability, EXIT_CODE_FAILURE, EXIT_CODE_RESUMABLE_STOP, HaltKind,
@@ -148,7 +149,7 @@ fn base_options(plan_path: PlanPath) -> RunPlanOptions {
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
         model: None,
-        capacity: Capacity::const_new::<2>(),
+        capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
         filter: PlanFilterMode::Runnable,
         catalog: CatalogMode::None,
         state_dir: None,
@@ -1211,7 +1212,7 @@ mod execute_plan_with_spawner_and_clock {
             );
 
             let mut fresh_opts = base_options(plan_path.clone());
-            fresh_opts.capacity = Capacity::const_new::<1>();
+            fresh_opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
             fresh_opts.state_dir = Some(state_dir.clone());
             fresh_opts.max_ticks = MaxTicks::const_new::<8>();
             fresh_opts.max_blocked_polls = MaxBlockedPolls::const_new::<2>();
@@ -1235,7 +1236,7 @@ mod execute_plan_with_spawner_and_clock {
                 symbiote_kernel::EpochMillis::from_millis(epoch_t0.as_millis() + 12_000),
             ));
             let mut resume_opts = base_options(plan_path);
-            resume_opts.capacity = Capacity::const_new::<1>();
+            resume_opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
             resume_opts.state_dir = Some(state_dir);
             resume_opts.resume = ResumeMode::Resume;
             resume_opts.max_ticks = MaxTicks::const_new::<32>();
@@ -1285,7 +1286,7 @@ mod execute_plan_with_spawner_and_clock {
 
             // Execute with a 2-thread barrier proving T-LEFT and T-RIGHT run concurrently.
             opts.execution_mode = ExecutionMode::Execute;
-            opts.capacity = Capacity::const_new::<2>();
+            opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<2>());
             let recorded = Arc::new(Mutex::new(Vec::new()));
             let runner = BarrierParallelRunner {
                 barrier: Arc::new(Barrier::new(2)),
@@ -1722,7 +1723,7 @@ tasks:
                 worker,
                 symbiote_runtime::DeterministicEnv::new(),
                 symbiote_scheduler::SchedulerPolicy::new(
-                    opts.capacity,
+                    opts.capacity.resolve_fresh(),
                     symbiote_scheduler::CausalFifoRanker,
                 ),
                 symbiote_context::ContextStore::new(),
@@ -1741,6 +1742,7 @@ tasks:
             let params = PlanLoopParams {
                 options: &opts,
                 compiled: &compiled,
+                effective_capacity: opts.capacity.resolve_fresh(),
                 max_ticks: opts.max_ticks,
                 poll_ms: opts.poll_ms,
                 max_blocked_polls: opts.max_blocked_polls,
@@ -2084,7 +2086,7 @@ tasks:
             let tmp = TempPlanDir::new("ctx-overflow-diag").ok()?;
             let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
             let mut opts = base_options(plan_path);
-            opts.capacity = Capacity::const_new::<1>();
+            opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
 
             let big_a: Vec<String> = (0..140).map(|i| format!("a-{i}")).collect();
             let big_b: Vec<String> = (0..140).map(|i| format!("b-{i}")).collect();
@@ -3014,8 +3016,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let state_dir = tmp.path.join("state");
             fs::create_dir(&state_dir).ok()?;
 
@@ -3106,8 +3113,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let state_dir = tmp.path.join("state");
             fs::create_dir(&state_dir).ok()?;
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
@@ -3189,8 +3201,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let state_dir = tmp.path.join("state");
             fs::create_dir(&state_dir).ok()?;
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
@@ -3276,8 +3293,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let state_path = tmp.path.join("state");
             fs::create_dir(&state_path).ok()?;
             let state_dir = tmp.state_dir("state")?;
@@ -3362,8 +3384,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let small_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
 
@@ -3459,8 +3486,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let small_ctx = symbiote_context::Context::try_new(vec!["init".to_owned()]).ok()?;
 
@@ -3648,6 +3680,7 @@ tasks:
                 &compiled,
                 &steps,
                 &oversized_opts,
+                oversized_opts.capacity.resolve_fresh(),
                 &base_dir,
             );
             oversized_bindings.bindings[0].description =
@@ -3675,6 +3708,7 @@ tasks:
             let params = super::super::PlanLoopParams {
                 options: &oversized_opts,
                 compiled: &compiled,
+                effective_capacity: oversized_opts.capacity.resolve_fresh(),
                 max_ticks: oversized_opts.max_ticks,
                 poll_ms: oversized_opts.poll_ms,
                 max_blocked_polls: oversized_opts.max_blocked_polls,
@@ -3820,8 +3854,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             assert!(matches!(
                 super::super::save_plan_bindings(&existing_dir, &bindings),
                 Err(AppError::Io { operation: "atomically publish plan bindings file", .. })
@@ -3851,8 +3890,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let init_ctx = super::super::initial_plan_context(&opts).ok()?;
 
@@ -3912,8 +3956,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let init_ctx = super::super::initial_plan_context(&opts).ok()?;
 
@@ -4012,8 +4061,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let init_ctx = super::super::initial_plan_context(&opts).ok()?;
 
@@ -4114,8 +4168,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let init_ctx = super::super::initial_plan_context(&opts).ok()?;
 
@@ -4206,8 +4265,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let init_ctx = super::super::initial_plan_context(&opts).ok()?;
 
@@ -4273,8 +4337,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let replacement = br#"{"owner":"replacement"}"#;
 
@@ -4356,8 +4425,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let replacement = br#"{"owner":"replacement"}"#;
             let dir3 = tmp.path.join("swap-during-sync");
@@ -4411,8 +4485,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let replacement = br#"{"owner":"replacement"}"#;
 
@@ -4526,8 +4605,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let bindings =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
             let replacement = br#"{"owner":"replacement"}"#;
 
@@ -5012,7 +5096,7 @@ tasks:
                 )?;
             let state_dir = tmp.state_dir("state")?;
             let mut opts = base_options(plan_path);
-            opts.capacity = Capacity::const_new::<4>();
+            opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<4>());
             opts.state_dir = Some(state_dir.clone());
             opts.max_ticks = MaxTicks::const_new::<1>();
             assert_eq!(
@@ -5328,17 +5412,28 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let expected =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let expected = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+
+            let verify = |dir: &Path, view: symbiote_kernel::ExecutionView<'_>| {
+                super::super::verify_resumed_plan(
+                    dir,
+                    view,
+                    &compiled,
+                    steps.as_slice(),
+                    &expected,
+                    PlanCapacity::Default,
+                )
+            };
 
             let empty_state = ExecutionState::new();
             assert!(matches!(
-                super::super::verify_resumed_plan(
-                    &tmp.path,
-                    empty_state.view(),
-                    &compiled,
-                    &expected
-                ),
+                verify(&tmp.path, empty_state.view()),
                 Err(AppError::InvalidConfig { field: "state_dir", .. })
             ));
 
@@ -5368,27 +5463,14 @@ tasks:
                 write_test_bindings(&tmp, "legacy-model-mismatch", &legacy_model)?
             };
             assert!(matches!(
-                super::super::verify_resumed_plan(
-                    &legacy_model_dir,
-                    coord.view(),
-                    &compiled,
-                    &expected,
-                ),
+                verify(&legacy_model_dir, coord.view()),
                 Err(AppError::InvalidConfig { field: "model", .. })
             ));
 
             let mut legacy_base = expected.clone();
             legacy_base.base_dir = None;
             let legacy_base_dir = write_test_bindings(&tmp, "legacy-base-none", &legacy_base)?;
-            assert!(
-                super::super::verify_resumed_plan(
-                    &legacy_base_dir,
-                    coord.view(),
-                    &compiled,
-                    &expected,
-                )
-                .is_ok()
-            );
+            assert!(verify(&legacy_base_dir, coord.view()).is_ok());
 
             let mut legacy_syn = legacy_base;
             if let Some(syn) = legacy_syn.bindings.iter_mut().find(|b| b.kind != PlanStepKind::Task)
@@ -5397,12 +5479,7 @@ tasks:
             }
             let legacy_syn_dir = write_test_bindings(&tmp, "legacy-syn-rel", &legacy_syn)?;
             assert!(matches!(
-                super::super::verify_resumed_plan(
-                    &legacy_syn_dir,
-                    coord.view(),
-                    &compiled,
-                    &expected,
-                ),
+                verify(&legacy_syn_dir, coord.view()),
                 Err(AppError::InvalidConfig { field: "plan_path", .. })
             ));
 
@@ -5410,7 +5487,7 @@ tasks:
             filter_mismatch.filter = PlanFilterMode::All.as_str().to_owned();
             let filter_dir = write_test_bindings(&tmp, "filter-mismatch", &filter_mismatch)?;
             assert!(matches!(
-                super::super::verify_resumed_plan(&filter_dir, coord.view(), &compiled, &expected),
+                verify(&filter_dir, coord.view()),
                 Err(AppError::InvalidConfig { field: "plan_path", .. })
             ));
             Some(())
@@ -5437,8 +5514,13 @@ tasks:
                 ExecutionMode::Execute,
             )
             .ok()?;
-            let expected =
-                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let expected = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
             let mut coord: PassiveBudgetCoordinator = symbiote_runtime::Coordinator::new(
                 symbiote_runtime::InMemoryEventLogStore::new(),
                 symbiote_atlas::InMemoryPatternCatalog::new(),
@@ -5465,7 +5547,9 @@ tasks:
                     &snap_dir,
                     &empty_snap,
                     &compiled,
+                    steps.as_slice(),
                     &expected,
+                    PlanCapacity::Default,
                 ),
                 Err(AppError::InvalidConfig { field: "state_dir", .. })
             ));
@@ -5479,7 +5563,9 @@ tasks:
                     &snap_dir,
                     &conflict_snap,
                     &compiled,
+                    steps.as_slice(),
                     &expected,
+                    PlanCapacity::Default,
                 ),
                 Err(AppError::Runtime(RuntimeError::SnapshotConflict(id))) if id == started_ev.id()
             ));
@@ -5626,6 +5712,7 @@ tasks:
             let params = PlanLoopParams {
                 options: &opts,
                 compiled: &compiled,
+                effective_capacity: opts.capacity.resolve_fresh(),
                 max_ticks: opts.max_ticks,
                 poll_ms: opts.poll_ms,
                 max_blocked_polls: opts.max_blocked_polls,
@@ -5954,6 +6041,91 @@ tasks:
             assert!(matches!(
                 super::super::load_persisted_status_plan(dir),
                 Err(AppError::InvalidConfig { field: "capacity", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn plain_resume_restores_persisted_capacity_and_explicit_mismatch_or_over_max_fails_closed() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("resume-persisted-cap").ok()?;
+            let plan_path = tmp.write_plan(
+                "two.yaml",
+                "tasks:\n- id: T-1\n  title: First\n  status: pending\n- id: T-2\n  title: Second\n  status: pending\n",
+            )?;
+
+            // Explicit capacity exceeding MAX_PLAN_CAPACITY fails closed before execution.
+            let mut over_max = base_options(plan_path.clone());
+            over_max.capacity = PlanCapacity::Explicit(Capacity::const_new::<65>());
+            assert!(matches!(
+                execute_plan_with_spawner(
+                    &over_max,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                ),
+                Err(AppError::InvalidConfig { field: "capacity", .. })
+            ));
+
+            // Fresh workspace-write run at capacity 1 on parallel tasks sharing a dir is admitted,
+            // and plain --resume (PlanCapacity::Default) restores capacity 1 without triggering a
+            // false capacity-2 workdir collision, reporting summary.capacity == 1.
+            let state_dir = tmp.state_dir("state-cap1")?;
+            let mut fresh = base_options(plan_path.clone());
+            fresh.worker_mode = CliExecutionMode::WorkspaceWrite;
+            fresh.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
+            fresh.state_dir = Some(state_dir.clone());
+            fresh.max_ticks = MaxTicks::const_new::<3>();
+            let mut f1 = FakeProcessRunner::new();
+            f1.push_stdout(agy_ok("one"));
+            assert_eq!(
+                execute_plan_with_spawner(
+                    &fresh,
+                    ThreadedProcessSpawner::new(f1),
+                    std::thread::sleep,
+                    |_| {},
+                ),
+                Err(AppError::TickBudgetExceeded {
+                    limit: MaxTicks::const_new::<3>(),
+                    resumability: BudgetStopResumability::Resumable,
+                })
+            );
+
+            // Explicit --resume --capacity 3 disagrees with persisted capacity 1 -> fails closed!
+            let mut bad_resume = fresh.clone();
+            bad_resume.resume = ResumeMode::Resume;
+            bad_resume.capacity = PlanCapacity::Explicit(Capacity::const_new::<3>());
+            bad_resume.max_ticks = MaxTicks::const_new::<64>();
+            assert!(matches!(
+                execute_plan_with_spawner(
+                    &bad_resume,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    |_| {},
+                    |_| {},
+                ),
+                Err(AppError::InvalidConfig { field: "capacity", .. })
+            ));
+
+            // Plain --resume (PlanCapacity::Default) restores persisted capacity 1 and completes!
+            let mut plain_resume = fresh;
+            plain_resume.resume = ResumeMode::Resume;
+            plain_resume.capacity = PlanCapacity::Default;
+            plain_resume.max_ticks = MaxTicks::const_new::<64>();
+            let mut f2 = FakeProcessRunner::new();
+            f2.push_stdout(agy_ok("one"));
+            f2.push_stdout(agy_ok("two"));
+            let out = execute_plan_with_spawner(
+                &plain_resume,
+                ThreadedProcessSpawner::new(f2),
+                std::thread::sleep,
+                |_| {},
+            )
+            .ok()?;
+            assert!(matches!(
+                out,
+                PlanExecutionOutput::Executed(summary) if summary.capacity == Capacity::const_new::<1>()
             ));
             Some(())
         })();

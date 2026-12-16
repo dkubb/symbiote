@@ -181,6 +181,7 @@ pub(super) fn build_persisted_plan_bindings(
     compiled: &CompiledPlan,
     steps: &CompiledStepList,
     options: &RunPlanOptions,
+    capacity: Capacity,
     base_dir: &WorkingDir,
 ) -> PersistedPlanBindings {
     let bindings = steps
@@ -212,7 +213,7 @@ pub(super) fn build_persisted_plan_bindings(
         provider: Some(options.provider.as_str().to_owned()),
         model: options.model.as_ref().map(|m| m.as_str().to_owned()),
         base_dir: Some(base_dir.as_str().to_owned()),
-        capacity: options.capacity,
+        capacity,
         bindings,
     }
 }

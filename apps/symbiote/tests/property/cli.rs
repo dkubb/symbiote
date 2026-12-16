@@ -1,7 +1,61 @@
 use proptest::prelude::*;
+use symbiote_scheduler::Capacity;
 use symbiote_sim::SimSeed;
 
-use super::{CliCommand, CliParseError, DemoMode, OutputFormat, ProviderChoice, parse_cli_args};
+use super::{
+    CliCommand, CliParseError, DEFAULT_PLAN_CAPACITY, DemoMode, MAX_PLAN_CAPACITY, OutputFormat,
+    PlanCapacity, ProviderChoice, parse_cli_args,
+};
+
+mod plan_capacity {
+    use super::*;
+
+    mod resolve_fresh {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn resolves_default_to_constant_and_preserves_explicit(raw in 1usize..=MAX_PLAN_CAPACITY) {
+                prop_assert_eq!(
+                    PlanCapacity::Default.resolve_fresh(),
+                    Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()
+                );
+                if let Ok(cap) = Capacity::try_new(raw) {
+                    prop_assert_eq!(PlanCapacity::Explicit(cap).resolve_fresh(), cap);
+                }
+            }
+        }
+    }
+
+    mod resolve_resumed {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn inherits_persisted_on_default_and_checks_exact_equality_on_explicit(
+                persisted_raw in 1usize..=MAX_PLAN_CAPACITY,
+                requested_raw in 1usize..=MAX_PLAN_CAPACITY,
+            ) {
+                if let (Ok(persisted), Ok(requested)) =
+                    (Capacity::try_new(persisted_raw), Capacity::try_new(requested_raw))
+                {
+                    prop_assert_eq!(PlanCapacity::Default.resolve_resumed(persisted), Ok(persisted));
+                    if persisted == requested {
+                        prop_assert_eq!(
+                            PlanCapacity::Explicit(requested).resolve_resumed(persisted),
+                            Ok(persisted)
+                        );
+                    } else {
+                        prop_assert_eq!(
+                            PlanCapacity::Explicit(requested).resolve_resumed(persisted),
+                            Err(requested)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
 
 mod parse_cli_args {
     use super::*;

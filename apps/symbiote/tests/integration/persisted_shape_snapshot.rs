@@ -15,12 +15,13 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use symbiote::{
     CatalogMode, CliOutputFormatVersion, CliProviderChoice, ExecutionMode, MaxBlockedPolls,
-    MaxTicks, OutputFormat, PlanExecutionOutput, PlanFilterMode, PlanPath, PollIntervalMs,
-    ProviderChoice, ReconcileEvidence, ReconcileResolution, ReconcileSummary, ReconciledJobEntry,
-    ReconciledJobList, ResumeMode, RunPlanOptions, ScopeRollupList, SessionSummary, StateDirPath,
-    StatusDisposition, execute_plan_with_spawner_and_clock, format_demo_report, format_dst_reports,
-    format_plan_dry_run, format_plan_run_summary, format_provider_schema, format_reconcile_summary,
-    format_session_status, format_session_summary, inspect_session_status,
+    MaxTicks, OutputFormat, PlanCapacity, PlanExecutionOutput, PlanFilterMode, PlanPath,
+    PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileResolution, ReconcileSummary,
+    ReconciledJobEntry, ReconciledJobList, ResumeMode, RunPlanOptions, ScopeRollupList,
+    SessionSummary, StateDirPath, StatusDisposition, execute_plan_with_spawner_and_clock,
+    format_demo_report, format_dst_reports, format_plan_dry_run, format_plan_run_summary,
+    format_provider_schema, format_reconcile_summary, format_session_status,
+    format_session_summary, inspect_session_status,
 };
 use symbiote_adapter_cli::{CliExecutionMode, FakeProcessRunner, ThreadedProcessSpawner};
 use symbiote_atlas::ModelName;
@@ -77,7 +78,7 @@ fn run_diamond_plan_for_snapshot(dir: &std::path::Path) -> Option<std::path::Pat
         worker_mode: CliExecutionMode::ReadOnly,
         catalog: CatalogMode::None,
         filter: PlanFilterMode::All,
-        capacity: Capacity::const_new::<2>(),
+        capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
         max_ticks: MaxTicks::const_new::<64>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
@@ -260,7 +261,7 @@ fn assert_plan_json_shapes(
         worker_mode: CliExecutionMode::ReadOnly,
         catalog: CatalogMode::None,
         filter: PlanFilterMode::All,
-        capacity: Capacity::const_new::<2>(),
+        capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
         max_ticks: MaxTicks::const_new::<64>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<200>(),

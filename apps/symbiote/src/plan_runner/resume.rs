@@ -8,18 +8,23 @@ use symbiote_event_log::Accepted;
 use symbiote_kernel::{ExecutionState, Fact, SessionId};
 use symbiote_plan::{CompiledPlan, PlanStepKind};
 use symbiote_runtime::RuntimeError;
+use symbiote_scheduler::Capacity;
 
-use crate::cli::StateDirPath;
+use crate::cli::{PlanCapacity, StateDirPath};
 use crate::session::AppError;
 
 use super::bindings::{PersistedPlanBindings, load_plan_bindings};
+use super::routing::validate_concurrent_write_workdirs;
+use super::types::CompiledStepSummary;
 
 pub(super) fn verify_resumed_plan(
     state_dir: &Path,
     view: symbiote_kernel::ExecutionView<'_>,
     compiled: &CompiledPlan,
+    steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
-) -> Result<SessionId, AppError> {
+    requested_capacity: PlanCapacity,
+) -> Result<(SessionId, Capacity), AppError> {
     let Some((session_id, started_workflow)) = view.event_log().accepted().iter().find_map(|ev| {
         if let Fact::SessionStarted { session, workflow, .. } = ev.payload() {
             Some((*session, workflow))
@@ -39,6 +44,16 @@ pub(super) fn verify_resumed_plan(
         });
     }
     let persisted_bindings = load_plan_bindings(state_dir)?;
+    let effective_capacity = requested_capacity
+        .resolve_resumed(persisted_bindings.capacity)
+        .map_err(|requested| AppError::InvalidConfig {
+            field: "capacity",
+            detail: format!(
+                "resumed capacity {} does not match persisted capacity {} in plan_bindings.json",
+                requested.into_inner(),
+                persisted_bindings.capacity.into_inner(),
+            ),
+        })?;
     if persisted_bindings.worker_mode != expected_bindings.worker_mode {
         return Err(AppError::InvalidConfig {
             field: "worker_mode",
@@ -49,6 +64,7 @@ pub(super) fn verify_resumed_plan(
             ),
         });
     }
+    validate_concurrent_write_workdirs(steps, expected_bindings.worker_mode, effective_capacity)?;
     if persisted_bindings.catalog != expected_bindings.catalog {
         return Err(AppError::InvalidConfig {
             field: "catalog",
@@ -105,7 +121,7 @@ pub(super) fn verify_resumed_plan(
             detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
         });
     }
-    Ok(session_id)
+    Ok((session_id, effective_capacity))
 }
 
 /// Proof witness produced only by read-only pre-validation of a durable state
@@ -222,8 +238,10 @@ pub(super) fn validate_resume_event_snapshot(
     dir: &Path,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     compiled: &CompiledPlan,
+    steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
-) -> Result<(), AppError> {
+    requested_capacity: PlanCapacity,
+) -> Result<(SessionId, Capacity), AppError> {
     if snapshot.is_empty() {
         return Err(AppError::InvalidConfig {
             field: "state_dir",
@@ -239,29 +257,36 @@ pub(super) fn validate_resume_event_snapshot(
             return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
         }
     }
-    let _ = verify_resumed_plan(dir, state.view(), compiled, expected_bindings)?;
-    Ok(())
+    verify_resumed_plan(dir, state.view(), compiled, steps, expected_bindings, requested_capacity)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper validates snapshot, contexts, compiled steps, bindings, and requested capacity"
+)]
 pub(super) fn validate_resume_snapshot_and_plan(
     state_dir: &StateDirPath,
     canonical_dir: &Path,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     contexts: &ContextStore<String>,
     compiled: &CompiledPlan,
+    steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
-) -> Result<(), AppError> {
-    validate_resume_event_snapshot(
+    requested_capacity: PlanCapacity,
+) -> Result<(SessionId, Capacity), AppError> {
+    let verified = validate_resume_event_snapshot(
         state_dir,
         canonical_dir,
         snapshot,
         compiled,
+        steps,
         expected_bindings,
+        requested_capacity,
     )?;
     verify_snapshot_contexts_present(&snapshot.accepted, contexts)?;
     drop(
         ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
             .map_err(RuntimeError::Kernel)?,
     );
-    Ok(())
+    Ok(verified)
 }

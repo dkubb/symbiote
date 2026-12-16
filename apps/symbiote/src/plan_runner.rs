@@ -26,7 +26,10 @@ use symbiote_runtime::{
 };
 use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
 
-use crate::cli::{CatalogMode, ExecutionMode, ResumeMode, RunPlanOptions, StateDirPath};
+use crate::cli::{
+    CatalogMode, ExecutionMode, MAX_PLAN_CAPACITY, PlanCapacity, ResumeMode, RunPlanOptions,
+    StateDirPath,
+};
 use crate::session::{AppError, build_cli_provider_config, checked_event_count};
 
 pub use self::ndjson::{format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic};
@@ -183,7 +186,9 @@ fn validate_fresh_state_under_guard(
 fn validate_resume_state_readonly(
     state_dir: &StateDirPath,
     compiled: &CompiledPlan,
+    steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
+    requested_capacity: PlanCapacity,
 ) -> Result<ValidatedResumeState, AppError> {
     let dir = Path::new(state_dir.as_str());
     if !dir.is_dir() {
@@ -203,12 +208,14 @@ fn validate_resume_state_readonly(
         });
     }
     let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
-    self::resume::validate_resume_event_snapshot(
+    let _ = self::resume::validate_resume_event_snapshot(
         state_dir,
         dir,
         &snapshot,
         compiled,
+        steps,
         expected_bindings,
+        requested_capacity,
     )?;
     let contexts = FileContextLog::<String>::load_readonly(dir).map_err(RuntimeError::Store)?;
     verify_snapshot_contexts_present(&snapshot.accepted, &contexts)?;
@@ -366,7 +373,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
         catalog_for_mode(params.options.catalog),
         worker,
         DeterministicEnv::new(),
-        SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
+        SchedulerPolicy::new(params.effective_capacity, CausalFifoRanker),
         contexts,
         context_log,
     )
@@ -384,25 +391,36 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
 
 fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
     state_dir: &StateDirPath,
+    steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S, Clk>,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
-    let _validated = validate_resume_state_readonly(state_dir, params.compiled, expected_bindings)?;
+    let _validated = validate_resume_state_readonly(
+        state_dir,
+        params.compiled,
+        steps,
+        expected_bindings,
+        params.options.capacity,
+    )?;
     let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let mut resolved_capacity = params.effective_capacity;
     let (store, context_log, contexts) = persistence
         .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, ()>(
             |canonical_dir, snapshot, contexts| {
-                validate_resume_snapshot_and_plan(
+                let (_session_id, cap) = validate_resume_snapshot_and_plan(
                     state_dir,
                     canonical_dir,
                     snapshot,
                     contexts,
                     params.compiled,
+                    steps,
                     expected_bindings,
+                    params.options.capacity,
                 )?;
+                resolved_capacity = cap;
                 Ok(())
             },
             |_, _| Ok(()),
@@ -416,16 +434,23 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         catalog_for_mode(params.options.catalog),
         worker,
         DeterministicEnv::new(),
-        SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
+        SchedulerPolicy::new(resolved_capacity, CausalFifoRanker),
         contexts,
         context_log,
     )?
     .with_artifact_store(artifact_store);
-    let recovered_session =
-        verify_resumed_plan(&canonical_dir, coord.view(), params.compiled, expected_bindings)?;
+    let (recovered_session, effective_capacity) = verify_resumed_plan(
+        &canonical_dir,
+        coord.view(),
+        params.compiled,
+        steps,
+        expected_bindings,
+        params.options.capacity,
+    )?;
+    let resumed_params = PlanLoopParams { effective_capacity, ..*params };
     let recovered_count = coord.view().event_log().accepted().len();
     progress(&format_session_recovered_ndjson(recovered_session, recovered_count));
-    drive_plan_coordinator(&mut coord, recovered_session, params, sleep, progress)
+    drive_plan_coordinator(&mut coord, recovered_session, &resumed_params, sleep, progress)
 }
 
 #[expect(
@@ -438,9 +463,11 @@ fn prepare_plan_execution(
     Result<
         Box<(
             CompiledPlan,
+            CompiledStepList,
             symbiote_adapter_cli::CapabilityTaskRouter,
             PersistedPlanBindings,
             symbiote_adapter_cli::CliProviderConfig,
+            symbiote_scheduler::Capacity,
         )>,
         Box<PlanDryRunSummary>,
     >,
@@ -455,10 +482,24 @@ fn prepare_plan_execution(
                 .to_owned(),
         });
     }
+    if let PlanCapacity::Explicit(cap) = options.capacity
+        && *cap.as_inner() > MAX_PLAN_CAPACITY
+    {
+        return Err(AppError::InvalidConfig {
+            field: "capacity",
+            detail: format!(
+                "plan capacity {} exceeds maximum {MAX_PLAN_CAPACITY}",
+                cap.into_inner()
+            ),
+        });
+    }
+    let fresh_capacity = options.capacity.resolve_fresh();
     let compiled = load_and_compile_plan(&options.plan_path, options.filter)?;
     let (mut router, steps, base_dir) =
         build_plan_router_with_base(&options.plan_path, &compiled, options.execution_mode)?;
-    validate_concurrent_write_workdirs(steps.as_slice(), options.worker_mode, options.capacity)?;
+    if options.resume == ResumeMode::Fresh {
+        validate_concurrent_write_workdirs(steps.as_slice(), options.worker_mode, fresh_capacity)?;
+    }
 
     if options.execution_mode == ExecutionMode::DryRun {
         let dry_run = PlanDryRunSummary {
@@ -466,7 +507,7 @@ fn prepare_plan_execution(
             filter: options.filter,
             provider: options.provider,
             worker_mode: options.worker_mode,
-            capacity: options.capacity,
+            capacity: fresh_capacity,
             task_count: checked_event_count("task_count", compiled.task_order().len())?,
             transition_count: checked_event_count(
                 "transition_count",
@@ -483,7 +524,8 @@ fn prepare_plan_execution(
         return Ok(Err(Box::new(dry_run)));
     }
 
-    let persisted_bindings = build_persisted_plan_bindings(&compiled, &steps, options, &base_dir);
+    let persisted_bindings =
+        build_persisted_plan_bindings(&compiled, &steps, options, fresh_capacity, &base_dir);
     let mut provider_config = build_cli_provider_config(
         options.provider.to_cli_provider_kind(),
         options.model.clone(),
@@ -493,7 +535,7 @@ fn prepare_plan_execution(
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {
         router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
     }
-    Ok(Ok(Box::new((compiled, router, persisted_bindings, provider_config))))
+    Ok(Ok(Box::new((compiled, steps, router, persisted_bindings, provider_config, fresh_capacity))))
 }
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
@@ -518,7 +560,7 @@ where
     P: FnMut(Duration),
     O: FnMut(&str),
 {
-    let (compiled, router, persisted_bindings, provider_config) =
+    let (compiled, steps, router, persisted_bindings, provider_config, fresh_capacity) =
         match prepare_plan_execution(options)? {
             Err(dry_run) => return Ok(PlanExecutionOutput::DryRun(*dry_run)),
             Ok(run) => *run,
@@ -533,6 +575,7 @@ where
     let params = PlanLoopParams {
         options,
         compiled: &compiled,
+        effective_capacity: fresh_capacity,
         max_ticks: options.max_ticks,
         poll_ms: options.poll_ms,
         max_blocked_polls: options.max_blocked_polls,
@@ -552,6 +595,7 @@ where
         )?,
         (Some(state_dir), ResumeMode::Resume) => execute_resumed_persistent(
             state_dir,
+            steps.as_slice(),
             &persisted_bindings,
             &params,
             worker,

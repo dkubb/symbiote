@@ -16,7 +16,7 @@ use symbiote_runtime::{
     InMemoryArtifactStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, TickMode,
     TickOutcome,
 };
-use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::cli::{CatalogMode, MaxBlockedPolls, MaxTicks, PollIntervalMs, RunPlanOptions};
 use crate::session::{
@@ -35,6 +35,7 @@ use super::types::{BlockedPollCount, InDoubtJobList, InDoubtJobSummary, PlanRunS
 pub(super) struct PlanLoopParams<'a> {
     pub(super) options: &'a RunPlanOptions,
     pub(super) compiled: &'a CompiledPlan,
+    pub(super) effective_capacity: Capacity,
     pub(super) max_ticks: MaxTicks,
     pub(super) poll_ms: PollIntervalMs,
     pub(super) max_blocked_polls: MaxBlockedPolls,
@@ -564,7 +565,7 @@ fn build_plan_run_summary(
         provider: params.options.provider,
         worker_mode: params.options.worker_mode,
         filter: params.options.filter,
-        capacity: params.options.capacity,
+        capacity: params.effective_capacity,
         resume: params.options.resume,
         state_dir: params.options.state_dir.clone(),
         session_id,
@@ -650,7 +651,7 @@ pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::
         catalog_for_mode(params.options.catalog),
         worker,
         DeterministicEnv::new(),
-        SchedulerPolicy::new(params.options.capacity, CausalFifoRanker),
+        SchedulerPolicy::new(params.effective_capacity, CausalFifoRanker),
         ContextStore::new(),
         NoopContextSink,
     );

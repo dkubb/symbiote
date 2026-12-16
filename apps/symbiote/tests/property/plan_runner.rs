@@ -35,8 +35,8 @@ where
     )
 }
 use crate::cli::{
-    CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanFilterMode,
-    PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions,
+    CliProviderChoice, ExecutionMode, MaxBlockedPolls, MaxTicks, OutputFormat, PlanCapacity,
+    PlanFilterMode, PlanPath, PollIntervalMs, ResumeMode, RunPlanOptions,
 };
 
 static PROP_PLAN_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -474,7 +474,7 @@ mod execute_plan_with_spawner_and_clock {
                         provider: CliProviderChoice::Agy,
                         worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
                         model: None,
-                        capacity,
+                        capacity: PlanCapacity::Explicit(capacity),
                         filter: PlanFilterMode::Runnable,
                         catalog: crate::cli::CatalogMode::None,
                         state_dir: None,
@@ -573,7 +573,7 @@ mod execute_plan_with_spawner_and_clock {
                 provider: CliProviderChoice::Agy,
                 worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
                 model: None,
-                capacity: Capacity::const_new::<1>(),
+                capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
                 filter: PlanFilterMode::Runnable,
                 catalog: crate::cli::CatalogMode::None,
                 state_dir: Some(state_dir.clone()),
@@ -596,7 +596,11 @@ mod execute_plan_with_spawner_and_clock {
                 return Err(TestCaseError::fail("failed to build plan router"));
             };
             let bindings = super::super::build_persisted_plan_bindings(
-                &compiled, &steps, &opts, &base_dir,
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
             );
             let Ok(encoded) = super::super::SerializedPlanBindings::try_encode(&bindings)
             else {
@@ -719,7 +723,7 @@ mod execute_plan_with_spawner_and_clock {
                 provider: CliProviderChoice::Agy,
                 worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
                 model: None,
-                capacity: Capacity::const_new::<1>(),
+                capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
                 filter: PlanFilterMode::Runnable,
                 catalog: crate::cli::CatalogMode::None,
                 state_dir: Some(state_dir.clone()),
@@ -742,7 +746,11 @@ mod execute_plan_with_spawner_and_clock {
                 return Err(TestCaseError::fail("failed to build plan router"));
             };
             let bindings = super::super::build_persisted_plan_bindings(
-                &compiled, &steps, &opts, &base_dir,
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
             );
             let Ok(encoded) = super::super::SerializedPlanBindings::try_encode(&bindings)
             else {

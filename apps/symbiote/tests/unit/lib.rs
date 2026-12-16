@@ -1045,7 +1045,9 @@ mod execute_plan_with_spawner {
                 provider: CliProviderChoice::Agy,
                 worker_mode: CliExecutionMode::ReadOnly,
                 model: None,
-                capacity: symbiote_scheduler::Capacity::const_new::<1>(),
+                capacity: crate::PlanCapacity::Explicit(
+                    symbiote_scheduler::Capacity::const_new::<1>(),
+                ),
                 filter: PlanFilterMode::Runnable,
                 catalog: CatalogMode::None,
                 state_dir: None,
