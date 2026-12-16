@@ -388,17 +388,48 @@ mod worker_port {
 
     mod bind_session_with_context {
         use super::*;
-        use crate::domain::SessionOriginDigest;
+        use crate::domain::{SessionOriginDigest, WorkerSessionError};
 
         #[test]
         fn delegates_to_verify_and_bind_session() {
+            struct RejectingWorker(SessionBinding);
+
+            impl WorkerPort<u8> for RejectingWorker {
+                fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                    Ok(())
+                }
+                fn send_cancel(&mut self, _job: JobId) {}
+                fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                    None
+                }
+                fn producer_provenance(
+                    &self,
+                    _job: &DispatchedJob<u8>,
+                ) -> crate::ProducerProvenance {
+                    crate::ProducerProvenance::Synthetic
+                }
+                fn session_binding(&self) -> Option<SessionBinding> {
+                    Some(self.0)
+                }
+            }
+
             let binding = SessionBinding::new(
                 symbiote_kernel::SessionId::const_new::<2>(),
                 SessionOriginDigest::from_bytes(b"ctx-bind"),
             );
+            let other = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<3>(),
+                SessionOriginDigest::from_bytes(b"ctx-bind-other"),
+            );
             let ctx = Context::try_new(vec![7u8]).unwrap_or_else(|_| Context::empty());
             let mut worker = MinimalWorker::default();
             assert_eq!(worker.bind_session_with_context(binding, &ctx), Ok(()));
+
+            let mut foreign = RejectingWorker(other);
+            assert_eq!(
+                foreign.bind_session_with_context(binding, &ctx),
+                Err(WorkerSessionError::AlreadyBound(other))
+            );
         }
     }
 }
@@ -487,11 +518,16 @@ mod worker_session_context_slot {
                 Err(WorkerSessionError::AlreadyBound(b))
             );
 
-            // Legacy digest-only binding fails closed if dirty, succeeds if clean.
+            // Legacy digest-only binding fails closed if mismatched or dirty, succeeds if clean.
+            let b_other = sample_binding(b"other-digest");
             let mut legacy = WorkerSessionContextSlot::<u8>::new();
             assert_eq!(
                 legacy.bind_or_verify_binding_with_state(b, WorkerRetentionState::Clean),
                 Ok(())
+            );
+            assert_eq!(
+                legacy.verify_with_state(b_other, &ctx_a, WorkerRetentionState::Clean),
+                Err(WorkerSessionError::AlreadyBound(b))
             );
             assert_eq!(
                 legacy.verify_with_state(b, &ctx_a, WorkerRetentionState::RetainingWork),
@@ -971,6 +1007,38 @@ mod per_job_report_orderer {
             );
             // Sibling job j2 remains untouched.
             assert_eq!(orderer.poll_durable(), Some(WorkerReport::Started { job: j2 }));
+
+            // Restoring cursor for j3 while j2 holds unacknowledged report leaves j2 untouched.
+            let j3 = JobId::const_new::<3>();
+            orderer.restore_job_cursor(j3, JobReportCursor::Next(JobReportSeq::const_new::<2>()));
+            assert_eq!(orderer.unacknowledged_report(), Some(WorkerReport::Started { job: j2 }));
+
+            // Restoring Next(MAX) when next_expected is already None (MAX enqueued, unacknowledged)
+            // advances last_acknowledged without panicking or reopening sequence space.
+            let j4 = JobId::const_new::<4>();
+            let max_minus_one = JobReportSeq::try_new(JobReportSeq::MAX.as_u64() - 1);
+            assert!(max_minus_one.is_ok());
+            if let Ok(penultimate) = max_minus_one {
+                orderer.restore_job_cursor(j4, JobReportCursor::Next(penultimate));
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: penultimate,
+                        report: WorkerReport::Started { job: j4 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(
+                    orderer.enqueue(SequencedWorkerReport {
+                        seq: JobReportSeq::MAX,
+                        report: WorkerReport::InDoubt { job: j4 },
+                    }),
+                    Ok(())
+                );
+                assert_eq!(orderer.next_expected_seq(j4), None);
+                orderer.restore_job_cursor(j4, JobReportCursor::Next(JobReportSeq::MAX));
+                assert_eq!(orderer.last_acknowledged_seq(j4), Some(penultimate));
+                assert_eq!(orderer.next_expected_seq(j4), None);
+            }
         }
     }
 
@@ -1348,6 +1416,9 @@ mod ordered_worker_port {
                     SessionOriginDigest::from_bytes(b"b"),
                 );
 
+                let clean = OrderedWorkerPort::new(BindableWorker::default());
+                assert_eq!(clean.verify_session_binding(b_a), Ok(()));
+
                 let mut dirty = OrderedWorkerPort::new(BindableWorker::default());
                 dirty.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
                 assert_eq!(
@@ -1418,6 +1489,11 @@ mod ordered_worker_port {
                 assert_eq!(port.session_initial_context(), None);
                 assert_eq!(port.bind_session_with_context(b, &ctx), Ok(()));
                 assert_eq!(port.session_initial_context(), Some(&ctx));
+
+                // Dirty unbound wrapper hides any inner initial context and returns None.
+                let mut dirty = OrderedWorkerPort::new(BindableWorker::default());
+                dirty.restore_job_seq(JobId::const_new::<1>(), JobReportSeq::INITIAL);
+                assert_eq!(dirty.session_initial_context(), None);
             }
         }
 
@@ -1469,6 +1545,19 @@ mod ordered_worker_port {
                 assert_eq!(
                     port.bind_session_with_context(b, &ctx_b),
                     Err(WorkerSessionError::AlreadyBound(b))
+                );
+
+                // Clean wrapper propagates inner bind_session_with_context mismatch errors.
+                let b_other = SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<2>(),
+                    SessionOriginDigest::from_bytes(b"ordered-bind-other"),
+                );
+                let mut foreign_inner = BindableWorker::default();
+                assert_eq!(foreign_inner.bind_session(b_other), Ok(()));
+                let mut wrapped_foreign = OrderedWorkerPort::new(foreign_inner);
+                assert_eq!(
+                    wrapped_foreign.bind_session_with_context(b, &ctx_a),
+                    Err(WorkerSessionError::AlreadyBound(b_other))
                 );
             }
         }
