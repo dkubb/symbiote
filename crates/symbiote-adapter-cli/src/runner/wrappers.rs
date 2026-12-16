@@ -211,15 +211,14 @@ impl<R> SharedProcessRunner<R> {
 
     #[cfg(test)]
     pub(super) fn set_after_pre_lock_signal(&self, tx: mpsc::SyncSender<()>) {
-        if let Ok(mut slot) = self.after_pre_lock_tx.lock() {
-            *slot = Some(tx);
-        }
+        *self.after_pre_lock_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(tx);
     }
 
     #[cfg(test)]
     fn notify_after_pre_lock(&self) {
-        if let Ok(mut slot) = self.after_pre_lock_tx.lock()
-            && let Some(tx) = slot.take()
+        if let Some(tx) =
+            self.after_pre_lock_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
         {
             let _ = tx.send(());
         }
