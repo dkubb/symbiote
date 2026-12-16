@@ -109,6 +109,16 @@ pub const MAX_CONTEXTS_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum permitted JSON container nesting depth for persisted records (safely below `serde_json`'s 128 limit).
 pub const MAX_JSON_NESTING_DEPTH: usize = 100;
 
+fn truncate_torn_log_tail(
+    file: &mut File,
+    committed_len: u64,
+    operation: &str,
+    path: &Path,
+) -> Result<(), StoreError> {
+    truncate_and_sync_file(file, committed_len)
+        .map_err(|err| io_backend_error(operation, path, &err))
+}
+
 /// Durable append-only JSONL [`EventLogStore`] backed by `<session_dir>/event_log.jsonl`.
 ///
 /// Holds an exclusive OS file lock for its lifetime so concurrent writers to
@@ -165,12 +175,12 @@ impl FileEventLogStore {
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
         if replayed.tail_health.is_torn() {
-            file.as_file_mut()
-                .set_len(replayed.committed_len)
-                .and_then(|()| file.as_file_mut().sync_data())
-                .map_err(|err| {
-                    io_backend_error("truncate incomplete trailing event log line", &path, &err)
-                })?;
+            truncate_torn_log_tail(
+                file.as_file_mut(),
+                replayed.committed_len,
+                "truncate incomplete trailing event log line",
+                &path,
+            )?;
         }
 
         Ok(Self::from_locked_replayed(dir, path, file, replayed))
@@ -542,12 +552,12 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
         if replayed.tail_health.is_torn() {
-            file.as_file_mut()
-                .set_len(replayed.committed_len)
-                .and_then(|()| file.as_file_mut().sync_data())
-                .map_err(|err| {
-                    io_backend_error("truncate incomplete trailing context log line", &path, &err)
-                })?;
+            truncate_torn_log_tail(
+                file.as_file_mut(),
+                replayed.committed_len,
+                "truncate incomplete trailing context log line",
+                &path,
+            )?;
         }
         Ok(Self::from_locked_replayed(dir, path, file, replayed))
     }

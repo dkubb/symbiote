@@ -145,6 +145,39 @@ impl FileArtifactStore {
         let pid = std::process::id();
         self.dir.join(format!(".tmp-{}-{pid}-{seq}", digest.as_str()))
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper coordinates temp file publish, rename cleanup, and directory sync hooks"
+    )]
+    fn publish_temp_artifact_with(
+        mut tmp_file: File,
+        tmp_path: &Path,
+        target: &Path,
+        dir: &Path,
+        bytes: &[u8],
+        write_fn: &mut dyn FnMut(&mut File, &[u8]) -> io::Result<()>,
+        rename_fn: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+        sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), ArtifactStoreError> {
+        if let Err(err) = write_fn(&mut tmp_file, bytes) {
+            drop(tmp_file);
+            drop(remove_path(tmp_path));
+            return Err(ArtifactStoreError::Backend(format!(
+                "failed to write temp artifact `{}`: {err}",
+                tmp_path.display()
+            )));
+        }
+        drop(tmp_file);
+        if let Err(err) = rename_fn(tmp_path, target) {
+            drop(remove_path(tmp_path));
+            return Err(ArtifactStoreError::Backend(format!(
+                "failed to publish artifact `{}`: {err}",
+                target.display()
+            )));
+        }
+        sync_dir_fn(dir).map_err(|err| ArtifactStoreError::Backend(err.to_string()))
+    }
 }
 
 impl ArtifactStore for FileArtifactStore {
@@ -184,30 +217,23 @@ impl ArtifactStore for FileArtifactStore {
         }
 
         let tmp_path = self.allocate_temp_path(&digest);
-        let mut tmp_file =
+        let tmp_file =
             OpenOptions::new().write(true).create_new(true).open(&tmp_path).map_err(|err| {
                 ArtifactStoreError::Backend(format!(
                     "failed to create temp artifact `{}`: {err}",
                     tmp_path.display()
                 ))
             })?;
-        if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
-            drop(tmp_file);
-            drop(remove_path(&tmp_path));
-            return Err(ArtifactStoreError::Backend(format!(
-                "failed to write temp artifact `{}`: {err}",
-                tmp_path.display()
-            )));
-        }
-        drop(tmp_file);
-        if let Err(err) = fs::rename(&tmp_path, &target) {
-            drop(remove_path(&tmp_path));
-            return Err(ArtifactStoreError::Backend(format!(
-                "failed to publish artifact `{}`: {err}",
-                target.display()
-            )));
-        }
-        sync_dir(&self.dir).map_err(|err| ArtifactStoreError::Backend(err.to_string()))?;
+        Self::publish_temp_artifact_with(
+            tmp_file,
+            &tmp_path,
+            &target,
+            &self.dir,
+            bytes,
+            &mut |file, data| file.write_all(data).and_then(|()| file.sync_all()),
+            &mut |src, dst| fs::rename(src, dst),
+            &mut sync_dir,
+        )?;
         Ok(digest)
     }
 
