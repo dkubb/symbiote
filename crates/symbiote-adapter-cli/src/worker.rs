@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -790,8 +790,26 @@ impl CodexSchemaTempFile {
         pid: u32,
         initial_nonce: u64,
     ) -> io::Result<Self> {
+        Self::create_in_with_hooks(
+            base,
+            schema_json,
+            pid,
+            initial_nonce,
+            MAX_SCHEMA_DIR_ALLOC_ATTEMPTS,
+            &mut |path| fs::canonicalize(path),
+        )
+    }
+
+    fn create_in_with_hooks(
+        base: &Path,
+        schema_json: &str,
+        pid: u32,
+        initial_nonce: u64,
+        max_attempts: usize,
+        canonicalize_dir: &mut dyn FnMut(&Path) -> io::Result<PathBuf>,
+    ) -> io::Result<Self> {
         let mut nonce = initial_nonce;
-        for attempt in 0..MAX_SCHEMA_DIR_ALLOC_ATTEMPTS {
+        for attempt in 0..max_attempts {
             let seq = NEXT_CODEX_SCHEMA_ID.fetch_add(1, AtomicOrdering::Relaxed);
             if attempt > 0 {
                 nonce = fresh_codex_schema_nonce(pid, seq);
@@ -799,7 +817,7 @@ impl CodexSchemaTempFile {
             let dir = base.join(format!("{CODEX_SCHEMA_DIR_PREFIX}{pid}-{nonce:016x}-{seq}"));
             match fs::create_dir(&dir) {
                 Ok(()) => {
-                    let canonical_dir = match fs::canonicalize(&dir) {
+                    let canonical_dir = match canonicalize_dir(&dir) {
                         Ok(path) => path,
                         Err(err) => {
                             drop(fs::remove_dir(&dir));
@@ -823,18 +841,33 @@ impl CodexSchemaTempFile {
     }
 
     fn write_exclusive(dir: PathBuf, file: PathBuf, schema_json: &str) -> io::Result<Self> {
+        Self::write_exclusive_with_writer(dir, file, schema_json, &mut |path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(|file_handle| Box::new(file_handle) as Box<dyn io::Write>)
+        })
+    }
+
+    fn write_exclusive_with_writer(
+        dir: PathBuf,
+        file: PathBuf,
+        schema_json: &str,
+        open_writer: &mut dyn FnMut(&Path) -> io::Result<Box<dyn io::Write>>,
+    ) -> io::Result<Self> {
+        let raw_path = file.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "codex output-schema temp path is not valid UTF-8",
+            )
+        })?;
         let mut file_created = false;
         let write_result = (|| -> io::Result<CliArg> {
-            let mut handle = OpenOptions::new().write(true).create_new(true).open(&file)?;
+            let mut handle = open_writer(&file)?;
             file_created = true;
             handle.write_all(schema_json.as_bytes())?;
             handle.flush()?;
-            let raw_path = file.to_str().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "codex output-schema temp path is not valid UTF-8",
-                )
-            })?;
             CliArg::try_new(raw_path.to_owned())
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
         })();

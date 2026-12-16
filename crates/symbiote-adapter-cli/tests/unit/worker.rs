@@ -1467,6 +1467,108 @@ mod cli_worker_port {
         }
 
         #[test]
+        fn codex_schema_temp_file_cleans_up_on_canonicalize_write_flush_and_exhaustion_errors() {
+            use std::fs;
+            use std::io::{self, Write as _};
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+            use super::super::super::CodexSchemaTempFile;
+
+            static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+            struct FailingWriter {
+                fail_on_write: bool,
+            }
+
+            impl io::Write for FailingWriter {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    if self.fail_on_write {
+                        Err(io::Error::other("write-failed"))
+                    } else {
+                        Ok(buf.len())
+                    }
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Err(io::Error::other("flush-failed"))
+                }
+            }
+
+            let root = std::env::temp_dir().join(format!(
+                "symbiote-cli-worker-schema-errs-{}-{}",
+                std::process::id(),
+                TEMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            assert!(fs::create_dir_all(&root).is_ok());
+
+            // 1. Canonicalize error removes the newly created directory.
+            let canon_err = CodexSchemaTempFile::create_in_with_hooks(
+                &root,
+                "{}",
+                std::process::id(),
+                0x1111_2222_3333_4444,
+                1,
+                &mut |_| Err(io::Error::other("canonicalize-failed")),
+            );
+            assert!(canon_err.is_err());
+            assert_eq!(fs::read_dir(&root).ok().map(Iterator::count), Some(0));
+
+            // 2. Exhausted allocation attempts return AlreadyExists.
+            let exhaust_err = CodexSchemaTempFile::create_in_with_hooks(
+                &root,
+                "{}",
+                std::process::id(),
+                0x5555_6666_7777_8888,
+                0,
+                &mut |path| fs::canonicalize(path),
+            );
+            assert_eq!(exhaust_err.err().map(|err| err.kind()), Some(io::ErrorKind::AlreadyExists));
+
+            // 3. write_exclusive error inside create_in_with_nonce removes canonical_dir.
+            let bad_base = root.join("bad\nbase");
+            assert!(fs::create_dir(&bad_base).is_ok());
+            let write_err = CodexSchemaTempFile::create_in_with_nonce(
+                &bad_base,
+                "{}",
+                std::process::id(),
+                0x9999_aaaa_bbbb_cccc,
+            );
+            assert!(write_err.is_err());
+            assert_eq!(fs::read_dir(&bad_base).ok().map(Iterator::count), Some(0));
+
+            // 4. write_all and flush errors propagate and remove the created file.
+            let write_target = root.join("write-err.json");
+            let write_fail = CodexSchemaTempFile::write_exclusive_with_writer(
+                root.clone(),
+                write_target.clone(),
+                "{}",
+                &mut |path| {
+                    let mut created = fs::File::create(path)?;
+                    created.write_all(b"")?;
+                    Ok(Box::new(FailingWriter { fail_on_write: true }) as Box<dyn io::Write>)
+                },
+            );
+            assert!(write_fail.is_err());
+            assert!(!write_target.exists());
+
+            let flush_target = root.join("flush-err.json");
+            let flush_fail = CodexSchemaTempFile::write_exclusive_with_writer(
+                root.clone(),
+                flush_target.clone(),
+                "{}",
+                &mut |path| {
+                    let mut created = fs::File::create(path)?;
+                    created.write_all(b"")?;
+                    Ok(Box::new(FailingWriter { fail_on_write: false }) as Box<dyn io::Write>)
+                },
+            );
+            assert!(flush_fail.is_err());
+            assert!(!flush_target.exists());
+
+            drop(fs::remove_dir_all(&root));
+        }
+
+        #[test]
         fn covers_schema_sweep_unix_symlink_and_entry_budget_edges() {
             use std::collections::BTreeMap;
             use std::fs;
