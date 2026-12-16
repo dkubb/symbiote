@@ -1,7 +1,6 @@
 //! Injectable process runner, spawner, and process-control port traits.
 
 use core::fmt;
-use core::num::NonZeroU16;
 use std::io;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -14,23 +13,42 @@ use super::containment::{
 };
 use super::process_group::{GroupKillOutcome, GroupProbeStatus, LeaderPollStatus};
 use super::streams::{ChildOutputStream, ChildStdinStream};
-use super::types::{CliTimeoutSecs, CommandSpec, CommandStdin, MAX_CLI_TIMEOUT_SECS, ProcessExit};
+use super::types::{CliTimeoutSecs, CommandSpec, CommandStdin, ProcessExit};
 #[cfg(doc)]
 use super::{
     FakeProcessRunner, OsManagedChild, OsProcessControl, SharedProcessRunner, StdProcessRunner,
     ThreadedProcessHandle, ThreadedProcessSpawner,
 };
 
-pub(super) fn timeout_secs_for_budget_ms(
-    budget_ms: u64,
-    ceiling: Option<CliTimeoutSecs>,
-) -> CliTimeoutSecs {
-    let secs = u16::try_from(budget_ms.div_ceil(1_000).clamp(1, u64::from(MAX_CLI_TIMEOUT_SECS)))
-        .unwrap_or(MAX_CLI_TIMEOUT_SECS);
-    let derived = NonZeroU16::new(secs)
-        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
-        .unwrap_or(CliTimeoutSecs::MAX);
-    ceiling.map_or(derived, |cap| derived.min(cap))
+verin::verus! {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::manual_div_ceil,
+        reason = "Verus proves budget_ms < max_ms <= 3_600_000 so (budget_ms + 999) / 1_000 <= 3_600 fits losslessly in u16; manual expression is used so Verus can reason over integer division"
+    )]
+    pub(crate) fn timeout_secs_for_budget_ms(
+        budget_ms: u64,
+        ceiling: Option<CliTimeoutSecs>,
+    ) -> (out: CliTimeoutSecs)
+        ensures
+            1 <= out@ && out@ <= 3_600,
+            budget_ms == 0 ==> out@ == 1,
+            match ceiling {
+                Some(cap) => out@ <= cap@,
+                None => true,
+            },
+    {
+        let max_cap = match ceiling {
+            Some(cap) => cap,
+            None => CliTimeoutSecs::const_new::<3_600>(),
+        };
+        let max_ms = max_cap.as_millis();
+        if budget_ms >= max_ms {
+            return max_cap;
+        }
+        let ceil_secs = ((budget_ms + 999) / 1_000) as u16;
+        CliTimeoutSecs::saturating_from_u16(ceil_secs)
+    }
 }
 
 /// Injectable seam for executing local CLI commands synchronously.

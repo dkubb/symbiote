@@ -1052,12 +1052,7 @@ fn effective_cli_timeout(
 }
 
 fn timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: CliTimeoutSecs) -> CliTimeoutSecs {
-    let ceiling_secs = ceiling.as_u16();
-    let ceil_secs_u64 = remaining_ms.saturating_add(999) / 1_000;
-    let clamped = u16::try_from(ceil_secs_u64).unwrap_or(ceiling_secs).clamp(1, ceiling_secs);
-    core::num::NonZeroU16::new(clamped)
-        .and_then(|nz| CliTimeoutSecs::try_new(nz).ok())
-        .unwrap_or(ceiling)
+    crate::runner::timeout_secs_for_budget_ms(remaining_ms, Some(ceiling))
 }
 
 struct UnconfirmedProcessSlot(Option<BoxedSpawnedProcess>);

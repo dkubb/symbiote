@@ -722,7 +722,7 @@ pub fn run_process_control_chaos(
     );
 
     let mut store_faults_recovered = 0usize;
-    let init = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+    let init = Context::singleton("goal".to_owned());
     start_session_with_retries(
         &mut coord,
         SessionId::const_new::<600>(),
@@ -938,7 +938,7 @@ pub fn run_setsid_containment_chaos(
     );
 
     let mut store_faults_recovered = 0usize;
-    let init = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+    let init = Context::singleton("goal".to_owned());
     start_session_with_retries(
         &mut coord,
         SessionId::const_new::<601>(),

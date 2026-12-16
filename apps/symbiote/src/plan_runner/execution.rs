@@ -301,6 +301,7 @@ pub(super) type PlanCoordinator<S, C, SP, Clk, A = InMemoryArtifactStore> = Coor
 
 pub(super) fn finish_budget_stop<S, C, SP, Clk, A>(
     coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
+    session_id: SessionId,
     params: &PlanLoopParams<'_>,
     trigger: BudgetTrigger,
     counts: LoopProgress,
@@ -324,6 +325,7 @@ where
             let exit_tokens = view.root_exit_tokens();
             finalize_plan_summary(
                 params,
+                session_id,
                 coord,
                 counts.ticks,
                 counts.blocked_polls,
@@ -440,6 +442,7 @@ pub(super) fn apply_tick_outcome(
 
 pub(super) fn drive_plan_coordinator<S, C, SP, Clk, A>(
     coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
+    session_id: SessionId,
     params: &PlanLoopParams<'_>,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
@@ -468,7 +471,7 @@ where
                     consecutive_blocked = 0;
                     continue;
                 }
-                return finish_budget_stop(coord, params, trigger, counts, progress);
+                return finish_budget_stop(coord, session_id, params, trigger, counts, progress);
             }
             LoopMode::Normal => {
                 if let Some(accepted) = step_synthetic_in_doubt_recovery(coord, params.compiled)? {
@@ -479,7 +482,7 @@ where
                 }
             }
             LoopMode::Draining(trigger) if !has_drain_work(coord.view(), params.compiled) => {
-                return finish_budget_stop(coord, params, trigger, counts, progress);
+                return finish_budget_stop(coord, session_id, params, trigger, counts, progress);
             }
             LoopMode::Draining(_) => {}
         }
@@ -502,11 +505,12 @@ where
         )? {
             None => {}
             Some(Err(trigger)) => {
-                return finish_budget_stop(coord, params, trigger, counts, progress);
+                return finish_budget_stop(coord, session_id, params, trigger, counts, progress);
             }
             Some(Ok(exit_tokens)) => {
                 return finalize_plan_summary(
                     params,
+                    session_id,
                     coord,
                     counts.ticks,
                     counts.blocked_polls,
@@ -524,6 +528,7 @@ where
 )]
 fn build_plan_run_summary(
     params: &PlanLoopParams<'_>,
+    session_id: SessionId,
     view: symbiote_kernel::ExecutionView<'_>,
     contexts: &ContextStore<String>,
     snapshot: &symbiote_runtime::EventLogSnapshot,
@@ -532,7 +537,6 @@ fn build_plan_run_summary(
     exit_tokens: &[symbiote_kernel::KernelToken],
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
-    let session_id = view.session_id().unwrap_or(SessionId::const_new::<1>());
     let splices_admitted = snapshot
         .accepted
         .iter()
@@ -577,6 +581,7 @@ fn build_plan_run_summary(
 
 pub(super) fn finalize_plan_summary<S, C, W, A>(
     params: &PlanLoopParams<'_>,
+    session_id: SessionId,
     coord: &Coordinator<
         String,
         S,
@@ -598,6 +603,7 @@ where
     let snapshot = coord.store().load_snapshot().map_err(RuntimeError::Store)?;
     build_plan_run_summary(
         params,
+        session_id,
         coord.view(),
         coord.contexts(),
         &snapshot,
@@ -648,12 +654,13 @@ pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::
         ContextStore::new(),
         NoopContextSink,
     );
+    let session_id = SessionId::const_new::<1>();
     let started = coord.start_session(
-        SessionId::const_new::<1>(),
+        session_id,
         params.compiled.workflow().clone(),
         initial_context,
         GuardTag::const_new::<1>(),
     )?;
     progress(&format_fact_progress_ndjson(&started, params.compiled));
-    drive_plan_coordinator(&mut coord, params, sleep, progress)
+    drive_plan_coordinator(&mut coord, session_id, params, sleep, progress)
 }

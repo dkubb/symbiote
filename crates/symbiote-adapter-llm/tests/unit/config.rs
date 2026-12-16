@@ -4,8 +4,9 @@ use core::str::FromStr;
 use verin::Predicate;
 
 use super::{
-    BearerToken, DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, ModelName,
-    OpenResponsesConfig, SystemInstructions, TimeoutSecs, timeout_secs_from_u16,
+    BearerToken, DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, MAX_TIMEOUT_SECS,
+    ModelName, OpenResponsesConfig, SystemInstructions, TimeoutSecs, timeout_secs_from_u16,
+    timeout_secs_saturating_from_u16,
 };
 
 mod bearer_token {
@@ -379,6 +380,10 @@ mod timeout_secs {
         assert_eq!(timeout_secs_from_u16(0), None);
         assert_eq!(timeout_secs_from_u16(DEFAULT_TIMEOUT_SECS).map(TimeoutSecs::as_u16), Some(60));
         assert_eq!(timeout_secs_from_u16(601), None);
+        assert_eq!(timeout_secs_saturating_from_u16(0).as_u16(), 1);
+        assert_eq!(timeout_secs_saturating_from_u16(DEFAULT_TIMEOUT_SECS).as_u16(), 60);
+        assert_eq!(timeout_secs_saturating_from_u16(MAX_TIMEOUT_SECS).as_u16(), MAX_TIMEOUT_SECS);
+        assert_eq!(timeout_secs_saturating_from_u16(601).as_u16(), MAX_TIMEOUT_SECS);
         assert!(
             NonZeroU16::new(601)
                 .map(TimeoutSecs::try_new)

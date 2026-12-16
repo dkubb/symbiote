@@ -898,7 +898,7 @@ fn execute_compiled_plan<R: Ranker + Clone>(
         SchedulerPolicy::new(opts.capacity, ranker.clone()),
         ContextStore::new(),
     );
-    let init = Context::try_new(vec!["plan-root".to_owned()]).unwrap_or_default();
+    let init = Context::singleton("plan-root".to_owned());
     let mut metrics = PlanRunMetrics {
         ticks: 0,
         crashes_recovered: 0,

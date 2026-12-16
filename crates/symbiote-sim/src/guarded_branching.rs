@@ -315,7 +315,7 @@ impl GuardedBranchingScenario {
             |workflow| {
                 let catalog = InMemoryPatternCatalog::new();
                 let worker = Self::build_worker(seed, profile, selection);
-                let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+                let initial_context = Context::singleton("goal".to_owned());
                 let policy = SchedulerPolicy::new(self.capacity, CausalFifoRanker);
                 let store = FaultyEventLogStore::new(
                     SimSeed(seed.as_u64() ^ 0xbb67_ae85_84ca_a73b),

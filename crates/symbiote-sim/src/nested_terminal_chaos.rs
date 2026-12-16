@@ -348,7 +348,7 @@ impl NestedTerminalChaosScenario {
             |workflow| {
                 let catalog = Self::build_catalog();
                 let worker = Self::build_worker(seed, profile);
-                let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+                let initial_context = Context::singleton("goal".to_owned());
 
                 let mut coord = Coordinator::new(
                     FaultyEventLogStore::new(

@@ -1745,9 +1745,17 @@ tasks:
                 max_blocked_polls: opts.max_blocked_polls,
             };
             let mut events = Vec::new();
-            let summary = finalize_plan_summary(&params, &coord, 8, 1_000_002, &[], &mut |line| {
-                events.push(line.to_owned());
-            })
+            let summary = finalize_plan_summary(
+                &params,
+                symbiote_kernel::SessionId::const_new::<1>(),
+                &coord,
+                8,
+                1_000_002,
+                &[],
+                &mut |line| {
+                    events.push(line.to_owned());
+                },
+            )
             .ok()?;
             assert_eq!(summary.blocked_polls.into_inner(), 1_000_002);
             assert!(events.iter().any(|l| l.contains("\"blocked_polls\":1000002")));

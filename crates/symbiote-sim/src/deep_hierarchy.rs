@@ -270,7 +270,7 @@ impl DeepHierarchyScenario {
             .and_then(|workflow| {
                 let catalog = Self::build_catalog();
                 let worker = Self::build_worker(seed, profile);
-                let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+                let initial_context = Context::singleton("goal".to_owned());
                 DemoScenario::new()
                     .with_capacity(self.capacity)
                     .with_confluence_trials(self.confluence_trials)

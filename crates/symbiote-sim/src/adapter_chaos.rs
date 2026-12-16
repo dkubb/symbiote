@@ -672,7 +672,7 @@ where
     let AdapterLoopConfig { seed, rng_seed, profile, max_ticks } = cfg;
     let catalog = build_adapter_chaos_catalog();
     let capacity = Capacity::const_new::<4>();
-    let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+    let initial_context = Context::singleton("goal".to_owned());
     let delayed_worker = DelayedSharedWorker::new(
         shared.clone(),
         rng_seed ^ 0x2545_f491_4f6c_dd1d,

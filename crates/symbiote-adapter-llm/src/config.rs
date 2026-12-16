@@ -378,6 +378,21 @@ verin::verus! {
         let nz = NonZeroU16::new(raw)?;
         TimeoutSecs::try_new(nz).ok()
     }
+
+    pub(crate) fn timeout_secs_saturating_from_u16(raw: u16) -> (out: TimeoutSecs)
+        ensures
+            raw == 0 ==> out@ == 1,
+            1 <= raw && raw <= MAX_TIMEOUT_SECS ==> out@ == raw,
+            raw > MAX_TIMEOUT_SECS ==> out@ == MAX_TIMEOUT_SECS,
+    {
+        match NonZeroU16::new(raw) {
+            None => TimeoutSecs::const_new::<1>(),
+            Some(nz) => match TimeoutSecs::try_new(nz) {
+                Ok(val) => val,
+                Err(_) => TimeoutSecs::const_new::<MAX_TIMEOUT_SECS>(),
+            },
+        }
+    }
 }
 
 const fn default_timeout_secs() -> TimeoutSecs {

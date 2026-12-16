@@ -59,6 +59,7 @@ use self::lifecycle::{
     execute_group_kill, kill_and_reap,
 };
 use self::ports::build_std_command;
+pub(crate) use self::ports::timeout_secs_for_budget_ms;
 #[cfg(test)]
 use self::ports::{build_std_command_with_env, is_allowed_child_env_key};
 #[cfg(target_os = "macos")]

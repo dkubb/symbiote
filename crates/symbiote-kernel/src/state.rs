@@ -229,7 +229,7 @@ impl ScopeState {
             let weight = if out_place == parent_wf.exit() { parent_exit_weight } else { 1 };
             acc.saturating_add(weight)
         });
-        ExitOutputFanout::try_from_usize(total).unwrap_or(ExitOutputFanout::MAX)
+        ExitOutputFanout::saturating_from_usize(total)
     }
 
     fn plan_splice(

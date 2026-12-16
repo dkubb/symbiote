@@ -61,10 +61,29 @@ verin::verus! {
         #[must_use]
         pub const fn as_millis(self) -> (out: u64)
             ensures
+                1 <= self@ && self@ <= 3_600,
                 out == (self@ as u64) * 1_000,
                 1_000 <= out && out <= 3_600_000,
         {
             (self.as_u16() as u64) * 1_000
+        }
+
+        /// Clamp `raw` into the valid timeout domain `1..=3_600`.
+        #[inline]
+        #[must_use]
+        pub(crate) const fn saturating_from_u16(raw: u16) -> (out: Self)
+            ensures
+                raw == 0 ==> out@ == 1,
+                1 <= raw && raw <= 3_600 ==> out@ == raw,
+                raw > 3_600 ==> out@ == 3_600,
+        {
+            match NonZeroU16::new(raw) {
+                None => Self::const_new::<1>(),
+                Some(nz) => match Self::try_new(nz) {
+                    Ok(val) => val,
+                    Err(_) => Self::const_new::<3_600>(),
+                },
+            }
         }
     }
 }

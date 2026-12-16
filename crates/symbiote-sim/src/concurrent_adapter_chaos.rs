@@ -394,8 +394,8 @@ impl HttpTransportSpawner for ChaosHttpSpawner {
 
 fn build_cli_task_router() -> CapabilityTaskRouter {
     let mut router = CapabilityTaskRouter::new();
-    let fork_ctx = Context::try_new(vec!["fork".to_owned()]).unwrap_or_default();
-    let join_ctx = Context::try_new(vec!["join".to_owned()]).unwrap_or_default();
+    let fork_ctx = Context::singleton("fork".to_owned());
+    let join_ctx = Context::singleton("join".to_owned());
     drop(router.insert(
         TaskRouteKey::root(TransitionId::const_new::<1>(), CAP_CONC_FORK),
         TaskRoute::Synthetic(SyntheticOutcome::new(GuardTag::const_new::<1>(), fork_ctx)),
@@ -656,7 +656,7 @@ fn verify_threaded_cli_spawner(provider: CliProviderKind) -> bool {
             ThreadedProcessSpawner::new(runner),
             Vec::new(),
         );
-        let init = Context::try_new(vec!["t".to_owned()]).unwrap_or_default();
+        let init = Context::singleton("t".to_owned());
         drive_simple_coord_to_context(port, wf, init, 2048, true)
             == Some(vec!["t".to_owned(), "threaded-cli".to_owned()])
     })
@@ -683,7 +683,7 @@ fn verify_threaded_llm_spawner() -> bool {
                 ThreadedHttpTransportSpawner::new(transport),
                 Vec::new(),
             );
-            let init = Context::try_new(vec!["t".to_owned()]).unwrap_or_default();
+            let init = Context::singleton("t".to_owned());
             drive_simple_coord_to_context(port, wf, init, 2048, true)
                 == Some(vec!["t".to_owned(), "threaded-llm".to_owned()])
         })
@@ -943,7 +943,7 @@ fn verify_curl_spawner_port(
                 CurlHttpTransport::new(spawner2),
                 Vec::new(),
             );
-            let init = Context::try_new(vec!["c".to_owned()]).unwrap_or_default();
+            let init = Context::singleton("c".to_owned());
             drive_simple_coord_to_context(port, wf, init, 64, false)
                 == Some(vec!["c".to_owned(), "curl-port".to_owned()])
         });
@@ -1080,7 +1080,7 @@ where
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         ContextStore::new(),
     );
-    let init = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+    let init = Context::singleton("goal".to_owned());
     let mut counters = ConcLoopCounters::default();
     start_session_with_retries(
         &mut coord,

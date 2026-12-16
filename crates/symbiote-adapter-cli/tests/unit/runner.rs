@@ -773,7 +773,32 @@ mod process_stop_status {
 mod cli_timeout_secs {
     use core::num::NonZeroU16;
 
+    use crate::runner::timeout_secs_for_budget_ms;
+
     use super::*;
+
+    #[test]
+    fn saturating_from_u16_clamps_zero_and_above_max() {
+        assert_eq!(CliTimeoutSecs::saturating_from_u16(0).as_u16(), 1);
+        assert_eq!(CliTimeoutSecs::saturating_from_u16(1).as_u16(), 1);
+        assert_eq!(
+            CliTimeoutSecs::saturating_from_u16(DEFAULT_CLI_TIMEOUT_SECS),
+            CliTimeoutSecs::DEFAULT
+        );
+        assert_eq!(CliTimeoutSecs::saturating_from_u16(MAX_CLI_TIMEOUT_SECS), CliTimeoutSecs::MAX);
+        assert_eq!(
+            CliTimeoutSecs::saturating_from_u16(MAX_CLI_TIMEOUT_SECS + 1),
+            CliTimeoutSecs::MAX
+        );
+        assert_eq!(CliTimeoutSecs::saturating_from_u16(u16::MAX), CliTimeoutSecs::MAX);
+        assert_eq!(timeout_secs_for_budget_ms(0, None).as_u16(), 1);
+        assert_eq!(timeout_secs_for_budget_ms(1_500, None).as_u16(), 2);
+        assert_eq!(timeout_secs_for_budget_ms(u64::MAX, None), CliTimeoutSecs::MAX);
+        assert_eq!(
+            timeout_secs_for_budget_ms(10_000, Some(CliTimeoutSecs::const_new::<5>())),
+            CliTimeoutSecs::const_new::<5>()
+        );
+    }
 
     #[test]
     fn enforces_domain_bounds_and_default() {

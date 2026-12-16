@@ -173,7 +173,7 @@ impl SchedulerStressScenario {
             |workflow| {
                 let catalog = InMemoryPatternCatalog::new();
                 let worker = Self::build_worker(seed, profile);
-                let initial_context = Context::try_new(vec!["goal".to_owned()]).unwrap_or_default();
+                let initial_context = Context::singleton("goal".to_owned());
                 let store = FaultyEventLogStore::new(
                     SimSeed(seed.as_u64() ^ 0x3c6e_f372_fe94_f82b),
                     profile.store_fault_pct,

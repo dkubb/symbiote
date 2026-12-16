@@ -14,7 +14,9 @@ use symbiote_runtime::{
     WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
-use crate::config::{OpenResponsesConfig, SystemInstructions, TimeoutSecs, timeout_secs_from_u16};
+use crate::config::{
+    OpenResponsesConfig, SystemInstructions, TimeoutSecs, timeout_secs_saturating_from_u16,
+};
 use crate::gateway::{
     GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
 };
@@ -188,8 +190,7 @@ verin::verus! {
             return ceiling;
         }
         let ceil_secs = ((remaining_ms + 999) / 1_000) as u16;
-        let clamped = if ceil_secs < 1 { 1u16 } else { ceil_secs };
-        timeout_secs_from_u16(clamped).unwrap_or(ceiling)
+        timeout_secs_saturating_from_u16(ceil_secs)
     }
 }
 

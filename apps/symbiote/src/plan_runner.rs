@@ -371,14 +371,15 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
         context_log,
     )
     .with_artifact_store(artifact_store);
+    let session_id = SessionId::const_new::<1>();
     let started = coord.start_session(
-        SessionId::const_new::<1>(),
+        session_id,
         params.compiled.workflow().clone(),
         initial_context,
         GuardTag::const_new::<1>(),
     )?;
     progress(&format_fact_progress_ndjson(&started, params.compiled));
-    drive_plan_coordinator(&mut coord, params, sleep, progress)
+    drive_plan_coordinator(&mut coord, session_id, params, sleep, progress)
 }
 
 fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
@@ -420,11 +421,11 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         context_log,
     )?
     .with_artifact_store(artifact_store);
-    verify_resumed_plan(&canonical_dir, coord.view(), params.compiled, expected_bindings)?;
-    let recovered_session = coord.view().session_id().unwrap_or(SessionId::const_new::<1>());
+    let recovered_session =
+        verify_resumed_plan(&canonical_dir, coord.view(), params.compiled, expected_bindings)?;
     let recovered_count = coord.view().event_log().accepted().len();
     progress(&format_session_recovered_ndjson(recovered_session, recovered_count));
-    drive_plan_coordinator(&mut coord, params, sleep, progress)
+    drive_plan_coordinator(&mut coord, recovered_session, params, sleep, progress)
 }
 
 #[expect(

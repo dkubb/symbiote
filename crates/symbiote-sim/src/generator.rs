@@ -126,7 +126,7 @@ pub struct GeneratedChaosReport {
 
 struct WorldGenState {
     rng: SimRng,
-    next_cap: u16,
+    next_cap: CapabilityId,
     behaviors: BTreeMap<CapabilityId, CapabilityBehavior>,
     context_outcomes: Vec<(CapabilityId, String, GuardTag)>,
     scope_expansions: Vec<(CapabilityId, ExpansionProposal)>,
@@ -141,7 +141,7 @@ impl WorldGenState {
     fn new(seed: SimSeed) -> Self {
         Self {
             rng: SimRng::new(seed),
-            next_cap: 1000,
+            next_cap: CapabilityId::const_new::<1000>(),
             behaviors: BTreeMap::new(),
             context_outcomes: Vec::new(),
             scope_expansions: Vec::new(),
@@ -154,20 +154,23 @@ impl WorldGenState {
     }
 
     fn alloc_cap(&mut self, prefix: &str) -> CapabilityId {
-        let raw = self.next_cap;
-        self.next_cap = self.next_cap.saturating_add(1);
-        let cap = CapabilityId::try_new(raw).unwrap_or(CapabilityId::const_new::<1000>());
-        drop(self.behaviors.insert(cap, CapabilityBehavior::ok(format!("{prefix}-{raw}"))));
+        let cap = self.next_cap;
+        self.next_cap = CapabilityId::saturating_from_u16(cap.as_u16().saturating_add(1));
+        drop(
+            self.behaviors
+                .insert(cap, CapabilityBehavior::ok(format!("{prefix}-{}", cap.as_u16()))),
+        );
         cap
     }
 
     fn alloc_isolated_cap(&mut self, prefix: &str) -> CapabilityId {
-        let raw = self.next_cap;
-        self.next_cap = self.next_cap.saturating_add(1);
-        let cap = CapabilityId::try_new(raw).unwrap_or(CapabilityId::const_new::<1000>());
+        let cap = self.next_cap;
+        self.next_cap = CapabilityId::saturating_from_u16(cap.as_u16().saturating_add(1));
         drop(
-            self.behaviors
-                .insert(cap, CapabilityBehavior::ok(format!("{prefix}-{raw}")).isolated()),
+            self.behaviors.insert(
+                cap,
+                CapabilityBehavior::ok(format!("{prefix}-{}", cap.as_u16())).isolated(),
+            ),
         );
         cap
     }
@@ -245,13 +248,17 @@ impl WorldGenState {
     }
 
     fn gen_guarded_branch_stage(&mut self) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+        const BRANCH_TAGS: [GuardTag; 4] = [
+            GuardTag::const_new::<30>(),
+            GuardTag::const_new::<31>(),
+            GuardTag::const_new::<32>(),
+            GuardTag::const_new::<33>(),
+        ];
         let count = 2 + self.rng.next_usize_below(3);
         let router = self.alloc_cap("route");
         let picked_idx = self.rng.next_usize_below(count);
         let mut branches = Vec::with_capacity(count);
-        for idx in 0..count {
-            let raw_tag = u16::try_from(30 + idx).unwrap_or(30);
-            let tag = GuardTag::try_new(raw_tag).unwrap_or(TAG_DEFAULT);
+        for (idx, &tag) in BRANCH_TAGS.iter().take(count).enumerate() {
             let cap = self.alloc_cap("branch");
             if idx == picked_idx {
                 drop(self.behaviors.insert(
@@ -1018,7 +1025,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
         SchedulerPolicy::new(capacity, ranker.clone()),
         ContextStore::new(),
     );
-    let init_ctx = Context::try_new(vec!["gen-root".to_owned()]).unwrap_or_default();
+    let init_ctx = Context::singleton("gen-root".to_owned());
     let mut counters = GenLoopCounters::default();
     start_session_with_retries(
         &mut coord,

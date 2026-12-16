@@ -32,7 +32,7 @@ impl Percent {
             3 => 85u8 + u8::try_from(rng.next_usize_below(15)).unwrap_or(0),
             _ => 100u8,
         };
-        Self::try_new(raw).unwrap_or(Self::HUNDRED)
+        Self::saturating_from_u8(raw)
     }
 }
 
@@ -281,7 +281,7 @@ impl FaultProfile {
 #[cfg(any(test, feature = "proptest"))]
 pub fn arb_percent_bimodal() -> impl Strategy<Value = Percent> {
     prop_oneof![Just(0u8), 1u8..=15u8, 16u8..=84u8, 85u8..=99u8, Just(100u8),]
-        .prop_map(|raw| Percent::try_new(raw).unwrap_or(Percent::HUNDRED))
+        .prop_map(Percent::saturating_from_u8)
 }
 
 /// Reusable `proptest` strategy matching [`FaultProfile::sample_bimodal`], mixing

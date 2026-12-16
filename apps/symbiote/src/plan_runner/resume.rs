@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::Accepted;
-use symbiote_kernel::{ExecutionState, Fact};
+use symbiote_kernel::{ExecutionState, Fact, SessionId};
 use symbiote_plan::{CompiledPlan, PlanStepKind};
 use symbiote_runtime::RuntimeError;
 
@@ -19,9 +19,13 @@ pub(super) fn verify_resumed_plan(
     view: symbiote_kernel::ExecutionView<'_>,
     compiled: &CompiledPlan,
     expected_bindings: &PersistedPlanBindings,
-) -> Result<(), AppError> {
-    let Some(started_workflow) = view.event_log().accepted().iter().find_map(|ev| {
-        if let Fact::SessionStarted { workflow, .. } = ev.payload() { Some(workflow) } else { None }
+) -> Result<SessionId, AppError> {
+    let Some((session_id, started_workflow)) = view.event_log().accepted().iter().find_map(|ev| {
+        if let Fact::SessionStarted { session, workflow, .. } = ev.payload() {
+            Some((*session, workflow))
+        } else {
+            None
+        }
     }) else {
         return Err(AppError::InvalidConfig {
             field: "state_dir",
@@ -101,7 +105,7 @@ pub(super) fn verify_resumed_plan(
             detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
         });
     }
-    Ok(())
+    Ok(session_id)
 }
 
 /// Proof witness produced only by read-only pre-validation of a durable state
@@ -235,7 +239,8 @@ pub(super) fn validate_resume_event_snapshot(
             return Err(AppError::Runtime(RuntimeError::SnapshotConflict(rejected_id)));
         }
     }
-    verify_resumed_plan(dir, state.view(), compiled, expected_bindings)
+    let _ = verify_resumed_plan(dir, state.view(), compiled, expected_bindings)?;
+    Ok(())
 }
 
 pub(super) fn validate_resume_snapshot_and_plan(
