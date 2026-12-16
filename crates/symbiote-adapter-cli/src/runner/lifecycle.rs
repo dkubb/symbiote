@@ -267,10 +267,34 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         }
     }
 
+    fn abort_on_stream_error(&mut self, err: ProcessError) -> ProcessError {
+        if let Err(abort_err) = self.try_abort_active() {
+            return ProcessError::IoFailed(format!("{err}; cleanup failed: {abort_err}"));
+        }
+        err
+    }
+
+    fn restore_running(&mut self, child: C, after_group_kill: bool) {
+        self.lifecycle = ManagedLifecycle::Active(if after_group_kill {
+            ActiveChild::RunningAfterGroupKill(child)
+        } else {
+            ActiveChild::Running(child)
+        });
+    }
+
     fn advance_running_leader(
         &mut self,
+        active: ActiveChild<C>,
         stream_status: &mut StreamPollStatus,
-    ) -> Result<bool, ProcessError> {
+    ) -> Result<Option<(C, MonotonicInstant, ChildReapState)>, ProcessError> {
+        let (mut child, after_group_kill) = match active {
+            ActiveChild::Running(child) => (child, false),
+            ActiveChild::RunningAfterGroupKill(child) => (child, true),
+            ActiveChild::Draining { child, exited_at, reap_state } => {
+                return Ok(Some((child, exited_at, reap_state)));
+            }
+        };
+
         let now = self.clock.now();
         let should_probe = stream_status.all_ready()
             || self.last_leader_probe.is_none_or(|last| {
@@ -278,144 +302,125 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
             });
         let leader_state = if should_probe {
             self.last_leader_probe = Some(now);
-            let Some(active) = self.lifecycle.as_active_mut() else {
-                return Ok(false);
-            };
-            active
-                .child_mut()
-                .poll_leader_state()
-                .map_err(|err| ProcessError::IoFailed(err.to_string()))?
+            match child.poll_leader_state() {
+                Ok(state) => state,
+                Err(err) => {
+                    self.restore_running(child, after_group_kill);
+                    return Err(ProcessError::IoFailed(err.to_string()));
+                }
+            }
         } else {
             LeaderPollStatus::Running
         };
 
-        match leader_state {
+        let reap_state = match leader_state {
             LeaderPollStatus::Running => {
+                self.restore_running(child, after_group_kill);
                 if self.clock.now().has_reached(self.deadline) {
                     return Err(self.abort_on_timeout());
                 }
-                return Ok(false);
+                return Ok(None);
             }
             LeaderPollStatus::ExitedUnreaped => {
-                let exited_at = self.clock.now();
-                let prev = core::mem::replace(&mut self.lifecycle, ManagedLifecycle::OrphanAdopted);
-                self.lifecycle = match prev {
-                    ManagedLifecycle::Active(ActiveChild::Running(child)) => {
-                        ManagedLifecycle::Active(ActiveChild::Draining {
-                            child,
-                            exited_at,
-                            reap_state: ChildReapState::Unreaped,
-                        })
-                    }
-                    ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child)) => {
-                        ManagedLifecycle::Active(ActiveChild::Draining {
-                            child,
-                            exited_at,
-                            reap_state: ChildReapState::GroupKillSentUnreaped,
-                        })
-                    }
-                    other => other,
-                };
+                if after_group_kill {
+                    ChildReapState::GroupKillSentUnreaped
+                } else {
+                    ChildReapState::Unreaped
+                }
             }
             LeaderPollStatus::Reaped(exit) => {
-                let exited_at = self.clock.now();
-                let prev = core::mem::replace(&mut self.lifecycle, ManagedLifecycle::OrphanAdopted);
-                self.lifecycle = match prev {
-                    ManagedLifecycle::Active(ActiveChild::Running(child)) => {
-                        ManagedLifecycle::Active(ActiveChild::Draining {
-                            child,
-                            exited_at,
-                            reap_state: ChildReapState::LeaderReapedUnkilled(exit),
-                        })
-                    }
-                    ManagedLifecycle::Active(ActiveChild::RunningAfterGroupKill(child)) => {
-                        ManagedLifecycle::Active(ActiveChild::Draining {
-                            child,
-                            exited_at,
-                            reap_state: ChildReapState::LeaderReapedAfterGroupKill(exit),
-                        })
-                    }
-                    other => other,
-                };
+                if after_group_kill {
+                    ChildReapState::LeaderReapedAfterGroupKill(exit)
+                } else {
+                    ChildReapState::LeaderReapedUnkilled(exit)
+                }
             }
-        }
+        };
+        let exited_at = self.clock.now();
 
         if !stream_status.all_ready() {
-            *stream_status = match self.streams.poll_all() {
-                Ok(status) => status,
+            match self.streams.poll_all() {
+                Ok(status) => *stream_status = status,
                 Err(err) => {
-                    if let Err(abort_err) = self.try_abort_active() {
-                        return Err(ProcessError::IoFailed(format!(
-                            "{err}; cleanup failed: {abort_err}"
-                        )));
-                    }
-                    return Err(err);
+                    self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
+                        child,
+                        exited_at,
+                        reap_state,
+                    });
+                    return Err(self.abort_on_stream_error(err));
                 }
-            };
+            }
         }
-        Ok(true)
+        Ok(Some((child, exited_at, reap_state)))
     }
 
     pub(super) fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        if !self.is_active() {
-            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
-        }
+        let active = match core::mem::replace(&mut self.lifecycle, ManagedLifecycle::OrphanAdopted)
+        {
+            ManagedLifecycle::Active(active) => active,
+            other => {
+                self.lifecycle = other;
+                return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+            }
+        };
 
         if self.clock.now().has_reached(self.deadline) {
+            self.lifecycle = ManagedLifecycle::Active(active);
             return Err(self.abort_on_timeout());
         }
 
         let mut stream_status = match self.streams.poll_all() {
             Ok(status) => status,
             Err(err) => {
-                if let Err(abort_err) = self.try_abort_active() {
-                    return Err(ProcessError::IoFailed(format!(
-                        "{err}; cleanup failed: {abort_err}"
-                    )));
-                }
-                return Err(err);
+                self.lifecycle = ManagedLifecycle::Active(active);
+                return Err(self.abort_on_stream_error(err));
             }
         };
 
-        let is_running = matches!(
-            self.lifecycle.as_active(),
-            Some(ActiveChild::Running(_) | ActiveChild::RunningAfterGroupKill(_))
-        );
-        if is_running && !self.advance_running_leader(&mut stream_status)? {
-            return Ok(None);
-        }
-
-        if self.clock.now().has_reached(self.deadline) {
-            return Err(self.abort_on_timeout());
-        }
-
-        let Some(ActiveChild::Draining { child, exited_at, reap_state }) =
-            self.lifecycle.as_active_mut()
+        let Some((mut child, exited_at, mut reap_state)) =
+            self.advance_running_leader(active, &mut stream_status)?
         else {
             return Ok(None);
         };
 
+        if self.clock.now().has_reached(self.deadline) {
+            self.lifecycle =
+                ManagedLifecycle::Active(ActiveChild::Draining { child, exited_at, reap_state });
+            return Err(self.abort_on_timeout());
+        }
+
         if !stream_status.all_ready()
-            && self.clock.now().saturating_duration_since(*exited_at) < self.post_exit_grace_ms
+            && self.clock.now().saturating_duration_since(exited_at) < self.post_exit_grace_ms
         {
+            self.lifecycle =
+                ManagedLifecycle::Active(ActiveChild::Draining { child, exited_at, reap_state });
             return Ok(None);
         }
 
         // Terminate any lingering descendants while the zombie leader still pins its PGID,
         // then reap the leader so neither descendants nor blocked reader threads survive.
-        let (exit, witness) = match *reap_state {
-            ChildReapState::FullyReaped(already_reaped) => {
-                child
-                    .finalize_containment()
-                    .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-                (already_reaped, mint_reaped_group_witness(child))
-            }
+        let reap_result = match reap_state {
+            ChildReapState::FullyReaped(already_reaped) => child
+                .finalize_containment()
+                .map(|()| (already_reaped, mint_reaped_group_witness(&child)))
+                .map_err(|err| ProcessError::IoFailed(err.to_string())),
             ChildReapState::Unreaped
             | ChildReapState::GroupKillSentUnreaped
             | ChildReapState::LeaderReapedUnkilled(_)
             | ChildReapState::LeaderReapedAfterGroupKill(_)
             | ChildReapState::LeaderReapedAwaitingGroup(_) => {
-                reap_after_group_kill(child, reap_state, &self.clock)?
+                reap_after_group_kill(&mut child, &mut reap_state, &self.clock)
+            }
+        };
+        let (exit, witness) = match reap_result {
+            Ok(confirmed) => confirmed,
+            Err(err) => {
+                self.lifecycle = ManagedLifecycle::Active(ActiveChild::Draining {
+                    child,
+                    exited_at,
+                    reap_state,
+                });
+                return Err(err);
             }
         };
 
@@ -587,9 +592,7 @@ fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
                 }
                 Err(err) => return Err(ProcessError::IoFailed(err.to_string())),
             },
-            ChildReapState::Unreaped | ChildReapState::GroupKillSentUnreaped
-                if !group_confirmed =>
-            {
+            ChildReapState::GroupKillSentUnreaped if !group_confirmed => {
                 match child.probe_group_stopped() {
                     Ok(GroupProbeStatus::NoLiveMembers) => {
                         group_confirmed = true;
