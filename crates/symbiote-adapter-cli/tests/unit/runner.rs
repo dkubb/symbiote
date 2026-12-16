@@ -1177,8 +1177,14 @@ mod os_process_control {
 
         let mut default_child = DefaultTraitChild;
         assert_eq!(default_child.probe_group_has_only_zombies().ok(), Some(false));
-        assert_eq!(default_child.probe_group_stopped().ok(), Some(GroupProbeStatus::NoLiveMembers));
-        assert_eq!(default_child.probe_reaped_group_absent().ok(), Some(true));
+        assert!(matches!(
+            default_child.probe_group_stopped(),
+            Err(ref err) if err.kind() == std::io::ErrorKind::Unsupported
+        ));
+        assert!(matches!(
+            default_child.probe_reaped_group_absent(),
+            Err(ref err) if err.kind() == std::io::ErrorKind::Unsupported
+        ));
         assert!(default_child.adopt_orphan_on_drop());
         assert_eq!(default_child.containment_tier(), ContainmentTier::ProcessGroupOnly);
         assert_eq!(
@@ -3722,6 +3728,9 @@ mod std_process_runner {
                 }
                 fn kill_direct_child(&mut self) -> io::Result<()> {
                     Ok(())
+                }
+                fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
+                    Ok(GroupProbeStatus::NoLiveMembers)
                 }
             }
 
@@ -8357,6 +8366,113 @@ mod process_spawner {
                 assert_eq!(spy.last_budget_ms, Some(300));
             });
             assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+mod spawned_process {
+    use super::*;
+
+    struct DefaultStopHandle {
+        try_wait_calls: usize,
+    }
+
+    impl SpawnedProcess for DefaultStopHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            self.try_wait_calls += 1;
+            Ok(Some(
+                ProcessOutput::new(ProcessExit::SUCCESS, "unused", "")
+                    .with_containment_tier(ContainmentTier::FullContainment),
+            ))
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    mod poll_stop_status {
+        use super::*;
+
+        #[test]
+        fn default_fails_closed_without_calling_try_wait_or_minting_confirmed() {
+            let mut handle = DefaultStopHandle { try_wait_calls: 0 };
+            let status = handle.poll_stop_status();
+            assert_eq!(status, ProcessStopStatus::Inconclusive);
+            assert!(!status.is_confirmed());
+            assert_eq!(status.termination(), None);
+            assert_eq!(handle.try_wait_calls, 0);
+        }
+    }
+
+    mod retain_resource {
+        use super::*;
+
+        #[test]
+        fn default_returns_resource_to_caller() {
+            let mut handle = DefaultStopHandle { try_wait_calls: 0 };
+            let returned = handle.retain_resource(Box::new(42u32));
+            assert!(returned.is_some());
+        }
+    }
+}
+
+mod managed_child_port {
+    use super::*;
+
+    struct DefaultManagedChild;
+
+    impl ManagedChildPort for DefaultManagedChild {
+        fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+            Ok(LeaderPollStatus::Running)
+        }
+
+        fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+            Ok(None)
+        }
+
+        fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+            Ok(GroupKillOutcome::Signaled)
+        }
+
+        fn kill_direct_child(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    mod probe_group_has_only_zombies {
+        use super::*;
+
+        #[test]
+        fn default_fails_closed_to_false() {
+            let mut child = DefaultManagedChild;
+            assert_eq!(child.probe_group_has_only_zombies().ok(), Some(false));
+        }
+    }
+
+    mod probe_group_stopped {
+        use super::*;
+
+        #[test]
+        fn default_fails_closed_with_unsupported_error() {
+            let mut child = DefaultManagedChild;
+            assert!(matches!(
+                child.probe_group_stopped(),
+                Err(ref err) if err.kind() == std::io::ErrorKind::Unsupported
+            ));
+        }
+    }
+
+    mod probe_reaped_group_absent {
+        use super::*;
+
+        #[test]
+        fn default_fails_closed_with_unsupported_error() {
+            let mut child = DefaultManagedChild;
+            assert!(matches!(
+                child.probe_reaped_group_absent(),
+                Err(ref err) if err.kind() == std::io::ErrorKind::Unsupported
+            ));
         }
     }
 }

@@ -1602,3 +1602,130 @@ mod command_args {
         }
     }
 }
+
+mod spawned_process {
+    use crate::SpawnedProcess;
+
+    use super::*;
+
+    struct PropDefaultStopHandle {
+        code: u8,
+        try_wait_calls: usize,
+    }
+
+    impl SpawnedProcess for PropDefaultStopHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            self.try_wait_calls += 1;
+            Ok(Some(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::new(self.code)),
+                String::new(),
+                String::new(),
+            )))
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    mod poll_stop_status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn default_always_fails_closed_inconclusive(code in any::<u8>(), polls in 1usize..=4) {
+                let mut handle = PropDefaultStopHandle { code, try_wait_calls: 0 };
+                for _ in 0..polls {
+                    let status = handle.poll_stop_status();
+                    prop_assert_eq!(&status, &ProcessStopStatus::Inconclusive);
+                    prop_assert!(!status.is_confirmed());
+                    prop_assert_eq!(status.termination(), None);
+                }
+                prop_assert_eq!(handle.try_wait_calls, 0);
+            }
+        }
+    }
+
+    mod retain_resource {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn default_returns_resource_for_any_token(token in any::<u64>()) {
+                let mut handle = PropDefaultStopHandle { code: 0, try_wait_calls: 0 };
+                let returned = handle.retain_resource(Box::new(token));
+                prop_assert!(returned.is_some());
+            }
+        }
+    }
+}
+
+mod managed_child_port {
+    use crate::{LeaderPollStatus, ManagedChildPort};
+
+    use super::*;
+
+    struct PropDefaultManagedChild;
+
+    impl ManagedChildPort for PropDefaultManagedChild {
+        fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+            Ok(LeaderPollStatus::Running)
+        }
+
+        fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+            Ok(None)
+        }
+
+        fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+            Ok(GroupKillOutcome::Signaled)
+        }
+
+        fn kill_direct_child(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    mod probe_group_has_only_zombies {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn default_always_returns_false(repeat in 1usize..=4) {
+                let mut child = PropDefaultManagedChild;
+                for _ in 0..repeat {
+                    prop_assert_eq!(child.probe_group_has_only_zombies().ok(), Some(false));
+                }
+            }
+        }
+    }
+
+    mod probe_group_stopped {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn default_always_fails_closed_unsupported(repeat in 1usize..=4) {
+                let mut child = PropDefaultManagedChild;
+                for _ in 0..repeat {
+                    let err = child.probe_group_stopped().err();
+                    prop_assert_eq!(err.map(|e| e.kind()), Some(std::io::ErrorKind::Unsupported));
+                }
+            }
+        }
+    }
+
+    mod probe_reaped_group_absent {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn default_always_fails_closed_unsupported(repeat in 1usize..=4) {
+                let mut child = PropDefaultManagedChild;
+                for _ in 0..repeat {
+                    let err = child.probe_reaped_group_absent().err();
+                    prop_assert_eq!(err.map(|e| e.kind()), Some(std::io::ErrorKind::Unsupported));
+                }
+            }
+        }
+    }
+}

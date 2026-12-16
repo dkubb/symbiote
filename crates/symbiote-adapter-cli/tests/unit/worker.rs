@@ -1803,6 +1803,14 @@ mod concurrent_cli_worker_port {
             self.killed.store(true, std::sync::atomic::Ordering::Release);
             Ok(())
         }
+
+        fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+            match self.try_wait() {
+                Ok(Some(output)) => crate::runner::ProcessStopStatus::confirmed_with_output(output),
+                Ok(None) => crate::runner::ProcessStopStatus::StillRunning,
+                Err(_) => crate::runner::ProcessStopStatus::Inconclusive,
+            }
+        }
     }
 
     #[derive(Debug, Default)]
@@ -2364,6 +2372,16 @@ mod concurrent_cli_worker_port {
             fn kill(&mut self) -> Result<(), ProcessError> {
                 Err(ProcessError::IoFailed("EPERM".to_owned()))
             }
+
+            fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+                match self.try_wait() {
+                    Ok(Some(output)) => {
+                        crate::runner::ProcessStopStatus::confirmed_with_output(output)
+                    }
+                    Ok(None) => crate::runner::ProcessStopStatus::StillRunning,
+                    Err(_) => crate::runner::ProcessStopStatus::Inconclusive,
+                }
+            }
         }
 
         struct SingleHandleSpawner(Option<PollErrorThenLateSuccessHandle>);
@@ -2426,6 +2444,16 @@ mod concurrent_cli_worker_port {
 
             fn kill(&mut self) -> Result<(), ProcessError> {
                 self.kills.pop_front().unwrap_or(Ok(()))
+            }
+
+            fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+                match self.try_wait() {
+                    Ok(Some(output)) => {
+                        crate::runner::ProcessStopStatus::confirmed_with_output(output)
+                    }
+                    Ok(None) => crate::runner::ProcessStopStatus::StillRunning,
+                    Err(_) => crate::runner::ProcessStopStatus::Inconclusive,
+                }
             }
         }
 
@@ -3848,6 +3876,15 @@ mod concurrent_cli_worker_port {
             fn kill(&mut self) -> Result<(), ProcessError> {
                 let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 Err(ProcessError::IoFailed("EPERM".to_owned()))
+            }
+            fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+                match self.try_wait() {
+                    Ok(Some(output)) => {
+                        crate::runner::ProcessStopStatus::confirmed_with_output(output)
+                    }
+                    Ok(None) => crate::runner::ProcessStopStatus::StillRunning,
+                    Err(_) => crate::runner::ProcessStopStatus::Inconclusive,
+                }
             }
         }
         struct CountingRefuseSpawner(Option<CountingRefuseStopHandle>);

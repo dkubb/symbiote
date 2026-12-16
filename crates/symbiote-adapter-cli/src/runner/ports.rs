@@ -314,8 +314,10 @@ impl ProcessStopStatus {
     /// Construct [`Self::ConfirmedWithOutput`] carrying a witness minted from a
     /// completed [`ProcessOutput`] and its verified [`ContainmentTier`].
     ///
-    /// Crate-sealed so external callers cannot fabricate or extract a
-    /// [`ConfirmedTermination`] witness from an arbitrary [`ProcessOutput`].
+    /// Test-only and crate-sealed so production and external callers cannot
+    /// fabricate or extract a [`ConfirmedTermination`] witness from an
+    /// arbitrary [`ProcessOutput`].
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn confirmed_with_output(output: ProcessOutput) -> Self {
@@ -381,20 +383,14 @@ pub trait SpawnedProcess: Send {
     /// Non-destructively probe whether this handle's underlying execution has
     /// confirmed termination, without issuing additional kill signals.
     ///
-    /// Defaults to delegating to [`Self::try_wait`], mapping `Ok(Some(output))`
-    /// to [`ProcessStopStatus::ConfirmedWithOutput`], `Ok(None)` to
-    /// [`ProcessStopStatus::StillRunning`], and `Err(_)` to
-    /// [`ProcessStopStatus::Inconclusive`]. Handles whose [`Self::try_wait`]
-    /// enforces deadlines via kill signals or reports errors after confirmed
-    /// reaping override this method so parked polling never issues extra kills
-    /// and recognizes already-reaped termination cleanly.
+    /// Defaults fail-closed to [`ProcessStopStatus::Inconclusive`] so handles
+    /// never fabricate a [`ProcessStopStatus::ConfirmedStopped`],
+    /// [`ProcessStopStatus::ConfirmedWithOutput`], or
+    /// [`ContainmentTier::FullContainment`] outcome (or destructively invoke
+    /// [`Self::try_wait`]) without an explicit confirmation implementation.
     #[must_use]
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
-        match self.try_wait() {
-            Ok(Some(output)) => ProcessStopStatus::confirmed_with_output(output),
-            Ok(None) => ProcessStopStatus::StillRunning,
-            Err(_) => ProcessStopStatus::Inconclusive,
-        }
+        ProcessStopStatus::Inconclusive
     }
 
     /// Transfer ownership of an auxiliary execution resource (such as a
@@ -671,22 +667,32 @@ pub trait ManagedChildPort: Send {
 
     /// Probe whether live members remain in the child's managed process group.
     ///
+    /// Defaults fail-closed to [`io::ErrorKind::Unsupported`] so handles never
+    /// claim an empty process group without an explicit group-probe
+    /// implementation.
+    ///
     /// # Errors
     ///
     /// Returns [`io::Error`] if probing the process group fails or is
     /// inconclusive.
     fn probe_group_stopped(&mut self) -> io::Result<GroupProbeStatus> {
-        Ok(GroupProbeStatus::NoLiveMembers)
+        Err(io::Error::new(io::ErrorKind::Unsupported, "process group stop probe not implemented"))
     }
 
     /// Probe whether the process group is completely absent after reaping the
     /// direct child leader under [`GroupProbeStatus::RestrictedVisibility`].
     ///
+    /// Defaults fail-closed to [`io::ErrorKind::Unsupported`] so handles never
+    /// claim post-reap group absence without an explicit probe implementation.
+    ///
     /// # Errors
     ///
     /// Returns [`io::Error`] if the absence probe fails or is inconclusive.
     fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
-        Ok(true)
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "post-reap process group absence probe not implemented",
+        ))
     }
 
     /// Return `true` if dropping an active handle whose synchronous kill fails
