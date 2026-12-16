@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    extract_ci_verus_pin, find_verus_dir_with, parse_verus_cli_version, read_local_verus_version,
+    VerusPackage, extract_ci_verus_pin, find_verus_dir_with, parse_verus_cli_version,
+    plan_verus_feature_sets, read_local_verus_version,
 };
 
 static VERUS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -215,4 +216,39 @@ fn read_local_verus_version_falls_back_to_verus_cli_and_fails_closed_when_absent
     }
 
     Ok(())
+}
+
+#[test]
+fn plans_verus_feature_matrix_including_schemars_and_routing_combinations() {
+    let base = VerusPackage {
+        name: "demo".to_owned(),
+        has_serde: false,
+        has_schemars: false,
+        has_routing: false,
+    };
+    assert_eq!(plan_verus_feature_sets(&base), vec!["verus"]);
+
+    let schemars_only = VerusPackage { has_schemars: true, ..base.clone() };
+    assert_eq!(plan_verus_feature_sets(&schemars_only), vec!["verus", "verus,schemars"]);
+
+    let serde_and_schemars = VerusPackage { has_serde: true, has_schemars: true, ..base.clone() };
+    assert_eq!(
+        plan_verus_feature_sets(&serde_and_schemars),
+        vec!["verus", "verus,serde", "verus,schemars", "verus,serde,schemars"]
+    );
+
+    let full = VerusPackage { has_serde: true, has_schemars: true, has_routing: true, ..base };
+    assert_eq!(
+        plan_verus_feature_sets(&full),
+        vec![
+            "verus",
+            "verus,serde",
+            "verus,schemars",
+            "verus,serde,schemars",
+            "verus,routing",
+            "verus,serde,routing",
+            "verus,schemars,routing",
+            "verus,serde,schemars,routing",
+        ]
+    );
 }

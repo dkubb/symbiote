@@ -10,8 +10,8 @@ use super::{
     discover_isolated_lib_feature_checks, discover_isolated_schemars_test_packages,
     discover_unified_check_features, discover_verus_packages, find_forbidden_tier0_manifest_dep,
     find_rust_hygiene_violations, has_manifest_feature, has_python_shebang, parse_package_name,
-    parse_workspace_dependencies, plan_dst_coverage_run_args, plan_test_invocations,
-    resolve_repo_root,
+    parse_workspace_dependencies, plan_dst_coverage_run_args, plan_lint_invocations,
+    plan_test_invocations, resolve_repo_root,
 };
 
 static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -135,7 +135,7 @@ fn discovers_verus_packages_via_structured_toml_metadata() -> Result<(), String>
     let dir = TestTempDir::new("discover-verus-toml")?;
     dir.write(
             "crates/dotted/Cargo.toml",
-            "package.name = \"symbiote-dotted\"\npackage.metadata.verus.verify = true\nfeatures.serde = []\n",
+            "package.name = \"symbiote-dotted\"\npackage.metadata.verus.verify = true\nfeatures.serde = []\nfeatures.schemars = []\n",
         )?;
     dir.write(
         "crates/commented/Cargo.toml",
@@ -152,10 +152,16 @@ fn discovers_verus_packages_via_structured_toml_metadata() -> Result<(), String>
     assert_eq!(
         discover_verus_packages(&dir.path),
         Ok(vec![
-            VerusPackage { name: "symbiote".to_owned(), has_serde: false, has_routing: false },
+            VerusPackage {
+                name: "symbiote".to_owned(),
+                has_serde: false,
+                has_schemars: false,
+                has_routing: false,
+            },
             VerusPackage {
                 name: "symbiote-dotted".to_owned(),
                 has_serde: true,
+                has_schemars: true,
                 has_routing: false,
             },
         ])
@@ -1517,6 +1523,55 @@ fn plans_both_default_and_optional_feature_test_and_doctest_passes() {
                 "xtask/Cargo.toml",
                 "--config-file",
                 ".config/nextest.toml",
+            ],
+        ]
+    );
+}
+
+#[test]
+fn plans_both_default_and_optional_feature_clippy_lint_passes() {
+    let with_features = plan_lint_invocations(&[
+        "symbiote-petri/proptest".to_owned(),
+        "symbiote-petri/schemars".to_owned(),
+    ]);
+    assert_eq!(
+        with_features,
+        vec![
+            vec!["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+            vec![
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--features",
+                "symbiote-petri/proptest,symbiote-petri/schemars",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            vec![
+                "clippy",
+                "--manifest-path",
+                "xtask/Cargo.toml",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ]
+    );
+
+    assert_eq!(
+        plan_lint_invocations(&[]),
+        vec![
+            vec!["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+            vec![
+                "clippy",
+                "--manifest-path",
+                "xtask/Cargo.toml",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
             ],
         ]
     );

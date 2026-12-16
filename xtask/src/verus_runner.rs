@@ -181,7 +181,34 @@ fn find_verus_dir(repo_root: &Path) -> Result<Option<PathBuf>, String> {
 pub(crate) struct VerusPackage {
     pub(crate) name: String,
     pub(crate) has_serde: bool,
+    pub(crate) has_schemars: bool,
     pub(crate) has_routing: bool,
+}
+
+pub(crate) fn plan_verus_feature_sets(pkg: &VerusPackage) -> Vec<&'static str> {
+    let mut sets = vec!["verus"];
+    if pkg.has_serde {
+        sets.push("verus,serde");
+    }
+    if pkg.has_schemars {
+        sets.push("verus,schemars");
+        if pkg.has_serde {
+            sets.push("verus,serde,schemars");
+        }
+    }
+    if pkg.has_routing {
+        sets.push("verus,routing");
+        if pkg.has_serde {
+            sets.push("verus,serde,routing");
+        }
+        if pkg.has_schemars {
+            sets.push("verus,schemars,routing");
+            if pkg.has_serde {
+                sets.push("verus,serde,schemars,routing");
+            }
+        }
+    }
+    sets
 }
 
 pub(crate) fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String> {
@@ -208,8 +235,9 @@ pub(crate) fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPacka
                     format!("missing package name in `{}`", manifest_path.display())
                 })?;
                 let has_serde = table_has_feature(&table, "serde");
+                let has_schemars = table_has_feature(&table, "schemars");
                 let has_routing = table_has_feature(&table, "routing");
-                packages.push(VerusPackage { name, has_serde, has_routing });
+                packages.push(VerusPackage { name, has_serde, has_schemars, has_routing });
             }
         }
     }
@@ -248,21 +276,8 @@ pub(crate) fn run_verus(repo_root: &Path) -> Result<(), String> {
     };
 
     for pkg in packages {
-        run_verus_for_features(repo_root, &program, &envs, &pkg.name, "verus")?;
-        if pkg.has_serde {
-            run_verus_for_features(repo_root, &program, &envs, &pkg.name, "verus,serde")?;
-        }
-        if pkg.has_routing {
-            run_verus_for_features(repo_root, &program, &envs, &pkg.name, "verus,routing")?;
-            if pkg.has_serde {
-                run_verus_for_features(
-                    repo_root,
-                    &program,
-                    &envs,
-                    &pkg.name,
-                    "verus,serde,routing",
-                )?;
-            }
+        for features in plan_verus_feature_sets(&pkg) {
+            run_verus_for_features(repo_root, &program, &envs, &pkg.name, features)?;
         }
     }
     if xtask_verus_enabled {

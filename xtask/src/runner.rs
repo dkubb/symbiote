@@ -253,19 +253,47 @@ pub(crate) fn run_fmt_check(repo_root: &Path) -> Result<(), String> {
     )
 }
 
+pub(crate) fn plan_lint_invocations(unified_features: &[String]) -> Vec<Vec<String>> {
+    let mut commands = vec![vec![
+        "clippy".to_owned(),
+        "--workspace".to_owned(),
+        "--all-targets".to_owned(),
+        "--".to_owned(),
+        "-D".to_owned(),
+        "warnings".to_owned(),
+    ]];
+    if !unified_features.is_empty() {
+        let joined = unified_features.join(",");
+        commands.push(vec![
+            "clippy".to_owned(),
+            "--workspace".to_owned(),
+            "--all-targets".to_owned(),
+            "--features".to_owned(),
+            joined,
+            "--".to_owned(),
+            "-D".to_owned(),
+            "warnings".to_owned(),
+        ]);
+    }
+    commands.push(vec![
+        "clippy".to_owned(),
+        "--manifest-path".to_owned(),
+        "xtask/Cargo.toml".to_owned(),
+        "--all-targets".to_owned(),
+        "--".to_owned(),
+        "-D".to_owned(),
+        "warnings".to_owned(),
+    ]);
+    commands
+}
+
 pub(crate) fn run_lint(repo_root: &Path) -> Result<(), String> {
-    run_status(
-        repo_root,
-        "cargo",
-        &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
-        &[],
-    )?;
-    run_status(
-        repo_root,
-        "cargo",
-        &["clippy", "--manifest-path", "xtask/Cargo.toml", "--all-targets", "--", "-D", "warnings"],
-        &[],
-    )
+    let unified_features = discover_unified_check_features(repo_root)?;
+    for args in plan_lint_invocations(&unified_features) {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_status(repo_root, "cargo", &arg_refs, &[])?;
+    }
+    Ok(())
 }
 
 fn has_library_crates(repo_root: &Path) -> bool {

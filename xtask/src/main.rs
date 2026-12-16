@@ -31,8 +31,8 @@ use runner::{
     ISOLATED_LIB_CHECK_FEATURES, UNIFIED_CHECK_FEATURES, collect_isolated_manifest_features,
     collect_manifest_feature_flags, discover_isolated_lib_feature_checks,
     discover_isolated_schemars_test_packages, discover_unified_check_features,
-    has_manifest_feature, parse_package_name, plan_test_invocations, rti_env_vars_with,
-    run_deny_with,
+    has_manifest_feature, parse_package_name, plan_lint_invocations, plan_test_invocations,
+    rti_env_vars_with, run_deny_with,
 };
 #[cfg(test)]
 use verus_runner::{VerusPackage, discover_verus_packages, discover_xtask_verus_enabled};
