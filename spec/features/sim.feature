@@ -207,3 +207,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then FullContainment stops every setsid escapee with Contained witnesses
       And ProcessGroupOnly reports EscapeDetected or UnverifiedProcessGroupOnly
       And every Session completes with canonical Context and replay confluence
+
+  Rule: Child environment isolation DST oracle verifies forwarding boundaries and provider isolation
+
+    @SIM-22 @DST
+    Scenario: Seeded child environment chaos verifies ChildEnvPolicy decisions, bounds, worker hand-off, and real child environments
+      Given seeded environment variable names across baseline, operational profile, secret-shaped, near-miss, and invalid classes
+      When the child environment isolation oracle validates generated ChildEnvPolicy configurations, JSON round trips, provider defaults, worker policy hand-offs, and child process environments against an independent specification model
+      Then every secret-shaped variable reaches a child only when declared in explicit opt-in secrets
+      And sibling providers stay isolated for both secret-shaped and custom declared secret names while codex isolates CODEX_HOME from agy
+      And collection bounds fail closed during construction and streaming JSON deserialization while real child environments match the model with zero secret leaks

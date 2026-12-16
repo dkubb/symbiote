@@ -1139,3 +1139,45 @@ fn sim_21_setsid_containment_chaos_verifies_full_and_process_group_only_boundari
         }
     }
 }
+
+/// Bound to `spec/features/sim.feature` (`@SIM-22`).
+#[cfg(feature = "adapters")]
+#[test]
+fn sim_22_child_env_isolation_chaos_verifies_policy_and_real_child_env() {
+    use std::collections::BTreeMap;
+
+    use symbiote_sim::{run_env_policy_chaos, verify_child_env_with_runner};
+
+    let mut total_policies = 0usize;
+    let mut total_decisions = 0usize;
+    let mut total_handoffs = 0usize;
+    for seed in 1u64..=8 {
+        let rep = run_env_policy_chaos(seed);
+        assert!(rep.is_ok(), "env-policy chaos seed {seed} failed: {rep:?}");
+        if let Ok(r) = rep {
+            assert_eq!(r.seed, SimSeed(seed));
+            assert_eq!(r.policies_verified + r.over_bound_refusals, 8);
+            assert_eq!(r.sibling_isolation_checks, 2);
+            total_policies += r.policies_verified;
+            total_decisions += r.decisions_checked;
+            total_handoffs += r.worker_handoffs_verified;
+        }
+    }
+    assert!(total_policies > 0);
+    assert!(total_decisions > 0);
+    assert!(total_handoffs > 0);
+
+    #[cfg(unix)]
+    {
+        use symbiote_adapter_cli::StdProcessRunner;
+
+        let parent_env: BTreeMap<String, String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
+            .collect();
+        let mut runner = StdProcessRunner::new();
+        for seed in 1u64..=4 {
+            let real_rep = verify_child_env_with_runner(seed, &mut runner, &parent_env);
+            assert!(real_rep.is_ok(), "real child env seed {seed} failed: {real_rep:?}");
+        }
+    }
+}

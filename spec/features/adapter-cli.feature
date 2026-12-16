@@ -148,14 +148,14 @@ Feature: Local CLI provider adapter for agy and codex
       And codex workers embed the OpenAI-strict schema matching --output-schema
       And the OpenAI-strict schema requires a nullable "guard" property on input ports unlike the standard schema
 
-    @ACLI-16
+    @ACLI-16 @DST
     Scenario: Default process runner strips secrets and keeps baseline
       Given a parent environment with secret keys and proxy variables
       When the standard process runner executes a child with default ChildEnvPolicy
       Then the child receives only minimal non-secret baseline variables
       And the child does not receive proxy, CA, or secret variables
 
-    @ACLI-17
+    @ACLI-17 @DST
     Scenario: Operational ChildEnvPolicy forwards proxy and CA safely
       Given a parent environment with proxy URLs, CA paths, and secrets
       When the standard process runner runs a child with proxy and CA profiles
@@ -163,7 +163,7 @@ Feature: Local CLI provider adapter for agy and codex
       And the child does not receive undeclared secret variables
       And no forwarded value appears in debug formatting, display formatting, or errors
 
-    @ACLI-18
+    @ACLI-18 @DST
     Scenario: Declared provider secrets stay isolated across providers
       Given a shared standard process runner with proxy, CA, and provider secrets
       When codex declares OPENAI_API_KEY and agy declares zero secrets

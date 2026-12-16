@@ -13,6 +13,8 @@ mod boundary_chaos;
 #[cfg(feature = "adapters")]
 mod concurrent_adapter_chaos;
 mod deep_hierarchy;
+#[cfg(feature = "adapters")]
+mod env_policy_chaos;
 mod fault;
 #[cfg(feature = "file-store")]
 mod file_store_chaos;
@@ -71,6 +73,10 @@ pub use crate::deep_hierarchy::{
     CAP_L2_RIGHT, CAP_L2_SPLICE_CHECK, CAP_L2_START, DEEP_CHILD_SPLICE_PATTERN,
     DeepHierarchyScenario, EXPECTED_DEEP_HIERARCHY_CONTEXT, TAG_DEEP_BRANCH_A, TAG_DEEP_BRANCH_B,
     run_deep_hierarchy_scenario,
+};
+#[cfg(feature = "adapters")]
+pub use crate::env_policy_chaos::{
+    EnvPolicyChaosReport, RealChildEnvReport, run_env_policy_chaos, verify_child_env_with_runner,
 };
 pub use crate::fault::{FaultProfile, Percent, PercentError};
 #[cfg(any(test, feature = "proptest"))]
