@@ -1791,7 +1791,6 @@ fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, Transpo
 }
 
 verin::verus! {
-    const CURL_PROCESS_TIMEOUT_GRACE_MS: u64 = 5_000;
     const CURL_MAX_CLI_TIMEOUT_SECS: u16 = 3_600;
     const CURL_MAX_CLI_TIMEOUT_MS: u64 = 3_600_000;
 
@@ -1799,12 +1798,6 @@ verin::verus! {
         ensures
             CURL_MAX_CLI_TIMEOUT_MS == (CURL_MAX_CLI_TIMEOUT_SECS as u64) * 1_000,
     {
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum CurlBudgetMode {
-        WithGrace,
-        ExactBudget,
     }
 }
 
@@ -1893,32 +1886,24 @@ verin::verus! {
     fn curl_process_limit_with_fallback(
         remaining_request_ms: u64,
         runner_cap: Option<CliTimeoutSecs>,
-        budget_mode: CurlBudgetMode,
         max_cli_timeout: CliTimeoutSecs,
     ) -> (out: (CliTimeoutSecs, u64))
         ensures
             1 <= out.0@ && out.0@ <= CURL_MAX_CLI_TIMEOUT_SECS,
+            out.1 <= remaining_request_ms,
             out.1 <= (CURL_MAX_CLI_TIMEOUT_SECS as u64) * 1_000,
             match runner_cap {
                 Some(cap) => out.0@ <= cap@ && out.1 <= cap@ * 1_000,
                 None => true,
             },
     {
-        let grace_ms: u64 = match budget_mode {
-            CurlBudgetMode::ExactBudget => 0,
-            CurlBudgetMode::WithGrace => CURL_PROCESS_TIMEOUT_GRACE_MS,
-        };
         let max_cli_ms: u64 = CURL_MAX_CLI_TIMEOUT_MS;
         let cap_ms = match runner_cap {
             Some(cap) => cap.as_millis(),
             None => max_cli_ms,
         };
-        let with_grace = if remaining_request_ms <= cap_ms && grace_ms <= cap_ms - remaining_request_ms {
-            remaining_request_ms + grace_ms
-        } else {
-            cap_ms
-        };
-        let process_budget_ms = with_grace;
+        let process_budget_ms =
+            if remaining_request_ms <= cap_ms { remaining_request_ms } else { cap_ms };
         let ceil_secs = ((process_budget_ms + 999) / 1_000) as u16;
         let secs = if ceil_secs < 1 { 1u16 } else { ceil_secs };
         let derived = cli_timeout_from_u16(secs).unwrap_or(max_cli_timeout);
@@ -1934,19 +1919,58 @@ verin::verus! {
         };
         (process_timeout, process_budget_ms)
     }
+
+    proof fn lemma_curl_process_limit_never_exceeds_request_budget(
+        remaining_request_ms: u64,
+        cap_ms: u64,
+    )
+        requires
+            cap_ms <= CURL_MAX_CLI_TIMEOUT_MS,
+        ensures
+            (if remaining_request_ms <= cap_ms { remaining_request_ms } else { cap_ms })
+                <= remaining_request_ms,
+            (if remaining_request_ms <= cap_ms { remaining_request_ms } else { cap_ms })
+                <= cap_ms,
+    {
+    }
+
+    proof fn lemma_curl_process_limit_ceil_secs_bounds(process_budget_ms: u64)
+        requires
+            process_budget_ms <= CURL_MAX_CLI_TIMEOUT_MS,
+        ensures
+            ((process_budget_ms + 999) / 1_000) <= CURL_MAX_CLI_TIMEOUT_SECS as u64,
+            process_budget_ms <= ((process_budget_ms + 999) / 1_000) * 1_000,
+    {
+    }
+
+    proof fn lemma_curl_process_limit_cap_clamps_ceil_secs(
+        process_budget_ms: u64,
+        cap_secs: u16,
+    )
+        requires
+            1 <= cap_secs <= CURL_MAX_CLI_TIMEOUT_SECS,
+            process_budget_ms <= (cap_secs as u64) * 1_000,
+        ensures
+            ((process_budget_ms + 999) / 1_000) <= cap_secs as u64,
+    {
+    }
+
+    proof fn lemma_curl_process_limit_positive_remaining_never_rounds_to_zero(
+        process_budget_ms: u64,
+    )
+        requires
+            1 <= process_budget_ms <= CURL_MAX_CLI_TIMEOUT_MS,
+        ensures
+            1 <= ((process_budget_ms + 999) / 1_000),
+    {
+    }
 }
 
 fn curl_process_limit(
     remaining_request_ms: u64,
     runner_cap: Option<CliTimeoutSecs>,
-    budget_mode: CurlBudgetMode,
 ) -> (CliTimeoutSecs, u64) {
-    curl_process_limit_with_fallback(
-        remaining_request_ms,
-        runner_cap,
-        budget_mode,
-        CliTimeoutSecs::MAX,
-    )
+    curl_process_limit_with_fallback(remaining_request_ms, runner_cap, CliTimeoutSecs::MAX)
 }
 
 fn prepare_curl_dispatch_with_anchor(
@@ -1974,24 +1998,48 @@ fn prepare_curl_dispatch_with_anchor(
         stdin,
         format_curl_max_time(remaining_request_ms),
     );
-    let budget_mode =
-        if budget_ms.is_some() { CurlBudgetMode::ExactBudget } else { CurlBudgetMode::WithGrace };
-    let (timeout, process_budget_ms) =
-        curl_process_limit(remaining_request_ms, runner_cap, budget_mode);
+    let (timeout, process_budget_ms) = curl_process_limit(remaining_request_ms, runner_cap);
     Ok((spec, timeout, process_budget_ms))
 }
 
-fn prepare_curl_dispatch(
-    program: &ProgramName,
-    request: &HttpRequest,
-    runner_cap: Option<CliTimeoutSecs>,
-    budget_ms: Option<u64>,
-) -> Result<(CommandSpec, CliTimeoutSecs, u64), TransportError> {
-    let anchor = SharedHttpBudgetAnchor::Instant(std::time::Instant::now());
-    prepare_curl_dispatch_with_anchor(program, request, runner_cap, budget_ms, &anchor, &mut || {})
-}
-
 impl<R: ProcessRunner> CurlHttpTransport<R> {
+    fn post_json_with_stop_handle_and_anchor(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        cancelled: Option<&AtomicBool>,
+        anchor: &SharedHttpBudgetAnchor,
+    ) -> Result<Option<HttpResponse>, TransportFailure> {
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        let runner_cap = self.runner.max_timeout();
+        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch_with_anchor(
+            &self.program,
+            request,
+            runner_cap,
+            budget_ms,
+            anchor,
+            &mut || {},
+        )
+        .map_err(TransportFailure::from_error)?;
+        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
+        let Some(output) = self
+            .runner
+            .run_with_env_policy(
+                &spec,
+                &env_policy,
+                Some(timeout),
+                Some(process_budget_ms),
+                cancelled,
+            )
+            .map_err(map_process_failure)?
+        else {
+            return Ok(None);
+        };
+        interpret_curl_output(&output).map(Some).map_err(TransportFailure::from_error)
+    }
+
     fn run_sync_with_proxy_env(
         &mut self,
         request: &HttpRequest,
@@ -2065,27 +2113,8 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         budget_ms: Option<u64>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Option<HttpResponse>, TransportFailure> {
-        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
-            return Ok(None);
-        }
-        let (spec, timeout, process_budget_ms) =
-            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), budget_ms)
-                .map_err(TransportFailure::from_error)?;
-        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
-        let Some(output) = self
-            .runner
-            .run_with_env_policy(
-                &spec,
-                &env_policy,
-                Some(timeout),
-                Some(process_budget_ms),
-                cancelled,
-            )
-            .map_err(map_process_failure)?
-        else {
-            return Ok(None);
-        };
-        interpret_curl_output(&output).map(Some).map_err(TransportFailure::from_error)
+        let anchor = SharedHttpBudgetAnchor::Instant(std::time::Instant::now());
+        self.post_json_with_stop_handle_and_anchor(request, budget_ms, cancelled, &anchor)
     }
 }
 
@@ -2126,6 +2155,32 @@ impl<H: SpawnedProcess> SpawnedHttpRequest for CurlSpawnedRequest<H> {
     }
 }
 
+impl<S: ProcessSpawner> CurlHttpTransport<S> {
+    fn spawn_post_json_with_stop_handle_and_anchor(
+        &mut self,
+        request: &HttpRequest,
+        budget_ms: Option<u64>,
+        anchor: &SharedHttpBudgetAnchor,
+    ) -> Result<CurlSpawnedRequest<S::Handle>, TransportFailure> {
+        let runner_cap = self.runner.max_timeout();
+        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch_with_anchor(
+            &self.program,
+            request,
+            runner_cap,
+            budget_ms,
+            anchor,
+            &mut || {},
+        )
+        .map_err(TransportFailure::from_error)?;
+        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
+        let handle = self
+            .runner
+            .spawn_with_env_policy(&spec, &env_policy, Some(timeout), Some(process_budget_ms))
+            .map_err(map_process_failure)?;
+        Ok(CurlSpawnedRequest { handle })
+    }
+}
+
 impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
     type Handle = CurlSpawnedRequest<S::Handle>;
 
@@ -2152,15 +2207,8 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         request: &HttpRequest,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, TransportFailure> {
-        let (spec, timeout, process_budget_ms) =
-            prepare_curl_dispatch(&self.program, request, self.runner.max_timeout(), budget_ms)
-                .map_err(TransportFailure::from_error)?;
-        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
-        let handle = self
-            .runner
-            .spawn_with_env_policy(&spec, &env_policy, Some(timeout), Some(process_budget_ms))
-            .map_err(map_process_failure)?;
-        Ok(CurlSpawnedRequest { handle })
+        let anchor = SharedHttpBudgetAnchor::Instant(std::time::Instant::now());
+        self.spawn_post_json_with_stop_handle_and_anchor(request, budget_ms, &anchor)
     }
 }
 

@@ -12,7 +12,7 @@ use symbiote_adapter_cli::{
 };
 
 use super::{
-    CurlBudgetMode, CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName,
+    CurlHttpTransport, FakeHttpTransport, HttpBody, HttpHeader, HttpHeaderName,
     HttpHeaderPlainValue, HttpHeaderValue, HttpHeaders, HttpRequest, HttpResponse,
     HttpResponseBody, HttpStatusCode, HttpTransport, HttpTransportSpawner, MAX_HTTP_HEADERS,
     MAX_HTTP_RESPONSE_BODY_BYTES, SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
@@ -1975,17 +1975,21 @@ mod threaded_http_transport_spawner {
         let cap = symbiote_adapter_cli::CliTimeoutSecs::const_new::<4>();
         let cap30 = symbiote_adapter_cli::CliTimeoutSecs::const_new::<30>();
         let checked = sample_request(Vec::new(), r#"{"req":"curl-cap"}"#).map(|req| {
-            // Request expiry is separate from process cleanup grace.
+            // Process budget never inflates past remaining request expiry.
             assert_eq!(super::super::curl_request_budget_ms(&req, Some(cap), None), 4_000);
             assert_eq!(super::super::curl_request_budget_ms(&req, Some(cap), Some(10_000)), 4_000);
             assert_eq!(super::super::curl_request_budget_ms(&req, Some(cap), Some(750)), 750);
             assert_eq!(
-                super::super::curl_process_limit(750, Some(cap), CurlBudgetMode::ExactBudget),
+                super::super::curl_process_limit(750, Some(cap)),
                 (symbiote_adapter_cli::CliTimeoutSecs::const_new::<1>(), 750)
             );
             assert_eq!(
-                super::super::curl_process_limit(700, Some(cap30), CurlBudgetMode::WithGrace),
-                (symbiote_adapter_cli::CliTimeoutSecs::const_new::<6>(), 5_700)
+                super::super::curl_process_limit(700, Some(cap30)),
+                (symbiote_adapter_cli::CliTimeoutSecs::const_new::<1>(), 700)
+            );
+            assert_eq!(
+                super::super::curl_process_limit(5_000, Some(cap)),
+                (symbiote_adapter_cli::CliTimeoutSecs::const_new::<4>(), 4_000)
             );
 
             // Deterministic setup-delay tests using ManualClock:
@@ -2009,7 +2013,7 @@ mod threaded_http_transport_spawner {
             );
             assert!(matches!(expired_res, Err(TransportError::TimedOut(_))));
 
-            // 2) 1s request + 30s ceiling + 300ms setup -> --max-time 0.700, process budget 5_700ms.
+            // 2) 1s request + 30s ceiling + 300ms setup -> --max-time 0.700, exact 700ms budget.
             let clk2 = Arc::new(symbiote_runtime::ManualClock::new());
             let anchor2 = super::super::SharedHttpBudgetAnchor::Manual {
                 clock: Arc::clone(&clk2),
@@ -2028,8 +2032,8 @@ mod threaded_http_transport_spawner {
             assert!(partial_res.is_ok());
             if let Ok((spec, timeout, process_budget_ms)) = partial_res {
                 assert!(spec.args.contains(&"0.700".to_owned()));
-                assert_eq!(timeout, symbiote_adapter_cli::CliTimeoutSecs::const_new::<6>());
-                assert_eq!(process_budget_ms, 5_700);
+                assert_eq!(timeout, symbiote_adapter_cli::CliTimeoutSecs::const_new::<1>());
+                assert_eq!(process_budget_ms, 700);
             }
 
             // 3) Explicit budget exhausted during setup -> rejected BEFORE delegating to runner!
@@ -2077,6 +2081,197 @@ mod threaded_http_transport_spawner {
             ));
         });
         assert_eq!(checked, Some(()));
+    }
+
+    struct SlowMaxTimeoutRunner {
+        clock: Arc<symbiote_runtime::ManualClock>,
+        delay_ms: u64,
+        ceiling: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+        calls: usize,
+        last_budget_ms: Option<u64>,
+        last_args: Vec<String>,
+    }
+
+    impl symbiote_adapter_cli::ProcessRunner for SlowMaxTimeoutRunner {
+        fn max_timeout(&self) -> Option<symbiote_adapter_cli::CliTimeoutSecs> {
+            let _ = self.clock.advance_millis(self.delay_ms);
+            self.ceiling
+        }
+
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.calls += 1;
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "{\"ok\":true}\n200", ""))
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            _env_policy: &symbiote_adapter_cli::ChildEnvPolicy,
+            _timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, symbiote_adapter_cli::ProcessFailure> {
+            self.calls += 1;
+            self.last_budget_ms = budget_ms;
+            self.last_args = spec.args.iter().cloned().collect();
+            Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, "{\"ok\":true}\n200", "")))
+        }
+    }
+
+    impl ProcessSpawner for SlowMaxTimeoutRunner {
+        type Handle = CurlCeilingSpyHandle;
+
+        fn max_timeout(&self) -> Option<symbiote_adapter_cli::CliTimeoutSecs> {
+            let _ = self.clock.advance_millis(self.delay_ms);
+            self.ceiling
+        }
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            self.calls += 1;
+            Ok(CurlCeilingSpyHandle)
+        }
+
+        fn spawn_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            _env_policy: &symbiote_adapter_cli::ChildEnvPolicy,
+            _timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+            self.calls += 1;
+            self.last_budget_ms = budget_ms;
+            self.last_args = spec.args.iter().cloned().collect();
+            Ok(CurlCeilingSpyHandle)
+        }
+    }
+
+    #[test]
+    fn curl_transport_anchors_budget_before_max_timeout_in_sync_and_spawn() {
+        let cap30 = symbiote_adapter_cli::CliTimeoutSecs::const_new::<30>();
+        let checked =
+            sample_request(Vec::new(), r#"{"req":"anchor-before-cap"}"#).map(|mut req| {
+                req.timeout_secs = TimeoutSecs::const_new::<1>();
+
+                // Sync: 350ms spent inside max_timeout() deducts to 650ms before launch.
+                let clk_partial = Arc::new(symbiote_runtime::ManualClock::new());
+                let anchor_partial = super::super::SharedHttpBudgetAnchor::Manual {
+                    clock: Arc::clone(&clk_partial),
+                    started_at: symbiote_runtime::ClockPort::now(clk_partial.as_ref()),
+                };
+                let mut sync_curl = CurlHttpTransport::new(SlowMaxTimeoutRunner {
+                    clock: Arc::clone(&clk_partial),
+                    delay_ms: 350,
+                    ceiling: Some(cap30),
+                    calls: 0,
+                    last_budget_ms: None,
+                    last_args: Vec::new(),
+                });
+                assert!(
+                    sync_curl
+                        .post_json_with_stop_handle_and_anchor(&req, None, None, &anchor_partial)
+                        .is_ok()
+                );
+                assert_eq!(sync_curl.runner().calls, 1);
+                assert_eq!(sync_curl.runner().last_budget_ms, Some(650));
+                assert!(sync_curl.runner().last_args.contains(&"0.650".to_owned()));
+
+                // Sync: 1_100ms spent inside max_timeout() rejects BEFORE launching runner.
+                let clk_expired = Arc::new(symbiote_runtime::ManualClock::new());
+                let anchor_expired = super::super::SharedHttpBudgetAnchor::Manual {
+                    clock: Arc::clone(&clk_expired),
+                    started_at: symbiote_runtime::ClockPort::now(clk_expired.as_ref()),
+                };
+                let mut sync_expired = CurlHttpTransport::new(SlowMaxTimeoutRunner {
+                    clock: Arc::clone(&clk_expired),
+                    delay_ms: 1_100,
+                    ceiling: Some(cap30),
+                    calls: 0,
+                    last_budget_ms: None,
+                    last_args: Vec::new(),
+                });
+                assert!(matches!(
+                    sync_expired.post_json_with_stop_handle_and_anchor(
+                        &req,
+                        None,
+                        None,
+                        &anchor_expired
+                    ),
+                    Err(super::super::TransportFailure::Terminal(TransportError::TimedOut(_)))
+                ));
+                assert_eq!(sync_expired.runner().calls, 0);
+
+                // Spawn: 1_000ms spent inside max_timeout() rejects BEFORE spawning runner.
+                let clk_spawn = Arc::new(symbiote_runtime::ManualClock::new());
+                let anchor_spawn = super::super::SharedHttpBudgetAnchor::Manual {
+                    clock: Arc::clone(&clk_spawn),
+                    started_at: symbiote_runtime::ClockPort::now(clk_spawn.as_ref()),
+                };
+                let mut spawn_expired = CurlHttpTransport::new(SlowMaxTimeoutRunner {
+                    clock: Arc::clone(&clk_spawn),
+                    delay_ms: 1_000,
+                    ceiling: Some(cap30),
+                    calls: 0,
+                    last_budget_ms: None,
+                    last_args: Vec::new(),
+                });
+                assert!(matches!(
+                    spawn_expired.spawn_post_json_with_stop_handle_and_anchor(
+                        &req,
+                        None,
+                        &anchor_spawn
+                    ),
+                    Err(super::super::TransportFailure::Terminal(TransportError::TimedOut(_)))
+                ));
+                assert_eq!(spawn_expired.runner().calls, 0);
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn curl_transport_preserves_request_expiry_through_shared_process_runner_queueing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        struct CountingRunner {
+            ceiling: symbiote_adapter_cli::CliTimeoutSecs,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl symbiote_adapter_cli::ProcessRunner for CountingRunner {
+            fn max_timeout(&self) -> Option<symbiote_adapter_cli::CliTimeoutSecs> {
+                Some(self.ceiling)
+            }
+
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "{\"ok\":true}\n200", ""))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shared = symbiote_adapter_cli::SharedProcessRunner::new(CountingRunner {
+            ceiling: symbiote_adapter_cli::CliTimeoutSecs::const_new::<30>(),
+            calls: Arc::clone(&calls),
+        });
+        let holder = shared.clone();
+        let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
+        let blocker = thread::spawn(move || {
+            drop(holder.inspect(|_| {
+                let _ = locked_tx.send(());
+                thread::sleep(Duration::from_millis(1_100));
+            }));
+        });
+
+        let checked = sample_request(Vec::new(), r#"{"req":"queue-expiry"}"#).map(|mut req| {
+            req.timeout_secs = TimeoutSecs::const_new::<1>();
+            assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+            let mut curl = CurlHttpTransport::new(shared);
+            let res = curl.post_json(&req);
+            assert!(matches!(res, Err(TransportError::TimedOut(_))));
+            assert_eq!(calls.load(Ordering::Acquire), 0);
+        });
+        assert_eq!(checked, Some(()));
+        assert!(blocker.join().is_ok());
     }
 
     fn real_confirmed_stop_status() -> symbiote_adapter_cli::ProcessStopStatus {
