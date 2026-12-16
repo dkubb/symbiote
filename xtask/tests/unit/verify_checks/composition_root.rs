@@ -1196,3 +1196,88 @@ fn composition_root_isolation_forbids_default_impls_on_concrete_real_world_ports
 
     Ok(())
 }
+
+#[test]
+fn internal_concrete_port_catalog_includes_private_aliases_and_conditional_reexports()
+-> Result<(), String> {
+    let dir = setup_composition_root_fixture("internal-private-aliases")?;
+    let concrete = [
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-cli",
+            type_name: "StdProcessRunner",
+            defining_file: "crates/demo-cli/src/runner.rs",
+            implemented_ports: &[],
+        },
+        super::ConcreteRealWorldPort {
+            crate_name: "demo-rt",
+            type_name: "SystemClock",
+            defining_file: "crates/demo-rt/src/clock.rs",
+            implemented_ports: &[],
+        },
+    ];
+    let allowlist = [super::CompositionRootAllowance {
+        rel_file: "apps/demo-app/src/lib.rs",
+        allowed_ports: &["StdProcessRunner", "SystemClock"],
+    }];
+
+    for (label, lib_src, helper_src) in [
+        (
+            "private use alias accessed via crate::",
+            "pub mod clock;\nmod helper;\npub use clock::SystemClock;\nuse clock::SystemClock as InternalClock;\n",
+            "pub fn bad() { let _ = crate::InternalClock::new(); }\n",
+        ),
+        (
+            "private module alias accessed via crate::",
+            "pub mod clock;\nmod helper;\npub use clock::SystemClock;\nuse clock as internal_mod;\n",
+            "pub fn bad() { let _ = crate::internal_mod::SystemClock::new(); }\n",
+        ),
+        (
+            "private type alias accessed via crate::",
+            "pub mod clock;\nmod helper;\npub use clock::SystemClock;\ntype InternalType = clock::SystemClock;\n",
+            "pub fn bad() { let _ = crate::InternalType::new(); }\n",
+        ),
+        (
+            "private glob use accessed via crate::",
+            "pub mod clock;\nmod helper;\npub use clock::SystemClock as Reexported;\nuse clock::*;\n",
+            "pub fn bad() { let _ = crate::SystemClock::new(); }\n",
+        ),
+    ] {
+        dir.write("crates/demo-rt/src/lib.rs", lib_src)?;
+        dir.write("crates/demo-rt/src/helper.rs", helper_src)?;
+        let err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+            .err()
+            .ok_or_else(|| format!("expected `{label}` to fail composition isolation"))?;
+        assert!(
+            err.contains("crates/demo-rt/src/helper.rs") && err.contains("demo-rt::SystemClock"),
+            "case `{label}` got unexpected error: {err}"
+        );
+    }
+
+    // Conditional `pub use` in `demo-rt` respects cfg compatibility in `demo-core`.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub mod clock;\n#[cfg(feature = \"x\")]\npub use clock::SystemClock;\n",
+    )?;
+    dir.write(
+        "crates/demo-core/src/lib.rs",
+        "#[cfg(not(feature = \"x\"))]\npub fn ok() { let _ = demo_rt::SystemClock::new(); }\n",
+    )?;
+    assert_eq!(
+        super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist),
+        Ok(())
+    );
+    dir.write(
+        "crates/demo-core/src/lib.rs",
+        "#[cfg(feature = \"x\")]\npub fn bad() { let _ = demo_rt::SystemClock::new(); }\n",
+    )?;
+    let cond_err = super::check_composition_root_isolation_with(&dir.path, &concrete, &allowlist)
+        .err()
+        .ok_or_else(|| "expected matching cfg conditional pub use to fail".to_owned())?;
+    assert!(
+        cond_err.contains("crates/demo-core/src/lib.rs")
+            && cond_err.contains("demo-rt::SystemClock"),
+        "unexpected error: {cond_err}"
+    );
+
+    Ok(())
+}

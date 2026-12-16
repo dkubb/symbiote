@@ -10,6 +10,7 @@ use crate::verify_checks::cfg_resolver::{
     resolve_include_macro_file_strict, resolve_inline_mod_dirs, resolve_out_of_line_mod_files_all,
 };
 use crate::verify_checks::import_resolver::CrateExportGraph;
+use crate::verify_checks::port_parity::{CfgPathCatalog, insert_cfg_path_entry};
 use crate::verify_checks::syn_helpers::{
     SynUseBinding, collect_item_use_bindings, item_attrs, module_search_dirs_for_known_root,
     unraw_ident,
@@ -137,9 +138,11 @@ impl ConcretePortInfo {
 
 pub(super) struct ConcretePortCatalog {
     pub(super) port_by_key: BTreeMap<(String, String), ConcretePortInfo>,
-    pub(super) public_paths: BTreeMap<Vec<String>, (String, String)>,
-    pub(super) internal_paths: BTreeMap<Vec<String>, (String, String)>,
+    pub(super) public_paths: CfgPathCatalog,
+    pub(super) internal_paths: CfgPathCatalog,
 }
+
+type FoundConcreteTargets = BTreeMap<(String, String), BTreeMap<Vec<String>, CfgExpr>>;
 
 #[expect(
     clippy::too_many_arguments,
@@ -155,7 +158,7 @@ fn collect_concrete_port_exports_in_file(
     wanted_defs: &BTreeSet<(String, String)>,
     active_stack: &mut BTreeSet<PathBuf>,
     reexports: &mut CrateExportGraph,
-    found_targets: &mut BTreeMap<(String, String), Vec<Vec<String>>>,
+    found_targets: &mut FoundConcreteTargets,
 ) -> Result<(), String> {
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     if !active_stack.insert(canonical.clone()) {
@@ -212,7 +215,7 @@ fn collect_concrete_port_exports_in_items(
     wanted_defs: &BTreeSet<(String, String)>,
     active_stack: &mut BTreeSet<PathBuf>,
     reexports: &mut CrateExportGraph,
-    found_targets: &mut BTreeMap<(String, String), Vec<Vec<String>>>,
+    found_targets: &mut FoundConcreteTargets,
 ) -> Result<(), String> {
     reexports.record_from_module_items(mod_path, items, inherited_cfg);
     for item in items {
@@ -227,10 +230,12 @@ fn collect_concrete_port_exports_in_items(
                 if wanted_defs.contains(&key) {
                     let mut target = mod_path.to_vec();
                     target.push(name);
-                    let list = found_targets.entry(key).or_default();
-                    if !list.contains(&target) {
-                        list.push(target);
-                    }
+                    found_targets
+                        .entry(key)
+                        .or_default()
+                        .entry(target)
+                        .and_modify(|prev| *prev = CfgExpr::or(prev.clone(), item_cfg.clone()))
+                        .or_insert_with(|| item_cfg.clone());
                 }
             }
             syn::Item::Mod(item_mod) => {
@@ -317,8 +322,8 @@ pub(super) fn build_concrete_port_catalog(
     port_by_key: BTreeMap<(String, String), ConcretePortInfo>,
     ports_by_crate_name: &BTreeMap<&str, Vec<ConcreteRealWorldPort>>,
 ) -> Result<ConcretePortCatalog, String> {
-    let mut public_paths: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
-    let mut internal_paths: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
+    let mut public_paths = CfgPathCatalog::new();
+    let mut internal_paths = CfgPathCatalog::new();
     for (pkg_name, pkg_dir) in all_packages {
         let Some(owned_ports) = ports_by_crate_name.get(pkg_name.as_str()) else {
             continue;
@@ -329,7 +334,7 @@ pub(super) fn build_concrete_port_catalog(
             .map(|p| (p.defining_file.to_owned(), p.type_name.to_owned()))
             .collect();
         let mut reexports = CrateExportGraph::default();
-        let mut found_targets: BTreeMap<(String, String), Vec<Vec<String>>> = BTreeMap::new();
+        let mut found_targets = FoundConcreteTargets::new();
         let mut active_stack = BTreeSet::new();
         for entry_file in collect_crate_entry_files(pkg_dir)? {
             collect_concrete_port_exports_in_file(
@@ -349,12 +354,18 @@ pub(super) fn build_concrete_port_catalog(
             let key = (crate_ident.clone(), port.type_name.to_owned());
             let def_key = (port.defining_file.to_owned(), port.type_name.to_owned());
             if let Some(rel_targets) = found_targets.get(&def_key) {
-                for rel_target in rel_targets {
-                    for path in reexports.public_export_paths_for(&crate_ident, rel_target)? {
-                        public_paths.insert(path, key.clone());
+                for (rel_target, target_cfg) in rel_targets {
+                    for (path, export_cfg) in
+                        reexports.public_export_paths_for(&crate_ident, rel_target)?
+                    {
+                        let eff = CfgExpr::and(target_cfg.clone(), export_cfg);
+                        insert_cfg_path_entry(&mut public_paths, path, key.clone(), eff);
                     }
-                    for path in reexports.export_paths_for(&crate_ident, rel_target, true)? {
-                        internal_paths.insert(path, key.clone());
+                    for (path, internal_cfg) in
+                        reexports.export_paths_for(&crate_ident, rel_target, true)?
+                    {
+                        let eff = CfgExpr::and(target_cfg.clone(), internal_cfg);
+                        insert_cfg_path_entry(&mut internal_paths, path, key.clone(), eff);
                     }
                 }
             }

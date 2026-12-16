@@ -566,3 +566,77 @@ fn conditional_cfg_attr_macro_use_preserves_predicate_scope() -> Result<(), Stri
 
     Ok(())
 }
+
+#[test]
+fn conditional_pub_use_reexports_retain_cfg_predicates() -> Result<(), String> {
+    let dir = TempDir::new("cond-pub-use-cfg")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    let manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // Conditional `pub use` under `feature = "x"` must NOT credit `cfg(not(feature = "x"))` impl.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "mod inner { pub trait ClockPort {} }\n#[cfg(feature = \"x\")]\npub use inner::ClockPort;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\n#[cfg(not(feature = \"x\"))]\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let contra_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected contradictory cfg on conditional pub use to fail".to_owned())?;
+    assert!(contra_err.contains("demo-rt::ClockPort"), "unexpected error: {contra_err}");
+
+    // Matching `cfg(feature = "x")` credits parity.
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\n#[cfg(feature = \"x\")]\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    // Conditional explicit shadowing only blocks the shadowed branch, preserving the glob branch.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub mod v2 { pub trait ClockPort {} }\n",
+            "pub use v2::*;\n",
+            "#[cfg(feature = \"alt\")]\n",
+            "pub use std::cmp::Eq as ClockPort;\n",
+        ),
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "#[derive(PartialEq)]\nstruct Sim;\n#[cfg(feature = \"alt\")]\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let shadow_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected shadowed alt branch not to credit parity".to_owned())?;
+    assert!(shadow_err.contains("demo-rt::ClockPort"), "unexpected error: {shadow_err}");
+
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\n#[cfg(not(feature = \"alt\"))]\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    assert_eq!(super::check_port_parity_with(&dir.path, &manifest), Ok(()));
+
+    // Private `use` does not leak into public crate exports.
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "mod inner { pub trait ClockPort {} }\nuse inner::ClockPort;\n",
+    )?;
+    dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct Sim;\nimpl demo_rt::ClockPort for Sim {}\n",
+    )?;
+    let priv_err = super::check_port_parity_with(&dir.path, &manifest)
+        .err()
+        .ok_or_else(|| "expected private use not to satisfy external port parity".to_owned())?;
+    assert!(priv_err.contains("demo-rt::ClockPort"), "unexpected error: {priv_err}");
+
+    Ok(())
+}

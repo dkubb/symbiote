@@ -14,15 +14,87 @@ enum ExportBinding {
     Opaque,
 }
 
-#[derive(Debug, Default)]
-struct CrateModuleExportInfo {
-    local_defs: BTreeMap<String, (Vec<String>, bool)>,
-    private_aliases: BTreeMap<String, Vec<String>>,
-    explicit_pub_uses: Vec<(String, Vec<String>, bool)>,
-    glob_pub_uses: Vec<(Vec<String>, bool)>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportEntry {
+    binding: ExportBinding,
+    cfg: CfgExpr,
 }
 
-type ModuleExportMap = BTreeMap<Vec<String>, BTreeMap<String, ExportBinding>>;
+#[derive(Debug, Clone)]
+struct LocalDefEntry {
+    canonical: Vec<String>,
+    is_pub_mod: bool,
+    cfg: CfgExpr,
+}
+
+#[derive(Debug, Clone)]
+struct ExplicitUseEntry {
+    local_name: String,
+    raw_path: Vec<String>,
+    leading_colon: bool,
+    is_pub: bool,
+    cfg: CfgExpr,
+}
+
+#[derive(Debug, Clone)]
+struct GlobUseEntry {
+    raw_path: Vec<String>,
+    leading_colon: bool,
+    is_pub: bool,
+    cfg: CfgExpr,
+}
+
+#[derive(Debug, Default)]
+struct CrateModuleExportInfo {
+    local_defs: BTreeMap<String, Vec<LocalDefEntry>>,
+    private_aliases: BTreeMap<String, Vec<(Vec<String>, CfgExpr)>>,
+    explicit_uses: Vec<ExplicitUseEntry>,
+    glob_uses: Vec<GlobUseEntry>,
+}
+
+type ModuleExportMap = BTreeMap<Vec<String>, BTreeMap<String, Vec<ExportEntry>>>;
+type CfgPathList = Vec<(Vec<String>, CfgExpr)>;
+
+fn merge_export_entry(entries: &mut Vec<ExportEntry>, binding: ExportBinding, cfg: CfgExpr) {
+    if !cfg.is_possibly_satisfiable() {
+        return;
+    }
+    if let Some(existing) = entries.iter_mut().find(|e| e.binding == binding) {
+        existing.cfg = CfgExpr::or(existing.cfg.clone(), cfg);
+        return;
+    }
+    entries.push(ExportEntry { binding, cfg });
+}
+
+fn merge_glob_export_entry(
+    entries: &mut Vec<ExportEntry>,
+    binding: ExportBinding,
+    mut cfg: CfgExpr,
+) {
+    if !cfg.is_possibly_satisfiable() {
+        return;
+    }
+    let mut ambiguous_cfg = CfgExpr::False;
+    for existing in entries.iter_mut() {
+        if existing.binding == binding {
+            continue;
+        }
+        let overlap = CfgExpr::and(existing.cfg.clone(), cfg.clone());
+        if overlap.is_possibly_satisfiable() {
+            let not_overlap = overlap.clone().negate();
+            existing.cfg = CfgExpr::and(existing.cfg.clone(), not_overlap.clone());
+            cfg = CfgExpr::and(cfg, not_overlap);
+            ambiguous_cfg = CfgExpr::or(ambiguous_cfg, overlap);
+        }
+    }
+    entries.retain(|e| e.cfg.is_possibly_satisfiable());
+    merge_export_entry(entries, binding, cfg);
+    merge_export_entry(entries, ExportBinding::Opaque, ambiguous_cfg);
+}
+
+fn covered_export_cfg(entries: &[ExportEntry]) -> CfgExpr {
+    entries.iter().fold(CfgExpr::False, |acc, e| CfgExpr::or(acc, e.cfg.clone()))
+}
 
 #[derive(Debug, Default)]
 pub(super) struct CrateExportGraph {
@@ -38,8 +110,26 @@ impl CrateExportGraph {
     ) {
         let entry = self.modules.entry(mod_path.to_vec()).or_default();
         for item in items {
-            if conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_none() {
+            let Some(item_cfg) = conjoin_attrs_cfg(inherited_cfg, item_attrs(item)) else {
                 continue;
+            };
+            if let syn::Item::Type(item_type) = item
+                && let syn::Type::Path(tp) = item_type.ty.as_ref()
+                && tp.qself.is_none()
+            {
+                let raw_path: Vec<String> =
+                    tp.path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+                if !raw_path.is_empty() {
+                    let is_pub = matches!(item_type.vis, syn::Visibility::Public(_));
+                    entry.explicit_uses.push(ExplicitUseEntry {
+                        local_name: unraw_ident(&item_type.ident),
+                        raw_path,
+                        leading_colon: tp.path.leading_colon.is_some(),
+                        is_pub,
+                        cfg: item_cfg.clone(),
+                    });
+                    continue;
+                }
             }
             let (local_ident, is_pub_mod) = match item {
                 syn::Item::Trait(i) => (Some(&i.ident), false),
@@ -55,75 +145,67 @@ impl CrateExportGraph {
                 let name = unraw_ident(ident);
                 let mut full = mod_path.to_vec();
                 full.push(name.clone());
-                entry
-                    .local_defs
-                    .entry(name)
-                    .and_modify(|(_, prev_pub)| *prev_pub |= is_pub_mod)
-                    .or_insert((full, is_pub_mod));
-            }
-        }
-        for binding in collect_item_use_bindings(
-            items
-                .iter()
-                .filter(|item| conjoin_attrs_cfg(inherited_cfg, item_attrs(item)).is_some()),
-        ) {
-            if binding.path.is_empty() {
-                continue;
-            }
-            if binding.is_exported {
-                if let Some(local) = binding.local_name {
-                    entry.explicit_pub_uses.push((local, binding.path, binding.leading_colon));
+                let slot = entry.local_defs.entry(name).or_default();
+                if let Some(existing) =
+                    slot.iter_mut().find(|d| d.canonical == full && d.is_pub_mod == is_pub_mod)
+                {
+                    existing.cfg = CfgExpr::or(existing.cfg.clone(), item_cfg.clone());
                 } else {
-                    let glob = (binding.path, binding.leading_colon);
-                    if !entry.glob_pub_uses.contains(&glob) {
-                        entry.glob_pub_uses.push(glob);
-                    }
+                    slot.push(LocalDefEntry { canonical: full, is_pub_mod, cfg: item_cfg.clone() });
                 }
-            } else if !binding.leading_colon
-                && let Some(local) = binding.local_name
-            {
-                entry.private_aliases.insert(local, binding.path);
+            }
+            let is_pub_item = match item {
+                syn::Item::Use(u) => matches!(u.vis, syn::Visibility::Public(_)),
+                syn::Item::ExternCrate(e) => matches!(e.vis, syn::Visibility::Public(_)),
+                _ => false,
+            };
+            for binding in collect_item_use_bindings(std::iter::once(item)) {
+                if binding.path.is_empty() {
+                    continue;
+                }
+                if let Some(local) = binding.local_name {
+                    if !is_pub_item && !binding.leading_colon {
+                        let slot = entry.private_aliases.entry(local.clone()).or_default();
+                        if let Some((_, prev_cfg)) =
+                            slot.iter_mut().find(|(p, _)| *p == binding.path)
+                        {
+                            *prev_cfg = CfgExpr::or(prev_cfg.clone(), item_cfg.clone());
+                        } else {
+                            slot.push((binding.path.clone(), item_cfg.clone()));
+                        }
+                    }
+                    entry.explicit_uses.push(ExplicitUseEntry {
+                        local_name: local,
+                        raw_path: binding.path,
+                        leading_colon: binding.leading_colon,
+                        is_pub: is_pub_item,
+                        cfg: item_cfg.clone(),
+                    });
+                } else if let Some(existing) = entry.glob_uses.iter_mut().find(|g| {
+                    g.raw_path == binding.path
+                        && g.leading_colon == binding.leading_colon
+                        && g.is_pub == is_pub_item
+                }) {
+                    existing.cfg = CfgExpr::or(existing.cfg.clone(), item_cfg.clone());
+                } else {
+                    entry.glob_uses.push(GlobUseEntry {
+                        raw_path: binding.path,
+                        leading_colon: binding.leading_colon,
+                        is_pub: is_pub_item,
+                        cfg: item_cfg.clone(),
+                    });
+                }
             }
         }
     }
 
-    fn normalize_use_path(
+    fn normalize_single_path(
         mod_path: &[String],
-        raw: &[String],
-        leading_colon: bool,
+        expanded: &[String],
         mod_info: &CrateModuleExportInfo,
-    ) -> Result<Option<Vec<String>>, String> {
-        const MAX_PRIVATE_ALIAS_STEPS: usize = 8;
-        if leading_colon || raw.is_empty() {
-            return Ok(None);
-        }
-        let mut expanded = raw.to_vec();
-        let mut converged = false;
-        for _ in 0..MAX_PRIVATE_ALIAS_STEPS {
-            let Some(first) = expanded.first() else {
-                return Ok(None);
-            };
-            let Some(rep) = mod_info.private_aliases.get(first) else {
-                converged = true;
-                break;
-            };
-            if rep.first() == Some(first) {
-                converged = true;
-                break;
-            }
-            let mut next = rep.clone();
-            next.extend(expanded.iter().skip(1).cloned());
-            expanded = next;
-        }
-        if !converged {
-            return Err(format!(
-                "incomplete reexport resolution: private alias expansion exceeded iteration limit ({MAX_PRIVATE_ALIAS_STEPS})"
-            ));
-        }
-        let Some(first) = expanded.first().map(String::as_str) else {
-            return Ok(None);
-        };
-        Ok(match first {
+    ) -> Option<Vec<String>> {
+        let first = expanded.first().map(String::as_str)?;
+        match first {
             "crate" => Some(expanded[1..].to_vec()),
             "self" => {
                 let mut out = mod_path.to_vec();
@@ -133,122 +215,314 @@ impl CrateExportGraph {
             "super" => {
                 let super_count = expanded.iter().take_while(|seg| seg.as_str() == "super").count();
                 if super_count > mod_path.len() {
-                    return Ok(None);
+                    return None;
                 }
                 let mut out = mod_path[..mod_path.len() - super_count].to_vec();
                 out.extend(expanded[super_count..].iter().cloned());
                 Some(out)
             }
-            _ if mod_path.is_empty() => Some(expanded),
+            _ if mod_path.is_empty() => Some(expanded.to_vec()),
             _ if mod_info.local_defs.contains_key(first) => {
                 let mut out = mod_path.to_vec();
-                out.extend(expanded);
+                out.extend(expanded.iter().cloned());
                 Some(out)
             }
             _ => None,
-        })
+        }
     }
 
-    fn resolve_in_crate(
+    fn normalize_use_path_cfg(
+        mod_path: &[String],
+        raw: &[String],
+        leading_colon: bool,
+        use_cfg: &CfgExpr,
+        mod_info: &CrateModuleExportInfo,
+    ) -> Result<(CfgPathList, CfgExpr), String> {
+        const MAX_PRIVATE_ALIAS_STEPS: usize = 8;
+        if leading_colon || raw.is_empty() || !use_cfg.is_possibly_satisfiable() {
+            return Ok((Vec::new(), use_cfg.clone()));
+        }
+        let mut work = vec![(raw.to_vec(), use_cfg.clone())];
+        let mut converged = false;
+        for _ in 0..MAX_PRIVATE_ALIAS_STEPS {
+            let mut next_work: Vec<(Vec<String>, CfgExpr)> = Vec::new();
+            let mut step_changed = false;
+            for (path, cur_cfg) in &work {
+                let Some(first) = path.first() else {
+                    continue;
+                };
+                let Some(reps) = mod_info.private_aliases.get(first) else {
+                    push_unique_resolved(&mut next_work, path.clone(), cur_cfg.clone())?;
+                    continue;
+                };
+                let mut covered = CfgExpr::False;
+                for (rep, rep_cfg) in reps {
+                    if rep.first() == Some(first) {
+                        continue;
+                    }
+                    let combined = CfgExpr::and(cur_cfg.clone(), rep_cfg.clone());
+                    if combined.is_possibly_satisfiable() {
+                        let mut next = rep.clone();
+                        next.extend(path.iter().skip(1).cloned());
+                        push_unique_resolved(&mut next_work, next, combined)?;
+                        covered = CfgExpr::or(covered, rep_cfg.clone());
+                        step_changed = true;
+                    }
+                }
+                let rem = CfgExpr::and(cur_cfg.clone(), covered.negate());
+                if rem.is_possibly_satisfiable() {
+                    push_unique_resolved(&mut next_work, path.clone(), rem)?;
+                }
+            }
+            work = next_work;
+            if !step_changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Err(format!(
+                "incomplete reexport resolution: private alias expansion exceeded iteration limit ({MAX_PRIVATE_ALIAS_STEPS})"
+            ));
+        }
+        let mut normalized = Vec::new();
+        let mut unnormalized_cfg = CfgExpr::False;
+        for (expanded, cfg) in work {
+            if let Some(norm) = Self::normalize_single_path(mod_path, &expanded, mod_info) {
+                push_unique_resolved(&mut normalized, norm, cfg)?;
+            } else {
+                unnormalized_cfg = CfgExpr::or(unnormalized_cfg, cfg);
+            }
+        }
+        Ok((normalized, unnormalized_cfg))
+    }
+
+    fn resolve_in_crate_cfg(
         explicit_exports: &ModuleExportMap,
         glob_exports: &ModuleExportMap,
         path: &[String],
-    ) -> Option<ExportBinding> {
-        let mut cur = Vec::new();
+        query_cfg: &CfgExpr,
+    ) -> Result<(Vec<ExportEntry>, CfgExpr), String> {
+        let mut states: Vec<(Vec<String>, CfgExpr)> = vec![(Vec::new(), query_cfg.clone())];
+        let mut opaque_cfg = CfgExpr::False;
+        let mut unresolved_cfg = CfgExpr::False;
+
         for seg in path {
-            let found = explicit_exports
-                .get(&cur)
-                .and_then(|map| map.get(seg))
-                .or_else(|| glob_exports.get(&cur).and_then(|map| map.get(seg)));
-            match found {
-                Some(ExportBinding::Local(next)) => cur = next.clone(),
-                Some(ExportBinding::Opaque) => return Some(ExportBinding::Opaque),
-                None => return None,
+            let mut next_states: Vec<(Vec<String>, CfgExpr)> = Vec::new();
+            for (cur_mod, cur_cfg) in states {
+                let mut covered = CfgExpr::False;
+                if let Some(entries) = explicit_exports.get(&cur_mod).and_then(|m| m.get(seg)) {
+                    for entry in entries {
+                        let combined = CfgExpr::and(cur_cfg.clone(), entry.cfg.clone());
+                        if !combined.is_possibly_satisfiable() {
+                            continue;
+                        }
+                        match &entry.binding {
+                            ExportBinding::Local(dest) => {
+                                push_unique_resolved(&mut next_states, dest.clone(), combined)?;
+                            }
+                            ExportBinding::Opaque => {
+                                opaque_cfg = CfgExpr::or(opaque_cfg, combined);
+                            }
+                        }
+                        covered = CfgExpr::or(covered, entry.cfg.clone());
+                    }
+                }
+                let after_explicit = CfgExpr::and(cur_cfg.clone(), covered.clone().negate());
+                if after_explicit.is_possibly_satisfiable()
+                    && let Some(entries) = glob_exports.get(&cur_mod).and_then(|m| m.get(seg))
+                {
+                    for entry in entries {
+                        let combined = CfgExpr::and(after_explicit.clone(), entry.cfg.clone());
+                        if !combined.is_possibly_satisfiable() {
+                            continue;
+                        }
+                        match &entry.binding {
+                            ExportBinding::Local(dest) => {
+                                push_unique_resolved(&mut next_states, dest.clone(), combined)?;
+                            }
+                            ExportBinding::Opaque => {
+                                opaque_cfg = CfgExpr::or(opaque_cfg, combined);
+                            }
+                        }
+                        covered = CfgExpr::or(covered, entry.cfg.clone());
+                    }
+                }
+                let rem = CfgExpr::and(cur_cfg, covered.negate());
+                if rem.is_possibly_satisfiable() {
+                    unresolved_cfg = CfgExpr::or(unresolved_cfg, rem);
+                }
+            }
+            states = next_states;
+            if states.is_empty() {
+                break;
             }
         }
-        Some(ExportBinding::Local(cur))
+
+        let mut out = Vec::new();
+        for (dest, cfg) in states {
+            merge_export_entry(&mut out, ExportBinding::Local(dest), cfg);
+        }
+        merge_export_entry(&mut out, ExportBinding::Opaque, opaque_cfg);
+        Ok((out, unresolved_cfg))
     }
 
-    fn resolve_reexports(&self) -> Result<(ModuleExportMap, ModuleExportMap), String> {
+    fn seed_local_explicit_exports(&self) -> ModuleExportMap {
         let mut explicit_exports: ModuleExportMap = BTreeMap::new();
-        let mut glob_exports: ModuleExportMap = BTreeMap::new();
         for (mod_path, info) in &self.modules {
             let entry = explicit_exports.entry(mod_path.clone()).or_default();
-            for (name, (canonical, _)) in &info.local_defs {
-                entry.insert(name.clone(), ExportBinding::Local(canonical.clone()));
+            for (name, defs) in &info.local_defs {
+                let slot = entry.entry(name.clone()).or_default();
+                for def in defs {
+                    merge_export_entry(
+                        slot,
+                        ExportBinding::Local(def.canonical.clone()),
+                        def.cfg.clone(),
+                    );
+                }
             }
-            glob_exports.entry(mod_path.clone()).or_default();
         }
+        explicit_exports
+    }
+
+    fn compute_next_explicit_exports(
+        &self,
+        prev_explicit: &ModuleExportMap,
+        prev_glob: &ModuleExportMap,
+        include_private: bool,
+    ) -> Result<ModuleExportMap, String> {
+        let mut next_explicit = self.seed_local_explicit_exports();
+        for (mod_path, info) in &self.modules {
+            let exp_map = next_explicit.entry(mod_path.clone()).or_default();
+            for use_entry in &info.explicit_uses {
+                if !include_private && !use_entry.is_pub {
+                    continue;
+                }
+                let (norm_paths, unnorm_cfg) = Self::normalize_use_path_cfg(
+                    mod_path,
+                    &use_entry.raw_path,
+                    use_entry.leading_colon,
+                    &use_entry.cfg,
+                    info,
+                )?;
+                let slot = exp_map.entry(use_entry.local_name.clone()).or_default();
+                merge_export_entry(slot, ExportBinding::Opaque, unnorm_cfg);
+                for (p, p_cfg) in norm_paths {
+                    let (resolved, unresolved_cfg) =
+                        Self::resolve_in_crate_cfg(prev_explicit, prev_glob, &p, &p_cfg)?;
+                    for res in resolved {
+                        merge_export_entry(slot, res.binding, res.cfg);
+                    }
+                    merge_export_entry(slot, ExportBinding::Opaque, unresolved_cfg);
+                }
+            }
+        }
+        Ok(next_explicit)
+    }
+
+    fn compute_next_glob_exports(
+        &self,
+        explicit_exports: &ModuleExportMap,
+        prev_glob: &ModuleExportMap,
+        include_private: bool,
+    ) -> Result<ModuleExportMap, String> {
+        let mut next_glob: ModuleExportMap = BTreeMap::new();
+        for (mod_path, info) in &self.modules {
+            let g_map = next_glob.entry(mod_path.clone()).or_default();
+            for glob_entry in &info.glob_uses {
+                if !include_private && !glob_entry.is_pub {
+                    continue;
+                }
+                let (norm_paths, _) = Self::normalize_use_path_cfg(
+                    mod_path,
+                    &glob_entry.raw_path,
+                    glob_entry.leading_colon,
+                    &glob_entry.cfg,
+                    info,
+                )?;
+                for (local_path, path_cfg) in norm_paths {
+                    let (targets, _) = Self::resolve_in_crate_cfg(
+                        explicit_exports,
+                        prev_glob,
+                        &local_path,
+                        &path_cfg,
+                    )?;
+                    for target in targets {
+                        let ExportBinding::Local(target_mod) = target.binding else {
+                            continue;
+                        };
+                        let mut target_items: BTreeMap<String, Vec<ExportEntry>> = BTreeMap::new();
+                        if let Some(t_exp) = explicit_exports.get(&target_mod) {
+                            for (name, entries) in t_exp {
+                                let slot = target_items.entry(name.clone()).or_default();
+                                for entry in entries {
+                                    merge_export_entry(
+                                        slot,
+                                        entry.binding.clone(),
+                                        entry.cfg.clone(),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(t_globs) = prev_glob.get(&target_mod) {
+                            for (name, entries) in t_globs {
+                                let exp_cov = target_items
+                                    .get(name)
+                                    .map_or(CfgExpr::False, |v| covered_export_cfg(v));
+                                let not_exp = exp_cov.negate();
+                                let slot = target_items.entry(name.clone()).or_default();
+                                for entry in entries {
+                                    let eff = CfgExpr::and(entry.cfg.clone(), not_exp.clone());
+                                    merge_export_entry(slot, entry.binding.clone(), eff);
+                                }
+                            }
+                        }
+                        for (name, entries) in target_items {
+                            let local_exp_cov = explicit_exports
+                                .get(mod_path)
+                                .and_then(|exp| exp.get(&name))
+                                .map_or(CfgExpr::False, |v| covered_export_cfg(v));
+                            let not_local_exp = local_exp_cov.negate();
+                            let slot = g_map.entry(name).or_default();
+                            for entry in entries {
+                                let eff = CfgExpr::and(
+                                    CfgExpr::and(target.cfg.clone(), entry.cfg),
+                                    not_local_exp.clone(),
+                                );
+                                merge_glob_export_entry(slot, entry.binding, eff);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(next_glob)
+    }
+
+    fn resolve_reexports(
+        &self,
+        include_private: bool,
+    ) -> Result<(ModuleExportMap, ModuleExportMap), String> {
+        let mut explicit_exports = self.seed_local_explicit_exports();
+        let mut glob_exports: ModuleExportMap =
+            self.modules.keys().map(|m| (m.clone(), BTreeMap::new())).collect();
 
         let max_iters = (self.modules.len() * 2 + 4).max(16);
         let mut converged = false;
         for _ in 0..max_iters {
-            let mut changed = false;
-            for (mod_path, info) in &self.modules {
-                for (local_name, raw_path, leading_colon) in &info.explicit_pub_uses {
-                    let resolved =
-                        Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)?
-                            .and_then(|p| {
-                                Self::resolve_in_crate(&explicit_exports, &glob_exports, &p)
-                            })
-                            .unwrap_or(ExportBinding::Opaque);
-                    let exp_map = explicit_exports.entry(mod_path.clone()).or_default();
-                    if exp_map.get(local_name) != Some(&resolved) {
-                        exp_map.insert(local_name.clone(), resolved);
-                        changed = true;
-                    }
-                }
-            }
-            let mut next_glob_exports: ModuleExportMap = BTreeMap::new();
-            for (mod_path, info) in &self.modules {
-                let g_map = next_glob_exports.entry(mod_path.clone()).or_default();
-                for (raw_path, leading_colon) in &info.glob_pub_uses {
-                    let Some(local_path) =
-                        Self::normalize_use_path(mod_path, raw_path, *leading_colon, info)?
-                    else {
-                        continue;
-                    };
-                    let Some(ExportBinding::Local(target_mod)) =
-                        Self::resolve_in_crate(&explicit_exports, &glob_exports, &local_path)
-                    else {
-                        continue;
-                    };
-                    let mut target_items: BTreeMap<String, ExportBinding> = BTreeMap::new();
-                    if let Some(t_globs) = glob_exports.get(&target_mod) {
-                        for (k, v) in t_globs {
-                            target_items.insert(k.clone(), v.clone());
-                        }
-                    }
-                    if let Some(t_exp) = explicit_exports.get(&target_mod) {
-                        for (k, v) in t_exp {
-                            target_items.insert(k.clone(), v.clone());
-                        }
-                    }
-                    for (name, binding) in target_items {
-                        if explicit_exports.get(mod_path).is_some_and(|exp| exp.contains_key(&name))
-                        {
-                            continue;
-                        }
-                        match g_map.get(&name) {
-                            None => {
-                                g_map.insert(name, binding);
-                            }
-                            Some(existing) if existing != &binding => {
-                                g_map.insert(name, ExportBinding::Opaque);
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                }
-            }
-            if next_glob_exports != glob_exports {
-                glob_exports = next_glob_exports;
-                changed = true;
-            }
-            if !changed {
+            let next_explicit = self.compute_next_explicit_exports(
+                &explicit_exports,
+                &glob_exports,
+                include_private,
+            )?;
+            let next_glob =
+                self.compute_next_glob_exports(&next_explicit, &glob_exports, include_private)?;
+            if next_explicit == explicit_exports && next_glob == glob_exports {
                 converged = true;
                 break;
             }
+            explicit_exports = next_explicit;
+            glob_exports = next_glob;
         }
         if !converged {
             return Err(format!(
@@ -262,79 +536,130 @@ impl CrateExportGraph {
         &self,
         crate_ident: &str,
         rel_target: &[String],
-    ) -> Result<Vec<Vec<String>>, String> {
+    ) -> Result<Vec<(Vec<String>, CfgExpr)>, String> {
         self.export_paths_for(crate_ident, rel_target, false)
+    }
+
+    fn pub_edge_cfg(mod_info: Option<&CrateModuleExportInfo>, name: &str) -> CfgExpr {
+        let Some(info) = mod_info else {
+            return CfgExpr::False;
+        };
+        let mut out = CfgExpr::False;
+        for u in &info.explicit_uses {
+            if u.is_pub && u.local_name == name {
+                out = CfgExpr::or(out, u.cfg.clone());
+            }
+        }
+        if let Some(defs) = info.local_defs.get(name) {
+            for def in defs {
+                if def.is_pub_mod {
+                    out = CfgExpr::or(out, def.cfg.clone());
+                }
+            }
+        }
+        out
     }
 
     pub(super) fn export_paths_for(
         &self,
         crate_ident: &str,
         rel_target: &[String],
-        include_private_mods: bool,
-    ) -> Result<Vec<Vec<String>>, String> {
+        include_private: bool,
+    ) -> Result<Vec<(Vec<String>, CfgExpr)>, String> {
         const MAX_EXPORT_PATH_DEPTH: usize = 8;
-        let (explicit_exports, glob_exports) = self.resolve_reexports()?;
-        let mut results = Vec::new();
-        let mut queue: Vec<(Vec<String>, Vec<String>)> = vec![(Vec::new(), Vec::new())];
-        let mut visited: BTreeSet<(Vec<String>, Vec<String>)> = BTreeSet::new();
+        let (explicit_exports, glob_exports) = self.resolve_reexports(include_private)?;
+        let mut results: BTreeMap<Vec<String>, CfgExpr> = BTreeMap::new();
+        let mut queue: Vec<(Vec<String>, Vec<String>, CfgExpr)> =
+            vec![(Vec::new(), Vec::new(), CfgExpr::True)];
+        let mut visited: BTreeMap<(Vec<String>, Vec<String>), CfgExpr> = BTreeMap::new();
 
-        while let Some((public_prefix, mod_path)) = queue.pop() {
-            if !visited.insert((public_prefix.clone(), mod_path.clone())) {
-                continue;
-            }
-            let mod_info = self.modules.get(&mod_path);
-            let mut effective: BTreeMap<String, (ExportBinding, bool)> = BTreeMap::new();
-            if let Some(g_map) = glob_exports.get(&mod_path) {
-                for (name, binding) in g_map {
-                    effective.insert(name.clone(), (binding.clone(), true));
-                }
-            }
-            if let Some(e_map) = explicit_exports.get(&mod_path) {
-                for (name, binding) in e_map {
-                    let is_pub_reexport = mod_info.is_some_and(|info| {
-                        info.explicit_pub_uses.iter().any(|(n, _, _)| n == name)
-                    });
-                    let is_pub_mod = mod_info
-                        .and_then(|info| info.local_defs.get(name))
-                        .is_some_and(|(_, is_pub)| *is_pub);
-                    effective
-                        .insert(name.clone(), (binding.clone(), is_pub_reexport || is_pub_mod));
-                }
-            }
-            for (name, (binding, is_pub_edge)) in effective {
-                let ExportBinding::Local(dest) = binding else {
+        while let Some((public_prefix, mod_path, path_cfg)) = queue.pop() {
+            let visit_key = (public_prefix.clone(), mod_path.clone());
+            let active_cfg = if let Some(prev_cfg) = visited.get(&visit_key) {
+                let delta = CfgExpr::and(path_cfg.clone(), prev_cfg.clone().negate());
+                if !delta.is_possibly_satisfiable() {
                     continue;
-                };
-                if dest.as_slice() == rel_target {
-                    let mut full = Vec::with_capacity(2 + public_prefix.len());
-                    full.push(crate_ident.to_owned());
-                    full.extend(public_prefix.iter().cloned());
-                    full.push(name.clone());
-                    if !results.contains(&full) {
-                        results.push(full);
+                }
+                visited.insert(visit_key, CfgExpr::or(prev_cfg.clone(), delta.clone()));
+                delta
+            } else {
+                visited.insert(visit_key, path_cfg.clone());
+                path_cfg
+            };
+            let mod_info = self.modules.get(&mod_path);
+            let mut effective: BTreeMap<String, Vec<(ExportBinding, CfgExpr, CfgExpr)>> =
+                BTreeMap::new();
+            if let Some(e_map) = explicit_exports.get(&mod_path) {
+                for (name, entries) in e_map {
+                    let traverse_cfg = if include_private {
+                        CfgExpr::True
+                    } else {
+                        Self::pub_edge_cfg(mod_info, name)
+                    };
+                    let slot = effective.entry(name.clone()).or_default();
+                    for entry in entries {
+                        let edge_cfg = CfgExpr::and(active_cfg.clone(), entry.cfg.clone());
+                        if edge_cfg.is_possibly_satisfiable() {
+                            slot.push((entry.binding.clone(), edge_cfg, traverse_cfg.clone()));
+                        }
                     }
                 }
-                if (is_pub_edge || include_private_mods) && self.modules.contains_key(&dest) {
-                    if public_prefix.len() >= MAX_EXPORT_PATH_DEPTH {
-                        return Err(format!(
-                            "incomplete export-path resolution: module path depth exceeded safety limit ({MAX_EXPORT_PATH_DEPTH})"
-                        ));
+            }
+            if let Some(g_map) = glob_exports.get(&mod_path) {
+                for (name, entries) in g_map {
+                    let exp_cov = explicit_exports
+                        .get(&mod_path)
+                        .and_then(|m| m.get(name))
+                        .map_or(CfgExpr::False, |v| covered_export_cfg(v));
+                    let not_exp = exp_cov.negate();
+                    let slot = effective.entry(name.clone()).or_default();
+                    for entry in entries {
+                        let edge_cfg = CfgExpr::and(
+                            CfgExpr::and(active_cfg.clone(), entry.cfg.clone()),
+                            not_exp.clone(),
+                        );
+                        if edge_cfg.is_possibly_satisfiable() {
+                            slot.push((entry.binding.clone(), edge_cfg, CfgExpr::True));
+                        }
                     }
-                    let mut next_prefix = public_prefix.clone();
-                    next_prefix.push(name);
-                    queue.push((next_prefix, dest));
+                }
+            }
+            for (name, edges) in effective {
+                for (binding, edge_cfg, traverse_cfg) in edges {
+                    let ExportBinding::Local(dest) = binding else {
+                        continue;
+                    };
+                    if dest.as_slice() == rel_target {
+                        let mut full = Vec::with_capacity(2 + public_prefix.len());
+                        full.push(crate_ident.to_owned());
+                        full.extend(public_prefix.iter().cloned());
+                        full.push(name.clone());
+                        results
+                            .entry(full)
+                            .and_modify(|prev| *prev = CfgExpr::or(prev.clone(), edge_cfg.clone()))
+                            .or_insert_with(|| edge_cfg.clone());
+                    }
+                    let next_cfg = CfgExpr::and(edge_cfg, traverse_cfg);
+                    if next_cfg.is_possibly_satisfiable() && self.modules.contains_key(&dest) {
+                        if public_prefix.len() >= MAX_EXPORT_PATH_DEPTH {
+                            return Err(format!(
+                                "incomplete export-path resolution: module path depth exceeded safety limit ({MAX_EXPORT_PATH_DEPTH})"
+                            ));
+                        }
+                        let mut next_prefix = public_prefix.clone();
+                        next_prefix.push(name.clone());
+                        queue.push((next_prefix, dest, next_cfg));
+                    }
                 }
             }
         }
-        if include_private_mods {
+        if include_private {
             let mut canonical = Vec::with_capacity(1 + rel_target.len());
             canonical.push(crate_ident.to_owned());
             canonical.extend(rel_target.iter().cloned());
-            if !results.contains(&canonical) {
-                results.push(canonical);
-            }
+            results.entry(canonical).or_insert(CfgExpr::True);
         }
-        Ok(results)
+        Ok(results.into_iter().collect())
     }
 }
 

@@ -167,11 +167,12 @@ pub(super) fn check_port_parity_with(
         crate_reexports.insert(pkg_name.clone(), reexports);
         for trait_info in crate_traits {
             let key = (pkg_name.clone(), trait_info.trait_name.clone());
-            if let Some(existing) = discovered_traits.get(&key) {
+            if let Some(existing) = discovered_traits.get_mut(&key) {
                 if existing.canonical_file == trait_info.canonical_file
                     && existing.line == trait_info.line
                     && existing.mod_path == trait_info.mod_path
                 {
+                    existing.cfg = CfgExpr::or(existing.cfg.clone(), trait_info.cfg);
                     continue;
                 }
                 let first_mod = format_mod_path(pkg_name, &existing.mod_path);
@@ -252,13 +253,31 @@ pub(super) fn check_port_parity_with(
     Ok(())
 }
 
+pub(super) type CfgPathCatalog = BTreeMap<Vec<String>, BTreeMap<(String, String), CfgExpr>>;
+
+pub(super) fn insert_cfg_path_entry(
+    map: &mut CfgPathCatalog,
+    path: Vec<String>,
+    key: (String, String),
+    cfg: CfgExpr,
+) {
+    if !cfg.is_possibly_satisfiable() {
+        return;
+    }
+    map.entry(path)
+        .or_default()
+        .entry(key)
+        .and_modify(|prev| *prev = CfgExpr::or(prev.clone(), cfg.clone()))
+        .or_insert(cfg);
+}
+
 /// Resolved lookup tables for all [`PublicTraitKind::Port`] traits across the
 /// workspace, supporting both external (`public_paths`) and crate-internal
 /// (`internal_paths`) path resolution.
 #[derive(Debug, Default)]
 pub(super) struct PortTraitCatalog {
-    pub(super) public_paths: BTreeMap<Vec<String>, (String, String)>,
-    pub(super) internal_paths: BTreeMap<Vec<String>, (String, String)>,
+    pub(super) public_paths: CfgPathCatalog,
+    pub(super) internal_paths: CfgPathCatalog,
 }
 
 impl PortTraitCatalog {
@@ -266,12 +285,22 @@ impl PortTraitCatalog {
         &self,
         current_crate_ident: &str,
         resolved: &[String],
+        query_cfg: &CfgExpr,
     ) -> Option<&(String, String)> {
-        if let Some(key) = self.public_paths.get(resolved) {
+        if let Some(entries) = self.public_paths.get(resolved)
+            && let Some((key, _)) = entries.iter().find(|(_, cfg)| {
+                CfgExpr::and(query_cfg.clone(), (*cfg).clone()).is_possibly_satisfiable()
+            })
+        {
             return Some(key);
         }
-        if resolved.first().map(String::as_str) == Some(current_crate_ident) {
-            return self.internal_paths.get(resolved);
+        if resolved.first().map(String::as_str) == Some(current_crate_ident)
+            && let Some(entries) = self.internal_paths.get(resolved)
+            && let Some((key, _)) = entries.iter().find(|(_, cfg)| {
+                CfgExpr::and(query_cfg.clone(), (*cfg).clone()).is_possibly_satisfiable()
+            })
+        {
+            return Some(key);
         }
         None
     }
@@ -293,8 +322,8 @@ pub(super) fn build_port_trait_catalog(
         return Ok(PortTraitCatalog::default());
     }
 
-    let mut public_paths = BTreeMap::new();
-    let mut internal_paths = BTreeMap::new();
+    let mut public_paths = CfgPathCatalog::new();
+    let mut internal_paths = CfgPathCatalog::new();
     for (pkg_name, pkg_dir) in all_packages {
         let Some(wanted_traits) = wanted_by_crate.get(pkg_name.as_str()) else {
             continue;
@@ -312,16 +341,32 @@ pub(super) fn build_port_trait_catalog(
             defining_path.push(crate_ident.clone());
             defining_path.extend(trait_info.mod_path.iter().cloned());
             defining_path.push(trait_info.trait_name.clone());
-            public_paths.insert(defining_path.clone(), key.clone());
-            internal_paths.insert(defining_path, key.clone());
+            insert_cfg_path_entry(
+                &mut public_paths,
+                defining_path.clone(),
+                key.clone(),
+                trait_info.cfg.clone(),
+            );
+            insert_cfg_path_entry(
+                &mut internal_paths,
+                defining_path,
+                key.clone(),
+                trait_info.cfg.clone(),
+            );
 
             let mut rel_target = trait_info.mod_path;
             rel_target.push(trait_info.trait_name);
-            for exported_path in reexports.public_export_paths_for(&crate_ident, &rel_target)? {
-                public_paths.insert(exported_path, key.clone());
+            for (exported_path, export_cfg) in
+                reexports.public_export_paths_for(&crate_ident, &rel_target)?
+            {
+                let eff = CfgExpr::and(trait_info.cfg.clone(), export_cfg);
+                insert_cfg_path_entry(&mut public_paths, exported_path, key.clone(), eff);
             }
-            for internal_path in reexports.export_paths_for(&crate_ident, &rel_target, true)? {
-                internal_paths.insert(internal_path, key.clone());
+            for (internal_path, internal_cfg) in
+                reexports.export_paths_for(&crate_ident, &rel_target, true)?
+            {
+                let eff = CfgExpr::and(trait_info.cfg.clone(), internal_cfg);
+                insert_cfg_path_entry(&mut internal_paths, internal_path, key.clone(), eff);
             }
         }
     }
@@ -333,8 +378,8 @@ fn build_expected_port_paths(
     expected_ports: &BTreeMap<(String, String), (&str, &str)>,
     discovered_traits: &BTreeMap<(String, String), DiscoveredPubTrait>,
     crate_reexports: &BTreeMap<String, CrateExportGraph>,
-) -> Result<BTreeMap<Vec<String>, (String, String)>, String> {
-    let mut expected_port_paths: BTreeMap<Vec<String>, (String, String)> = BTreeMap::new();
+) -> Result<CfgPathCatalog, String> {
+    let mut expected_port_paths = CfgPathCatalog::new();
     for (key, &(crate_name, trait_name)) in expected_ports {
         let Some(trait_info) =
             discovered_traits.get(&(crate_name.to_owned(), trait_name.to_owned()))
@@ -346,13 +391,21 @@ fn build_expected_port_paths(
         defining_path.push(crate_ident.clone());
         defining_path.extend(trait_info.mod_path.iter().cloned());
         defining_path.push(trait_name.to_owned());
-        expected_port_paths.insert(defining_path, key.clone());
+        insert_cfg_path_entry(
+            &mut expected_port_paths,
+            defining_path,
+            key.clone(),
+            trait_info.cfg.clone(),
+        );
 
         if let Some(reexports) = crate_reexports.get(crate_name) {
             let mut rel_target = trait_info.mod_path.clone();
             rel_target.push(trait_name.to_owned());
-            for exported_path in reexports.public_export_paths_for(crate_ident, &rel_target)? {
-                expected_port_paths.insert(exported_path, key.clone());
+            for (exported_path, export_cfg) in
+                reexports.public_export_paths_for(crate_ident, &rel_target)?
+            {
+                let eff = CfgExpr::and(trait_info.cfg.clone(), export_cfg);
+                insert_cfg_path_entry(&mut expected_port_paths, exported_path, key.clone(), eff);
             }
         }
     }
@@ -573,6 +626,7 @@ struct DiscoveredPubTrait {
     file: PathBuf,
     canonical_file: PathBuf,
     line: usize,
+    cfg: CfgExpr,
 }
 
 fn collect_crate_pub_traits(
@@ -684,6 +738,7 @@ fn collect_pub_traits_in_items(
                         file: file.to_path_buf(),
                         canonical_file: canonical_file.to_path_buf(),
                         line,
+                        cfg: item_cfg.clone(),
                     });
                 }
             }
@@ -881,7 +936,7 @@ fn collect_pub_traits_in_item_macro(
 
 fn collect_sim_implemented_ports(
     sim_dir: &Path,
-    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
+    expected_port_paths: &CfgPathCatalog,
 ) -> Result<BTreeSet<(String, String)>, String> {
     let mut implemented = BTreeSet::new();
     let mut active_stack = BTreeSet::new();
@@ -912,7 +967,7 @@ fn collect_sim_impls_in_file(
     is_root_or_path_attr: bool,
     parent_scope: Option<&ImportScope>,
     inherited_cfg: &CfgExpr,
-    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
+    expected_port_paths: &CfgPathCatalog,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
@@ -983,7 +1038,7 @@ fn collect_sim_impls_in_items(
     inherited_cfg: &CfgExpr,
     items: &[syn::Item],
     scope: &ImportScope,
-    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
+    expected_port_paths: &CfgPathCatalog,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
@@ -995,10 +1050,14 @@ fn collect_sim_impls_in_items(
             syn::Item::Impl(item_impl) => {
                 if let Some((trait_path, _)) = &item_impl.trait_ {
                     for (candidate, effective_cfg) in scope.resolve_path(trait_path, &item_cfg)? {
-                        if effective_cfg.is_definitely_satisfiable()
-                            && let Some(key) = expected_port_paths.get(&candidate)
-                        {
-                            implemented.insert(key.clone());
+                        if let Some(entries) = expected_port_paths.get(&candidate) {
+                            for (key, export_cfg) in entries {
+                                if CfgExpr::and(effective_cfg.clone(), export_cfg.clone())
+                                    .is_definitely_satisfiable()
+                                {
+                                    implemented.insert(key.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -1058,7 +1117,7 @@ fn collect_sim_impls_in_mod(
     item_cfg: &CfgExpr,
     item_mod: &syn::ItemMod,
     scope: &ImportScope,
-    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
+    expected_port_paths: &CfgPathCatalog,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
@@ -1142,7 +1201,7 @@ fn collect_sim_impls_in_included_file(
     mod_path: &[String],
     inherited_cfg: &CfgExpr,
     scope: &ImportScope,
-    expected_port_paths: &BTreeMap<Vec<String>, (String, String)>,
+    expected_port_paths: &CfgPathCatalog,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {

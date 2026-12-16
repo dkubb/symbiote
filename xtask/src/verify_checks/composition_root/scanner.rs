@@ -157,12 +157,23 @@ impl ConcretePortScanCtx<'_> {
         ));
     }
 
-    fn match_resolved_type(&self, resolved: &[String]) -> Option<&ConcretePortInfo> {
-        if let Some(key) = self.catalog.public_paths.get(resolved) {
+    fn match_resolved_type(
+        &self,
+        resolved: &[String],
+        query_cfg: &CfgExpr,
+    ) -> Option<&ConcretePortInfo> {
+        if let Some(entries) = self.catalog.public_paths.get(resolved)
+            && let Some((key, _)) = entries.iter().find(|(_, cfg)| {
+                CfgExpr::and(query_cfg.clone(), (*cfg).clone()).is_possibly_satisfiable()
+            })
+        {
             return self.catalog.port_by_key.get(key);
         }
         if resolved.first().map(String::as_str) == Some(self.crate_ident)
-            && let Some(key) = self.catalog.internal_paths.get(resolved)
+            && let Some(entries) = self.catalog.internal_paths.get(resolved)
+            && let Some((key, _)) = entries.iter().find(|(_, cfg)| {
+                CfgExpr::and(query_cfg.clone(), (*cfg).clone()).is_possibly_satisfiable()
+            })
         {
             return self.catalog.port_by_key.get(key);
         }
@@ -198,14 +209,15 @@ impl ConcretePortScanCtx<'_> {
             }
             return Ok(None);
         }
-        for (candidate, _) in scope.resolve_path(path, query_cfg)? {
-            if let Some(info) = self.match_resolved_type(&candidate) {
+        for (candidate, cand_cfg) in scope.resolve_path(path, query_cfg)? {
+            if let Some(info) = self.match_resolved_type(&candidate, &cand_cfg) {
                 return Ok(Some(info.port));
             }
             // Associated function/const call: `ConcretePort::new` or `crate::mod::ConcretePort::open`.
             if candidate.len() >= 3
                 && let Some(assoc) = candidate.last()
-                && let Some(info) = self.match_resolved_type(&candidate[..candidate.len() - 1])
+                && let Some(info) =
+                    self.match_resolved_type(&candidate[..candidate.len() - 1], &cand_cfg)
                 && info.is_constructing_assoc(assoc)
             {
                 return Ok(Some(info.port));
@@ -229,8 +241,8 @@ impl ConcretePortScanCtx<'_> {
         {
             return Ok(Some(port));
         }
-        for (candidate, _) in scope.resolve_path(path, query_cfg)? {
-            if let Some(info) = self.match_resolved_type(&candidate) {
+        for (candidate, cand_cfg) in scope.resolve_path(path, query_cfg)? {
+            if let Some(info) = self.match_resolved_type(&candidate, &cand_cfg) {
                 return Ok(Some(info.port));
             }
         }
@@ -342,9 +354,9 @@ fn scan_impl_items_for_concrete_ports(
     if ctx.record_port_impls
         && let Some((trait_path, _)) = &item_impl.trait_
     {
-        for (candidate, _) in scope.resolve_path(trait_path, item_cfg)? {
+        for (candidate, cand_cfg) in scope.resolve_path(trait_path, item_cfg)? {
             if let Some((_, port_trait_name)) =
-                ctx.port_traits.match_resolved_trait(ctx.crate_ident, &candidate)
+                ctx.port_traits.match_resolved_trait(ctx.crate_ident, &candidate, &cand_cfg)
             {
                 if let Some(type_name) = extract_impl_self_type_name(item_impl) {
                     let line =
