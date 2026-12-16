@@ -1,11 +1,12 @@
 use std::ffi::{OsStr, OsString};
 
 use super::{
-    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain, CoverageTotals,
-    DEFAULT_COVERAGE_TOOLCHAIN, WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR,
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageToolchain,
+    CoverageTotals, DEFAULT_COVERAGE_TOOLCHAIN, WORKSPACE_COVERAGE_FLOOR,
+    WORKSPACE_COVERAGE_SLACK_CAP, XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP,
     build_command_specs, build_xtask_command_specs, decode_report_stdout, evaluate_gate,
-    evaluate_gate_with_floor, format_report, format_report_with_floor, parse_llvm_cov_totals,
-    parse_mode, resolve_coverage_toolchain,
+    evaluate_gate_with_floor, evaluate_gate_with_floor_and_slack, format_report,
+    format_report_with_floor, parse_llvm_cov_totals, parse_mode, resolve_coverage_toolchain,
 };
 
 fn sample_json(
@@ -305,6 +306,110 @@ fn floor_gate_passes_at_and_below_floor_and_fails_when_any_axis_exceeds_by_one()
 }
 
 #[test]
+fn floor_gate_rejects_excess_slack_and_accepts_current_platform_baselines() -> Result<(), String> {
+    // Current macOS, Linux, and xtask baselines must all pass comfortably inside their slack caps.
+    let macos_floor = CoverageFloor::from_limits(720, 29, 295, 62);
+    let macos_baseline = parse_llvm_cov_totals(&sample_json(
+        (36_000, 36_000 - 718, 718),
+        (4_300, 4_300 - 27),
+        (36_000, 36_000 - 292),
+        (4_300, 4_300 - 60, 60),
+    ))?;
+    assert_eq!(
+        evaluate_gate_with_floor_and_slack(
+            macos_baseline,
+            CoverageMode::Floor,
+            macos_floor,
+            WORKSPACE_COVERAGE_SLACK_CAP,
+        ),
+        Ok(())
+    );
+
+    let linux_floor = CoverageFloor::from_limits(760, 32, 320, 78);
+    let linux_baseline = parse_llvm_cov_totals(&sample_json(
+        (36_000, 36_000 - 758, 758),
+        (4_300, 4_300 - 30),
+        (36_000, 36_000 - 318),
+        (4_300, 4_300 - 76, 76),
+    ))?;
+    assert_eq!(
+        evaluate_gate_with_floor_and_slack(
+            linux_baseline,
+            CoverageMode::Floor,
+            linux_floor,
+            WORKSPACE_COVERAGE_SLACK_CAP,
+        ),
+        Ok(())
+    );
+
+    let xtask_baseline = parse_llvm_cov_totals(&sample_json(
+        (14_500, 14_500 - 3_368, 3_368),
+        (1_250, 1_250 - 305),
+        (13_200, 13_200 - 2_472),
+        (3_800, 3_800 - 1_202, 1_202),
+    ))?;
+    assert_eq!(
+        evaluate_gate_with_floor_and_slack(
+            xtask_baseline,
+            CoverageMode::Floor,
+            XTASK_COVERAGE_FLOOR,
+            XTASK_COVERAGE_SLACK_CAP,
+        ),
+        Ok(())
+    );
+
+    // Dropping exactly `cap` below floor passes; dropping `cap + 1` on any axis fails.
+    let floor = CoverageFloor::from_limits(100, 20, 80, 30);
+    let cap = CoverageSlackCap::from_limits(15, 5, 15, 5);
+    let exact_cap = parse_llvm_cov_totals(&sample_json(
+        (500, 500 - 85, 85),
+        (100, 100 - 15),
+        (400, 400 - 65),
+        (200, 200 - 25, 25),
+    ))?;
+    assert_eq!(
+        evaluate_gate_with_floor_and_slack(exact_cap, CoverageMode::Floor, floor, cap),
+        Ok(())
+    );
+
+    let excess_cases = [
+        (
+            "regions",
+            "84 missed is 16 below floor 100 (max slack 15)",
+            sample_json((500, 416, 84), (100, 85), (400, 335), (200, 175, 25)),
+        ),
+        (
+            "functions",
+            "14 missed is 6 below floor 20 (max slack 5)",
+            sample_json((500, 415, 85), (100, 86), (400, 335), (200, 175, 25)),
+        ),
+        (
+            "lines",
+            "64 missed is 16 below floor 80 (max slack 15)",
+            sample_json((500, 415, 85), (100, 85), (400, 336), (200, 175, 25)),
+        ),
+        (
+            "branches",
+            "24 missed is 6 below floor 30 (max slack 5)",
+            sample_json((500, 415, 85), (100, 85), (400, 335), (200, 176, 24)),
+        ),
+    ];
+    for (axis_name, expected_fragment, payload) in excess_cases {
+        let totals = parse_llvm_cov_totals(&payload)?;
+        let err = evaluate_gate_with_floor_and_slack(totals, CoverageMode::Floor, floor, cap);
+        assert!(
+            err.as_ref().is_err_and(|msg| msg.contains("slack cap exceeded")
+                && msg.contains("tighten `WORKSPACE_COVERAGE_FLOOR`")
+                && msg.contains(axis_name)
+                && msg.contains(expected_fragment)),
+            "expected slack cap failure for {axis_name} (`{expected_fragment}`), got: {err:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
 fn fails_strict_gate_on_single_miss_in_any_axis_and_allows_report_only() -> Result<(), String> {
     let cases = [
         ("regions", sample_json((100, 99, 1), (20, 20), (80, 80), (10, 10, 0))),
@@ -460,15 +565,23 @@ case \"$2\" in
     ;;
   report)
     printf 'warning: noisy stderr that must stay separate from stdout\\n' >&2
+    report_file=\"$FAKE_CARGO_JSON_FILE\"
+    case \"$*\" in
+      *xtask/Cargo.toml*)
+        if [ -n \"$FAKE_CARGO_XTASK_JSON_FILE\" ]; then
+          report_file=\"$FAKE_CARGO_XTASK_JSON_FILE\"
+        fi
+        ;;
+    esac
     if [ \"$FAKE_CARGO_MODE\" = \"fail-report\" ]; then
-      cat \"$FAKE_CARGO_JSON_FILE\"
+      cat \"$report_file\"
       exit 9
     fi
     if [ \"$FAKE_CARGO_MODE\" = \"non-utf8-report\" ]; then
       printf '\\377\\376\\n'
       exit 0
     fi
-    cat \"$FAKE_CARGO_JSON_FILE\"
+    cat \"$report_file\"
     exit 0
     ;;
   nextest)
@@ -633,20 +746,46 @@ esac
         assert_eq!(report_res, Ok(()));
         assert!(String::from_utf8_lossy(&report_out).contains("mode=report-only"));
 
-        let mut floor_pass_out = Vec::new();
-        let floor_pass_res = run_with_cargo(
+        let mut slack_fail_out = Vec::new();
+        let slack_fail_res = run_with_cargo(
             &repo_dir,
             &["--floor".to_owned()],
             None,
             cargo_path.as_os_str(),
             &envs,
-            &mut floor_pass_out,
+            &mut slack_fail_out,
         );
-        assert_eq!(floor_pass_res, Ok(()));
+        assert!(
+            slack_fail_res.as_ref().is_err_and(|msg| msg.contains("slack cap exceeded")
+                && msg.contains("tighten `WORKSPACE_COVERAGE_FLOOR`")),
+            "expected --floor excess-slack failure, got: {slack_fail_res:?}"
+        );
+
         let floor_regions = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions);
         let floor_functions = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions);
         let floor_lines = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines);
         let floor_branches = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches);
+
+        let within_slack_json = sample_json(
+            (10_000, 10_000 - (floor_regions - 1), floor_regions - 1),
+            (1_000, 1_000 - (floor_functions - 1)),
+            (8_000, 8_000 - (floor_lines - 1)),
+            (2_000, 2_000 - (floor_branches - 1), floor_branches - 1),
+        );
+        let pass_dir = TestTempDir::new("gate-floor-pass")?;
+        let (pass_repo, pass_cargo, pass_log, pass_json) =
+            install_fake_cargo(&pass_dir, &within_slack_json)?;
+        let pass_envs = base_envs(&pass_log, &pass_json, "ok");
+        let mut floor_pass_out = Vec::new();
+        let floor_pass_res = run_with_cargo(
+            &pass_repo,
+            &["--floor".to_owned()],
+            None,
+            pass_cargo.as_os_str(),
+            &pass_envs,
+            &mut floor_pass_out,
+        );
+        assert_eq!(floor_pass_res, Ok(()));
 
         let floor_pass_rendered = String::from_utf8_lossy(&floor_pass_out);
         assert!(floor_pass_rendered.contains("mode=floor"));
@@ -678,15 +817,46 @@ esac
             floor_fail_res.as_ref().is_err_and(|msg| msg.contains(&expected_err)),
             "expected --floor regression failure, got: {floor_fail_res:?}"
         );
+        Ok(())
+    }
 
+    #[test]
+    fn enforces_dual_workspace_and_xtask_floor_gates_end_to_end() -> Result<(), String> {
+        let floor_regions = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions);
+        let floor_functions = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions);
+        let floor_lines = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines);
+        let floor_branches = WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches);
+        let within_slack_json = sample_json(
+            (10_000, 10_000 - (floor_regions - 1), floor_regions - 1),
+            (1_000, 1_000 - (floor_functions - 1)),
+            (8_000, 8_000 - (floor_lines - 1)),
+            (2_000, 2_000 - (floor_branches - 1), floor_branches - 1),
+        );
+
+        let xtask_regions = XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions);
+        let xtask_functions = XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions);
+        let xtask_lines = XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Lines);
+        let xtask_branches = XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches);
+        let xtask_within_slack_json = sample_json(
+            (20_000, 20_000 - (xtask_regions - 2), xtask_regions - 2),
+            (2_000, 2_000 - (xtask_functions - 2)),
+            (15_000, 15_000 - (xtask_lines - 2)),
+            (5_000, 5_000 - (xtask_branches - 2), xtask_branches - 2),
+        );
         let xtask_dir = TestTempDir::new("gate-xtask-dual")?;
         let (xtask_repo, xtask_cargo, xtask_log, xtask_json) =
-            install_fake_cargo(&xtask_dir, &missed_json)?;
+            install_fake_cargo(&xtask_dir, &within_slack_json)?;
+        let xtask_only_json =
+            xtask_dir.write_file("xtask-report.json", &xtask_within_slack_json)?;
         fs::create_dir_all(xtask_repo.join("xtask"))
             .map_err(|err| format!("failed to create xtask dir: {err}"))?;
         fs::write(xtask_repo.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
             .map_err(|err| format!("failed to write xtask/Cargo.toml: {err}"))?;
-        let xtask_envs = base_envs(&xtask_log, &xtask_json, "ok");
+        let mut xtask_envs = base_envs(&xtask_log, &xtask_json, "ok");
+        xtask_envs.push((
+            OsString::from("FAKE_CARGO_XTASK_JSON_FILE"),
+            xtask_only_json.as_os_str().to_os_string(),
+        ));
         let mut dual_out = Vec::new();
         let dual_res = run_with_cargo(
             &xtask_repo,
@@ -700,7 +870,6 @@ esac
         let dual_rendered = String::from_utf8_lossy(&dual_out);
         assert!(dual_rendered.contains("=== WORKSPACE COVERAGE SUMMARY"));
         assert!(dual_rendered.contains("=== XTASK COVERAGE SUMMARY"));
-        let xtask_branches = XTASK_COVERAGE_FLOOR.axis_limit(CoverageAxis::Branches);
         assert!(dual_rendered.contains(&format!("<= {xtask_branches}")));
         let dual_log = fs::read_to_string(&xtask_log)
             .map_err(|err| format!("failed to read `{}`: {err}", xtask_log.display()))?;

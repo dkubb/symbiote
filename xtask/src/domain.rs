@@ -155,6 +155,21 @@ pub struct CoverageFloor {
     max_missed_branches: u64,
 }
 
+/// Four-axis maximum allowed slack below a [`CoverageFloor`] before
+/// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
+#[verin::model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageSlackCap {
+    /// Maximum allowed missed-region slack below the floor limit.
+    max_regions_slack: u64,
+    /// Maximum allowed missed-function slack below the floor limit.
+    max_functions_slack: u64,
+    /// Maximum allowed missed-line slack below the floor limit.
+    max_lines_slack: u64,
+    /// Maximum allowed missed-branch slack below the floor limit.
+    max_branches_slack: u64,
+}
+
 /// Bounded architectural crate tier declared in `[package.metadata.symbiote] tier = 0..=5`.
 #[verin::domain(0..=5)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -917,6 +932,121 @@ verin::verus! {
                     || totals.axis(CoverageAxis::Functions).missed_count() < self.max_missed_functions
                     || totals.axis(CoverageAxis::Lines).missed_count() < self.max_missed_lines
                     || totals.axis(CoverageAxis::Branches).missed_count() < self.max_missed_branches)
+        }
+    }
+
+    impl CoverageSlackCap {
+        /// Specification helper returning the max-allowed slack for `kind`.
+        pub open spec fn spec_axis_cap(self, kind: CoverageAxis) -> u64 {
+            match kind {
+                CoverageAxis::Regions => self.spec_max_regions_slack(),
+                CoverageAxis::Functions => self.spec_max_functions_slack(),
+                CoverageAxis::Lines => self.spec_max_lines_slack(),
+                CoverageAxis::Branches => self.spec_max_branches_slack(),
+            }
+        }
+
+        /// Specification predicate: `true` when `axis` passes `floor` on `kind`
+        /// but drops strictly more than this slack cap below the floor limit.
+        pub open spec fn spec_exceeds_slack(
+            self,
+            floor: CoverageFloor,
+            kind: CoverageAxis,
+            axis: AxisCounts,
+        ) -> bool {
+            let limit = floor.spec_axis_limit(kind) as int;
+            let missed = axis.spec_notcovered() as int;
+            missed <= limit && limit - missed > self.spec_axis_cap(kind) as int
+        }
+
+        /// Specification predicate: `true` when `totals` passes `floor` and no
+        /// axis exceeds its bounded slack cap below `floor`.
+        pub open spec fn spec_within_slack(
+            self,
+            floor: CoverageFloor,
+            totals: CoverageTotals,
+        ) -> bool {
+            floor.spec_passes_floor(totals)
+                && !self.spec_exceeds_slack(floor, CoverageAxis::Regions, totals.spec_regions())
+                && !self.spec_exceeds_slack(floor, CoverageAxis::Functions, totals.spec_functions())
+                && !self.spec_exceeds_slack(floor, CoverageAxis::Lines, totals.spec_lines())
+                && !self.spec_exceeds_slack(floor, CoverageAxis::Branches, totals.spec_branches())
+        }
+
+        /// Construct a [`CoverageSlackCap`] from explicit per-axis headroom margins.
+        #[inline]
+        #[must_use]
+        pub const fn from_limits(
+            max_regions_slack: u64,
+            max_functions_slack: u64,
+            max_lines_slack: u64,
+            max_branches_slack: u64,
+        ) -> (out: Self)
+            ensures
+                out.spec_max_regions_slack() == max_regions_slack,
+                out.spec_max_functions_slack() == max_functions_slack,
+                out.spec_max_lines_slack() == max_lines_slack,
+                out.spec_max_branches_slack() == max_branches_slack,
+        {
+            Self::new(
+                max_regions_slack,
+                max_functions_slack,
+                max_lines_slack,
+                max_branches_slack,
+            )
+        }
+
+        /// Return the maximum allowed slack for `kind`.
+        #[inline]
+        #[must_use]
+        pub const fn axis_cap(self, kind: CoverageAxis) -> (out: u64)
+            ensures
+                out == self.spec_axis_cap(kind),
+        {
+            match kind {
+                CoverageAxis::Regions => self.max_regions_slack,
+                CoverageAxis::Functions => self.max_functions_slack,
+                CoverageAxis::Lines => self.max_lines_slack,
+                CoverageAxis::Branches => self.max_branches_slack,
+            }
+        }
+
+        /// Return `true` when `axis` passes `floor` on `kind` but leaves more
+        /// slack (`limit - missed`) than allowed by this slack cap.
+        #[inline]
+        #[must_use]
+        pub const fn exceeds_slack(
+            self,
+            floor: CoverageFloor,
+            kind: CoverageAxis,
+            axis: AxisCounts,
+        ) -> (out: bool)
+            ensures
+                out == self.spec_exceeds_slack(floor, kind, axis),
+        {
+            let limit = floor.axis_limit(kind);
+            let missed = axis.missed_count();
+            missed <= limit && (limit - missed) > self.axis_cap(kind)
+        }
+
+        /// Return `true` when `totals` passes `floor` and every axis stays
+        /// within the bounded slack cap below `floor`.
+        #[inline]
+        #[must_use]
+        pub const fn within_slack(
+            self,
+            floor: CoverageFloor,
+            totals: CoverageTotals,
+        ) -> (out: bool)
+            ensures
+                out == self.spec_within_slack(floor, totals),
+                out ==> floor.spec_passes_floor(totals),
+        {
+            floor.passes_floor(totals)
+                && !self.exceeds_slack(floor, CoverageAxis::Regions, totals.axis(CoverageAxis::Regions))
+                && !self.exceeds_slack(floor, CoverageAxis::Functions, totals.axis(CoverageAxis::Functions))
+                && !self.exceeds_slack(floor, CoverageAxis::Lines, totals.axis(CoverageAxis::Lines))
+                && !self.exceeds_slack(floor, CoverageAxis::Branches, totals.axis(CoverageAxis::Branches))
         }
     }
 

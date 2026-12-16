@@ -9,7 +9,8 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 pub use crate::domain::{
-    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain, CoverageTotals,
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSlackCap, CoverageToolchain,
+    CoverageTotals,
 };
 
 /// Default pinned nightly toolchain supporting `cargo llvm-cov --branch`.
@@ -44,6 +45,23 @@ pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(7
 /// Ratchet these missed-count limits downward whenever `xtask` coverage improves.
 pub const XTASK_COVERAGE_FLOOR: CoverageFloor =
     CoverageFloor::from_limits(3_375, 310, 2_480, 1_210);
+
+/// Maximum allowed slack below [`WORKSPACE_COVERAGE_FLOOR`] before
+/// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
+///
+/// Current platform slack (regions/functions/lines/branches):
+/// - macOS: floor `720/29/295/62` vs baseline `718/27/292/60` (slack `2/2/3/2`)
+/// - Linux: floor `760/32/320/78` vs baseline `758/30/318/76` (slack `2/2/2/2`)
+pub const WORKSPACE_COVERAGE_SLACK_CAP: CoverageSlackCap =
+    CoverageSlackCap::from_limits(15, 5, 15, 5);
+
+/// Maximum allowed slack below [`XTASK_COVERAGE_FLOOR`] before
+/// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
+///
+/// Current baseline slack (`3375/310/2480/1210` vs `3368/305/2472/1202`) is
+/// `7/5/8/8`, which passes comfortably inside `30/12/30/20`.
+pub const XTASK_COVERAGE_SLACK_CAP: CoverageSlackCap =
+    CoverageSlackCap::from_limits(30, 12, 30, 20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommandSpec {
@@ -267,7 +285,14 @@ fn run_with_cargo(
             .as_bytes(),
         )
         .map_err(|err| format!("failed to write xtask coverage report: {err}"))?;
-        evaluate_gate_for("xtask", "XTASK_COVERAGE_FLOOR", x_totals, mode, XTASK_COVERAGE_FLOOR)
+        evaluate_gate_for(
+            "xtask",
+            "XTASK_COVERAGE_FLOOR",
+            x_totals,
+            mode,
+            XTASK_COVERAGE_FLOOR,
+            XTASK_COVERAGE_SLACK_CAP,
+        )
     } else {
         Ok(())
     };
@@ -319,7 +344,16 @@ fn evaluate_gate_with_floor(
     mode: CoverageMode,
     floor: CoverageFloor,
 ) -> Result<(), String> {
-    evaluate_gate_for("workspace", "WORKSPACE_COVERAGE_FLOOR", totals, mode, floor)
+    evaluate_gate_with_floor_and_slack(totals, mode, floor, WORKSPACE_COVERAGE_SLACK_CAP)
+}
+
+fn evaluate_gate_with_floor_and_slack(
+    totals: CoverageTotals,
+    mode: CoverageMode,
+    floor: CoverageFloor,
+    slack_cap: CoverageSlackCap,
+) -> Result<(), String> {
+    evaluate_gate_for("workspace", "WORKSPACE_COVERAGE_FLOOR", totals, mode, floor, slack_cap)
 }
 
 fn evaluate_gate_for(
@@ -328,6 +362,7 @@ fn evaluate_gate_for(
     totals: CoverageTotals,
     mode: CoverageMode,
     floor: CoverageFloor,
+    slack_cap: CoverageSlackCap,
 ) -> Result<(), String> {
     if !totals.is_non_vacuous() {
         let mut vacuous = Vec::new();
@@ -345,26 +380,53 @@ fn evaluate_gate_for(
     match mode {
         CoverageMode::ReportOnly => Ok(()),
         CoverageMode::Floor => {
-            if floor.passes_floor(totals) {
+            if !floor.passes_floor(totals) {
+                let mut regressed = Vec::new();
+                for &kind in CoverageAxis::members() {
+                    let axis = totals.axis(kind);
+                    if floor.exceeds(kind, axis) {
+                        regressed.push(format!(
+                            "{}: {} missed > floor {} ({}/{})",
+                            kind.as_str(),
+                            axis.missed_count(),
+                            floor.axis_limit(kind),
+                            axis.covered_count(),
+                            axis.total_count(),
+                        ));
+                    }
+                }
+                return Err(format!(
+                    "{scope_label} coverage floor gate failed (ratchet `{floor_const_name}` down when missed counts drop below the floor; pass `--report-only` for inspection): {}",
+                    regressed.join(", ")
+                ));
+            }
+            if slack_cap.within_slack(floor, totals) {
                 return Ok(());
             }
-            let mut regressed = Vec::new();
+            let mut excess_slack = Vec::new();
             for &kind in CoverageAxis::members() {
                 let axis = totals.axis(kind);
-                if floor.exceeds(kind, axis) {
-                    regressed.push(format!(
-                        "{}: {} missed > floor {} ({}/{})",
+                if slack_cap.exceeds_slack(floor, kind, axis) {
+                    let limit = floor.axis_limit(kind);
+                    let missed = axis.missed_count();
+                    let slack = limit.saturating_sub(missed);
+                    excess_slack.push(format!(
+                        "{}: {} missed is {} below floor {} (max slack {})",
                         kind.as_str(),
-                        axis.missed_count(),
-                        floor.axis_limit(kind),
-                        axis.covered_count(),
-                        axis.total_count(),
+                        missed,
+                        slack,
+                        limit,
+                        slack_cap.axis_cap(kind),
                     ));
                 }
             }
             Err(format!(
-                "{scope_label} coverage floor gate failed (ratchet `{floor_const_name}` down when missed counts drop below the floor; pass `--report-only` for inspection): {}",
-                regressed.join(", ")
+                "{scope_label} coverage floor slack cap exceeded: tighten `{floor_const_name}` in `xtask/src/coverage.rs` to lock in the coverage improvement (measured missed: regions={}, functions={}, lines={}, branches={}): {}",
+                totals.axis(CoverageAxis::Regions).missed_count(),
+                totals.axis(CoverageAxis::Functions).missed_count(),
+                totals.axis(CoverageAxis::Lines).missed_count(),
+                totals.axis(CoverageAxis::Branches).missed_count(),
+                excess_slack.join(", ")
             ))
         }
         CoverageMode::Strict => {
