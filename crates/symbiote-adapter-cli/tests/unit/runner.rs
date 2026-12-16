@@ -273,6 +273,78 @@ mod process_exit {
         assert_eq!(FailedProcessExit::Signaled.to_string(), "terminated by signal");
         assert_eq!(ProcessExit::Signaled.to_string(), "terminated by signal");
     }
+
+    mod is_success {
+        use super::*;
+
+        #[test]
+        fn returns_true_only_for_zero_exit_code() {
+            assert!(ProcessExit::SUCCESS.is_success());
+            assert!(!ProcessExit::Exited(ExitCode::const_new::<1>()).is_success());
+            assert!(!ProcessExit::Signaled.is_success());
+        }
+    }
+}
+
+mod exit_code {
+    use schemars::JsonSchema as _;
+
+    use super::*;
+
+    mod as_u8 {
+        use super::*;
+
+        #[test]
+        fn returns_raw_u8_value() {
+            assert_eq!(ExitCode::SUCCESS.as_u8(), 0);
+            assert_eq!(ExitCode::const_new::<42>().as_u8(), 42);
+            assert_eq!(ExitCode::new(u8::MAX).as_u8(), u8::MAX);
+        }
+    }
+
+    #[test]
+    fn round_trips_json_and_matches_u8_transparent_schema() {
+        let code = ExitCode::const_new::<7>();
+        let encoded = serde_json::to_string(&code);
+        assert_eq!(encoded.as_deref().ok(), Some("7"));
+        assert_eq!(serde_json::from_str::<ExitCode>("7").ok(), Some(code));
+        assert!(serde_json::from_str::<ExitCode>("256").is_err());
+        assert_eq!(ExitCode::inline_schema(), u8::inline_schema());
+        assert_eq!(ExitCode::schema_name(), u8::schema_name());
+        assert_eq!(ExitCode::schema_id(), u8::schema_id());
+        assert_eq!(schemars::schema_for!(ExitCode), schemars::schema_for!(u8));
+    }
+}
+
+mod non_zero_exit_code {
+    use core::num::NonZeroU8;
+
+    use schemars::JsonSchema as _;
+
+    use super::*;
+
+    mod as_u8 {
+        use super::*;
+
+        #[test]
+        fn returns_nonzero_u8_value() {
+            assert_eq!(NonZeroExitCode::const_new::<1>().as_u8(), 1);
+            assert_eq!(NonZeroExitCode::const_new::<255>().as_u8(), 255);
+        }
+    }
+
+    #[test]
+    fn round_trips_json_and_matches_nonzero_u8_transparent_schema() {
+        let code = NonZeroExitCode::const_new::<7>();
+        let encoded = serde_json::to_string(&code);
+        assert_eq!(encoded.as_deref().ok(), Some("7"));
+        assert_eq!(serde_json::from_str::<NonZeroExitCode>("7").ok(), Some(code));
+        assert!(serde_json::from_str::<NonZeroExitCode>("0").is_err());
+        assert_eq!(NonZeroExitCode::inline_schema(), NonZeroU8::inline_schema());
+        assert_eq!(NonZeroExitCode::schema_name(), NonZeroU8::schema_name());
+        assert_eq!(NonZeroExitCode::schema_id(), NonZeroU8::schema_id());
+        assert_eq!(schemars::schema_for!(NonZeroExitCode), schemars::schema_for!(NonZeroU8));
+    }
 }
 
 mod stdin_delivery_state {

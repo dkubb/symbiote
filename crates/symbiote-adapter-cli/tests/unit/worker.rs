@@ -327,10 +327,10 @@ mod cli_failure_summary {
                     assert!(err.to_string().contains("is outside 1..="));
                 }
                 assert!(
-                    serde_json::from_str::<crate::worker::SingleLineSummaryText>("\"ok\"").is_ok()
+                    serde_json::from_str::<crate::worker::BoundedSummaryText>("\"ok\"").is_ok()
                 );
                 assert!(
-                    serde_json::from_str::<crate::worker::SingleLineSummaryText>("123").is_err()
+                    serde_json::from_str::<crate::worker::BoundedSummaryText>("123").is_err()
                 );
                 assert_eq!(crate::worker::sanitize_single_line("\x01a\tb c", 16), "a b c");
                 assert_eq!(crate::worker::sanitize_single_line("abcdef", 3), "abc");

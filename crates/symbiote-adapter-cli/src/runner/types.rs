@@ -564,23 +564,41 @@ impl From<&symbiote_provider_contract::PromptText> for CommandStdin {
     }
 }
 
-/// Child-process exit status code (`0..=255`).
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    schemars::JsonSchema,
-)]
-#[serde(transparent)]
-#[schemars(transparent)]
-pub struct ExitCode(u8);
+verin::verus! {
+    /// Child-process exit status code (`0..=255`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct ExitCode(u8);
+}
+
+impl serde::Serialize for ExitCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ExitCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        u8::deserialize(deserializer).map(Self)
+    }
+}
+
+impl schemars::JsonSchema for ExitCode {
+    fn inline_schema() -> bool {
+        u8::inline_schema()
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        u8::schema_name()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        u8::schema_id()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        u8::json_schema(generator)
+    }
+}
 
 impl ExitCode {
     /// Normal zero exit code (`0`).
@@ -599,12 +617,24 @@ impl ExitCode {
     pub const fn const_new<const N: u8>() -> Self {
         Self(N)
     }
+}
 
-    /// Return the underlying `u8` exit code value.
-    #[inline]
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self.0
+verin::verus! {
+    impl ExitCode {
+        /// Spec accessor for the underlying `u8` exit code (`0..=255`).
+        pub closed spec fn spec_value(self) -> u8 {
+            self.0
+        }
+
+        /// Return the underlying `u8` exit code value.
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self.spec_value(),
+        {
+            self.0
+        }
     }
 }
 
@@ -633,26 +663,44 @@ impl fmt::Display for ZeroExitCodeError {
 
 impl core::error::Error for ZeroExitCodeError {}
 
-/// Non-zero child-process exit status code (`1..=255`).
-///
-/// Backed by [`core::num::NonZeroU8`] so `0` is unrepresentable in layout and
-/// `Option<NonZeroExitCode>` has niche-optimized 1-byte size.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    schemars::JsonSchema,
-)]
-#[serde(transparent)]
-#[schemars(transparent)]
-pub struct NonZeroExitCode(core::num::NonZeroU8);
+verin::verus! {
+    /// Non-zero child-process exit status code (`1..=255`).
+    ///
+    /// Backed by [`core::num::NonZeroU8`] so `0` is unrepresentable in layout and
+    /// `Option<NonZeroExitCode>` has niche-optimized 1-byte size.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct NonZeroExitCode(core::num::NonZeroU8);
+}
+
+impl serde::Serialize for NonZeroExitCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for NonZeroExitCode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        core::num::NonZeroU8::deserialize(deserializer).map(Self)
+    }
+}
+
+impl schemars::JsonSchema for NonZeroExitCode {
+    fn inline_schema() -> bool {
+        core::num::NonZeroU8::inline_schema()
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        core::num::NonZeroU8::schema_name()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        core::num::NonZeroU8::schema_id()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        core::num::NonZeroU8::json_schema(generator)
+    }
+}
 
 const _: () =
     assert!(core::mem::size_of::<Option<NonZeroExitCode>>() == core::mem::size_of::<u8>());
@@ -694,18 +742,31 @@ impl NonZeroExitCode {
         }
     }
 
-    /// Return the underlying non-zero `u8` exit code value (`1..=255`).
-    #[inline]
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self.0.get()
-    }
-
     /// Return the underlying [`core::num::NonZeroU8`] value.
     #[inline]
     #[must_use]
     pub const fn as_non_zero(self) -> core::num::NonZeroU8 {
         self.0
+    }
+}
+
+verin::verus! {
+    impl NonZeroExitCode {
+        /// Spec accessor for the underlying non-zero `u8` exit code (`1..=255`).
+        pub closed spec fn spec_value(self) -> u8 {
+            self.0.get()
+        }
+
+        /// Return the underlying non-zero `u8` exit code value (`1..=255`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self.spec_value(),
+                1 <= out && out <= 255,
+        {
+            self.0.get()
+        }
     }
 }
 
@@ -766,25 +827,20 @@ impl fmt::Display for FailedProcessExit {
     }
 }
 
-/// Explicit child-process termination outcome separating normal exit codes from signal termination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProcessExit {
-    /// Process exited normally with a bounded [`ExitCode`] (`0..=255`).
-    Exited(ExitCode),
-    /// Process was terminated by an OS signal and produced no exit code.
-    Signaled,
+verin::verus! {
+    /// Explicit child-process termination outcome separating normal exit codes from signal termination.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ProcessExit {
+        /// Process exited normally with a bounded [`ExitCode`] (`0..=255`).
+        Exited(ExitCode),
+        /// Process was terminated by an OS signal and produced no exit code.
+        Signaled,
+    }
 }
 
 impl ProcessExit {
     /// Normal zero-status completion (`ProcessExit::Exited(ExitCode::SUCCESS)`).
     pub const SUCCESS: Self = Self::Exited(ExitCode::SUCCESS);
-
-    /// Return `true` if and only if the process exited cleanly with status `0`.
-    #[inline]
-    #[must_use]
-    pub const fn is_success(self) -> bool {
-        matches!(self, Self::Exited(code) if code.as_u8() == 0)
-    }
 
     /// Return the bounded [`ExitCode`] when the process exited normally, or `None` if signaled.
     #[inline]
@@ -805,6 +861,31 @@ impl ProcessExit {
             Self::Exited(code) => core::num::NonZeroU8::new(code.as_u8())
                 .map(|nz| FailedProcessExit::Exited(NonZeroExitCode::new(nz))),
             Self::Signaled => Some(FailedProcessExit::Signaled),
+        }
+    }
+}
+
+verin::verus! {
+    impl ProcessExit {
+        /// Spec predicate for [`Self::is_success`].
+        pub open spec fn spec_is_success(self) -> bool {
+            match self {
+                ProcessExit::Exited(code) => code.spec_value() == 0,
+                ProcessExit::Signaled => false,
+            }
+        }
+
+        /// Return `true` if and only if the process exited cleanly with status `0`.
+        #[inline]
+        #[must_use]
+        pub const fn is_success(self) -> (out: bool)
+            ensures
+                out == self.spec_is_success(),
+        {
+            match self {
+                Self::Exited(code) => code.as_u8() == 0,
+                Self::Signaled => false,
+            }
         }
     }
 }

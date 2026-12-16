@@ -119,13 +119,42 @@ impl fmt::Display for WorkflowNetError {
 
 impl core::error::Error for WorkflowNetError {}
 
-/// Validated `PetriNet` with one unwritten `entry`, one unread `exit`, and optional `Terminal` places.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkflowNet<A, G = GuardTag> {
-    net: PetriNet<A, G>,
-    endpoints: WorkflowEndpoints,
-    terminals: Vec<PlaceId>,
+verin::verus! {
+    /// Validated `PetriNet` with one unwritten `entry`, one unread `exit`, and optional `Terminal` places.
+    pub struct WorkflowNet<A, G = GuardTag> {
+        net: PetriNet<A, G>,
+        endpoints: WorkflowEndpoints,
+        terminals: Vec<PlaceId>,
+    }
 }
+
+impl<A: fmt::Debug, G: fmt::Debug> fmt::Debug for WorkflowNet<A, G> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkflowNet")
+            .field("net", &self.net)
+            .field("endpoints", &self.endpoints)
+            .field("terminals", &self.terminals)
+            .finish()
+    }
+}
+
+impl<A: Clone, G: Clone> Clone for WorkflowNet<A, G> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { net: self.net.clone(), endpoints: self.endpoints, terminals: self.terminals.clone() }
+    }
+}
+
+impl<A: PartialEq, G: PartialEq> PartialEq for WorkflowNet<A, G> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.net == other.net
+            && self.endpoints == other.endpoints
+            && self.terminals == other.terminals
+    }
+}
+
+impl<A: Eq, G: Eq> Eq for WorkflowNet<A, G> {}
 
 impl<A, G> WorkflowNet<A, G> {
     /// Validate and construct a `WorkflowNet` over a validated `PetriNet`.

@@ -72,28 +72,89 @@ impl fmt::Display for TransitionError {
 
 impl core::error::Error for TransitionError {}
 
-/// Body of a `Transition`, either an atomic action or a nested `WorkflowNet`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(
-    feature = "serde",
-    serde(bound(deserialize = "A: serde::Deserialize<'de>, G: serde::Deserialize<'de> + Eq"))
-)]
-pub enum TransitionBody<A, G = GuardTag> {
-    /// Executable atomic `Transition` carrying a domain-defined payload.
+verin::verus! {
+    /// Body of a `Transition`, either an atomic action or a nested `WorkflowNet`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum TransitionBody<A, G = GuardTag> {
+        /// Executable atomic `Transition` carrying a domain-defined payload.
+        Atomic(A),
+        /// Composite `Transition` invoking a nested validated `WorkflowNet`.
+        Composite(Box<WorkflowNet<A, G>>),
+    }
+
+    /// Validated `Transition` declaring ordered input ports, output places, and a body.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Transition<A, G = GuardTag> {
+        id: TransitionId,
+        inputs: Vec<InputPort<G>>,
+        outputs: Vec<PlaceId>,
+        body: TransitionBody<A, G>,
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+enum TransitionBodyWireRef<'a, A, G> {
+    Atomic(&'a A),
+    Composite(&'a WorkflowNet<A, G>),
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(bound(deserialize = "A: serde::Deserialize<'de>, G: serde::Deserialize<'de> + Eq"))]
+enum TransitionBodyWire<A, G> {
     Atomic(A),
-    /// Composite `Transition` invoking a nested validated `WorkflowNet`.
     Composite(Box<WorkflowNet<A, G>>),
 }
 
-/// Validated `Transition` declaring ordered input ports, output places, and a body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct Transition<A, G = GuardTag> {
+#[cfg(feature = "serde")]
+impl<A: serde::Serialize, G: serde::Serialize> serde::Serialize for TransitionBody<A, G> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Atomic(action) => {
+                TransitionBodyWireRef::<A, G>::Atomic(action).serialize(serializer)
+            }
+            Self::Composite(child) => {
+                TransitionBodyWireRef::<A, G>::Composite(child).serialize(serializer)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, A, G> serde::Deserialize<'de> for TransitionBody<A, G>
+where
+    A: serde::Deserialize<'de>,
+    G: serde::Deserialize<'de> + Eq,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match TransitionBodyWire::<A, G>::deserialize(deserializer)? {
+            TransitionBodyWire::Atomic(action) => Ok(Self::Atomic(action)),
+            TransitionBodyWire::Composite(child) => Ok(Self::Composite(child)),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+struct TransitionWireRef<'a, A, G> {
     id: TransitionId,
-    inputs: Vec<InputPort<G>>,
-    outputs: Vec<PlaceId>,
-    body: TransitionBody<A, G>,
+    inputs: &'a [InputPort<G>],
+    outputs: &'a [PlaceId],
+    body: &'a TransitionBody<A, G>,
+}
+
+#[cfg(feature = "serde")]
+impl<A: serde::Serialize, G: serde::Serialize> serde::Serialize for Transition<A, G> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        TransitionWireRef {
+            id: self.id,
+            inputs: &self.inputs,
+            outputs: &self.outputs,
+            body: &self.body,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl<A, G> Transition<A, G> {
@@ -198,18 +259,6 @@ impl<A, G> Transition<A, G> {
         self.inputs.iter().filter(|port| port.is_control())
     }
 
-    /// Return `true` when this `Transition` has an `Atomic` body.
-    #[must_use]
-    pub const fn is_atomic(&self) -> bool {
-        matches!(self.body, TransitionBody::Atomic(_))
-    }
-
-    /// Return `true` when this `Transition` has a `Composite` body.
-    #[must_use]
-    pub const fn is_composite(&self) -> bool {
-        matches!(self.body, TransitionBody::Composite(_))
-    }
-
     /// Construct a `Transition` from parts already validated by `splice`.
     pub(crate) const fn from_spliced_parts(
         id: TransitionId,
@@ -218,6 +267,40 @@ impl<A, G> Transition<A, G> {
         body: TransitionBody<A, G>,
     ) -> Self {
         Self { id, inputs, outputs, body }
+    }
+}
+
+verin::verus! {
+    impl<A, G> Transition<A, G> {
+        /// Spec predicate for [`Self::is_atomic`].
+        pub closed spec fn spec_is_atomic(&self) -> bool {
+            self.body is Atomic
+        }
+
+        /// Spec predicate for [`Self::is_composite`].
+        pub closed spec fn spec_is_composite(&self) -> bool {
+            self.body is Composite
+        }
+
+        /// Return `true` when this `Transition` has an `Atomic` body.
+        #[must_use]
+        pub const fn is_atomic(&self) -> (out: bool)
+            ensures
+                out == self.spec_is_atomic(),
+                out <==> !self.spec_is_composite(),
+        {
+            matches!(self.body, TransitionBody::Atomic(_))
+        }
+
+        /// Return `true` when this `Transition` has a `Composite` body.
+        #[must_use]
+        pub const fn is_composite(&self) -> (out: bool)
+            ensures
+                out == self.spec_is_composite(),
+                out <==> !self.spec_is_atomic(),
+        {
+            matches!(self.body, TransitionBody::Composite(_))
+        }
     }
 }
 
@@ -326,12 +409,28 @@ impl fmt::Display for PetriNetError {
 
 impl core::error::Error for PetriNetError {}
 
-/// Validated, immutable, constrained Colored Petri Net satisfying `ConflictsResolved`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct PetriNet<A, G = GuardTag> {
-    places: Vec<PlaceId>,
-    transitions: Vec<Transition<A, G>>,
+verin::verus! {
+    /// Validated, immutable, constrained Colored Petri Net satisfying `ConflictsResolved`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PetriNet<A, G = GuardTag> {
+        places: Vec<PlaceId>,
+        transitions: Vec<Transition<A, G>>,
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+struct PetriNetWireRef<'a, A, G> {
+    places: &'a [PlaceId],
+    transitions: &'a [Transition<A, G>],
+}
+
+#[cfg(feature = "serde")]
+impl<A: serde::Serialize, G: serde::Serialize> serde::Serialize for PetriNet<A, G> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        PetriNetWireRef { places: &self.places, transitions: &self.transitions }
+            .serialize(serializer)
+    }
 }
 
 impl<A, G> PetriNet<A, G> {

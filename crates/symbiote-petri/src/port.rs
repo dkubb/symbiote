@@ -2,14 +2,31 @@
 
 use crate::id::{GuardTag, PlaceId, PortKind};
 
-/// Guarded input arc connecting a `Place` to a `Transition`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-pub struct InputPort<G = GuardTag> {
+verin::verus! {
+    /// Guarded input arc connecting a `Place` to a `Transition`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct InputPort<G = GuardTag> {
+        place: PlaceId,
+        kind: PortKind,
+        guard: Option<G>,
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+struct InputPortWireRef<'a, G> {
     place: PlaceId,
     kind: PortKind,
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
-    guard: Option<G>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard: &'a Option<G>,
+}
+
+#[cfg(feature = "serde")]
+impl<G: serde::Serialize> serde::Serialize for InputPort<G> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        InputPortWireRef { place: self.place, kind: self.kind, guard: &self.guard }
+            .serialize(serializer)
+    }
 }
 
 #[cfg(feature = "serde")]
@@ -112,17 +129,32 @@ impl<G> InputPort<G> {
     pub const fn guard(&self) -> Option<&G> {
         self.guard.as_ref()
     }
+}
 
-    /// Return `true` when this arc has kind `PortKind::Dependency`.
-    #[must_use]
-    pub const fn is_dependency(&self) -> bool {
-        matches!(self.kind, PortKind::Dependency)
-    }
+verin::verus! {
+    impl<G> InputPort<G> {
+        /// Spec accessor for the `PortKind` classification of this arc.
+        pub closed spec fn spec_kind(&self) -> PortKind {
+            self.kind
+        }
 
-    /// Return `true` when this arc has kind `PortKind::Control`.
-    #[must_use]
-    pub const fn is_control(&self) -> bool {
-        matches!(self.kind, PortKind::Control)
+        /// Return `true` when this arc has kind `PortKind::Dependency`.
+        #[must_use]
+        pub const fn is_dependency(&self) -> (out: bool)
+            ensures
+                out <==> self.spec_kind() == PortKind::Dependency,
+        {
+            matches!(self.kind, PortKind::Dependency)
+        }
+
+        /// Return `true` when this arc has kind `PortKind::Control`.
+        #[must_use]
+        pub const fn is_control(&self) -> (out: bool)
+            ensures
+                out <==> self.spec_kind() == PortKind::Control,
+        {
+            matches!(self.kind, PortKind::Control)
+        }
     }
 }
 

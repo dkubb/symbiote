@@ -173,13 +173,15 @@ impl core::fmt::Display for CliFailureSummaryError {
 
 impl core::error::Error for CliFailureSummaryError {}
 
-#[verin::domain(bytes(1..=1024), predicate(SingleLineSummary), error_copy)]
+#[verin::domain(bytes(1..=1024), error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct SingleLineSummaryText(String);
+struct BoundedSummaryText(String);
 
-/// Bounded single-line UTF-8 diagnostic summary describing a CLI `Job` failure (`1..=1024` bytes).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CliFailureSummary(SingleLineSummaryText);
+verin::verus! {
+    /// Bounded single-line UTF-8 diagnostic summary describing a CLI `Job` failure (`1..=1024` bytes).
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CliFailureSummary(BoundedSummaryText);
+}
 
 impl CliFailureSummary {
     /// Trim leading and trailing ASCII whitespace and construct a validated
@@ -192,35 +194,72 @@ impl CliFailureSummary {
     pub fn try_new(raw: String) -> Result<Self, CliFailureSummaryError> {
         let trimmed = raw.trim_ascii();
         let normalized = if trimmed.len() == raw.len() { raw } else { trimmed.to_owned() };
-        SingleLineSummaryText::try_new(normalized).map(Self).map_err(|err| match err {
-            SingleLineSummaryTextError::ByteLen { actual } => {
+        let bounded = BoundedSummaryText::try_new(normalized).map_err(|err| match err {
+            BoundedSummaryTextError::ByteLen { actual } => {
                 CliFailureSummaryError::ByteLen { actual }
             }
-            SingleLineSummaryTextError::SingleLineSummary(e) => {
-                CliFailureSummaryError::SingleLine(e)
+        })?;
+        <SingleLineSummary as verin::Predicate<str>>::check(bounded.as_str())
+            .map_err(CliFailureSummaryError::SingleLine)?;
+        Ok(Self(bounded))
+    }
+}
+
+verin::verus! {
+    #[cfg(verus_keep_ghost)]
+    impl vstd::prelude::View for CliFailureSummary {
+        type V = vstd::prelude::Seq<u8>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl CliFailureSummary {
+        /// Borrow the validated single-line summary text.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 1024,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self.0);
             }
-        })
-    }
+            self.0.as_str()
+        }
 
-    /// Borrow the validated single-line summary text.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
+        /// Borrow the underlying validated [`String`].
+        #[inline]
+        #[must_use]
+        pub fn as_inner(&self) -> (out: &String)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 1024,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self.0);
+            }
+            self.0.as_inner()
+        }
 
-    /// Borrow the underlying validated [`String`].
-    #[inline]
-    #[must_use]
-    pub fn as_inner(&self) -> &String {
-        self.0.as_inner()
-    }
-
-    /// Consume this summary and return the underlying validated [`String`].
-    #[inline]
-    #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0.into_inner()
+        /// Consume this summary and return the underlying validated [`String`].
+        #[inline]
+        #[must_use]
+        pub fn into_inner(self) -> (out: String)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 1024,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self.0);
+            }
+            self.0.into_inner()
+        }
     }
 }
 
