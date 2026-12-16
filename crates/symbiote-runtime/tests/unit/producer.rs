@@ -5,14 +5,12 @@ use symbiote_kernel::ArtifactDigest;
 use verin::DomainType;
 
 use super::{
-    ProducerDescriptor, ProducerPatternRef, ProducerProvenance, ProviderName, RecordedProducer,
+    ProducerDescriptor, ProducerDescriptorDecodeError, ProducerDescriptorLookup,
+    ProducerPatternRef, ProducerProvenance, ProviderName, RecordedProducer,
 };
-#[cfg(feature = "serde")]
-use super::{ProducerDescriptorDecodeError, ProducerDescriptorLookup};
 use crate::artifact_store::{
     ArtifactLookup, ArtifactStore, ArtifactStoreError, InMemoryArtifactStore,
 };
-#[cfg(feature = "serde")]
 use crate::domain::{ArtifactStatus, FormatVersion, PersistedArtifactKind};
 
 const FLAG_MODEL: u8 = 1 << 0;
@@ -164,6 +162,7 @@ mod producer_descriptor {
     fn constructs_accessors_and_canonical_json_encoding() {
         let checked = (|| -> Option<()> {
             let minimal = sample_descriptor(FLAGS_MINIMAL)?;
+            assert_eq!(minimal.format_version(), FormatVersion::CURRENT);
             assert_eq!(minimal.provider().as_str(), "codex");
             assert_eq!(minimal.model(), None);
             assert_eq!(minimal.instruction_digest(), None);
@@ -197,34 +196,257 @@ mod producer_descriptor {
         assert_eq!(checked, Some(()));
     }
 
+    mod format_version {
+        use super::*;
+
+        #[test]
+        fn defaults_to_current_and_preserves_explicit_override() {
+            let checked = sample_descriptor(FLAGS_MINIMAL).map(|desc| {
+                assert_eq!(desc.format_version(), FormatVersion::CURRENT);
+                assert_eq!(
+                    desc.clone().with_format_version(FormatVersion::LEGACY_V0).format_version(),
+                    FormatVersion::LEGACY_V0
+                );
+                assert_eq!(
+                    desc.with_format_version(FormatVersion::V1).format_version(),
+                    FormatVersion::V1
+                );
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod with_format_version {
+        use super::*;
+
+        #[test]
+        fn updates_format_version_without_altering_other_fields() {
+            let checked = sample_descriptor(FLAGS_V1_FULL).map(|desc| {
+                let v1 = desc.clone().with_format_version(FormatVersion::V1);
+                assert_eq!(v1.format_version(), FormatVersion::V1);
+                assert_eq!(v1.provider(), desc.provider());
+                assert_eq!(v1.model(), desc.model());
+                assert_eq!(v1.instruction_digest(), desc.instruction_digest());
+                assert_eq!(v1.prompt_digest(), desc.prompt_digest());
+                assert_eq!(v1.pattern(), desc.pattern());
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod encode_canonical_json_for_version {
+        use super::*;
+
+        #[test]
+        fn emits_v0_omitted_and_v1_v2_explicit_format_versions() {
+            let checked = (|| -> Option<()> {
+                let desc = sample_descriptor(FLAGS_V1_FULL)?;
+                let v0 = String::from_utf8(
+                    desc.encode_canonical_json_for_version(FormatVersion::LEGACY_V0),
+                )
+                .ok()?;
+                let v1 =
+                    String::from_utf8(desc.encode_canonical_json_for_version(FormatVersion::V1))
+                        .ok()?;
+                let v2 = String::from_utf8(
+                    desc.encode_canonical_json_for_version(FormatVersion::CURRENT),
+                )
+                .ok()?;
+                assert!(v0.starts_with(r#"{"provider":"codex""#));
+                assert!(!v0.contains("format_version"));
+                assert!(v1.starts_with(r#"{"format_version":1,"provider":"codex""#));
+                assert!(v2.starts_with(r#"{"format_version":2,"provider":"codex""#));
+                assert_eq!(
+                    desc.clone()
+                        .with_format_version(FormatVersion::LEGACY_V0)
+                        .encode_canonical_json(),
+                    v0.as_bytes()
+                );
+                assert_eq!(
+                    desc.with_format_version(FormatVersion::V1).encode_canonical_json(),
+                    v1.as_bytes()
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod decode_canonical_json {
+        use super::*;
+
+        #[test]
+        fn decodes_canonical_v0_v1_v2_and_rejects_future_non_canonical_and_malformed() {
+            let checked = (|| -> Option<()> {
+                for version in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT]
+                {
+                    for flags in 0u8..16 {
+                        let desc = sample_descriptor(flags)?.with_format_version(version);
+                        let bytes = desc.encode_canonical_json();
+                        assert_eq!(ProducerDescriptor::decode_canonical_json(&bytes), Ok(desc));
+                    }
+                }
+
+                let future = br#"{"format_version":3,"provider":"codex","future":true}"#;
+                assert!(matches!(
+                    ProducerDescriptor::decode_canonical_json(future),
+                    Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err))
+                        if err.artifact() == PersistedArtifactKind::ProducerDescriptor
+                            && err.found() == 3
+                            && err.max_supported() == FormatVersion::CURRENT
+                ));
+                assert!(matches!(
+                    ProducerDescriptor::decode_canonical_json(br#"{"format_version":999}"#),
+                    Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err))
+                        if err.found() == 999
+                ));
+
+                // Malformed, non-canonical, and invalid-domain payloads all fail closed.
+                let bad_inputs: &[&[u8]] = &[
+                    &[0xff, 0xfe],
+                    b"not-an-object",
+                    b" {\"format_version\":2,\"provider\":\"codex\"}",
+                    br#"{"format_version":"bad","provider":"codex"}"#,
+                    br#"{"format_version":2}"#,
+                    br#"{"format_version":0,"provider":"codex"}"#,
+                    br#"{"format_version":02,"provider":"codex"}"#,
+                    br#"{"format_version":2,"provider":"codex"#,
+                    br#"{"format_version":2,"provider":"co\"dex"}"#,
+                    br#"{"format_version":2,"provider":" codex "}"#,
+                    br#"{"format_version":2,"provider":"BAD"}"#,
+                    br#"{"format_version":2,"provider":"codex","model":"bad model"}"#,
+                    br#"{"format_version":2,"provider":"codex","instruction_digest":"not-hex"}"#,
+                    br#"{"format_version":2,"provider":"codex","prompt_digest":"not-hex"}"#,
+                    br#"{"format_version":2,"provider":"codex","pattern":{"id":"BAD","version":1}}"#,
+                    br#"{"format_version":2,"provider":"codex","pattern":{"id":"ok"}}"#,
+                    br#"{"format_version":2,"provider":"codex","pattern":{"id":"ok","version":bad}}"#,
+                    br#"{"format_version":2,"provider":"codex","pattern":{"id":"ok","version":0}}"#,
+                    br#"{"format_version":2,"provider":"codex","pattern":{"id":"ok","version":1}"#,
+                    br#"{"format_version":2,"provider":"codex","extra":1}"#,
+                    br#"{"format_version":2,"provider":"codex","pattern":{"id":"ok","version":1},"extra":1}"#,
+                ];
+                for bad in bad_inputs {
+                    let res = ProducerDescriptor::decode_canonical_json(bad);
+                    assert!(
+                        matches!(res, Err(ProducerDescriptorDecodeError::InvalidPayload(_))),
+                        "expected InvalidPayload for {:?}, got {res:?}",
+                        String::from_utf8_lossy(bad)
+                    );
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod load_canonical_from {
+        use super::*;
+
+        struct CorruptedCanonicalStore {
+            digest: ArtifactDigest,
+            bytes: Vec<u8>,
+        }
+
+        impl ArtifactStore for CorruptedCanonicalStore {
+            fn put(&mut self, _bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+                Ok(self.digest.clone())
+            }
+
+            fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+                if digest == &self.digest {
+                    ArtifactLookup::Available(self.bytes.clone())
+                } else {
+                    ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+                }
+            }
+        }
+
+        #[test]
+        fn resolves_v0_v1_v2_and_classifies_missing_corrupt_future_and_invalid() {
+            let checked = (|| -> Option<()> {
+                let mut store = InMemoryArtifactStore::new();
+                for version in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT]
+                {
+                    let desc = sample_descriptor(FLAGS_V1_FULL)?.with_format_version(version);
+                    let digest = desc.store_in(&mut store).ok()?;
+                    let found = ProducerDescriptor::load_canonical_from(&store, &digest);
+                    assert_eq!(found, ProducerDescriptorLookup::Available(desc));
+                    assert_eq!(found.status(), ArtifactStatus::Available);
+                }
+
+                let absent = ArtifactDigest::from_bytes(b"missing-canonical").ok()?;
+                let missing = ProducerDescriptor::load_canonical_from(&store, &absent);
+                assert_eq!(
+                    missing,
+                    ProducerDescriptorLookup::Unavailable(ArtifactStatus::DurablyMissing)
+                );
+                assert_eq!(missing.status(), ArtifactStatus::DurablyMissing);
+
+                let desc = sample_descriptor(FLAGS_FULL)?;
+                let digest = desc.content_digest().ok()?;
+                let corrupt = CorruptedCanonicalStore {
+                    digest: digest.clone(),
+                    bytes: b"mismatched".to_vec(),
+                };
+                assert_eq!(
+                    ProducerDescriptor::load_canonical_from(&corrupt, &digest),
+                    ProducerDescriptorLookup::Unavailable(ArtifactStatus::Invalid)
+                );
+
+                let future_digest =
+                    store.put(br#"{"format_version":3,"provider":"codex"}"#).ok()?;
+                let future_lookup = ProducerDescriptor::load_canonical_from(&store, &future_digest);
+                assert!(matches!(
+                    future_lookup,
+                    ProducerDescriptorLookup::UnsupportedFormatVersion(err) if err.found() == 3
+                ));
+                assert_eq!(future_lookup.status(), ArtifactStatus::Invalid);
+
+                let bad_digest = store.put(br#"{"format_version":2,"bad":true}"#).ok()?;
+                let bad_lookup = ProducerDescriptor::load_canonical_from(&store, &bad_digest);
+                assert!(matches!(bad_lookup, ProducerDescriptorLookup::InvalidPayload(_)));
+                assert_eq!(bad_lookup.status(), ArtifactStatus::Invalid);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
     mod encode_canonical_json {
         use super::*;
 
         #[test]
         fn matches_serde_json_serialization_byte_for_byte() {
             let checked = (|| -> Option<()> {
-                for flags in 0u8..16 {
-                    let desc = sample_descriptor(flags)?;
-                    let canonical = desc.encode_canonical_json();
-                    #[cfg(feature = "serde")]
-                    {
-                        let via_serde = serde_json::to_vec(&desc).ok()?;
-                        assert_eq!(canonical, via_serde);
-                        let decoded: ProducerDescriptor =
-                            serde_json::from_slice(&canonical).ok()?;
-                        assert_eq!(decoded, desc);
-                        let canonical_str = core::str::from_utf8(&canonical).ok()?;
+                for version in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT]
+                {
+                    for flags in 0u8..16 {
+                        let desc = sample_descriptor(flags)?.with_format_version(version);
+                        let canonical = desc.encode_canonical_json();
+                        #[cfg(feature = "serde")]
+                        {
+                            let via_serde = serde_json::to_vec(&desc).ok()?;
+                            assert_eq!(canonical, via_serde);
+                            let decoded: ProducerDescriptor =
+                                serde_json::from_slice(&canonical).ok()?;
+                            assert_eq!(decoded, desc);
+                            let canonical_str = core::str::from_utf8(&canonical).ok()?;
+                            assert_eq!(
+                                serde_json::from_str::<ProducerDescriptor>(canonical_str)
+                                    .ok()
+                                    .as_ref(),
+                                Some(&desc)
+                            );
+                            assert!(serde_json::from_str::<ProducerDescriptor>("{}").is_err());
+                            assert!(
+                                serde_json::from_str::<ProducerDescriptor>("not-json").is_err()
+                            );
+                        }
                         assert_eq!(
-                            serde_json::from_str::<ProducerDescriptor>(canonical_str).ok().as_ref(),
-                            Some(&desc)
+                            ArtifactDigest::from_bytes(&canonical).ok(),
+                            desc.content_digest().ok()
                         );
-                        assert!(serde_json::from_str::<ProducerDescriptor>("{}").is_err());
-                        assert!(serde_json::from_str::<ProducerDescriptor>("not-json").is_err());
                     }
-                    assert_eq!(
-                        ArtifactDigest::from_bytes(&canonical).ok(),
-                        desc.content_digest().ok()
-                    );
                 }
                 Some(())
             })();
@@ -263,17 +485,24 @@ mod producer_descriptor {
         #[test]
         fn decodes_v0_v1_v2_and_rejects_future_versions_unknown_fields_and_malformed_json() {
             let checked = (|| -> Option<()> {
-                let expected_v1 = sample_descriptor(FLAGS_V1_FULL)?;
+                let expected_v0 =
+                    sample_descriptor(FLAGS_V1_FULL)?.with_format_version(FormatVersion::LEGACY_V0);
+                let expected_v1 =
+                    sample_descriptor(FLAGS_V1_FULL)?.with_format_version(FormatVersion::V1);
                 let instr = expected_v1.instruction_digest()?.as_str().to_owned();
                 let v0 = format!(
                     r#"{{"provider":"codex","model":"gpt-5","instruction_digest":"{instr}","pattern":{{"id":"remediation","version":2}}}}"#
                 );
-                assert_eq!(ProducerDescriptor::decode_json(v0.as_bytes()), Ok(expected_v1.clone()));
+                let decoded_v0 = ProducerDescriptor::decode_json(v0.as_bytes());
+                assert_eq!(decoded_v0, Ok(expected_v0));
+                assert_eq!(decoded_v0.ok()?.encode_canonical_json(), v0.as_bytes());
 
                 let v1 = format!(
                     r#"{{"format_version":1,"provider":"codex","model":"gpt-5","instruction_digest":"{instr}","pattern":{{"id":"remediation","version":2}}}}"#
                 );
-                assert_eq!(ProducerDescriptor::decode_json(v1.as_bytes()), Ok(expected_v1));
+                let decoded_v1 = ProducerDescriptor::decode_json(v1.as_bytes());
+                assert_eq!(decoded_v1, Ok(expected_v1));
+                assert_eq!(decoded_v1.ok()?.encode_canonical_json(), v1.as_bytes());
 
                 let expected_v2 = sample_descriptor(FLAGS_FULL)?;
                 let v2 = expected_v2.encode_canonical_json();

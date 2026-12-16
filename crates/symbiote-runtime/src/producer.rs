@@ -1,16 +1,12 @@
 //! Bounded, content-addressed `ProducerDescriptor` domain model and `ArtifactStore` codec.
 
-#[cfg(feature = "serde")]
 use core::fmt;
 use core::fmt::Write as _;
 
 use symbiote_atlas::{ModelName, PatternId, PatternVersion};
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
 
-#[cfg(feature = "serde")]
-use crate::artifact_store::ArtifactLookup;
-use crate::artifact_store::{ArtifactStore, ArtifactStoreError};
-#[cfg(feature = "serde")]
+use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
 use crate::domain::{
     ArtifactStatus, FormatVersion, PersistedArtifactKind, UnsupportedFormatVersion,
 };
@@ -96,12 +92,14 @@ impl ProducerPatternRef {
     }
 }
 
-/// Bounded, content-addressed `ProducerDescriptor` naming the provider, optional
-/// [`ModelName`], optional standing instruction policy [`ArtifactDigest`],
-/// optional rendered outbound prompt [`ArtifactDigest`], and optional versioned
-/// [`ProducerPatternRef`] stored in [`ArtifactStore`].
+/// Bounded, content-addressed `ProducerDescriptor` naming the persisted
+/// [`FormatVersion`], provider, optional [`ModelName`], optional standing
+/// instruction policy [`ArtifactDigest`], optional rendered outbound prompt
+/// [`ArtifactDigest`], and optional versioned [`ProducerPatternRef`] stored in
+/// [`ArtifactStore`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProducerDescriptor {
+    format_version: FormatVersion,
     provider: ProviderName,
     model: Option<ModelName>,
     instruction_digest: Option<ArtifactDigest>,
@@ -110,7 +108,8 @@ pub struct ProducerDescriptor {
 }
 
 impl ProducerDescriptor {
-    /// Construct a [`ProducerDescriptor`] without a `Pattern` reference.
+    /// Construct a [`ProducerDescriptor`] at [`FormatVersion::CURRENT`] without
+    /// a `Pattern` reference.
     #[inline]
     #[must_use]
     pub const fn new(
@@ -119,7 +118,22 @@ impl ProducerDescriptor {
         instruction_digest: Option<ArtifactDigest>,
         prompt_digest: Option<ArtifactDigest>,
     ) -> Self {
-        Self { provider, model, instruction_digest, prompt_digest, pattern: None }
+        Self {
+            format_version: FormatVersion::CURRENT,
+            provider,
+            model,
+            instruction_digest,
+            prompt_digest,
+            pattern: None,
+        }
+    }
+
+    /// Override the persisted [`FormatVersion`] of this [`ProducerDescriptor`].
+    #[inline]
+    #[must_use]
+    pub const fn with_format_version(mut self, format_version: FormatVersion) -> Self {
+        self.format_version = format_version;
+        self
     }
 
     /// Attach an exact versioned [`ProducerPatternRef`] to this [`ProducerDescriptor`].
@@ -128,6 +142,13 @@ impl ProducerDescriptor {
     pub fn with_pattern(mut self, pattern: ProducerPatternRef) -> Self {
         self.pattern = Some(pattern);
         self
+    }
+
+    /// Return the persisted [`FormatVersion`] of this [`ProducerDescriptor`].
+    #[inline]
+    #[must_use]
+    pub const fn format_version(&self) -> FormatVersion {
+        self.format_version
     }
 
     /// Borrow the validated [`ProviderName`].
@@ -166,15 +187,25 @@ impl ProducerDescriptor {
     }
 
     /// Encode this [`ProducerDescriptor`] into deterministic canonical JSON bytes
-    /// carrying explicit `"format_version":2`.
+    /// for an explicit [`FormatVersion`].
     ///
-    /// Every field is bounded by `verin` to strict ASCII tokens containing zero
-    /// JSON escape characters, so this canonical representation is identical with
-    /// or without the `serde` feature enabled.
+    /// Legacy v0 (`0`) omits `"format_version"`; v1 (`1`) and v2 (`2`) emit an
+    /// explicit leading `"format_version"` field. Every field is bounded by
+    /// `verin` to strict ASCII tokens containing zero JSON escape characters,
+    /// so this canonical representation is identical with or without `serde`.
     #[must_use]
-    pub fn encode_canonical_json(&self) -> Vec<u8> {
+    pub fn encode_canonical_json_for_version(&self, format_version: FormatVersion) -> Vec<u8> {
         let mut out = String::with_capacity(256);
-        let _ = write!(out, r#"{{"format_version":2,"provider":"{}""#, self.provider.as_str());
+        if format_version.is_legacy() {
+            let _ = write!(out, r#"{{"provider":"{}""#, self.provider.as_str());
+        } else {
+            let _ = write!(
+                out,
+                r#"{{"format_version":{},"provider":"{}""#,
+                format_version.as_u8(),
+                self.provider.as_str()
+            );
+        }
         if let Some(model) = &self.model {
             let _ = write!(out, r#","model":"{}""#, model.as_str());
         }
@@ -194,6 +225,14 @@ impl ProducerDescriptor {
         }
         out.push('}');
         out.into_bytes()
+    }
+
+    /// Encode this [`ProducerDescriptor`] into deterministic canonical JSON bytes
+    /// matching its [`Self::format_version`] (defaulting to
+    /// [`FormatVersion::CURRENT`] for newly constructed descriptors).
+    #[must_use]
+    pub fn encode_canonical_json(&self) -> Vec<u8> {
+        self.encode_canonical_json_for_version(self.format_version)
     }
 
     /// Compute the deterministic content-addressed [`ArtifactDigest`] of this
@@ -372,10 +411,22 @@ pub enum ProducerProvenance {
 }
 
 #[cfg(feature = "serde")]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T signature"
+)]
+const fn is_legacy_format_version(version: &FormatVersion) -> bool {
+    version.is_legacy()
+}
+
+#[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProducerDescriptorWire {
-    #[serde(default = "FormatVersion::legacy_v0")]
+    #[serde(
+        default = "FormatVersion::legacy_v0",
+        skip_serializing_if = "is_legacy_format_version"
+    )]
     format_version: FormatVersion,
     provider: ProviderName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -392,7 +443,7 @@ struct ProducerDescriptorWire {
 impl ProducerDescriptorWire {
     fn from_descriptor(desc: &ProducerDescriptor) -> Self {
         Self {
-            format_version: FormatVersion::CURRENT,
+            format_version: desc.format_version,
             provider: desc.provider.clone(),
             model: desc.model.clone(),
             instruction_digest: desc.instruction_digest.clone(),
@@ -402,8 +453,8 @@ impl ProducerDescriptorWire {
     }
 
     fn into_descriptor(self) -> ProducerDescriptor {
-        let _ = self.format_version;
         ProducerDescriptor {
+            format_version: self.format_version,
             provider: self.provider,
             model: self.model,
             instruction_digest: self.instruction_digest,
@@ -429,7 +480,6 @@ impl<'de> serde::Deserialize<'de> for ProducerDescriptor {
 }
 
 /// Typed error returned when decoding a persisted [`ProducerDescriptor`] fails.
-#[cfg(feature = "serde")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProducerDescriptorDecodeError {
     /// Persisted JSON declared an unsupported future [`FormatVersion`].
@@ -438,7 +488,6 @@ pub enum ProducerDescriptorDecodeError {
     InvalidPayload(String),
 }
 
-#[cfg(feature = "serde")]
 impl fmt::Display for ProducerDescriptorDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -450,12 +499,10 @@ impl fmt::Display for ProducerDescriptorDecodeError {
     }
 }
 
-#[cfg(feature = "serde")]
 impl core::error::Error for ProducerDescriptorDecodeError {}
 
 /// Result of resolving and verifying a [`ProducerDescriptor`] by [`ArtifactDigest`]
 /// through [`ArtifactStore`].
-#[cfg(feature = "serde")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProducerDescriptorLookup {
     /// Artifact bytes matched `digest`, passed `format_version` validation, and decoded cleanly.
@@ -471,7 +518,6 @@ pub enum ProducerDescriptorLookup {
     InvalidPayload(String),
 }
 
-#[cfg(feature = "serde")]
 impl ProducerDescriptorLookup {
     /// Return the closed five-state [`ArtifactStatus`] classification for this lookup.
     #[inline]
@@ -481,6 +527,188 @@ impl ProducerDescriptorLookup {
             Self::Available(_) => ArtifactStatus::Available,
             Self::Unavailable(status) => *status,
             Self::UnsupportedFormatVersion(_) | Self::InvalidPayload(_) => ArtifactStatus::Invalid,
+        }
+    }
+}
+
+fn parse_canonical_quoted<'a>(
+    input: &'a str,
+    prefix: &str,
+) -> Result<(&'a str, &'a str), ProducerDescriptorDecodeError> {
+    let after_prefix = input.strip_prefix(prefix).ok_or_else(|| {
+        ProducerDescriptorDecodeError::InvalidPayload(format!("expected `{prefix}`"))
+    })?;
+    let end = after_prefix.find('"').ok_or_else(|| {
+        ProducerDescriptorDecodeError::InvalidPayload(format!(
+            "unterminated string after `{prefix}`"
+        ))
+    })?;
+    let value = &after_prefix[..end];
+    if value.as_bytes().contains(&b'\\') {
+        return Err(ProducerDescriptorDecodeError::InvalidPayload(
+            "escape sequences are not permitted in canonical producer descriptor".to_owned(),
+        ));
+    }
+    Ok((value, &after_prefix[end + 1..]))
+}
+
+fn parse_canonical_format_version(
+    rest: &str,
+) -> Result<(FormatVersion, &str), ProducerDescriptorDecodeError> {
+    if let Some(after_key) = rest.strip_prefix(r#""format_version":"#) {
+        let digits_end =
+            after_key.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(after_key.len());
+        let raw = after_key[..digits_end].parse::<u64>().map_err(|_| {
+            ProducerDescriptorDecodeError::InvalidPayload(
+                "format_version must be a non-negative integer".to_owned(),
+            )
+        })?;
+        let ver =
+            FormatVersion::decode_optional(PersistedArtifactKind::ProducerDescriptor, Some(raw))
+                .map_err(ProducerDescriptorDecodeError::UnsupportedFormatVersion)?;
+        let next = after_key[digits_end..].strip_prefix(',').ok_or_else(|| {
+            ProducerDescriptorDecodeError::InvalidPayload(
+                "expected `,` after format_version".to_owned(),
+            )
+        })?;
+        Ok((ver, next))
+    } else {
+        Ok((FormatVersion::LEGACY_V0, rest))
+    }
+}
+
+fn parse_canonical_pattern(
+    rest: &str,
+) -> Result<(Option<ProducerPatternRef>, &str), ProducerDescriptorDecodeError> {
+    let Some(after_open) = rest.strip_prefix(r#","pattern":{"#) else {
+        return Ok((None, rest));
+    };
+    let (id_raw, after_id) = parse_canonical_quoted(after_open, r#""id":""#)?;
+    let id = PatternId::try_new(id_raw.to_owned())
+        .map_err(|err| ProducerDescriptorDecodeError::InvalidPayload(err.to_string()))?;
+    let after_ver_key = after_id.strip_prefix(r#","version":"#).ok_or_else(|| {
+        ProducerDescriptorDecodeError::InvalidPayload(
+            "expected `,\"version\":` in pattern".to_owned(),
+        )
+    })?;
+    let digits_end =
+        after_ver_key.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(after_ver_key.len());
+    let ver_raw = after_ver_key[..digits_end].parse::<u16>().map_err(|_| {
+        ProducerDescriptorDecodeError::InvalidPayload("invalid pattern version integer".to_owned())
+    })?;
+    let version = PatternVersion::try_new(ver_raw)
+        .map_err(|err| ProducerDescriptorDecodeError::InvalidPayload(err.to_string()))?;
+    let after_close = after_ver_key[digits_end..].strip_prefix('}').ok_or_else(|| {
+        ProducerDescriptorDecodeError::InvalidPayload("expected `}` closing pattern".to_owned())
+    })?;
+    Ok((Some(ProducerPatternRef::new(id, version)), after_close))
+}
+
+impl ProducerDescriptor {
+    /// Decode a canonical JSON [`ProducerDescriptor`] without requiring `serde`.
+    ///
+    /// Accepts exact canonical v0 (omitted `format_version`), v1, and v2
+    /// payloads, fails closed with
+    /// [`ProducerDescriptorDecodeError::UnsupportedFormatVersion`] for future
+    /// `format_version > 2`, and rejects non-canonical, malformed, or out-of-bounds
+    /// payloads with [`ProducerDescriptorDecodeError::InvalidPayload`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProducerDescriptorDecodeError::UnsupportedFormatVersion`] for
+    /// future `format_version > 2` or
+    /// [`ProducerDescriptorDecodeError::InvalidPayload`] on malformed,
+    /// non-canonical, or domain-invalid bytes.
+    pub fn decode_canonical_json(bytes: &[u8]) -> Result<Self, ProducerDescriptorDecodeError> {
+        let text = core::str::from_utf8(bytes)
+            .map_err(|err| ProducerDescriptorDecodeError::InvalidPayload(err.to_string()))?;
+        let inner = text.strip_prefix('{').and_then(|s| s.strip_suffix('}')).ok_or_else(|| {
+            ProducerDescriptorDecodeError::InvalidPayload(
+                "producer descriptor must be a JSON object".to_owned(),
+            )
+        })?;
+        let (format_version, rest) = parse_canonical_format_version(inner)?;
+        let (provider_raw, mut rest) = parse_canonical_quoted(rest, r#""provider":""#)?;
+        let provider = ProviderName::try_new(provider_raw.to_owned())
+            .map_err(|err| ProducerDescriptorDecodeError::InvalidPayload(err.to_string()))?;
+        let model =
+            if rest.starts_with(r#","model":""#) {
+                let (raw, next) = parse_canonical_quoted(rest, r#","model":""#)?;
+                rest = next;
+                Some(ModelName::try_new(raw.to_owned()).map_err(|err| {
+                    ProducerDescriptorDecodeError::InvalidPayload(err.to_string())
+                })?)
+            } else {
+                None
+            };
+        let instruction_digest =
+            if rest.starts_with(r#","instruction_digest":""#) {
+                let (raw, next) = parse_canonical_quoted(rest, r#","instruction_digest":""#)?;
+                rest = next;
+                Some(ArtifactDigest::try_new(raw.to_owned()).map_err(|err| {
+                    ProducerDescriptorDecodeError::InvalidPayload(err.to_string())
+                })?)
+            } else {
+                None
+            };
+        let prompt_digest =
+            if rest.starts_with(r#","prompt_digest":""#) {
+                let (raw, next) = parse_canonical_quoted(rest, r#","prompt_digest":""#)?;
+                rest = next;
+                Some(ArtifactDigest::try_new(raw.to_owned()).map_err(|err| {
+                    ProducerDescriptorDecodeError::InvalidPayload(err.to_string())
+                })?)
+            } else {
+                None
+            };
+        let (pattern, rest) = parse_canonical_pattern(rest)?;
+        if !rest.is_empty() {
+            return Err(ProducerDescriptorDecodeError::InvalidPayload(
+                "unexpected trailing tokens or unknown fields in producer descriptor".to_owned(),
+            ));
+        }
+        let descriptor =
+            Self { format_version, provider, model, instruction_digest, prompt_digest, pattern };
+        if descriptor.encode_canonical_json() != bytes {
+            return Err(ProducerDescriptorDecodeError::InvalidPayload(
+                "producer descriptor payload is not canonical JSON".to_owned(),
+            ));
+        }
+        Ok(descriptor)
+    }
+
+    /// Resolve, integrity-verify, and canonically decode the [`ProducerDescriptor`]
+    /// addressed by `digest` from `artifacts` without requiring `serde`.
+    #[must_use]
+    pub fn load_canonical_from<A: ArtifactStore>(
+        artifacts: &A,
+        digest: &ArtifactDigest,
+    ) -> ProducerDescriptorLookup {
+        Self::decode_checked_lookup_with(artifacts.get(digest), digest, Self::decode_canonical_json)
+    }
+
+    fn decode_checked_lookup_with(
+        lookup: ArtifactLookup,
+        digest: &ArtifactDigest,
+        decode: fn(&[u8]) -> Result<Self, ProducerDescriptorDecodeError>,
+    ) -> ProducerDescriptorLookup {
+        let bytes = match lookup {
+            ArtifactLookup::Available(bytes) => bytes,
+            ArtifactLookup::Unavailable(status) => {
+                return ProducerDescriptorLookup::Unavailable(status);
+            }
+        };
+        if ArtifactDigest::from_bytes(&bytes).ok().as_ref() != Some(digest) {
+            return ProducerDescriptorLookup::Unavailable(ArtifactStatus::Invalid);
+        }
+        match decode(&bytes) {
+            Ok(descriptor) => ProducerDescriptorLookup::Available(descriptor),
+            Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err)) => {
+                ProducerDescriptorLookup::UnsupportedFormatVersion(err)
+            }
+            Err(ProducerDescriptorDecodeError::InvalidPayload(detail)) => {
+                ProducerDescriptorLookup::InvalidPayload(detail)
+            }
         }
     }
 }
@@ -521,31 +749,7 @@ impl ProducerDescriptor {
         artifacts: &A,
         digest: &ArtifactDigest,
     ) -> ProducerDescriptorLookup {
-        Self::decode_checked_lookup(artifacts.get(digest), digest)
-    }
-
-    fn decode_checked_lookup(
-        lookup: ArtifactLookup,
-        digest: &ArtifactDigest,
-    ) -> ProducerDescriptorLookup {
-        let bytes = match lookup {
-            ArtifactLookup::Available(bytes) => bytes,
-            ArtifactLookup::Unavailable(status) => {
-                return ProducerDescriptorLookup::Unavailable(status);
-            }
-        };
-        if ArtifactDigest::from_bytes(&bytes).ok().as_ref() != Some(digest) {
-            return ProducerDescriptorLookup::Unavailable(ArtifactStatus::Invalid);
-        }
-        match Self::decode_json(&bytes) {
-            Ok(descriptor) => ProducerDescriptorLookup::Available(descriptor),
-            Err(ProducerDescriptorDecodeError::UnsupportedFormatVersion(err)) => {
-                ProducerDescriptorLookup::UnsupportedFormatVersion(err)
-            }
-            Err(ProducerDescriptorDecodeError::InvalidPayload(detail)) => {
-                ProducerDescriptorLookup::InvalidPayload(detail)
-            }
-        }
+        Self::decode_checked_lookup_with(artifacts.get(digest), digest, Self::decode_json)
     }
 }
 

@@ -2,10 +2,12 @@ use proptest::prelude::*;
 use symbiote_atlas::{ModelName, PatternId, PatternVersion};
 use symbiote_kernel::ArtifactDigest;
 
-#[cfg(feature = "serde")]
-use super::ProducerDescriptorLookup;
-use super::{ProducerDescriptor, ProducerPatternRef, ProviderName, RecordedProducer};
+use super::{
+    ProducerDescriptor, ProducerDescriptorLookup, ProducerPatternRef, ProviderName,
+    RecordedProducer,
+};
 use crate::artifact_store::{ArtifactLookup, ArtifactStore, InMemoryArtifactStore};
+use crate::domain::FormatVersion;
 
 mod provider_name {
     use super::*;
@@ -68,10 +70,29 @@ mod producer_descriptor {
                         ArtifactDigest::from_bytes(&canonical).ok(),
                         desc.content_digest().ok()
                     );
-                    #[cfg(feature = "serde")]
-                    {
-                        prop_assert_eq!(serde_json::to_vec(&desc).ok(), Some(canonical.clone()));
-                        prop_assert_eq!(ProducerDescriptor::decode_json(&canonical).ok(), Some(desc));
+                    prop_assert_eq!(
+                        ProducerDescriptor::decode_canonical_json(&canonical).ok(),
+                        Some(desc.clone())
+                    );
+                    for ver in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT] {
+                        let ver_desc = desc.clone().with_format_version(ver);
+                        let ver_bytes = ver_desc.encode_canonical_json();
+                        prop_assert_eq!(ver_bytes.clone(), desc.encode_canonical_json_for_version(ver));
+                        prop_assert_eq!(
+                            ProducerDescriptor::decode_canonical_json(&ver_bytes).ok(),
+                            Some(ver_desc.clone())
+                        );
+                        #[cfg(feature = "serde")]
+                        {
+                            prop_assert_eq!(
+                                serde_json::to_vec(&ver_desc).ok(),
+                                Some(ver_bytes.clone())
+                            );
+                            prop_assert_eq!(
+                                ProducerDescriptor::decode_json(&ver_bytes).ok(),
+                                Some(ver_desc)
+                            );
+                        }
                     }
                 }
             }
@@ -261,6 +282,10 @@ mod recorded_producer {
                         {
                             prop_assert_eq!(store.get(prompt_d), ArtifactLookup::Available(bytes));
                         }
+                        prop_assert_eq!(
+                            ProducerDescriptor::load_canonical_from(&store, &digest),
+                            ProducerDescriptorLookup::Available(expected_desc.clone())
+                        );
                         #[cfg(feature = "serde")]
                         prop_assert_eq!(
                             ProducerDescriptor::load_from(&store, &digest),

@@ -6889,26 +6889,30 @@ fn rt_30_durable_artifact_store_resolves_golden_producer_fixtures_and_detects_co
             None
         );
 
-        // 2. Golden ProducerDescriptor v0 & v1 decode with instruction_digest and prompt_digest=None;
-        //    v2 decodes with both digests and matches canonical encoding; v3 fails closed.
-        let expected_v1 = ProducerDescriptor::new(
+        // 2. Golden ProducerDescriptor v0 & v1 decode with instruction_digest, prompt_digest=None,
+        //    and preserved format_version; v2 decodes with both digests; v3 fails closed.
+        let expected_v0 = ProducerDescriptor::new(
             ProviderName::try_new("codex".to_owned()).ok()?,
             Some(ModelName::try_new("gpt-5".to_owned()).ok()?),
             Some(ArtifactDigest::from_bytes(b"foobar").ok()?),
             None,
         )
+        .with_format_version(FormatVersion::LEGACY_V0)
         .with_pattern(ProducerPatternRef::new(
             PatternId::try_new("remediation".to_owned()).ok()?,
             PatternVersion::const_new::<1>(),
         ));
+        let expected_v1 = expected_v0.clone().with_format_version(FormatVersion::V1);
         assert_eq!(
             ProducerDescriptor::decode_json(PRODUCER_V0.as_bytes()),
-            Ok(expected_v1.clone())
+            Ok(expected_v0.clone())
         );
+        assert_eq!(PRODUCER_V0.as_bytes(), expected_v0.encode_canonical_json().as_slice());
         assert_eq!(
             ProducerDescriptor::decode_json(PRODUCER_V1.as_bytes()),
             Ok(expected_v1.clone())
         );
+        assert_eq!(PRODUCER_V1.as_bytes(), expected_v1.encode_canonical_json().as_slice());
 
         let expected_v2 = ProducerDescriptor::new(
             ProviderName::try_new("codex".to_owned()).ok()?,
