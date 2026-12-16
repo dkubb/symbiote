@@ -734,6 +734,401 @@ mod execute_plan_with_spawner_and_clock {
     use super::*;
 
     #[test]
+    fn parses_blocked_poll_count_and_synthetic_step_presence_serde_bounds() {
+        assert_eq!(BlockedPollCount::from_str("0").map(BlockedPollCount::into_inner), Ok(0));
+        assert_eq!(
+            BlockedPollCount::from_str(&MAX_TOTAL_BLOCKED_POLLS.to_string())
+                .map(BlockedPollCount::into_inner),
+            Ok(MAX_TOTAL_BLOCKED_POLLS)
+        );
+        assert!(BlockedPollCount::from_str(&(MAX_TOTAL_BLOCKED_POLLS + 1).to_string()).is_err());
+        assert!(BlockedPollCount::from_str("not-a-number").is_err());
+
+        for variant in SyntheticStepPresence::members() {
+            let encoded = serde_json::to_string(variant);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                let decoded: Result<SyntheticStepPresence, _> = serde_json::from_str(&json);
+                assert_eq!(decoded.ok(), Some(*variant));
+            }
+        }
+        let invalid_str: Result<SyntheticStepPresence, _> = serde_json::from_str("\"unknown\"");
+        assert!(invalid_str.is_err());
+        let non_string: Result<SyntheticStepPresence, _> = serde_json::from_str("123");
+        assert!(non_string.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_directory_path_when_loading_plan() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("load-dir-read").ok()?;
+            let dir_path = PlanPath::try_new(tmp.path.to_str()?.to_owned()).ok()?;
+            let err = load_and_compile_plan(&dir_path, PlanFilterMode::Runnable);
+            assert!(matches!(err, Err(AppError::Io { operation: "read plan file", .. })));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn rejects_oversized_invalid_utf8_empty_and_uncompilable_plans() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("load-errors").ok()?;
+
+            let oversized_path = tmp.path.join("oversized.yaml");
+            let oversized_bytes = vec![b'a'; symbiote_plan::MAX_PLAN_YAML_BYTES + 1];
+            fs::write(&oversized_path, oversized_bytes).ok()?;
+            let oversized = PlanPath::try_new(oversized_path.to_str()?.to_owned()).ok()?;
+            assert!(matches!(
+                load_and_compile_plan(&oversized, PlanFilterMode::Runnable),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+
+            let bad_utf8_path = tmp.path.join("bad_utf8.yaml");
+            fs::write(&bad_utf8_path, [0xff_u8, 0xfe_u8]).ok()?;
+            let bad_utf8 = PlanPath::try_new(bad_utf8_path.to_str()?.to_owned()).ok()?;
+            assert!(matches!(
+                load_and_compile_plan(&bad_utf8, PlanFilterMode::Runnable),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+
+            let empty_plan = tmp.write_plan("empty.yaml", "")?;
+            assert!(matches!(
+                load_and_compile_plan(&empty_plan, PlanFilterMode::Runnable),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+
+            let done_only = tmp.write_plan(
+                "done_only.yaml",
+                "tasks:\n- id: T-DONE\n  title: Finished\n  status: completed\n",
+            )?;
+            assert!(matches!(
+                load_and_compile_plan(&done_only, PlanFilterMode::Runnable),
+                Err(AppError::PlanCompile(_))
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    struct CappedFakeSpawner {
+        inner: ThreadedProcessSpawner<FakeProcessRunner>,
+        ceiling: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+    }
+
+    impl ProcessSpawner for CappedFakeSpawner {
+        type Handle = <ThreadedProcessSpawner<FakeProcessRunner> as ProcessSpawner>::Handle;
+
+        fn max_timeout(&self) -> Option<symbiote_adapter_cli::CliTimeoutSecs> {
+            self.ceiling
+        }
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            self.inner.spawn(spec)
+        }
+
+        fn spawn_with_timeout(
+            &mut self,
+            spec: &CommandSpec,
+            timeout: symbiote_adapter_cli::CliTimeoutSecs,
+        ) -> Result<Self::Handle, ProcessError> {
+            self.inner.spawn_with_timeout(spec, timeout)
+        }
+
+        fn spawn_with_budget(
+            &mut self,
+            spec: &CommandSpec,
+            timeout: symbiote_adapter_cli::CliTimeoutSecs,
+            budget_ms: u64,
+        ) -> Result<Self::Handle, ProcessError> {
+            self.inner.spawn_with_budget(spec, timeout, budget_ms)
+        }
+
+        fn spawn_with_stop_handle(
+            &mut self,
+            spec: &CommandSpec,
+            timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+            self.inner.spawn_with_stop_handle(spec, timeout, budget_ms)
+        }
+
+        fn spawn_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            env_policy: &symbiote_adapter_cli::ChildEnvPolicy,
+            timeout: Option<symbiote_adapter_cli::CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+            self.inner.spawn_with_env_policy(spec, env_policy, timeout, budget_ms)
+        }
+    }
+
+    fn drain_spawned_handle(mut handle: impl SpawnedProcess) -> bool {
+        for _ in 0..1_000 {
+            if let Ok(Some(_)) = handle.try_wait() {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        false
+    }
+
+    #[test]
+    fn validates_pinned_worktree_spawner_limits_and_timeouts() {
+        use symbiote_adapter_cli::{
+            ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandStdin, ProgramName, WorkingDir,
+        };
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("routing-helpers").ok()?;
+            let canon_dir = fs::canonicalize(&tmp.path).ok()?;
+            let canon_str = canon_dir.to_str()?;
+
+            let five = CliTimeoutSecs::const_new::<5>();
+            assert_eq!(
+                super::super::routing::shortest_pinned_limit(None, Some(five), None),
+                Some((five, 5_000))
+            );
+            assert_eq!(
+                super::super::routing::shortest_pinned_limit(None, None, Some(100)),
+                Some((CliTimeoutSecs::DEFAULT, 100))
+            );
+            assert_eq!(super::super::routing::shortest_pinned_limit(None, None, None), None);
+
+            let prog = ProgramName::try_new("echo".to_owned()).ok()?;
+            let spec = CommandSpec {
+                program: prog,
+                args: CommandArgs::default(),
+                stdin: CommandStdin::default(),
+                working_dir: WorkingDir::try_new(canon_str.to_owned()).ok(),
+            };
+
+            let canon_err =
+                super::super::routing::verify_pinned_working_dir_with(&spec, &mut |_| {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+                });
+            assert!(matches!(canon_err, Err(ProcessError::SpawnFailed { .. })));
+
+            let mut fake = FakeProcessRunner::new();
+            fake.push_stdout("ok-spawn");
+            fake.push_stdout("ok-timeout");
+            fake.push_stdout("ok-budget");
+            fake.push_stdout("ok-stop");
+            fake.push_stdout("ok-env");
+            let clock = Arc::new(symbiote_runtime::ManualClock::new());
+            let mut spawner = super::super::PinnedWorktreeSpawner::new(
+                CappedFakeSpawner { inner: ThreadedProcessSpawner::new(fake), ceiling: Some(five) },
+                clock.clone(),
+            );
+            assert_eq!(spawner.max_timeout(), Some(five));
+            assert!(spawner.spawn(&spec).is_ok_and(drain_spawned_handle));
+            assert!(
+                spawner
+                    .spawn_with_timeout(&spec, CliTimeoutSecs::const_new::<10>())
+                    .is_ok_and(drain_spawned_handle)
+            );
+            assert!(
+                spawner
+                    .spawn_with_budget(&spec, CliTimeoutSecs::const_new::<10>(), 2_000)
+                    .is_ok_and(drain_spawned_handle)
+            );
+            assert!(
+                spawner
+                    .spawn_with_stop_handle(&spec, Some(five), Some(2_000))
+                    .is_ok_and(drain_spawned_handle)
+            );
+            assert!(spawner.spawn_with_stop_handle(&spec, Some(five), Some(0)).is_err());
+            let env_policy = ChildEnvPolicy::default();
+            assert!(
+                spawner
+                    .spawn_with_env_policy(&spec, &env_policy, Some(five), Some(2_000))
+                    .is_ok_and(drain_spawned_handle)
+            );
+            assert!(matches!(
+                spawner.spawn_with_budget(&spec, five, 0),
+                Err(ProcessError::TimedOut { .. })
+            ));
+            let mut bad_spec = spec;
+            bad_spec.working_dir =
+                WorkingDir::try_new(tmp.path.join("missing-dir").to_str()?.to_owned()).ok();
+            assert!(spawner.spawn_with_stop_handle(&bad_spec, None, None).is_err());
+            assert!(spawner.spawn_with_env_policy(&bad_spec, &env_policy, None, None).is_err());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn validates_pinned_worktree_spawner_uncapped_and_expiry_paths() {
+        use symbiote_adapter_cli::{
+            ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandStdin, ProgramName, WorkingDir,
+        };
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("routing-uncapped").ok()?;
+            let canon_dir = fs::canonicalize(&tmp.path).ok()?;
+            let canon_str = canon_dir.to_str()?;
+            let five = CliTimeoutSecs::const_new::<5>();
+            let prog = ProgramName::try_new("echo".to_owned()).ok()?;
+            let spec = CommandSpec {
+                program: prog,
+                args: CommandArgs::default(),
+                stdin: CommandStdin::default(),
+                working_dir: WorkingDir::try_new(canon_str.to_owned()).ok(),
+            };
+            let env_policy = ChildEnvPolicy::default();
+            let mut uncapped_fake = FakeProcessRunner::new();
+            uncapped_fake.push_stdout("ok-uncapped-spawn");
+            uncapped_fake.push_stdout("ok-uncapped-stop");
+            uncapped_fake.push_stdout("ok-uncapped-env");
+            let mut uncapped = super::super::PinnedWorktreeSpawner::new(
+                CappedFakeSpawner {
+                    inner: ThreadedProcessSpawner::new(uncapped_fake),
+                    ceiling: None,
+                },
+                Arc::new(symbiote_runtime::ManualClock::new()),
+            );
+            assert!(uncapped.spawn(&spec).is_ok_and(drain_spawned_handle));
+            assert!(
+                uncapped.spawn_with_stop_handle(&spec, None, None).is_ok_and(drain_spawned_handle)
+            );
+            assert!(
+                uncapped
+                    .spawn_with_env_policy(&spec, &env_policy, None, None)
+                    .is_ok_and(drain_spawned_handle)
+            );
+            let stepping_clock = Arc::new(SteppingTestClock::new(
+                Arc::new(symbiote_runtime::ManualClock::new()),
+                5_000,
+            ));
+            let mut expiring = super::super::PinnedWorktreeSpawner::new(
+                CappedFakeSpawner {
+                    inner: ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    ceiling: Some(five),
+                },
+                stepping_clock,
+            );
+            assert!(matches!(
+                expiring.spawn_with_timeout(&spec, five),
+                Err(ProcessError::TimedOut { .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn validates_working_dir_prompt_and_router_bounds() {
+        use symbiote_adapter_cli::{
+            CapabilityTaskRouter, SyntheticOutcome, TaskRoute, TaskRouteKey, WorkingDir,
+        };
+        use symbiote_kernel::CapabilityId;
+        use symbiote_petri::{GuardTag, TransitionId};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("routing-bounds").ok()?;
+            let canon_dir = fs::canonicalize(&tmp.path).ok()?;
+            let canon_str = canon_dir.to_str()?;
+
+            assert!(matches!(
+                super::super::routing::validated_working_dir("plan_path", ""),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+            assert!(matches!(
+                super::super::routing::validated_working_dir("plan_path", " /tmp "),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+
+            let plan_path =
+                PlanPath::try_new(tmp.path.join("plan.yaml").to_str()?.to_owned()).ok()?;
+            let fallback_err = super::super::routing::fallback_plan_working_dir_with(
+                &plan_path,
+                ExecutionMode::DryRun,
+                &mut |_| Err(io::Error::new(io::ErrorKind::NotFound, "no canon")),
+                &mut |_| Err(io::Error::new(io::ErrorKind::NotFound, "no abs")),
+            );
+            assert!(matches!(
+                fallback_err,
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+
+            let task_id = symbiote_plan::TaskId::try_new("T-1".to_owned()).ok()?;
+            let title = symbiote_plan::TaskTitle::try_new("Run".to_owned()).ok()?;
+            let wt = symbiote_plan::TaskWorktreePath::try_new(".".to_owned()).ok()?;
+            let bound = symbiote_plan::BoundTask::try_from_plan_task(
+                CapabilityId::const_new::<1001>(),
+                &symbiote_plan::PlanTask::new(task_id, title, symbiote_plan::TaskStatus::Pending)
+                    .with_git_worktree_path(wt),
+            )
+            .ok()?;
+            let fallback_wd = WorkingDir::try_new(canon_str.to_owned()).ok()?;
+            let resolve_err = super::super::routing::resolve_task_working_dir_with(
+                &bound,
+                &fallback_wd,
+                ExecutionMode::Execute,
+                &mut |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            );
+            assert!(matches!(
+                resolve_err,
+                Err(AppError::InvalidConfig { field: "git_worktree_path", .. })
+            ));
+
+            #[cfg(unix)]
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt as _;
+                let bad_path = Path::new(OsStr::from_bytes(b"/tmp/\xff"));
+                assert!(matches!(
+                    super::super::routing::path_to_utf8_str(
+                        "plan_path",
+                        "plan parent directory",
+                        bad_path
+                    ),
+                    Err(AppError::InvalidConfig { field: "plan_path", .. })
+                ));
+            }
+
+            assert!(matches!(
+                super::super::routing::checked_prompt_text(String::new()),
+                Err(AppError::InvalidConfig { field: "instructions", .. })
+            ));
+
+            let mut router = CapabilityTaskRouter::new();
+            let route = TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
+            let mut overflowed = false;
+            for idx in 1..=2000_u16 {
+                let Some(tid) = TransitionId::try_new(idx).ok() else {
+                    break;
+                };
+                let key = TaskRouteKey::root(tid, CapabilityId::const_new::<1>());
+                if let Err(AppError::InvalidConfig { field: "task_router", .. }) =
+                    super::super::routing::insert_plan_route(&mut router, key, route.clone())
+                {
+                    overflowed = true;
+                    break;
+                }
+            }
+            assert!(overflowed);
+
+            let dummy = super::super::CompiledStepSummary::PlanFork {
+                transition_id: TransitionId::const_new::<1>(),
+            };
+            assert!(matches!(
+                super::super::routing::checked_compiled_step_list(vec![
+                    dummy;
+                    MAX_COMPILED_STEPS + 1
+                ]),
+                Err(AppError::InvalidConfig { field: "steps", .. })
+            ));
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn manual_clock_expires_hanging_job_deterministically_without_real_sleep() {
         use symbiote_adapter_cli::{CliTimeoutSecs, StdProcessRunner};
         use symbiote_runtime::{ClockPort as _, ManualClock};
@@ -4799,6 +5194,613 @@ tasks:
             assert!(matches!(
                 fork_stop,
                 super::super::BudgetStopDisposition::Stopped(BudgetStopResumability::Resumable)
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_fresh_dir_parent_traversal_and_bindings_loader_errors() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("resume-and-fresh-edge").ok()?;
+
+            let reg_file = tmp.path.join("not-a-dir");
+            fs::write(&reg_file, b"hello").ok()?;
+            let file_state = tmp.state_dir("not-a-dir")?;
+            assert!(matches!(
+                super::super::validate_fresh_dir_empty(&file_state, &reg_file),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let locked_dir = tmp.path.join("unreadable-dir");
+                fs::create_dir(&locked_dir).ok()?;
+                let locked_state = tmp.state_dir("unreadable-dir")?;
+                fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).ok()?;
+                let read_err = super::super::validate_fresh_dir_empty(&locked_state, &locked_dir);
+                fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).ok()?;
+                assert!(matches!(
+                    read_err,
+                    Ok(()) | Err(AppError::Io { operation: "read state directory", .. })
+                ));
+            }
+
+            let lead_dotdot =
+                StateDirPath::try_new("../symbiote-traversal-check".to_owned()).ok()?;
+            assert!(
+                super::super::reject_parent_traversal_through_missing_dir(
+                    &lead_dotdot,
+                    Path::new(lead_dotdot.as_str())
+                )
+                .is_ok()
+            );
+            let missing_parent = StateDirPath::try_new(
+                tmp.path.join("does-not-exist/../child").to_str()?.to_owned(),
+            )
+            .ok()?;
+            assert!(matches!(
+                super::super::reject_parent_traversal_through_missing_dir(
+                    &missing_parent,
+                    Path::new(missing_parent.as_str())
+                ),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            #[cfg(unix)]
+            {
+                let dir_as_bindings = tmp.path.join("bindings-is-dir");
+                fs::create_dir_all(dir_as_bindings.join("plan_bindings.json")).ok()?;
+                assert!(matches!(
+                    super::super::bindings::load_plan_bindings(&dir_as_bindings),
+                    Err(AppError::Io { operation: "read plan bindings file", .. })
+                ));
+            }
+            let oversized_dir = tmp.path.join("bindings-oversized");
+            fs::create_dir(&oversized_dir).ok()?;
+            fs::write(
+                oversized_dir.join("plan_bindings.json"),
+                vec![b' '; super::super::MAX_PLAN_BINDINGS_BYTES + 1],
+            )
+            .ok()?;
+            assert!(matches!(
+                super::super::bindings::load_plan_bindings(&oversized_dir),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    fn write_test_bindings(
+        tmp: &TempPlanDir,
+        name: &str,
+        bindings: &super::super::PersistedPlanBindings,
+    ) -> Option<PathBuf> {
+        let dir = tmp.path.join(name);
+        fs::create_dir(&dir).ok()?;
+        fs::write(dir.join("plan_bindings.json"), serde_json::to_vec(bindings).ok()?).ok()?;
+        Some(dir)
+    }
+
+    #[test]
+    fn covers_resume_plan_verification_and_legacy_bindings_variants() {
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::{ExecutionState, SessionId};
+        use symbiote_petri::GuardTag;
+        use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("resume-verify-edge").ok()?;
+            let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path.clone());
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let expected =
+                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+
+            let empty_state = ExecutionState::new();
+            assert!(matches!(
+                super::super::verify_resumed_plan(
+                    &tmp.path,
+                    empty_state.view(),
+                    &compiled,
+                    &expected
+                ),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            let mut coord: PassiveBudgetCoordinator = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                PassiveBudgetWorker,
+                symbiote_runtime::DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::<String>::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        compiled.workflow().clone(),
+                        Context::try_new(vec!["init".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            let legacy_model_dir = {
+                let mut legacy_model = expected.clone();
+                legacy_model.provider = None;
+                legacy_model.model = Some("legacy-model".to_owned());
+                write_test_bindings(&tmp, "legacy-model-mismatch", &legacy_model)?
+            };
+            assert!(matches!(
+                super::super::verify_resumed_plan(
+                    &legacy_model_dir,
+                    coord.view(),
+                    &compiled,
+                    &expected,
+                ),
+                Err(AppError::InvalidConfig { field: "model", .. })
+            ));
+
+            let mut legacy_base = expected.clone();
+            legacy_base.base_dir = None;
+            let legacy_base_dir = write_test_bindings(&tmp, "legacy-base-none", &legacy_base)?;
+            assert!(
+                super::super::verify_resumed_plan(
+                    &legacy_base_dir,
+                    coord.view(),
+                    &compiled,
+                    &expected,
+                )
+                .is_ok()
+            );
+
+            let mut legacy_syn = legacy_base;
+            if let Some(syn) = legacy_syn.bindings.iter_mut().find(|b| b.kind != PlanStepKind::Task)
+            {
+                syn.working_dir = Some("relative/path".to_owned());
+            }
+            let legacy_syn_dir = write_test_bindings(&tmp, "legacy-syn-rel", &legacy_syn)?;
+            assert!(matches!(
+                super::super::verify_resumed_plan(
+                    &legacy_syn_dir,
+                    coord.view(),
+                    &compiled,
+                    &expected,
+                ),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+
+            let mut filter_mismatch = expected.clone();
+            filter_mismatch.filter = PlanFilterMode::All.as_str().to_owned();
+            let filter_dir = write_test_bindings(&tmp, "filter-mismatch", &filter_mismatch)?;
+            assert!(matches!(
+                super::super::verify_resumed_plan(&filter_dir, coord.view(), &compiled, &expected),
+                Err(AppError::InvalidConfig { field: "plan_path", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_validate_resume_event_snapshot_empty_and_conflict() {
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::SessionId;
+        use symbiote_petri::GuardTag;
+        use symbiote_runtime::{EventLogSnapshot, RuntimeError};
+        use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("resume-snap-edge").ok()?;
+            let plan_path = tmp.write_plan("diamond.yaml", DIAMOND_PLAN_YAML)?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path.clone());
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let expected =
+                super::super::build_persisted_plan_bindings(&compiled, &steps, &opts, &base_dir);
+            let mut coord: PassiveBudgetCoordinator = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                PassiveBudgetWorker,
+                symbiote_runtime::DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::<String>::new(),
+            );
+            let started_ev = coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    compiled.workflow().clone(),
+                    Context::try_new(vec!["init".to_owned()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?;
+            let snap_dir = tmp.path.join("snap-state");
+            fs::create_dir(&snap_dir).ok()?;
+            let state_dir = tmp.state_dir("snap-state")?;
+            let empty_snap = EventLogSnapshot::default();
+            assert!(matches!(
+                super::super::resume::validate_resume_event_snapshot(
+                    &state_dir,
+                    &snap_dir,
+                    &empty_snap,
+                    &compiled,
+                    &expected,
+                ),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+            let conflict_snap = EventLogSnapshot {
+                accepted: coord.view().event_log().accepted().to_vec(),
+                rejected: vec![started_ev.id()],
+            };
+            assert!(matches!(
+                super::super::resume::validate_resume_event_snapshot(
+                    &state_dir,
+                    &snap_dir,
+                    &conflict_snap,
+                    &compiled,
+                    &expected,
+                ),
+                Err(AppError::Runtime(RuntimeError::SnapshotConflict(id))) if id == started_ev.id()
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_snapshot_context_checks_for_composite_facts() {
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_event_log::{EventId, EventLog, Proposal};
+        use symbiote_kernel::{
+            CompositeEntryRejectionReason, Fact, KernelToken, ROOT_SCOPE_ID, RevisionId,
+            ScopeInstanceId,
+        };
+        use symbiote_petri::{GuardTag, TransitionId};
+        use symbiote_runtime::RuntimeError;
+
+        let checked = (|| -> Option<()> {
+            let mut ctx_store = ContextStore::<String>::new();
+            let present_ctx =
+                ctx_store.intern(Context::try_new(vec!["p".to_owned()]).ok()?).ok()?;
+            let missing_ctx = {
+                let mut other = ContextStore::<String>::new();
+                let _ = other.intern(Context::try_new(vec!["first".to_owned()]).ok()?).ok()?;
+                other.intern(Context::try_new(vec!["missing-unique-ctx".to_owned()]).ok()?).ok()?
+            };
+            let mut ev_log = EventLog::<Fact>::new();
+            let origin_ev = EventId::try_new(1, 1).ok()?;
+            let tok_present = KernelToken::new(origin_ev, present_ctx, GuardTag::const_new::<1>());
+            let tok_missing = KernelToken::new(origin_ev, missing_ctx, GuardTag::const_new::<1>());
+            let rejected_ev = ev_log
+                .admit(
+                    Proposal::new(
+                        origin_ev,
+                        Fact::CompositeEntryRejected {
+                            parent_scope: ROOT_SCOPE_ID,
+                            parent_revision: RevisionId::const_new::<1>(),
+                            transition: TransitionId::const_new::<1>(),
+                            consumed_tokens: vec![tok_present],
+                            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                            causes: vec![],
+                        },
+                    ),
+                    |_, _| Ok::<_, ()>(()),
+                )
+                .ok()?;
+            let exited_ev = ev_log
+                .admit(
+                    Proposal::new(
+                        EventId::try_new(1, 2).ok()?,
+                        Fact::CompositeExited {
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            parent_scope: ROOT_SCOPE_ID,
+                            exit_token: tok_present,
+                            causes: vec![],
+                        },
+                    ),
+                    |_, _| Ok::<_, ()>(()),
+                )
+                .ok()?;
+            assert!(
+                super::super::verify_snapshot_contexts_present(
+                    &[rejected_ev, exited_ev],
+                    &ctx_store
+                )
+                .is_ok()
+            );
+            let missing_exited = ev_log
+                .admit(
+                    Proposal::new(
+                        EventId::try_new(1, 3).ok()?,
+                        Fact::CompositeExited {
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            parent_scope: ROOT_SCOPE_ID,
+                            exit_token: tok_missing,
+                            causes: vec![],
+                        },
+                    ),
+                    |_, _| Ok::<_, ()>(()),
+                )
+                .ok()?;
+            assert!(matches!(
+                super::super::verify_snapshot_contexts_present(&[missing_exited], &ctx_store),
+                Err(AppError::Runtime(RuntimeError::IncompleteContextRecovery(id)))
+                    if id == missing_ctx
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_report_refused_driver_and_in_doubt_list_bounds() {
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_event_log::EventId;
+        use symbiote_kernel::{JobId, ROOT_SCOPE_ID, SessionId};
+        use symbiote_petri::{GuardTag, TransitionId};
+        use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("exec-report-refused").ok()?;
+
+            let sample = InDoubtJobSummary {
+                job_id: JobId::const_new::<1>(),
+                scope_id: ROOT_SCOPE_ID,
+                transition_id: TransitionId::const_new::<1>(),
+                task_id: None,
+            };
+            assert!(matches!(
+                super::super::execution::bounded_in_doubt_list(vec![
+                    sample;
+                    symbiote_event_log::DEFAULT_MAX_EVENTS
+                        + 1
+                ]),
+                Err(AppError::InvalidConfig { field: "in_doubt_jobs", .. })
+            ));
+
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path);
+            let mut coord: PassiveBudgetCoordinator = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                PassiveBudgetWorker,
+                symbiote_runtime::DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::<String>::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<1>(),
+                        compiled.workflow().clone(),
+                        Context::try_new(vec!["init".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            let params = PlanLoopParams {
+                options: &opts,
+                compiled: &compiled,
+                max_ticks: opts.max_ticks,
+                poll_ms: opts.poll_ms,
+                max_blocked_polls: opts.max_blocked_polls,
+            };
+            let mut counts = super::super::execution::LoopProgress::default();
+            let mut consecutive_blocked = 1;
+            let mut lines = Vec::new();
+            let action = super::super::execution::apply_tick_outcome(
+                symbiote_runtime::TickOutcome::ReportRefused {
+                    id: EventId::try_new(1, 9).ok()?,
+                    reason: "stale report".to_owned(),
+                },
+                coord.view(),
+                &params,
+                super::super::execution::LoopMode::Normal,
+                &mut counts,
+                &mut consecutive_blocked,
+                &mut |_, _| {},
+                &mut |_| {},
+                &mut |line| lines.push(line.to_owned()),
+            )
+            .ok()?;
+            assert!(action.is_none());
+            assert_eq!(consecutive_blocked, 0);
+            assert!(lines.iter().any(|l| l.contains("report_refused")));
+            let completed = super::super::execution::apply_tick_outcome(
+                symbiote_runtime::TickOutcome::Completed(Vec::new()),
+                coord.view(),
+                &params,
+                super::super::execution::LoopMode::Normal,
+                &mut counts,
+                &mut consecutive_blocked,
+                &mut |_, _| {},
+                &mut |_| {},
+                &mut |line| lines.push(line.to_owned()),
+            )
+            .ok()?;
+            assert!(matches!(completed, Some(Ok(tokens)) if tokens.is_empty()));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    struct ForkOnceWorker {
+        reports: std::collections::VecDeque<symbiote_runtime::WorkerReport<String>>,
+    }
+
+    impl symbiote_runtime::WorkerPort<String> for ForkOnceWorker {
+        fn dispatch(
+            &mut self,
+            job: symbiote_runtime::DispatchedJob<String>,
+        ) -> Result<(), symbiote_runtime::WorkerError> {
+            if job.job_id == symbiote_kernel::JobId::const_new::<1>() {
+                self.reports.push_back(symbiote_runtime::WorkerReport::Started { job: job.job_id });
+                self.reports.push_back(symbiote_runtime::WorkerReport::Succeeded {
+                    job: job.job_id,
+                    outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+            }
+            Ok(())
+        }
+
+        fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+            self.reports.pop_front()
+        }
+
+        fn producer_provenance(
+            &self,
+            _job: &symbiote_runtime::DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+
+        fn send_cancel(&mut self, _job_id: symbiote_kernel::JobId) {}
+    }
+
+    #[test]
+    fn covers_execution_job_classification_and_stranded_sorting() {
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::{JobId, SessionId};
+        use symbiote_petri::GuardTag;
+        use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("exec-classify-edge").ok()?;
+            let policy1 = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+            let two_roots_yaml = "tasks:\n- id: T-1\n  title: A\n  status: pending\n- id: T-2\n  title: B\n  status: pending\n";
+            let fork_path = tmp.write_plan("two-roots-fork.yaml", two_roots_yaml)?;
+            let fork_compiled = load_and_compile_plan(&fork_path, PlanFilterMode::Runnable).ok()?;
+            let mut fork_coord = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                PassiveBudgetWorker,
+                symbiote_runtime::DeterministicEnv::new(),
+                policy1,
+                ContextStore::<String>::new(),
+            );
+            drop(
+                fork_coord
+                    .start_session(
+                        SessionId::const_new::<3>(),
+                        fork_compiled.workflow().clone(),
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            assert_eq!(
+                fork_coord.tick().map(|o| o.kind()),
+                Ok(symbiote_runtime::TickKind::Progressed)
+            );
+            assert_eq!(
+                fork_coord.tick().map(|o| o.kind()),
+                Ok(symbiote_runtime::TickKind::Progressed)
+            );
+            assert!(
+                super::super::execution::unrecoverable_in_doubt_at_budget(
+                    fork_coord.view(),
+                    &fork_compiled,
+                    policy1,
+                )
+                .ok()?
+                .is_none()
+            );
+            drop(fork_coord.request_cancel(JobId::const_new::<1>()).ok()?);
+            drop(fork_coord.mark_in_doubt(JobId::const_new::<1>()).ok()?);
+            drop(super::super::execution::classify_admitted_jobs(
+                fork_coord.view(),
+                &fork_compiled,
+            ));
+            assert!(
+                super::super::execution::unrecoverable_in_doubt_at_budget(
+                    fork_coord.view(),
+                    &fork_compiled,
+                    policy1,
+                )
+                .ok()?
+                .is_some()
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_execution_stranded_job_sorting_and_idle_terminal_view() {
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::{ExecutionState, SessionId};
+        use symbiote_petri::GuardTag;
+        use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("exec-sort-edge").ok()?;
+            let two_roots_yaml = "tasks:\n- id: T-1\n  title: A\n  status: pending\n- id: T-2\n  title: B\n  status: pending\n";
+            let fork_path = tmp.write_plan("two-roots-sort.yaml", two_roots_yaml)?;
+            let fork_compiled = load_and_compile_plan(&fork_path, PlanFilterMode::Runnable).ok()?;
+            let policy2 = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
+            let mut two_coord = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                ForkOnceWorker { reports: std::collections::VecDeque::new() },
+                symbiote_runtime::DeterministicEnv::new(),
+                policy2,
+                ContextStore::<String>::new(),
+            );
+            drop(
+                two_coord
+                    .start_session(
+                        SessionId::const_new::<4>(),
+                        fork_compiled.workflow().clone(),
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            for _ in 0..8 {
+                assert_eq!(
+                    two_coord.tick().map(|o| o.kind()),
+                    Ok(symbiote_runtime::TickKind::Progressed)
+                );
+            }
+            let two_stop = super::super::classify_budget_stop(
+                two_coord.view(),
+                &fork_compiled,
+                policy2,
+                crate::plan_runner::execution::StatePersistenceMode::Durable,
+            )
+            .ok()?;
+            assert!(matches!(
+                two_stop,
+                super::super::BudgetStopDisposition::Stranded(ref list)
+                    if list.len() == 2 && list[0].job_id < list[1].job_id
+            ));
+
+            let empty_view_state = ExecutionState::new();
+            assert!(matches!(
+                super::super::execution::classify_terminal_view(empty_view_state.view()),
+                Some(super::super::execution::TerminalViewOutcome::Halted(HaltKind::Idle))
             ));
             Some(())
         })();
