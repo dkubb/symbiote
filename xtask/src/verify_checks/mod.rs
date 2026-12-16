@@ -166,7 +166,7 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         name: "check_no_load_snapshot_unwrap_or_default",
         origin_task: "T-SDLC-RATCHET-W2",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/source_hygiene.rs::check_no_load_snapshot_unwrap_or_default) (active)",
-        revisit_when: "a workspace-wide dylint or Clippy lint rejects all fallible Result unwrap_or_default swallowing",
+        revisit_when: "a workspace-wide Clippy lint rejects all fallible Result unwrap_or_default swallowing",
     },
     VerifyCheckDescriptor {
         name: "check_no_oracle_fingerprint_sort",
