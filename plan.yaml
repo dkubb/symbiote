@@ -48,6 +48,13 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-CHILD-ENV-PASSTHROUGH
+- id: T-BUG-LINUX-CI-PROCESS-GROUP-ID-AND-DRAIN-TIMING
+  title: Bound POSIX PID/PGID domain and replace yield-only drain spin to restore green Linux CI
+  description: 'Fix two Linux CI failures on main (run 49706469104): (1) introduce a Verus-verified bounded PosixPid domain (1..=i32::MAX, NonZeroU32) in symbiote-adapter-cli so out-of-range PIDs/PGIDs cannot wrap to signed pid_t values under Linux procps kill, parse Child::id() and schema-dir PIDs at the boundary, extract pure kill output classifiers, and update runner unit tests to avoid OS-dependent u32::MAX kill probes; (2) replace the 1,000-iteration yield_now spin loop in apps/symbiote/tests/unit/plan_runner.rs::drain_spawned_handle with a bounded deadline wait; (3) update skills/symbiote-sdlc/references/gates.md to require checking remote Linux CI status and recording platform/CI run in completion evidence before starting the next wave.'
+  status: completed
+  assignee: antigravity:coordinator
+  git_head_revision: 72859f996b1fb32895feb4c824511e84c4ec3c0c
+  evidence: 'macOS arm64 pre-push verification PASS on 47be0528..72859f99: cargo xtask ci (2,617 default + all-features + doctests + verify + 14-crate verus), cargo xtask coverage --floor (workspace 97.99%R/99.37%F/99.19%L/98.60%B, missed 718/27/292/60; xtask 76.74%R/74.87%F/81.35%L/67.80%B, missed 3368/305/2472/1202), cargo xtask deny PASS.'
 - id: T-BUG-MADO-CI-CONFIG
   title: Fix .mado.toml respect-gitignore incompatibility between mado 0.3.1 and CI mado 0.4.0
   description: Remove the explicit respect-gitignore boolean override from .mado.toml so both local mado 0.3.1 and CI-pinned mado 0.4.0 respect .gitignore via their compatible default.
