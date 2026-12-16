@@ -1,0 +1,11 @@
+# Archived completed tasks compacted out of `plan.yaml`.
+#
+# Archival rules enforced by `cargo xtask verify` (`check_plan_yaml_provenance`)
+# and `cargo xtask commit-msg`:
+# - Only `status: completed` tasks with a valid `HEAD`-ancestor
+#   `git_head_revision` and non-empty string `evidence:` / `evidence_waived:`
+#   (or complete `decision:` record) may be archived here.
+# - Task IDs must remain globally unique across `plan.yaml` and this archive.
+# - A completed task may not be archived while any non-completed task in
+#   `plan.yaml` still lists it under `depends_on:`.
+tasks: []
