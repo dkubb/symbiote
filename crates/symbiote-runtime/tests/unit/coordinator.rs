@@ -5587,6 +5587,9 @@ pub(in crate::coordinator) mod coordinator {
         }
 
         enum BindBehavior {
+            BindMatching(SessionBinding, Context<String>),
+            BindWithoutRecord,
+            RejectVerify(WorkerSessionError),
             AlreadyBound(SessionBinding),
             DirtyUnbound,
             MismatchedAfterBind(SessionBinding),
@@ -5637,11 +5640,21 @@ pub(in crate::coordinator) mod coordinator {
                 _expected: SessionBinding,
                 _initial_context: &Context<String>,
             ) -> Result<(), WorkerSessionError> {
+                if let BindBehavior::RejectVerify(err) = self.behavior {
+                    return Err(err);
+                }
                 Ok(())
             }
 
             fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
                 match &self.behavior {
+                    BindBehavior::BindMatching(expected, ctx) => {
+                        self.bound = Some(*expected);
+                        self.bound_ctx = Some(ctx.clone());
+                        Ok(())
+                    }
+                    BindBehavior::BindWithoutRecord => Ok(()),
+                    BindBehavior::RejectVerify(err) => Err(*err),
                     BindBehavior::AlreadyBound(other) => {
                         Err(WorkerSessionError::AlreadyBound(*other))
                     }
@@ -5741,6 +5754,52 @@ pub(in crate::coordinator) mod coordinator {
                     expected: Some(expected),
                     actual: expected,
                 })
+            );
+        }
+
+        #[test]
+        fn verify_or_bind_worker_accepts_clean_and_matching_and_propagates_verify_error() {
+            let expected = SessionBinding::new(
+                SessionId::const_new::<82>(),
+                SessionOriginDigest::from_bytes(b"expected-bind"),
+            );
+            let empty_ctx = Context::<String>::empty();
+            let mut clean_none = BindEdgeWorker {
+                behavior: BindBehavior::BindWithoutRecord,
+                bound: None,
+                bound_ctx: None,
+            };
+            assert_eq!(crate::coordinator::verify_or_bind_worker(&mut clean_none, None), Ok(()));
+            assert_eq!(
+                crate::coordinator::verify_or_bind_worker(
+                    &mut clean_none,
+                    Some((expected, &empty_ctx)),
+                ),
+                Ok(())
+            );
+            let mut matching = BindEdgeWorker {
+                behavior: BindBehavior::BindMatching(expected, empty_ctx.clone()),
+                bound: None,
+                bound_ctx: None,
+            };
+            assert_eq!(
+                crate::coordinator::verify_or_bind_worker(
+                    &mut matching,
+                    Some((expected, &empty_ctx)),
+                ),
+                Ok(())
+            );
+            let mut verify_err = BindEdgeWorker {
+                behavior: BindBehavior::RejectVerify(WorkerSessionError::DirtyUnbound),
+                bound: None,
+                bound_ctx: None,
+            };
+            assert_eq!(
+                crate::coordinator::verify_or_bind_worker(
+                    &mut verify_err,
+                    Some((expected, &empty_ctx)),
+                ),
+                Err(RuntimeError::DirtyUnboundWorker { expected: Some(expected) })
             );
         }
     }
@@ -7108,6 +7167,14 @@ pub(in crate::coordinator) mod coordinator {
                         )
                     };
                 assert!(!check(&empty_meta, &empty_reports, &cap_err_report));
+                assert!(!check(
+                    &empty_meta,
+                    &empty_reports,
+                    &WorkerReport::Failed {
+                        job: JobId::const_new::<2>(),
+                        reason: FailureKind::TimedOut,
+                    },
+                ));
                 assert!(check(&empty_meta, &fail_c.persisted_reports, &timeout_report));
                 assert!(!check(&empty_meta, &forged_fail, &timeout_report));
                 for bad_meta in [

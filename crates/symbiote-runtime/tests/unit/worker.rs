@@ -348,7 +348,7 @@ mod worker_port {
         fn checks_binding_and_initial_context_when_present() {
             struct CtxWorker {
                 binding: Option<SessionBinding>,
-                ctx: Context<u8>,
+                ctx: Option<Context<u8>>,
             }
             impl WorkerPort<u8> for CtxWorker {
                 fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
@@ -368,19 +368,29 @@ mod worker_port {
                     self.binding
                 }
                 fn session_initial_context(&self) -> Option<&Context<u8>> {
-                    Some(&self.ctx)
+                    self.ctx.as_ref()
                 }
             }
             let binding = SessionBinding::new(
                 symbiote_kernel::SessionId::const_new::<1>(),
                 SessionOriginDigest::from_bytes(b"ctx-verify"),
             );
+            let other = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<2>(),
+                SessionOriginDigest::from_bytes(b"ctx-verify-other"),
+            );
             let ctx_a = Context::try_new(vec![1u8]).unwrap_or_else(|_| Context::empty());
             let ctx_b = Context::try_new(vec![2u8]).unwrap_or_else(|_| Context::empty());
-            let worker = CtxWorker { binding: Some(binding), ctx: ctx_a.clone() };
+            let without_ctx = CtxWorker { binding: Some(binding), ctx: None };
+            assert_eq!(without_ctx.verify_session_binding_with_context(binding, &ctx_a), Ok(()));
+            let worker = CtxWorker { binding: Some(binding), ctx: Some(ctx_a.clone()) };
             assert_eq!(worker.verify_session_binding_with_context(binding, &ctx_a), Ok(()));
             assert_eq!(
                 worker.verify_session_binding_with_context(binding, &ctx_b),
+                Err(WorkerSessionError::AlreadyBound(binding))
+            );
+            assert_eq!(
+                worker.verify_session_binding_with_context(other, &ctx_a),
                 Err(WorkerSessionError::AlreadyBound(binding))
             );
         }
@@ -498,6 +508,7 @@ mod worker_session_context_slot {
         #[test]
         fn rejects_colliding_binding_with_distinct_initial_context_and_dirty_legacy_binding() {
             let b = sample_binding(b"same-digest");
+            let b_other = sample_binding(b"other-digest");
             let ctx_a = Context::try_new(vec![1u8]).unwrap_or_else(|_| Context::empty());
             let ctx_b = Context::try_new(vec![2u8]).unwrap_or_else(|_| Context::empty());
             let mut slot = WorkerSessionContextSlot::new();
@@ -514,12 +525,15 @@ mod worker_session_context_slot {
                 Ok(())
             );
             assert_eq!(
+                slot.verify_with_state(b_other, &ctx_a, WorkerRetentionState::Clean),
+                Err(WorkerSessionError::AlreadyBound(b))
+            );
+            assert_eq!(
                 slot.verify_with_state(b, &ctx_b, WorkerRetentionState::Clean),
                 Err(WorkerSessionError::AlreadyBound(b))
             );
 
             // Legacy digest-only binding fails closed if mismatched or dirty, succeeds if clean.
-            let b_other = sample_binding(b"other-digest");
             let mut legacy = WorkerSessionContextSlot::<u8>::new();
             assert_eq!(
                 legacy.bind_or_verify_binding_with_state(b, WorkerRetentionState::Clean),
