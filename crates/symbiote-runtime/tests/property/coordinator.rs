@@ -241,7 +241,9 @@ pub(in crate::coordinator) mod coordinator {
                 .iter()
                 .filter_map(|&raw| CapabilityId::try_new(raw).ok())
                 .collect();
-            if let Ok(wf) = sequence(cap_ids) {
+            let wf_res = sequence(cap_ids);
+            prop_assert!(wf_res.is_ok());
+            if let Ok(wf) = wf_res {
                 let mut coord = Coordinator::new(
                     TransientFaultStore {
                         inner: InMemoryEventLogStore::new(),
@@ -336,9 +338,9 @@ pub(in crate::coordinator) mod coordinator {
             cap_raw in 1u16..=64,
             retain_worker in any::<bool>(),
         ) {
-            if let Ok(cap) = CapabilityId::try_new(cap_raw)
-                && let Ok(wf) = sequence(vec![cap])
-            {
+            let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+            prop_assert!(wf_res.is_some());
+            if let Some(wf) = wf_res {
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
                 let mut before = Coordinator::new(
@@ -451,9 +453,9 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 mark_running_first in any::<bool>(),
             ) {
-                if let Ok(cap) = CapabilityId::try_new(cap_raw)
-                    && let Ok(wf) = sequence(vec![cap])
-                {
+                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                prop_assert!(wf_res.is_some());
+                if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
                     let j1 = JobId::const_new::<1>();
 
@@ -731,9 +733,9 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 delta_item in any::<u16>(),
             ) {
-                if let Ok(cap) = CapabilityId::try_new(cap_raw)
-                    && let Ok(wf) = sequence(vec![cap])
-                {
+                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                prop_assert!(wf_res.is_some());
+                if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
                     let j1 = JobId::const_new::<1>();
                     let mut coord = Coordinator::new(
@@ -1037,9 +1039,9 @@ pub(in crate::coordinator) mod coordinator {
                 mark_running in any::<bool>(),
                 restarts in 1usize..=3,
             ) {
-                if let Ok(cap) = CapabilityId::try_new(cap_raw)
-                    && let Ok(wf) = sequence(vec![cap])
-                {
+                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                prop_assert!(wf_res.is_some());
+                if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
                     let j1 = JobId::const_new::<1>();
                     let mut before = Coordinator::new(
@@ -1091,9 +1093,9 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 mark_running in any::<bool>(),
             ) {
-                if let Ok(cap) = CapabilityId::try_new(cap_raw)
-                    && let Ok(wf) = sequence(vec![cap])
-                {
+                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                prop_assert!(wf_res.is_some());
+                if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
                     let j1 = JobId::const_new::<1>();
                     let mut coord = Coordinator::new(
@@ -1955,7 +1957,9 @@ pub(in crate::coordinator) mod coordinator {
                 val_b in any::<u32>(),
             ) {
                 prop_assume!(val_a != val_b);
-                if let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) {
+                let wf_res = sequence(vec![CapabilityId::const_new::<1>()]);
+                prop_assert!(wf_res.is_ok());
+                if let Ok(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
                     let j1 = JobId::const_new::<1>();
                     let rep_a = WorkerReport::Succeeded {
@@ -2042,7 +2046,9 @@ pub(in crate::coordinator) mod coordinator {
             fn persisted_cursor_advances_past_arbitrary_refused_ordered_reports(
                 extra_refusals in 1usize..=5,
             ) {
-                if let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) {
+                let wf_res = sequence(vec![CapabilityId::const_new::<1>()]);
+                prop_assert!(wf_res.is_ok());
+                if let Ok(wf) = wf_res {
                     let j1 = JobId::const_new::<1>();
                     let tag = GuardTag::const_new::<1>();
                     let mut coord = Coordinator::new(
@@ -2076,21 +2082,22 @@ pub(in crate::coordinator) mod coordinator {
                     );
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                     for i in 0..extra_refusals {
-                        if let Ok(seq) = crate::JobReportSeq::try_new(i as u64 + 2) {
-                            prop_assert_eq!(
-                                coord.worker_mut().enqueue_sequenced_report(
-                                    crate::SequencedWorkerReport {
-                                        seq,
-                                        report: WorkerReport::Started { job: j1 },
-                                    }
-                                ),
-                                Ok(())
-                            );
-                            prop_assert_eq!(
-                                coord.tick().map(|o| o.kind()),
-                                Ok(TickKind::ReportRefused)
-                            );
-                        }
+                        let Ok(seq) = crate::JobReportSeq::try_new(i as u64 + 2) else {
+                            return Err(TestCaseError::fail("invalid JobReportSeq"));
+                        };
+                        prop_assert_eq!(
+                            coord.worker_mut().enqueue_sequenced_report(
+                                crate::SequencedWorkerReport {
+                                    seq,
+                                    report: WorkerReport::Started { job: j1 },
+                                }
+                            ),
+                            Ok(())
+                        );
+                        prop_assert_eq!(
+                            coord.tick().map(|o| o.kind()),
+                            Ok(TickKind::ReportRefused)
+                        );
                     }
 
                     let Ok(mut rec) = Coordinator::try_recover_with_context_sink(
@@ -2563,9 +2570,9 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 mark_running in any::<bool>(),
             ) {
-                if let Ok(cap) = CapabilityId::try_new(cap_raw)
-                    && let Ok(wf) = sequence(vec![cap])
-                {
+                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                prop_assert!(wf_res.is_some());
+                if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
                     let j1 = JobId::const_new::<1>();
                     let mut before = Coordinator::new(
@@ -3498,13 +3505,14 @@ mod canonical_digest_encoder {
         fn distinct_retry_evidence_and_failure_kinds_encode_distinctly(
             witness_raw in 1u64..=9_223_372_036_854_775_807u64,
         ) {
-            if let Ok(witness) = RetryWitnessId::try_new(witness_raw) {
-                let mut enc_typed = CanonicalDigestEncoder::new();
-                enc_typed.write_retry_safety_evidence(RetrySafetyEvidence::typed_semantics(witness));
-                let mut enc_policy = CanonicalDigestEncoder::new();
-                enc_policy.write_retry_safety_evidence(RetrySafetyEvidence::explicit_policy(witness));
-                prop_assert_ne!(enc_typed.finish_u128(), enc_policy.finish_u128());
-            }
+            let Ok(witness) = RetryWitnessId::try_new(witness_raw) else {
+                return Err(TestCaseError::fail("invalid RetryWitnessId"));
+            };
+            let mut enc_typed = CanonicalDigestEncoder::new();
+            enc_typed.write_retry_safety_evidence(RetrySafetyEvidence::typed_semantics(witness));
+            let mut enc_policy = CanonicalDigestEncoder::new();
+            enc_policy.write_retry_safety_evidence(RetrySafetyEvidence::explicit_policy(witness));
+            prop_assert_ne!(enc_typed.finish_u128(), enc_policy.finish_u128());
 
             let kinds = [
                 FailureKind::CapabilityError,
