@@ -1842,6 +1842,7 @@ tasks:
                 opts.provider.to_cli_provider_kind(),
                 None,
                 symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                &crate::cli::CliEnvPassthrough::empty(),
             );
             let worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
                 cfg,
@@ -4028,6 +4029,7 @@ tasks:
                     oversized_opts.provider.to_cli_provider_kind(),
                     oversized_opts.model.clone(),
                     oversized_opts.worker_mode,
+                    &crate::cli::CliEnvPassthrough::empty(),
                 );
                 cfg.working_dir = Some(base_dir.clone());
                 let clock = Arc::new(symbiote_runtime::ManualClock::new());

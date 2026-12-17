@@ -28,7 +28,9 @@ use super::{
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
     summarize_completed_session,
 };
-use crate::cli::{CliParseError, GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions};
+use crate::cli::{
+    CliEnvPassthrough, CliParseError, GoalText, MaxTicks, OutputFormat, ProviderChoice, RunOptions,
+};
 
 fn sample_run_options(
     provider: ProviderChoice,
@@ -432,28 +434,49 @@ mod build_starter_catalog {
 }
 
 mod build_cli_provider_config {
+    use symbiote_adapter_cli::{EnvVarName, OperationalEnvVarName, SecretEnvVarName};
+
     use super::*;
 
     #[test]
-    fn builds_agy_and_codex_configs_with_optional_model() {
-        let model = ModelName::try_new("gemini-3.1-pro".to_owned()).ok();
-        assert!(model.is_some());
-        let agy = build_cli_provider_config(
-            CliProviderKind::Agy,
-            model,
-            CliExecutionMode::WorkspaceWrite,
-        );
-        assert_eq!(agy.provider, CliProviderKind::Agy);
-        assert_eq!(agy.program.as_str(), "agy");
-        assert_eq!(agy.execution_mode, CliExecutionMode::WorkspaceWrite);
-        assert_eq!(agy.model.as_ref().map(ModelName::as_str), Some("gemini-3.1-pro"));
+    fn builds_agy_and_codex_configs_with_optional_model_and_env_passthrough() {
+        let checked = (|| -> Option<()> {
+            let model = ModelName::try_new("gemini-3.1-pro".to_owned()).ok()?;
+            let agy = build_cli_provider_config(
+                CliProviderKind::Agy,
+                Some(model),
+                CliExecutionMode::WorkspaceWrite,
+                &CliEnvPassthrough::empty(),
+            );
+            assert_eq!(agy.provider, CliProviderKind::Agy);
+            assert_eq!(agy.program.as_str(), "agy");
+            assert_eq!(agy.execution_mode, CliExecutionMode::WorkspaceWrite);
+            assert_eq!(agy.model.as_ref().map(ModelName::as_str), Some("gemini-3.1-pro"));
+            assert_eq!(agy.env_policy, CliProviderKind::Agy.default_env_policy());
+            assert!(!agy.env_policy.allows_any_secret());
 
-        let codex =
-            build_cli_provider_config(CliProviderKind::Codex, None, CliExecutionMode::ReadOnly);
-        assert_eq!(codex.provider, CliProviderKind::Codex);
-        assert_eq!(codex.program.as_str(), "codex");
-        assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
-        assert_eq!(codex.model, None);
+            let op = OperationalEnvVarName::try_new("RUST_LOG").ok()?;
+            let sec = SecretEnvVarName::try_new("OPENAI_API_KEY").ok()?;
+            let passthrough =
+                CliEnvPassthrough::try_new(vec![op.clone()], vec![sec.clone()]).ok()?;
+            let codex = build_cli_provider_config(
+                CliProviderKind::Codex,
+                None,
+                CliExecutionMode::ReadOnly,
+                &passthrough,
+            );
+            assert_eq!(codex.provider, CliProviderKind::Codex);
+            assert_eq!(codex.program.as_str(), "codex");
+            assert_eq!(codex.execution_mode, CliExecutionMode::ReadOnly);
+            assert_eq!(codex.model, None);
+            assert!(codex.env_policy.allows_any_secret());
+            assert!(codex.env_policy.allows_env_var(op.as_env_var_name()));
+            assert!(codex.env_policy.allows_env_var(sec.as_env_var_name()));
+            let other_secret = EnvVarName::try_new("AWS_SECRET_ACCESS_KEY").ok()?;
+            assert!(!codex.env_policy.allows_env_var(&other_secret));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }
 
@@ -749,6 +772,7 @@ mod execute_session_with_worker {
                     CliProviderKind::Agy,
                     ModelName::try_new("gemini-3.1-pro".to_owned()).ok(),
                     CliExecutionMode::ReadOnly,
+                    &CliEnvPassthrough::empty(),
                 ),
                 agy_runner,
                 starter_catalog_ids(),
@@ -788,6 +812,7 @@ mod execute_session_with_worker {
                     CliProviderKind::Codex,
                     ModelName::try_new("gpt-5.4".to_owned()).ok(),
                     CliExecutionMode::ReadOnly,
+                    &CliEnvPassthrough::empty(),
                 ),
                 codex_runner,
                 starter_catalog_ids(),
@@ -870,7 +895,12 @@ mod execute_session_with_worker {
                 "context_delta": ["plan"]
             })));
             let worker_budget = CliWorkerPort::new(
-                build_cli_provider_config(CliProviderKind::Agy, None, CliExecutionMode::ReadOnly),
+                build_cli_provider_config(
+                    CliProviderKind::Agy,
+                    None,
+                    CliExecutionMode::ReadOnly,
+                    &CliEnvPassthrough::empty(),
+                ),
                 fast_runner,
                 starter_catalog_ids(),
             );
@@ -905,7 +935,12 @@ mod execute_session_with_worker {
                 "provider failed".to_owned(),
             ));
             let worker_fail = CliWorkerPort::new(
-                build_cli_provider_config(CliProviderKind::Agy, None, CliExecutionMode::ReadOnly),
+                build_cli_provider_config(
+                    CliProviderKind::Agy,
+                    None,
+                    CliExecutionMode::ReadOnly,
+                    &CliEnvPassthrough::empty(),
+                ),
                 failing_runner,
                 starter_catalog_ids(),
             );

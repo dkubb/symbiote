@@ -276,10 +276,11 @@ mod execute_session_with_worker {
                 );
                 let worker = CliWorkerPort::new(
                     build_cli_provider_config(
-                    CliProviderKind::Agy,
-                    None,
-                    CliExecutionMode::ReadOnly,
-                ),
+                        CliProviderKind::Agy,
+                        None,
+                        CliExecutionMode::ReadOnly,
+                        &crate::cli::CliEnvPassthrough::empty(),
+                    ),
                     runner,
                     starter_catalog_ids(),
                 );

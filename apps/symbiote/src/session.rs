@@ -24,8 +24,8 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use symbiote_sim::SimError;
 
 use crate::cli::{
-    CliParseError, GoalText, MAX_SESSION_TICKS, MaxBlockedPolls, MaxTicks, ProviderChoice,
-    RunOptions,
+    CliEnvPassthrough, CliParseError, GoalText, MAX_SESSION_TICKS, MaxBlockedPolls, MaxTicks,
+    ProviderChoice, RunOptions,
 };
 use crate::plan_runner::{BoundedList, InDoubtJobList};
 
@@ -575,14 +575,18 @@ pub fn starter_catalog_ids() -> Vec<PatternId> {
 }
 
 /// Build a [`CliProviderConfig`] for `agy` or `codex` with an optional validated
-/// [`ModelName`] and sandbox [`CliExecutionMode`].
+/// [`ModelName`], sandbox [`CliExecutionMode`], and provider-scoped
+/// [`CliEnvPassthrough`] policy.
 #[must_use]
 pub fn build_cli_provider_config(
     provider: CliProviderKind,
     model: Option<ModelName>,
     execution_mode: CliExecutionMode,
+    env_passthrough: &CliEnvPassthrough,
 ) -> CliProviderConfig {
-    let mut config = CliProviderConfig::new(provider).with_execution_mode(execution_mode);
+    let mut config = CliProviderConfig::new(provider)
+        .with_execution_mode(execution_mode)
+        .with_env_policy(env_passthrough.for_provider(provider));
     config.model = model;
     config
 }

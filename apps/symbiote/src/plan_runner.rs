@@ -602,6 +602,7 @@ fn prepare_plan_execution(
         options.provider.to_cli_provider_kind(),
         options.model.clone(),
         options.worker_mode,
+        &crate::cli::CliEnvPassthrough::empty(),
     );
     provider_config.working_dir = Some(base_dir);
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {
