@@ -8,6 +8,8 @@ use core::str::FromStr;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View};
 
+use crate::accounting::{TokenPricing, ToolDefinitions};
+
 verin::verus! {
     /// Default per-request HTTP timeout in seconds (`60`).
     pub const DEFAULT_TIMEOUT_SECS: u16 = 60;
@@ -137,6 +139,11 @@ impl<'de> serde::Deserialize<'de> for BearerToken {
 #[verin::domain(normalize(trim_ascii), bytes(1..=32_768))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SystemInstructions(String);
+
+/// Validated prompt-cache routing key forwarded to `OpenResponses` (`1..=256` printable single-line bytes).
+#[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PromptCacheKey(String);
 
 /// Typed error returned when an [`EndpointUrl`] fails HTTP scheme or host validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -430,6 +437,14 @@ struct RawOpenResponsesConfig {
     timeout_secs: TimeoutSecs,
     #[serde(default)]
     instructions: Option<SystemInstructions>,
+    #[serde(default)]
+    prompt_cache_key: Option<PromptCacheKey>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    pricing: Option<TokenPricing>,
+    #[serde(default)]
+    tools: ToolDefinitions,
 }
 
 /// Configuration for calling an `OpenResponses` `/responses` endpoint.
@@ -453,14 +468,31 @@ pub struct OpenResponsesConfig {
     pub timeout_secs: TimeoutSecs,
     /// Optional validated top-level system instructions forwarded in `ResponsesRequestDto`.
     pub instructions: Option<SystemInstructions>,
+    /// Optional validated prompt-cache routing key forwarded in `ResponsesRequestDto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<PromptCacheKey>,
+    /// Whether to request Server-Sent Events (`stream: true`) responses.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub stream: bool,
+    /// Optional micro-USD token pricing table for fine-grained cost accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<TokenPricing>,
+    /// Bounded list of validated tool definitions advertised to the provider.
+    #[serde(default, skip_serializing_if = "ToolDefinitions::is_empty")]
+    pub tools: ToolDefinitions,
 }
 
 impl TryFrom<RawOpenResponsesConfig> for OpenResponsesConfig {
     type Error = OpenResponsesConfigError;
 
     fn try_from(raw: RawOpenResponsesConfig) -> Result<Self, Self::Error> {
-        let mut cfg = Self::new(raw.base_url, raw.model).with_timeout_secs(raw.timeout_secs);
+        let mut cfg = Self::new(raw.base_url, raw.model)
+            .with_timeout_secs(raw.timeout_secs)
+            .with_streaming(raw.stream)
+            .with_tools(raw.tools);
         cfg.instructions = raw.instructions;
+        cfg.prompt_cache_key = raw.prompt_cache_key;
+        cfg.pricing = raw.pricing;
         if let Some(token) = raw.bearer_token {
             cfg = cfg.with_bearer_token(token)?;
         }
@@ -478,6 +510,10 @@ impl OpenResponsesConfig {
             bearer_token: None,
             timeout_secs: default_timeout_secs(),
             instructions: None,
+            prompt_cache_key: None,
+            stream: false,
+            pricing: None,
+            tools: ToolDefinitions::empty(),
         }
     }
 
@@ -526,6 +562,34 @@ impl OpenResponsesConfig {
         self
     }
 
+    /// Attach a validated prompt-cache routing key sent on each request.
+    #[must_use]
+    pub fn with_prompt_cache_key(mut self, key: PromptCacheKey) -> Self {
+        self.prompt_cache_key = Some(key);
+        self
+    }
+
+    /// Enable or disable SSE streaming mode (`stream: true`) for requests.
+    #[must_use]
+    pub const fn with_streaming(mut self, stream: bool) -> Self {
+        self.stream = stream;
+        self
+    }
+
+    /// Attach a [`TokenPricing`] table used for deterministic micro-USD cost accounting.
+    #[must_use]
+    pub const fn with_pricing(mut self, pricing: TokenPricing) -> Self {
+        self.pricing = Some(pricing);
+        self
+    }
+
+    /// Attach validated [`ToolDefinitions`] advertised to the provider on each request.
+    #[must_use]
+    pub fn with_tools(mut self, tools: ToolDefinitions) -> Self {
+        self.tools = tools;
+        self
+    }
+
     /// Validate and return the canonical `<base_url>/responses` [`EndpointUrl`].
     ///
     /// # Errors
@@ -545,6 +609,10 @@ impl fmt::Debug for OpenResponsesConfig {
             .field("bearer_token", &self.bearer_token)
             .field("timeout_secs", &self.timeout_secs)
             .field("instructions", &self.instructions)
+            .field("prompt_cache_key", &self.prompt_cache_key)
+            .field("stream", &self.stream)
+            .field("pricing", &self.pricing)
+            .field("tools", &self.tools)
             .finish()
     }
 }

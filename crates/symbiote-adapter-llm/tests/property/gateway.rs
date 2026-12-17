@@ -35,6 +35,9 @@ mod responses_request_dto {
                     input,
                     instructions,
                     text: Some(TextConfigDto { format }),
+                    prompt_cache_key: None,
+                    stream: None,
+                    tools: Vec::new(),
                 };
                 prop_assert_eq!(serde_json::to_value(&dto).ok(), Some(dto.to_json_value()));
             }
@@ -103,6 +106,7 @@ mod extract_output_text {
                 status: "completed".to_owned(),
                 output,
                 error: None,
+                usage: None,
             };
             prop_assert_eq!(extract_output_text(&response), Ok(expected));
         }
@@ -120,6 +124,7 @@ mod extract_output_text {
                     content: vec![ContentPartDto::OutputText { text: "ok".to_owned() }],
                 }],
                 error: None,
+                usage: None,
             };
             prop_assert_eq!(
                 extract_output_text(&response),
@@ -141,6 +146,7 @@ mod extract_output_text {
                     content: vec![ContentPartDto::OutputText { text: "ok".to_owned() }],
                 }],
                 error: None,
+                usage: None,
             };
             prop_assert_eq!(
                 extract_output_text(&wrong_role),
@@ -156,6 +162,7 @@ mod extract_output_text {
                     content: vec![ContentPartDto::OutputText { text: "ok".to_owned() }],
                 }],
                 error: None,
+                usage: None,
             };
             prop_assert_eq!(
                 extract_output_text(&incomplete_msg),

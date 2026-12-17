@@ -5,8 +5,12 @@ use verin::Predicate;
 
 use super::{
     BearerToken, DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, MAX_TIMEOUT_SECS,
-    ModelName, OpenResponsesConfig, SystemInstructions, TimeoutSecs, timeout_secs_from_u16,
-    timeout_secs_saturating_from_u16,
+    ModelName, OpenResponsesConfig, PromptCacheKey, SystemInstructions, TimeoutSecs,
+    timeout_secs_from_u16, timeout_secs_saturating_from_u16,
+};
+use crate::accounting::{
+    MicrosPerMillionTokens, TokenPricing, ToolDefinition, ToolDefinitions, ToolDescription,
+    ToolName,
 };
 
 mod bearer_token {
@@ -394,6 +398,22 @@ mod timeout_secs {
     }
 }
 
+mod prompt_cache_key {
+    use super::*;
+
+    #[test]
+    fn trims_and_enforces_printable_line_bounds() {
+        let ok = PromptCacheKey::try_new("  symbiote-plan-v1  ".to_owned());
+        assert_eq!(ok.as_ref().map(PromptCacheKey::as_str), Ok("symbiote-plan-v1"));
+        assert!(PromptCacheKey::try_new(String::new()).is_err());
+        assert!(PromptCacheKey::try_new("bad\nkey".to_owned()).is_err());
+        assert!(PromptCacheKey::try_new("k".repeat(257)).is_err());
+        assert!(serde_json::from_str::<PromptCacheKey>("\"symbiote-plan-v1\"").is_ok());
+        assert!(serde_json::from_str::<PromptCacheKey>("123").is_err());
+        assert!(schemars::schema_for!(PromptCacheKey).as_object().is_some());
+    }
+}
+
 mod open_responses_config {
     use super::*;
 
@@ -431,13 +451,10 @@ mod open_responses_config {
                 let without_token_debug = format!("{base:?}");
                 assert!(without_token_debug.contains("bearer_token: None"));
 
-                let configured = base
-                    .with_bearer_token(token)
-                    .ok()
-                    .map(|c| {
-                        c.with_timeout_secs(TimeoutSecs::const_new::<30>())
-                            .with_instructions(instructions)
-                    });
+                let configured = base.with_bearer_token(token).ok().map(|c| {
+                    c.with_timeout_secs(TimeoutSecs::const_new::<30>())
+                        .with_instructions(instructions)
+                });
                 assert!(configured.is_some());
                 if let Some(configured) = configured {
                     assert_eq!(configured.timeout_secs.as_u16(), 30);
@@ -512,6 +529,47 @@ mod open_responses_config {
                 assert!(serde_json::from_str::<EndpointUrl>("123").is_err());
             });
         assert_eq!(built, Some(()));
+    }
+
+    #[test]
+    fn configures_caching_streaming_pricing_and_tools_with_serde_round_trip() {
+        let checked = EndpointUrl::from_str("https://api.example.com/v1")
+            .ok()
+            .zip(ModelName::from_str("gpt-5.4").ok())
+            .zip(PromptCacheKey::try_new("cache-key-1".to_owned()).ok())
+            .zip(ToolName::try_new("emit_plan".to_owned()).ok())
+            .zip(ToolDescription::try_new("Emit plan JSON.".to_owned()).ok())
+            .and_then(|((((url, model), cache_key), tname), tdesc)| {
+                let tools = ToolDefinitions::try_new(vec![ToolDefinition::new(
+                    tname,
+                    tdesc,
+                    serde_json::json!({"type": "object"}),
+                    true,
+                )])
+                .ok()?;
+                let pricing = TokenPricing::new(
+                    MicrosPerMillionTokens::const_new::<2_500_000>(),
+                    MicrosPerMillionTokens::const_new::<250_000>(),
+                    MicrosPerMillionTokens::const_new::<10_000_000>(),
+                );
+                let cfg = OpenResponsesConfig::new(url, model)
+                    .with_prompt_cache_key(cache_key)
+                    .with_streaming(true)
+                    .with_pricing(pricing)
+                    .with_tools(tools);
+                assert_eq!(
+                    cfg.prompt_cache_key.as_ref().map(PromptCacheKey::as_str),
+                    Some("cache-key-1")
+                );
+                assert!(cfg.stream);
+                assert_eq!(cfg.pricing, Some(pricing));
+                assert_eq!(cfg.tools.len(), 1);
+                let encoded = serde_json::to_string(&cfg).ok()?;
+                let decoded = serde_json::from_str::<OpenResponsesConfig>(&encoded).ok()?;
+                assert_eq!(decoded, cfg);
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
     }
 
     #[test]

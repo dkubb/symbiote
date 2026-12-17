@@ -130,14 +130,22 @@ fn translate_http_response(job_id: JobId, response: &HttpResponse) -> WorkerRepo
 
     let output_text = match extract_output_text(&response_dto) {
         Ok(text) => text,
-        Err(GatewayError::ApiError { .. } | GatewayError::IncompleteStatus(_)) => {
+        Err(
+            GatewayError::ApiError { .. }
+            | GatewayError::IncompleteStatus(_)
+            | GatewayError::IncompleteStream,
+        ) => {
             return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
         }
         Err(
             GatewayError::Refusal(_)
             | GatewayError::MissingOutputText
             | GatewayError::UnexpectedMessageRole(_)
-            | GatewayError::IncompleteMessageStatus(_),
+            | GatewayError::IncompleteMessageStatus(_)
+            | GatewayError::IncompleteFunctionCallStatus(_)
+            | GatewayError::InvalidToolCall(_)
+            | GatewayError::InvalidUsage(_)
+            | GatewayError::MalformedStreamEvent(_),
         ) => {
             return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
         }

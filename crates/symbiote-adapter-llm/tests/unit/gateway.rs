@@ -4,11 +4,20 @@ use serde_json::json;
 use symbiote_provider_contract::PromptText;
 
 use super::{
-    ApiErrorDto, ContentPartDto, GatewayError, OutputItemDto, PROVIDER_RESPONSE_SCHEMA_NAME,
-    ResponsesRequestDto, ResponsesResponseDto, TextConfigDto, TextFormatDto,
-    build_responses_request, extract_output_text,
+    ApiErrorDto, ContentPartDto, GatewayError, InputTokensDetailsDto, OpenResponsesStreamEvent,
+    OpenResponsesToolDto, OutputItemDto, OutputTokensDetailsDto, PROVIDER_RESPONSE_SCHEMA_NAME,
+    ResponsesRequestDto, ResponsesResponseDto, ResponsesUsageDto, TextConfigDto, TextFormatDto,
+    build_responses_request, decode_open_responses_sse, extract_open_responses_output,
+    extract_output_text, extract_token_usage, extract_tool_calls,
+    parse_open_responses_stream_event,
 };
-use crate::config::{EndpointUrl, ModelName, OpenResponsesConfig, SystemInstructions};
+use crate::accounting::{
+    MAX_TOKEN_COUNT, TokenCount, TokenUsage, ToolDefinition, ToolDefinitions, ToolDescription,
+    ToolName,
+};
+use crate::config::{
+    EndpointUrl, ModelName, OpenResponsesConfig, PromptCacheKey, SystemInstructions,
+};
 
 mod gateway_error {
     use super::*;
@@ -24,8 +33,13 @@ mod gateway_error {
             GatewayError::IncompleteStatus("incomplete".to_owned()),
             GatewayError::UnexpectedMessageRole("user".to_owned()),
             GatewayError::IncompleteMessageStatus("incomplete".to_owned()),
+            GatewayError::IncompleteFunctionCallStatus("in_progress".to_owned()),
+            GatewayError::InvalidToolCall("bad args".to_owned()),
+            GatewayError::InvalidUsage("cached exceeds input".to_owned()),
             GatewayError::Refusal("policy".to_owned()),
             GatewayError::MissingOutputText,
+            GatewayError::MalformedStreamEvent("bad json".to_owned()),
+            GatewayError::IncompleteStream,
         ];
         for err in variants {
             assert_ne!(err.to_string(), "");
@@ -48,14 +62,36 @@ mod responses_request_dto {
                 input: "hello".to_owned(),
                 instructions: None,
                 text: Some(TextConfigDto { format: TextFormatDto::Text }),
+                prompt_cache_key: Some("cache-key-1".to_owned()),
+                stream: Some(true),
+                tools: vec![OpenResponsesToolDto {
+                    kind: "function".to_owned(),
+                    name: "run_check".to_owned(),
+                    description: "Run check".to_owned(),
+                    parameters: json!({"type": "object"}),
+                    strict: true,
+                }],
             };
             assert_eq!(serde_json::to_value(&plain).ok(), Some(plain.to_json_value()));
+            assert_eq!(
+                serde_json::from_value::<ResponsesRequestDto>(plain.to_json_value()).ok(),
+                Some(plain.clone())
+            );
             assert_eq!(
                 plain.to_json_value(),
                 json!({
                     "model": "gpt-5.4",
                     "input": "hello",
-                    "text": { "format": { "type": "text" } }
+                    "text": { "format": { "type": "text" } },
+                    "prompt_cache_key": "cache-key-1",
+                    "stream": true,
+                    "tools": [{
+                        "type": "function",
+                        "name": "run_check",
+                        "description": "Run check",
+                        "parameters": {"type": "object"},
+                        "strict": true
+                    }]
                 })
             );
 
@@ -64,6 +100,9 @@ mod responses_request_dto {
                 input: "hi".to_owned(),
                 instructions: Some("be concise".to_owned()),
                 text: None,
+                prompt_cache_key: None,
+                stream: None,
+                tools: Vec::new(),
             };
             assert_eq!(serde_json::to_value(&minimal).ok(), Some(minimal.to_json_value()));
             let round_tripped =
@@ -76,6 +115,13 @@ mod responses_request_dto {
                 )
                 .is_err()
             );
+            assert!(
+                serde_json::from_str::<OpenResponsesToolDto>(
+                    r#"{"type":"function","name":"f","description":"d","parameters":{},"strict":true,"extra":1}"#
+                )
+                .is_err()
+            );
+            assert!(serde_json::from_str::<OpenResponsesToolDto>("{}").is_err());
         }
     }
 }
@@ -90,12 +136,29 @@ mod build_responses_request {
             .zip(ModelName::from_str("gpt-5.4").ok())
             .zip(SystemInstructions::from_str("Follow strict JSON schema.").ok())
             .zip(PromptText::from_str("Execute Job 1").ok())
-            .map(|(((url, model), instructions), input)| {
-                let cfg = OpenResponsesConfig::new(url, model).with_instructions(instructions);
+            .zip(PromptCacheKey::try_new("symbiote-plan-key".to_owned()).ok())
+            .zip(ToolName::try_new("verify_step".to_owned()).ok())
+            .zip(ToolDescription::try_new("Verify step output.".to_owned()).ok())
+            .and_then(|((((((url, model), instructions), input), cache_key), tname), tdesc)| {
+                let tools = ToolDefinitions::try_new(vec![ToolDefinition::new(
+                    tname,
+                    tdesc,
+                    json!({"type": "object"}),
+                    true,
+                )])
+                .ok()?;
+                let cfg = OpenResponsesConfig::new(url, model)
+                    .with_instructions(instructions)
+                    .with_prompt_cache_key(cache_key)
+                    .with_streaming(true)
+                    .with_tools(tools);
                 let dto = build_responses_request(&cfg, &input);
                 assert_eq!(dto.model, "gpt-5.4");
                 assert_eq!(dto.input, "Execute Job 1");
                 assert_eq!(dto.instructions.as_deref(), Some("Follow strict JSON schema."));
+                assert_eq!(dto.prompt_cache_key.as_deref(), Some("symbiote-plan-key"));
+                assert_eq!(dto.stream, Some(true));
+                assert_eq!(dto.tools.len(), 1);
                 let wire = dto.to_json_value();
                 assert_eq!(serde_json::to_value(&dto).ok(), Some(wire.clone()));
                 assert_eq!(
@@ -126,6 +189,7 @@ mod build_responses_request {
                 assert!(wire.pointer("/text/format/schema/$defs/ExpansionDto/anyOf").is_some());
                 assert!(wire.pointer("/text/format/schema/$defs/ExpansionDto/oneOf").is_none());
                 assert!(wire.pointer("/text/format/schema/$defs/WorkflowNet").is_some());
+                Some(())
             });
         assert_eq!(built, Some(()));
     }
@@ -160,7 +224,10 @@ mod extract_output_text {
             "usage": {"input_tokens": 10, "output_tokens": 5}
         });
 
+        let decoded_str = serde_json::from_str::<ResponsesResponseDto>(&wire.to_string());
+        assert!(decoded_str.is_ok());
         let decoded = serde_json::from_value::<ResponsesResponseDto>(wire);
+        assert_eq!(decoded.as_ref().ok(), decoded_str.as_ref().ok());
         assert!(decoded.is_ok());
         assert_eq!(
             decoded.ok().map(|resp| extract_output_text(&resp)),
@@ -178,6 +245,7 @@ mod extract_output_text {
                 code: Some("server_error".to_owned()),
                 message: "upstream failed".to_owned(),
             }),
+            usage: None,
         };
         assert_eq!(
             extract_output_text(&api_err_resp),
@@ -196,6 +264,7 @@ mod extract_output_text {
                 content: vec![ContentPartDto::OutputText { text: "partial".to_owned() }],
             }],
             error: None,
+            usage: None,
         };
         assert_eq!(
             extract_output_text(&incomplete_resp),
@@ -211,6 +280,7 @@ mod extract_output_text {
                 content: vec![ContentPartDto::OutputText { text: "spoof".to_owned() }],
             }],
             error: None,
+            usage: None,
         };
         assert_eq!(
             extract_output_text(&user_role_resp),
@@ -226,6 +296,7 @@ mod extract_output_text {
                 content: vec![ContentPartDto::OutputText { text: "partial".to_owned() }],
             }],
             error: None,
+            usage: None,
         };
         assert_eq!(
             extract_output_text(&incomplete_msg_resp),
@@ -241,6 +312,7 @@ mod extract_output_text {
                 content: vec![ContentPartDto::Refusal { refusal: "cannot comply".to_owned() }],
             }],
             error: None,
+            usage: None,
         };
         assert_eq!(
             extract_output_text(&refusal_resp),
@@ -262,6 +334,7 @@ mod extract_output_text {
                 },
             ],
             error: None,
+            usage: None,
         };
         assert_eq!(extract_output_text(&reasoning_only), Err(GatewayError::MissingOutputText));
     }
@@ -402,5 +475,608 @@ mod extract_output_text {
             ValueError,
         >::new(b"raw"));
         assert!(bytes_err.err().is_some_and(|e| e.to_string().contains("duplicate object keys")));
+    }
+}
+
+mod extract_token_usage {
+    use super::*;
+
+    #[test]
+    fn decodes_cached_and_reasoning_usage_and_rejects_invalid_or_duplicate_fields() {
+        let wire = json!({
+            "id": "resp_usage",
+            "status": "completed",
+            "output": [],
+            "usage": {
+                "input_tokens": 1_000,
+                "input_tokens_details": { "cached_tokens": 600, "extra": 1 },
+                "output_tokens": 250,
+                "output_tokens_details": { "reasoning_tokens": 50, "extra": 2 },
+                "total_tokens": 1_250,
+                "unknown_usage_meta": true
+            }
+        });
+        let decoded_str = serde_json::from_str::<ResponsesResponseDto>(&wire.to_string());
+        assert!(decoded_str.is_ok());
+        let decoded = serde_json::from_value::<ResponsesResponseDto>(wire);
+        assert_eq!(decoded.as_ref().ok(), decoded_str.as_ref().ok());
+        assert!(decoded.is_ok());
+        if let Ok(resp) = decoded {
+            assert_eq!(
+                extract_token_usage(&resp),
+                Ok(TokenUsage::try_new(
+                    TokenCount::const_new::<1_000>(),
+                    TokenCount::const_new::<600>(),
+                    TokenCount::const_new::<250>(),
+                    TokenCount::const_new::<50>(),
+                )
+                .ok())
+            );
+        }
+
+        let no_usage = ResponsesResponseDto {
+            id: "resp_none".to_owned(),
+            status: "completed".to_owned(),
+            output: Vec::new(),
+            error: None,
+            usage: None,
+        };
+        assert_eq!(extract_token_usage(&no_usage), Ok(None));
+
+        let bad_cases = [
+            ResponsesUsageDto {
+                input_tokens: MAX_TOKEN_COUNT + 1,
+                input_tokens_details: None,
+                output_tokens: 0,
+                output_tokens_details: None,
+                total_tokens: None,
+            },
+            ResponsesUsageDto {
+                input_tokens: 100,
+                input_tokens_details: Some(InputTokensDetailsDto {
+                    cached_tokens: MAX_TOKEN_COUNT + 1,
+                }),
+                output_tokens: 0,
+                output_tokens_details: None,
+                total_tokens: None,
+            },
+            ResponsesUsageDto {
+                input_tokens: 100,
+                input_tokens_details: None,
+                output_tokens: MAX_TOKEN_COUNT + 1,
+                output_tokens_details: None,
+                total_tokens: None,
+            },
+            ResponsesUsageDto {
+                input_tokens: 100,
+                input_tokens_details: None,
+                output_tokens: 10,
+                output_tokens_details: Some(OutputTokensDetailsDto {
+                    reasoning_tokens: MAX_TOKEN_COUNT + 1,
+                }),
+                total_tokens: None,
+            },
+            ResponsesUsageDto {
+                input_tokens: 100,
+                input_tokens_details: Some(InputTokensDetailsDto { cached_tokens: 101 }),
+                output_tokens: 10,
+                output_tokens_details: None,
+                total_tokens: None,
+            },
+        ];
+        for bad_usage in bad_cases {
+            let resp = ResponsesResponseDto {
+                id: "resp_bad_usage".to_owned(),
+                status: "completed".to_owned(),
+                output: Vec::new(),
+                error: None,
+                usage: Some(bad_usage),
+            };
+            assert!(matches!(extract_token_usage(&resp), Err(GatewayError::InvalidUsage(_))));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_and_duplicate_usage_dto_json() {
+        for bad_usage_json in [
+            "[]",
+            "{1:2}",
+            r#"{"input_tokens":1,"input_tokens":2,"output_tokens":1}"#,
+            r#"{"input_tokens":"bad","output_tokens":1}"#,
+            r#"{"input_tokens":1,"output_tokens":"bad"}"#,
+            r#"{"input_tokens":1}"#,
+            r#"{"output_tokens":1}"#,
+            r#"{"input_tokens":1,"output_tokens":1,"input_tokens_details":"bad"}"#,
+            r#"{"input_tokens":1,"output_tokens":1,"output_tokens_details":"bad"}"#,
+            r#"{"input_tokens":1,"output_tokens":1,"total_tokens":"bad"}"#,
+            r#"{"input_tokens":1,"output_tokens":1,"extra":{"a":1,"a":2}}"#,
+        ] {
+            assert!(serde_json::from_str::<ResponsesUsageDto>(bad_usage_json).is_err());
+        }
+        for bad_details in [
+            "[]",
+            "{1:2}",
+            r#"{"cached_tokens":1,"cached_tokens":2}"#,
+            r#"{"cached_tokens":"bad"}"#,
+            r#"{"extra":{"a":1,"a":2}}"#,
+        ] {
+            assert!(serde_json::from_str::<InputTokensDetailsDto>(bad_details).is_err());
+        }
+        for bad_out_details in [
+            "[]",
+            "{1:2}",
+            r#"{"reasoning_tokens":1,"reasoning_tokens":2}"#,
+            r#"{"reasoning_tokens":"bad"}"#,
+            r#"{"extra":{"a":1,"a":2}}"#,
+        ] {
+            assert!(serde_json::from_str::<OutputTokensDetailsDto>(bad_out_details).is_err());
+        }
+        assert!(
+            serde_json::from_str::<ResponsesResponseDto>(
+                r#"{"id":"r","status":"completed","usage":"bad"}"#
+            )
+            .is_err()
+        );
+    }
+}
+
+mod extract_tool_calls {
+    use super::*;
+
+    #[test]
+    fn decodes_function_calls_and_rejects_incomplete_or_invalid_calls() {
+        let wire = json!({
+            "id": "resp_tools",
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "summary": []},
+                {
+                    "type": "function_call",
+                    "call_id": "call_01",
+                    "name": "run_check",
+                    "arguments": "{\"target\":\"crate\"}",
+                    "status": "completed"
+                }
+            ]
+        });
+        let decoded_str = serde_json::from_str::<ResponsesResponseDto>(&wire.to_string());
+        assert!(decoded_str.is_ok());
+        let decoded = serde_json::from_value::<ResponsesResponseDto>(wire);
+        assert_eq!(decoded.as_ref().ok(), decoded_str.as_ref().ok());
+        assert!(decoded.is_ok());
+        if let Ok(resp) = decoded {
+            let calls = extract_tool_calls(&resp);
+            assert!(calls.is_ok());
+            if let Ok(calls) = calls {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].call_id.as_str(), "call_01");
+                assert_eq!(calls[0].name.as_str(), "run_check");
+                assert_eq!(calls[0].arguments, json!({"target": "crate"}));
+            }
+        }
+
+        let incomplete_call = ResponsesResponseDto {
+            id: "resp_inc_call".to_owned(),
+            status: "completed".to_owned(),
+            output: vec![OutputItemDto::FunctionCall {
+                call_id: "call_1".to_owned(),
+                name: "run_check".to_owned(),
+                arguments: "{}".to_owned(),
+                status: Some("in_progress".to_owned()),
+            }],
+            error: None,
+            usage: None,
+        };
+        assert_eq!(
+            extract_tool_calls(&incomplete_call),
+            Err(GatewayError::IncompleteFunctionCallStatus("in_progress".to_owned()))
+        );
+
+        let bad_args_call = ResponsesResponseDto {
+            id: "resp_bad_call".to_owned(),
+            status: "completed".to_owned(),
+            output: vec![OutputItemDto::FunctionCall {
+                call_id: "call_1".to_owned(),
+                name: "run_check".to_owned(),
+                arguments: "[1,2]".to_owned(),
+                status: None,
+            }],
+            error: None,
+            usage: None,
+        };
+        assert!(matches!(
+            extract_tool_calls(&bad_args_call),
+            Err(GatewayError::InvalidToolCall(_))
+        ));
+
+        let failed_env = ResponsesResponseDto {
+            id: "resp_fail".to_owned(),
+            status: "failed".to_owned(),
+            output: Vec::new(),
+            error: None,
+            usage: None,
+        };
+        assert_eq!(
+            extract_tool_calls(&failed_env),
+            Err(GatewayError::IncompleteStatus("failed".to_owned()))
+        );
+
+        for bad_item in [
+            r#"{"type":"function_call","name":"f","arguments":"{}"}"#,
+            r#"{"type":"function_call","call_id":"c","arguments":"{}"}"#,
+            r#"{"type":"function_call","call_id":"c","name":"f"}"#,
+            r#"{"type":"function_call","call_id":"c","name":"f","arguments":"{}","status":123}"#,
+        ] {
+            assert!(serde_json::from_str::<OutputItemDto>(bad_item).is_err());
+        }
+    }
+}
+
+mod extract_open_responses_output {
+    use super::*;
+
+    #[test]
+    fn extracts_combined_text_tools_and_usage_and_fails_closed_on_violations() {
+        let combined = ResponsesResponseDto {
+            id: "resp_all".to_owned(),
+            status: "completed".to_owned(),
+            output: vec![
+                OutputItemDto::Other,
+                OutputItemDto::Message {
+                    role: Some("assistant".to_owned()),
+                    status: Some("completed".to_owned()),
+                    content: vec![
+                        ContentPartDto::Other,
+                        ContentPartDto::OutputText { text: "hello".to_owned() },
+                    ],
+                },
+                OutputItemDto::FunctionCall {
+                    call_id: "call_1".to_owned(),
+                    name: "run_check".to_owned(),
+                    arguments: r#"{"ok":true}"#.to_owned(),
+                    status: Some("completed".to_owned()),
+                },
+            ],
+            error: None,
+            usage: Some(ResponsesUsageDto {
+                input_tokens: 100,
+                input_tokens_details: Some(InputTokensDetailsDto { cached_tokens: 40 }),
+                output_tokens: 20,
+                output_tokens_details: Some(OutputTokensDetailsDto { reasoning_tokens: 5 }),
+                total_tokens: Some(120),
+            }),
+        };
+        let out = extract_open_responses_output(&combined);
+        assert!(out.is_ok());
+        assert!(serde_json::to_value(&combined).is_ok());
+        if let Ok(out) = out {
+            assert_eq!(out.output_text.as_deref(), Some("hello"));
+            assert_eq!(out.tool_calls.len(), 1);
+            assert!(out.usage.is_some());
+        }
+
+        // Tool-call-only response succeeds with output_text: None.
+        let tool_only = ResponsesResponseDto {
+            id: "resp_tool_only".to_owned(),
+            status: "completed".to_owned(),
+            output: vec![OutputItemDto::FunctionCall {
+                call_id: "call_1".to_owned(),
+                name: "run_check".to_owned(),
+                arguments: r#"{"ok":true}"#.to_owned(),
+                status: None,
+            }],
+            error: None,
+            usage: None,
+        };
+        let tool_out = extract_open_responses_output(&tool_only);
+        assert!(
+            tool_out.as_ref().is_ok_and(|o| o.output_text.is_none() && o.tool_calls.len() == 1)
+        );
+        assert!(serde_json::to_value(&tool_only).is_ok());
+        assert!(
+            serde_json::to_value(ResponsesUsageDto {
+                input_tokens: 10,
+                input_tokens_details: None,
+                output_tokens: 5,
+                output_tokens_details: None,
+                total_tokens: None,
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn fails_closed_on_envelope_message_tool_and_usage_violations() {
+        // Failure paths.
+        assert_eq!(
+            extract_open_responses_output(&ResponsesResponseDto {
+                id: "r".to_owned(),
+                status: "incomplete".to_owned(),
+                output: Vec::new(),
+                error: None,
+                usage: None,
+            }),
+            Err(GatewayError::IncompleteStatus("incomplete".to_owned()))
+        );
+        assert_eq!(
+            extract_open_responses_output(&ResponsesResponseDto {
+                id: "r".to_owned(),
+                status: "completed".to_owned(),
+                output: vec![OutputItemDto::Message {
+                    role: Some("user".to_owned()),
+                    status: None,
+                    content: Vec::new(),
+                }],
+                error: None,
+                usage: None,
+            }),
+            Err(GatewayError::UnexpectedMessageRole("user".to_owned()))
+        );
+        assert_eq!(
+            extract_open_responses_output(&ResponsesResponseDto {
+                id: "r".to_owned(),
+                status: "completed".to_owned(),
+                output: vec![OutputItemDto::Message {
+                    role: Some("assistant".to_owned()),
+                    status: Some("incomplete".to_owned()),
+                    content: Vec::new(),
+                }],
+                error: None,
+                usage: None,
+            }),
+            Err(GatewayError::IncompleteMessageStatus("incomplete".to_owned()))
+        );
+        assert_eq!(
+            extract_open_responses_output(&ResponsesResponseDto {
+                id: "r".to_owned(),
+                status: "completed".to_owned(),
+                output: vec![OutputItemDto::Message {
+                    role: None,
+                    status: None,
+                    content: vec![ContentPartDto::Refusal { refusal: "nope".to_owned() }],
+                }],
+                error: None,
+                usage: None,
+            }),
+            Err(GatewayError::Refusal("nope".to_owned()))
+        );
+    }
+
+    #[test]
+    fn fails_closed_on_tool_usage_and_empty_output_violations() {
+        assert_eq!(
+            extract_open_responses_output(&ResponsesResponseDto {
+                id: "r".to_owned(),
+                status: "completed".to_owned(),
+                output: vec![OutputItemDto::FunctionCall {
+                    call_id: "c".to_owned(),
+                    name: "f".to_owned(),
+                    arguments: "{}".to_owned(),
+                    status: Some("incomplete".to_owned()),
+                }],
+                error: None,
+                usage: None,
+            }),
+            Err(GatewayError::IncompleteFunctionCallStatus("incomplete".to_owned()))
+        );
+        assert!(matches!(
+            extract_open_responses_output(&ResponsesResponseDto {
+                id: "r".to_owned(),
+                status: "completed".to_owned(),
+                output: vec![OutputItemDto::FunctionCall {
+                    call_id: "c".to_owned(),
+                    name: "bad name!".to_owned(),
+                    arguments: "{}".to_owned(),
+                    status: None,
+                }],
+                error: None,
+                usage: None,
+            }),
+            Err(GatewayError::InvalidToolCall(_))
+        ));
+        assert!(matches!(
+            extract_open_responses_output(&ResponsesResponseDto {
+                id: "r".to_owned(),
+                status: "completed".to_owned(),
+                output: vec![OutputItemDto::Message {
+                    role: None,
+                    status: None,
+                    content: vec![ContentPartDto::OutputText { text: "ok".to_owned() }],
+                }],
+                error: None,
+                usage: Some(ResponsesUsageDto {
+                    input_tokens: 1,
+                    input_tokens_details: Some(InputTokensDetailsDto { cached_tokens: 5 }),
+                    output_tokens: 1,
+                    output_tokens_details: None,
+                    total_tokens: None,
+                }),
+            }),
+            Err(GatewayError::InvalidUsage(_))
+        ));
+        assert_eq!(
+            extract_open_responses_output(&ResponsesResponseDto {
+                id: "r".to_owned(),
+                status: "completed".to_owned(),
+                output: Vec::new(),
+                error: None,
+                usage: None,
+            }),
+            Err(GatewayError::MissingOutputText)
+        );
+    }
+}
+
+mod parse_open_responses_stream_event {
+    use super::*;
+
+    #[test]
+    fn parses_all_event_variants_and_rejects_malformed_json() {
+        assert_eq!(
+            parse_open_responses_stream_event(
+                r#"{"type":"response.output_text.delta","delta":"hi"}"#
+            ),
+            Ok(OpenResponsesStreamEvent::OutputTextDelta { delta: "hi".to_owned() })
+        );
+        assert_eq!(
+            parse_open_responses_stream_event(
+                r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"a\":1}"}"#
+            ),
+            Ok(OpenResponsesStreamEvent::FunctionCallArgumentsDelta {
+                item_id: "fc_1".to_owned(),
+                delta: "{\"a\":1}".to_owned(),
+            })
+        );
+        assert!(matches!(
+            parse_open_responses_stream_event(
+                r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"}}"#
+            ),
+            Ok(OpenResponsesStreamEvent::OutputItemDone { .. })
+        ));
+        assert!(matches!(
+            parse_open_responses_stream_event(
+                r#"{"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}"#
+            ),
+            Ok(OpenResponsesStreamEvent::Completed { .. })
+        ));
+        assert!(matches!(
+            parse_open_responses_stream_event(
+                r#"{"type":"response.failed","response":{"id":"r1","status":"failed","output":[]}}"#
+            ),
+            Ok(OpenResponsesStreamEvent::Failed { .. })
+        ));
+        assert_eq!(
+            parse_open_responses_stream_event(
+                r#"{"type":"error","error":{"code":"rate_limit","message":"slow"}}"#
+            ),
+            Ok(OpenResponsesStreamEvent::Error {
+                error: ApiErrorDto {
+                    code: Some("rate_limit".to_owned()),
+                    message: "slow".to_owned(),
+                },
+            })
+        );
+        assert_eq!(
+            parse_open_responses_stream_event(r#"{"type":"error","message":"flat error"}"#),
+            Ok(OpenResponsesStreamEvent::Error {
+                error: ApiErrorDto { code: None, message: "flat error".to_owned() },
+            })
+        );
+        assert_eq!(
+            parse_open_responses_stream_event(r#"{"type":"response.created"}"#),
+            Ok(OpenResponsesStreamEvent::Other { event_type: "response.created".to_owned() })
+        );
+
+        for bad in [
+            "not json",
+            "[]",
+            r#"{"type":123}"#,
+            r#"{"type":"response.output_text.delta"}"#,
+            r#"{"type":"response.function_call_arguments.delta","item_id":"x"}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"x"}"#,
+            r#"{"type":"response.output_item.done"}"#,
+            r#"{"type":"response.output_item.done","item":"bad"}"#,
+            r#"{"type":"response.completed"}"#,
+            r#"{"type":"response.failed","response":"bad"}"#,
+            r#"{"type":"error","error":"bad"}"#,
+            r#"{"type":"error"}"#,
+            r#"{"type":"response.created","a":1,"a":2}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_open_responses_stream_event(bad),
+                    Err(GatewayError::MalformedStreamEvent(_))
+                ),
+                "expected MalformedStreamEvent for `{bad}`"
+            );
+        }
+    }
+}
+
+mod decode_open_responses_sse {
+    use super::*;
+
+    #[test]
+    fn reassembles_deltas_items_and_completed_response_and_fails_closed_on_errors() {
+        // Delta fallback when response.completed omits output array.
+        let delta_stream = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"outcome\\\":1,\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\"context_delta\\\":[]}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_delta\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":25},\"output_tokens\":10}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let decoded = decode_open_responses_sse(delta_stream);
+        assert!(decoded.is_ok());
+        if let Ok(resp) = decoded {
+            assert_eq!(
+                extract_output_text(&resp),
+                Ok(r#"{"outcome":1,"context_delta":[]}"#.to_owned())
+            );
+            assert!(extract_token_usage(&resp).ok().flatten().is_some());
+        }
+
+        // Output item done fallback when response.completed omits output array.
+        let item_stream = concat!(
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"k\\\":1}\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"run_check\",\"arguments\":\"{\\\"k\\\":1}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_item\",\"status\":\"completed\",\"output\":[]}}\n\n",
+        );
+        let item_decoded = decode_open_responses_sse(item_stream);
+        assert!(
+            item_decoded.as_ref().is_ok_and(|r| extract_tool_calls(r).is_ok_and(|c| c.len() == 1))
+        );
+
+        // Completed response with non-empty output preserves provider output directly.
+        let full_completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_full\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"full\"}]}]}}\n\n";
+        assert_eq!(
+            decode_open_responses_sse(full_completed).and_then(|r| extract_output_text(&r)),
+            Ok("full".to_owned())
+        );
+
+        // Completed response with empty output and no deltas/items yields empty output.
+        let empty_completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_empty\",\"status\":\"completed\",\"output\":[]}}\n\n";
+        assert_eq!(
+            decode_open_responses_sse(empty_completed).and_then(|r| extract_output_text(&r)),
+            Err(GatewayError::MissingOutputText)
+        );
+
+        // Error and failed/incomplete events fail closed.
+        let error_stream = "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}\n\n";
+        assert_eq!(
+            decode_open_responses_sse(error_stream),
+            Err(GatewayError::ApiError {
+                code: Some("server_error".to_owned()),
+                message: "boom".to_owned(),
+            })
+        );
+        let failed_with_err = "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r\",\"status\":\"failed\",\"error\":{\"code\":\"c\",\"message\":\"m\"}}}\n\n";
+        assert_eq!(
+            decode_open_responses_sse(failed_with_err),
+            Err(GatewayError::ApiError { code: Some("c".to_owned()), message: "m".to_owned() })
+        );
+        let failed_without_err = "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\"}}\n\n";
+        assert_eq!(
+            decode_open_responses_sse(failed_without_err),
+            Err(GatewayError::IncompleteStatus("incomplete".to_owned()))
+        );
+
+        // Truncated stream without response.completed fails closed.
+        let truncated = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+        assert_eq!(decode_open_responses_sse(truncated), Err(GatewayError::IncompleteStream));
+
+        // Malformed SSE framing and malformed JSON event fail closed.
+        assert!(matches!(
+            decode_open_responses_sse(""),
+            Err(GatewayError::MalformedStreamEvent(_))
+        ));
+        assert!(matches!(
+            decode_open_responses_sse("data: {bad json\n\n"),
+            Err(GatewayError::MalformedStreamEvent(_))
+        ));
     }
 }

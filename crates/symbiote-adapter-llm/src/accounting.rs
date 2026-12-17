@@ -734,6 +734,13 @@ impl ToolDefinitions {
     pub fn as_slice(&self) -> &[ToolDefinition] {
         self.items.as_slice()
     }
+
+    /// Return `true` when zero tool definitions are configured.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
 }
 
 impl Clone for ToolDefinitionsError {
