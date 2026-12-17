@@ -1,4 +1,6 @@
+use core::num::NonZeroU32;
 use core::time::Duration;
+use std::path::PathBuf;
 
 use symbiote_atlas::{composite_step, sequence};
 use symbiote_context::{Context, ContextId};
@@ -10,11 +12,11 @@ use symbiote_kernel::{
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::{
     ArtifactLookup, ArtifactStatus, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
-    MonotonicInstant, RuntimeEnv as _, StoreError,
+    MonotonicInstant, RuntimeEnv as _, StoreError, TempIdPort as _,
 };
 use symbiote_scheduler::Ranker as _;
 
-use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
+use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker, SimTempIdPort};
 use crate::fault::Percent;
 use crate::rng::{SimRng, SimSeed};
 
@@ -86,6 +88,28 @@ fn build_non_empty_state(
             .map_err(|err| format!("create job: {err}"))?,
     );
     Ok(state)
+}
+
+mod sim_temp_id_port {
+    use super::*;
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn returns_configured_temp_dir_owner_id_and_deterministic_counters() {
+            let owner = NonZeroU32::MIN.saturating_add(41);
+            let port = SimTempIdPort::new("sim-temp-root", owner)
+                .with_initial_seq(10)
+                .with_nonce_base(0xABCD);
+            assert_eq!(port.temp_dir(), PathBuf::from("sim-temp-root"));
+            assert_eq!(port.owner_id(), owner);
+            assert_eq!(port.next_seq(), 10);
+            assert_eq!(port.next_seq(), 11);
+            assert_eq!(port.next_nonce(0), 0xABCD);
+            assert_eq!(port.next_nonce(2), 0xABCF);
+        }
+    }
 }
 
 mod sim_clock {

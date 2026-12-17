@@ -1,8 +1,8 @@
 //! Steppable `Runtime` `Coordinator` and injectable effect ports for Symbiote.
 //!
-//! This Tier 2 crate defines Verus-verified runtime domain types, six
+//! This Tier 2 crate defines Verus-verified runtime domain types, seven
 //! injectable Sans-I/O effect ports (`EventLogStore`, `ContextStoreSink`,
-//! `WorkerPort`, `RuntimeEnv`, `ClockPort`, and `ArtifactStore`)
+//! `WorkerPort`, `RuntimeEnv`, `ClockPort`, `TempIdPort`, and `ArtifactStore`)
 //! plus re-exported `PatternCatalog`, a deterministic steppable `Coordinator`
 //! with zero Tokio, network, or filesystem I/O, and optional `serde`-gated
 //! durable on-disk persistence stores.
@@ -20,6 +20,7 @@ mod file_store;
 #[cfg(feature = "serde")]
 mod format_version;
 mod producer;
+mod temp_id;
 mod worker;
 
 pub use symbiote_atlas::PatternCatalog;
@@ -64,6 +65,7 @@ pub use crate::producer::{
     ProducerDescriptor, ProducerDescriptorDecodeError, ProducerDescriptorLookup,
     ProducerPatternRef, ProducerProvenance, ProviderName, ProviderNameError, RecordedProducer,
 };
+pub use crate::temp_id::{ManualTempIdPort, OsTempIdPort, TempIdPort};
 pub use crate::worker::{
     DispatchedJob, ExpansionProposal, JobDeadlineTarget, MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
     OrderedWorkerPort, PerJobReportOrderer, ReportOrderError, ResolvedExpansion,

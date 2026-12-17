@@ -4,7 +4,6 @@
 //! adapter port traits so every declared `Port` has an in-tree simulator
 //! implementation in `crates/symbiote-sim`.
 
-#[cfg(feature = "adapters")]
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -13,7 +12,8 @@ use std::collections::VecDeque;
 #[cfg(feature = "adapters")]
 use std::io;
 #[cfg(feature = "adapters")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(feature = "adapters")]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 #[cfg(feature = "adapters")]
@@ -38,7 +38,7 @@ use symbiote_kernel::{
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, ClockPort,
     ContextStoreSink, DeterministicEnv, EnvError, InMemoryArtifactStore, ManualClock,
-    MonotonicInstant, RuntimeEnv, StoreError,
+    ManualTempIdPort, MonotonicInstant, RuntimeEnv, StoreError, TempIdPort,
 };
 use symbiote_scheduler::Ranker;
 
@@ -89,6 +89,58 @@ impl ClockPort for SimClock {
     #[inline]
     fn sleep(&self, duration: Duration) {
         self.inner.sleep(duration);
+    }
+}
+
+/// Deterministic virtual [`TempIdPort`] backed by [`ManualTempIdPort`] with
+/// zero OS PID, environment, or entropy reads.
+#[derive(Debug)]
+pub struct SimTempIdPort {
+    inner: ManualTempIdPort,
+}
+
+impl SimTempIdPort {
+    /// Construct a [`SimTempIdPort`] rooted at `temp_dir` with `owner_id`.
+    #[inline]
+    #[must_use]
+    pub fn new(temp_dir: impl Into<PathBuf>, owner_id: NonZeroU32) -> Self {
+        Self { inner: ManualTempIdPort::new(temp_dir, owner_id) }
+    }
+
+    /// Override the initial sequence number issued by [`TempIdPort::next_seq`].
+    #[inline]
+    #[must_use]
+    pub fn with_initial_seq(self, seq: u64) -> Self {
+        Self { inner: self.inner.with_initial_seq(seq) }
+    }
+
+    /// Override the deterministic base value used by [`TempIdPort::next_nonce`].
+    #[inline]
+    #[must_use]
+    pub fn with_nonce_base(self, nonce_base: u64) -> Self {
+        Self { inner: self.inner.with_nonce_base(nonce_base) }
+    }
+}
+
+impl TempIdPort for SimTempIdPort {
+    #[inline]
+    fn temp_dir(&self) -> PathBuf {
+        self.inner.temp_dir()
+    }
+
+    #[inline]
+    fn owner_id(&self) -> NonZeroU32 {
+        self.inner.owner_id()
+    }
+
+    #[inline]
+    fn next_seq(&self) -> u64 {
+        self.inner.next_seq()
+    }
+
+    #[inline]
+    fn next_nonce(&self, attempt: u64) -> u64 {
+        self.inner.next_nonce(attempt)
     }
 }
 

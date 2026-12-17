@@ -128,6 +128,11 @@ pub(super) const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
     },
     PublicTraitManifestEntry {
         crate_name: "symbiote-runtime",
+        trait_name: "TempIdPort",
+        kind: PublicTraitKind::Port,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-runtime",
         trait_name: "WorkerPort",
         kind: PublicTraitKind::Port,
     },

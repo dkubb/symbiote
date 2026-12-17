@@ -31,7 +31,7 @@ workflow nets on demand to accomplish a goal.
 - **Sans-I/O core and DST seams:** Tiers 0, 1, and 2 (`symbiote-plan` and
     the core `Coordinator` in `symbiote-runtime`) keep state transitions pure
     and clock-free. All external effects enter through injectable `Port` traits
-    tracked in `PUBLIC_TRAIT_MANIFEST` (16 `Port` traits and 4 `DomainTrait`
+    tracked in `PUBLIC_TRAIT_MANIFEST` (17 `Port` traits and 4 `DomainTrait`
     abstractions across `scheduler`, `runtime`, `adapter-cli`, and
     `adapter-llm`), making single-threaded Deterministic Simulation Testing
     (DST) first-class.
@@ -197,9 +197,9 @@ exceptions:
     `tick`), bounded `ProducerDescriptor` provenance records (`ProviderName`,
     canonical `ModelName`, `instruction_digest`, optional `ProducerPatternRef`),
     optional `serde`-gated durable on-disk stores (`FileEventLogStore`,
-    `FileContextLog`, `FileArtifactStore`, `SessionPersistence`), and six
+    `FileContextLog`, `FileArtifactStore`, `SessionPersistence`), and seven
     injectable effect ports (`EventLogStore`, `ContextStoreSink`, `WorkerPort`,
-    `RuntimeEnv`, `ClockPort`, and `ArtifactStore`, plus re-exported
+    `RuntimeEnv`, `ClockPort`, `TempIdPort`, and `ArtifactStore`, plus re-exported
     `PatternCatalog` from `symbiote-atlas`). `Coordinator` persists canonical
     `ProducerDescriptor` payloads through `ArtifactStore` before admitting
     `Fact::JobSubmitted` with `producer_descriptor_id`, and `apps/symbiote`
@@ -281,6 +281,7 @@ against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
 | `symbiote-runtime` | `ContextStoreSink` | `Port` | Append-only durable sink persisting newly derived `Context` values. |
 | `symbiote-runtime` | `EventLogStore` | `Port` | Durable persistence boundary for `Accepted` facts, rejected `EventId`s, and snapshots. |
 | `symbiote-runtime` | `RuntimeEnv` | `Port` | Injectable ID/salt allocator and diagnostic environment boundary for `Coordinator`. |
+| `symbiote-runtime` | `TempIdPort` | `Port` | Injectable temporary directory, owner ID, sequence, and nonce allocator for deterministic temp naming. |
 | `symbiote-runtime` | `WorkerPort` | `Port` | Provider dispatch, cancellation, ownership-query, and report-polling boundary. |
 | `symbiote-scheduler` | `Ranker` | `Port` | Injectable read-only priority ranker over `Created` `Job` candidates. |
 

@@ -1,4 +1,6 @@
+use core::num::NonZeroU32;
 use core::time::Duration;
+use std::path::PathBuf;
 
 use proptest::prelude::*;
 use symbiote_atlas::{composite_step, sequence};
@@ -11,11 +13,11 @@ use symbiote_kernel::{
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::{
     ArtifactLookup, ArtifactStatus, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
-    MonotonicInstant, RuntimeEnv as _,
+    MonotonicInstant, RuntimeEnv as _, TempIdPort as _,
 };
 use symbiote_scheduler::Ranker as _;
 
-use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
+use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker, SimTempIdPort};
 use crate::fault::Percent;
 use crate::rng::{SimRng, SimSeed};
 
@@ -27,6 +29,34 @@ fn sample_job(job_id: JobId) -> CreatedJobSummary {
         transition: TransitionId::const_new::<1>(),
         capability: CapabilityId::const_new::<1>(),
         causal_depth: CausalDepth::ZERO,
+    }
+}
+
+mod sim_temp_id_port {
+    use super::*;
+
+    mod temp_id_port {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn yields_deterministic_temp_dir_owner_seq_and_nonces(
+                owner_offset in 0u32..100_000,
+                initial_seq in any::<u64>(),
+                nonce_base in any::<u64>(),
+                attempt in any::<u64>(),
+            ) {
+                let owner = NonZeroU32::MIN.saturating_add(owner_offset);
+                let port = SimTempIdPort::new("sim-tmp", owner)
+                    .with_initial_seq(initial_seq)
+                    .with_nonce_base(nonce_base);
+                prop_assert_eq!(port.temp_dir(), PathBuf::from("sim-tmp"));
+                prop_assert_eq!(port.owner_id(), owner);
+                prop_assert_eq!(port.next_seq(), initial_seq);
+                prop_assert_eq!(port.next_seq(), initial_seq.wrapping_add(1));
+                prop_assert_eq!(port.next_nonce(attempt), nonce_base.wrapping_add(attempt));
+            }
+        }
     }
 }
 

@@ -144,6 +144,12 @@ pub(in crate::verify_checks) const CONCRETE_REAL_WORLD_PORTS: &[ConcreteRealWorl
         defining_file: "crates/symbiote-runtime/src/file_store.rs",
         implemented_ports: &["EventLogStore"],
     },
+    ConcreteRealWorldPort {
+        crate_name: "symbiote-runtime",
+        type_name: "OsTempIdPort",
+        defining_file: "crates/symbiote-runtime/src/temp_id.rs",
+        implemented_ports: &["TempIdPort"],
+    },
     // Concrete filesystem persistence facade opening durable session stores.
     ConcreteRealWorldPort {
         crate_name: "symbiote-runtime",
@@ -270,6 +276,12 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
     },
     ExemptPortImplementation {
         crate_name: "symbiote-runtime",
+        type_name: "Arc",
+        port_trait: "TempIdPort",
+        rationale: "blanket `Arc<T>` forwarding implementation delegating to an inner `TempIdPort`",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
         type_name: "DeterministicEnv",
         port_trait: "RuntimeEnv",
         rationale: "pure deterministic in-memory `RuntimeEnv` implementation",
@@ -291,6 +303,12 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
         type_name: "ManualClock",
         port_trait: "ClockPort",
         rationale: "deterministic manually-stepped `ClockPort` implementation with no system clock access",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "ManualTempIdPort",
+        port_trait: "TempIdPort",
+        rationale: "deterministic in-memory `TempIdPort` implementation with no OS PID, environment, or entropy reads",
     },
     ExemptPortImplementation {
         crate_name: "symbiote-runtime",

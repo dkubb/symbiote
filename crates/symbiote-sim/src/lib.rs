@@ -116,7 +116,9 @@ pub use crate::oracle::{
 pub use crate::plan_chaos::{
     PlanChaosReport, generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos,
 };
-pub use crate::ports::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker};
+pub use crate::ports::{
+    SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker, SimTempIdPort,
+};
 #[cfg(feature = "adapters")]
 pub use crate::ports::{
     SimCgroupV2Fs, SimChildScript, SimHttpTransport, SimManagedChild, SimOutputPlan,
