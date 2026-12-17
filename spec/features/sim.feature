@@ -246,3 +246,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then PetriNet firing and splice rewrites match the independent multiset model while invalid nets and depth overflows fail closed
       And EventLog causal depths, rejected-set saturation, and restore paths match the independent causal model identically
       And Context joins, ContextStore bijections, Scheduler four-state dispositions, and targeted kernel refusals preserve state fingerprints and replay confluence
+
+  Rule: Grammar-aware YAML round-trips, exact plan-DAG Context oracles, and Atlas routing/SDLC conformance hold under seeded chaos
+
+    @SIM-26 @DST
+    Scenario: Grammar-aware YAML, structured plan-DAG exact Context oracle, and Atlas routing and SDLC patterns satisfy independent models
+      Given seeded grammar-aware YAML plans, hostile YAML mutations, diverse TaskGraph topologies, and randomized Atlas RoutingPolicy configurations
+      When the plan-grammar, plan-DAG exact Context, and Atlas combinator and routing tracks execute across bounded seed windows
+      Then every grammar-rendered plan YAML round-trips identically while hostile YAML fails closed with deterministic diagnostics
+      And every compiled TaskGraph topology preserves permutation invariance, filter parity, and exact independent lineage Context equality under clean and chaos runs
+      And Atlas combinators, multi-version catalogs, RoutingPolicy resolution, WorkflowCostSummary identities, and built-in SDLC patterns satisfy every algebraic law

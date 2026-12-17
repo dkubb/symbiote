@@ -39,7 +39,7 @@ proptest             = { version = "1.6", default-features = false, features = [
 serde_json           = { version = "1.0", default-features = false, features = ["alloc"], optional = true }
 symbiote-adapter-cli = { path = "../symbiote-adapter-cli", optional = true }
 symbiote-adapter-llm = { path = "../symbiote-adapter-llm", optional = true }
-symbiote-atlas       = { path = "../symbiote-atlas", default-features = false }
+symbiote-atlas       = { path = "../symbiote-atlas", default-features = false, features = ["routing"] }
 symbiote-context   = { path = "../symbiote-context", default-features = false }
 symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
 symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }

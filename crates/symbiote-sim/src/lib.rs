@@ -23,6 +23,7 @@ mod generator;
 mod guarded_branching;
 mod nested_terminal_chaos;
 mod oracle;
+mod plan_atlas_tracks;
 mod plan_chaos;
 mod ports;
 #[cfg(feature = "adapters")]
@@ -117,6 +118,11 @@ pub use crate::oracle::{
     check_step_invariants_with_contexts, check_store_parity, check_worker_clean_on_completion,
     check_worker_ownership_on_completion, check_working_dir_contract, verify_producer_provenance,
     verify_replay_confluence, verify_replay_confluence_with_contexts,
+};
+pub use crate::plan_atlas_tracks::{
+    AtlasRoutingReport, PlanDagOracleReport, PlanGrammarReport,
+    run_atlas_combinator_and_routing_track, run_plan_dag_context_oracle_track,
+    run_plan_grammar_and_hostile_yaml_track,
 };
 pub use crate::plan_chaos::{
     PlanChaosReport, generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos,

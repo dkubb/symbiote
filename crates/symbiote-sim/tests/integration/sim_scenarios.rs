@@ -1495,3 +1495,21 @@ fn sim_25_tier0_direct_models_and_kernel_targeted_refusal_fuzz_match_independent
         assert!(kernel.is_ok(), "kernel targeted seed {seed} failed: {kernel:?}");
     }
 }
+
+/// Bound to `spec/features/sim.feature` (`@SIM-26`).
+#[test]
+fn sim_26_plan_grammar_exact_dag_context_and_atlas_routing_tracks_pass() {
+    use symbiote_sim::{
+        run_atlas_combinator_and_routing_track, run_plan_dag_context_oracle_track,
+        run_plan_grammar_and_hostile_yaml_track,
+    };
+
+    for seed in 1u64..=12 {
+        let grammar = run_plan_grammar_and_hostile_yaml_track(seed);
+        assert!(grammar.is_ok(), "plan grammar seed {seed} failed: {grammar:?}");
+        let dag = run_plan_dag_context_oracle_track(seed);
+        assert!(dag.is_ok(), "plan dag oracle seed {seed} failed: {dag:?}");
+        let atlas = run_atlas_combinator_and_routing_track(seed);
+        assert!(atlas.is_ok(), "atlas routing seed {seed} failed: {atlas:?}");
+    }
+}
