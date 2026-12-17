@@ -904,6 +904,8 @@ mod inspect_session_status {
                 phase: JobPhase::Succeeded,
                 cancel_state: CancelRequestState::None,
                 producer: super::super::JobProducerProvenance::Unrecorded,
+                worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
+                reconciliations: crate::provenance::ReconcileProvenanceList::default(),
             };
             assert!(matches!(
                 super::super::checked_job_status_list(vec![dummy_job; MAX_STATUS_JOBS + 1]),
@@ -1076,6 +1078,8 @@ mod inspect_session_status {
                 phase: JobPhase::Succeeded,
                 cancel_state: CancelRequestState::None,
                 producer: super::super::JobProducerProvenance::Unrecorded,
+                worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
+                reconciliations: crate::provenance::ReconcileProvenanceList::default(),
             };
             let mut blocked_coord = Coordinator::new(
                 symbiote_runtime::InMemoryEventLogStore::new(),
@@ -1632,6 +1636,7 @@ mod inspect_session_status {
                 &accepted_events,
                 empty_state.view(),
                 None,
+                None,
             )
             .ok()?;
             assert!(empty_jobs.is_empty());
@@ -1786,6 +1791,175 @@ mod inspect_session_status {
             assert!(matches!(
                 inspect_session_status(&state_dir),
                 Err(AppError::UnsupportedFormatVersion(_))
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    fn setup_completed_single_job_session(state_dir: &StateDirPath) -> Option<SessionPersistence> {
+        let persistence = SessionPersistence::open(state_dir.as_str()).ok()?;
+        let (store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+        let mut coord = Coordinator::with_context_sink(
+            store,
+            InMemoryPatternCatalog::new(),
+            ScriptedStatusWorker::new(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ctxs,
+            ctx_log,
+        );
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    one_step_workflow(None)?,
+                    Context::try_new(vec!["goal".to_owned()]).ok()?,
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+            job: JobId::const_new::<1>(),
+            outcome: GuardTag::const_new::<1>(),
+            context_delta: vec!["done".to_owned()],
+            expansion: None,
+        });
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        drop(coord);
+        Some(persistence)
+    }
+
+    #[test]
+    fn resolves_worktree_and_reconciliation_provenance_and_marks_corrupt_when_unavailable() {
+        use core::str::FromStr as _;
+        use serde_json::json;
+        use symbiote_runtime::ArtifactStore as _;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("provenance-status").ok()?;
+            let state_dir = tmp.state_dir()?;
+            let persistence = setup_completed_single_job_session(&state_dir)?;
+
+            let mut artifacts = persistence.open_artifact_store().ok()?;
+            let start = crate::provenance::GitCommitOid::try_new("a".repeat(40)).ok()?;
+            let end = crate::provenance::GitCommitOid::try_new("b".repeat(40)).ok()?;
+            let wt_bytes = serde_json::to_vec(&json!({
+                "format_version": 1,
+                "kind": "worktree_commit_span",
+                "start_commit": start.as_str(),
+                "end_commit": end.as_str(),
+            }))
+            .ok()?;
+            let wt_digest = artifacts.put(&wt_bytes).ok()?;
+
+            let evidence =
+                crate::cli::ReconcileEvidence::from_str("operator confirmed exit").ok()?;
+            let witness = crate::reconcile::derive_retry_witness_id(
+                SessionId::const_new::<1>(),
+                JobId::const_new::<1>(),
+                &evidence,
+            );
+            let rec_bytes = serde_json::to_vec(&json!({
+                "format_version": 1,
+                "kind": "reconcile_rationale",
+                "rationale": evidence.as_str(),
+            }))
+            .ok()?;
+            let rec_digest = artifacts.put(&rec_bytes).ok()?;
+
+            let prov_path = tmp.path.join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
+            fs::write(
+                &prov_path,
+                format!(
+                    "{}\n{}\n",
+                    json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": wt_digest.as_str()}),
+                    json!({"format_version": 1, "kind": "reconcile_rationale", "job_id": 1, "witness_id": witness.as_u64(), "artifact_digest": rec_digest.as_str()}),
+                ),
+            )
+            .ok()?;
+
+            let resolved = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(resolved.disposition, StatusDisposition::Completed);
+            assert_eq!(
+                resolved.jobs[0].worktree_commits,
+                crate::provenance::WorktreeCommitProvenance::Resolved {
+                    artifact_digest: wt_digest.clone(),
+                    span: crate::provenance::WorktreeCommitSpan::completed(start, end),
+                }
+            );
+            assert_eq!(resolved.jobs[0].reconciliations.len(), 1);
+            assert_eq!(
+                resolved.jobs[0].reconciliations[0],
+                crate::provenance::ReconcileRationaleProvenance::Resolved {
+                    witness_id: Some(witness),
+                    artifact_digest: rec_digest.clone(),
+                    rationale: evidence.clone(),
+                }
+            );
+
+            // Deleting the worktree artifact classifies the session as Corrupt.
+            let wt_path = artifacts.artifact_path(&wt_digest);
+            let wt_backup = fs::read(&wt_path).ok()?;
+            fs::remove_file(&wt_path).ok()?;
+            let missing_wt = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(missing_wt.disposition, StatusDisposition::Corrupt);
+            assert!(matches!(
+                missing_wt.jobs[0].worktree_commits,
+                crate::provenance::WorktreeCommitProvenance::Unavailable {
+                    status: symbiote_runtime::ArtifactStatus::DurablyMissing,
+                    ..
+                }
+            ));
+            fs::write(&wt_path, wt_backup).ok()?;
+
+            // Tampering with the reconciliation rationale artifact classifies as Corrupt.
+            let rec_path = artifacts.artifact_path(&rec_digest);
+            fs::write(&rec_path, b"tampered-rationale").ok()?;
+            let bad_rec = inspect_session_status(&state_dir).ok()?;
+            assert_eq!(bad_rec.disposition, StatusDisposition::Corrupt);
+            assert!(matches!(
+                bad_rec.jobs[0].reconciliations[0],
+                crate::provenance::ReconcileRationaleProvenance::Unavailable {
+                    status: symbiote_runtime::ArtifactStatus::Invalid,
+                    ..
+                }
+            ));
+
+            // Corrupt provenance.jsonl fails closed with InvalidConfig.
+            fs::write(&prov_path, b"not-json\n").ok()?;
+            assert!(matches!(
+                inspect_session_status(&state_dir),
+                Err(AppError::InvalidConfig { field: "provenance", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn checked_reconcile_provenance_list_rejects_overflow() {
+        use core::str::FromStr as _;
+        use symbiote_kernel::{ArtifactDigest, RetryWitnessId};
+
+        let checked = (|| -> Option<()> {
+            let evidence =
+                crate::cli::ReconcileEvidence::from_str("operator confirmed exit").ok()?;
+            let dummy_rec = crate::provenance::ReconcileRationaleProvenance::Resolved {
+                witness_id: Some(RetryWitnessId::const_new::<1>()),
+                artifact_digest: ArtifactDigest::from_bytes(b"rec").ok()?,
+                rationale: evidence,
+            };
+            assert!(matches!(
+                super::super::checked_reconcile_provenance_list(vec![
+                    dummy_rec;
+                    crate::provenance::MAX_RECONCILE_PROVENANCE_PER_JOB
+                        + 1
+                ]),
+                Err(AppError::InvalidConfig { field: "reconciliations", .. })
             ));
             Some(())
         })();

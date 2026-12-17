@@ -334,6 +334,8 @@ mod format_session_status {
                     phase,
                     cancel_state: CancelRequestState::None,
                     producer: JobProducerProvenance::Unrecorded,
+                    worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
+                    reconciliations: crate::provenance::ReconcileProvenanceList::default(),
                 }]),
             ) {
                 let summary = SessionStatusSummary {

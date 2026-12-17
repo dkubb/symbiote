@@ -281,7 +281,7 @@ fn witness_id_from_hash(hash: u64) -> RetryWitnessId {
     RetryWitnessId::try_new(raw).unwrap_or(RetryWitnessId::const_new::<1>())
 }
 
-fn derive_retry_witness_id(
+pub(crate) fn derive_retry_witness_id(
     session_id: SessionId,
     job_id: JobId,
     evidence: &ReconcileEvidence,

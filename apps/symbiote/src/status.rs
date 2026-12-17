@@ -17,6 +17,11 @@ use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy, SessionDisposition, 
 
 use crate::cli::StateDirPath;
 use crate::plan_runner::{BoundedList, BoundedListError, PersistedStatusPlan};
+use crate::provenance::{
+    ProvenanceIndex, ReconcileProvenanceList, ReconcileRationaleProvenance,
+    WorktreeCommitProvenance, load_provenance_index_readonly, load_reconcile_rationale_artifact,
+    load_worktree_commit_span,
+};
 use crate::session::{
     AppError, EventCount, ScopeRollupList, checked_event_count, derive_final_context,
 };
@@ -194,6 +199,10 @@ pub struct JobStatusSummary {
     pub cancel_state: CancelRequestState,
     /// Read-only resolution state of this `Job`'s [`ProducerDescriptor`].
     pub producer: JobProducerProvenance,
+    /// Read-only resolution state of this `Job`'s Git worktree commit span.
+    pub worktree_commits: WorktreeCommitProvenance,
+    /// Bounded read-only operator reconciliation rationale provenance records for this `Job`.
+    pub reconciliations: ReconcileProvenanceList,
 }
 
 /// Bounded canonical ascending collection of [`JobStatusSummary`] entries (`0..=MAX_STATUS_JOBS`).
@@ -454,7 +463,14 @@ fn classify_status_disposition(
     context_status: ContextRecoveryStatus,
 ) -> StatusDisposition {
     if context_status == ContextRecoveryStatus::Unavailable
-        || jobs.iter().any(|job| matches!(job.producer, JobProducerProvenance::Unavailable { .. }))
+        || jobs.iter().any(|job| {
+            matches!(job.producer, JobProducerProvenance::Unavailable { .. })
+                || matches!(job.worktree_commits, WorktreeCommitProvenance::Unavailable { .. })
+                || job
+                    .reconciliations
+                    .iter()
+                    .any(|rec| matches!(rec, ReconcileRationaleProvenance::Unavailable { .. }))
+        })
     {
         return StatusDisposition::Corrupt;
     }
@@ -493,7 +509,8 @@ pub(crate) fn classify_offline_status_disposition(
     view: ExecutionView<'_>,
     plan: &PersistedStatusPlan,
 ) -> Result<(JobStatusList, StatusDisposition), AppError> {
-    let jobs = collect_job_summaries::<FileArtifactStore>(view.event_log().accepted(), view, None)?;
+    let jobs =
+        collect_job_summaries::<FileArtifactStore>(view.event_log().accepted(), view, None, None)?;
     let disposition = classify_status_disposition(
         view,
         jobs.as_slice(),
@@ -507,6 +524,15 @@ pub(crate) fn classify_offline_status_disposition(
 fn checked_job_status_list(jobs: Vec<JobStatusSummary>) -> Result<JobStatusList, AppError> {
     JobStatusList::try_new(jobs)
         .map_err(|err| AppError::InvalidConfig { field: "jobs", detail: err.to_string() })
+}
+
+fn checked_reconcile_provenance_list(
+    entries: Vec<ReconcileRationaleProvenance>,
+) -> Result<ReconcileProvenanceList, AppError> {
+    ReconcileProvenanceList::try_new(entries).map_err(|err| AppError::InvalidConfig {
+        field: "reconciliations",
+        detail: err.to_string(),
+    })
 }
 
 const fn artifact_status_severity(status: ArtifactStatus) -> u8 {
@@ -622,6 +648,7 @@ fn collect_job_summaries<A: ArtifactStore>(
     accepted: &[symbiote_event_log::Accepted<Fact>],
     view: ExecutionView<'_>,
     artifacts: Option<&A>,
+    provenance: Option<&ProvenanceIndex>,
 ) -> Result<JobStatusList, AppError> {
     let mut job_ids = BTreeSet::new();
     for event in accepted {
@@ -635,10 +662,33 @@ fn collect_job_summaries<A: ArtifactStore>(
             _ => {}
         }
     }
+    let session_id = view.session_id();
     let mut jobs = Vec::with_capacity(job_ids.len());
     for job_id in job_ids {
         if let Some(record) = view.job(job_id) {
             let producer = resolve_job_producer(artifacts, record.producer_descriptor_id.as_ref())?;
+            let worktree_commits =
+                match (artifacts, provenance.and_then(|idx| idx.worktree_digest(job_id))) {
+                    (Some(store), Some(digest)) => load_worktree_commit_span(store, digest),
+                    _ => WorktreeCommitProvenance::Unrecorded,
+                };
+            let reconciliations = match (artifacts, provenance) {
+                (Some(store), Some(index)) => {
+                    let raw = index.reconcile_entries(job_id);
+                    let mut resolved = Vec::with_capacity(raw.len());
+                    for (witness_id, digest) in raw {
+                        resolved.push(load_reconcile_rationale_artifact(
+                            store,
+                            session_id,
+                            job_id,
+                            *witness_id,
+                            digest,
+                        ));
+                    }
+                    checked_reconcile_provenance_list(resolved)?
+                }
+                _ => ReconcileProvenanceList::default(),
+            };
             jobs.push(JobStatusSummary {
                 job_id: record.job_id,
                 scope: record.scope,
@@ -647,6 +697,8 @@ fn collect_job_summaries<A: ArtifactStore>(
                 phase: record.phase,
                 cancel_state: CancelRequestState::from_requested(record.cancel_requested),
                 producer,
+                worktree_commits,
+                reconciliations,
             });
         }
     }
@@ -675,7 +727,13 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let view = validated.state().view();
     let artifact_store = validated.persistence().open_readonly_artifact_store();
     artifact_store.check_directory_health().map_err(RuntimeError::Store)?;
-    let jobs = collect_job_summaries(&validated.snapshot().accepted, view, Some(&artifact_store))?;
+    let provenance = load_provenance_index_readonly(std::path::Path::new(state_dir.as_str()))?;
+    let jobs = collect_job_summaries(
+        &validated.snapshot().accepted,
+        view,
+        Some(&artifact_store),
+        Some(&provenance),
+    )?;
     let plan =
         crate::plan_runner::load_persisted_status_plan(std::path::Path::new(state_dir.as_str()))?;
     let context_status = validated.context_status();

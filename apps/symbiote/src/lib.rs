@@ -12,6 +12,7 @@ mod cli;
 mod entry;
 mod format;
 mod plan_runner;
+mod provenance;
 mod reconcile;
 mod session;
 mod status;
@@ -340,6 +341,12 @@ pub use crate::plan_runner::{
     execute_plan_with_spawner_and_clock, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
     validate_concurrent_write_workdirs,
+};
+pub use crate::provenance::{
+    GitCommitOid, MAX_PROVENANCE_ARTIFACT_BYTES, MAX_PROVENANCE_LOG_BYTES,
+    MAX_PROVENANCE_LOG_LINES, MAX_RECONCILE_PROVENANCE_PER_JOB, PROVENANCE_LOG_FILE_NAME,
+    ProvenanceFormatVersion, ReconcileProvenanceList, ReconcileRationaleProvenance,
+    WorktreeCommitChange, WorktreeCommitProvenance, WorktreeCommitSpan, probe_git_head_oid,
 };
 pub use crate::reconcile::{
     ReconcileResolution, ReconcileSummary, ReconciledJobEntry, ReconciledJobList,

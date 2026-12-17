@@ -3,9 +3,7 @@
 use core::fmt::Write as _;
 use core::num::NonZeroU8;
 
-#[cfg(feature = "sim")]
-use serde_json::Map;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use symbiote_adapter_cli::provider_response_json_schema;
 use symbiote_kernel::ScopeRollup;
 #[cfg(feature = "sim")]
@@ -15,6 +13,7 @@ use crate::cli::OutputFormat;
 use crate::plan_runner::{
     CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
 };
+use crate::provenance::{GitCommitOid, ReconcileRationaleProvenance, WorktreeCommitProvenance};
 use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry};
 use crate::session::{AppError, SessionSummary};
 use crate::status::{JobProducerProvenance, JobStatusSummary, SessionStatusSummary};
@@ -427,22 +426,178 @@ fn job_producer_json(producer: &JobProducerProvenance) -> (Option<&str>, Value) 
     }
 }
 
+fn worktree_commits_json(provenance: &WorktreeCommitProvenance) -> Option<Value> {
+    match provenance {
+        WorktreeCommitProvenance::Unrecorded => None,
+        WorktreeCommitProvenance::Resolved { artifact_digest, span } => Some(json!({
+            "status": "available",
+            "artifact_digest": artifact_digest.as_str(),
+            "start_commit": span.start_commit.as_str(),
+            "end_commit": span.end_commit.as_ref().map(GitCommitOid::as_str),
+            "change": span.change().as_str(),
+        })),
+        WorktreeCommitProvenance::Unavailable { artifact_digest, status, diagnostic } => {
+            Some(json!({
+                "status": status.as_str(),
+                "artifact_digest": artifact_digest.as_str(),
+                "diagnostic": diagnostic.as_ref().map(crate::status::StatusDiagnostic::as_str),
+            }))
+        }
+    }
+}
+
+fn reconciliations_json(entries: &[ReconcileRationaleProvenance]) -> Option<Value> {
+    if entries.is_empty() {
+        return None;
+    }
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|entry| match entry {
+            ReconcileRationaleProvenance::Resolved { witness_id, artifact_digest, rationale } => {
+                json!({
+                    "status": "available",
+                    "witness_id": witness_id.map(symbiote_kernel::RetryWitnessId::as_u64),
+                    "artifact_digest": artifact_digest.as_str(),
+                    "rationale": rationale.as_str(),
+                })
+            }
+            ReconcileRationaleProvenance::Unavailable {
+                witness_id,
+                artifact_digest,
+                status,
+                diagnostic,
+            } => json!({
+                "status": status.as_str(),
+                "witness_id": witness_id.map(symbiote_kernel::RetryWitnessId::as_u64),
+                "artifact_digest": artifact_digest.as_str(),
+                "diagnostic": diagnostic.as_ref().map(crate::status::StatusDiagnostic::as_str),
+            }),
+        })
+        .collect();
+    Some(Value::Array(items))
+}
+
 fn jobs_status_json(jobs: &[JobStatusSummary]) -> Vec<Value> {
     jobs.iter()
         .map(|job| {
             let (producer_descriptor_id, producer) = job_producer_json(&job.producer);
-            json!({
-                "job_id": job.job_id.as_u64(),
-                "scope": job.scope.as_u64(),
-                "transition": *job.transition.as_inner(),
-                "capability": *job.capability.as_inner(),
-                "phase": job.phase.as_str(),
-                "cancel_requested": job.cancel_state.is_requested(),
-                "producer_descriptor_id": producer_descriptor_id,
-                "producer": producer,
-            })
+            let mut obj = Map::from_iter([
+                ("job_id".to_owned(), Value::from(job.job_id.as_u64())),
+                ("scope".to_owned(), Value::from(job.scope.as_u64())),
+                ("transition".to_owned(), Value::from(*job.transition.as_inner())),
+                ("capability".to_owned(), Value::from(*job.capability.as_inner())),
+                ("phase".to_owned(), Value::from(job.phase.as_str())),
+                ("cancel_requested".to_owned(), Value::from(job.cancel_state.is_requested())),
+                ("producer_descriptor_id".to_owned(), json!(producer_descriptor_id)),
+                ("producer".to_owned(), producer),
+            ]);
+            if let Some(worktree) = worktree_commits_json(&job.worktree_commits) {
+                drop(obj.insert("worktree_commits".to_owned(), worktree));
+            }
+            if let Some(reconciliations) = reconciliations_json(job.reconciliations.as_slice()) {
+                drop(obj.insert("reconciliations".to_owned(), reconciliations));
+            }
+            Value::Object(obj)
         })
         .collect()
+}
+
+fn append_job_status_lines(out: &mut String, job: &JobStatusSummary) {
+    let _ = write!(
+        out,
+        "  - job={} scope={} transition={} capability={} phase={} cancel_requested={}",
+        job.job_id.as_u64(),
+        job.scope.as_u64(),
+        *job.transition.as_inner(),
+        *job.capability.as_inner(),
+        job.phase.as_str(),
+        job.cancel_state.is_requested(),
+    );
+    match &job.producer {
+        JobProducerProvenance::Unrecorded => {}
+        JobProducerProvenance::Resolved { descriptor_id, descriptor } => {
+            let _ = write!(out, " producer={}", descriptor.provider().as_str());
+            if let Some(model) = descriptor.model() {
+                let _ = write!(out, "/{}", model.as_str());
+            }
+            if let Some(instruction_digest) = descriptor.instruction_digest() {
+                let _ = write!(out, " instruction_digest={}", instruction_digest.as_str());
+            }
+            if let Some(prompt_digest) = descriptor.prompt_digest() {
+                let _ = write!(out, " prompt_digest={}", prompt_digest.as_str());
+            }
+            if let Some(pattern) = descriptor.pattern() {
+                let _ = write!(
+                    out,
+                    " pattern={}@{}",
+                    pattern.id().as_str(),
+                    pattern.version().as_inner()
+                );
+            }
+            let _ = write!(out, " producer_digest={}", descriptor_id.as_str());
+        }
+        JobProducerProvenance::Unavailable { descriptor_id, status, .. } => {
+            let _ = write!(
+                out,
+                " producer_status={} producer_digest={}",
+                status.as_str(),
+                descriptor_id.as_str()
+            );
+        }
+    }
+    match &job.worktree_commits {
+        WorktreeCommitProvenance::Unrecorded => {}
+        WorktreeCommitProvenance::Resolved { artifact_digest, span } => {
+            let _ = write!(out, " worktree_start_commit={}", span.start_commit.as_str());
+            if let Some(end_commit) = &span.end_commit {
+                let _ = write!(out, " worktree_end_commit={}", end_commit.as_str());
+            }
+            let _ = write!(
+                out,
+                " worktree_change={} worktree_digest={}",
+                span.change().as_str(),
+                artifact_digest.as_str()
+            );
+        }
+        WorktreeCommitProvenance::Unavailable { artifact_digest, status, .. } => {
+            let _ = write!(
+                out,
+                " worktree_commits_status={} worktree_digest={}",
+                status.as_str(),
+                artifact_digest.as_str()
+            );
+        }
+    }
+    let _ = writeln!(out);
+    for rec in job.reconciliations.as_slice() {
+        match rec {
+            ReconcileRationaleProvenance::Resolved { witness_id, artifact_digest, rationale } => {
+                let witness =
+                    witness_id.map_or_else(|| "none".to_owned(), |id| id.as_u64().to_string());
+                let _ = writeln!(
+                    out,
+                    "    * reconcile witness={witness} digest={} rationale={}",
+                    artifact_digest.as_str(),
+                    rationale.as_str()
+                );
+            }
+            ReconcileRationaleProvenance::Unavailable {
+                witness_id,
+                artifact_digest,
+                status,
+                ..
+            } => {
+                let witness =
+                    witness_id.map_or_else(|| "none".to_owned(), |id| id.as_u64().to_string());
+                let _ = writeln!(
+                    out,
+                    "    * reconcile witness={witness} status={} digest={}",
+                    status.as_str(),
+                    artifact_digest.as_str()
+                );
+            }
+        }
+    }
 }
 
 /// Format a read-only [`SessionStatusSummary`] according to [`OutputFormat`].
@@ -487,49 +642,7 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
     append_scope_rollup_lines(&mut out, status.scope_rollup.as_slice());
     let _ = writeln!(out, "jobs:");
     for job in status.jobs.as_slice() {
-        let _ = write!(
-            out,
-            "  - job={} scope={} transition={} capability={} phase={} cancel_requested={}",
-            job.job_id.as_u64(),
-            job.scope.as_u64(),
-            *job.transition.as_inner(),
-            *job.capability.as_inner(),
-            job.phase.as_str(),
-            job.cancel_state.is_requested(),
-        );
-        match &job.producer {
-            JobProducerProvenance::Unrecorded => {}
-            JobProducerProvenance::Resolved { descriptor_id, descriptor } => {
-                let _ = write!(out, " producer={}", descriptor.provider().as_str());
-                if let Some(model) = descriptor.model() {
-                    let _ = write!(out, "/{}", model.as_str());
-                }
-                if let Some(instruction_digest) = descriptor.instruction_digest() {
-                    let _ = write!(out, " instruction_digest={}", instruction_digest.as_str());
-                }
-                if let Some(prompt_digest) = descriptor.prompt_digest() {
-                    let _ = write!(out, " prompt_digest={}", prompt_digest.as_str());
-                }
-                if let Some(pattern) = descriptor.pattern() {
-                    let _ = write!(
-                        out,
-                        " pattern={}@{}",
-                        pattern.id().as_str(),
-                        pattern.version().as_inner()
-                    );
-                }
-                let _ = write!(out, " producer_digest={}", descriptor_id.as_str());
-            }
-            JobProducerProvenance::Unavailable { descriptor_id, status, .. } => {
-                let _ = write!(
-                    out,
-                    " producer_status={} producer_digest={}",
-                    status.as_str(),
-                    descriptor_id.as_str()
-                );
-            }
-        }
-        let _ = writeln!(out);
+        append_job_status_lines(&mut out, job);
     }
     if let Some(final_context) = &status.final_context {
         let _ = write!(out, "final_context: [{}]", final_context.items().join(", "));

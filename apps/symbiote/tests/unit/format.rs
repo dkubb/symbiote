@@ -416,6 +416,8 @@ mod format_session_status {
                 phase: JobPhase::Succeeded,
                 cancel_state: CancelRequestState::None,
                 producer: JobProducerProvenance::Unrecorded,
+                worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
+                reconciliations: crate::provenance::ReconcileProvenanceList::default(),
             }])
             .ok()?;
             let rollup = ScopeRollupList::try_new(vec![ScopeRollup {
@@ -518,6 +520,8 @@ mod format_session_status {
                         descriptor_id: digest.clone(),
                         descriptor: desc,
                     },
+                    worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
+                    reconciliations: crate::provenance::ReconcileProvenanceList::default(),
                 },
                 JobStatusSummary {
                     job_id: JobId::const_new::<2>(),
@@ -531,6 +535,8 @@ mod format_session_status {
                         status: symbiote_runtime::ArtifactStatus::Invalid,
                         diagnostic: StatusDiagnostic::from_str("corrupted blob").ok(),
                     },
+                    worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
+                    reconciliations: crate::provenance::ReconcileProvenanceList::default(),
                 },
             ])
             .ok()?;
@@ -597,6 +603,8 @@ mod format_session_status {
                     descriptor_id: digest.clone(),
                     descriptor: desc,
                 },
+                worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
+                reconciliations: crate::provenance::ReconcileProvenanceList::default(),
             }])
             .ok()?;
             let summary = SessionStatusSummary {
@@ -628,6 +636,160 @@ mod format_session_status {
             assert!(val["jobs"][0]["producer"]["instruction_digest"].is_null());
             assert!(val["jobs"][0]["producer"]["prompt_digest"].is_null());
             assert!(val["jobs"][0]["producer"]["pattern"].is_null());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    fn build_provenance_status_fixture() -> Option<(
+        SessionStatusSummary,
+        crate::provenance::GitCommitOid,
+        crate::provenance::GitCommitOid,
+        [symbiote_kernel::ArtifactDigest; 6],
+    )> {
+        let state_dir = StateDirPath::from_str(".symbiote/prov-full").ok()?;
+        let c1 = crate::provenance::GitCommitOid::try_new("1".repeat(40)).ok()?;
+        let c2 = crate::provenance::GitCommitOid::try_new("2".repeat(40)).ok()?;
+        let d1 = symbiote_kernel::ArtifactDigest::from_bytes(b"wt-done").ok()?;
+        let d2 = symbiote_kernel::ArtifactDigest::from_bytes(b"wt-started").ok()?;
+        let d3 = symbiote_kernel::ArtifactDigest::from_bytes(b"wt-bad").ok()?;
+        let r1 = symbiote_kernel::ArtifactDigest::from_bytes(b"rec-1").ok()?;
+        let r2 = symbiote_kernel::ArtifactDigest::from_bytes(b"rec-2").ok()?;
+        let r3 = symbiote_kernel::ArtifactDigest::from_bytes(b"rec-3").ok()?;
+        let evidence =
+            crate::cli::ReconcileEvidence::from_str("operator confirmed worker exited").ok()?;
+        let cancel_evidence =
+            crate::cli::ReconcileEvidence::from_str("operator confirmed cancellation").ok()?;
+
+        let jobs = JobStatusList::try_new(vec![
+            JobStatusSummary {
+                job_id: JobId::const_new::<1>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1001>(),
+                phase: JobPhase::Succeeded,
+                cancel_state: CancelRequestState::None,
+                producer: JobProducerProvenance::Unrecorded,
+                worktree_commits: crate::provenance::WorktreeCommitProvenance::Resolved {
+                    artifact_digest: d1.clone(),
+                    span: crate::provenance::WorktreeCommitSpan::completed(c1.clone(), c2.clone()),
+                },
+                reconciliations: crate::provenance::ReconcileProvenanceList::try_new(vec![
+                    crate::provenance::ReconcileRationaleProvenance::Resolved {
+                        witness_id: Some(symbiote_kernel::RetryWitnessId::const_new::<99>()),
+                        artifact_digest: r1.clone(),
+                        rationale: evidence,
+                    },
+                    crate::provenance::ReconcileRationaleProvenance::Resolved {
+                        witness_id: None,
+                        artifact_digest: r2.clone(),
+                        rationale: cancel_evidence,
+                    },
+                ])
+                .ok()?,
+            },
+            JobStatusSummary {
+                job_id: JobId::const_new::<2>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<2>(),
+                capability: CapabilityId::const_new::<1002>(),
+                phase: JobPhase::Running,
+                cancel_state: CancelRequestState::None,
+                producer: JobProducerProvenance::Unrecorded,
+                worktree_commits: crate::provenance::WorktreeCommitProvenance::Resolved {
+                    artifact_digest: d2.clone(),
+                    span: crate::provenance::WorktreeCommitSpan::started(c1.clone()),
+                },
+                reconciliations: crate::provenance::ReconcileProvenanceList::default(),
+            },
+            JobStatusSummary {
+                job_id: JobId::const_new::<3>(),
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<3>(),
+                capability: CapabilityId::const_new::<1003>(),
+                phase: JobPhase::InDoubt,
+                cancel_state: CancelRequestState::None,
+                producer: JobProducerProvenance::Unrecorded,
+                worktree_commits: crate::provenance::WorktreeCommitProvenance::Unavailable {
+                    artifact_digest: d3.clone(),
+                    status: symbiote_runtime::ArtifactStatus::DurablyMissing,
+                    diagnostic: StatusDiagnostic::from_str("missing worktree span").ok(),
+                },
+                reconciliations: crate::provenance::ReconcileProvenanceList::try_new(vec![
+                    crate::provenance::ReconcileRationaleProvenance::Unavailable {
+                        witness_id: Some(symbiote_kernel::RetryWitnessId::const_new::<77>()),
+                        artifact_digest: r3.clone(),
+                        status: symbiote_runtime::ArtifactStatus::Invalid,
+                        diagnostic: StatusDiagnostic::from_str("tampered rationale").ok(),
+                    },
+                ])
+                .ok()?,
+            },
+        ])
+        .ok()?;
+
+        let summary = SessionStatusSummary {
+            state_dir,
+            session_id: Some(SessionId::const_new::<1>()),
+            disposition: StatusDisposition::Corrupt,
+            context_status: ContextRecoveryStatus::Verified,
+            context_warning: None,
+            event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+            context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+            accepted_events: EventCount::const_new::<6>(),
+            rejected_events: EventCount::const_new::<0>(),
+            admission_count: EventCount::const_new::<0>(),
+            scope_rollup: ScopeRollupList::empty(),
+            jobs,
+            final_context: None,
+        };
+        Some((summary, c1, c2, [d1, d2, d3, r1, r2, r3]))
+    }
+
+    #[test]
+    fn formats_worktree_commits_and_reconciliation_provenance_in_text_and_json() {
+        let checked = (|| -> Option<()> {
+            let (summary, c1, c2, [d1, d2, d3, r1, r2, r3]) = build_provenance_status_fixture()?;
+            let text = super::super::format_session_status(&summary, OutputFormat::Text);
+            assert!(text.contains(&format!("worktree_start_commit={}", c1.as_str())));
+            assert!(text.contains(&format!("worktree_end_commit={}", c2.as_str())));
+            assert!(text.contains("worktree_change=changed"));
+            assert!(text.contains("worktree_change=in_progress"));
+            assert!(text.contains(&format!(
+                "worktree_commits_status=durably_missing worktree_digest={}",
+                d3.as_str()
+            )));
+            assert!(text.contains("witness=99"));
+            assert!(text.contains("rationale=operator confirmed worker exited"));
+            assert!(text.contains("witness=none"));
+            assert!(text.contains("rationale=operator confirmed cancellation"));
+            assert!(text.contains("witness=77 status=invalid"));
+
+            let json_str = super::super::format_session_status(&summary, OutputFormat::Json);
+            let val: Value = serde_json::from_str(&json_str).ok()?;
+            assert_eq!(val["jobs"][0]["worktree_commits"]["status"], "available");
+            assert_eq!(val["jobs"][0]["worktree_commits"]["artifact_digest"], d1.as_str());
+            assert_eq!(val["jobs"][0]["worktree_commits"]["start_commit"], c1.as_str());
+            assert_eq!(val["jobs"][0]["worktree_commits"]["end_commit"], c2.as_str());
+            assert_eq!(val["jobs"][0]["worktree_commits"]["change"], "changed");
+            assert_eq!(val["jobs"][0]["reconciliations"][0]["status"], "available");
+            assert_eq!(val["jobs"][0]["reconciliations"][0]["witness_id"], 99);
+            assert_eq!(val["jobs"][0]["reconciliations"][0]["artifact_digest"], r1.as_str());
+            assert_eq!(
+                val["jobs"][0]["reconciliations"][0]["rationale"],
+                "operator confirmed worker exited"
+            );
+            assert_eq!(val["jobs"][0]["reconciliations"][1]["witness_id"], Value::Null);
+            assert_eq!(val["jobs"][0]["reconciliations"][1]["artifact_digest"], r2.as_str());
+            assert_eq!(val["jobs"][1]["worktree_commits"]["artifact_digest"], d2.as_str());
+            assert_eq!(val["jobs"][1]["worktree_commits"]["end_commit"], Value::Null);
+            assert_eq!(val["jobs"][1]["worktree_commits"]["change"], "in_progress");
+            assert!(val["jobs"][1].get("reconciliations").is_none());
+            assert_eq!(val["jobs"][2]["worktree_commits"]["status"], "durably_missing");
+            assert_eq!(val["jobs"][2]["worktree_commits"]["diagnostic"], "missing worktree span");
+            assert_eq!(val["jobs"][2]["reconciliations"][0]["status"], "invalid");
+            assert_eq!(val["jobs"][2]["reconciliations"][0]["artifact_digest"], r3.as_str());
+            assert_eq!(val["jobs"][2]["reconciliations"][0]["diagnostic"], "tampered rationale");
             Some(())
         })();
         assert_eq!(checked, Some(()));

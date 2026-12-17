@@ -3770,6 +3770,8 @@ fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
                 descriptor_id: resolved_digest,
                 descriptor,
             },
+            worktree_commits: symbiote::WorktreeCommitProvenance::Unrecorded,
+            reconciliations: symbiote::ReconcileProvenanceList::default(),
         },
         symbiote::JobStatusSummary {
             job_id: JobId::const_new::<2>(),
@@ -3779,6 +3781,8 @@ fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
             phase: JobPhase::Succeeded,
             cancel_state: symbiote::CancelRequestState::None,
             producer: symbiote::JobProducerProvenance::Unrecorded,
+            worktree_commits: symbiote::WorktreeCommitProvenance::Unrecorded,
+            reconciliations: symbiote::ReconcileProvenanceList::default(),
         },
         symbiote::JobStatusSummary {
             job_id: JobId::const_new::<3>(),
@@ -3792,6 +3796,8 @@ fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
                 status: symbiote_runtime::ArtifactStatus::DurablyMissing,
                 diagnostic: symbiote::StatusDiagnostic::from_str("artifact file missing").ok(),
             },
+            worktree_commits: symbiote::WorktreeCommitProvenance::Unrecorded,
+            reconciliations: symbiote::ReconcileProvenanceList::default(),
         },
     ])
     .ok()?;

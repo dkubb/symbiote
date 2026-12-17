@@ -413,6 +413,13 @@ impl<T: Clone, const MAX: usize> Clone for BoundedList<T, MAX> {
     }
 }
 
+impl<T: core::hash::Hash, const MAX: usize> core::hash::Hash for BoundedList<T, MAX> {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.items.hash(state);
+    }
+}
+
 impl<T, const MAX: usize> Default for BoundedList<T, MAX> {
     #[inline]
     fn default() -> Self {
