@@ -218,7 +218,7 @@ mod parse_provider_response {
                         (None, None) => {}
                         (Some((id, ver)), Some(ExpansionProposal::PatternRef { id: pid, version })) => {
                             prop_assert_eq!(pid.as_str(), id.as_str());
-                            prop_assert_eq!(version.map(PatternVersion::into_inner), ver);
+                            prop_assert_eq!(version.map(PatternVersion::as_u16), ver);
                         }
                         _ => prop_assert!(false, "unexpected expansion variant"),
                     }

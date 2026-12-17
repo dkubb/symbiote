@@ -706,7 +706,7 @@ mod per_job_report_orderer {
                 let mut orderer = PerJobReportOrderer::<u8>::new();
                 orderer.register_job(job2);
                 for offset in 0..MAX_OUT_OF_ORDER_REPORTS_PER_JOB {
-                    let seq = JobReportSeq::try_new(u64::try_from(offset + 2).ok()?).ok()?;
+                    let seq = JobReportSeq::try_from_u64(u64::try_from(offset + 2).ok()?)?;
                     assert_eq!(
                         orderer.enqueue(SequencedWorkerReport {
                             seq,
@@ -715,10 +715,9 @@ mod per_job_report_orderer {
                         Ok(())
                     );
                 }
-                let overflow_seq = JobReportSeq::try_new(
+                let overflow_seq = JobReportSeq::try_from_u64(
                     u64::try_from(MAX_OUT_OF_ORDER_REPORTS_PER_JOB + 2).ok()?,
-                )
-                .ok()?;
+                )?;
                 assert_eq!(
                     orderer.enqueue(SequencedWorkerReport {
                         seq: overflow_seq,
@@ -1030,9 +1029,9 @@ mod per_job_report_orderer {
             // Restoring Next(MAX) when next_expected is already None (MAX enqueued, unacknowledged)
             // advances last_acknowledged without panicking or reopening sequence space.
             let j4 = JobId::const_new::<4>();
-            let max_minus_one = JobReportSeq::try_new(JobReportSeq::MAX.as_u64() - 1);
-            assert!(max_minus_one.is_ok());
-            if let Ok(penultimate) = max_minus_one {
+            let max_minus_one = JobReportSeq::try_from_u64(JobReportSeq::MAX.as_u64() - 1);
+            assert!(max_minus_one.is_some());
+            if let Some(penultimate) = max_minus_one {
                 orderer.restore_job_cursor(j4, JobReportCursor::Next(penultimate));
                 assert_eq!(
                     orderer.enqueue(SequencedWorkerReport {

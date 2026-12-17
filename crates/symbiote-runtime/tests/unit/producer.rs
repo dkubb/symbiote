@@ -182,7 +182,7 @@ mod producer_descriptor {
                 ArtifactDigest::from_bytes(b"rendered-prompt-v2").ok().as_ref()
             );
             assert_eq!(
-                full.pattern().map(|p| (p.id().as_str(), *p.version().as_inner())),
+                full.pattern().map(|p| (p.id().as_str(), p.version().as_u16())),
                 Some(("remediation", 2))
             );
             let full_json = String::from_utf8(full.encode_canonical_json()).ok()?;
@@ -781,7 +781,7 @@ mod recorded_producer {
             assert_eq!(full.instructions(), Some(b"standing-instruction-policy-v2".as_slice()));
             assert_eq!(full.prompt(), b"rendered-prompt-v2");
             assert_eq!(
-                full.pattern().map(|p| (p.id().as_str(), *p.version().as_inner())),
+                full.pattern().map(|p| (p.id().as_str(), p.version().as_u16())),
                 Some(("remediation", 2))
             );
             assert_eq!(full.to_descriptor().ok(), sample_descriptor(FLAGS_FULL));

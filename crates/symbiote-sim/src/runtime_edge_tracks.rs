@@ -75,14 +75,14 @@ fn verify_orderer_bounds_and_exhaustion(
     orderer.register_job(j3);
     let cap = u64::try_from(MAX_OUT_OF_ORDER_REPORTS_PER_JOB).unwrap_or(64);
     for raw in 2..=(cap + 1) {
-        let ok = JobReportSeq::try_new(raw).is_ok_and(|seq| {
+        let ok = JobReportSeq::try_from_u64(raw).is_some_and(|seq| {
             orderer
                 .enqueue(SequencedWorkerReport { seq, report: WorkerReport::Started { job: j3 } })
                 .is_ok()
         });
         record_check(failure, ok, "orderer_fill_buf");
     }
-    let over_ok = JobReportSeq::try_new(cap + 2).is_ok_and(|seq| {
+    let over_ok = JobReportSeq::try_from_u64(cap + 2).is_some_and(|seq| {
         orderer.enqueue(SequencedWorkerReport { seq, report: WorkerReport::Started { job: j3 } })
             == Err(ReportOrderError::BufferLimitExceeded {
                 job: j3,
@@ -154,7 +154,7 @@ fn verify_orderer_model_conformance(
 
     for &(job, raw) in &arrivals {
         let report = WorkerReport::LateNotification { job, detail: format!("seq-{raw}") };
-        let seq = JobReportSeq::try_new(raw).unwrap_or(JobReportSeq::const_new::<1>());
+        let seq = JobReportSeq::try_from_u64(raw).unwrap_or(JobReportSeq::const_new::<1>());
         record_check(
             failure,
             orderer.enqueue(SequencedWorkerReport { seq, report: report.clone() }).is_ok(),

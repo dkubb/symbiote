@@ -2,7 +2,7 @@
 //! `OpenResponses` `/responses` and Gemini `generateContent` /
 //! `streamGenerateContent` HTTP providers.
 
-use core::num::NonZeroU16;
+use core::num::NonZeroU8;
 use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_atlas::PatternId;
@@ -1051,11 +1051,16 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
     }
 }
 
-const MAX_STOPPING_CANCEL_ATTEMPTS: u16 = 16;
+const MAX_STOPPING_CANCEL_ATTEMPTS: u8 = 16;
 
 #[verin::domain(1..=16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct StoppingCancelAttempts(NonZeroU16);
+struct StoppingCancelAttempts(NonZeroU8);
+
+const _: () = assert!(
+    core::mem::size_of::<Option<StoppingCancelAttempts>>()
+        == core::mem::size_of::<StoppingCancelAttempts>()
+);
 
 impl StoppingCancelAttempts {
     const MAX: Self = Self::const_new::<MAX_STOPPING_CANCEL_ATTEMPTS>();
@@ -1063,7 +1068,7 @@ impl StoppingCancelAttempts {
 
 verin::verus! {
     impl StoppingCancelAttempts {
-        const fn as_u16(self) -> (out: u16)
+        const fn as_u8(self) -> (out: u8)
             ensures
                 out == self@,
                 1 <= out && out <= 16,
@@ -1076,8 +1081,8 @@ verin::verus! {
                 self@ == 1 <==> out is None,
                 out matches Some(next) ==> next@ == self@ - 1 && 1 <= next@ && next@ < 16,
         {
-            let prev = self.as_u16() - 1;
-            let nz = NonZeroU16::new(prev)?;
+            let prev = self.as_u8() - 1;
+            let nz = NonZeroU8::new(prev)?;
             Self::try_new(nz).ok()
         }
     }

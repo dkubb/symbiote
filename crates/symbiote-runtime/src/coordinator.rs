@@ -2311,7 +2311,7 @@ fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
     let mut cursors: BTreeMap<JobId, JobReportCursor> = counts
         .into_iter()
         .map(|(job, persisted_reports)| {
-            let cursor = JobReportSeq::try_new(persisted_reports.saturating_add(1))
+            let cursor = JobReportSeq::try_from_u64(persisted_reports.saturating_add(1))
                 .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
             (job, cursor)
         })
@@ -2933,7 +2933,7 @@ fn compute_worker_report_digest<Item: ContextItemBytes>(
                         None => encoder.write_u8(0),
                         Some(ver) => {
                             encoder.write_u8(1);
-                            encoder.write_u16(*ver.as_inner());
+                            encoder.write_u16(ver.as_u16());
                         }
                     }
                 }

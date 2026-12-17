@@ -648,7 +648,9 @@ impl<Item> PerJobReportOrderer<Item> {
         let state = self.per_job.entry(job).or_default();
         match cursor {
             JobReportCursor::Next(next_expected) => {
-                if let Ok(prev) = JobReportSeq::try_new(next_expected.as_u64().saturating_sub(1)) {
+                if let Some(prev) =
+                    JobReportSeq::try_from_u64(next_expected.as_u64().saturating_sub(1))
+                {
                     state.last_acknowledged =
                         Some(state.last_acknowledged.map_or(prev, |cur| cur.max(prev)));
                 }

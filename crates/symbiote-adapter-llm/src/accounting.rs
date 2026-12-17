@@ -54,7 +54,9 @@ verin::verus! {
 /// Bounded non-negative token counter (`0..=1_000_000_000`).
 #[verin::domain(0..=1_000_000_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TokenCount(u64);
+pub struct TokenCount(u32);
+
+const _: () = assert!(core::mem::size_of::<TokenCount>() == core::mem::size_of::<u32>());
 
 impl TokenCount {
     /// Zero tokens (`0`).
@@ -70,10 +72,10 @@ impl Default for TokenCount {
 
 verin::verus! {
     impl TokenCount {
-        /// Return the underlying `u64` token count in `0..=MAX_TOKEN_COUNT`.
+        /// Return the underlying `u32` token count in `0..=MAX_TOKEN_COUNT`.
         #[inline]
         #[must_use]
-        pub const fn as_u64(self) -> (out: u64)
+        pub const fn as_u32(self) -> (out: u32)
             ensures
                 out == self@,
                 out <= MAX_TOKEN_COUNT,
@@ -81,16 +83,53 @@ verin::verus! {
             *self.as_inner()
         }
 
+        /// Return the underlying token count widened to `u64` (`0..=MAX_TOKEN_COUNT`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                out <= MAX_TOKEN_COUNT,
+        {
+            self.as_u32() as u64
+        }
+
+        /// Validate `raw` (`0..=MAX_TOKEN_COUNT`) and construct a [`TokenCount`].
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Verus proves raw <= u32::MAX before narrowing to u32"
+        )]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (raw <= MAX_TOKEN_COUNT) <==> out is Some,
+                out matches Some(count) ==> count@ == raw,
+        {
+            if raw > 4_294_967_295u64 {
+                None
+            } else {
+                Self::try_new(raw as u32).ok()
+            }
+        }
+
         /// Construct a [`TokenCount`] by clamping `raw` at [`MAX_TOKEN_COUNT`].
         #[inline]
         #[must_use]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Verus proves raw <= u32::MAX before narrowing to u32"
+        )]
         pub fn saturating_from_u64(raw: u64) -> (out: Self)
             ensures
                 out@ == if raw <= MAX_TOKEN_COUNT { raw as int } else { MAX_TOKEN_COUNT as int },
         {
-            match Self::try_new(raw) {
+            if raw > 4_294_967_295u64 {
+                return Self::const_new::<1_000_000_000>();
+            }
+            match Self::try_new(raw as u32) {
                 Ok(val) => val,
-                Err(_) => Self::const_new::<MAX_TOKEN_COUNT>(),
+                Err(_) => Self::const_new::<1_000_000_000>(),
             }
         }
 
@@ -465,7 +504,10 @@ verin::verus! {
 /// For example, `$2.50 / 1M tokens` is `2_500_000`, and `$0.075 / 1M tokens` is `75_000`.
 #[verin::domain(0..=1_000_000_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MicrosPerMillionTokens(u64);
+pub struct MicrosPerMillionTokens(u32);
+
+const _: () =
+    assert!(core::mem::size_of::<MicrosPerMillionTokens>() == core::mem::size_of::<u32>());
 
 impl MicrosPerMillionTokens {
     /// Free tier rate (`0` micro-USD per million tokens).
@@ -481,7 +523,18 @@ impl Default for MicrosPerMillionTokens {
 
 verin::verus! {
     impl MicrosPerMillionTokens {
-        /// Return the underlying `u64` rate in `0..=MAX_MICROS_PER_MILLION_TOKENS`.
+        /// Return the underlying `u32` rate in `0..=MAX_MICROS_PER_MILLION_TOKENS`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                out <= MAX_MICROS_PER_MILLION_TOKENS,
+        {
+            *self.as_inner()
+        }
+
+        /// Return the underlying rate widened to `u64` (`0..=MAX_MICROS_PER_MILLION_TOKENS`).
         #[inline]
         #[must_use]
         pub const fn as_u64(self) -> (out: u64)
@@ -489,7 +542,7 @@ verin::verus! {
                 out == self@,
                 out <= MAX_MICROS_PER_MILLION_TOKENS,
         {
-            *self.as_inner()
+            self.as_u32() as u64
         }
     }
 

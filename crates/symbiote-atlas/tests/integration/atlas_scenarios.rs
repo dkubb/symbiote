@@ -58,11 +58,11 @@ fn atlas_02_pattern_id_rejects_invalid_identifiers() {
 /// Scenario `@ATLAS-03`: `PatternVersion` enforces positive bounds and overflow-safe incrementing.
 #[test]
 fn atlas_03_pattern_version_bounds_and_next_version() -> TestResult {
-    assert!(PatternVersion::try_new(0).is_err());
+    assert!(PatternVersion::try_from_u16(0).is_none());
 
-    let v1 = PatternVersion::try_new(1)?;
-    let v2 = PatternVersion::try_new(2)?;
-    let max = PatternVersion::try_new(65535)?;
+    let v1 = PatternVersion::try_from_u16(1).ok_or("expected PatternVersion(1)")?;
+    let v2 = PatternVersion::try_from_u16(2).ok_or("expected PatternVersion(2)")?;
+    let max = PatternVersion::try_from_u16(65535).ok_or("expected PatternVersion(65535)")?;
 
     assert_eq!(v1.next_version(), Some(v2));
     assert_eq!(max.next_version(), None);

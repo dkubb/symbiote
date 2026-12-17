@@ -1,6 +1,7 @@
 //! Bounded identifier types for `symbiote-atlas`.
 
 use alloc::string::String;
+use core::num::NonZeroU16;
 
 /// Normalized, bounded identifier for a `Pattern` stored in a `PatternCatalog`.
 ///
@@ -17,10 +18,15 @@ pub struct PatternId(String);
 
 /// Bounded positive version number for a `Pattern` stored in a `PatternCatalog`.
 ///
-/// Valid values lie in `1..=65535`.
+/// Valid values lie in `1..=65535`. Backed by [`NonZeroU16`] so `0` is
+/// unrepresentable in layout and `Option<PatternVersion>` carries zero size overhead.
 #[verin::domain(1..=65535)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PatternVersion(u16);
+pub struct PatternVersion(NonZeroU16);
+
+const _: () = assert!(
+    core::mem::size_of::<Option<PatternVersion>>() == core::mem::size_of::<PatternVersion>()
+);
 
 /// Validated model identifier submitted to local CLI, `OpenResponses`, or routed providers.
 ///
@@ -35,6 +41,31 @@ pub struct PatternVersion(u16);
 pub struct ModelName(String);
 
 verin::verus! {
+    impl PatternVersion {
+        /// Return the underlying positive `u16` version in `1..=65535`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= 65_535,
+        {
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=65535`) and construct a [`PatternVersion`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u16(raw: u16) -> (out: Option<Self>)
+            ensures
+                (raw >= 1) <==> out is Some,
+                out matches Some(ver) ==> ver@ == raw,
+        {
+            let nz = NonZeroU16::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
     impl PatternId {
         /// Return the first ASCII byte of this validated [`PatternId`].
         ///
@@ -77,11 +108,11 @@ verin::verus! {
                     None => self@ == 65535,
                 },
         {
-            let raw = self.into_inner();
+            let raw = self.as_u16();
             if raw == u16::MAX {
                 None
             } else {
-                Self::try_new(raw + 1).ok()
+                Self::try_from_u16(raw + 1)
             }
         }
     }

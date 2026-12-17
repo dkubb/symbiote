@@ -1,6 +1,7 @@
 //! Verus-verified `verin` domain types for `symbiote-runtime`.
 
 use core::fmt;
+use core::num::NonZeroU64;
 
 use symbiote_kernel::SessionId;
 pub use symbiote_kernel::{
@@ -160,9 +161,14 @@ pub enum PersistedArtifactKind {
 /// Monotonic per-job sequencing allows workers or transport adapters whose reports
 /// can arrive out of order (for example `Succeeded(seq=2)` before `Started(seq=1)`)
 /// to buffer future reports durably until every preceding sequence number arrives.
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<JobReportSeq>` carries zero size overhead.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct JobReportSeq(u64);
+pub struct JobReportSeq(NonZeroU64);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<JobReportSeq>>() == core::mem::size_of::<JobReportSeq>());
 
 impl JobReportSeq {
     /// First expected sequence number (`1`) for any newly dispatched `Job`.
@@ -829,7 +835,19 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 9_223_372_036_854_775_807,
         {
-            *self.as_inner()
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=9223372036854775807`) and construct a [`JobReportSeq`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                out matches Some(seq) ==> seq@ == raw,
+        {
+            let nz = NonZeroU64::new(raw)?;
+            Self::try_new(nz).ok()
         }
 
         /// Specification predicate: `true` when a strictly greater [`JobReportSeq`] exists.
@@ -848,7 +866,7 @@ verin::verus! {
         {
             let raw = self.as_u64();
             if raw < 9_223_372_036_854_775_807 {
-                Self::try_new(raw + 1).ok()
+                Self::try_from_u64(raw + 1)
             } else {
                 None
             }

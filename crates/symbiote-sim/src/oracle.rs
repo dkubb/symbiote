@@ -1304,7 +1304,7 @@ fn check_store_parity_dyn(
     }
     for (&job, &persisted_cursor) in &persisted_cursors {
         let accepted_reports = worker_report_counts.get(&job).copied().unwrap_or(0);
-        let min_expected = JobReportSeq::try_new(accepted_reports.saturating_add(1))
+        let min_expected = JobReportSeq::try_from_u64(accepted_reports.saturating_add(1))
             .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
         if persisted_cursor < min_expected {
             return Err(OracleError::StoreSnapshotMismatch { detail: "job_report_cursors" });

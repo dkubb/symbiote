@@ -34,7 +34,7 @@ mod catalog_error {
                     ) {
                         let built = PatternId::try_new(raw_id)
                             .ok()
-                            .zip(PatternVersion::try_new(raw_ver).ok());
+                            .zip(PatternVersion::try_from_u16(raw_ver));
                         prop_assert!(built.is_some());
                         if let Some((id, version)) = built {
                             let expected = alloc::format!(
@@ -74,7 +74,7 @@ mod in_memory_pattern_catalog {
                 for (idx, (raw_id, raw_ver)) in ops.into_iter().enumerate() {
                     let built = PatternId::try_new(raw_id.to_owned())
                         .ok()
-                        .zip(PatternVersion::try_new(raw_ver).ok())
+                        .zip(PatternVersion::try_from_u16(raw_ver))
                         .zip(sequence(vec![alloc::format!("action_{idx}")]).ok());
                     let step_ok = built.map(|((id, version), wf)| {
                         let pat = Pattern::new(id.clone(), version, wf);
@@ -134,7 +134,7 @@ mod in_memory_pattern_catalog {
                             for (idx, (raw_id, raw_ver)) in seed.into_iter().enumerate() {
                                 let built = PatternId::try_new(raw_id.to_owned())
                                     .ok()
-                                    .zip(PatternVersion::try_new(raw_ver).ok())
+                                    .zip(PatternVersion::try_from_u16(raw_ver))
                                     .zip(sequence(vec![alloc::format!("seed_{idx}")]).ok());
                                 prop_assert!(built.is_some());
                                 if let Some(((id, version), wf)) = built {
@@ -149,7 +149,7 @@ mod in_memory_pattern_catalog {
                                 .map(|(idx, (raw_id, raw_ver))| {
                                     PatternId::try_new(raw_id.to_owned())
                                         .ok()
-                                        .zip(PatternVersion::try_new(raw_ver).ok())
+                                        .zip(PatternVersion::try_from_u16(raw_ver))
                                         .zip(sequence(vec![alloc::format!("batch_{idx}")]).ok())
                                         .map(|((id, version), wf)| Pattern::new(id, version, wf))
                                 })
@@ -301,13 +301,12 @@ mod pattern_catalog {
                     .map(|(idx, &raw_ver)| {
                         PatternId::try_new(alloc::format!("core/item-{idx}"))
                             .ok()
-                            .zip(PatternVersion::try_new(raw_ver).ok())
+                            .zip(PatternVersion::try_from_u16(raw_ver))
                             .zip(sequence(vec![alloc::format!("act-{idx}")]).ok())
                             .map(|((id, version), wf)| Pattern::new(id, version, wf))
                     })
                     .collect();
-                let extras = PatternVersion::try_new(alt_raw_ver)
-                    .ok()
+                let extras = PatternVersion::try_from_u16(alt_raw_ver)
                     .zip(sequence(vec!["act-alt".to_owned()]).ok())
                     .zip(sequence(vec!["act-dup".to_owned()]).ok());
                 prop_assert!(batch.is_some());

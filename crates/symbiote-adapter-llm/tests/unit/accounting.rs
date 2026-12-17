@@ -18,18 +18,22 @@ mod token_count {
         assert_eq!(TokenCount::ZERO.as_u64(), 0);
         assert_eq!(TokenCount::saturating_from_u64(42).as_u64(), 42);
         assert_eq!(TokenCount::saturating_from_u64(MAX_TOKEN_COUNT + 5).as_u64(), MAX_TOKEN_COUNT);
+        assert_eq!(TokenCount::saturating_from_u64(u64::MAX).as_u64(), MAX_TOKEN_COUNT);
+        assert_eq!(TokenCount::try_from_u64(42).map(TokenCount::as_u32), Some(42));
+        assert_eq!(TokenCount::try_from_u64(MAX_TOKEN_COUNT + 1), None);
+        assert_eq!(TokenCount::try_from_u64(u64::from(u32::MAX) + 1), None);
 
         let a = TokenCount::const_new::<100>();
         let b = TokenCount::const_new::<250>();
         assert_eq!(a.saturating_add(b).as_u64(), 350);
 
-        let high = TokenCount::const_new::<MAX_TOKEN_COUNT>();
+        let high = TokenCount::const_new::<1_000_000_000>();
         assert_eq!(high.saturating_add(b).as_u64(), MAX_TOKEN_COUNT);
-        assert!(TokenCount::try_new(MAX_TOKEN_COUNT + 1).is_err());
+        assert!(TokenCount::try_new(1_000_000_001).is_err());
         assert_eq!(TokenCount::ZERO.to_string(), "0");
         assert_eq!(TokenCount::from_str("42").map(TokenCount::into_inner), Ok(42));
         assert!(TokenCount::from_str("not-a-num").is_err());
-        assert_eq!(TokenCount::try_from(7u64).map(TokenCount::as_u64), Ok(7));
+        assert_eq!(TokenCount::try_from(7u32).map(TokenCount::as_u64), Ok(7));
         assert!(serde_json::to_string(&TokenCount::ZERO).is_ok());
         assert!(serde_json::from_str::<TokenCount>("42").is_ok());
         assert!(serde_json::from_str::<TokenCount>("\"bad\"").is_err());
@@ -151,10 +155,11 @@ mod micros_per_million_tokens {
         assert_eq!(MicrosPerMillionTokens::default(), MicrosPerMillionTokens::ZERO);
         assert_eq!(MicrosPerMillionTokens::ZERO.as_u64(), 0);
         assert_eq!(
-            MicrosPerMillionTokens::const_new::<MAX_MICROS_PER_MILLION_TOKENS>().as_u64(),
+            MicrosPerMillionTokens::const_new::<1_000_000_000>().as_u64(),
             MAX_MICROS_PER_MILLION_TOKENS
         );
-        assert!(MicrosPerMillionTokens::try_new(MAX_MICROS_PER_MILLION_TOKENS + 1).is_err());
+        assert_eq!(MicrosPerMillionTokens::const_new::<1_000_000_000>().as_u32(), 1_000_000_000);
+        assert!(MicrosPerMillionTokens::try_new(1_000_000_001).is_err());
         assert_eq!(MicrosPerMillionTokens::ZERO.to_string(), "0");
         assert_eq!(
             MicrosPerMillionTokens::from_str("100").map(MicrosPerMillionTokens::into_inner),
@@ -162,7 +167,7 @@ mod micros_per_million_tokens {
         );
         assert!(MicrosPerMillionTokens::from_str("not-a-num").is_err());
         assert_eq!(
-            MicrosPerMillionTokens::try_from(11u64).map(MicrosPerMillionTokens::as_u64),
+            MicrosPerMillionTokens::try_from(11u32).map(MicrosPerMillionTokens::as_u64),
             Ok(11)
         );
         assert!(serde_json::to_string(&MicrosPerMillionTokens::ZERO).is_ok());

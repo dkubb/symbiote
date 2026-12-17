@@ -55,8 +55,8 @@ mod producer_descriptor {
                     let mut desc =
                         ProducerDescriptor::new(provider, model, instr_digest, prompt_digest);
                     if let Some((pat_raw, ver_raw)) = pattern_opt
-                        && let (Ok(pat_id), Ok(pat_ver)) =
-                            (PatternId::try_new(pat_raw), PatternVersion::try_new(ver_raw))
+                        && let (Ok(pat_id), Some(pat_ver)) =
+                            (PatternId::try_new(pat_raw), PatternVersion::try_from_u16(ver_raw))
                     {
                         desc = desc.with_pattern(ProducerPatternRef::new(pat_id, pat_ver));
                     }
@@ -142,8 +142,8 @@ mod producer_descriptor {
                     let mut desc =
                         ProducerDescriptor::new(provider, model, instr_digest, prompt_digest);
                     if let Some((pat_raw, ver_raw)) = pattern_opt
-                        && let (Ok(pat_id), Ok(pat_ver)) =
-                            (PatternId::try_new(pat_raw), PatternVersion::try_new(ver_raw))
+                        && let (Ok(pat_id), Some(pat_ver)) =
+                            (PatternId::try_new(pat_raw), PatternVersion::try_from_u16(ver_raw))
                     {
                         desc = desc.with_pattern(ProducerPatternRef::new(pat_id, pat_ver));
                     }
@@ -310,8 +310,8 @@ mod recorded_producer {
                         ArtifactDigest::from_bytes(&prompt_bytes).ok(),
                     );
                     if let Some((pat_raw, ver_raw)) = pattern_opt
-                        && let (Ok(pat_id), Ok(pat_ver)) =
-                            (PatternId::try_new(pat_raw), PatternVersion::try_new(ver_raw))
+                        && let (Ok(pat_id), Some(pat_ver)) =
+                            (PatternId::try_new(pat_raw), PatternVersion::try_from_u16(ver_raw))
                     {
                         let pat = ProducerPatternRef::new(pat_id, pat_ver);
                         recorded = recorded.with_pattern(pat.clone());
@@ -344,8 +344,8 @@ mod recorded_producer {
                         prompt_bytes.clone(),
                     );
                     if let Some((pat_raw, ver_raw)) = pattern_opt
-                        && let (Ok(pat_id), Ok(pat_ver)) =
-                            (PatternId::try_new(pat_raw), PatternVersion::try_new(ver_raw))
+                        && let (Ok(pat_id), Some(pat_ver)) =
+                            (PatternId::try_new(pat_raw), PatternVersion::try_from_u16(ver_raw))
                     {
                         recorded = recorded.with_pattern(ProducerPatternRef::new(pat_id, pat_ver));
                     }

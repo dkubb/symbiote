@@ -117,7 +117,7 @@ mod file_event_log_store {
                 ) {
                     let j1 = JobId::const_new::<1>();
                     let cursor = match cursor_raw {
-                        Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                        Some(raw) => JobReportSeq::try_from_u64(raw).map(JobReportCursor::Next),
                         None => Some(JobReportCursor::Exhausted),
                     };
                     if let (Ok(dir), Ok(pid), Some(outcome), Some(cursor)) = (
@@ -128,7 +128,7 @@ mod file_event_log_store {
                     )
                         && let Some(ev) = sample_worker_succeeded(1, j1, outcome, true)
                     {
-                        let version = ver_raw.and_then(|v| PatternVersion::try_new(v).ok());
+                        let version = ver_raw.and_then(PatternVersion::try_from_u16);
                         let resolved_ver = version.unwrap_or(PatternVersion::const_new::<1>());
                         let meta = AcceptedReportMetadata {
                             report_digest: Some(WorkerReportDigest::from_parts(high, low)),
@@ -261,7 +261,7 @@ mod file_event_log_store {
                             for (ev_seq, cursor_raw) in updates {
                                 let cursor = match cursor_raw {
                                     Some(raw) => {
-                                        JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next)
+                                        JobReportSeq::try_from_u64(raw).map(JobReportCursor::Next)
                                     }
                                     None => Some(JobReportCursor::Exhausted),
                                 };
@@ -315,7 +315,7 @@ mod file_event_log_store {
                             for (job_raw, seq_raw) in updates {
                                 let cursor = match seq_raw {
                                     Some(raw) => {
-                                        JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next)
+                                        JobReportSeq::try_from_u64(raw).map(JobReportCursor::Next)
                                     }
                                     None => Some(JobReportCursor::Exhausted),
                                 };
@@ -359,7 +359,7 @@ mod file_event_log_store {
                             for (job_raw, seq_raw) in pairs {
                                 let cursor = match seq_raw {
                                     Some(raw) => {
-                                        JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next)
+                                        JobReportSeq::try_from_u64(raw).map(JobReportCursor::Next)
                                     }
                                     None => Some(JobReportCursor::Exhausted),
                                 };

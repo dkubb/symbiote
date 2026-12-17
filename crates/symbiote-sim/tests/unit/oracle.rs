@@ -774,7 +774,7 @@ mod check_store_parity {
             return AcceptedReportMetadata::default();
         };
         let entry = next_seq_by_job.entry(job).or_insert(1);
-        let seq = JobReportSeq::try_new(*entry).ok();
+        let seq = JobReportSeq::try_from_u64(*entry);
         *entry += 1;
         AcceptedReportMetadata {
             report_digest: Some(WorkerReportDigest::from_u128(u128::from(*accepted.id().seq()))),
@@ -886,8 +886,8 @@ mod check_store_parity {
         let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
         let worker = OrderedWorkerPort::new(SequencedSingleJobWorker);
         let j1 = JobId::const_new::<1>();
-        let s1 = JobReportSeq::try_new(1).ok()?;
-        let s2 = JobReportSeq::try_new(2).ok()?;
+        let s1 = JobReportSeq::const_new::<1>();
+        let s2 = JobReportSeq::const_new::<2>();
         let mut coord = Coordinator::new(
             InMemoryEventLogStore::new(),
             InMemoryPatternCatalog::new(),
@@ -946,7 +946,7 @@ mod check_store_parity {
     fn negative_controls_reject_dropped_or_regressed_metadata_and_sequenced_cursors() {
         let checked = run_sequenced_single_job_coord().and_then(|(coord, snap)| {
             let j1 = JobId::const_new::<1>();
-            let s2 = JobReportSeq::try_new(2).ok()?;
+            let s2 = JobReportSeq::const_new::<2>();
             let mut all_meta = BTreeMap::new();
             for ev in &snap.accepted {
                 if let Some(meta) = coord.store().accepted_report_metadata(ev.id()) {
@@ -957,7 +957,7 @@ mod check_store_parity {
             assert!(!all_meta.is_empty());
             assert_eq!(
                 all_cursors.get(&j1),
-                Some(&JobReportCursor::Next(JobReportSeq::try_new(3).ok()?))
+                Some(&JobReportCursor::Next(JobReportSeq::const_new::<3>()))
             );
 
             let dropped_meta = StaticSnapshotStore {

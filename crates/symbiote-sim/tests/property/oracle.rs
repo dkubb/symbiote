@@ -993,10 +993,10 @@ mod check_store_parity {
             let Ok(worker_ev) = EventId::try_new(2, 1) else {
                 return Err(TestCaseError::fail("invalid worker EventId"));
             };
-            let Ok(meta_seq) = JobReportSeq::try_new(meta_cursor_raw) else {
+            let Some(meta_seq) = JobReportSeq::try_from_u64(meta_cursor_raw) else {
                 return Err(TestCaseError::fail("invalid meta seq"));
             };
-            let Ok(persisted_seq) = JobReportSeq::try_new(persisted_cursor_raw) else {
+            let Some(persisted_seq) = JobReportSeq::try_from_u64(persisted_cursor_raw) else {
                 return Err(TestCaseError::fail("invalid persisted seq"));
             };
             let mut metadata = BTreeMap::new();

@@ -1,9 +1,6 @@
 use proptest::prelude::*;
 
-use super::{
-    MAX_MICROS_PER_MILLION_TOKENS, MAX_TOKEN_COUNT, MicrosPerMillionTokens, TokenCount,
-    TokenPricing, TokenUsage,
-};
+use super::{MAX_TOKEN_COUNT, MicrosPerMillionTokens, TokenCount, TokenPricing, TokenUsage};
 
 mod token_usage {
     use super::*;
@@ -60,9 +57,9 @@ mod token_pricing {
                 cached_low in 0u64..=10_000_000,
                 cached_high in 0u64..=10_000_000,
                 output in 0u64..=10_000_000,
-                input_rate in 0u64..=MAX_MICROS_PER_MILLION_TOKENS,
-                cached_rate in 0u64..=MAX_MICROS_PER_MILLION_TOKENS,
-                output_rate in 0u64..=MAX_MICROS_PER_MILLION_TOKENS,
+                input_rate in 0u32..=1_000_000_000,
+                cached_rate in 0u32..=1_000_000_000,
+                output_rate in 0u32..=1_000_000_000,
             ) {
                 let lo = cached_low.min(cached_high).min(input);
                 let hi = cached_low.max(cached_high).min(input);

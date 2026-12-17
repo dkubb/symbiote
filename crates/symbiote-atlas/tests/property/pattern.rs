@@ -55,8 +55,8 @@ mod pattern {
                 action,
             );
             let id = PatternId::try_new(raw_id);
-            let ver = PatternVersion::try_new(raw_ver);
-            if let (Ok(tr), Ok(id), Ok(ver)) = (tr, id, ver)
+            let ver = PatternVersion::try_from_u16(raw_ver);
+            if let (Ok(tr), Ok(id), Some(ver)) = (tr, id, ver)
                 && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
                 && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, vec![])
             {

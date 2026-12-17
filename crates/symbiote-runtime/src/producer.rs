@@ -703,8 +703,9 @@ fn parse_canonical_pattern(
     let ver_raw = after_ver_key[..digits_end].parse::<u16>().map_err(|_| {
         ProducerDescriptorDecodeError::InvalidPayload("invalid pattern version integer".to_owned())
     })?;
-    let version = PatternVersion::try_new(ver_raw)
-        .map_err(|err| ProducerDescriptorDecodeError::InvalidPayload(err.to_string()))?;
+    let version = PatternVersion::try_from_u16(ver_raw).ok_or_else(|| {
+        ProducerDescriptorDecodeError::InvalidPayload("pattern version must be positive".to_owned())
+    })?;
     let after_close = after_ver_key[digits_end..].strip_prefix('}').ok_or_else(|| {
         ProducerDescriptorDecodeError::InvalidPayload("expected `}` closing pattern".to_owned())
     })?;

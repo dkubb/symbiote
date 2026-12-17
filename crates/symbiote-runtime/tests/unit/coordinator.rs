@@ -8260,7 +8260,7 @@ pub(in crate::coordinator) mod coordinator {
                     assert_eq!(
                         coord2.worker_mut().enqueue_sequenced_report(
                             crate::SequencedWorkerReport {
-                                seq: crate::JobReportSeq::try_new(s).ok()?,
+                                seq: crate::JobReportSeq::try_from_u64(s)?,
                                 report: WorkerReport::LateNotification {
                                     job: j1,
                                     detail: format!("late-{s}"),
@@ -8274,7 +8274,7 @@ pub(in crate::coordinator) mod coordinator {
                 // Next LateNotification exceeds MAX_LATE_NOTIFICATIONS_PER_JOB and is dropped.
                 assert_eq!(
                     coord2.worker_mut().enqueue_sequenced_report(crate::SequencedWorkerReport {
-                        seq: crate::JobReportSeq::try_new(cap + 2).ok()?,
+                        seq: crate::JobReportSeq::try_from_u64(cap + 2)?,
                         report: WorkerReport::LateNotification {
                             job: j1,
                             detail: "capped-drop".to_owned(),
@@ -8295,7 +8295,7 @@ pub(in crate::coordinator) mod coordinator {
                 .ok()?;
                 assert_eq!(
                     rec2.worker().orderer().next_expected_seq(j1),
-                    crate::JobReportSeq::try_new(cap + 3).ok()
+                    crate::JobReportSeq::try_from_u64(cap + 3)
                 );
                 Some(())
             })();
@@ -8395,7 +8395,7 @@ pub(in crate::coordinator) mod coordinator {
                 coord
                     .worker_mut()
                     .enqueue_sequenced_report(crate::SequencedWorkerReport {
-                        seq: crate::JobReportSeq::try_new(s).ok()?,
+                        seq: crate::JobReportSeq::try_from_u64(s)?,
                         report: WorkerReport::LateNotification {
                             job: j1,
                             detail: format!("late-{s}"),
@@ -8407,7 +8407,7 @@ pub(in crate::coordinator) mod coordinator {
             coord
                 .worker_mut()
                 .enqueue_sequenced_report(crate::SequencedWorkerReport {
-                    seq: crate::JobReportSeq::try_new(cap + 2).ok()?,
+                    seq: crate::JobReportSeq::try_from_u64(cap + 2)?,
                     report: WorkerReport::LateNotification {
                         job: j1,
                         detail: "capped-drop".to_owned(),
@@ -8420,10 +8420,9 @@ pub(in crate::coordinator) mod coordinator {
         #[test]
         fn propagates_cursor_persistence_errors_on_capped_drop_during_tick_recovery_and_sync() {
             let checked = (|| -> Option<()> {
-                let capped_seq = crate::JobReportSeq::try_new(
+                let capped_seq = crate::JobReportSeq::try_from_u64(
                     symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB as u64 + 2,
-                )
-                .ok()?;
+                )?;
                 let coord = setup_capped_late_notification_session()?;
                 let mut unacked_worker = coord.worker().clone();
                 assert!(unacked_worker.poll_durable_report().is_some());
@@ -13548,7 +13547,7 @@ pub(in crate::coordinator) mod coordinator {
                 }
                 // Fill late notification cap on Retried predecessor j1.
                 for idx in 0..symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB {
-                    let seq = crate::JobReportSeq::try_new(1 + idx as u64).ok()?;
+                    let seq = crate::JobReportSeq::try_from_u64(1 + idx as u64)?;
                     c.worker_mut().reports.push_back((
                         WorkerReport::LateNotification { job: j1, detail: format!("l{idx}") },
                         Some(seq),
@@ -13557,17 +13556,16 @@ pub(in crate::coordinator) mod coordinator {
                 }
                 // 1. sync_worker_after_mut: cursor persist Err on DroppedCapped, then DroppedCapped Ok,
                 //    then flood reaching MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK with Idle + structural work!
-                let capped_seq = crate::JobReportSeq::try_new(
+                let capped_seq = crate::JobReportSeq::try_from_u64(
                     1 + symbiote_kernel::MAX_LATE_NOTIFICATIONS_PER_JOB as u64,
-                )
-                .ok()?;
+                )?;
                 let late_rep =
                     WorkerReport::LateNotification { job: j1, detail: "excess".to_owned() };
                 c.worker_mut().unacked = Some((late_rep.clone(), Some(capped_seq)));
                 c.store_mut().cursor_errs.push_back(StoreError::Backend("cur-err".to_owned()));
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 for k in 0..crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
-                    let seq = crate::JobReportSeq::try_new(100 + k as u64).ok()?;
+                    let seq = crate::JobReportSeq::try_from_u64(100 + k as u64)?;
                     c.worker_mut().reports.push_back((late_rep.clone(), Some(seq)));
                 }
                 let _ = c.worker_mut();
@@ -13590,7 +13588,7 @@ pub(in crate::coordinator) mod coordinator {
                 ));
                 // SubmitJob(j3) is now active -> flood reaches cap with Blocked diagnosis + cursor Err first.
                 for k in 0..crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
-                    let seq = crate::JobReportSeq::try_new(2000 + k as u64).ok()?;
+                    let seq = crate::JobReportSeq::try_from_u64(2000 + k as u64)?;
                     c.worker_mut().reports.push_back((late_rep.clone(), Some(seq)));
                 }
                 c.store_mut().cursor_errs.push_back(StoreError::Backend("drop-cur-err".to_owned()));

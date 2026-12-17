@@ -883,6 +883,15 @@ fn check_gemini_envelope(
     Ok(())
 }
 
+fn parse_gemini_token_count(raw: u64, field: &str) -> Result<TokenCount, GeminiGatewayError> {
+    TokenCount::try_from_u64(raw).ok_or_else(|| {
+        GeminiGatewayError::InvalidUsage(format!(
+            "{field} `{raw}` exceeds maximum token count {}",
+            crate::accounting::MAX_TOKEN_COUNT
+        ))
+    })
+}
+
 /// Validate and map `response.usage_metadata` into a bounded domain [`TokenUsage`].
 ///
 /// Maps `promptTokenCount` to `input_tokens`, `cachedContentTokenCount` to
@@ -899,17 +908,17 @@ pub fn extract_gemini_token_usage(
     let Some(raw) = response.usage_metadata else {
         return Ok(None);
     };
-    let input = TokenCount::try_new(raw.prompt_token_count)
-        .map_err(|err| GeminiGatewayError::InvalidUsage(err.to_string()))?;
-    let cached = TokenCount::try_new(raw.cached_content_token_count.unwrap_or(0))
-        .map_err(|err| GeminiGatewayError::InvalidUsage(err.to_string()))?;
+    let input = parse_gemini_token_count(raw.prompt_token_count, "prompt_token_count")?;
+    let cached = parse_gemini_token_count(
+        raw.cached_content_token_count.unwrap_or(0),
+        "cached_content_token_count",
+    )?;
     let candidates_tokens = raw.candidates_token_count.unwrap_or(0);
     let thoughts_tokens = raw.thoughts_token_count.unwrap_or(0);
     let total_output = candidates_tokens.checked_add(thoughts_tokens).ok_or_else(|| {
         GeminiGatewayError::InvalidUsage("output token sum overflowed u64".to_owned())
     })?;
-    let output = TokenCount::try_new(total_output)
-        .map_err(|err| GeminiGatewayError::InvalidUsage(err.to_string()))?;
+    let output = parse_gemini_token_count(total_output, "output_tokens")?;
     let reasoning = TokenCount::saturating_from_u64(thoughts_tokens);
     TokenUsage::try_new(input, cached, output, reasoning)
         .map(Some)

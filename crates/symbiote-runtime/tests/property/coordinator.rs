@@ -960,9 +960,9 @@ pub(in crate::coordinator) mod coordinator {
             ) {
                 let v2_raw = v1_raw.saturating_add(delta);
                 let cap2_raw = cap1_raw.saturating_add(cap_offset);
-                if let (Ok(v1), Ok(v2), Some(cap1), Some(cap2), Ok(pid)) = (
-                    symbiote_atlas::PatternVersion::try_new(v1_raw),
-                    symbiote_atlas::PatternVersion::try_new(v2_raw),
+                if let (Some(v1), Some(v2), Some(cap1), Some(cap2), Ok(pid)) = (
+                    symbiote_atlas::PatternVersion::try_from_u16(v1_raw),
+                    symbiote_atlas::PatternVersion::try_from_u16(v2_raw),
                     CapabilityId::try_from_u16(cap1_raw),
                     CapabilityId::try_from_u16(cap2_raw),
                     symbiote_atlas::PatternId::try_new("prop/mutable".to_owned()),
@@ -2082,7 +2082,7 @@ pub(in crate::coordinator) mod coordinator {
                     );
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                     for i in 0..extra_refusals {
-                        let Ok(seq) = crate::JobReportSeq::try_new(i as u64 + 2) else {
+                        let Some(seq) = crate::JobReportSeq::try_from_u64(i as u64 + 2) else {
                             return Err(TestCaseError::fail("invalid JobReportSeq"));
                         };
                         prop_assert_eq!(
@@ -2113,7 +2113,7 @@ pub(in crate::coordinator) mod coordinator {
                         return Ok(());
                     };
                     let expected_next =
-                        crate::JobReportSeq::try_new(extra_refusals as u64 + 2).ok();
+                        crate::JobReportSeq::try_from_u64(extra_refusals as u64 + 2);
                     prop_assert_eq!(rec.worker().orderer().next_expected_seq(j1), expected_next);
                     if let Some(next_seq) = expected_next {
                         prop_assert_eq!(
@@ -2727,7 +2727,7 @@ pub(in crate::coordinator) mod coordinator {
                 let Some(job) = JobId::try_from_u64(raw_job) else {
                     return Err(TestCaseError::fail("invalid JobId"));
                 };
-                let Ok(seq) = crate::JobReportSeq::try_new(raw_seq) else {
+                let Some(seq) = crate::JobReportSeq::try_from_u64(raw_seq) else {
                     return Err(TestCaseError::fail("invalid JobReportSeq"));
                 };
                 let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) else {

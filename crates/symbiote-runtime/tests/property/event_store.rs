@@ -124,7 +124,7 @@ mod event_log_store {
                     let mut store = MinimalStore;
                     prop_assert_eq!(store.persist_rejected_with_cursor(id, "r", None), Ok(()));
                     let cursor = cursor_raw
-                        .and_then(|raw| JobReportSeq::try_new(raw).ok())
+                        .and_then(JobReportSeq::try_from_u64)
                         .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
                     prop_assert!(matches!(
                         store.persist_rejected_with_cursor(id, "r", Some((JobId::const_new::<1>(), cursor))),
@@ -146,7 +146,7 @@ mod event_log_store {
             ) {
                 if let Some(job) = JobId::try_from_u64(job_raw) {
                     let cursor = cursor_raw
-                        .and_then(|raw| JobReportSeq::try_new(raw).ok())
+                        .and_then(JobReportSeq::try_from_u64)
                         .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
                     let mut store = MinimalStore;
                     prop_assert!(matches!(
@@ -186,7 +186,7 @@ mod expansion_proposal_identity {
                     sequence(vec![CapabilityId::const_new::<1>()]),
                     PatternId::try_new(format!("pat/{suffix}")),
                 ) {
-                    let version = ver_raw.and_then(|v| PatternVersion::try_new(v).ok());
+                    let version = ver_raw.and_then(PatternVersion::try_from_u16);
                     prop_assert_eq!(
                         ExpansionProposalIdentity::from_proposal(None),
                         ExpansionProposalIdentity::None
@@ -260,7 +260,7 @@ mod in_memory_event_log_store {
                 let j1 = JobId::const_new::<1>();
                 let mut accepted_advances = 0usize;
                 for idx in 1..=updates {
-                    if let Ok(seq) = JobReportSeq::try_new(idx as u64 + 1) {
+                    if let Some(seq) = JobReportSeq::try_from_u64(idx as u64 + 1) {
                         let res = store.persist_job_report_cursor(j1, JobReportCursor::Next(seq));
                         if accepted_advances < limit {
                             prop_assert_eq!(res, Ok(()));
@@ -312,7 +312,7 @@ mod in_memory_event_log_store {
                     if let (Some(outcome), Some(cursor)) = (
                         GuardTag::try_from_u16(outcome_raw),
                         match cursor_raw {
-                            Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                            Some(raw) => JobReportSeq::try_from_u64(raw).map(JobReportCursor::Next),
                             None => Some(JobReportCursor::Exhausted),
                         },
                     )
@@ -386,7 +386,7 @@ mod in_memory_event_log_store {
                     let mut max_cursor = None::<JobReportCursor>;
                     for (ev_seq, cursor_raw) in seqs {
                         let cursor = match cursor_raw {
-                            Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                            Some(raw) => JobReportSeq::try_from_u64(raw).map(JobReportCursor::Next),
                             None => Some(JobReportCursor::Exhausted),
                         };
                         if let (Ok(id), Some(cursor)) = (EventId::try_new(2, ev_seq), cursor) {
@@ -426,7 +426,7 @@ mod in_memory_event_log_store {
                     let mut expected: BTreeMap<JobId, JobReportCursor> = BTreeMap::new();
                     for (job_raw, seq_raw) in updates {
                         let cursor = match seq_raw {
-                            Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                            Some(raw) => JobReportSeq::try_from_u64(raw).map(JobReportCursor::Next),
                             None => Some(JobReportCursor::Exhausted),
                         };
                         if let (Some(job), Some(cursor)) = (JobId::try_from_u64(job_raw), cursor) {
@@ -454,7 +454,7 @@ mod in_memory_event_log_store {
                     let mut expected: BTreeMap<JobId, JobReportCursor> = BTreeMap::new();
                     for (job_raw, seq_raw) in pairs {
                         let cursor = match seq_raw {
-                            Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
+                            Some(raw) => JobReportSeq::try_from_u64(raw).map(JobReportCursor::Next),
                             None => Some(JobReportCursor::Exhausted),
                         };
                         if let (Some(job), Some(cursor)) = (JobId::try_from_u64(job_raw), cursor) {

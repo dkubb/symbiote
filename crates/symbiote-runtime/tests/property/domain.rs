@@ -709,11 +709,11 @@ mod job_report_seq {
 
     proptest! {
         #[test]
-        fn try_new_and_next_match_positive_i64_range(raw in any::<u64>()) {
+        fn try_from_u64_and_next_match_positive_i64_range(raw in any::<u64>()) {
             let in_range = (1..=9_223_372_036_854_775_807).contains(&raw);
-            let parsed = JobReportSeq::try_new(raw);
-            prop_assert_eq!(parsed.is_ok(), in_range);
-            if let Ok(seq) = parsed {
+            let parsed = JobReportSeq::try_from_u64(raw);
+            prop_assert_eq!(parsed.is_some(), in_range);
+            if let Some(seq) = parsed {
                 prop_assert_eq!(seq.as_u64(), raw);
                 let expected_next =
                     (raw < 9_223_372_036_854_775_807).then_some(raw.saturating_add(1));
@@ -730,7 +730,7 @@ mod job_report_cursor {
 
     fn cursor_strategy() -> impl Strategy<Value = JobReportCursor> {
         prop::option::of(1u64..=9_223_372_036_854_775_807).prop_map(|opt| {
-            opt.and_then(|raw| JobReportSeq::try_new(raw).ok())
+            opt.and_then(JobReportSeq::try_from_u64)
                 .map_or(JobReportCursor::Exhausted, JobReportCursor::Next)
         })
     }
@@ -743,7 +743,7 @@ mod job_report_cursor {
             fn always_marks_consumed_seq_and_exhausts_iff_max(
                 raw in 1u64..=9_223_372_036_854_775_807
             ) {
-                let Ok(seq) = JobReportSeq::try_new(raw) else {
+                let Some(seq) = JobReportSeq::try_from_u64(raw) else {
                     return Err(TestCaseError::fail("valid seq raw"));
                 };
                 let cursor = JobReportCursor::after_consumed(seq);
@@ -763,7 +763,7 @@ mod job_report_cursor {
                 cursor in cursor_strategy(),
                 raw in 1u64..=9_223_372_036_854_775_807,
             ) {
-                let Ok(seq) = JobReportSeq::try_new(raw) else {
+                let Some(seq) = JobReportSeq::try_from_u64(raw) else {
                     return Err(TestCaseError::fail("valid seq raw"));
                 };
                 let expected = match cursor {
@@ -810,7 +810,7 @@ mod job_report_cursor {
                 b in cursor_strategy(),
                 raw in 1u64..=9_223_372_036_854_775_807,
             ) {
-                let Ok(seq) = JobReportSeq::try_new(raw) else {
+                let Some(seq) = JobReportSeq::try_from_u64(raw) else {
                     return Err(TestCaseError::fail("valid seq raw"));
                 };
                 let merged = a.max_cursor(b);
@@ -833,8 +833,8 @@ mod check_report_seq {
             expected_raw in 1u64..=9_223_372_036_854_775_807,
             received_raw in 1u64..=9_223_372_036_854_775_807,
         ) {
-            if let (Ok(expected), Ok(received)) =
-                (JobReportSeq::try_new(expected_raw), JobReportSeq::try_new(received_raw))
+            if let (Some(expected), Some(received)) =
+                (JobReportSeq::try_from_u64(expected_raw), JobReportSeq::try_from_u64(received_raw))
             {
                 let expected_disp = match received_raw.cmp(&expected_raw) {
                     core::cmp::Ordering::Equal => ReportSeqDisposition::InOrder,

@@ -800,8 +800,8 @@ mod job_report_seq {
         assert_eq!(JobReportSeq::INITIAL.next().map(JobReportSeq::as_u64), Some(2));
         assert_eq!(JobReportSeq::MAX.as_u64(), 9_223_372_036_854_775_807);
         assert_eq!(JobReportSeq::MAX.next(), None);
-        assert!(JobReportSeq::try_new(0).is_err());
-        assert!(JobReportSeq::try_new(9_223_372_036_854_775_808).is_err());
+        assert!(JobReportSeq::try_from_u64(0).is_none());
+        assert!(JobReportSeq::try_from_u64(9_223_372_036_854_775_808).is_none());
         assert_eq!(JobReportSeq::from_str("1"), Ok(JobReportSeq::INITIAL));
         assert_eq!(JobReportSeq::from_str("9223372036854775807"), Ok(JobReportSeq::MAX));
         assert!(JobReportSeq::from_str("0").is_err());

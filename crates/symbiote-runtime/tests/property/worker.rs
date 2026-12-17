@@ -25,8 +25,8 @@ mod expansion_proposal {
                 if let Ok(pid) = id {
                     let mut expected_max = None;
                     for raw_ver in versions {
-                        if let (Ok(ver), Some(cap)) = (
-                            PatternVersion::try_new(raw_ver),
+                        if let (Some(ver), Some(cap)) = (
+                            PatternVersion::try_from_u16(raw_ver),
                             CapabilityId::try_from_u16(raw_ver),
                         ) && let Ok(wf) = sequence(vec![cap])
                         {
@@ -63,8 +63,8 @@ mod expansion_proposal {
                 if let Ok(pid) = PatternId::try_new("prop/resolve_with_pattern".to_owned()) {
                     let mut registered = Vec::new();
                     for raw_ver in versions {
-                        if let (Ok(ver), Some(cap)) = (
-                            PatternVersion::try_new(raw_ver),
+                        if let (Some(ver), Some(cap)) = (
+                            PatternVersion::try_from_u16(raw_ver),
                             CapabilityId::try_from_u16(raw_ver),
                         ) && let Ok(wf) = sequence(vec![cap])
                         {
@@ -260,7 +260,7 @@ mod worker_port {
                     return Err(TestCaseError::fail("valid job"));
                 };
                 let cursor = raw_seq
-                    .and_then(|s| JobReportSeq::try_new(s).ok())
+                    .and_then(JobReportSeq::try_from_u64)
                     .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
                 let mut worker = PropMinimalWorker::default();
                 worker.restore_job_report_cursor(job, cursor);
@@ -503,7 +503,7 @@ mod per_job_report_orderer {
                 let mut orderer = PerJobReportOrderer::<u8>::new();
                 orderer.register_job(job);
                 for seq_raw in perm {
-                    if let Ok(seq) = JobReportSeq::try_new(seq_raw) {
+                    if let Some(seq) = JobReportSeq::try_from_u64(seq_raw) {
                         let report = WorkerReport::LateNotification {
                             job,
                             detail: seq_raw.to_string(),
@@ -564,16 +564,16 @@ mod per_job_report_orderer {
                 poll_first in any::<bool>(),
                 exhaust_max in any::<bool>(),
             ) {
-                if let (Some(job_a), Some(job_b), Ok(target)) = (
+                if let (Some(job_a), Some(job_b), Some(target)) = (
                     JobId::try_from_u64(raw_a),
                     JobId::try_from_u64(raw_b),
-                    JobReportSeq::try_new(restore_at),
+                    JobReportSeq::try_from_u64(restore_at),
                 ) {
                     let mut orderer = PerJobReportOrderer::<u8>::new();
                     orderer.register_job(job_a);
                     orderer.register_job(job_b);
                     for s in 1..=ready_count {
-                        if let Ok(seq) = JobReportSeq::try_new(s) {
+                        if let Some(seq) = JobReportSeq::try_from_u64(s) {
                             prop_assert_eq!(
                                 orderer.enqueue(SequencedWorkerReport {
                                     seq,
@@ -594,7 +594,7 @@ mod per_job_report_orderer {
                         Ok(())
                     );
                     // Also add a future buffered report at ready_count + 2.
-                    if let Ok(future_seq) = JobReportSeq::try_new(ready_count + 2) {
+                    if let Some(future_seq) = JobReportSeq::try_from_u64(ready_count + 2) {
                         prop_assert_eq!(
                             orderer.enqueue(SequencedWorkerReport {
                                 seq: future_seq,
@@ -613,7 +613,7 @@ mod per_job_report_orderer {
                     if restore_at > 1 {
                         prop_assert_eq!(
                             orderer.last_acknowledged_seq(job_a),
-                            JobReportSeq::try_new(restore_at - 1).ok()
+                            JobReportSeq::try_from_u64(restore_at - 1)
                         );
                     }
                     let mut seen_a = Vec::new();
@@ -665,7 +665,7 @@ mod per_job_report_orderer {
                 seq_raw in 1u64..=8,
                 poll_first in any::<bool>(),
             ) {
-                let (Some(job), Ok(seq)) = (JobId::try_from_u64(raw_job), JobReportSeq::try_new(seq_raw))
+                let (Some(job), Some(seq)) = (JobId::try_from_u64(raw_job), JobReportSeq::try_from_u64(seq_raw))
                 else {
                     return Err(TestCaseError::fail("valid job/seq"));
                 };
@@ -755,7 +755,7 @@ mod per_job_report_orderer {
                     prop_assert_eq!(orderer.last_acknowledged_seq(job), None);
                     orderer.register_job(job);
                     for s in 1..=count {
-                        if let Ok(seq) = JobReportSeq::try_new(s) {
+                        if let Some(seq) = JobReportSeq::try_from_u64(s) {
                             prop_assert_eq!(
                                 orderer.enqueue(SequencedWorkerReport {
                                     seq,
@@ -782,8 +782,8 @@ mod per_job_report_orderer {
                 raw_job in 1u64..=10_000,
                 cursor_raw in 1u64..=100,
             ) {
-                if let (Some(job), Ok(cursor)) =
-                    (JobId::try_from_u64(raw_job), JobReportSeq::try_new(cursor_raw))
+                if let (Some(job), Some(cursor)) =
+                    (JobId::try_from_u64(raw_job), JobReportSeq::try_from_u64(cursor_raw))
                 {
                     let mut orderer = PerJobReportOrderer::<u8>::new();
                     prop_assert_eq!(orderer.next_expected_seq(job), None);
@@ -808,7 +808,7 @@ mod per_job_report_orderer {
                     prop_assert_eq!(orderer.buffered_out_of_order_len(job), 0);
                     orderer.register_job(job);
                     for s in &seqs {
-                        if let Ok(seq) = JobReportSeq::try_new(*s) {
+                        if let Some(seq) = JobReportSeq::try_from_u64(*s) {
                             prop_assert_eq!(
                                 orderer.enqueue(SequencedWorkerReport {
                                     seq,
@@ -859,8 +859,8 @@ mod per_job_report_orderer {
                 raw_job in 1u64..=10_000,
                 seq_raw in 1u64..=64,
             ) {
-                if let (Some(job), Ok(seq)) =
-                    (JobId::try_from_u64(raw_job), JobReportSeq::try_new(seq_raw))
+                if let (Some(job), Some(seq)) =
+                    (JobId::try_from_u64(raw_job), JobReportSeq::try_from_u64(seq_raw))
                 {
                     let mut orderer = PerJobReportOrderer::<u8>::new();
                     orderer.restore_job(job, seq);
@@ -1038,7 +1038,7 @@ mod ordered_worker_port {
                     );
                     prop_assert_eq!(port.dispatch(make_dispatch(dispatched)), Ok(()));
                     for seq_raw in perm {
-                        if let Ok(seq) = JobReportSeq::try_new(seq_raw) {
+                        if let Some(seq) = JobReportSeq::try_from_u64(seq_raw) {
                             prop_assert_eq!(
                                 port.enqueue_sequenced_report(SequencedWorkerReport {
                                     seq,
@@ -1078,10 +1078,10 @@ mod ordered_worker_port {
                 second_next in 1u64..=8,
                 poll_before_restore in any::<bool>(),
             ) {
-                if let (Some(job), Ok(s1), Ok(s2)) = (
+                if let (Some(job), Some(s1), Some(s2)) = (
                     JobId::try_from_u64(raw_job),
-                    JobReportSeq::try_new(first_next),
-                    JobReportSeq::try_new(second_next),
+                    JobReportSeq::try_from_u64(first_next),
+                    JobReportSeq::try_from_u64(second_next),
                 ) {
                     let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
                     prop_assert_eq!(port.dispatch(make_dispatch(job)), Ok(()));
@@ -1100,13 +1100,13 @@ mod ordered_worker_port {
                     prop_assert_eq!(port.unacknowledged_report(), None);
                     prop_assert_eq!(port.poll_durable_report(), None);
                     let effective_raw = first_next.max(second_next);
-                    if let Ok(effective) = JobReportSeq::try_new(effective_raw) {
+                    if let Some(effective) = JobReportSeq::try_from_u64(effective_raw) {
                         prop_assert_eq!(
                             port.orderer().next_expected_seq(job),
                             Some(effective)
                         );
                         if effective_raw > 1
-                            && let Ok(stale) = JobReportSeq::try_new(effective_raw - 1)
+                            && let Some(stale) = JobReportSeq::try_from_u64(effective_raw - 1)
                         {
                             prop_assert_eq!(
                                 port.enqueue_sequenced_report(SequencedWorkerReport {
@@ -1151,7 +1151,7 @@ mod ordered_worker_port {
                     return Err(TestCaseError::fail("valid job"));
                 };
                 let cursor = raw_seq
-                    .and_then(|s| JobReportSeq::try_new(s).ok())
+                    .and_then(JobReportSeq::try_from_u64)
                     .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
                 let mut port = OrderedWorkerPort::<_, u8>::new(PropInnerWorker::default());
                 port.restore_job_cursor(job, cursor);
@@ -1242,8 +1242,8 @@ mod ordered_worker_port {
                     seq_raw in 1u64..=8,
                     inner_dirty in any::<bool>(),
                 ) {
-                    if let (Some(job), Ok(seq)) =
-                        (JobId::try_from_u64(raw_job), JobReportSeq::try_new(seq_raw))
+                    if let (Some(job), Some(seq)) =
+                        (JobId::try_from_u64(raw_job), JobReportSeq::try_from_u64(seq_raw))
                     {
                         let mut port = OrderedWorkerPort::new(PropInnerWorker {
                             retaining: inner_dirty,
@@ -1467,7 +1467,7 @@ mod ordered_worker_port {
                         return Err(TestCaseError::fail("valid job"));
                     };
                     let cursor = seq_raw
-                        .and_then(|s| JobReportSeq::try_new(s).ok())
+                        .and_then(JobReportSeq::try_from_u64)
                         .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
                     let mut port = OrderedWorkerPort::new(PropInnerWorker::default());
                     port.restore_job_report_cursor(job, cursor);
@@ -1488,8 +1488,8 @@ mod ordered_worker_port {
                     raw_job in 1u64..=1_000,
                     seq_raw in 1u64..=32,
                 ) {
-                    let (Some(job), Ok(seq)) =
-                        (JobId::try_from_u64(raw_job), JobReportSeq::try_new(seq_raw))
+                    let (Some(job), Some(seq)) =
+                        (JobId::try_from_u64(raw_job), JobReportSeq::try_from_u64(seq_raw))
                     else {
                         return Err(TestCaseError::fail("valid job/seq"));
                     };

@@ -673,8 +673,8 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
             let pattern_version = match version {
                 None => None,
                 Some(raw_ver) => Some(
-                    PatternVersion::try_new(raw_ver)
-                        .map_err(|_| ParseError::InvalidPatternVersion(raw_ver))?,
+                    PatternVersion::try_from_u16(raw_ver)
+                        .ok_or(ParseError::InvalidPatternVersion(raw_ver))?,
                 ),
             };
             Some(ExpansionProposal::PatternRef { id: pattern_id, version: pattern_version })

@@ -1,5 +1,6 @@
 use alloc::borrow::ToOwned;
 use alloc::string::ToString;
+use core::num::NonZeroU16;
 use core::str::FromStr;
 
 use super::{ModelName, PatternId, PatternVersion};
@@ -83,13 +84,16 @@ mod pattern_version {
     fn accepts_bounds_and_rejects_zero() {
         let min = PatternVersion::const_new::<1>();
         let max = PatternVersion::const_new::<65535>();
-        assert_eq!(*min.as_inner(), 1);
-        assert_eq!(max.into_inner(), 65535);
-        assert_eq!(PatternVersion::try_new(1), Ok(min));
-        assert_eq!(PatternVersion::try_new(65535), Ok(max));
-        assert_eq!(PatternVersion::try_from(1u16), Ok(min));
-        assert_eq!(PatternVersion::from_str("42").ok(), PatternVersion::try_new(42).ok());
-        assert!(PatternVersion::try_new(0).is_err());
+        assert_eq!(min.as_u16(), 1);
+        assert_eq!(min.as_inner().get(), 1);
+        assert_eq!(max.into_inner().get(), 65535);
+        assert_eq!(PatternVersion::try_from_u16(1), Some(min));
+        assert_eq!(PatternVersion::try_from_u16(65535), Some(max));
+        assert_eq!(PatternVersion::try_from_u16(0), None);
+        assert_eq!(PatternVersion::try_new(NonZeroU16::MIN), Ok(min));
+        assert_eq!(PatternVersion::try_new(NonZeroU16::MAX), Ok(max));
+        assert_eq!(PatternVersion::try_from(NonZeroU16::MIN), Ok(min));
+        assert_eq!(PatternVersion::from_str("42").ok(), PatternVersion::try_from_u16(42));
         assert!(PatternVersion::from_str("0").is_err());
         assert!(PatternVersion::from_str("bad").is_err());
         assert!(min < max);

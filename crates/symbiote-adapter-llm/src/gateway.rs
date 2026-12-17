@@ -878,6 +878,15 @@ pub fn build_responses_request(
     }
 }
 
+fn parse_token_count(raw: u64, field: &str) -> Result<TokenCount, GatewayError> {
+    TokenCount::try_from_u64(raw).ok_or_else(|| {
+        GatewayError::InvalidUsage(format!(
+            "{field} `{raw}` exceeds maximum token count {}",
+            crate::accounting::MAX_TOKEN_COUNT
+        ))
+    })
+}
+
 /// Validate and map `response.usage` into a bounded domain [`TokenUsage`].
 ///
 /// # Errors
@@ -890,17 +899,16 @@ pub fn extract_token_usage(
     let Some(raw) = response.usage else {
         return Ok(None);
     };
-    let input = TokenCount::try_new(raw.input_tokens)
-        .map_err(|err| GatewayError::InvalidUsage(err.to_string()))?;
-    let cached =
-        TokenCount::try_new(raw.input_tokens_details.map_or(0, |details| details.cached_tokens))
-            .map_err(|err| GatewayError::InvalidUsage(err.to_string()))?;
-    let output = TokenCount::try_new(raw.output_tokens)
-        .map_err(|err| GatewayError::InvalidUsage(err.to_string()))?;
-    let reasoning = TokenCount::try_new(
+    let input = parse_token_count(raw.input_tokens, "input_tokens")?;
+    let cached = parse_token_count(
+        raw.input_tokens_details.map_or(0, |details| details.cached_tokens),
+        "cached_tokens",
+    )?;
+    let output = parse_token_count(raw.output_tokens, "output_tokens")?;
+    let reasoning = parse_token_count(
         raw.output_tokens_details.map_or(0, |details| details.reasoning_tokens),
-    )
-    .map_err(|err| GatewayError::InvalidUsage(err.to_string()))?;
+        "reasoning_tokens",
+    )?;
     TokenUsage::try_new(input, cached, output, reasoning)
         .map(Some)
         .map_err(|err| GatewayError::InvalidUsage(err.to_string()))

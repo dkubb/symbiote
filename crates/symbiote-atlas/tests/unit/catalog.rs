@@ -10,7 +10,7 @@ use crate::pattern::Pattern;
 
 fn make_pattern(raw_id: &str, raw_version: u16, action: &str) -> Option<Pattern<String>> {
     let id = PatternId::try_new(raw_id.to_owned()).ok();
-    let version = PatternVersion::try_new(raw_version).ok();
+    let version = PatternVersion::try_from_u16(raw_version);
     let wf = sequence(vec![action.to_owned()]).ok();
     id.zip(version).zip(wf).map(|((pid, ver), workflow)| Pattern::new(pid, ver, workflow))
 }

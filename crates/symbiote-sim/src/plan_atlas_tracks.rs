@@ -655,8 +655,7 @@ fn verify_atlas_combinators_and_catalog(
         let _ = PatternId::try_new(format!("pat/track-{p_idx}")).map(|pid| {
             for ver_num in 1u16..=3u16 {
                 let step_cap = 100 + u32::try_from(rng.next_usize_below(50)).unwrap_or(0);
-                let _ = PatternVersion::try_new(ver_num)
-                    .ok()
+                let _ = PatternVersion::try_from_u16(ver_num)
                     .zip(sequence(vec![step_cap]).ok())
                     .map(|(ver, wf)| {
                         let reg1 =
@@ -674,7 +673,7 @@ fn verify_atlas_combinators_and_catalog(
                 "atlas_latest_ver",
             );
             for ver_num in 1u16..=3u16 {
-                let exact_ok = PatternVersion::try_new(ver_num).is_ok_and(|ver| {
+                let exact_ok = PatternVersion::try_from_u16(ver_num).is_some_and(|ver| {
                     catalog.get(&pid, ver).map(Pattern::workflow) == model.get(&(pid.clone(), ver))
                 });
                 record_check(failure, exact_ok, "atlas_pat_exact_match");

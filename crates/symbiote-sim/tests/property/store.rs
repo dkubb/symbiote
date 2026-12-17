@@ -236,8 +236,7 @@ mod faulty_event_log_store {
                     seq_raw in prop::option::of(1u64..=32),
                 ) {
                     let cursor = match seq_raw {
-                        Some(raw) => symbiote_runtime::JobReportSeq::try_new(raw)
-                            .ok()
+                        Some(raw) => symbiote_runtime::JobReportSeq::try_from_u64(raw)
                             .map(symbiote_runtime::JobReportCursor::Next),
                         None => Some(symbiote_runtime::JobReportCursor::Exhausted),
                     };
@@ -274,8 +273,7 @@ mod faulty_event_log_store {
                     seq_raw in prop::option::of(1u64..=32),
                 ) {
                     let cursor = match seq_raw {
-                        Some(raw) => symbiote_runtime::JobReportSeq::try_new(raw)
-                            .ok()
+                        Some(raw) => symbiote_runtime::JobReportSeq::try_from_u64(raw)
                             .map(symbiote_runtime::JobReportCursor::Next),
                         None => Some(symbiote_runtime::JobReportCursor::Exhausted),
                     };
@@ -313,8 +311,7 @@ mod faulty_event_log_store {
                         let mut max_cursor = None::<symbiote_runtime::JobReportCursor>;
                         for seq_raw in seqs {
                             let cursor = match seq_raw {
-                                Some(raw) => symbiote_runtime::JobReportSeq::try_new(raw)
-                                    .ok()
+                                Some(raw) => symbiote_runtime::JobReportSeq::try_from_u64(raw)
                                     .map(symbiote_runtime::JobReportCursor::Next),
                                 None => Some(symbiote_runtime::JobReportCursor::Exhausted),
                             };
