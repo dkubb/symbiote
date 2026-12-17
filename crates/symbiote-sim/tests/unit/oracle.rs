@@ -459,6 +459,227 @@ mod check_ranked_prefix {
         });
         assert_eq!(checked, Some(()));
     }
+
+    fn build_unequal_depth_workflow() -> Option<symbiote_petri::WorkflowNet<CapabilityId, GuardTag>>
+    {
+        use symbiote_petri::{InputPort, PetriNet, PlaceId, Transition, WorkflowNet};
+
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let p3 = PlaceId::const_new::<3>();
+        let p4 = PlaceId::const_new::<4>();
+        let p5 = PlaceId::const_new::<5>();
+        let net = PetriNet::try_new(
+            vec![p1, p2, p3, p4, p5],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?,
+                // Branch A: two sequential steps (p2 -> p4 -> p5) so second step has deeper causal_depth.
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::dependency(p2, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )
+                .ok()?,
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::dependency(p4, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<10>(),
+                )
+                .ok()?,
+                // Branch B: single step (p3 -> p5) with identical capability (10) and shallower causal_depth.
+                Transition::try_atomic(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p3, None)],
+                    vec![p5],
+                    CapabilityId::const_new::<10>(),
+                )
+                .ok()?,
+            ],
+        )
+        .ok()?;
+        WorkflowNet::try_new(net, p1, p5, Vec::new()).ok()
+    }
+
+    fn build_unequal_causal_depth_state() -> Option<ExecutionState> {
+        let wf = build_unequal_depth_workflow()?;
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        // Job 1 splits into p2 and p3; Job 10 advances p2 -> p4; then:
+        // - Job 2 (smaller JobId) sits at deeper causal_depth on p4 (transition 3)
+        // - Job 99 (larger JobId) sits at shallower causal_depth on p3 (transition 4)
+        apply_seq(vec![
+            (
+                1,
+                1,
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                    run_salt: None,
+                },
+            ),
+            (
+                1,
+                2,
+                create_cmd(
+                    ROOT_SCOPE_ID,
+                    JobId::const_new::<1>(),
+                    TransitionId::const_new::<1>(),
+                    vec![0],
+                ),
+            ),
+            (1, 3, submit_cmd(JobId::const_new::<1>())),
+            (2, 1, Command::MarkRunning { job: JobId::const_new::<1>() }),
+            (2, 2, succeed_cmd(JobId::const_new::<1>(), ctx, tag, None)),
+            (
+                1,
+                4,
+                create_cmd(
+                    ROOT_SCOPE_ID,
+                    JobId::const_new::<10>(),
+                    TransitionId::const_new::<2>(),
+                    vec![0],
+                ),
+            ),
+            (1, 5, submit_cmd(JobId::const_new::<10>())),
+            (2, 3, Command::MarkRunning { job: JobId::const_new::<10>() }),
+            (2, 4, succeed_cmd(JobId::const_new::<10>(), ctx, tag, None)),
+            (
+                1,
+                6,
+                create_cmd(
+                    ROOT_SCOPE_ID,
+                    JobId::const_new::<2>(),
+                    TransitionId::const_new::<3>(),
+                    vec![0],
+                ),
+            ),
+            (
+                1,
+                7,
+                create_cmd(
+                    ROOT_SCOPE_ID,
+                    JobId::const_new::<99>(),
+                    TransitionId::const_new::<4>(),
+                    vec![0],
+                ),
+            ),
+        ])
+    }
+
+    #[test]
+    fn negative_controls_reject_causal_depth_job_id_capacity_duplicate_and_unknown_defects() {
+        // 1. Causal-depth tie-break: same rank (both CausalFifo and CapabilityPriority)
+        //    with opposing JobIds (Job 99 shallower < Job 2 deeper).
+        let depth_checked = build_unequal_causal_depth_state().map(|state| {
+            let j_deep = JobId::const_new::<2>();
+            let j_shallow = JobId::const_new::<99>();
+            let created = state.view().created_jobs();
+            let deep_depth = created.iter().find(|c| c.job_id == j_deep).map(|c| c.causal_depth);
+            let shallow_depth =
+                created.iter().find(|c| c.job_id == j_shallow).map(|c| c.causal_depth);
+            assert!(shallow_depth < deep_depth);
+
+            for (fifo_ok, cap_ok) in [(true, false), (false, true)] {
+                if fifo_ok {
+                    let policy = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
+                    assert_eq!(check_ranked_prefix(&state.view(), &policy, &[]), Ok(()));
+                    assert_eq!(check_ranked_prefix(&state.view(), &policy, &[j_shallow]), Ok(()));
+                    assert_eq!(
+                        check_ranked_prefix(&state.view(), &policy, &[j_shallow, j_deep]),
+                        Ok(())
+                    );
+                    // Injecting JobId-first order instead of causal_depth-first MUST fail.
+                    assert_eq!(
+                        check_ranked_prefix(&state.view(), &policy, &[j_deep]),
+                        Err(OracleError::RankedPrefixViolation { submitted: vec![j_deep] })
+                    );
+                    assert_eq!(
+                        check_ranked_prefix(&state.view(), &policy, &[j_deep, j_shallow]),
+                        Err(OracleError::RankedPrefixViolation {
+                            submitted: vec![j_deep, j_shallow],
+                        })
+                    );
+                }
+                if cap_ok {
+                    let policy =
+                        SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
+                    assert_eq!(
+                        check_ranked_prefix(&state.view(), &policy, &[j_shallow, j_deep]),
+                        Ok(())
+                    );
+                    assert_eq!(
+                        check_ranked_prefix(&state.view(), &policy, &[j_deep, j_shallow]),
+                        Err(OracleError::RankedPrefixViolation {
+                            submitted: vec![j_deep, j_shallow],
+                        })
+                    );
+                }
+            }
+        });
+        assert_eq!(depth_checked, Some(()));
+
+        // 2. JobId tie-break, duplicate, unknown, over-length, and admitted-capacity saturation.
+        let tie_checked = two_created_jobs_state().map(|mut state| {
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let j_unknown = JobId::const_new::<777>();
+            let fifo4 = SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker);
+
+            // Equal rank & equal causal_depth: swapping Job 3 ahead of Job 2 MUST fail.
+            assert_eq!(
+                check_ranked_prefix(&state.view(), &fifo4, &[j3]),
+                Err(OracleError::RankedPrefixViolation { submitted: vec![j3] })
+            );
+            assert_eq!(
+                check_ranked_prefix(&state.view(), &fifo4, &[j3, j2]),
+                Err(OracleError::RankedPrefixViolation { submitted: vec![j3, j2] })
+            );
+            // Duplicate top JobId MUST fail.
+            assert_eq!(
+                check_ranked_prefix(&state.view(), &fifo4, &[j2, j2]),
+                Err(OracleError::RankedPrefixViolation { submitted: vec![j2, j2] })
+            );
+            // Unknown JobId and over-length batch MUST fail even within capacity.
+            assert_eq!(
+                check_ranked_prefix(&state.view(), &fifo4, &[j_unknown]),
+                Err(OracleError::RankedPrefixViolation { submitted: vec![j_unknown] })
+            );
+            assert_eq!(
+                check_ranked_prefix(&state.view(), &fifo4, &[j2, j3, j_unknown]),
+                Err(OracleError::RankedPrefixViolation { submitted: vec![j2, j3, j_unknown] })
+            );
+
+            // With 1 admitted job (j2 submitted), remaining capacity for Capacity(1) is 0
+            // and for Capacity(2) is 1.
+            if let Ok(eid) = EventId::try_new(1, 8) {
+                assert!(state.apply(Proposal::new(eid, submit_cmd(j2))).is_ok());
+                let fifo1 = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+                let fifo2 = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
+                assert_eq!(check_ranked_prefix(&state.view(), &fifo1, &[]), Ok(()));
+                assert_eq!(
+                    check_ranked_prefix(&state.view(), &fifo1, &[j3]),
+                    Err(OracleError::RankedPrefixViolation { submitted: vec![j3] })
+                );
+                assert_eq!(check_ranked_prefix(&state.view(), &fifo2, &[j3]), Ok(()));
+                // Non-Created (already Submitted) job j2 MUST fail.
+                assert_eq!(
+                    check_ranked_prefix(&state.view(), &fifo2, &[j2]),
+                    Err(OracleError::RankedPrefixViolation { submitted: vec![j2] })
+                );
+            }
+        });
+        assert_eq!(tie_checked, Some(()));
+    }
 }
 
 mod check_store_parity {

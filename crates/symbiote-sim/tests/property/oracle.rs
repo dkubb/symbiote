@@ -911,6 +911,23 @@ mod check_ranked_prefix {
                             check_ranked_prefix(&state.view(), &policy, &batch),
                             Ok(())
                         );
+                        if batch.len() >= 2 {
+                            let mut reversed = batch.to_vec();
+                            reversed.reverse();
+                            prop_assert!(
+                                check_ranked_prefix(&state.view(), &policy, &reversed).is_err()
+                            );
+                        }
+                        if cap_raw < 3 {
+                            let over_cap = vec![
+                                JobId::const_new::<3>(),
+                                JobId::const_new::<4>(),
+                                JobId::const_new::<2>(),
+                            ];
+                            prop_assert!(
+                                check_ranked_prefix(&state.view(), &policy, &over_cap).is_err()
+                            );
+                        }
                     }
                 } else {
                     let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
@@ -921,6 +938,23 @@ mod check_ranked_prefix {
                             check_ranked_prefix(&state.view(), &policy, &batch),
                             Ok(())
                         );
+                        if batch.len() >= 2 {
+                            let mut reversed = batch.to_vec();
+                            reversed.reverse();
+                            prop_assert!(
+                                check_ranked_prefix(&state.view(), &policy, &reversed).is_err()
+                            );
+                        }
+                        if cap_raw < 3 {
+                            let over_cap = vec![
+                                JobId::const_new::<2>(),
+                                JobId::const_new::<3>(),
+                                JobId::const_new::<4>(),
+                            ];
+                            prop_assert!(
+                                check_ranked_prefix(&state.view(), &policy, &over_cap).is_err()
+                            );
+                        }
                     }
                 }
             }

@@ -5,7 +5,7 @@ use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
-use symbiote_event_log::{Accepted, CausalRecord, EventId};
+use symbiote_event_log::{Accepted, CausalDepth, CausalRecord, EventId};
 use symbiote_kernel::{
     ArtifactDigest, CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId,
     JobRecord, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, RevisionId,
@@ -16,7 +16,7 @@ use symbiote_runtime::{
     ArtifactLookup, ArtifactStore, EventLogSnapshot, EventLogStore, ProducerDescriptor,
     ProducerDescriptorLookup, StoreError,
 };
-use symbiote_scheduler::{Capacity, Ranker, SchedulerPolicy, verify_ranked_prefix};
+use symbiote_scheduler::{Capacity, Ranker, SchedulerPolicy};
 
 use crate::rng::{SimRng, SimSeed};
 
@@ -46,7 +46,7 @@ pub enum OracleError {
         /// Description of the differing store-parity surface (`accepted`, `rejected`, or `rejected_duplicates`).
         detail: &'static str,
     },
-    /// Submitted `JobId` batch violated [`symbiote_scheduler::verify_ranked_prefix`].
+    /// Submitted `JobId` batch violated the independent ranked-prefix admission contract.
     RankedPrefixViolation {
         /// Submitted `JobId` batch that failed ranked-prefix verification.
         submitted: Vec<JobId>,
@@ -295,8 +295,9 @@ impl InvariantOracle {
         check_store_parity(view, store)
     }
 
-    /// Verify that `submitted_batch` obeys [`symbiote_scheduler::verify_ranked_prefix`]
-    /// against `pre_view` and `policy`.
+    /// Verify that `submitted_batch` obeys the ranked-prefix admission contract
+    /// against `pre_view` and `policy` using an independent reference ordering
+    /// over `(ranker.rank(job), job.causal_depth, job.job_id)` tuples.
     ///
     /// # Errors
     ///
@@ -311,7 +312,7 @@ impl InvariantOracle {
     }
 
     /// Verify that when the latest accepted event in `view` is [`Fact::JobSubmitted`],
-    /// the submitted `JobId` obeyed [`symbiote_scheduler::verify_ranked_prefix`]
+    /// the submitted `JobId` obeyed the independent ranked-prefix admission contract
     /// against the immediately preceding event-log state and `policy`.
     ///
     /// # Errors
@@ -610,8 +611,9 @@ pub fn check_store_parity(
     Ok(())
 }
 
-/// Verify that `submitted_batch` obeys [`symbiote_scheduler::verify_ranked_prefix`]
-/// against `pre_view` and `policy`.
+/// Verify that `submitted_batch` obeys the ranked-prefix admission contract
+/// against `pre_view` and `policy` using an independent reference ordering over
+/// explicit `(ranker.rank(job), job.causal_depth, job.job_id)` tuples.
 ///
 /// # Errors
 ///
@@ -622,7 +624,23 @@ pub fn check_ranked_prefix<R: Ranker>(
     policy: &SchedulerPolicy<R>,
     submitted_batch: &[JobId],
 ) -> Result<(), OracleError> {
-    if verify_ranked_prefix(pre_view, policy, submitted_batch) {
+    let remaining_capacity =
+        policy.capacity().as_usize().saturating_sub(pre_view.admission_count());
+    if submitted_batch.len() > remaining_capacity {
+        return Err(OracleError::RankedPrefixViolation { submitted: submitted_batch.to_vec() });
+    }
+    let mut expected: Vec<(R::Key, CausalDepth, JobId)> = pre_view
+        .created_jobs()
+        .iter()
+        .map(|job| (policy.ranker().rank(job), job.causal_depth, job.job_id))
+        .collect();
+    expected.sort();
+    if expected
+        .iter()
+        .take(submitted_batch.len())
+        .map(|&(_, _, job_id)| job_id)
+        .eq(submitted_batch.iter().copied())
+    {
         Ok(())
     } else {
         Err(OracleError::RankedPrefixViolation { submitted: submitted_batch.to_vec() })
@@ -637,7 +655,7 @@ pub fn check_ranked_prefix<R: Ranker>(
 ///
 /// Returns [`OracleError::ReplayFailed`] if replaying the prefix before the last
 /// accepted event fails, or [`OracleError::RankedPrefixViolation`] if the submitted
-/// `JobId` violated [`symbiote_scheduler::verify_ranked_prefix`].
+/// `JobId` violated the independent ranked-prefix admission contract.
 pub fn check_last_submission_ranked_prefix<R: Ranker>(
     view: &ExecutionView<'_>,
     policy: &SchedulerPolicy<R>,
