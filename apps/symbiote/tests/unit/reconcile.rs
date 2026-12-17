@@ -467,7 +467,7 @@ mod reconcile_session_jobs {
                     evidence: ev.clone(),
                     format: OutputFormat::Json,
                 },
-                current_len + 1,
+                symbiote_event_log::EventCapacity::try_from_usize(current_len + 1)?,
             );
             assert!(matches!(
                 single_res,
@@ -483,7 +483,7 @@ mod reconcile_session_jobs {
                     evidence: ev.clone(),
                     format: OutputFormat::Json,
                 },
-                current_len + 3,
+                symbiote_event_log::EventCapacity::try_from_usize(current_len + 3)?,
             );
             assert!(matches!(
                 all_res,
@@ -499,7 +499,7 @@ mod reconcile_session_jobs {
                     evidence: ev,
                     format: OutputFormat::Json,
                 },
-                current_len + 4,
+                symbiote_event_log::EventCapacity::try_from_usize(current_len + 4)?,
             )
             .ok()?;
             assert_eq!(exact.reconciled_jobs.len(), 2);
@@ -562,7 +562,7 @@ mod reconcile_session_jobs {
                     evidence: ev.clone(),
                     format: OutputFormat::Json,
                 },
-                current_len + 2,
+                symbiote_event_log::EventCapacity::try_from_usize(current_len + 2)?,
             );
             assert!(matches!(
                 tight,
@@ -1134,7 +1134,7 @@ mod reconcile_session_jobs {
                     &empty_opts,
                     &EventLogSnapshot::default(),
                     &ContextStore::new(),
-                    16,
+                    symbiote_event_log::EventCapacity::const_new::<16>(),
                 ),
                 Err(AppError::InvalidConfig { field: "state_dir", .. })
             ));
@@ -1408,6 +1408,8 @@ mod reconcile_rationale_provenance {
             let (state, session_id) =
                 super::super::validate_reconcile_event_snapshot(&opts, &snap).ok()?;
             let empty_ctxs = symbiote_context::ContextStore::<String>::new();
+            let cap1024 = symbiote_event_log::EventCapacity::const_new::<1024>();
+            let cap1 = symbiote_event_log::EventCapacity::const_new::<1>();
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
                     &opts,
@@ -1415,7 +1417,7 @@ mod reconcile_rationale_provenance {
                     session_id,
                     &snap,
                     &empty_ctxs,
-                    1024,
+                    cap1024,
                 )
                 .is_err()
             );
@@ -1425,7 +1427,7 @@ mod reconcile_rationale_provenance {
             fs::write(&bindings_path, b"not-json").ok()?;
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
-                    &opts, &state, session_id, &snap, &ctxs, 1024,
+                    &opts, &state, session_id, &snap, &ctxs, cap1024,
                 )
                 .is_err()
             );
@@ -1436,7 +1438,7 @@ mod reconcile_rationale_provenance {
             fs::write(&prov_path, b"bad-prov\n").ok()?;
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
-                    &opts, &state, session_id, &snap, &ctxs, 1024,
+                    &opts, &state, session_id, &snap, &ctxs, cap1024,
                 )
                 .is_err()
             );
@@ -1454,13 +1456,13 @@ mod reconcile_rationale_provenance {
                     session_id,
                     &snap,
                     &ctxs,
-                    1024,
+                    cap1024,
                 )
                 .is_err()
             );
             assert!(
                 super::super::validate_reconcile_contexts_and_targets(
-                    &opts, &state, session_id, &snap, &ctxs, 1,
+                    &opts, &state, session_id, &snap, &ctxs, cap1,
                 )
                 .is_err()
             );

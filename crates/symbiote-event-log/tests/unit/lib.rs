@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::num::{NonZeroU16, NonZeroU64};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 use proptest::prelude::*;
 
-use super::{CausalDepth, LocalSeq, ProducerId};
+use super::{CausalDepth, EventCapacity, LocalSeq, ProducerId};
 
 #[test]
 fn producer_id_accepts_bounds_and_rejects_zero() {
@@ -96,6 +96,67 @@ fn local_seq_enforces_bounds_and_increments() {
 
     assert_eq!(CausalDepth::ZERO.as_u16(), 0);
     assert_eq!(CausalDepth::MAX.as_u16(), u16::MAX);
+}
+
+#[test]
+fn event_capacity_enforces_positive_bounds_and_two_x_watermark() {
+    assert_eq!(EventCapacity::MIN.as_u32(), 1);
+    assert_eq!(EventCapacity::MIN.as_usize(), 1);
+    assert_eq!(EventCapacity::EXPECTED_WORST_CASE.as_u32(), 32_768);
+    assert_eq!(EventCapacity::EXPECTED_WORST_CASE.as_usize(), 32_768);
+    assert_eq!(EventCapacity::MAX.as_u32(), 65_536);
+    assert_eq!(EventCapacity::MAX.as_usize(), 65_536);
+
+    assert_eq!(EventCapacity::try_from_u32(0), None);
+    assert_eq!(EventCapacity::try_from_u32(1), Some(EventCapacity::MIN));
+    assert_eq!(EventCapacity::try_from_u32(32_768), Some(EventCapacity::EXPECTED_WORST_CASE));
+    assert_eq!(EventCapacity::try_from_u32(65_536), Some(EventCapacity::MAX));
+    assert_eq!(EventCapacity::try_from_u32(65_537), None);
+
+    assert_eq!(EventCapacity::try_from_usize(0), None);
+    assert_eq!(EventCapacity::try_from_usize(1), Some(EventCapacity::MIN));
+    assert_eq!(EventCapacity::try_from_usize(65_536), Some(EventCapacity::MAX));
+    assert_eq!(EventCapacity::try_from_usize(65_537), None);
+    assert_eq!(EventCapacity::try_from_usize(usize::MAX), None);
+
+    assert_eq!(NonZeroU32::new(1).map(EventCapacity::try_new), Some(Ok(EventCapacity::MIN)));
+    assert_eq!(NonZeroU32::new(65_536).map(EventCapacity::try_new), Some(Ok(EventCapacity::MAX)));
+    assert!(NonZeroU32::new(65_537).is_some_and(|nz| EventCapacity::try_new(nz).is_err()));
+    assert_eq!("1".parse::<EventCapacity>(), Ok(EventCapacity::MIN));
+    assert_eq!("65536".parse::<EventCapacity>(), Ok(EventCapacity::MAX));
+    assert!("0".parse::<EventCapacity>().is_err());
+    assert!("65537".parse::<EventCapacity>().is_err());
+    assert!("bad".parse::<EventCapacity>().is_err());
+    assert!(EventCapacity::MIN < EventCapacity::MAX);
+
+    let mut hasher_a = DefaultHasher::new();
+    EventCapacity::MAX.hash(&mut hasher_a);
+    let mut hasher_b = DefaultHasher::new();
+    EventCapacity::const_new::<65_536>().hash(&mut hasher_b);
+    assert_eq!(hasher_a.finish(), hasher_b.finish());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn event_capacity_serde_round_trips_and_rejects_invalid_and_wrong_types()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (cap, expected_json) in [
+        (EventCapacity::MIN, "1"),
+        (EventCapacity::EXPECTED_WORST_CASE, "32768"),
+        (EventCapacity::MAX, "65536"),
+    ] {
+        let json = serde_json::to_string(&cap)?;
+        assert_eq!(json, expected_json);
+        let decoded: EventCapacity = serde_json::from_str(&json)?;
+        assert_eq!(decoded, cap);
+    }
+    for invalid in ["0", "65537", "-1", "\"1\"", "null", "true", "{}", "[]"] {
+        assert!(
+            serde_json::from_str::<EventCapacity>(invalid).is_err(),
+            "expected EventCapacity to reject `{invalid}`"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(feature = "serde")]

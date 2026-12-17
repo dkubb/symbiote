@@ -2104,7 +2104,7 @@ pub(in crate::coordinator) mod coordinator {
             let mut coord = Coordinator {
                 persisted: super::super::PersistedState::with_max_events(
                     InMemoryEventLogStore::new(),
-                    4,
+                    symbiote_event_log::EventCapacity::const_new::<4>(),
                 ),
                 catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
                 worker: MockWorker::default(),
@@ -2406,7 +2406,7 @@ pub(in crate::coordinator) mod coordinator {
     }
 
     fn make_capped_mock_coordinator(
-        max_events: usize,
+        max_events: symbiote_event_log::EventCapacity,
     ) -> Coordinator<
         String,
         InMemoryEventLogStore,
@@ -2450,12 +2450,16 @@ pub(in crate::coordinator) mod coordinator {
         let checked = (|| -> Option<()> {
             let tag = GuardTag::const_new::<1>();
             let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-
-            // 1. start_session at capacity 0 leaves contexts untouched.
-            let mut zero_coord = make_capped_mock_coordinator(0);
             let init_ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            let cap1 = symbiote_event_log::EventCapacity::const_new::<1>();
+
+            // 1. start_session on an already-full capacity-1 coordinator leaves contexts untouched.
+            let mut full_coord = make_capped_mock_coordinator(cap1);
+            full_coord
+                .start_session(SessionId::const_new::<1>(), wf.clone(), init_ctx.clone(), tag)
+                .ok()?;
             assert_eq!(
-                zero_coord.start_session(
+                full_coord.start_session(
                     SessionId::const_new::<1>(),
                     wf.clone(),
                     init_ctx.clone(),
@@ -2463,10 +2467,10 @@ pub(in crate::coordinator) mod coordinator {
                 ),
                 Err(RuntimeError::EventLogCapacityExceeded)
             );
-            assert!(zero_coord.contexts().is_empty());
+            assert_eq!(full_coord.contexts().len(), 1);
 
             // 2. CreateJob and retry_job at capacity 1 do not advance env.next_job_id().
-            let mut atomic_coord = make_capped_mock_coordinator(1);
+            let mut atomic_coord = make_capped_mock_coordinator(cap1);
             atomic_coord
                 .start_session(SessionId::const_new::<2>(), wf.clone(), init_ctx.clone(), tag)
                 .ok()?;
@@ -2479,7 +2483,7 @@ pub(in crate::coordinator) mod coordinator {
 
             // 3. EnterComposite at capacity 1 does not intern contexts or advance next_scope_id().
             let comp_wf = composite_step(wf).ok()?;
-            let mut comp_coord = make_capped_mock_coordinator(1);
+            let mut comp_coord = make_capped_mock_coordinator(cap1);
             comp_coord.start_session(SessionId::const_new::<3>(), comp_wf, init_ctx, tag).ok()?;
             assert_eq!(comp_coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
             assert_eq!(comp_coord.contexts().len(), 1);
@@ -2501,7 +2505,7 @@ pub(in crate::coordinator) mod coordinator {
             let mut coord = Coordinator {
                 persisted: super::super::PersistedState::with_max_events(
                     InMemoryEventLogStore::new(),
-                    4,
+                    symbiote_event_log::EventCapacity::const_new::<4>(),
                 ),
                 catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
                 worker: MockWorker {
@@ -10351,7 +10355,10 @@ pub(in crate::coordinator) mod coordinator {
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
                 let mut coord = Coordinator::new(
-                    InMemoryEventLogStore::with_rejected_limits(1, 1024),
+                    InMemoryEventLogStore::with_rejected_limits(
+                        symbiote_event_log::EventCapacity::const_new::<1>(),
+                        1024,
+                    ),
                     InMemoryPatternCatalog::new(),
                     FloodDurableWorker::new(),
                     DeterministicEnv::new(),
@@ -10399,7 +10406,10 @@ pub(in crate::coordinator) mod coordinator {
 
                 // Also verify excess RetryEvidence on a cancel_requested InDoubt job drops cleanly.
                 let mut cancelled = Coordinator::new(
-                    InMemoryEventLogStore::with_rejected_limits(1, 1024),
+                    InMemoryEventLogStore::with_rejected_limits(
+                        symbiote_event_log::EventCapacity::const_new::<1>(),
+                        1024,
+                    ),
                     InMemoryPatternCatalog::new(),
                     FloodDurableWorker::new(),
                     DeterministicEnv::new(),
@@ -10909,7 +10919,7 @@ pub(in crate::coordinator) mod coordinator {
                 let mut coord = Coordinator {
                     persisted: super::super::super::PersistedState::with_max_events(
                         InMemoryEventLogStore::new(),
-                        4,
+                        symbiote_event_log::EventCapacity::const_new::<4>(),
                     ),
                     catalog: InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
                     worker: FloodDurableWorker::new(),

@@ -4,7 +4,7 @@ use core::ops::Deref;
 use std::collections::BTreeSet;
 
 use symbiote_context::Context;
-use symbiote_event_log::DEFAULT_MAX_EVENTS;
+use symbiote_event_log::EventCapacity;
 use symbiote_kernel::{
     ArtifactDigest, CapabilityId, ExecutionView, Fact, JobId, JobPhase, ScopeInstanceId, SessionId,
 };
@@ -28,12 +28,29 @@ use crate::session::{
 
 verin::verus! {
     /// Maximum number of [`JobStatusSummary`] entries retained in a [`JobStatusList`]
-    /// (matches [`DEFAULT_MAX_EVENTS`]).
+    /// (`65_536`), derived from [`EventCapacity::MAX`] (every `Job` requires a
+    /// distinct `Fact::JobCreated` event in the causal `EventLog`).
     pub const MAX_STATUS_JOBS: usize = 65_536;
+
+    /// Formal proof that any session with `job_count <= accepted_events <= EventCapacity::MAX`
+    /// stays strictly within [`MAX_STATUS_JOBS`].
+    proof fn lemma_status_jobs_bounded_by_event_capacity(
+        job_count: usize,
+        accepted_events: usize,
+    )
+        requires
+            job_count <= accepted_events,
+            accepted_events <= MAX_STATUS_JOBS,
+        ensures
+            job_count <= MAX_STATUS_JOBS,
+    {
+    }
 }
 
-const _: () =
-    assert!(MAX_STATUS_JOBS == DEFAULT_MAX_EVENTS, "MAX_STATUS_JOBS must match DEFAULT_MAX_EVENTS");
+const _: () = assert!(
+    MAX_STATUS_JOBS == EventCapacity::MAX.as_usize(),
+    "MAX_STATUS_JOBS must match EventCapacity::MAX"
+);
 
 /// Closed seven-state classification of a replayed `Session`'s status.
 #[verin::closed_set]

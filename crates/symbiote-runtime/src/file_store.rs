@@ -17,12 +17,12 @@ use symbiote_context::{
     Context, ContextError, ContextId, ContextItemBytes, ContextStore, MAX_CONTEXT_STORE_ENTRIES,
     MAX_CONTEXT_TOTAL_BYTES,
 };
-use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal};
+use symbiote_event_log::{Accepted, EventCapacity, EventId, EventLog, Proposal};
 use symbiote_kernel::{Fact, JobId};
 
 use crate::domain::{FormatVersion, JobReportCursor, LogTailHealth};
 use crate::event_store::{
-    AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore, MAX_REJECTED_EVENTS,
+    AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore,
     MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS, StoreError, advance_cursor,
     bound_rejected_reason, check_rejected_bounds, validate_accepted_report_metadata,
     validate_rejected_cursor,
@@ -102,10 +102,12 @@ const _: () = assert!(
         >= MAX_CONTEXT_TOTAL_BYTES * MAX_JSON_ESCAPE_EXPANSION + MAX_CONTEXT_LOG_OVERHEAD_BYTES
 );
 
-/// Maximum permitted stored [`Context`] entry count in `contexts.jsonl`.
-pub const MAX_CONTEXT_LOG_ENTRIES: usize = MAX_CONTEXT_STORE_ENTRIES;
+/// Maximum permitted stored [`Context`] entry count in `contexts.jsonl`
+/// (`65_537`), derived directly from [`EventCapacity::MAX`] (`1` initial
+/// context plus at most one newly derived context per admitted event).
+pub const MAX_CONTEXT_LOG_ENTRIES: usize = EventCapacity::MAX.as_usize() + 1;
 
-const _: () = assert!(MAX_CONTEXT_LOG_ENTRIES == DEFAULT_MAX_EVENTS + 1);
+const _: () = assert!(MAX_CONTEXT_LOG_ENTRIES == MAX_CONTEXT_STORE_ENTRIES);
 
 /// Maximum permitted total JSONL record count (entries plus watermarks) in `contexts.jsonl`.
 pub const MAX_CONTEXT_LOG_LINES: usize = MAX_CONTEXT_LOG_ENTRIES * 2;
@@ -151,7 +153,7 @@ pub struct FileEventLogStore {
     committed_len: u64,
     poisoned_reason: Option<String>,
     max_line_bytes: usize,
-    max_rejected_events: usize,
+    max_rejected_events: EventCapacity,
     max_rejected_reason_bytes: usize,
     report_cursor_records: usize,
     max_report_cursor_records: usize,
@@ -218,7 +220,7 @@ impl FileEventLogStore {
             &path,
             EventLogReplayLimits {
                 line_bytes: MAX_EVENT_LOG_LINE_BYTES,
-                rejected_events: MAX_REJECTED_EVENTS,
+                rejected_events: EventCapacity::MAX,
                 rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
                 report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             },
@@ -257,7 +259,7 @@ impl FileEventLogStore {
             committed_len: replayed.committed_len,
             poisoned_reason: None,
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
-            max_rejected_events: MAX_REJECTED_EVENTS,
+            max_rejected_events: EventCapacity::MAX,
             max_rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
             report_cursor_records: replayed.report_cursor_records,
             max_report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
@@ -339,7 +341,7 @@ impl FileEventLogStore {
             &path,
             EventLogReplayLimits {
                 line_bytes: MAX_EVENT_LOG_LINE_BYTES,
-                rejected_events: MAX_REJECTED_EVENTS,
+                rejected_events: EventCapacity::MAX,
                 rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
                 report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             },
@@ -1550,7 +1552,7 @@ impl SessionPersistence {
                 &event_path,
                 EventLogReplayLimits {
                     line_bytes: MAX_EVENT_LOG_LINE_BYTES,
-                    rejected_events: MAX_REJECTED_EVENTS,
+                    rejected_events: EventCapacity::MAX,
                     rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
                     report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
                 },

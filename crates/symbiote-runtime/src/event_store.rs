@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 
 use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{Context, ContextId};
-use symbiote_event_log::{
-    Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventId, EventLog, Proposal,
-};
+use symbiote_event_log::{Accepted, EventCapacity, EventId, EventLog, Proposal};
 use symbiote_kernel::{Fact, FailureKind, JobId};
 use symbiote_petri::GuardTag;
 
@@ -15,11 +13,13 @@ use crate::coordinator::{WORKER_PRODUCER, fact_worker_report_job};
 use crate::domain::{JobReportCursor, UnsupportedFormatVersion, WorkerReportDigest};
 use crate::worker::ExpansionProposal;
 
-/// Maximum number of permanently rejected [`EventId`] entries permitted in one event log store.
-pub const MAX_REJECTED_EVENTS: usize = DEFAULT_MAX_REJECTED;
+/// Maximum number of permanently rejected [`EventId`] entries permitted in one
+/// event log store (`65_536`), derived directly from [`EventCapacity::MAX`].
+pub const MAX_REJECTED_EVENTS: usize = EventCapacity::MAX.as_usize();
 
-/// Maximum number of standalone capped-drop `ReportCursor` records permitted in one event log store.
-pub const MAX_REPORT_CURSOR_RECORDS: usize = DEFAULT_MAX_EVENTS;
+/// Maximum number of standalone capped-drop `ReportCursor` records permitted in
+/// one event log store (`65_536`), derived directly from [`EventCapacity::MAX`].
+pub const MAX_REPORT_CURSOR_RECORDS: usize = EventCapacity::MAX.as_usize();
 
 /// Maximum permitted raw UTF-8 byte length of one persisted rejected refusal reason.
 pub const MAX_REJECTED_REASON_BYTES: usize = 1024 * 1024;
@@ -63,12 +63,13 @@ pub(crate) fn check_rejected_bounds(
     current_count: usize,
     current_bytes: usize,
     reason_len: usize,
-    max_events: usize,
+    max_events: EventCapacity,
     max_bytes: usize,
 ) -> Result<usize, StoreError> {
-    if current_count >= max_events {
+    if current_count >= max_events.as_usize() {
         return Err(StoreError::Backend(format!(
-            "rejected event count exceeds maximum {max_events}"
+            "rejected event count exceeds maximum {}",
+            max_events.as_u32()
         )));
     }
     let next_bytes = current_bytes.saturating_add(reason_len);
@@ -518,7 +519,7 @@ pub struct InMemoryEventLogStore {
     causal_log: EventLog<Fact>,
     rejected: Vec<(EventId, String)>,
     rejected_reason_bytes: usize,
-    max_rejected_events: usize,
+    max_rejected_events: EventCapacity,
     max_rejected_reason_bytes: usize,
     report_cursor_records: usize,
     max_report_cursor_records: usize,
@@ -533,24 +534,24 @@ impl Default for InMemoryEventLogStore {
 }
 
 impl InMemoryEventLogStore {
-    /// Create an empty [`InMemoryEventLogStore`] using default [`MAX_REJECTED_EVENTS`],
+    /// Create an empty [`InMemoryEventLogStore`] using default [`EventCapacity::MAX`],
     /// [`MAX_REJECTED_REASON_TOTAL_BYTES`], and [`MAX_REPORT_CURSOR_RECORDS`] bounds.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self::with_rejected_limits(MAX_REJECTED_EVENTS, MAX_REJECTED_REASON_TOTAL_BYTES)
+        Self::with_rejected_limits(EventCapacity::MAX, MAX_REJECTED_REASON_TOTAL_BYTES)
     }
 
-    /// Create an empty [`InMemoryEventLogStore`] with explicit rejected-event count
-    /// and cumulative reason-byte limits.
+    /// Create an empty [`InMemoryEventLogStore`] with explicit rejected-event
+    /// [`EventCapacity`] and cumulative reason-byte limits.
     #[inline]
     #[must_use]
     pub const fn with_rejected_limits(
-        max_rejected_events: usize,
+        max_rejected_events: EventCapacity,
         max_rejected_reason_bytes: usize,
     ) -> Self {
         Self {
-            causal_log: EventLog::with_limits(DEFAULT_MAX_EVENTS, max_rejected_events),
+            causal_log: EventLog::with_limits(EventCapacity::MAX, max_rejected_events),
             rejected: Vec::new(),
             rejected_reason_bytes: 0,
             max_rejected_events,

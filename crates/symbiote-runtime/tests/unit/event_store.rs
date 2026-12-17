@@ -827,7 +827,10 @@ mod in_memory_event_log_store {
 
     #[test]
     fn enforces_rejected_event_count_and_reason_byte_caps() {
-        let mut count_capped = InMemoryEventLogStore::with_rejected_limits(2, 1024);
+        let mut count_capped = InMemoryEventLogStore::with_rejected_limits(
+            symbiote_event_log::EventCapacity::const_new::<2>(),
+            1024,
+        );
         let checked = EventId::try_new(3, 1)
             .ok()
             .zip(EventId::try_new(3, 2).ok())
@@ -843,7 +846,10 @@ mod in_memory_event_log_store {
                 );
                 assert_eq!(count_capped.rejected_reasons().len(), 2);
 
-                let mut byte_capped = InMemoryEventLogStore::with_rejected_limits(10, 6);
+                let mut byte_capped = InMemoryEventLogStore::with_rejected_limits(
+                    symbiote_event_log::EventCapacity::const_new::<10>(),
+                    6,
+                );
                 assert_eq!(byte_capped.persist_rejected(e1, "abcd"), Ok(()));
                 assert_eq!(byte_capped.persist_rejected(e1, "ignored-big"), Ok(()));
                 assert_eq!(
@@ -899,9 +905,13 @@ mod in_memory_event_log_store {
                 .ok()?;
             assert_eq!(start.id(), EventId::try_new(1, 1).ok()?);
 
-            // Exhaust rejection capacity (0 slots), then attempt to persist `created`
+            // Exhaust rejection capacity (1 slot filled), then attempt to persist `created`
             // without first persisting its causal parent `start`.
-            let mut store = InMemoryEventLogStore::with_rejected_limits(0, 0);
+            let mut store = InMemoryEventLogStore::with_rejected_limits(
+                symbiote_event_log::EventCapacity::const_new::<1>(),
+                64,
+            );
+            assert_eq!(store.persist_rejected(EventId::try_new(9, 1).ok()?, "at cap"), Ok(()));
             assert!(matches!(store.persist_accepted(&created), Err(StoreError::Backend(_))));
             assert_eq!(store.accepted(), []);
 

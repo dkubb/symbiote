@@ -11,7 +11,7 @@ use vstd::prelude::{Seq, View};
 
 use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
 use symbiote_context::Context;
-use symbiote_event_log::DEFAULT_MAX_EVENTS;
+use symbiote_event_log::EventCapacity;
 use symbiote_kernel::{CapabilityId, JobId, ScopeInstanceId, SessionId};
 use symbiote_petri::TransitionId;
 use symbiote_plan::{
@@ -28,11 +28,11 @@ use crate::session::{AppError, EventCount, ScopeRollupList};
 
 verin::verus! {
     /// Maximum number of compiled transitions permitted in a [`CompiledStepList`]
-    /// (`MAX_PLAN_TASKS` real tasks plus optional synthetic `PlanFork` and `PlanJoin`).
+    /// (`MAX_PLAN_TASKS + 2`: real tasks plus optional synthetic `PlanFork` and `PlanJoin`).
     pub const MAX_COMPILED_STEPS: usize = 1_026;
 
     /// Maximum number of [`InDoubtJobSummary`] entries permitted in an [`InDoubtJobList`]
-    /// (matches [`DEFAULT_MAX_EVENTS`]).
+    /// (`65_536`), derived from [`EventCapacity::MAX`].
     const MAX_IN_DOUBT_JOBS: usize = 65_536;
 
     /// Maximum total `TickKind::Blocked` polls tracked across all waits (`10_000_000_000`).
@@ -47,6 +47,24 @@ verin::verus! {
     {
         crate::cli::lemma_cli_defaults_in_bounds();
     }
+
+    /// Formal proof that compiled plan transition bindings (at most
+    /// `PETRI_MAX_TRANSITIONS == 1_024`) and in-doubt jobs (at most
+    /// `EventCapacity::MAX == 65_536`) always fit inside their bounded list caps.
+    proof fn lemma_compiled_steps_and_in_doubt_caps_hold(
+        compiled_transitions: usize,
+        in_doubt_jobs: usize,
+        accepted_events: usize,
+    )
+        requires
+            compiled_transitions <= 1_024,
+            in_doubt_jobs <= accepted_events,
+            accepted_events <= MAX_IN_DOUBT_JOBS,
+        ensures
+            compiled_transitions <= MAX_COMPILED_STEPS,
+            in_doubt_jobs <= MAX_IN_DOUBT_JOBS,
+    {
+    }
 }
 
 const _: () = assert!(
@@ -55,8 +73,8 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    MAX_IN_DOUBT_JOBS == DEFAULT_MAX_EVENTS,
-    "MAX_IN_DOUBT_JOBS must match DEFAULT_MAX_EVENTS"
+    MAX_IN_DOUBT_JOBS == EventCapacity::MAX.as_usize(),
+    "MAX_IN_DOUBT_JOBS must match EventCapacity::MAX"
 );
 
 /// Bounded total count of `TickKind::Blocked` wait polls across a `run-plan` invocation
@@ -499,7 +517,7 @@ verin::verus! {
         ///
         /// # Errors
         ///
-        /// Returns [`BoundedListError`] if `items.len() > DEFAULT_MAX_EVENTS`.
+        /// Returns [`BoundedListError`] if `items.len() > EventCapacity::MAX`.
         pub fn try_new(items: Vec<InDoubtJobSummary>) -> (out: Result<Self, BoundedListError>)
             ensures
                 match out {

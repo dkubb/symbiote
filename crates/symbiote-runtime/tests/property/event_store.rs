@@ -496,11 +496,14 @@ mod in_memory_event_log_store {
 
         #[test]
         fn never_exceeds_configured_rejected_count_or_reason_byte_limits(
-            max_events in 0usize..=8,
+            max_events in 1usize..=8,
             max_bytes in 0usize..=32,
             ops in prop::collection::vec((1u64..=20, 0usize..=10), 0..=30),
         ) {
-            let mut store = InMemoryEventLogStore::with_rejected_limits(max_events, max_bytes);
+            let Some(max_events_cap) = symbiote_event_log::EventCapacity::try_from_usize(max_events) else {
+                return Ok(());
+            };
+            let mut store = InMemoryEventLogStore::with_rejected_limits(max_events_cap, max_bytes);
             for (seq, reason_len) in ops {
                 if let Ok(id) = EventId::try_new(4, seq) {
                     let reason = "x".repeat(reason_len);

@@ -2,8 +2,8 @@
 
 use proptest::prelude::*;
 use symbiote_event_log::{
-    Accepted, CausalDepth, CausalRecord, DEFAULT_MAX_EVENTS, DiagnosticTimestamp, EventId,
-    EventLog, Proposal, Refusal,
+    Accepted, CausalDepth, CausalRecord, DEFAULT_MAX_EVENTS, DiagnosticTimestamp, EventCapacity,
+    EventId, EventLog, Proposal, Refusal,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +37,8 @@ fn el01_admit_fresh_root_proposal_with_depth_zero() -> Result<(), Box<dyn std::e
     let mut log = EventLog::<TestFact>::default();
     assert!(log.is_empty());
     assert_eq!(log.len(), 0);
-    assert_eq!(log.max_events(), DEFAULT_MAX_EVENTS);
+    assert_eq!(log.max_events().as_usize(), DEFAULT_MAX_EVENTS);
+    assert_eq!(log.max_events(), EventCapacity::MAX);
     assert_eq!(log.causal_depth(EventId::try_new(1, 1)?), None);
 
     let id = EventId::try_new(1, 1)?;
@@ -171,7 +172,7 @@ fn el06_strip_diagnostic_timestamp_before_minting_accepted()
 
 #[test]
 fn el07_enforce_event_capacity_and_max_causal_depth() -> Result<(), Box<dyn std::error::Error>> {
-    let mut capped = EventLog::<TestFact>::with_max_events(1);
+    let mut capped = EventLog::<TestFact>::with_max_events(EventCapacity::const_new::<1>());
     let e1 = EventId::try_new(1, 1)?;
     let e2 = EventId::try_new(1, 2)?;
     capped.admit(Proposal::new(e1, TestFact::root("one")), accept_all())?;
@@ -181,8 +182,8 @@ fn el07_enforce_event_capacity_and_max_causal_depth() -> Result<(), Box<dyn std:
     assert_eq!(capped.len(), 1);
     assert!(capped.contains_rejected(e2));
 
-    // Exercise exact CausalDepth::MAX (65535) boundary and depth overflow rejection.
-    let mut deep = EventLog::<TestFact>::with_max_events(70_000);
+    // Exercise exact CausalDepth::MAX (65535) at EventCapacity::MAX (65536) and overflow rejection.
+    let mut deep = EventLog::<TestFact>::new();
     let mut prev = EventId::try_new(1, 1)?;
     let first = deep.admit(Proposal::new(prev, TestFact::root("")), accept_all())?;
     assert_eq!(first.depth(), CausalDepth::ZERO);
@@ -606,9 +607,9 @@ fn wide_fan_in_admission_and_restore_succeed_without_stack_overflow()
 
 #[test]
 fn el13_bound_rejected_id_set_growth_at_capacity() -> Result<(), Box<dyn std::error::Error>> {
-    let mut log = EventLog::<TestFact>::with_max_events(2);
-    assert_eq!(log.max_events(), 2);
-    assert_eq!(log.max_rejected(), 2);
+    let mut log = EventLog::<TestFact>::with_max_events(EventCapacity::const_new::<2>());
+    assert_eq!(log.max_events(), EventCapacity::const_new::<2>());
+    assert_eq!(log.max_rejected(), EventCapacity::const_new::<2>());
 
     for seq in 1..=2 {
         drop(
@@ -658,9 +659,12 @@ fn el13_bound_rejected_id_set_growth_at_capacity() -> Result<(), Box<dyn std::er
     assert_eq!(log.rejected().len(), 2);
 
     // Asymmetric limits also cap domain and causal rejections before accepted capacity fills.
-    let mut asym = EventLog::<TestFact>::with_limits(8, 1);
-    assert_eq!(asym.max_events(), 8);
-    assert_eq!(asym.max_rejected(), 1);
+    let mut asym = EventLog::<TestFact>::with_limits(
+        EventCapacity::const_new::<8>(),
+        EventCapacity::const_new::<1>(),
+    );
+    assert_eq!(asym.max_events(), EventCapacity::const_new::<8>());
+    assert_eq!(asym.max_rejected(), EventCapacity::const_new::<1>());
     assert_eq!(
         asym.admit(Proposal::new(r1, TestFact::root("bad")), |_, _| Err("domain")),
         Err(Refusal::DomainRejected("domain"))
@@ -684,7 +688,10 @@ fn el13_bound_rejected_id_set_growth_at_capacity() -> Result<(), Box<dyn std::er
 fn exhausted_rejected_capacity_with_remaining_acceptance_does_not_consume_overflow_id()
 -> Result<(), Box<dyn std::error::Error>> {
     // Arrange: accepted capacity still has room (4), while rejected capacity is 1.
-    let mut log = EventLog::<TestFact>::with_limits(4, 1);
+    let mut log = EventLog::<TestFact>::with_limits(
+        EventCapacity::const_new::<4>(),
+        EventCapacity::const_new::<1>(),
+    );
     let recorded_rejected = EventId::try_new(1, 1)?;
     let domain_overflow = EventId::try_new(1, 2)?;
     let causal_overflow = EventId::try_new(1, 3)?;
@@ -778,11 +785,17 @@ fn exhausted_rejected_capacity_with_remaining_acceptance_does_not_consume_overfl
 proptest! {
     #[test]
     fn prop_rejected_set_never_exceeds_max_rejected(
-        max_events in 0usize..=6,
-        max_rejected in 0usize..=6,
+        max_events in 1usize..=6,
+        max_rejected in 1usize..=6,
         ops in prop::collection::vec((1u16..=4, 1u64..=16, any::<bool>()), 1..40),
     ) {
-        let mut log = EventLog::<TestFact>::with_limits(max_events, max_rejected);
+        let Some(max_events_cap) = EventCapacity::try_from_usize(max_events) else {
+            return Ok(());
+        };
+        let Some(max_rejected_cap) = EventCapacity::try_from_usize(max_rejected) else {
+            return Ok(());
+        };
+        let mut log = EventLog::<TestFact>::with_limits(max_events_cap, max_rejected_cap);
         for (producer, seq, allow_domain) in ops {
             let Ok(id) = EventId::try_new(producer, seq) else {
                 continue;

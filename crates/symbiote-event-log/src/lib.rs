@@ -10,10 +10,11 @@ mod log;
 mod proofs;
 
 use core::fmt;
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
 pub use crate::log::{
     Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventLog, EventLogIdSnapshot,
+    RejectedIdSet, RejectedIdSetFull, RejectedIdSlot,
 };
 
 /// Unique identifier for one event producer in `1..=65535`.
@@ -77,6 +78,45 @@ impl CausalDepth {
     /// Maximum permitted causal depth (`65535`).
     pub const MAX: Self = Self::const_new::<65_535>();
 }
+
+/// Bounded positive capacity for accepted events or permanently rejected
+/// [`EventId`]s held in one [`EventLog`] (`1..=65_536`).
+///
+/// Expected realistic worst case (`1x`): `32_768` accepted events (or rejected
+/// identifiers) in one long-lived causal log ([`Self::EXPECTED_WORST_CASE`]).
+/// Hard ceiling (`2x`): `65_536` ([`Self::MAX`]), sized at twice the expected
+/// worst case so soft-limit telemetry warns before refusal while guaranteeing
+/// every admitted event stays within [`CausalDepth::MAX`] (`65_535`).
+///
+/// Backed by [`NonZeroU32`] (the tightest integer backing for `1..=65_536`
+/// because `65_536 > u16::MAX` and `0` is excluded) so zero capacity is
+/// unrepresentable and `Option<EventCapacity>` carries zero size overhead.
+#[verin::domain(1..=65536)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EventCapacity(NonZeroU32);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<EventCapacity>>() == core::mem::size_of::<EventCapacity>());
+
+impl EventCapacity {
+    /// Minimum permitted capacity (`1`).
+    pub const MIN: Self = Self::const_new::<1>();
+
+    /// Expected realistic worst-case (`1x`) soft-limit watermark (`32_768`).
+    ///
+    /// Crossing this threshold signals that a log is approaching the `2x`
+    /// hard ceiling ([`Self::MAX`] = `65_536`).
+    pub const EXPECTED_WORST_CASE: Self = Self::const_new::<32_768>();
+
+    /// Maximum permitted capacity (`65_536`), sized at `2x`
+    /// [`Self::EXPECTED_WORST_CASE`].
+    pub const MAX: Self = Self::const_new::<65_536>();
+}
+
+const _: () = assert!(
+    EventCapacity::MAX.as_usize() == EventCapacity::EXPECTED_WORST_CASE.as_usize() * 2,
+    "EventCapacity::MAX must equal 2x EventCapacity::EXPECTED_WORST_CASE"
+);
 
 /// Diagnostic-only wall-clock wrapper accepted on `Proposal` metadata.
 ///
@@ -366,6 +406,60 @@ verin::verus! {
             } else {
                 None
             }
+        }
+    }
+
+    impl EventCapacity {
+        /// Return the underlying positive `u32` capacity in `1..=65_536`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                1 <= out && out <= 65_536,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying positive capacity widened to `usize` in `1..=65_536`.
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@ as usize,
+                1 <= out && out <= 65_536,
+        {
+            self.as_u32() as usize
+        }
+
+        /// Validate `raw` (`1..=65_536`) and construct an [`EventCapacity`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u32(raw: u32) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 65_536) <==> out is Some,
+                out matches Some(cap) ==> cap@ == raw,
+        {
+            let nz = NonZeroU32::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+
+        /// Validate `raw` (`1..=65_536`) and construct an [`EventCapacity`].
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Verus proves raw <= 65_536 before narrowing to u32"
+        )]
+        pub fn try_from_usize(raw: usize) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 65_536) <==> out is Some,
+                out matches Some(cap) ==> cap@ == raw,
+        {
+            if raw > 65_536 {
+                return None;
+            }
+            Self::try_from_u32(raw as u32)
         }
     }
 }

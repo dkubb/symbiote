@@ -342,7 +342,9 @@ pub(super) fn build_enlarged_created_state(work_jobs: usize) -> Option<Execution
     let workflow = enlarged_generator_workflow()?;
     let ctx = ContextId::const_new::<1>();
     let tag = GuardTag::const_new::<1>();
-    let mut state = ExecutionState::with_max_events(work_jobs.saturating_add(16_384));
+    let cap = symbiote_event_log::EventCapacity::try_from_usize(work_jobs.saturating_add(16_384))
+        .unwrap_or(symbiote_event_log::EventCapacity::MAX);
+    let mut state = ExecutionState::with_max_events(cap);
     let mut seq: u64 = 0;
     let mut apply_cmd = |cmd: Command| -> Option<()> {
         seq += 1;

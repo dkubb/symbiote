@@ -1,17 +1,21 @@
 //! Append-only causal `EventLog` and sealed `Accepted` wrapper.
 
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{View, int};
 
-use crate::{CausalDepth, CausalRecord, EventId, Proposal, Refusal};
+use crate::{CausalDepth, CausalRecord, EventCapacity, EventId, Proposal, Refusal};
 
-/// Default maximum number of accepted events held in one [`EventLog`].
-pub const DEFAULT_MAX_EVENTS: usize = 65_536;
+/// Default maximum number of accepted events held in one [`EventLog`] (`65_536`),
+/// derived directly from [`EventCapacity::MAX`] (`2x` expected worst case
+/// [`EventCapacity::EXPECTED_WORST_CASE`] = `32_768`).
+pub const DEFAULT_MAX_EVENTS: usize = EventCapacity::MAX.as_usize();
 
-/// Default maximum number of permanently rejected [`EventId`]s held in one [`EventLog`].
-pub const DEFAULT_MAX_REJECTED: usize = DEFAULT_MAX_EVENTS;
+/// Default maximum number of permanently rejected [`EventId`]s held in one
+/// [`EventLog`] (`65_536`), derived directly from [`EventCapacity::MAX`].
+pub const DEFAULT_MAX_REJECTED: usize = EventCapacity::MAX.as_usize();
 
 /// Sealed fact wrapper minted only by [`EventLog::admit`].
 ///
@@ -277,6 +281,169 @@ verin::verus! {
     {
         rejected_len < max_rejected
     }
+
+    /// Compute the next [`CausalDepth`] for a proposal admitted while
+    /// `accepted.len() < EventCapacity::MAX`, saturating at [`CausalDepth::MAX`]
+    /// only if a caller supplies a cause already at `65_535` (proven impossible
+    /// inside a bounded [`EventLog`] by `lemma_depth_bounded_by_index`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn compute_next_depth_bounded(cause_depths: &[CausalDepth]) -> (out: CausalDepth)
+        ensures
+            cause_depths@.len() == 0 ==> out@ == 0,
+            (cause_depths@.len() > 0
+                && forall|i: int|
+                    0 <= i < cause_depths@.len() ==> (#[trigger] cause_depths@[i])@ < 65_535)
+                ==> (
+                    (forall|i: int|
+                        0 <= i < cause_depths@.len() ==> (#[trigger] cause_depths@[i])@ < out@)
+                    && (exists|i: int|
+                        0 <= i < cause_depths@.len() && out@ == (#[trigger] cause_depths@[i])@ + 1)
+                ),
+            (exists|i: int|
+                0 <= i < cause_depths@.len() && (#[trigger] cause_depths@[i])@ == 65_535)
+                ==> out@ == 65_535,
+    {
+        match compute_next_depth(cause_depths) {
+            Some(depth) => depth,
+            None => CausalDepth::const_new::<65_535>(),
+        }
+    }
+}
+
+/// Typed full-capacity refusal returned when inserting a fresh [`EventId`]
+/// would exceed a [`RejectedIdSet`]'s configured [`EventCapacity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RejectedIdSetFull {
+    capacity: EventCapacity,
+}
+
+impl RejectedIdSetFull {
+    /// Return the configured [`EventCapacity`] that rejected insertion.
+    #[inline]
+    #[must_use]
+    pub const fn capacity(self) -> EventCapacity {
+        self.capacity
+    }
+}
+
+impl fmt::Display for RejectedIdSetFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rejected event identifier set reached capacity {}", self.capacity.as_u32())
+    }
+}
+
+impl core::error::Error for RejectedIdSetFull {}
+
+/// Reserved slot authorizing atomic commit of one fresh [`EventId`] into a
+/// [`RejectedIdSet`] after durable persistence succeeds.
+///
+/// Dropping the slot without calling [`Self::commit`] leaves the set untouched.
+#[derive(Debug)]
+pub struct RejectedIdSlot<'a> {
+    set: &'a mut RejectedIdSet,
+    id: EventId,
+}
+
+impl RejectedIdSlot<'_> {
+    /// Commit the reserved [`EventId`] into the owning [`RejectedIdSet`].
+    #[inline]
+    pub fn commit(self) {
+        let _ = self.set.ids.insert(self.id);
+    }
+}
+
+/// Bounded set of permanently consumed rejected [`EventId`]s capped by an
+/// [`EventCapacity`].
+///
+/// Inserting an already-present identifier is idempotent and always succeeds.
+/// Inserting a new identifier once `len() == capacity().as_usize()` returns
+/// [`RejectedIdSetFull`] without modifying the set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedIdSet {
+    ids: BTreeSet<EventId>,
+    capacity: EventCapacity,
+}
+
+impl RejectedIdSet {
+    /// Create an empty [`RejectedIdSet`] bounded by `capacity`.
+    #[inline]
+    #[must_use]
+    pub const fn new(capacity: EventCapacity) -> Self {
+        Self { ids: BTreeSet::new(), capacity }
+    }
+
+    /// Return the configured [`EventCapacity`] of this set.
+    #[inline]
+    #[must_use]
+    pub const fn capacity(&self) -> EventCapacity {
+        self.capacity
+    }
+
+    /// Return the number of permanently consumed rejected [`EventId`]s stored.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Return `true` when zero rejected identifiers are stored.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Return `true` when `id` is present in this set.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, id: EventId) -> bool {
+        self.ids.contains(&id)
+    }
+
+    /// Borrow the underlying ordered [`BTreeSet`] of rejected [`EventId`]s.
+    #[inline]
+    #[must_use]
+    pub const fn as_btree_set(&self) -> &BTreeSet<EventId> {
+        &self.ids
+    }
+
+    /// Insert `id` into this set, preserving idempotency for existing entries.
+    ///
+    /// Returns `Ok(true)` when `id` was newly inserted, `Ok(false)` when `id`
+    /// was already present, or `Err(RejectedIdSetFull)` when `id` is absent and
+    /// `self.len() == self.capacity().as_usize()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RejectedIdSetFull`] when inserting a fresh identifier would
+    /// exceed [`Self::capacity`].
+    pub fn try_insert(&mut self, id: EventId) -> Result<bool, RejectedIdSetFull> {
+        if self.ids.contains(&id) {
+            return Ok(false);
+        }
+        if !can_record_rejected(self.ids.len(), self.capacity.as_usize()) {
+            return Err(RejectedIdSetFull { capacity: self.capacity });
+        }
+        let _ = self.ids.insert(id);
+        Ok(true)
+    }
+
+    /// Reserve capacity to commit one fresh `id` after an external persistence
+    /// step succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RejectedIdSetFull`] when the set is already at [`Self::capacity`].
+    pub fn try_reserve_fresh(
+        &mut self,
+        id: EventId,
+    ) -> Result<RejectedIdSlot<'_>, RejectedIdSetFull> {
+        if !can_record_rejected(self.ids.len(), self.capacity.as_usize()) {
+            return Err(RejectedIdSetFull { capacity: self.capacity });
+        }
+        Ok(RejectedIdSlot { set: self, id })
+    }
 }
 
 /// Append-only causal history of [`Accepted`] facts and permanently consumed
@@ -286,9 +453,8 @@ pub struct EventLog<E> {
     accepted: Vec<Accepted<E>>,
     accepted_index: BTreeMap<EventId, usize>,
     causal_clocks: Vec<BTreeMap<u16, EventId>>,
-    rejected: BTreeSet<EventId>,
-    max_events: usize,
-    max_rejected: usize,
+    rejected: RejectedIdSet,
+    max_events: EventCapacity,
 }
 
 impl<E> Default for EventLog<E> {
@@ -298,31 +464,30 @@ impl<E> Default for EventLog<E> {
 }
 
 impl<E> EventLog<E> {
-    /// Create an empty `EventLog` with [`DEFAULT_MAX_EVENTS`] accepted and
-    /// [`DEFAULT_MAX_REJECTED`] rejected capacity.
+    /// Create an empty `EventLog` with [`EventCapacity::MAX`] accepted and
+    /// rejected capacity (`65_536`).
     #[must_use]
     pub const fn new() -> Self {
-        Self::with_limits(DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED)
+        Self::with_limits(EventCapacity::MAX, EventCapacity::MAX)
     }
 
-    /// Create an empty `EventLog` with an explicit maximum event count applied
-    /// symmetrically to both accepted events and rejected identifiers.
+    /// Create an empty `EventLog` with an explicit maximum [`EventCapacity`]
+    /// applied symmetrically to both accepted events and rejected identifiers.
     #[must_use]
-    pub const fn with_max_events(max_events: usize) -> Self {
+    pub const fn with_max_events(max_events: EventCapacity) -> Self {
         Self::with_limits(max_events, max_events)
     }
 
     /// Create an empty `EventLog` with explicit maximum accepted-event and
-    /// rejected-identifier capacities.
+    /// rejected-identifier [`EventCapacity`] bounds.
     #[must_use]
-    pub const fn with_limits(max_events: usize, max_rejected: usize) -> Self {
+    pub const fn with_limits(max_events: EventCapacity, max_rejected: EventCapacity) -> Self {
         Self {
             accepted: Vec::new(),
             accepted_index: BTreeMap::new(),
             causal_clocks: Vec::new(),
-            rejected: BTreeSet::new(),
+            rejected: RejectedIdSet::new(max_rejected),
             max_events,
-            max_rejected,
         }
     }
 
@@ -337,6 +502,14 @@ impl<E> EventLog<E> {
     #[inline]
     #[must_use]
     pub const fn rejected(&self) -> &BTreeSet<EventId> {
+        self.rejected.as_btree_set()
+    }
+
+    /// Return the bounded [`RejectedIdSet`] holding permanently consumed
+    /// rejected [`EventId`]s.
+    #[inline]
+    #[must_use]
+    pub const fn rejected_set(&self) -> &RejectedIdSet {
         &self.rejected
     }
 
@@ -358,7 +531,7 @@ impl<E> EventLog<E> {
     #[inline]
     #[must_use]
     pub fn contains_rejected(&self, id: EventId) -> bool {
-        self.rejected.contains(&id)
+        self.rejected.contains(id)
     }
 
     /// Return the number of accepted facts in this log.
@@ -375,18 +548,18 @@ impl<E> EventLog<E> {
         self.accepted.is_empty()
     }
 
-    /// Return the configured maximum number of accepted events.
+    /// Return the configured maximum [`EventCapacity`] for accepted events.
     #[inline]
     #[must_use]
-    pub const fn max_events(&self) -> usize {
+    pub const fn max_events(&self) -> EventCapacity {
         self.max_events
     }
 
-    /// Return the configured maximum number of permanently rejected [`EventId`]s.
+    /// Return the configured maximum [`EventCapacity`] for permanently rejected [`EventId`]s.
     #[inline]
     #[must_use]
-    pub const fn max_rejected(&self) -> usize {
-        self.max_rejected
+    pub const fn max_rejected(&self) -> EventCapacity {
+        self.rejected.capacity()
     }
 
     /// Return the view-independent [`CausalDepth`] of an accepted event.
@@ -478,12 +651,12 @@ impl<E> EventLog<E> {
         match self.check_causal(id, &payload) {
             Ok((cause_indices, depth)) => {
                 if let Err(domain_err) = domain_check(self, &payload) {
-                    if !can_record_rejected(self.rejected.len(), self.max_rejected) {
+                    let Ok(slot) = self.rejected.try_reserve_fresh(id) else {
                         return Ok(Err(Refusal::CapacityExceeded));
-                    }
+                    };
                     let refusal = Refusal::DomainRejected(domain_err);
                     persist(Err((id, &refusal)))?;
-                    self.rejected.insert(id);
+                    slot.commit();
                     return Ok(Err(refusal));
                 }
 
@@ -494,11 +667,11 @@ impl<E> EventLog<E> {
             }
             Err(refusal) => {
                 if is_fresh_refusal(&refusal) {
-                    if !can_record_rejected(self.rejected.len(), self.max_rejected) {
+                    let Ok(slot) = self.rejected.try_reserve_fresh(id) else {
                         return Ok(Err(Refusal::CapacityExceeded));
-                    }
+                    };
                     persist(Err((id, &refusal)))?;
-                    self.rejected.insert(id);
+                    slot.commit();
                 }
                 Ok(Err(refusal))
             }
@@ -528,12 +701,9 @@ impl<E> EventLog<E> {
                 Ok(accepted)
             }
             Err(refusal) => {
-                if is_fresh_refusal(&refusal)
-                    && !can_record_rejected(self.rejected.len(), self.max_rejected)
-                {
+                if is_fresh_refusal(&refusal) && self.rejected.try_insert(id).is_err() {
                     return Err(Refusal::CapacityExceeded);
                 }
-                self.record_fresh_refusal(id, &refusal);
                 Err(refusal)
             }
         }
@@ -547,7 +717,7 @@ impl<E> EventLog<E> {
     ///
     /// Returns [`Refusal::RepeatedAcceptedId`] if `id` already exists in the
     /// accepted history, preserving accepted-rejected disjointness, or
-    /// [`Refusal::CapacityExceeded`] when `rejected().len() >= max_rejected()`.
+    /// [`Refusal::CapacityExceeded`] when `rejected().len() >= max_rejected().as_usize()`.
     pub fn record_rejected(
         &mut self,
         id: EventId,
@@ -555,14 +725,32 @@ impl<E> EventLog<E> {
         if self.accepted_index.contains_key(&id) {
             return Err(Refusal::RepeatedAcceptedId(id));
         }
-        if self.rejected.contains(&id) {
-            return Ok(());
+        self.rejected.try_insert(id).map(|_| ()).map_err(|_| Refusal::CapacityExceeded)
+    }
+
+    /// Reserve capacity to permanently record a fresh rejected [`EventId`] after
+    /// external persistence succeeds.
+    ///
+    /// Dropping the returned [`RejectedIdSlot`] without calling
+    /// [`RejectedIdSlot::commit`] leaves the log unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refusal::RepeatedAcceptedId`] when `id` is already accepted,
+    /// [`Refusal::RepeatedRejectedId`] when `id` is already rejected, or
+    /// [`Refusal::CapacityExceeded`] when the rejected set is already at
+    /// [`Self::max_rejected`].
+    pub fn try_reserve_rejected(
+        &mut self,
+        id: EventId,
+    ) -> Result<RejectedIdSlot<'_>, Refusal<core::convert::Infallible>> {
+        if self.accepted_index.contains_key(&id) {
+            return Err(Refusal::RepeatedAcceptedId(id));
         }
-        if !can_record_rejected(self.rejected.len(), self.max_rejected) {
-            return Err(Refusal::CapacityExceeded);
+        if self.rejected.contains(id) {
+            return Err(Refusal::RepeatedRejectedId(id));
         }
-        self.rejected.insert(id);
-        Ok(())
+        self.rejected.try_reserve_fresh(id).map_err(|_| Refusal::CapacityExceeded)
     }
 
     /// Return a snapshot of accepted and rejected [`EventId`]s.
@@ -570,7 +758,7 @@ impl<E> EventLog<E> {
     pub fn snapshot_ids(&self) -> EventLogIdSnapshot {
         EventLogIdSnapshot {
             accepted: self.accepted.iter().map(Accepted::id).collect(),
-            rejected: self.rejected.clone(),
+            rejected: self.rejected.as_btree_set().clone(),
         }
     }
 
@@ -585,10 +773,10 @@ impl<E> EventLog<E> {
         if self.accepted_index.contains_key(&id) {
             return Err(Refusal::RepeatedAcceptedId(id));
         }
-        if self.rejected.contains(&id) {
+        if self.rejected.contains(id) {
             return Err(Refusal::RepeatedRejectedId(id));
         }
-        if self.accepted.len() >= self.max_events {
+        if self.accepted.len() >= self.max_events.as_usize() {
             return Err(Refusal::CapacityExceeded);
         }
 
@@ -611,17 +799,9 @@ impl<E> EventLog<E> {
             cause_depths.push(self.accepted[cause_idx].depth());
         }
 
-        let Some(depth) = compute_next_depth(&cause_depths) else {
-            return Err(Refusal::CapacityExceeded);
-        };
+        let depth = compute_next_depth_bounded(&cause_depths);
 
         Ok((cause_indices, depth))
-    }
-
-    fn record_fresh_refusal<D>(&mut self, id: EventId, refusal: &Refusal<D>) {
-        if is_fresh_refusal(refusal) {
-            self.rejected.insert(id);
-        }
     }
 
     fn commit_prepared_accepted(&mut self, accepted: Accepted<E>, cause_indices: &[usize]) {

@@ -110,8 +110,21 @@ verin::verus! {
     }
 
     /// Maximum number of [`ScopeRollup`] entries retained in a [`ScopeRollupList`]
-    /// (`10_001`: root scope plus at most one `EnterComposite` per tick up to `MaxTicks`).
-    pub const MAX_SCOPE_ROLLUPS: usize = MAX_SESSION_TICKS as usize + 1;
+    /// (`65_537`: root scope plus at most one `Fact::CompositeEntered` per
+    /// admitted event up to `EventCapacity::MAX`).
+    pub const MAX_SCOPE_ROLLUPS: usize = 65_537;
+
+    /// Formal proof that every session's scope count (`1` root + at most
+    /// `EventCapacity::MAX` child scopes) and single-invocation tick budget
+    /// (`1 + MAX_SESSION_TICKS`) fit inside [`MAX_SCOPE_ROLLUPS`].
+    proof fn lemma_scope_rollups_bounded_by_event_capacity(child_scopes: usize)
+        requires
+            child_scopes <= 65_536,
+        ensures
+            1 + child_scopes <= MAX_SCOPE_ROLLUPS,
+            (MAX_SESSION_TICKS as usize) + 1 <= MAX_SCOPE_ROLLUPS,
+    {
+    }
 
     /// Error returned when a [`ScopeRollupList`] exceeds [`MAX_SCOPE_ROLLUPS`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +161,12 @@ verin::verus! {
 }
 
 const _: () = assert!(
-    MaxTicks::const_new::<MAX_SESSION_TICKS>().as_usize() + 1 == MAX_SCOPE_ROLLUPS,
+    MAX_SCOPE_ROLLUPS == symbiote_event_log::EventCapacity::MAX.as_usize() + 1,
+    "MAX_SCOPE_ROLLUPS must derive from EventCapacity::MAX + 1"
+);
+
+const _: () = assert!(
+    MaxTicks::const_new::<MAX_SESSION_TICKS>().as_usize() < MAX_SCOPE_ROLLUPS,
     "MAX_SCOPE_ROLLUPS must fit root scope plus one child scope per tick up to MaxTicks"
 );
 

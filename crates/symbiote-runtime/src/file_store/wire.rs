@@ -9,7 +9,7 @@ use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{
     Context, ContextId, ContextItemBytes, ContextStore, MAX_CONTEXT_TOTAL_BYTES,
 };
-use symbiote_event_log::{Accepted, CausalDepth, EventId, EventLog};
+use symbiote_event_log::{Accepted, CausalDepth, EventCapacity, EventId, EventLog};
 use symbiote_kernel::{Fact, JobId};
 use symbiote_petri::GuardTag;
 
@@ -146,8 +146,12 @@ pub(super) struct ReplayedLog {
 
 impl ReplayedLog {
     pub(super) const fn empty() -> Self {
+        Self::with_rejected_capacity(EventCapacity::MAX)
+    }
+
+    pub(super) const fn with_rejected_capacity(max_rejected: EventCapacity) -> Self {
         Self {
-            causal_log: EventLog::new(),
+            causal_log: EventLog::with_limits(EventCapacity::MAX, max_rejected),
             rejected: Vec::new(),
             rejected_reason_bytes: 0,
             report_cursor_records: 0,
@@ -211,7 +215,7 @@ pub(super) fn read_bounded_line(
 #[derive(Clone, Copy)]
 pub(super) struct EventLogReplayLimits {
     pub(super) line_bytes: usize,
-    pub(super) rejected_events: usize,
+    pub(super) rejected_events: EventCapacity,
     pub(super) rejected_reason_bytes: usize,
     pub(super) report_cursor_records: usize,
 }
@@ -245,7 +249,7 @@ fn parse_event_log_reader_with_policy_dyn(
     limits: EventLogReplayLimits,
     trailing_policy: TrailingLinePolicy,
 ) -> Result<ReplayedLog, StoreError> {
-    let mut replayed = ReplayedLog::empty();
+    let mut replayed = ReplayedLog::with_rejected_capacity(limits.rejected_events);
     let mut line_num = 0usize;
 
     loop {

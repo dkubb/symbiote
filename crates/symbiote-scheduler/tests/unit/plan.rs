@@ -521,15 +521,16 @@ mod plan_submissions {
     }
 
     #[test]
-    fn preserves_exact_blocked_counts_above_65536_on_enlarged_event_log() {
-        let checked = build_enlarged_created_state(65_538).map(|state| {
+    fn preserves_exact_blocked_counts_at_max_event_capacity() {
+        assert!(symbiote_event_log::EventCapacity::try_from_usize(65_537).is_none());
+        let checked = build_enlarged_created_state(60_000).map(|state| {
             let policy = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
             let disposition = plan_submissions(&state.view(), &policy);
             assert!(matches!(
                 disposition,
                 SessionDisposition::Blocked(counts)
                     if counts.admitted().as_usize() == 1
-                        && counts.queued().as_usize() == 65_537
+                        && counts.queued().as_usize() == 59_999
             ));
         });
         assert_eq!(checked, Some(()));

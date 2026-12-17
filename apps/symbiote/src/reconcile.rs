@@ -16,7 +16,7 @@ use std::path::Path;
 use vstd::prelude::{Seq, View};
 
 use symbiote_atlas::InMemoryPatternCatalog;
-use symbiote_event_log::{Accepted, DEFAULT_MAX_EVENTS, EventId};
+use symbiote_event_log::{Accepted, EventCapacity, EventId};
 use symbiote_kernel::{
     ExecutionState, ExecutionView, Fact, JobId, JobPhase, KernelError, MAX_RETRY_EVIDENCE_PER_JOB,
     RetrySafetyEvidence, RetryWitnessId, SessionId,
@@ -415,9 +415,9 @@ fn validate_reconcile_capacity(
     session_id: SessionId,
     targets: &[JobId],
     evidence: &ReconcileEvidence,
-    max_events: usize,
+    max_events: EventCapacity,
 ) -> Result<(), AppError> {
-    let effective_max = max_events.min(view.event_log().max_events());
+    let effective_max = max_events.min(view.event_log().max_events()).as_usize();
     let current = view.event_log().len();
     let budget = required_reconcile_resources(view, session_id, targets, evidence);
     if current.saturating_add(budget.events) > effective_max {
@@ -466,7 +466,7 @@ fn validate_reconcile_contexts_and_targets(
     session_id: SessionId,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     contexts: &symbiote_context::ContextStore<String>,
-    max_events: usize,
+    max_events: EventCapacity,
 ) -> Result<(), AppError> {
     drop(
         ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
@@ -483,7 +483,7 @@ fn validate_reconcile_contexts_and_targets(
 
 fn validate_reconcile_readonly(
     options: &ReconcileOptions,
-    max_events: usize,
+    max_events: EventCapacity,
 ) -> Result<(), AppError> {
     let dir = Path::new(options.state_dir.as_str());
     if !dir.is_dir() {
@@ -544,7 +544,7 @@ fn validate_reconcile_readonly(
 /// Returns [`AppError`] if `state_dir` is missing, empty, unstarted, corrupt,
 /// locked by an active writer, or has no matching reconcilable `Job`s.
 pub fn reconcile_session_jobs(options: &ReconcileOptions) -> Result<ReconcileSummary, AppError> {
-    reconcile_session_jobs_with_max_events(options, DEFAULT_MAX_EVENTS)
+    reconcile_session_jobs_with_max_events(options, EventCapacity::MAX)
 }
 
 struct LockedReconcileError(AppError);
@@ -565,7 +565,7 @@ fn validate_reconcile_snapshot(
     options: &ReconcileOptions,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     contexts: &symbiote_context::ContextStore<String>,
-    max_events: usize,
+    max_events: EventCapacity,
 ) -> Result<(), AppError> {
     let (state, session_id) = validate_reconcile_event_snapshot(options, snapshot)?;
     validate_reconcile_contexts_and_targets(
@@ -594,7 +594,7 @@ fn checked_reconciled_job_list(
 
 fn reconcile_session_jobs_with_max_events(
     options: &ReconcileOptions,
-    max_events: usize,
+    max_events: EventCapacity,
 ) -> Result<ReconcileSummary, AppError> {
     validate_reconcile_readonly(options, max_events)?;
 

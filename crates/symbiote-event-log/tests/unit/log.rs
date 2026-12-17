@@ -1,5 +1,8 @@
-use super::{can_record_rejected, compute_next_depth};
-use crate::CausalDepth;
+use super::{
+    RejectedIdSet, RejectedIdSetFull, can_record_rejected, compute_next_depth,
+    compute_next_depth_bounded,
+};
+use crate::{CausalDepth, EventCapacity, EventId};
 
 #[test]
 fn can_record_rejected_checks_strict_capacity_bound() {
@@ -21,6 +24,55 @@ fn compute_next_depth_handles_empty_ordered_and_max_slices() {
     assert_eq!(compute_next_depth(&[D1, D2]), Some(D3));
     assert_eq!(compute_next_depth(&[D2, D1]), Some(D3));
     assert_eq!(compute_next_depth(&[D1, CausalDepth::MAX]), None);
+
+    assert_eq!(compute_next_depth_bounded(&[]), D0);
+    assert_eq!(compute_next_depth_bounded(&[D1, D2]), D3);
+    assert_eq!(compute_next_depth_bounded(&[D1, CausalDepth::MAX]), CausalDepth::MAX);
+}
+
+#[test]
+fn rejected_id_set_enforces_capacity_and_idempotency() -> Result<(), Box<dyn std::error::Error>> {
+    let cap = EventCapacity::const_new::<2>();
+    let mut set = RejectedIdSet::new(cap);
+    let id1 = EventId::try_new(1, 1)?;
+    let id2 = EventId::try_new(1, 2)?;
+    let id3 = EventId::try_new(1, 3)?;
+
+    assert!(set.is_empty());
+    assert_eq!(set.len(), 0);
+    assert_eq!(set.capacity(), cap);
+    assert!(!set.contains(id1));
+
+    assert_eq!(set.try_insert(id1), Ok(true));
+    assert_eq!(set.try_insert(id1), Ok(false));
+    assert!(!set.is_empty());
+    assert_eq!(set.len(), 1);
+    assert!(set.contains(id1));
+
+    // Reserve and drop without committing leaves the set unchanged.
+    {
+        let _uncommitted = set.try_reserve_fresh(id2)?;
+    }
+    assert!(!set.contains(id2));
+    assert_eq!(set.len(), 1);
+
+    // Reserve and commit inserts id2.
+    let slot = set.try_reserve_fresh(id2)?;
+    slot.commit();
+    assert_eq!(set.len(), 2);
+    assert!(set.contains(id2));
+    assert_eq!(set.as_btree_set().len(), 2);
+
+    // Existing id remains idempotent even at capacity; fresh id returns typed full error.
+    assert_eq!(set.try_insert(id1), Ok(false));
+    let full = set.try_insert(id3);
+    assert!(matches!(full, Err(err) if err.capacity() == cap));
+    if let Err(err) = full {
+        let _: RejectedIdSetFull = err;
+        assert!(err.to_string().contains("reached capacity 2"));
+    }
+    assert!(set.try_reserve_fresh(id3).is_err());
+    Ok(())
 }
 
 #[test]
@@ -73,7 +125,11 @@ mod event_log {
             let id5 = EventId::try_new(1, 5)?;
             let missing = EventId::try_new(9, 9)?;
 
-            let mut log = EventLog::with_limits(4, 2);
+            let mut log = EventLog::with_limits(
+                crate::EventCapacity::const_new::<4>(),
+                crate::EventCapacity::const_new::<2>(),
+            );
+            assert_eq!(log.rejected_set().capacity(), crate::EventCapacity::const_new::<2>());
 
             assert_eq!(run_once(&mut log, id1, Vec::new(), false, true), Err("persist_err"));
             assert!(!log.contains_accepted(id1));
@@ -113,6 +169,18 @@ mod event_log {
                 run_once(&mut log, id5, vec![missing], false, false),
                 Ok(Err(Refusal::CapacityExceeded))
             );
+
+            assert_eq!(log.try_reserve_rejected(id1).err(), Some(Refusal::RepeatedAcceptedId(id1)));
+            assert_eq!(log.try_reserve_rejected(id2).err(), Some(Refusal::RepeatedRejectedId(id2)));
+            assert_eq!(log.try_reserve_rejected(id4).err(), Some(Refusal::CapacityExceeded));
+
+            let mut reserve_log = EventLog::<SimpleRecord>::with_limits(
+                crate::EventCapacity::const_new::<2>(),
+                crate::EventCapacity::const_new::<1>(),
+            );
+            let slot = reserve_log.try_reserve_rejected(id1)?;
+            slot.commit();
+            assert!(reserve_log.contains_rejected(id1));
 
             Ok(())
         }

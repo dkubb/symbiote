@@ -413,7 +413,8 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
         Err(Refusal::DomainRejected(KernelError::SessionAlreadyStarted))
     );
 
-    let mut bounded = ExecutionState::with_max_events(1);
+    let mut bounded =
+        ExecutionState::with_max_events(symbiote_event_log::EventCapacity::const_new::<1>());
     bounded.apply(Proposal::new(
         ev(1, 1)?,
         Command::StartSession {
@@ -2048,15 +2049,17 @@ fn kernel_09_replay_rejects_tampered_causal_depth() -> TestResult {
     );
 
     // Custom max_events preserves capacity on replay and rejects logs exceeding the bound.
-    let replayed_exact = ExecutionState::replay_with_max_events(valid_events, 3)?;
-    assert_eq!(replayed_exact.event_log().max_events(), 3);
+    let cap3 = symbiote_event_log::EventCapacity::const_new::<3>();
+    let cap2 = symbiote_event_log::EventCapacity::const_new::<2>();
+    let replayed_exact = ExecutionState::replay_with_max_events(valid_events, cap3)?;
+    assert_eq!(replayed_exact.event_log().max_events(), cap3);
     assert_eq!(
-        ExecutionState::replay_with_max_events(valid_events, 2),
+        ExecutionState::replay_with_max_events(valid_events, cap2),
         Err(KernelError::ReplayLogMismatch(ev(1, 3)?))
     );
-    let large_cap = symbiote_event_log::DEFAULT_MAX_EVENTS + 1;
-    let replayed_large = ExecutionState::replay_with_max_events(valid_events, large_cap)?;
-    assert_eq!(replayed_large.event_log().max_events(), large_cap);
+    let max_cap = symbiote_event_log::EventCapacity::MAX;
+    let replayed_max = ExecutionState::replay_with_max_events(valid_events, max_cap)?;
+    assert_eq!(replayed_max.event_log().max_events(), max_cap);
     Ok(())
 }
 

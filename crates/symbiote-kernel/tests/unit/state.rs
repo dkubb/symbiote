@@ -188,7 +188,8 @@ fn witnessed_transition_accessors_and_event_capacity_enforcement() {
     let e1 = EventId::try_new(1, 1).ok();
     let e2 = EventId::try_new(1, 2).ok();
     let checked = wf.zip(e1.zip(e2)).map(|(wf, (e1, e2))| {
-        let mut state = ExecutionState::with_max_events(1);
+        let mut state =
+            ExecutionState::with_max_events(symbiote_event_log::EventCapacity::const_new::<1>());
         let cmd = Command::StartSession {
             session: SessionId::const_new::<1>(),
             workflow: wf,
@@ -218,8 +219,9 @@ fn witnessed_transition_accessors_and_event_capacity_enforcement() {
         assert!(state.view().scope_marking(ROOT_SCOPE_ID).is_some());
 
         // Replay with explicit max_events preserves capacity and still refuses e2.
-        let replayed = ExecutionState::replay_with_max_events(state.event_log().accepted(), 1);
-        assert_eq!(replayed.as_ref().map(|s| s.event_log().max_events()), Ok(1));
+        let cap1 = symbiote_event_log::EventCapacity::const_new::<1>();
+        let replayed = ExecutionState::replay_with_max_events(state.event_log().accepted(), cap1);
+        assert_eq!(replayed.as_ref().map(|s| s.event_log().max_events()), Ok(cap1));
         assert_eq!(
             replayed.map(|mut restored_state| {
                 restored_state.apply(Proposal::new(
@@ -557,7 +559,9 @@ pub(super) mod execution_state {
         #[test]
         fn refuses_capacity_exceeded_before_persisting_domain_rejection_at_rejected_cap() {
             let checked = (|| -> Option<()> {
-                let mut state = ExecutionState::with_max_events(1);
+                let mut state = ExecutionState::with_max_events(
+                    symbiote_event_log::EventCapacity::const_new::<1>(),
+                );
                 let mut persist = StubPersist::default();
                 let e1 = EventId::try_new(1, 1).ok()?;
                 let e2 = EventId::try_new(1, 2).ok()?;
@@ -607,7 +611,9 @@ pub(super) mod execution_state {
                 .zip(EventId::try_new(1, 2).ok())
                 .zip(EventId::try_new(1, 3).ok());
             let checked = single_atomic_workflow().zip(events).map(|(wf, ((e1, e2), e3))| {
-                let mut state = ExecutionState::with_max_events(1);
+                let mut state = ExecutionState::with_max_events(
+                    symbiote_event_log::EventCapacity::const_new::<1>(),
+                );
                 let mut persist = StubPersist::default();
                 assert!(
                     persist
@@ -3092,7 +3098,9 @@ pub(super) mod execution_state {
             let ctx = store.intern(Context::empty()).ok();
             let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
             let checked = wf.zip(ctx).zip(events).map(|((wf, ctx), (e1, e2))| {
-                let mut state = ExecutionState::with_max_events(2);
+                let mut state = ExecutionState::with_max_events(
+                    symbiote_event_log::EventCapacity::const_new::<2>(),
+                );
                 assert!(
                     state
                         .apply_with_contexts(
@@ -3126,11 +3134,13 @@ pub(super) mod execution_state {
                         )
                         .is_ok()
                 );
+                let cap1 = symbiote_event_log::EventCapacity::const_new::<1>();
+                let cap2 = symbiote_event_log::EventCapacity::const_new::<2>();
                 assert_eq!(
                     ExecutionState::replay_with_contexts_and_max_events(
                         state.event_log().accepted(),
                         &store,
-                        1,
+                        cap1,
                     ),
                     Err(KernelError::ReplayLogMismatch(e2))
                 );
@@ -3138,7 +3148,7 @@ pub(super) mod execution_state {
                     ExecutionState::replay_with_contexts_and_max_events(
                         state.event_log().accepted(),
                         &ContextStore::<u32>::new(),
-                        2,
+                        cap2,
                     ),
                     Err(KernelError::MissingContext(ctx))
                 );
@@ -3146,7 +3156,7 @@ pub(super) mod execution_state {
                     ExecutionState::replay_with_contexts_and_max_events(
                         state.event_log().accepted(),
                         &store,
-                        2,
+                        cap2,
                     ),
                     Ok(state)
                 );
@@ -3177,7 +3187,11 @@ pub(super) mod execution_state {
                     )
                     .ok()?;
                 assert_eq!(
-                    ExecutionState::replay_with_contexts_and_max_events(&[bad_cmd], &store, 2),
+                    ExecutionState::replay_with_contexts_and_max_events(
+                        &[bad_cmd],
+                        &store,
+                        symbiote_event_log::EventCapacity::const_new::<2>(),
+                    ),
                     Err(KernelError::UnknownScope(ROOT_SCOPE_ID))
                 );
                 let mut log_bad_val = symbiote_event_log::EventLog::new();
@@ -3199,7 +3213,7 @@ pub(super) mod execution_state {
                     ExecutionState::replay_with_contexts_and_max_events(
                         &[forged_submitted],
                         &store,
-                        2,
+                        symbiote_event_log::EventCapacity::const_new::<2>(),
                     ),
                     Err(KernelError::SessionNotStarted)
                 );
@@ -3262,7 +3276,9 @@ pub(super) mod execution_state {
                 );
                 assert!(!state.event_log().contains_rejected(accepted_id));
 
-                let mut capped = ExecutionState::with_max_events(1);
+                let mut capped = ExecutionState::with_max_events(
+                    symbiote_event_log::EventCapacity::const_new::<1>(),
+                );
                 assert_eq!(capped.restore_rejected(rejected_id), Ok(()));
                 assert_eq!(capped.restore_rejected(rejected_id), Ok(()));
                 if let Ok(extra_id) = EventId::try_new(1, 3) {

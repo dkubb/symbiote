@@ -9,7 +9,9 @@ use symbiote_context::{
     Context, ContextError, ContextId, ContextStore, ContextStoreError, MAX_CONTEXT_ITEMS,
     common_prefix_len,
 };
-use symbiote_event_log::{Accepted, CausalRecord, EventId, EventLog, Proposal, Refusal};
+use symbiote_event_log::{
+    Accepted, CausalRecord, EventCapacity, EventId, EventLog, Proposal, Refusal,
+};
 use symbiote_kernel::{
     CapabilityId, Command, ExecutionState, ExecutionView, Fact, JobId, JobPhase, ReadyTransition,
     RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId, SessionId,
@@ -566,10 +568,10 @@ fn pick_model_event_id(
 /// Returns [`SimError`] if product `EventLog` diverges from the reference model.
 pub fn run_tier0_event_log_model(seed: u64) -> Result<EventLogModelReport, SimError> {
     let mut rng = SimRng::from_u64(seed ^ 0x1319_8a2e_0370_7344);
-    let max_events = 10usize;
-    let max_rejected = 6usize;
+    let max_events = EventCapacity::const_new::<10>();
+    let max_rejected = EventCapacity::const_new::<6>();
     let mut log: EventLog<ModelEvent> = EventLog::with_limits(max_events, max_rejected);
-    let mut model = RefEventLog::new(max_events, max_rejected);
+    let mut model = RefEventLog::new(max_events.as_usize(), max_rejected.as_usize());
     let mut failure = None;
 
     let mut proposals_checked = 0usize;

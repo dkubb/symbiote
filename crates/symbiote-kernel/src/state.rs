@@ -9,7 +9,7 @@ use symbiote_context::{
     EffectiveInput, MAX_CONTEXT_ITEMS, check_slices_byte_limit, common_prefix_len,
 };
 use symbiote_event_log::{
-    Accepted, CausalDepth, DEFAULT_MAX_EVENTS, EventId, EventLog, Proposal, Refusal,
+    Accepted, CausalDepth, EventCapacity, EventId, EventLog, Proposal, Refusal,
 };
 use symbiote_petri::{
     ExitOutputFanout, FireError, GuardTag, GuardedToken, InputPort, IsolatedSplice, Marking,
@@ -543,9 +543,9 @@ impl ExecutionState {
         }
     }
 
-    /// Create an empty `ExecutionState` with an explicit `EventLog` event limit.
+    /// Create an empty `ExecutionState` with an explicit `EventLog` [`EventCapacity`].
     #[must_use]
-    pub const fn with_max_events(max_events: usize) -> Self {
+    pub const fn with_max_events(max_events: EventCapacity) -> Self {
         Self {
             log: EventLog::with_max_events(max_events),
             session: None,
@@ -712,12 +712,12 @@ impl ExecutionState {
         let (witnessed, verified_contributions) = match validated {
             Ok(pair) => pair,
             Err(err) => {
-                if self.log.rejected().len() >= self.log.max_rejected() {
+                let Ok(slot) = self.log.try_reserve_rejected(event_id) else {
                     return Ok(Err(Refusal::CapacityExceeded));
-                }
+                };
                 let refusal = Refusal::DomainRejected(err);
                 persist(Err((event_id, &refusal)))?;
-                let _ = self.log.record_rejected(event_id);
+                slot.commit();
                 return Ok(Err(refusal));
             }
         };
@@ -733,18 +733,18 @@ impl ExecutionState {
     }
 
     /// Reconstruct an entire [`ExecutionState`] purely from accepted [`Fact`]s
-    /// using [`DEFAULT_MAX_EVENTS`] as the `EventLog` event limit.
+    /// using [`EventCapacity::MAX`] as the `EventLog` event limit.
     ///
     /// # Errors
     ///
     /// Returns [`KernelError`] when any fact violates kernel transition laws,
     /// causal `EventLog` admission, or recorded `CausalDepth`.
     pub fn replay(events: &[Accepted<Fact>]) -> Result<Self, KernelError> {
-        Self::replay_with_max_events(events, DEFAULT_MAX_EVENTS)
+        Self::replay_with_max_events(events, EventCapacity::MAX)
     }
 
     /// Reconstruct an entire [`ExecutionState`] purely from accepted [`Fact`]s
-    /// with an explicit `EventLog` event limit.
+    /// with an explicit `EventLog` [`EventCapacity`].
     ///
     /// # Errors
     ///
@@ -752,7 +752,7 @@ impl ExecutionState {
     /// causal `EventLog` admission, `max_events` capacity, or recorded `CausalDepth`.
     pub fn replay_with_max_events(
         events: &[Accepted<Fact>],
-        max_events: usize,
+        max_events: EventCapacity,
     ) -> Result<Self, KernelError> {
         let mut state = Self::with_max_events(max_events);
         for event in events {
@@ -766,7 +766,7 @@ impl ExecutionState {
     }
 
     /// Reconstruct an entire [`ExecutionState`] from accepted [`Fact`]s while
-    /// verifying every `ContextId` against `contexts`, using [`DEFAULT_MAX_EVENTS`].
+    /// verifying every `ContextId` against `contexts`, using [`EventCapacity::MAX`].
     ///
     /// # Errors
     ///
@@ -777,12 +777,12 @@ impl ExecutionState {
         events: &[Accepted<Fact>],
         contexts: &ContextStore<Item>,
     ) -> Result<Self, KernelError> {
-        Self::replay_with_contexts_and_max_events(events, contexts, DEFAULT_MAX_EVENTS)
+        Self::replay_with_contexts_and_max_events(events, contexts, EventCapacity::MAX)
     }
 
     /// Reconstruct an entire [`ExecutionState`] from accepted [`Fact`]s while
     /// verifying every `ContextId` against `contexts`, with an explicit
-    /// `EventLog` event limit.
+    /// `EventLog` [`EventCapacity`].
     ///
     /// # Errors
     ///
@@ -792,7 +792,7 @@ impl ExecutionState {
     pub fn replay_with_contexts_and_max_events<Item: Clone + Eq + Hash + ContextItemBytes>(
         events: &[Accepted<Fact>],
         contexts: &ContextStore<Item>,
-        max_events: usize,
+        max_events: EventCapacity,
     ) -> Result<Self, KernelError> {
         let mut state = Self::with_max_events(max_events);
         for event in events {

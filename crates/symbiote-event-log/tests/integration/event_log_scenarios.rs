@@ -5,7 +5,8 @@
 use std::error::Error;
 
 use symbiote_event_log::{
-    CausalDepth, CausalRecord, DiagnosticTimestamp, EventId, EventLog, Proposal, Refusal,
+    CausalDepth, CausalRecord, DiagnosticTimestamp, EventCapacity, EventId, EventLog, Proposal,
+    Refusal,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -205,7 +206,7 @@ fn el_06_strip_diagnostic_timestamp_before_minting_accepted() -> TestResult {
 /// Bound to `spec/features/event-log.feature` (`@EL-07`).
 #[test]
 fn el_07_enforce_event_capacity_and_maximum_causal_depth() -> TestResult {
-    let mut capped = EventLog::<ScenarioFact>::with_max_events(1);
+    let mut capped = EventLog::<ScenarioFact>::with_max_events(EventCapacity::const_new::<1>());
     let e1 = EventId::try_new(1, 1)?;
     let e2 = EventId::try_new(1, 2)?;
 
@@ -216,7 +217,7 @@ fn el_07_enforce_event_capacity_and_maximum_causal_depth() -> TestResult {
     assert_eq!(capped.len(), 1);
     assert!(capped.contains_rejected(e2));
 
-    let mut deep = EventLog::<ScenarioFact>::with_max_events(66_000);
+    let mut deep = EventLog::<ScenarioFact>::new();
     let mut prev = EventId::try_new(1, 1)?;
     let first = deep.admit(Proposal::new(prev, ScenarioFact::root("")), accept_all())?;
     assert_eq!(first.depth(), CausalDepth::ZERO);
@@ -398,7 +399,7 @@ fn el_12_snapshot_accepted_and_rejected_event_ids_for_recovery() -> TestResult {
 /// Bound to `spec/features/event-log.feature` (`@EL-13`).
 #[test]
 fn el_13_bound_rejected_event_id_set_growth_after_capacity_reached() -> TestResult {
-    let mut log = EventLog::<ScenarioFact>::with_max_events(2);
+    let mut log = EventLog::<ScenarioFact>::with_max_events(EventCapacity::const_new::<2>());
     let e1_1 = EventId::try_new(1, 1)?;
     let e1_2 = EventId::try_new(1, 2)?;
     let e2_1 = EventId::try_new(2, 1)?;
@@ -424,7 +425,7 @@ fn el_13_bound_rejected_event_id_set_growth_after_capacity_reached() -> TestResu
     }
 
     assert_eq!(persist_calls, 2);
-    assert_eq!(log.rejected().len(), log.max_rejected());
+    assert_eq!(log.rejected().len(), log.max_rejected().as_usize());
     assert!(log.contains_rejected(e2_1));
     assert!(log.contains_rejected(e2_2));
     assert!(!log.contains_rejected(e2_3));
@@ -433,6 +434,6 @@ fn el_13_bound_rejected_event_id_set_growth_after_capacity_reached() -> TestResu
     assert_eq!(log.record_rejected(e2_1), Ok(()));
     assert_eq!(log.record_rejected(e2_2), Ok(()));
     assert_eq!(log.record_rejected(e2_3), Err(Refusal::CapacityExceeded));
-    assert_eq!(log.rejected().len(), log.max_rejected());
+    assert_eq!(log.rejected().len(), log.max_rejected().as_usize());
     Ok(())
 }

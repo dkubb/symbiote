@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use symbiote_event_log::DEFAULT_MAX_EVENTS;
+use symbiote_event_log::EventCapacity;
 use symbiote_kernel::{ArtifactDigest, ArtifactDigestError, DigestAlgorithm};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::int;
@@ -109,8 +109,8 @@ verin::verus! {
 }
 
 const _: () = assert!(
-    DEFAULT_MAX_FILE_ARTIFACTS == DEFAULT_MAX_EVENTS,
-    "DEFAULT_MAX_FILE_ARTIFACTS must match DEFAULT_MAX_EVENTS"
+    DEFAULT_MAX_FILE_ARTIFACTS == EventCapacity::MAX.as_usize(),
+    "DEFAULT_MAX_FILE_ARTIFACTS must match EventCapacity::MAX"
 );
 const _: () = assert!(
     (DEFAULT_MAX_FILE_ARTIFACT_BYTES as u64) <= DEFAULT_MAX_FILE_ARTIFACT_TOTAL_BYTES,

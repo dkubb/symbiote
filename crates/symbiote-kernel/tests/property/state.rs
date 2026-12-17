@@ -623,10 +623,15 @@ pub(super) mod execution_state {
                 .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
                 let mut store = ContextStore::<u32>::new();
                 let ctx = store.intern(Context::empty()).ok();
-                if let (Some(wf), Some(ctx), Ok(e1), Ok(e2)) =
-                    (wf, ctx, EventId::try_new(1, 1), EventId::try_new(1, 2))
-                {
-                    let mut state = ExecutionState::with_max_events(max_events.max(2));
+                if let (Some(wf), Some(ctx), Ok(e1), Ok(e2), Some(build_cap), Some(replay_cap)) = (
+                    wf,
+                    ctx,
+                    EventId::try_new(1, 1),
+                    EventId::try_new(1, 2),
+                    symbiote_event_log::EventCapacity::try_from_usize(max_events.max(2)),
+                    symbiote_event_log::EventCapacity::try_from_usize(max_events.max(1)),
+                ) {
+                    let mut state = ExecutionState::with_max_events(build_cap);
                     let s1 = state.apply_with_contexts(
                         Proposal::new(
                             e1,
@@ -656,12 +661,12 @@ pub(super) mod execution_state {
                     let replayed = ExecutionState::replay_with_contexts_and_max_events(
                         state.event_log().accepted(),
                         &replay_store,
-                        max_events,
+                        replay_cap,
                     );
                     if !present {
                         prop_assert_eq!(replayed, Err(KernelError::MissingContext(ctx)));
-                    } else if max_events < 2 {
-                        let expected_id = state.event_log().accepted()[max_events].id();
+                    } else if replay_cap.as_usize() < 2 {
+                        let expected_id = state.event_log().accepted()[replay_cap.as_usize()].id();
                         prop_assert_eq!(replayed, Err(KernelError::ReplayLogMismatch(expected_id)));
                     } else {
                         prop_assert_eq!(replayed, Ok(state));
@@ -897,8 +902,11 @@ pub(super) mod execution_state {
             }
 
             #[test]
-            fn returns_capacity_exceeded_at_rejected_cap(cap in 0usize..=4) {
-                let mut state = ExecutionState::with_max_events(cap);
+            fn returns_capacity_exceeded_at_rejected_cap(cap in 1usize..=4) {
+                let Some(event_cap) = symbiote_event_log::EventCapacity::try_from_usize(cap) else {
+                    return Ok(());
+                };
+                let mut state = ExecutionState::with_max_events(event_cap);
                 for seq in 1..=u64::try_from(cap).unwrap_or(0) {
                     if let Ok(id) = EventId::try_new(1, seq) {
                         prop_assert_eq!(state.restore_rejected(id), Ok(()));
@@ -1446,7 +1454,7 @@ mod replay_depth {
 
         #[test]
         fn replay_with_max_events_enforces_and_preserves_capacity(
-            max_events in 0usize..=8,
+            max_events in 1usize..=8,
             session_raw in 1u64..=1_000,
         ) {
             let p1 = PlaceId::const_new::<1>();
@@ -1461,15 +1469,17 @@ mod replay_depth {
             .ok()
             .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
             .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-            if let (Some(wf), Some(session), Ok(e1), Ok(e2), Ok(e3)) = (
+            if let (Some(wf), Some(session), Ok(e1), Ok(e2), Ok(e3), Some(build_cap), Some(replay_cap)) = (
                 wf,
                 SessionId::try_from_u64(session_raw),
                 EventId::try_new(1, 1),
                 EventId::try_new(1, 2),
                 EventId::try_new(1, 3),
+                symbiote_event_log::EventCapacity::try_from_usize(max_events.max(3)),
+                symbiote_event_log::EventCapacity::try_from_usize(max_events),
             ) {
                 let job = JobId::const_new::<1>();
-                let mut state = ExecutionState::with_max_events(max_events.max(3));
+                let mut state = ExecutionState::with_max_events(build_cap);
                 let s1 = state.apply(Proposal::new(
                     e1,
                     Command::StartSession {
@@ -1492,12 +1502,12 @@ mod replay_depth {
                 prop_assert!(s1.is_ok() && s2.is_ok() && s3.is_ok());
 
                 let events = state.event_log().accepted();
-                let replayed = ExecutionState::replay_with_max_events(events, max_events);
+                let replayed = ExecutionState::replay_with_max_events(events, replay_cap);
                 if max_events < events.len() {
                     let expected_fail_id = events[max_events].id();
                     prop_assert_eq!(replayed, Err(KernelError::ReplayLogMismatch(expected_fail_id)));
                 } else {
-                    prop_assert_eq!(replayed.as_ref().map(|s| s.event_log().max_events()), Ok(max_events));
+                    prop_assert_eq!(replayed.as_ref().map(|s| s.event_log().max_events()), Ok(replay_cap));
                     prop_assert_eq!(replayed, Ok(state));
                 }
             }

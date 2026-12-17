@@ -142,7 +142,7 @@ fn sample_worker_succeeded(
 const fn test_limits(line_bytes: usize) -> EventLogReplayLimits {
     EventLogReplayLimits {
         line_bytes,
-        rejected_events: 1024,
+        rejected_events: symbiote_event_log::EventCapacity::const_new::<1024>(),
         rejected_reason_bytes: 64 * 1024,
         report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
     }
@@ -455,7 +455,7 @@ mod file_event_log_store {
                             Path::new("event_log.jsonl"),
                             EventLogReplayLimits {
                                 line_bytes: 1024,
-                                rejected_events: 16,
+                                rejected_events: symbiote_event_log::EventCapacity::const_new::<16>(),
                                 rejected_reason_bytes: 1024,
                                 report_cursor_records: 1,
                             },
@@ -1634,7 +1634,7 @@ mod file_event_log_store {
                     p,
                     EventLogReplayLimits {
                         line_bytes: 1024,
-                        rejected_events: 1,
+                        rejected_events: symbiote_event_log::EventCapacity::const_new::<1>(),
                         rejected_reason_bytes: 1024,
                         report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
                     },
@@ -1649,7 +1649,7 @@ mod file_event_log_store {
                     p,
                     EventLogReplayLimits {
                         line_bytes: 1024,
-                        rejected_events: 10,
+                        rejected_events: symbiote_event_log::EventCapacity::const_new::<10>(),
                         rejected_reason_bytes: 6,
                         report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
                     },
@@ -1660,7 +1660,7 @@ mod file_event_log_store {
             // Live persist_rejected enforces both caps before writing to disk.
             let dir = TempSessionDir::new("rejected-caps").ok()?;
             let mut store = FileEventLogStore::open(dir.path()).ok()?;
-            store.max_rejected_events = 1;
+            store.max_rejected_events = symbiote_event_log::EventCapacity::const_new::<1>();
             assert_eq!(store.persist_rejected(r1, "abcd"), Ok(()));
             assert!(matches!(
                 store.persist_rejected(r2, "x"),
@@ -1668,7 +1668,7 @@ mod file_event_log_store {
             ));
             assert_eq!(store.rejected_reasons().len(), 1);
 
-            store.max_rejected_events = 10;
+            store.max_rejected_events = symbiote_event_log::EventCapacity::const_new::<10>();
             store.max_rejected_reason_bytes = 6;
             assert!(matches!(
                 store.persist_rejected(r2, "efgh"),
@@ -1878,11 +1878,12 @@ mod file_event_log_store {
             let rej_id = EventId::try_new(9, 1).ok()?;
 
             let mut store = FileEventLogStore::open(dir.path()).ok()?;
+            let cap1 = symbiote_event_log::EventCapacity::const_new::<1>();
             store.causal_log = symbiote_event_log::EventLog::with_limits(
-                symbiote_event_log::DEFAULT_MAX_EVENTS,
-                1,
+                symbiote_event_log::EventCapacity::MAX,
+                cap1,
             );
-            store.max_rejected_events = 1;
+            store.max_rejected_events = cap1;
             assert_eq!(store.persist_rejected(rej_id, "at cap"), Ok(()));
 
             let res = store.persist_accepted(&ev2_missing_cause);
@@ -1904,7 +1905,7 @@ mod file_event_log_store {
             Path::new("event_log.jsonl"),
             super::super::EventLogReplayLimits {
                 line_bytes: 1024,
-                rejected_events: 16,
+                rejected_events: symbiote_event_log::EventCapacity::const_new::<16>(),
                 rejected_reason_bytes: 1024,
                 report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
             },

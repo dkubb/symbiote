@@ -42,7 +42,8 @@ mod run_tier0_event_log_model {
 
         // Exercise same-producer violation and verdict_matches negative arm directly.
         if let (Ok(e1), Ok(e2)) = (EventId::try_new(1, 2), EventId::try_new(1, 1)) {
-            let mut log: EventLog<ModelEvent> = EventLog::with_limits(4, 4);
+            let cap4 = symbiote_event_log::EventCapacity::const_new::<4>();
+            let mut log: EventLog<ModelEvent> = EventLog::with_limits(cap4, cap4);
             let mut model = RefEventLog::new(4, 4);
             let ev1 = ModelEvent { causes: vec![], domain_ok: true };
             let r1 = log.admit(Proposal::new(e1, ev1.clone()), |_, _| Ok::<(), u8>(()));

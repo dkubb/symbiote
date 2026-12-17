@@ -655,4 +655,32 @@ verin::verus! {
     {
         lemma_depth_view_independent_seq(log_a.accepted, log_b.accepted, i, j);
     }
+
+    /// Law: every accepted fact at index `i` in a well-formed `EventLog` has
+    /// `depth <= i`. Consequently, whenever `accepted.len() < 65_536`, every
+    /// existing cause has `depth < 65_535` (`CausalDepth::MAX`) and the next
+    /// admitted fact's depth never overflows `CausalDepth`.
+    pub proof fn lemma_depth_bounded_by_index(accepted: Seq<SpecAccepted>, i: int)
+        requires
+            spec_depths_exact(accepted),
+            0 <= i < accepted.len(),
+        ensures
+            accepted[i].depth <= i as nat,
+        decreases i,
+    {
+        assert(spec_valid_depth_at(accepted, i));
+        if accepted[i].causes.len() == 0 {
+            assert(accepted[i].depth == 0);
+        } else {
+            let (k, j) = choose|k: int, j: int|
+                0 <= k < accepted[i].causes.len()
+                && 0 <= j < i
+                && (#[trigger] accepted[j]).id == (#[trigger] accepted[i].causes[k])
+                && accepted[i].depth == accepted[j].depth + 1;
+            lemma_depth_bounded_by_index(accepted, j);
+            assert(accepted[j].depth <= j as nat);
+            assert(j < i);
+            assert(accepted[i].depth <= i as nat);
+        }
+    }
 }

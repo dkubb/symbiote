@@ -78,7 +78,10 @@ mod persisted {
         #[cfg(test)]
         #[inline]
         #[must_use]
-        pub(super) const fn with_max_events(store: S, max_events: usize) -> Self {
+        pub(super) const fn with_max_events(
+            store: S,
+            max_events: symbiote_event_log::EventCapacity,
+        ) -> Self {
             Self {
                 state: ExecutionState::with_max_events(max_events),
                 store,
@@ -1527,7 +1530,7 @@ where
 
     fn ensure_event_log_capacity(&self) -> Result<(), RuntimeError> {
         let log = self.persisted.view().event_log();
-        if log.len() >= log.max_events() {
+        if log.len() >= log.max_events().as_usize() {
             return Err(RuntimeError::EventLogCapacityExceeded);
         }
         Ok(())
@@ -1828,7 +1831,7 @@ where
         mut pending: PendingWorkerReport<Item>,
     ) -> Result<TickOutcome, RuntimeError> {
         let log = self.persisted.view().event_log();
-        if log.len() >= log.max_events() {
+        if log.len() >= log.max_events().as_usize() {
             self.pending_reports.push_front(pending);
             return Err(RuntimeError::EventLogCapacityExceeded);
         }
