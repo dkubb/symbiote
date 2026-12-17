@@ -2128,6 +2128,8 @@ pub(in crate::coordinator) mod coordinator {
                 worker_replaced_fresh: false,
                 persisted_report_metadata: BTreeMap::new(),
                 persisted_reports: BTreeMap::new(),
+                steering_state: crate::CoordinatorSteeringState::Running,
+                pending_guidance: VecDeque::new(),
             };
             let tag = GuardTag::const_new::<1>();
             let j1 = JobId::const_new::<1>();
@@ -2439,6 +2441,8 @@ pub(in crate::coordinator) mod coordinator {
             worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
+            steering_state: crate::CoordinatorSteeringState::Running,
+            pending_guidance: VecDeque::new(),
         }
     }
 
@@ -2524,6 +2528,8 @@ pub(in crate::coordinator) mod coordinator {
                 worker_replaced_fresh: false,
                 persisted_report_metadata: BTreeMap::new(),
                 persisted_reports: BTreeMap::new(),
+                steering_state: crate::CoordinatorSteeringState::Running,
+                pending_guidance: VecDeque::new(),
             };
             coord.start_session(SessionId::const_new::<1>(), wf, Context::empty(), tag).ok()?;
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -10928,6 +10934,8 @@ pub(in crate::coordinator) mod coordinator {
                     worker_replaced_fresh: false,
                     persisted_report_metadata: BTreeMap::new(),
                     persisted_reports: BTreeMap::new(),
+                    steering_state: crate::CoordinatorSteeringState::Running,
+                    pending_guidance: VecDeque::new(),
                 };
                 drop(
                     coord
@@ -14011,6 +14019,269 @@ pub(in crate::coordinator) mod coordinator {
                 Some(())
             })();
             assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod steering_state {
+        use super::*;
+        use crate::CoordinatorSteeringState;
+
+        #[test]
+        fn defaults_to_running_and_reflects_pause_resume_transitions() {
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                MockWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::<String>::new(),
+            );
+            assert_eq!(coord.steering_state(), CoordinatorSteeringState::Running);
+            assert_eq!(coord.pause_admissions(), CoordinatorSteeringState::Paused);
+            assert_eq!(coord.steering_state(), CoordinatorSteeringState::Paused);
+            assert_eq!(coord.resume_admissions(), CoordinatorSteeringState::Running);
+            assert_eq!(coord.steering_state(), CoordinatorSteeringState::Running);
+        }
+    }
+
+    mod pause_admissions {
+        use super::*;
+        use crate::CoordinatorSteeringState;
+
+        #[test]
+        fn pauses_job_submission_while_draining_in_flight_reports() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<501>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.pause_admissions(), CoordinatorSteeringState::Paused);
+                // Materialize atomic transition -> JobCreated.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                // Submission is withheld while paused.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(coord.worker().dispatched.len(), 0);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod resume_admissions {
+        use super::*;
+        use crate::{CoordinatorSteeringState, SteeringGuidance};
+
+        #[test]
+        fn resumes_submission_and_delivers_pending_guidance() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<502>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.pause_admissions(), CoordinatorSteeringState::Paused);
+                let g1 = SteeringGuidance::try_new("stay focused".to_owned()).ok()?;
+                assert_eq!(coord.inject_guidance(g1), Ok(1));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(coord.pending_guidance().len(), 1);
+
+                assert_eq!(coord.resume_admissions(), CoordinatorSteeringState::Running);
+                // Default WorkerPort::deliver_steering_guidance is called and queue clears on Ok.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert!(coord.pending_guidance().is_empty());
+                assert_eq!(coord.worker().dispatched.len(), 1);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod inject_guidance {
+        use super::*;
+        use crate::{MAX_PENDING_STEERING_GUIDANCE, SteeringError, SteeringGuidance};
+
+        #[test]
+        fn enforces_queue_limit_and_preserves_guidance_when_dispatch_rejects() {
+            let checked = (|| -> Option<()> {
+                let tag = GuardTag::const_new::<1>();
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let worker = MockWorker {
+                    reject_dispatch: Some("worker busy".to_owned()),
+                    ..MockWorker::default()
+                };
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<503>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                let g1 = SteeringGuidance::try_new("keep retrying".to_owned()).ok()?;
+                assert_eq!(coord.inject_guidance(g1.clone()), Ok(1));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // JobCreated
+                assert!(matches!(coord.tick(), Err(RuntimeError::Worker(_))));
+                // Guidance remains buffered when dispatch rejects.
+                assert_eq!(coord.pending_guidance().len(), 1);
+                assert_eq!(coord.pending_guidance().front(), Some(&g1));
+
+                // Fill remaining slots up to MAX_PENDING_STEERING_GUIDANCE.
+                for idx in 1..MAX_PENDING_STEERING_GUIDANCE {
+                    let item = SteeringGuidance::try_new(format!("g-{idx}")).ok()?;
+                    assert_eq!(coord.inject_guidance(item), Ok(idx + 1));
+                }
+                let overflow = SteeringGuidance::try_new("overflow".to_owned()).ok()?;
+                assert_eq!(
+                    coord.inject_guidance(overflow),
+                    Err(SteeringError::QueueFull { max: MAX_PENDING_STEERING_GUIDANCE })
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod pending_guidance {
+        use super::*;
+        use crate::SteeringGuidance;
+
+        #[test]
+        fn returns_buffered_guidance_in_fifo_order_across_with_artifact_store() {
+            let checked = (|| -> Option<()> {
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                    MockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<String>::new(),
+                );
+                let g1 = SteeringGuidance::try_new("first".to_owned()).ok()?;
+                let g2 = SteeringGuidance::try_new("second".to_owned()).ok()?;
+                assert_eq!(coord.inject_guidance(g1.clone()), Ok(1));
+                assert_eq!(coord.inject_guidance(g2.clone()), Ok(2));
+                let coord = coord.with_artifact_store(crate::InMemoryArtifactStore::new());
+                let items: Vec<&SteeringGuidance> = coord.pending_guidance().iter().collect();
+                assert_eq!(items, vec![&g1, &g2]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+mod coordinator_steering_state {
+    use core::str::FromStr as _;
+
+    use super::super::CoordinatorSteeringState;
+
+    mod allows_admissions {
+        use super::*;
+
+        #[test]
+        fn partitions_running_and_paused_wire_forms() {
+            assert_eq!(CoordinatorSteeringState::default(), CoordinatorSteeringState::Running);
+            assert!(CoordinatorSteeringState::Running.allows_admissions());
+            assert!(!CoordinatorSteeringState::Paused.allows_admissions());
+            assert_eq!(
+                CoordinatorSteeringState::parse("running"),
+                Ok(CoordinatorSteeringState::Running)
+            );
+            assert_eq!(
+                CoordinatorSteeringState::from_str("paused"),
+                Ok(CoordinatorSteeringState::Paused)
+            );
+            assert!(CoordinatorSteeringState::parse("invalid").is_err());
+        }
+    }
+
+    mod is_paused {
+        use super::*;
+
+        #[test]
+        fn matches_negation_of_allows_admissions() {
+            use verin::ClosedSet as _;
+
+            for (idx, &state) in CoordinatorSteeringState::members().iter().enumerate() {
+                assert_eq!(state.index(), idx);
+                assert_eq!(*state.refined_index().as_inner(), idx);
+                assert_eq!(CoordinatorSteeringState::verus_from_index(idx), Some(state));
+                assert_eq!(
+                    CoordinatorSteeringState::verus_parse_bytes(state.as_str().as_bytes()),
+                    Some(state)
+                );
+                assert_eq!(state.to_string(), state.as_str());
+                assert_eq!(state.is_paused(), !state.allows_admissions());
+            }
+            assert_eq!(CoordinatorSteeringState::verus_from_index(2), None);
+            assert_eq!(CoordinatorSteeringState::verus_parse_bytes(b"other"), None);
+            assert!(CoordinatorSteeringState::from_str("other").is_err());
+        }
+    }
+}
+
+mod steering_guidance {
+    use core::str::FromStr as _;
+
+    use super::super::{MAX_STEERING_GUIDANCE_BYTES, SteeringGuidance};
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn trims_ascii_whitespace_and_rejects_empty_or_oversized() {
+            let valid = SteeringGuidance::try_new("  focus tests  ".to_owned());
+            assert_eq!(valid.as_ref().map(SteeringGuidance::as_str), Ok("focus tests"));
+            assert_eq!(valid.as_ref().map(ToString::to_string).as_deref(), Ok("focus tests"));
+            assert_eq!(SteeringGuidance::from_str("  focus tests  "), valid);
+            assert_eq!(valid.map(SteeringGuidance::into_inner).as_deref(), Ok("focus tests"));
+            assert!(SteeringGuidance::try_new("   ".to_owned()).is_err());
+            assert!(SteeringGuidance::from_str("   ").is_err());
+            assert!(SteeringGuidance::try_new("a".repeat(MAX_STEERING_GUIDANCE_BYTES)).is_ok());
+            assert!(
+                SteeringGuidance::try_new("a".repeat(MAX_STEERING_GUIDANCE_BYTES + 1)).is_err()
+            );
+        }
+    }
+}
+
+mod steering_error {
+    use super::super::{MAX_PENDING_STEERING_GUIDANCE, SteeringError};
+
+    mod fmt {
+        use super::*;
+
+        #[test]
+        fn formats_queue_full_error_deterministically() {
+            let err = SteeringError::QueueFull { max: MAX_PENDING_STEERING_GUIDANCE };
+            assert!(err.to_string().contains(&MAX_PENDING_STEERING_GUIDANCE.to_string()));
         }
     }
 }

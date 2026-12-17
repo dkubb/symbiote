@@ -8208,3 +8208,162 @@ fn rt_35_disk_recovery(
     drop(std::fs::remove_dir_all(&dir));
     Some(())
 }
+
+#[derive(Default)]
+struct Rt36SteeringCaptureWorker {
+    dispatched: Vec<JobId>,
+    delivered: Vec<(JobId, Vec<symbiote_runtime::SteeringGuidance>)>,
+    reports: VecDeque<WorkerReport<String>>,
+}
+
+impl WorkerPort<String> for Rt36SteeringCaptureWorker {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.dispatched.push(job.job_id);
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, _job: JobId) {}
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.reports.pop_front()
+    }
+
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
+    fn deliver_steering_guidance(
+        &mut self,
+        job: JobId,
+        guidance: &[symbiote_runtime::SteeringGuidance],
+    ) {
+        self.delivered.push((job, guidance.to_vec()));
+    }
+}
+
+fn assert_rt_36_overflow_fails_closed() -> Option<()> {
+    use symbiote_runtime::{MAX_PENDING_STEERING_GUIDANCE, SteeringError, SteeringGuidance};
+
+    let mut overflow_coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+        Rt36SteeringCaptureWorker::default(),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        ContextStore::<String>::new(),
+    );
+    for idx in 0..MAX_PENDING_STEERING_GUIDANCE {
+        let entry = SteeringGuidance::try_new(format!("hint-{idx}")).ok()?;
+        assert_eq!(overflow_coord.inject_guidance(entry), Ok(idx + 1));
+    }
+    let extra = SteeringGuidance::try_new("overflow".to_owned()).ok()?;
+    assert_eq!(
+        overflow_coord.inject_guidance(extra),
+        Err(SteeringError::QueueFull { max: MAX_PENDING_STEERING_GUIDANCE })
+    );
+    Some(())
+}
+
+// @RT-36
+#[test]
+fn rt_36_coordinator_steering_pause_inject_guidance_and_resume() {
+    use symbiote_runtime::{
+        CoordinatorSteeringState, OrderedWorkerPort, SequencedWorkerReport, SteeringGuidance,
+    };
+
+    let checked = (|| -> Option<()> {
+        let tag = GuardTag::const_new::<1>();
+        let wf =
+            sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()]).ok()?;
+        let worker = OrderedWorkerPort::new(Rt36SteeringCaptureWorker::default());
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+
+        assert_eq!(coord.steering_state(), CoordinatorSteeringState::Running);
+        drop(coord.start_session(SessionId::const_new::<437>(), wf, Context::empty(), tag).ok()?);
+
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let j1 = JobId::const_new::<1>();
+        assert_eq!(coord.worker().inner().dispatched, vec![j1]);
+
+        coord
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: symbiote_runtime::JobReportSeq::const_new::<1>(),
+                report: WorkerReport::Started { job: j1 },
+            })
+            .ok()?;
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+        assert_eq!(coord.pause_admissions(), CoordinatorSteeringState::Paused);
+        assert_eq!(coord.steering_state(), CoordinatorSteeringState::Paused);
+        let g1 = SteeringGuidance::try_new("  prioritize determinism  ".to_owned()).ok()?;
+        let g2 = SteeringGuidance::try_new("keep diff minimal".to_owned()).ok()?;
+        assert_eq!(coord.inject_guidance(g1.clone()), Ok(1));
+        assert_eq!(coord.inject_guidance(g2.clone()), Ok(2));
+        assert_eq!(coord.pending_guidance().len(), 2);
+
+        coord
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: symbiote_runtime::JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["step1".to_owned()],
+                    expansion: None,
+                },
+            })
+            .ok()?;
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+        assert_eq!(coord.worker().inner().dispatched, vec![j1]);
+        assert_eq!(coord.worker().inner().delivered.len(), 0);
+
+        assert_rt_36_overflow_fails_closed()?;
+
+        assert_eq!(coord.resume_admissions(), CoordinatorSteeringState::Running);
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let j2 = JobId::const_new::<2>();
+        assert_eq!(coord.worker().inner().dispatched, vec![j1, j2]);
+        assert_eq!(coord.worker().inner().delivered, vec![(j2, vec![g1, g2])]);
+        assert_eq!(coord.pending_guidance().len(), 0);
+
+        coord
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: symbiote_runtime::JobReportSeq::const_new::<1>(),
+                report: WorkerReport::Started { job: j2 },
+            })
+            .ok()?;
+        coord
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: symbiote_runtime::JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: vec!["step2".to_owned()],
+                    expansion: None,
+                },
+            })
+            .ok()?;
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert!(coord.view().event_log().rejected().is_empty());
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

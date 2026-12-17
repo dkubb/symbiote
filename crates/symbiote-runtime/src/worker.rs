@@ -11,6 +11,7 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, TransitionId, WorkflowNet};
 
+use crate::coordinator::SteeringGuidance;
 use crate::domain::{
     JobReportCursor, JobReportSeq, ReportSeqDisposition, SessionBinding, WorkerJobOwnership,
     WorkerRetentionState, WorkerSessionError, WorkerSessionSlot, check_report_seq,
@@ -448,6 +449,12 @@ pub trait WorkerPort<Item> {
     /// advance past already-persisted worker reports, and preserve post-`MAX`
     /// sequence exhaustion.
     fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+    /// Receive bounded operator [`SteeringGuidance`] queued on `Coordinator`
+    /// immediately before [`Self::dispatch`] is called for `job`.
+    ///
+    /// Defaults to a no-op for workers that do not consume steering guidance.
+    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 }
 
 /// Maximum out-of-order future [`SequencedWorkerReport`]s buffered per `Job` while
@@ -1174,6 +1181,10 @@ where
 
     fn restore_job_report_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
         self.orderer.restore_job_cursor(job, cursor);
+    }
+
+    fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
+        self.inner.deliver_steering_guidance(job, guidance);
     }
 }
 
