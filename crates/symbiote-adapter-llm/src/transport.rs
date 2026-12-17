@@ -29,7 +29,7 @@ use symbiote_adapter_cli::{
 use vstd::prelude::{Seq, View, int, reveal_strlit};
 
 use crate::config::{
-    BearerToken, EndpointUrl, MAX_TIMEOUT_SECS, TimeoutSecs, timeout_secs_from_u16,
+    BearerToken, EndpointUrl, GeminiApiKey, MAX_TIMEOUT_SECS, TimeoutSecs, timeout_secs_from_u16,
 };
 
 /// Canonical `curl` exit code for operation timeout (`CURLE_OPERATION_TIMEDOUT`).
@@ -200,6 +200,7 @@ verin::verus! {
     enum HeaderNameRepr {
         ContentType,
         Authorization,
+        XGoogApiKey,
         Custom(CustomHeaderName),
     }
 
@@ -216,6 +217,7 @@ verin::verus! {
             match &self.0 {
                 HeaderNameRepr::ContentType => vstd::utf8::encode_utf8("Content-Type"@),
                 HeaderNameRepr::Authorization => vstd::utf8::encode_utf8("Authorization"@),
+                HeaderNameRepr::XGoogApiKey => vstd::utf8::encode_utf8("x-goog-api-key"@),
                 HeaderNameRepr::Custom(name) => name@,
             }
         }
@@ -246,6 +248,13 @@ verin::verus! {
                     }
                     "Authorization"
                 }
+                HeaderNameRepr::XGoogApiKey => {
+                    proof {
+                        reveal_strlit("x-goog-api-key");
+                        lemma_ascii_encode_utf8_len("x-goog-api-key"@);
+                    }
+                    "x-goog-api-key"
+                }
                 HeaderNameRepr::Custom(name) => name.as_str(),
             }
         }
@@ -258,6 +267,9 @@ impl HttpHeaderName {
 
     /// Canonical `Authorization` header name.
     pub const AUTHORIZATION: Self = Self(HeaderNameRepr::Authorization);
+
+    /// Canonical `x-goog-api-key` header name for Gemini HTTP API authentication.
+    pub const X_GOOG_API_KEY: Self = Self(HeaderNameRepr::XGoogApiKey);
 }
 
 impl Clone for HeaderNameRepr {
@@ -266,6 +278,7 @@ impl Clone for HeaderNameRepr {
         match self {
             Self::ContentType => Self::ContentType,
             Self::Authorization => Self::Authorization,
+            Self::XGoogApiKey => Self::XGoogApiKey,
             Self::Custom(name) => Self::Custom(name.clone()),
         }
     }
@@ -487,13 +500,15 @@ impl FromStr for HttpHeaderPlainValue {
 }
 
 verin::verus! {
-    /// Validated HTTP header value separating plain headers from redacted bearer credentials.
+    /// Validated HTTP header value separating plain headers from redacted credentials.
     #[derive(PartialEq, Eq, Hash)]
     pub enum HttpHeaderValue {
         /// Single-line printable non-secret header value.
         Plain(HttpHeaderPlainValue),
         /// Sealed bearer credential encoded on the wire as `Bearer <token>` and always redacted in `Debug`.
         Bearer(BearerToken),
+        /// Sealed Gemini API key encoded on the wire as `<key>` and always redacted in `Debug`.
+        ApiKey(GeminiApiKey),
     }
 
     /// Validated single HTTP request header whose name and value cannot contain CR/LF.
@@ -504,7 +519,7 @@ verin::verus! {
     pub struct HttpHeader {
         /// Validated HTTP header field name.
         pub name: HttpHeaderName,
-        /// Validated HTTP header value (plain or redacted bearer credential).
+        /// Validated HTTP header value (plain, redacted bearer credential, or redacted API key).
         pub value: HttpHeaderValue,
     }
 
@@ -537,6 +552,20 @@ verin::verus! {
             Self {
                 name: HttpHeaderName(HeaderNameRepr::Authorization),
                 value: HttpHeaderValue::Bearer(token),
+            }
+        }
+
+        /// Construct an `x-goog-api-key: <api_key>` header carrying a sealed [`GeminiApiKey`].
+        #[inline]
+        #[must_use]
+        pub const fn gemini_api_key(api_key: GeminiApiKey) -> (out: Self)
+            ensures
+                out.name@ == vstd::utf8::encode_utf8("x-goog-api-key"@),
+                out.value == HttpHeaderValue::ApiKey(api_key),
+        {
+            Self {
+                name: HttpHeaderName(HeaderNameRepr::XGoogApiKey),
+                value: HttpHeaderValue::ApiKey(api_key),
             }
         }
 
@@ -645,6 +674,27 @@ verin::verus! {
             Self { items }
         }
 
+        /// Construct [`HttpHeaders`] for a Gemini JSON request with an optional sealed [`GeminiApiKey`].
+        ///
+        /// Statically verified to fit within [`MAX_HTTP_HEADERS`] with zero silent fallbacks.
+        #[must_use]
+        pub fn for_gemini_json_request(api_key: Option<GeminiApiKey>) -> (out: Self)
+            ensures
+                out@.len() == if api_key is Some { 2usize } else { 1usize },
+                out@.len() <= MAX_HTTP_HEADERS,
+                out@[0].name@ == vstd::utf8::encode_utf8("Content-Type"@),
+        {
+            proof {
+                lemma_json_request_headers_fit_in_max();
+            }
+            let mut items = Vec::with_capacity(if api_key.is_some() { 2 } else { 1 });
+            items.push(HttpHeader::content_type_json());
+            if let Some(key) = api_key {
+                items.push(HttpHeader::gemini_api_key(key));
+            }
+            Self { items }
+        }
+
         /// Borrow the underlying [`HttpHeader`] slice.
         #[inline]
         #[must_use]
@@ -667,6 +717,7 @@ impl Clone for HttpHeaderValue {
         match self {
             Self::Plain(value) => Self::Plain(value.clone()),
             Self::Bearer(token) => Self::Bearer(token.clone()),
+            Self::ApiKey(key) => Self::ApiKey(key.clone()),
         }
     }
 }
@@ -704,6 +755,7 @@ impl fmt::Debug for HttpHeaderValue {
         match self {
             Self::Plain(value) => f.debug_tuple("Plain").field(value).finish(),
             Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+            Self::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
         }
     }
 }
@@ -712,6 +764,7 @@ fn is_sensitive_header_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("proxy-authorization")
         || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case("x-goog-api-key")
         || name.eq_ignore_ascii_case("api-key")
         || name.eq_ignore_ascii_case("x-auth-token")
         || name.eq_ignore_ascii_case("cookie")
@@ -781,7 +834,7 @@ impl fmt::Debug for HttpRequest {
                 } else {
                     match &header.value {
                         HttpHeaderValue::Plain(value) => value.as_str(),
-                        HttpHeaderValue::Bearer(_) => "<redacted>",
+                        HttpHeaderValue::Bearer(_) | HttpHeaderValue::ApiKey(_) => "<redacted>",
                     }
                 };
                 (header.name.as_str(), shown)
@@ -1702,7 +1755,7 @@ impl<R> CurlHttpTransport<R> {
 
 fn request_carries_auth_credential(request: &HttpRequest) -> bool {
     request.headers.iter().any(|header| {
-        matches!(header.value, HttpHeaderValue::Bearer(_))
+        matches!(header.value, HttpHeaderValue::Bearer(_) | HttpHeaderValue::ApiKey(_))
             || is_sensitive_header_name(header.name.as_str())
     })
 }
@@ -2613,6 +2666,7 @@ fn build_curl_stdin_config(request: &HttpRequest) -> String {
             HttpHeaderValue::Bearer(token) => {
                 format!("Bearer {}", escape_curl_config_value(token.expose_secret()))
             }
+            HttpHeaderValue::ApiKey(key) => escape_curl_config_value(key.expose_secret()),
         };
         let _ = writeln!(cfg, "header = \"{escaped_name}: {escaped_value}\"");
     }

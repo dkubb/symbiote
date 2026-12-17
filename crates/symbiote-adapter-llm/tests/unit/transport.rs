@@ -18,7 +18,7 @@ use super::{
     MAX_HTTP_RESPONSE_BODY_BYTES, SpawnedHttpRequest, ThreadedHttpTransportSpawner, TransportError,
     cli_timeout_from_u16,
 };
-use crate::config::{BearerToken, EndpointUrl, TimeoutSecs};
+use crate::config::{BearerToken, EndpointUrl, GeminiApiKey, TimeoutSecs};
 
 fn try_body(raw: impl Into<String>) -> Option<HttpResponseBody> {
     HttpResponseBody::try_new(raw.into()).ok()
@@ -73,6 +73,78 @@ mod http_status_code {
 
 mod http_headers {
     use super::*;
+
+    #[test]
+    fn redacts_gemini_api_key_headers_and_encodes_curl_stdin_safely() {
+        assert_eq!(HttpHeaderName::X_GOOG_API_KEY.as_str(), "x-goog-api-key");
+        assert_eq!(HttpHeaderName::X_GOOG_API_KEY.clone(), HttpHeaderName::X_GOOG_API_KEY);
+        if let Ok(api_key) = GeminiApiKey::from_str("AIza-secret-header-val") {
+            let api_val = HttpHeaderValue::ApiKey(api_key.clone());
+            assert_eq!(api_val.clone(), api_val);
+            let val_dbg = format!("{api_val:?}");
+            assert_eq!(val_dbg, "ApiKey(<redacted>)");
+            assert!(!val_dbg.contains("AIza-secret-header-val"));
+
+            let headers_with_key = HttpHeaders::for_gemini_json_request(Some(api_key.clone()));
+            assert_eq!(headers_with_key.len(), 2);
+            let header_dbg = format!("{:?}", headers_with_key[1]);
+            assert!(!header_dbg.contains("AIza-secret-header-val"));
+            assert!(header_dbg.contains("<redacted>"));
+            let headers_without_key = HttpHeaders::for_gemini_json_request(None);
+            assert_eq!(headers_without_key.len(), 1);
+
+            let custom_api_header = HttpHeader {
+                name: HttpHeaderName::from_str("X-Custom-Key")
+                    .unwrap_or(HttpHeaderName::X_GOOG_API_KEY),
+                value: HttpHeaderValue::ApiKey(api_key),
+            };
+            if let (Ok(url), Ok(body), Ok(hdrs)) = (
+                EndpointUrl::from_str(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+                ),
+                HttpBody::from_str("{}"),
+                HttpHeaders::try_new(vec![custom_api_header]),
+            ) {
+                let req = HttpRequest {
+                    url,
+                    headers: hdrs,
+                    body: body.clone(),
+                    timeout_secs: TimeoutSecs::const_new::<30>(),
+                };
+                let req_dbg = format!("{req:?}");
+                assert!(!req_dbg.contains("AIza-secret-header-val"));
+                assert!(req_dbg.contains("<redacted>"));
+
+                let gemini_req = HttpRequest {
+                    url: req.url,
+                    headers: headers_with_key,
+                    body,
+                    timeout_secs: TimeoutSecs::const_new::<30>(),
+                };
+                let stdin_cfg = crate::transport::build_curl_stdin_config(&gemini_req);
+                assert!(stdin_cfg.contains("header = \"x-goog-api-key: AIza-secret-header-val\""));
+                assert!(!stdin_cfg.contains("Bearer AIza-secret-header-val"));
+            }
+            if let (Ok(insecure_url), Ok(body), Ok(key)) = (
+                EndpointUrl::from_str(
+                    "http://api.example.com/v1beta/models/gemini-2.5-pro:generateContent",
+                ),
+                HttpBody::from_str("{}"),
+                GeminiApiKey::from_str("AIza-insecure"),
+            ) {
+                let insecure_req = HttpRequest {
+                    url: insecure_url,
+                    headers: HttpHeaders::for_gemini_json_request(Some(key)),
+                    body,
+                    timeout_secs: TimeoutSecs::const_new::<30>(),
+                };
+                assert_eq!(
+                    crate::transport::validate_transport_security(&insecure_req),
+                    Err(TransportError::InsecureAuthorizationEndpoint)
+                );
+            }
+        }
+    }
 
     #[test]
     fn rejects_crlf_injection_and_enforces_header_count_bound() {

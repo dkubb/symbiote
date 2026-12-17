@@ -4,9 +4,10 @@ use core::str::FromStr;
 use verin::Predicate;
 
 use super::{
-    BearerToken, DEFAULT_TIMEOUT_SECS, EndpointUrl, HttpScheme, HttpSchemeError, MAX_TIMEOUT_SECS,
-    ModelName, OpenResponsesConfig, PromptCacheKey, SystemInstructions, TimeoutSecs,
-    timeout_secs_from_u16, timeout_secs_saturating_from_u16,
+    BearerToken, DEFAULT_TIMEOUT_SECS, EndpointUrl, GeminiApiKey, GeminiCachedContentError,
+    GeminiCachedContentName, GeminiCachedContentPredicate, GeminiConfig, GeminiConfigError,
+    HttpScheme, HttpSchemeError, MAX_TIMEOUT_SECS, ModelName, OpenResponsesConfig, PromptCacheKey,
+    SystemInstructions, TimeoutSecs, timeout_secs_from_u16, timeout_secs_saturating_from_u16,
 };
 use crate::accounting::{
     MicrosPerMillionTokens, TokenPricing, ToolDefinition, ToolDefinitions, ToolDescription,
@@ -653,6 +654,244 @@ mod open_responses_config {
                         "expected serde rejected for `{rejected_url}`"
                     );
                 }
+            });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod gemini_api_key {
+    use super::*;
+
+    #[test]
+    fn validates_redacts_debug_and_rejects_control_characters() {
+        let key = GeminiApiKey::try_new("  AIzaSy-secret-key-123  ");
+        assert_eq!(key.as_ref().map(GeminiApiKey::expose_secret), Ok("AIzaSy-secret-key-123"));
+        assert_eq!(
+            GeminiApiKey::from_str("AIza-abc").as_ref().map(GeminiApiKey::expose_secret),
+            Ok("AIza-abc")
+        );
+        assert_eq!(
+            GeminiApiKey::try_from("AIza-xyz").as_ref().map(GeminiApiKey::expose_secret),
+            Ok("AIza-xyz")
+        );
+        if let Ok(k) = &key {
+            let cloned = k.clone();
+            assert_eq!(cloned, *k);
+            let debug = format!("{k:?}");
+            assert_eq!(debug, "GeminiApiKey(<redacted>)");
+            assert!(!debug.contains("AIzaSy-secret-key-123"));
+            let inner_debug = format!("{:?}", k.0);
+            assert_eq!(inner_debug, "ValidGeminiApiKey(<redacted>)");
+            assert!(!inner_debug.contains("AIzaSy-secret-key-123"));
+        }
+
+        for bad in
+            [String::new(), "   ".to_owned(), "AIza\r\nInjected: 1".to_owned(), "k".repeat(4097)]
+        {
+            let err = GeminiApiKey::try_new(bad);
+            assert!(err.as_ref().is_err_and(|e| !e.to_string().is_empty()));
+            if let Err(e) = err {
+                let dyn_err: &dyn core::error::Error = &e;
+                assert_eq!(dyn_err.to_string(), e.to_string());
+            }
+        }
+
+        assert_eq!(
+            serde_json::from_str::<GeminiApiKey>("\"AIza-json\"")
+                .ok()
+                .as_ref()
+                .map(GeminiApiKey::expose_secret),
+            Some("AIza-json")
+        );
+        assert!(serde_json::from_str::<GeminiApiKey>("123").is_err());
+    }
+}
+
+mod gemini_cached_content_name {
+    use super::*;
+
+    #[test]
+    fn validates_resource_names_and_displays_predicate_errors() {
+        for err in [
+            GeminiCachedContentError::MissingResourceSegment,
+            GeminiCachedContentError::InvalidCharacters,
+        ] {
+            assert_ne!(err.to_string(), "");
+            let dyn_err: &dyn core::error::Error = &err;
+            assert_eq!(dyn_err.to_string(), err.to_string());
+        }
+
+        assert!(GeminiCachedContentPredicate::check("cachedContents/abc_123-def.1").is_ok());
+        assert!(
+            GeminiCachedContentName::try_new(
+                "  projects/p1/locations/us-central1/cachedContents/cache_9  ".to_owned()
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            GeminiCachedContentPredicate::check("cachedContents/"),
+            Err(GeminiCachedContentError::MissingResourceSegment)
+        );
+        assert_eq!(
+            GeminiCachedContentPredicate::check("cachedContents/a/b"),
+            Err(GeminiCachedContentError::MissingResourceSegment)
+        );
+        assert_eq!(
+            GeminiCachedContentPredicate::check("other/123"),
+            Err(GeminiCachedContentError::MissingResourceSegment)
+        );
+        assert_eq!(
+            GeminiCachedContentPredicate::check("cachedContents/bad space"),
+            Err(GeminiCachedContentError::InvalidCharacters)
+        );
+        assert!(serde_json::from_str::<GeminiCachedContentName>("\"cachedContents/ok-1\"").is_ok());
+        assert!(serde_json::from_str::<GeminiCachedContentName>("123").is_err());
+        assert!(schemars::schema_for!(GeminiCachedContentName).as_object().is_some());
+    }
+}
+
+mod gemini_config {
+    use super::*;
+
+    #[test]
+    fn normalizes_endpoints_redacts_api_key_and_enforces_tls_or_loopback() {
+        let err = GeminiConfigError::InsecureApiKeyEndpoint;
+        let dyn_err: &dyn core::error::Error = &err;
+        assert_eq!(dyn_err.to_string(), err.to_string());
+
+        let checked = EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta/")
+            .ok()
+            .zip(ModelName::from_str("gemini-2.5-pro").ok())
+            .zip(ModelName::from_str("models/gemini-2.5-flash").ok())
+            .and_then(|((url, model), prefixed_model)| {
+                let base = GeminiConfig::new(url.clone(), model.clone());
+                assert_eq!(base.base_url(), &url);
+                assert_eq!(base.api_key(), None);
+                assert_eq!(
+                    base.validate_generate_content_endpoint().as_ref().map(EndpointUrl::as_str),
+                    Ok("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent")
+                );
+                assert_eq!(
+                    base.validate_stream_generate_content_endpoint()
+                        .as_ref()
+                        .map(EndpointUrl::as_str),
+                    Ok("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                );
+                assert_eq!(
+                    base.validate_endpoint().as_ref().map(EndpointUrl::as_str),
+                    Ok("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent")
+                );
+
+                // Model already prefixed with `models/` and query preservation.
+                let with_query =
+                    EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta?x=1")
+                        .ok()?;
+                assert_eq!(
+                    with_query
+                        .gemini_generate_content_url(&prefixed_model, false)
+                        .as_ref()
+                        .map(EndpointUrl::as_str),
+                    Ok("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?x=1")
+                );
+                assert_eq!(
+                    with_query
+                        .gemini_generate_content_url(&prefixed_model, true)
+                        .as_ref()
+                        .map(EndpointUrl::as_str),
+                    Ok("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?x=1&alt=sse")
+                );
+                let with_sse = EndpointUrl::from_str(
+                    "https://generativelanguage.googleapis.com/v1beta?alt=sse",
+                )
+                .ok()?;
+                assert_eq!(
+                    with_sse
+                        .gemini_generate_content_url(&model, true)
+                        .as_ref()
+                        .map(EndpointUrl::as_str),
+                    Ok("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                );
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn redacts_api_key_round_trips_serde_and_rejects_insecure_http_endpoints() {
+        let checked = EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta")
+            .ok()
+            .zip(ModelName::from_str("gemini-2.5-pro").ok())
+            .zip(GeminiApiKey::from_str("AIza-super-secret-999").ok())
+            .zip(SystemInstructions::from_str("Return strict JSON.").ok())
+            .zip(GeminiCachedContentName::try_new("cachedContents/c1".to_owned()).ok())
+            .and_then(|((((url, model), key), instr), cached)| {
+                let base = GeminiConfig::new(url, model.clone());
+                let pricing = TokenPricing::new(
+                    MicrosPerMillionTokens::const_new::<1_250_000>(),
+                    MicrosPerMillionTokens::const_new::<312_500>(),
+                    MicrosPerMillionTokens::const_new::<10_000_000>(),
+                );
+                let tool_name = ToolName::try_new("emit_plan".to_owned()).ok()?;
+                let tool_desc = ToolDescription::try_new("Emit plan.".to_owned()).ok()?;
+                let tools = ToolDefinitions::try_new(vec![ToolDefinition::new(
+                    tool_name,
+                    tool_desc,
+                    serde_json::json!({"type": "object"}),
+                    false,
+                )])
+                .ok()?;
+
+                let configured = base
+                    .with_api_key(key.clone())
+                    .ok()?
+                    .with_timeout_secs(TimeoutSecs::const_new::<45>())
+                    .with_instructions(instr)
+                    .with_cached_content(cached)
+                    .with_streaming(true)
+                    .with_pricing(pricing)
+                    .with_tools(tools);
+                assert_eq!(
+                    configured.api_key().map(GeminiApiKey::expose_secret),
+                    Some("AIza-super-secret-999")
+                );
+                assert_eq!(
+                    configured.validate_endpoint().as_ref().map(EndpointUrl::as_str),
+                    Ok("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")
+                );
+
+                let debug_text = format!("{configured:?}");
+                assert!(!debug_text.contains("AIza-super-secret-999"));
+                assert!(debug_text.contains("GeminiApiKey(<redacted>)"));
+
+                let encoded = serde_json::to_string(&configured).ok()?;
+                assert!(!encoded.contains("AIza-super-secret-999"));
+                assert!(!encoded.contains("api_key"));
+                let mut expected_no_key = configured;
+                expected_no_key.api_key = None;
+                assert_eq!(
+                    serde_json::from_str::<GeminiConfig>(&encoded).ok(),
+                    Some(expected_no_key)
+                );
+
+                // Insecure plaintext non-loopback endpoint must fail closed when attaching api_key.
+                let insecure_url = EndpointUrl::from_str("http://api.example.com/v1beta").ok()?;
+                assert_eq!(
+                    GeminiConfig::new(insecure_url, model).with_api_key(key),
+                    Err(GeminiConfigError::InsecureApiKeyEndpoint)
+                );
+                assert!(
+                    serde_json::from_str::<GeminiConfig>(
+                        r#"{"base_url":"http://api.example.com/v1beta","model":"gemini-2.5-pro","api_key":"AIza-bad"}"#
+                    )
+                    .is_err()
+                );
+                assert!(
+                    serde_json::from_str::<GeminiConfig>(
+                        r#"{"base_url":"http://127.0.0.1:8080/v1beta","model":"gemini-2.5-pro","api_key":"AIza-loopback"}"#
+                    )
+                    .is_ok()
+                );
+                Some(())
             });
         assert_eq!(checked, Some(()));
     }

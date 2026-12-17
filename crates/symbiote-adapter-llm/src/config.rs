@@ -135,6 +135,176 @@ impl<'de> serde::Deserialize<'de> for BearerToken {
     }
 }
 
+#[verin::domain(normalize(trim_ascii), bytes(1..=4096), printable_line)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ValidGeminiApiKey(String);
+
+impl fmt::Debug for ValidGeminiApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ValidGeminiApiKey(<redacted>)")
+    }
+}
+
+/// Typed error returned when constructing a [`GeminiApiKey`] fails validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiApiKeyError(String);
+
+impl fmt::Display for GeminiApiKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for GeminiApiKeyError {}
+
+verin::verus! {
+    /// Sealed, redacted Gemini API key credential (`1..=4096` printable single-line bytes).
+    ///
+    /// Always formats as `"GeminiApiKey(<redacted>)"` in [`fmt::Debug`], omits
+    /// [`fmt::Display`] and [`serde::Serialize`] so credentials never leak into
+    /// logs or serialized JSON, and exposes raw bytes only via
+    /// [`GeminiApiKey::expose_secret`].
+    #[derive(PartialEq, Eq, Hash)]
+    pub struct GeminiApiKey(ValidGeminiApiKey);
+
+    #[cfg(verus_keep_ghost)]
+    impl View for GeminiApiKey {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            self.0@
+        }
+    }
+
+    impl GeminiApiKey {
+        /// Explicitly borrow the underlying secret API key string for `x-goog-api-key` encoding.
+        #[inline]
+        #[must_use]
+        pub fn expose_secret(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                1 <= vstd::utf8::encode_utf8(out@).len()
+                    && vstd::utf8::encode_utf8(out@).len() <= 4096,
+        {
+            self.0.as_str()
+        }
+    }
+}
+
+impl Clone for GeminiApiKey {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl GeminiApiKey {
+    /// Validate `raw` and construct a sealed [`GeminiApiKey`].
+    ///
+    /// Trims leading and trailing ASCII whitespace and rejects empty,
+    /// oversized (`> 4096` bytes), or multi-line / control-character values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeminiApiKeyError`] when validation fails.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, GeminiApiKeyError> {
+        ValidGeminiApiKey::try_new(raw.into())
+            .map(Self)
+            .map_err(|err| GeminiApiKeyError(err.to_string()))
+    }
+}
+
+impl fmt::Debug for GeminiApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GeminiApiKey(<redacted>)")
+    }
+}
+
+impl FromStr for GeminiApiKey {
+    type Err = GeminiApiKeyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s)
+    }
+}
+
+impl TryFrom<&str> for GeminiApiKey {
+    type Error = GeminiApiKeyError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::from_str(value)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for GeminiApiKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        ValidGeminiApiKey::deserialize(deserializer).map(Self)
+    }
+}
+
+/// Typed error returned when constructing a [`GeminiCachedContentName`] fails resource validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeminiCachedContentError {
+    /// Resource name did not contain a non-empty `cachedContents/<id>` suffix.
+    MissingResourceSegment,
+    /// Resource name contained disallowed characters outside `[A-Za-z0-9/_.-]`.
+    InvalidCharacters,
+}
+
+impl fmt::Display for GeminiCachedContentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingResourceSegment => f.write_str(
+                "Gemini cachedContent must contain a non-empty `cachedContents/<id>` segment",
+            ),
+            Self::InvalidCharacters => {
+                f.write_str("Gemini cachedContent may contain only `[A-Za-z0-9/_.-]` characters")
+            }
+        }
+    }
+}
+
+impl core::error::Error for GeminiCachedContentError {}
+
+/// Pure `verin` predicate requiring a well-formed Gemini `cachedContents/<id>` resource name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GeminiCachedContentPredicate;
+
+impl verin::Predicate<str> for GeminiCachedContentPredicate {
+    type Error = GeminiCachedContentError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'.' | b'-'))
+        {
+            return Err(GeminiCachedContentError::InvalidCharacters);
+        }
+        let Some((_, suffix)) = value.split_once("cachedContents/") else {
+            return Err(GeminiCachedContentError::MissingResourceSegment);
+        };
+        if suffix.is_empty() || suffix.contains('/') {
+            return Err(GeminiCachedContentError::MissingResourceSegment);
+        }
+        Ok(())
+    }
+}
+
+/// Validated Gemini prompt-cache resource name (`cachedContents/<id>` or
+/// `projects/<p>/locations/<l>/cachedContents/<id>`, `1..=512` bytes).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=512),
+    printable_line,
+    predicate(GeminiCachedContentPredicate),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GeminiCachedContentName(String);
+
 /// Validated top-level system instructions forwarded to `OpenResponses` (`1..=32_768` bytes after trim).
 #[verin::domain(normalize(trim_ascii), bytes(1..=32_768))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -318,6 +488,47 @@ impl EndpointUrl {
         };
         Self::try_new(combined)
     }
+
+    /// Compute the canonical validated Gemini `generateContent` or
+    /// `streamGenerateContent?alt=sse` endpoint URL for `model`.
+    ///
+    /// Strips any trailing `/` from the base URL path and any leading
+    /// `models/` prefix from `model` so the normalized path is always
+    /// `<base>/models/<model>:generateContent` (or `:streamGenerateContent`
+    /// with `alt=sse` query parameter).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointUrlError`] if the normalized URL exceeds the
+    /// `2048`-byte upper bound of [`EndpointUrl`].
+    pub fn gemini_generate_content_url(
+        &self,
+        model: &ModelName,
+        stream: bool,
+    ) -> Result<Self, EndpointUrlError> {
+        let raw = self.as_str();
+        let (before_query, query) = match raw.split_once('?') {
+            Some((path_part, query_part)) => (path_part, Some(query_part)),
+            None => (raw, None),
+        };
+        let trimmed = before_query.trim_end_matches('/');
+        let model_id = model.as_str().strip_prefix("models/").unwrap_or(model.as_str());
+        let method = if stream { "streamGenerateContent" } else { "generateContent" };
+        let combined = match (stream, query) {
+            (false, None) => format!("{trimmed}/models/{model_id}:{method}"),
+            (false, Some(q)) => format!("{trimmed}/models/{model_id}:{method}?{q}"),
+            (true, None) => format!("{trimmed}/models/{model_id}:{method}?alt=sse"),
+            (true, Some(q)) => {
+                if q.split('&').any(|pair| pair == "alt=sse") {
+                    format!("{trimmed}/models/{model_id}:{method}?{q}")
+                } else {
+                    format!("{trimmed}/models/{model_id}:{method}?{q}&alt=sse")
+                }
+            }
+        };
+        Self::try_new(combined)
+    }
+
     /// Return `true` if this URL uses `https://` or targets an explicit loopback
     /// host (`localhost`, `127.0.0.1`, or `[::1]`) where sending a [`BearerToken`]
     /// is permitted.
@@ -610,6 +821,235 @@ impl fmt::Debug for OpenResponsesConfig {
             .field("timeout_secs", &self.timeout_secs)
             .field("instructions", &self.instructions)
             .field("prompt_cache_key", &self.prompt_cache_key)
+            .field("stream", &self.stream)
+            .field("pricing", &self.pricing)
+            .field("tools", &self.tools)
+            .finish()
+    }
+}
+
+/// Typed error returned when constructing a [`GeminiConfig`] violates a
+/// cross-field security invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeminiConfigError {
+    /// A [`GeminiApiKey`] cannot be sent over plain `http://` to a non-loopback host.
+    InsecureApiKeyEndpoint,
+}
+
+impl fmt::Display for GeminiConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InsecureApiKeyEndpoint => f.write_str(
+                "api_key requires an https:// endpoint or explicit loopback http:// host (localhost, 127.0.0.1, or [::1])",
+            ),
+        }
+    }
+}
+
+impl core::error::Error for GeminiConfigError {}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGeminiConfig {
+    base_url: EndpointUrl,
+    model: ModelName,
+    #[serde(default)]
+    api_key: Option<GeminiApiKey>,
+    #[serde(default = "default_timeout_secs")]
+    timeout_secs: TimeoutSecs,
+    #[serde(default)]
+    instructions: Option<SystemInstructions>,
+    #[serde(default)]
+    cached_content: Option<GeminiCachedContentName>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    pricing: Option<TokenPricing>,
+    #[serde(default)]
+    tools: ToolDefinitions,
+}
+
+/// Configuration for calling a native Gemini `generateContent` or
+/// `streamGenerateContent` endpoint.
+///
+/// The [`fmt::Debug`] implementation always redacts `api_key` via
+/// [`GeminiApiKey`], [`serde::Serialize`] omits `api_key` so credentials never
+/// leak into logs or serialized configuration dumps, and attaching or
+/// deserializing a [`GeminiApiKey`] requires `https://` or an explicit
+/// loopback `http://` host (`localhost`, `127.0.0.1`, or `[::1]`).
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "RawGeminiConfig")]
+pub struct GeminiConfig {
+    /// Validated base URL of the Gemini API server (e.g. `https://generativelanguage.googleapis.com/v1beta`).
+    base_url: EndpointUrl,
+    /// Validated target Gemini model name (e.g. `gemini-2.5-pro`).
+    pub model: ModelName,
+    /// Optional sealed Gemini API key sent in the `x-goog-api-key` HTTP header.
+    #[serde(skip_serializing)]
+    api_key: Option<GeminiApiKey>,
+    /// Per-request HTTP timeout bound in seconds.
+    pub timeout_secs: TimeoutSecs,
+    /// Optional validated top-level `systemInstruction` text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<SystemInstructions>,
+    /// Optional validated Gemini `cachedContent` resource reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_content: Option<GeminiCachedContentName>,
+    /// Whether to target `:streamGenerateContent?alt=sse` instead of `:generateContent`.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub stream: bool,
+    /// Optional micro-USD token pricing table for fine-grained cost accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<TokenPricing>,
+    /// Bounded list of validated tool definitions forwarded as `functionDeclarations`.
+    #[serde(default, skip_serializing_if = "ToolDefinitions::is_empty")]
+    pub tools: ToolDefinitions,
+}
+
+impl TryFrom<RawGeminiConfig> for GeminiConfig {
+    type Error = GeminiConfigError;
+
+    fn try_from(raw: RawGeminiConfig) -> Result<Self, Self::Error> {
+        let mut cfg = Self::new(raw.base_url, raw.model)
+            .with_timeout_secs(raw.timeout_secs)
+            .with_streaming(raw.stream)
+            .with_tools(raw.tools);
+        cfg.instructions = raw.instructions;
+        cfg.cached_content = raw.cached_content;
+        cfg.pricing = raw.pricing;
+        if let Some(key) = raw.api_key {
+            cfg = cfg.with_api_key(key)?;
+        }
+        Ok(cfg)
+    }
+}
+
+impl GeminiConfig {
+    /// Construct a default [`GeminiConfig`] with `60`-second timeout and no credentials.
+    #[must_use]
+    pub const fn new(base_url: EndpointUrl, model: ModelName) -> Self {
+        Self {
+            base_url,
+            model,
+            api_key: None,
+            timeout_secs: default_timeout_secs(),
+            instructions: None,
+            cached_content: None,
+            stream: false,
+            pricing: None,
+            tools: ToolDefinitions::empty(),
+        }
+    }
+
+    /// Borrow the validated base [`EndpointUrl`].
+    #[inline]
+    #[must_use]
+    pub const fn base_url(&self) -> &EndpointUrl {
+        &self.base_url
+    }
+
+    /// Borrow the optional sealed [`GeminiApiKey`].
+    #[inline]
+    #[must_use]
+    pub const fn api_key(&self) -> Option<&GeminiApiKey> {
+        self.api_key.as_ref()
+    }
+
+    /// Attach a sealed [`GeminiApiKey`] credential after verifying transport security.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeminiConfigError::InsecureApiKeyEndpoint`] if
+    /// `self.base_url()` uses plain `http://` to a non-loopback host.
+    pub fn with_api_key(mut self, api_key: GeminiApiKey) -> Result<Self, GeminiConfigError> {
+        if !self.base_url.allows_bearer_token() {
+            return Err(GeminiConfigError::InsecureApiKeyEndpoint);
+        }
+        self.api_key = Some(api_key);
+        Ok(self)
+    }
+
+    /// Override the per-request HTTP timeout bound.
+    #[must_use]
+    pub const fn with_timeout_secs(mut self, timeout_secs: TimeoutSecs) -> Self {
+        self.timeout_secs = timeout_secs;
+        self
+    }
+
+    /// Attach validated top-level `systemInstruction` text sent on each request.
+    #[must_use]
+    pub fn with_instructions(mut self, instructions: SystemInstructions) -> Self {
+        self.instructions = Some(instructions);
+        self
+    }
+
+    /// Attach a validated Gemini `cachedContent` prompt-cache resource reference.
+    #[must_use]
+    pub fn with_cached_content(mut self, cached_content: GeminiCachedContentName) -> Self {
+        self.cached_content = Some(cached_content);
+        self
+    }
+
+    /// Enable or disable SSE streaming mode (`:streamGenerateContent?alt=sse`).
+    #[must_use]
+    pub const fn with_streaming(mut self, stream: bool) -> Self {
+        self.stream = stream;
+        self
+    }
+
+    /// Attach a [`TokenPricing`] table used for deterministic micro-USD cost accounting.
+    #[must_use]
+    pub const fn with_pricing(mut self, pricing: TokenPricing) -> Self {
+        self.pricing = Some(pricing);
+        self
+    }
+
+    /// Attach validated [`ToolDefinitions`] forwarded as Gemini `functionDeclarations`.
+    #[must_use]
+    pub fn with_tools(mut self, tools: ToolDefinitions) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Validate and return the canonical `<base_url>/models/<model>:generateContent` [`EndpointUrl`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointUrlError`] if the normalized URL exceeds the `2048`-byte bound.
+    pub fn validate_generate_content_endpoint(&self) -> Result<EndpointUrl, EndpointUrlError> {
+        self.base_url.gemini_generate_content_url(&self.model, false)
+    }
+
+    /// Validate and return the canonical `<base_url>/models/<model>:streamGenerateContent?alt=sse` [`EndpointUrl`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointUrlError`] if the normalized URL exceeds the `2048`-byte bound.
+    pub fn validate_stream_generate_content_endpoint(
+        &self,
+    ) -> Result<EndpointUrl, EndpointUrlError> {
+        self.base_url.gemini_generate_content_url(&self.model, true)
+    }
+
+    /// Validate and return the active Gemini endpoint URL matching `self.stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EndpointUrlError`] if the normalized URL exceeds the `2048`-byte bound.
+    pub fn validate_endpoint(&self) -> Result<EndpointUrl, EndpointUrlError> {
+        self.base_url.gemini_generate_content_url(&self.model, self.stream)
+    }
+}
+
+impl fmt::Debug for GeminiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("instructions", &self.instructions)
+            .field("cached_content", &self.cached_content)
             .field("stream", &self.stream)
             .field("pricing", &self.pricing)
             .field("tools", &self.tools)

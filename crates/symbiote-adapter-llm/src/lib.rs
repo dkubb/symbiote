@@ -9,6 +9,7 @@
 mod accounting;
 mod config;
 mod gateway;
+mod gemini;
 mod sse;
 mod transport;
 mod worker;
@@ -20,9 +21,11 @@ pub use crate::accounting::{
     ToolDefinitions, ToolDefinitionsError, ToolDescription, ToolName, parse_tool_call_dto,
 };
 pub use crate::config::{
-    BearerToken, BearerTokenError, DEFAULT_TIMEOUT_SECS, EndpointUrl, EndpointUrlError, HttpScheme,
-    HttpSchemeError, ModelName, OpenResponsesConfig, OpenResponsesConfigError, PromptCacheKey,
-    SystemInstructions, TimeoutSecs,
+    BearerToken, BearerTokenError, DEFAULT_TIMEOUT_SECS, EndpointUrl, EndpointUrlError,
+    GeminiApiKey, GeminiApiKeyError, GeminiCachedContentError, GeminiCachedContentName,
+    GeminiCachedContentPredicate, GeminiConfig, GeminiConfigError, HttpScheme, HttpSchemeError,
+    ModelName, OpenResponsesConfig, OpenResponsesConfigError, PromptCacheKey, SystemInstructions,
+    TimeoutSecs,
 };
 pub use crate::gateway::{
     ApiErrorDto, ContentPartDto, GatewayError, InputTokensDetailsDto, OpenResponsesOutput,
@@ -31,6 +34,14 @@ pub use crate::gateway::{
     TextConfigDto, TextFormatDto, build_responses_request, decode_open_responses_sse,
     extract_open_responses_output, extract_output_text, extract_token_usage, extract_tool_calls,
     parse_open_responses_stream_event,
+};
+pub use crate::gemini::{
+    GEMINI_JSON_MIME_TYPE, GeminiApiErrorDto, GeminiCandidateDto, GeminiContentDto,
+    GeminiFunctionDeclarationDto, GeminiGateway, GeminiGatewayError,
+    GeminiGenerateContentRequestDto, GeminiGenerateContentResponseDto, GeminiGenerationConfigDto,
+    GeminiOutput, GeminiPartDto, GeminiPromptFeedbackDto, GeminiToolDto, GeminiUsageMetadataDto,
+    build_gemini_request, decode_gemini_sse, extract_gemini_output, extract_gemini_output_text,
+    extract_gemini_token_usage, extract_gemini_tool_calls,
 };
 pub use crate::sse::{MAX_SSE_EVENTS, SseEvent, SseParseError, parse_sse_events};
 pub use crate::transport::{
