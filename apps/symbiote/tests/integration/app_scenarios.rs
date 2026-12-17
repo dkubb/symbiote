@@ -1158,6 +1158,8 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
             max_ticks: MaxTicks::const_new::<13>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let mut part1_events = Vec::new();
@@ -1308,6 +1310,8 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
             max_ticks: MaxTicks::const_new::<1>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let part1_res = execute_plan_with_spawner(
@@ -1419,6 +1423,8 @@ tasks:
                 max_ticks: MaxTicks::const_new::<1>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+                liveness_timeout_secs: None,
+                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 format: OutputFormat::Json,
             };
             let part1_res = execute_plan_with_spawner(
@@ -1556,6 +1562,28 @@ impl ProcessRunner for ChildScopeSpliceRunner {
     }
 }
 
+fn child_scope_part1_options(plan_path: PlanPath, state_dir: StateDirPath) -> RunPlanOptions {
+    RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
+        model: None,
+        capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir: Some(state_dir),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<15>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        format: OutputFormat::Json,
+    }
+}
+
 fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<()> {
     let tmp = ScenarioTempDir::new(&format!("resume-child-scope-{label}")).ok()?;
     let plan_file = tmp.0.join("diamond.yaml");
@@ -1568,23 +1596,7 @@ fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<
     let part1_calls = Arc::new(Mutex::new(Vec::new()));
     let part1_runner =
         ChildScopeSpliceRunner { child_transition_id: child_tr_raw, calls: part1_calls };
-    let part1_opts = RunPlanOptions {
-        plan_path,
-        provider: CliProviderChoice::Agy,
-        worker_mode: CliExecutionMode::ReadOnly,
-        env_passthrough: symbiote::CliEnvPassthrough::empty(),
-        model: None,
-        capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
-        filter: PlanFilterMode::Runnable,
-        catalog: CatalogMode::None,
-        state_dir: Some(state_dir.clone()),
-        resume: ResumeMode::Fresh,
-        execution_mode: ExecutionMode::Execute,
-        max_ticks: MaxTicks::const_new::<15>(),
-        poll_ms: PollIntervalMs::const_new::<1>(),
-        max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
-        format: OutputFormat::Json,
-    };
+    let part1_opts = child_scope_part1_options(plan_path, state_dir.clone());
     let mut part1_events = Vec::new();
     let part1_res = execute_plan_with_spawner(
         &part1_opts,
@@ -1698,6 +1710,8 @@ fn make_workspace_write_plan_opts(plan_path: PlanPath, state_dir: StateDirPath) 
         max_ticks: MaxTicks::const_new::<4>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     }
 }
@@ -1876,6 +1890,8 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
             max_ticks: MaxTicks::const_new::<32>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
 
@@ -1998,6 +2014,8 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
             max_ticks: MaxTicks::const_new::<2>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<5>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let first_err = execute_plan_with_spawner(&opts, NeverCompletingSpawner, |_| {}, |_| {});
@@ -2207,6 +2225,8 @@ fn app_17_run_plan_starter_catalog_executes_pattern_ref_splices_and_persists_cat
             max_ticks: MaxTicks::const_new::<64>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let mut mem_runner = FakeProcessRunner::new();
@@ -2409,6 +2429,8 @@ tasks:
         max_ticks: MaxTicks::const_new::<13>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     };
     let part1_res = execute_plan_with_spawner(
@@ -2488,6 +2510,8 @@ fn assert_single_task_completes_during_drain() -> Option<()> {
         max_ticks: MaxTicks::const_new::<2>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     };
     let out = execute_plan_with_spawner(
@@ -2529,6 +2553,8 @@ fn assert_hung_worker_never_returns_resumable_rc3() -> Option<()> {
         max_ticks: MaxTicks::const_new::<2>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     };
     let tick_err = execute_plan_with_spawner(
@@ -2648,6 +2674,8 @@ tasks:
             max_ticks: MaxTicks::const_new::<7>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         assert_eq!(
@@ -2737,6 +2765,8 @@ tasks:
             max_ticks: MaxTicks::const_new::<4>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         assert_eq!(
@@ -2819,6 +2849,8 @@ fn app_22_plan_options(
         max_ticks,
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls,
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     }
 }
@@ -3220,6 +3252,8 @@ fn run_plan_forwards_scoped_child_env_policies_through_sync_and_pinned_spawners(
                 max_ticks: MaxTicks::const_new::<16>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
+                liveness_timeout_secs: None,
+                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 format: OutputFormat::Json,
             };
             let out = execute_plan_with_spawner(
@@ -3429,6 +3463,8 @@ fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_fu
             max_ticks: MaxTicks::const_new::<2>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let clock = Arc::new(ManualClock::new());
@@ -3523,6 +3559,8 @@ fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it()
             execution_mode: ExecutionMode::Execute,
             state_dir: Some(state_dir.clone()),
             resume: ResumeMode::Fresh,
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
 
@@ -3631,6 +3669,8 @@ fn setup_app_25_durable_run() -> Option<(ScenarioTempDir, std::path::PathBuf, St
         execution_mode: ExecutionMode::Execute,
         state_dir: Some(state_dir.clone()),
         resume: ResumeMode::Fresh,
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     };
     let mut runner = FakeProcessRunner::new();
@@ -4107,6 +4147,8 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
             execution_mode: ExecutionMode::Execute,
             state_dir: Some(state_dir.clone()),
             resume: ResumeMode::Fresh,
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let mut live_ndjson = Vec::new();
@@ -4291,6 +4333,8 @@ fn app_27_concurrent_writable_tasks_require_exclusive_working_directories() {
             max_ticks: MaxTicks::const_new::<64>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let err = execute_plan_with_spawner(
@@ -4337,6 +4381,8 @@ fn assert_app_28_synthetic_plan_fork_status_and_resume(tmp_dir: &Path) -> Option
         max_ticks: MaxTicks::const_new::<1>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     };
     assert_eq!(
@@ -4492,6 +4538,8 @@ fn app_28_plain_resume_persisted_capacity_quiescence_and_synthetic_status_parity
             max_ticks: MaxTicks::const_new::<7>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         assert_eq!(
@@ -4638,6 +4686,8 @@ fn setup_app_29_two_step_session()
         max_ticks: MaxTicks::const_new::<4>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     };
     let mut first_runner = FakeProcessRunner::new();
@@ -4982,6 +5032,8 @@ fn app_31_typed_session_run_config_enforces_structural_resume_and_shared_validat
             max_ticks: MaxTicks::const_new::<4>(),
             poll_ms: PollIntervalMs::const_new::<1>(),
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let mut first_runner = FakeProcessRunner::new();
@@ -5546,6 +5598,8 @@ fn app_36_run_plan_records_git_worktree_start_and_end_commits_and_status_detects
             execution_mode: ExecutionMode::Execute,
             state_dir: Some(state_dir.clone()),
             resume: ResumeMode::Fresh,
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
             format: OutputFormat::Json,
         };
         let out = execute_plan_with_spawner_and_clock(
@@ -5781,6 +5835,169 @@ fn app_37_reconcile_persists_operator_rationale_across_cli_exit_and_status_detec
         assert_eq!(missing_job2["reconciliations"][0]["status"], json!("durably_missing"));
 
         drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[cfg(unix)]
+fn assert_app_38_sigterm_drains_live_sym_process(dir: &std::path::Path) -> Option<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bin_dir = dir.join("fake-bin");
+    let cache_dir = dir.join("shared-target");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&bin_dir).ok()?;
+    fs::create_dir_all(&cache_dir).ok()?;
+
+    let pid_file = dir.join("worker.pid");
+    let env_file = dir.join("worker.env");
+    let fake_agy = bin_dir.join("agy");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' \"${{CARGO_TARGET_DIR:-}}\" > \"{}\"\nprintf 'working\\n' >&2\nprintf '%s' \"$$\" > \"{}\"\nsleep 30\n",
+        env_file.display(),
+        pid_file.display()
+    );
+    fs::write(&fake_agy, script).ok()?;
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).ok()?;
+
+    let plan_file = dir.join("plan.yaml");
+    fs::write(
+        &plan_file,
+        "tasks:\n  - id: T-1\n    title: Interruptible task\n    status: pending\n  - id: T-2\n    title: Second queued task\n    status: pending\n    depends_on:\n      - T-1\n",
+    )
+    .ok()?;
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined_path = std::ffi::OsString::from(bin_dir.as_os_str());
+    joined_path.push(":");
+    joined_path.push(orig_path);
+
+    let sym_bin = env!("CARGO_BIN_EXE_sym");
+    let child = Command::new(sym_bin)
+        .env("PATH", joined_path)
+        .args([
+            "run-plan",
+            plan_file.to_str()?,
+            "--provider",
+            "agy",
+            "--state-dir",
+            state_dir.to_str()?,
+            "--liveness-timeout-secs",
+            "60",
+            "--build-cache",
+            &format!("target-dir:{}", cache_dir.display()),
+            "--poll-ms",
+            "20",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    // Wait up to 5 seconds for the fake agy worker to start and write its PID.
+    let mut worker_pid = String::new();
+    for _ in 0..200 {
+        if let Ok(raw) = fs::read_to_string(&pid_file)
+            && !raw.trim().is_empty()
+        {
+            raw.trim().clone_into(&mut worker_pid);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!worker_pid.is_empty(), "worker script did not start in time");
+    // Give one brief poll tick so active telemetry observes stderr bytes before SIGTERM.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let observed_target_dir = fs::read_to_string(&env_file).ok()?;
+    assert_eq!(observed_target_dir, cache_dir.to_str()?);
+
+    let sym_pid = child.id().to_string();
+    let kill_status = Command::new("/bin/kill").args(["-TERM", &sym_pid]).status().ok()?;
+    assert!(kill_status.success());
+
+    let output = child.wait_with_output().ok()?;
+    assert_eq!(output.status.code(), Some(i32::from(symbiote::EXIT_CODE_INTERRUPTED)));
+
+    let stderr_text = String::from_utf8(output.stderr).ok()?;
+    let ndjson_values: Vec<Value> =
+        stderr_text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).collect();
+    assert!(ndjson_values.iter().any(|val| {
+        val["format_version"] == json!(1) && val["event"] == json!("worker_telemetry")
+    }));
+    assert!(ndjson_values.iter().any(|val| {
+        val["format_version"] == json!(1)
+            && val["event"] == json!("steering_applied")
+            && val["steering_state"] == json!("paused")
+    }));
+    assert!(ndjson_values.iter().any(|val| {
+        val["format_version"] == json!(1)
+            && val["event"] == json!("interrupted")
+            && val["resumability"] == json!("resumable")
+    }));
+
+    // Verify child worker process is terminated and not left orphaned.
+    let alive_check = Command::new("/bin/kill")
+        .args(["-0", &worker_pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    assert!(!alive_check.success(), "child worker process remained alive after SIGTERM");
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-38`).
+#[test]
+fn app_38_streaming_telemetry_and_interrupt_clean_drain() {
+    let checked = (|| -> Option<()> {
+        let dir = ScenarioTempDir::new("app-38-telemetry-interrupt").ok()?;
+
+        // 1. Validate telemetry and steering NDJSON formatting with token_usage & cost_micros.
+        let usage = symbiote_adapter_llm::TokenUsage::try_new(
+            symbiote_adapter_llm::TokenCount::const_new::<800>(),
+            symbiote_adapter_llm::TokenCount::const_new::<100>(),
+            symbiote_adapter_llm::TokenCount::const_new::<250>(),
+            symbiote_adapter_llm::TokenCount::const_new::<40>(),
+        )
+        .ok()?;
+        let telemetry = symbiote::WorkerTelemetryEvent::from_worker_progress(
+            symbiote_adapter_cli::WorkerProgressTelemetry {
+                job_id: JobId::const_new::<3>(),
+                elapsed_ms: 1_250,
+                bytes_observed: 4_096,
+                idle_ms: 50,
+            },
+        )
+        .with_accounting(Some(usage), Some(symbiote_adapter_llm::CostMicros::const_new::<1_420>()));
+        let telemetry_val: Value =
+            serde_json::from_str(&symbiote::format_worker_telemetry_ndjson(&telemetry)).ok()?;
+        assert_eq!(telemetry_val["format_version"], json!(1));
+        assert_eq!(telemetry_val["event"], json!("worker_telemetry"));
+        assert_eq!(telemetry_val["job_id"], json!(3));
+        assert_eq!(telemetry_val["elapsed_ms"], json!(1_250));
+        assert_eq!(telemetry_val["bytes_observed"], json!(4_096));
+        assert_eq!(telemetry_val["token_usage"]["total_tokens"], json!(1_050));
+        assert_eq!(telemetry_val["cost_micros"], json!(1_420));
+
+        let guidance =
+            symbiote_runtime::SteeringGuidance::try_new("run targeted unit tests first".to_owned())
+                .ok()?;
+        let steering_val: Value = serde_json::from_str(&symbiote::format_steering_applied_ndjson(
+            symbiote_runtime::CoordinatorSteeringState::Running,
+            1,
+            Some(&guidance),
+        ))
+        .ok()?;
+        assert_eq!(steering_val["format_version"], json!(1));
+        assert_eq!(steering_val["event"], json!("steering_applied"));
+        assert_eq!(steering_val["steering_state"], json!("running"));
+        assert_eq!(steering_val["guidance"], json!("run targeted unit tests first"));
+
+        // 2. Verify live sym run-plan process handles SIGTERM cleanly with exit 130.
+        #[cfg(unix)]
+        assert_app_38_sigterm_drains_live_sym_process(&dir.0)?;
+
         Some(())
     })();
     assert_eq!(checked, Some(()));

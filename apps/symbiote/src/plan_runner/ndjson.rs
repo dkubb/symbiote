@@ -1,13 +1,15 @@
 //! NDJSON progress event formatting for `symbiote run-plan`.
 
 use serde_json::{Value, json};
-use symbiote_adapter_cli::{CliFailureDiagnostic, ExitCode, ProcessExit};
+use symbiote_adapter_cli::{CliFailureDiagnostic, ExitCode, ProcessExit, WorkerProgressTelemetry};
+use symbiote_adapter_llm::{CostMicros, TokenUsage};
 use symbiote_event_log::{Accepted, EventId};
-use symbiote_kernel::{Fact, FailureKind, SessionId};
+use symbiote_kernel::{Fact, FailureKind, JobId, SessionId};
 use symbiote_plan::{CompiledPlan, TaskBinding, TaskId};
+use symbiote_runtime::{CoordinatorSteeringState, SteeringGuidance};
 
 use crate::format::CliOutputFormatVersion;
-use crate::session::HaltKind;
+use crate::session::{BudgetStopResumability, HaltKind};
 
 use super::routing::compiled_binding_for_job;
 use super::types::InDoubtJobList;
@@ -249,6 +251,108 @@ pub(super) fn format_in_doubt_halted_ndjson(jobs: &InDoubtJobList) -> String {
         "event": "halted",
         "halt_kind": "in_doubt",
         "in_doubt_jobs": entries,
+    })
+    .to_string()
+}
+
+/// Structured per-worker streaming progress, token, and cost telemetry payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerTelemetryEvent {
+    /// Identifier of the active or completed `Job`.
+    pub job_id: JobId,
+    /// Monotonic elapsed execution time in milliseconds.
+    pub elapsed_ms: u64,
+    /// Total stdout and stderr bytes observed from the worker.
+    pub bytes_observed: u64,
+    /// Optional validated provider token accounting telemetry.
+    pub token_usage: Option<TokenUsage>,
+    /// Optional estimated integer micro-USD cost telemetry.
+    pub cost_micros: Option<CostMicros>,
+}
+
+impl WorkerTelemetryEvent {
+    /// Build a [`WorkerTelemetryEvent`] from a CLI worker progress snapshot
+    /// without token or cost accounting fields.
+    #[inline]
+    #[must_use]
+    pub const fn from_worker_progress(progress: WorkerProgressTelemetry) -> Self {
+        Self {
+            job_id: progress.job_id,
+            elapsed_ms: progress.elapsed_ms,
+            bytes_observed: progress.bytes_observed,
+            token_usage: None,
+            cost_micros: None,
+        }
+    }
+
+    /// Attach optional [`TokenUsage`] and [`CostMicros`] accounting telemetry.
+    #[inline]
+    #[must_use]
+    pub const fn with_accounting(
+        mut self,
+        token_usage: Option<TokenUsage>,
+        cost_micros: Option<CostMicros>,
+    ) -> Self {
+        self.token_usage = token_usage;
+        self.cost_micros = cost_micros;
+        self
+    }
+}
+
+/// Format one [`WorkerTelemetryEvent`] as a single-line NDJSON telemetry notification.
+#[must_use]
+pub fn format_worker_telemetry_ndjson(telemetry: &WorkerTelemetryEvent) -> String {
+    let token_usage = telemetry.token_usage.map(|usage| {
+        json!({
+            "input_tokens": usage.input_tokens().as_u64(),
+            "cached_input_tokens": usage.cached_input_tokens().as_u64(),
+            "output_tokens": usage.output_tokens().as_u64(),
+            "reasoning_tokens": usage.reasoning_tokens().as_u64(),
+            "total_tokens": usage.total_tokens().as_u64(),
+        })
+    });
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+        "event": "worker_telemetry",
+        "job_id": telemetry.job_id.as_u64(),
+        "elapsed_ms": telemetry.elapsed_ms,
+        "bytes_observed": telemetry.bytes_observed,
+        "token_usage": token_usage,
+        "cost_micros": telemetry.cost_micros.map(CostMicros::as_u64),
+    })
+    .to_string()
+}
+
+/// Format one coordinator steering transition or guidance injection as a
+/// single-line NDJSON notification.
+#[must_use]
+pub fn format_steering_applied_ndjson(
+    steering_state: CoordinatorSteeringState,
+    pending_guidance_count: usize,
+    guidance: Option<&SteeringGuidance>,
+) -> String {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+        "event": "steering_applied",
+        "steering_state": steering_state.as_str(),
+        "pending_guidance_count": pending_guidance_count,
+        "guidance": guidance.map(SteeringGuidance::as_str),
+    })
+    .to_string()
+}
+
+/// Format an operator signal interrupt notification after clean in-flight cancellation.
+#[must_use]
+pub fn format_interrupted_ndjson(
+    resumability: BudgetStopResumability,
+    cancelled_job_ids: &[JobId],
+) -> String {
+    let cancelled: Vec<u64> = cancelled_job_ids.iter().map(|job| job.as_u64()).collect();
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+        "event": "interrupted",
+        "resumability": resumability.as_str(),
+        "cancelled_job_ids": cancelled,
     })
     .to_string()
 }

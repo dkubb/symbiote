@@ -23,7 +23,7 @@ mod cli_exit_code {
 
     proptest! {
         #[test]
-        fn index_wire_and_byte_code_round_trip(idx in 0usize..5) {
+        fn index_wire_and_byte_code_round_trip(idx in 0usize..6) {
             let code = CliExitCode::members()[idx];
             prop_assert_eq!(code.index(), idx);
             prop_assert_eq!(CliExitCode::verus_from_index(idx), Some(code));
@@ -31,7 +31,7 @@ mod cli_exit_code {
             prop_assert_eq!(CliExitCode::from_str(code.as_str()), Ok(code));
             prop_assert_eq!(CliExitCode::verus_parse_bytes(code.as_str().as_bytes()), Some(code));
             prop_assert_eq!(code.to_string(), code.as_str());
-            prop_assert!(code.as_u8() <= 4);
+            prop_assert!(code.as_u8() <= 4 || code.as_u8() == crate::EXIT_CODE_INTERRUPTED);
             prop_assert_eq!(code.is_success(), code.as_u8() == 0);
         }
     }

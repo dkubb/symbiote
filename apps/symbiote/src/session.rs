@@ -257,6 +257,11 @@ pub enum AppError {
         /// Whether durable `--state-dir` persistence allows resuming this stop.
         resumability: BudgetStopResumability,
     },
+    /// `Session` was interrupted cleanly by an operator signal (`SIGINT` or `SIGTERM`).
+    Interrupted {
+        /// Whether durable `--state-dir` persistence allows resuming after clean drain.
+        resumability: BudgetStopResumability,
+    },
     /// Parsing a `dag-chart` `plan.yaml` file into a `TaskGraph` failed.
     PlanParse(PlanParseError),
     /// Compiling a filtered `TaskGraph` into a `WorkflowNet` failed.
@@ -303,6 +308,9 @@ pub enum CliErrorKind {
     /// Consecutive blocked-poll budget exhausted (`exit 1` transient, `exit 3` resumable).
     #[verin(wire = "blocked_poll_budget_exceeded")]
     BlockedPollBudgetExceeded,
+    /// Operator signal (`SIGINT` or `SIGTERM`) triggered clean drain (`exit 130`).
+    #[verin(wire = "interrupted")]
+    Interrupted,
     /// Plan YAML parse failure (`exit 1`).
     #[verin(wire = "plan_parse")]
     PlanParse,
@@ -317,7 +325,7 @@ pub enum CliErrorKind {
     Io,
 }
 
-/// Closed five-state POSIX process exit code classification for `sym` / `symbiote`.
+/// Closed six-state POSIX process exit code classification for `sym` / `symbiote`.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CliExitCode {
@@ -336,6 +344,9 @@ pub enum CliExitCode {
     /// Stranded `InDoubt` session requiring `sym reconcile` (`4`).
     #[verin(wire = "in_doubt")]
     InDoubt,
+    /// Clean operator interrupt via `SIGINT` or `SIGTERM` (`130`).
+    #[verin(wire = "interrupted")]
+    Interrupted,
 }
 
 verin::verus! {
@@ -354,8 +365,11 @@ verin::verus! {
     /// Process exit code returned when stranded `InDoubt` jobs require `sym reconcile` (`4`).
     pub const EXIT_CODE_IN_DOUBT: u8 = 4;
 
+    /// Process exit code returned on clean operator interrupt (`130`, `128 + SIGINT`).
+    pub const EXIT_CODE_INTERRUPTED: u8 = 130;
+
     /// Formal proof that every CLI process exit code is pairwise distinct and
-    /// every error exit code is non-zero (`1..=4`).
+    /// every error exit code is non-zero (`1..=4`, `130`).
     proof fn lemma_exit_codes_distinct()
         ensures
             EXIT_CODE_SUCCESS == 0,
@@ -363,17 +377,22 @@ verin::verus! {
             EXIT_CODE_USAGE != EXIT_CODE_SUCCESS,
             EXIT_CODE_RESUMABLE_STOP != EXIT_CODE_SUCCESS,
             EXIT_CODE_IN_DOUBT != EXIT_CODE_SUCCESS,
+            EXIT_CODE_INTERRUPTED != EXIT_CODE_SUCCESS,
             EXIT_CODE_FAILURE != EXIT_CODE_USAGE,
             EXIT_CODE_FAILURE != EXIT_CODE_RESUMABLE_STOP,
             EXIT_CODE_FAILURE != EXIT_CODE_IN_DOUBT,
+            EXIT_CODE_FAILURE != EXIT_CODE_INTERRUPTED,
             EXIT_CODE_USAGE != EXIT_CODE_RESUMABLE_STOP,
             EXIT_CODE_USAGE != EXIT_CODE_IN_DOUBT,
+            EXIT_CODE_USAGE != EXIT_CODE_INTERRUPTED,
             EXIT_CODE_RESUMABLE_STOP != EXIT_CODE_IN_DOUBT,
+            EXIT_CODE_RESUMABLE_STOP != EXIT_CODE_INTERRUPTED,
+            EXIT_CODE_IN_DOUBT != EXIT_CODE_INTERRUPTED,
     {
     }
 
     impl CliExitCode {
-        /// Spec mapping of each [`CliExitCode`] variant to its canonical POSIX status byte (`0..=4`).
+        /// Spec mapping of each [`CliExitCode`] variant to its canonical POSIX status byte (`0..=4`, `130`).
         pub open spec fn spec_code(self) -> u8 {
             match self {
                 Self::Success => EXIT_CODE_SUCCESS,
@@ -381,21 +400,23 @@ verin::verus! {
                 Self::Usage => EXIT_CODE_USAGE,
                 Self::ResumableStop => EXIT_CODE_RESUMABLE_STOP,
                 Self::InDoubt => EXIT_CODE_IN_DOUBT,
+                Self::Interrupted => EXIT_CODE_INTERRUPTED,
             }
         }
 
-        /// Return the canonical POSIX exit status byte (`0..=4`) for this [`CliExitCode`].
+        /// Return the canonical POSIX exit status byte (`0..=4`, `130`) for this [`CliExitCode`].
         #[inline]
         #[must_use]
         pub const fn as_u8(self) -> (out: u8)
             ensures
                 out == self.spec_code(),
-                out <= EXIT_CODE_IN_DOUBT,
+                out <= EXIT_CODE_INTERRUPTED,
                 (out == EXIT_CODE_SUCCESS) <==> (self == Self::Success),
                 (out == EXIT_CODE_FAILURE) <==> (self == Self::Failure),
                 (out == EXIT_CODE_USAGE) <==> (self == Self::Usage),
                 (out == EXIT_CODE_RESUMABLE_STOP) <==> (self == Self::ResumableStop),
                 (out == EXIT_CODE_IN_DOUBT) <==> (self == Self::InDoubt),
+                (out == EXIT_CODE_INTERRUPTED) <==> (self == Self::Interrupted),
         {
             match self {
                 Self::Success => EXIT_CODE_SUCCESS,
@@ -403,6 +424,7 @@ verin::verus! {
                 Self::Usage => EXIT_CODE_USAGE,
                 Self::ResumableStop => EXIT_CODE_RESUMABLE_STOP,
                 Self::InDoubt => EXIT_CODE_IN_DOUBT,
+                Self::Interrupted => EXIT_CODE_INTERRUPTED,
             }
         }
 
@@ -444,6 +466,7 @@ impl AppError {
     /// - [`CliExitCode::Usage`] (`2`): CLI usage / parse error (`AppError::Parse`)
     /// - [`CliExitCode::ResumableStop`] (`3`): resumable persisted `--state-dir` budget stop
     /// - [`CliExitCode::InDoubt`] (`4`): stranded in-doubt session requiring `sym reconcile`
+    /// - [`CliExitCode::Interrupted`] (`130`): clean operator interrupt via `SIGINT` or `SIGTERM`
     /// - [`CliExitCode::Failure`] (`1`): permanent failure (including transient in-memory budget stops)
     #[inline]
     #[must_use]
@@ -455,6 +478,7 @@ impl AppError {
                 budget_stop_exit_code(*resumability)
             }
             Self::JobsInDoubt(_) => CliExitCode::InDoubt,
+            Self::Interrupted { .. } => CliExitCode::Interrupted,
             #[cfg(feature = "sim")]
             Self::Sim(_) => CliExitCode::Failure,
             Self::Runtime(_)
@@ -468,7 +492,7 @@ impl AppError {
         }
     }
 
-    /// Return the stable POSIX process exit code byte (`1..=4`) for this [`AppError`].
+    /// Return the stable POSIX process exit code byte (`1..=4`, `130`) for this [`AppError`].
     ///
     /// Delegates directly to [`AppError::cli_exit_code`] and [`CliExitCode::as_u8`].
     #[inline]
@@ -492,6 +516,7 @@ impl AppError {
             Self::JobsInDoubt(_) => CliErrorKind::JobsInDoubt,
             Self::TickBudgetExceeded { .. } => CliErrorKind::TickBudgetExceeded,
             Self::BlockedPollBudgetExceeded { .. } => CliErrorKind::BlockedPollBudgetExceeded,
+            Self::Interrupted { .. } => CliErrorKind::Interrupted,
             Self::PlanParse(_) => CliErrorKind::PlanParse,
             Self::PlanCompile(_) => CliErrorKind::PlanCompile,
             Self::UnsupportedFormatVersion(_) => CliErrorKind::UnsupportedFormatVersion,
@@ -557,6 +582,12 @@ impl fmt::Display for AppError {
                     "session exceeded blocked poll budget of {} consecutive polls without progress",
                     limit.into_inner()
                 )
+            }
+            Self::Interrupted { resumability: BudgetStopResumability::Resumable } => {
+                write!(f, "session interrupted cleanly; pass --resume with --state-dir to continue")
+            }
+            Self::Interrupted { resumability: BudgetStopResumability::Transient } => {
+                write!(f, "session interrupted cleanly by operator signal")
             }
             Self::PlanParse(err) => write!(f, "plan parse error: {err}"),
             Self::PlanCompile(err) => write!(f, "plan compile error: {err}"),

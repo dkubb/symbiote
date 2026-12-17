@@ -330,3 +330,38 @@ mod requested_output_format_os {
         }
     }
 }
+
+mod parse_cli_args_liveness_and_build_cache {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn round_trips_liveness_timeout_and_build_cache_flags(
+            secs in 1u16..=3_600,
+            mode_idx in 0u8..3,
+            dir_slug in "[a-z0-9_-]{1,16}",
+        ) {
+            let secs_str = secs.to_string();
+            let cache_str = match mode_idx {
+                0 => "disabled".to_owned(),
+                1 => "sccache".to_owned(),
+                _ => format!("target-dir:/tmp/{dir_slug}"),
+            };
+            let parsed = parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--liveness-timeout-secs",
+                &secs_str,
+                "--build-cache",
+                &cache_str,
+            ]);
+            let is_match = matches!(
+                parsed,
+                Ok(CliCommand::RunPlan(ref opts))
+                    if opts.liveness_timeout_secs.map(symbiote_adapter_cli::LivenessTimeoutSecs::as_u16) == Some(secs)
+                        && opts.build_cache.to_string() == cache_str
+            );
+            prop_assert!(is_match);
+        }
+    }
+}

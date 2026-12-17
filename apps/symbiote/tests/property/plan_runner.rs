@@ -490,6 +490,8 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<256>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                liveness_timeout_secs: None,
+                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 format: OutputFormat::Json,
             };
             for (catalog, worker_mode, expect_err_field) in [
@@ -586,6 +588,8 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<256>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                liveness_timeout_secs: None,
+                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 format: OutputFormat::Json,
             };
             let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
@@ -741,6 +745,8 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<256>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                liveness_timeout_secs: None,
+                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 format: OutputFormat::Json,
             };
             let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
@@ -853,6 +859,8 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<256>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                liveness_timeout_secs: None,
+                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 format: OutputFormat::Json,
             };
             let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
@@ -1337,6 +1345,8 @@ mod execute_plan_with_spawner_and_clock {
                 max_ticks: MaxTicks::const_new::<4>(),
                 poll_ms: PollIntervalMs::const_new::<1>(),
                 max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                liveness_timeout_secs: None,
+                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                 format: OutputFormat::Json,
             };
             let mut r1 = FakeProcessRunner::new();
@@ -1530,6 +1540,8 @@ mod execute_plan_with_spawner_and_clock {
                         max_ticks: MaxTicks::const_new::<7>(),
                         poll_ms: PollIntervalMs::const_new::<1>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                        liveness_timeout_secs: None,
+                        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         format: OutputFormat::Json,
                     };
                     let r1 = execute_plan_with_spawner(
@@ -1604,6 +1616,8 @@ mod execute_plan_with_spawner_and_clock {
                         max_ticks: MaxTicks::const_new::<2>(),
                         poll_ms: PollIntervalMs::const_new::<1>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
+                        liveness_timeout_secs: None,
+                        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         format: OutputFormat::Json,
                     };
                     let res = execute_plan_with_spawner(
@@ -1650,6 +1664,8 @@ mod execute_plan_with_spawner_and_clock {
                         max_ticks: MaxTicks::const_new::<2>(),
                         poll_ms: PollIntervalMs::const_new::<1>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+                        liveness_timeout_secs: None,
+                        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         format: OutputFormat::Json,
                     };
                     let res = execute_plan_with_spawner(
@@ -1692,6 +1708,8 @@ mod execute_plan_with_spawner_and_clock {
                         max_ticks: MaxTicks::const_new::<8>(),
                         poll_ms: PollIntervalMs::const_new::<1>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
+                        liveness_timeout_secs: None,
+                        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         format: OutputFormat::Json,
                     };
                     // Tick 8 submits Job 2 (hung) while Jobs 3 & 4 stay Created; hung quiesce marks Job 2 InDoubt / halts rc=4.
@@ -1846,6 +1864,78 @@ mod validate_concurrent_write_workdirs {
                 prop_assert!(is_workdir_err);
             } else {
                 prop_assert!(res.is_ok());
+            }
+        }
+    }
+}
+
+mod format_worker_telemetry_ndjson {
+    use super::*;
+    use symbiote_adapter_cli::WorkerProgressTelemetry;
+    use symbiote_adapter_llm::{CostMicros, TokenCount, TokenUsage};
+    use symbiote_runtime::{CoordinatorSteeringState, SteeringGuidance};
+
+    proptest! {
+        #[test]
+        fn always_emits_single_line_v1_json_preserving_fields(
+            job_raw in 1u64..10_000,
+            elapsed_ms in 0u64..1_000_000,
+            bytes_observed in 0u64..1_000_000,
+            input_tokens in 0u64..100_000,
+            output_tokens in 0u64..100_000,
+            cost_raw in 0u64..1_000_000,
+            with_accounting in any::<bool>(),
+            paused in any::<bool>(),
+            pending_count in 0usize..64,
+            guidance_slug in "[a-zA-Z0-9 _-]{1,32}",
+        ) {
+            if let Ok(job_id) = symbiote_kernel::JobId::try_new(job_raw) {
+                let base = crate::WorkerTelemetryEvent::from_worker_progress(
+                    WorkerProgressTelemetry { job_id, elapsed_ms, bytes_observed, idle_ms: 0 },
+                );
+                let event = if with_accounting {
+                    let usage = TokenUsage::try_new(
+                        TokenCount::saturating_from_u64(input_tokens),
+                        TokenCount::const_new::<0>(),
+                        TokenCount::saturating_from_u64(output_tokens),
+                        TokenCount::const_new::<0>(),
+                    )
+                    .ok();
+                    let cost = Some(CostMicros::saturating_from_u64(cost_raw));
+                    base.with_accounting(usage, cost)
+                } else {
+                    base
+                };
+                let line = crate::format_worker_telemetry_ndjson(&event);
+                prop_assert!(!line.contains('\n'));
+                let parsed: Option<serde_json::Value> = serde_json::from_str(&line).ok();
+                prop_assert!(parsed.is_some());
+                if let Some(val) = parsed {
+                    prop_assert_eq!(val["format_version"].as_u64(), Some(1));
+                    prop_assert_eq!(val["event"].as_str(), Some("worker_telemetry"));
+                    prop_assert_eq!(val["job_id"].as_u64(), Some(job_raw));
+                    prop_assert_eq!(val["elapsed_ms"].as_u64(), Some(elapsed_ms));
+                    prop_assert_eq!(val["bytes_observed"].as_u64(), Some(bytes_observed));
+                    prop_assert_eq!(val["token_usage"].is_object(), with_accounting);
+                }
+
+                let state = if paused {
+                    CoordinatorSteeringState::Paused
+                } else {
+                    CoordinatorSteeringState::Running
+                };
+                let guidance = SteeringGuidance::try_new(guidance_slug).ok();
+                let steer_line =
+                    crate::format_steering_applied_ndjson(state, pending_count, guidance.as_ref());
+                prop_assert!(!steer_line.contains('\n'));
+                let steer_val: Option<serde_json::Value> = serde_json::from_str(&steer_line).ok();
+                prop_assert!(steer_val.is_some());
+                if let Some(val) = steer_val {
+                    prop_assert_eq!(val["format_version"].as_u64(), Some(1));
+                    prop_assert_eq!(val["event"].as_str(), Some("steering_applied"));
+                    prop_assert_eq!(val["steering_state"].as_str(), Some(state.as_str()));
+                    prop_assert_eq!(val["pending_guidance_count"].as_u64(), Some(pending_count as u64));
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 //! Coordinator execution loop, budget stop handling, and in-memory plan runner.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,9 +34,10 @@ use crate::session::{
 };
 
 use super::ndjson::{
-    format_completed_ndjson, format_fact_progress_ndjson,
+    WorkerTelemetryEvent, format_completed_ndjson, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
-    format_in_doubt_halted_ndjson, format_report_refused_ndjson,
+    format_in_doubt_halted_ndjson, format_interrupted_ndjson, format_report_refused_ndjson,
+    format_steering_applied_ndjson, format_worker_telemetry_ndjson,
 };
 use super::routing::compiled_binding_for_job;
 use super::types::{
@@ -199,6 +201,7 @@ pub(super) struct AdmittedJobClassification {
     synthetic_in_doubt: Option<(JobId, Option<EventId>)>,
     external_in_doubt: Vec<InDoubtJobSummary>,
     in_flight_jobs: Vec<InDoubtJobSummary>,
+    in_flight_cancel_requested: BTreeSet<JobId>,
 }
 
 pub(super) fn classify_admitted_jobs(
@@ -225,6 +228,7 @@ pub(super) fn classify_admitted_jobs(
     let mut synthetic_in_doubt = None;
     let mut external_in_doubt = Vec::new();
     let mut in_flight_jobs = Vec::new();
+    let mut in_flight_cancel_requested = BTreeSet::new();
 
     for job_id in job_ids {
         let Some(record) = view.job(job_id) else {
@@ -256,6 +260,9 @@ pub(super) fn classify_admitted_jobs(
                 });
             }
         } else {
+            if record.cancel_requested {
+                let _ = in_flight_cancel_requested.insert(job_id);
+            }
             in_flight_jobs.push(InDoubtJobSummary {
                 job_id,
                 scope_id: record.scope,
@@ -265,7 +272,12 @@ pub(super) fn classify_admitted_jobs(
         }
     }
 
-    AdmittedJobClassification { synthetic_in_doubt, external_in_doubt, in_flight_jobs }
+    AdmittedJobClassification {
+        synthetic_in_doubt,
+        external_in_doubt,
+        in_flight_jobs,
+        in_flight_cancel_requested,
+    }
 }
 
 pub(super) fn bounded_in_doubt_list(
@@ -562,10 +574,57 @@ where
     }
 }
 
+#[derive(Default)]
+pub(super) struct TelemetryEmissionTracker {
+    last_emitted: BTreeMap<JobId, (u64, u64)>,
+}
+
+impl TelemetryEmissionTracker {
+    fn emit_active<SP, Clk>(
+        &mut self,
+        worker: &ConcurrentCliWorkerPort<SP, Clk>,
+        progress: &mut dyn FnMut(&str),
+    ) where
+        SP: ProcessSpawner,
+        Clk: symbiote_runtime::ClockPort,
+    {
+        for snapshot in worker.active_job_telemetry() {
+            let current = (snapshot.elapsed_ms, snapshot.bytes_observed);
+            if (snapshot.elapsed_ms > 0 || snapshot.bytes_observed > 0)
+                && self.last_emitted.get(&snapshot.job_id).copied() != Some(current)
+            {
+                let _ = self.last_emitted.insert(snapshot.job_id, current);
+                let event = WorkerTelemetryEvent::from_worker_progress(snapshot);
+                progress(&format_worker_telemetry_ndjson(&event));
+            }
+        }
+    }
+
+    fn emit_completed<SP, Clk>(
+        &mut self,
+        job_id: JobId,
+        worker: &ConcurrentCliWorkerPort<SP, Clk>,
+        progress: &mut dyn FnMut(&str),
+    ) where
+        SP: ProcessSpawner,
+        Clk: symbiote_runtime::ClockPort,
+    {
+        let prior = self.last_emitted.remove(&job_id);
+        if let Some(snapshot) = worker.completed_job_telemetry(job_id) {
+            let current = (snapshot.elapsed_ms, snapshot.bytes_observed);
+            if (snapshot.elapsed_ms > 0 || prior.is_some()) && prior != Some(current) {
+                let event = WorkerTelemetryEvent::from_worker_progress(snapshot);
+                progress(&format_worker_telemetry_ndjson(&event));
+            }
+        }
+    }
+}
+
 pub(super) fn emit_progressed_fact<SP, Clk>(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
     worker: &ConcurrentCliWorkerPort<SP, Clk>,
+    telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) where
     SP: ProcessSpawner,
@@ -576,6 +635,64 @@ pub(super) fn emit_progressed_fact<SP, Clk>(
         _ => None,
     };
     progress(&format_fact_progress_ndjson_with_diagnostic(accepted, compiled, failure_diagnostic));
+    if let Fact::JobSucceeded { job, .. }
+    | Fact::JobFailed { job, .. }
+    | Fact::JobCancelled { job, .. } = accepted.payload()
+    {
+        telemetry.emit_completed(*job, worker, progress);
+    }
+}
+
+fn handle_interrupt<S, C, SP, Clk, A>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
+    params: &PlanLoopParams<'_>,
+    persistence: StatePersistenceMode,
+    mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
+    telemetry: &mut TelemetryEmissionTracker,
+    progress: &mut dyn FnMut(&str),
+) -> Result<AppError, AppError>
+where
+    S: EventLogStore,
+    C: ContextStoreSink<String>,
+    SP: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    A: ArtifactStore,
+{
+    use symbiote_runtime::WorkerPort as _;
+
+    coord.pause_admissions();
+    progress(&format_steering_applied_ndjson(
+        coord.steering_state(),
+        coord.pending_guidance().len(),
+        None,
+    ));
+    let admitted = classify_admitted_jobs(coord.view(), params.compiled);
+    let mut cancelled_job_ids = Vec::with_capacity(admitted.in_flight_jobs.len());
+    for job in &admitted.in_flight_jobs {
+        cancelled_job_ids.push(job.job_id);
+        if admitted.in_flight_cancel_requested.contains(&job.job_id) {
+            coord.worker_mut().send_cancel(job.job_id);
+        } else {
+            let accepted = coord.request_cancel(job.job_id)?;
+            progress(&format_fact_progress_ndjson(&accepted, params.compiled));
+        }
+    }
+    let drain_cap = cancelled_job_ids.len().saturating_mul(3).saturating_add(4);
+    for _ in 0..drain_cap {
+        let TickOutcome::Progressed(accepted) = coord.tick_with_mode(TickMode::DrainOnly)? else {
+            break;
+        };
+        if let Some(tracker) = worktree_tracker.as_deref_mut() {
+            tracker.on_progressed_fact(coord.view(), accepted.payload())?;
+        }
+        emit_progressed_fact(&accepted, params.compiled, coord.worker(), telemetry, progress);
+    }
+    let resumability = match persistence {
+        StatePersistenceMode::Durable => BudgetStopResumability::Resumable,
+        StatePersistenceMode::Transient => BudgetStopResumability::Transient,
+    };
+    progress(&format_interrupted_ndjson(resumability, &cancelled_job_ids));
+    Ok(AppError::Interrupted { resumability })
 }
 
 pub(super) fn check_normal_in_doubt_halt(
@@ -659,6 +776,7 @@ pub(super) fn drive_plan_coordinator<S, C, SP, Clk, A>(
     session_id: SessionId,
     params: &PlanLoopParams<'_>,
     mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
+    interrupt: &AtomicBool,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError>
@@ -674,8 +792,20 @@ where
     let mut mode = LoopMode::Normal;
     let mut counts = LoopProgress::default();
     let mut consecutive_blocked: usize = 0;
+    let mut telemetry = TelemetryEmissionTracker::default();
 
     loop {
+        if interrupt.load(Ordering::Acquire) {
+            return Err(handle_interrupt(
+                coord,
+                params,
+                persistence,
+                worktree_tracker,
+                &mut telemetry,
+                progress,
+            )?);
+        }
+
         match mode {
             LoopMode::Normal if counts.ticks >= tick_limit => {
                 let trigger = BudgetTrigger::Tick(params.max_ticks);
@@ -708,6 +838,9 @@ where
             tracker.prepare_for_tick(coord.view(), *coord.policy(), tick_mode);
         }
         let outcome = coord.tick_with_mode(tick_mode)?;
+        if matches!(outcome, TickOutcome::Blocked(_)) {
+            telemetry.emit_active(coord.worker(), progress);
+        }
         if let TickOutcome::Progressed(ref accepted) = outcome
             && let Some(tracker) = worktree_tracker.as_deref_mut()
         {
@@ -721,7 +854,13 @@ where
             &mut counts,
             &mut consecutive_blocked,
             &mut |accepted, progress_out| {
-                emit_progressed_fact(accepted, params.compiled, coord.worker(), progress_out);
+                emit_progressed_fact(
+                    accepted,
+                    params.compiled,
+                    coord.worker(),
+                    &mut telemetry,
+                    progress_out,
+                );
             },
             sleep,
             progress,
@@ -864,6 +1003,7 @@ pub(super) fn catalog_ids_for_mode(mode: CatalogMode) -> Vec<symbiote_atlas::Pat
 pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S, Clk>,
+    interrupt: &AtomicBool,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
@@ -885,5 +1025,5 @@ pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::
         GuardTag::const_new::<1>(),
     )?;
     progress(&format_fact_progress_ndjson(&started, params.compiled));
-    drive_plan_coordinator(&mut coord, session_id, params, None, sleep, progress)
+    drive_plan_coordinator(&mut coord, session_id, params, None, interrupt, sleep, progress)
 }

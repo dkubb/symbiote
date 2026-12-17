@@ -163,6 +163,8 @@ mod app_error {
                 limit: crate::cli::MaxBlockedPolls::const_new::<10>(),
                 resumability: BudgetStopResumability::Transient,
             },
+            AppError::Interrupted { resumability: BudgetStopResumability::Resumable },
+            AppError::Interrupted { resumability: BudgetStopResumability::Transient },
             AppError::from(symbiote_plan::CompileError::EmptySubgraph {
                 filter: symbiote_plan::PlanFilter::Runnable,
             }),
@@ -248,6 +250,10 @@ mod app_error {
                     CliErrorKind::BlockedPollBudgetExceeded,
                 ),
                 (
+                    AppError::Interrupted { resumability: BudgetStopResumability::Resumable },
+                    CliErrorKind::Interrupted,
+                ),
+                (
                     AppError::from(symbiote_plan::PlanParseError::MissingTasksSection),
                     CliErrorKind::PlanParse,
                 ),
@@ -278,8 +284,8 @@ mod app_error {
     mod cli_exit_code {
         use super::*;
         use crate::{
-            CliExitCode, EXIT_CODE_FAILURE, EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP,
-            EXIT_CODE_USAGE,
+            CliExitCode, EXIT_CODE_FAILURE, EXIT_CODE_IN_DOUBT, EXIT_CODE_INTERRUPTED,
+            EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_USAGE,
         };
 
         #[test]
@@ -382,6 +388,17 @@ mod app_error {
                 assert_eq!(err.exit_code(), EXIT_CODE_FAILURE);
             }
         }
+
+        #[test]
+        fn classifies_interrupted_errors_to_exit_code_130() {
+            for resumability in
+                [BudgetStopResumability::Resumable, BudgetStopResumability::Transient]
+            {
+                let err = AppError::Interrupted { resumability };
+                assert_eq!(err.cli_exit_code(), CliExitCode::Interrupted);
+                assert_eq!(err.exit_code(), EXIT_CODE_INTERRUPTED);
+            }
+        }
     }
 
     mod exit_code {
@@ -417,8 +434,8 @@ mod app_error {
         use verin::ClosedSet as _;
 
         use crate::{
-            CliExitCode, EXIT_CODE_FAILURE, EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP,
-            EXIT_CODE_SUCCESS, EXIT_CODE_USAGE,
+            CliExitCode, EXIT_CODE_FAILURE, EXIT_CODE_IN_DOUBT, EXIT_CODE_INTERRUPTED,
+            EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_SUCCESS, EXIT_CODE_USAGE,
         };
 
         let expected = [
@@ -427,6 +444,7 @@ mod app_error {
             (CliExitCode::Usage, "usage", EXIT_CODE_USAGE, false),
             (CliExitCode::ResumableStop, "resumable_stop", EXIT_CODE_RESUMABLE_STOP, false),
             (CliExitCode::InDoubt, "in_doubt", EXIT_CODE_IN_DOUBT, false),
+            (CliExitCode::Interrupted, "interrupted", EXIT_CODE_INTERRUPTED, false),
         ];
         assert_eq!(CliExitCode::members().len(), expected.len());
         for (idx, (code, wire, raw, is_ok)) in expected.into_iter().enumerate() {

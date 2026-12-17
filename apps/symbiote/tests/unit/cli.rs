@@ -669,6 +669,28 @@ mod parse_cli_args {
         );
     }
 
+    fn default_run_plan_options(path: PlanPath) -> RunPlanOptions {
+        RunPlanOptions {
+            plan_path: path,
+            provider: CliProviderChoice::Agy,
+            worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: crate::CliEnvPassthrough::empty(),
+            model: None,
+            capacity: PlanCapacity::Default,
+            filter: PlanFilterMode::Runnable,
+            catalog: CatalogMode::None,
+            state_dir: None,
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            max_ticks: MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>(),
+            poll_ms: PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>(),
+            liveness_timeout_secs: None,
+            build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            format: OutputFormat::Text,
+        }
+    }
+
     #[test]
     fn parses_run_plan_with_defaults_and_full_overrides() {
         let checked = PlanPath::from_str("plan.yaml")
@@ -676,26 +698,10 @@ mod parse_cli_args {
             .zip(ModelName::from_str("gemini-3.1-pro").ok())
             .zip(StateDirPath::from_str(".symbiote/run1").ok())
             .map(|((path, model), state_dir)| {
+                let defaults = default_run_plan_options(path.clone());
                 assert_eq!(
                     parse_cli_args(["run-plan", "plan.yaml"]),
-                    Ok(CliCommand::RunPlan(RunPlanOptions {
-                        plan_path: path.clone(),
-                        provider: CliProviderChoice::Agy,
-                        worker_mode: CliExecutionMode::ReadOnly,
-                        env_passthrough: crate::CliEnvPassthrough::empty(),
-                        model: None,
-                        capacity: PlanCapacity::Default,
-                        filter: PlanFilterMode::Runnable,
-                        catalog: CatalogMode::None,
-                        state_dir: None,
-                        resume: ResumeMode::Fresh,
-                        execution_mode: ExecutionMode::Execute,
-                        max_ticks: MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>(),
-                        poll_ms: PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>(),
-                        max_blocked_polls: MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>(
-                        ),
-                        format: OutputFormat::Text,
-                    }))
+                    Ok(CliCommand::RunPlan(defaults.clone()))
                 );
 
                 assert_eq!(
@@ -738,6 +744,8 @@ mod parse_cli_args {
                         max_ticks: MaxTicks::const_new::<512>(),
                         poll_ms: PollIntervalMs::const_new::<10>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<500>(),
+                        liveness_timeout_secs: None,
+                        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         format: OutputFormat::Json,
                     }))
                 );
@@ -768,6 +776,8 @@ mod parse_cli_args {
                         poll_ms: PollIntervalMs::const_new::<DEFAULT_POLL_INTERVAL_MS>(),
                         max_blocked_polls: MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>(
                         ),
+                        liveness_timeout_secs: None,
+                        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
                         format: OutputFormat::Text,
                     }))
                 );
@@ -1814,5 +1824,82 @@ mod requested_output_format_os {
                 OutputFormat::Json
             );
         }
+        assert_eq!(
+            super::super::requested_output_format_os([
+                "run-plan",
+                "plan.yaml",
+                "--liveness-timeout-secs",
+                "90",
+                "--build-cache",
+                "sccache",
+                "--json",
+            ]),
+            OutputFormat::Json
+        );
+    }
+
+    #[test]
+    fn parses_run_plan_liveness_timeout_and_build_cache_flags_fail_closed() {
+        let checked = (|| -> Option<()> {
+            let parsed_sccache = parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--liveness-timeout-secs",
+                "90",
+                "--build-cache",
+                "sccache",
+            ])
+            .ok()?;
+            let CliCommand::RunPlan(opts) = parsed_sccache else {
+                return None;
+            };
+            assert_eq!(
+                opts.liveness_timeout_secs,
+                Some(symbiote_adapter_cli::LivenessTimeoutSecs::const_new::<90>())
+            );
+            assert_eq!(opts.build_cache, symbiote_adapter_cli::SharedBuildCacheMode::Sccache);
+
+            let parsed_target = parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--build-cache",
+                "target-dir:/tmp/shared-target",
+            ])
+            .ok()?;
+            let CliCommand::RunPlan(target_opts) = parsed_target else {
+                return None;
+            };
+            assert_eq!(target_opts.liveness_timeout_secs, None);
+            assert_eq!(
+                target_opts.build_cache,
+                symbiote_adapter_cli::SharedBuildCacheMode::SharedTargetDir(
+                    symbiote_adapter_cli::WorkingDir::try_new("/tmp/shared-target".to_owned())
+                        .ok()?
+                )
+            );
+
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--liveness-timeout-secs", "0"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--liveness-timeout-secs", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--liveness-timeout-secs", "3601"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--liveness-timeout-secs", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["run-plan", "plan.yaml", "--build-cache", "unknown-cache"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--build-cache", .. })
+            ));
+            assert_eq!(
+                parse_cli_args(["run-plan", "plan.yaml", "--liveness-timeout-secs", "--json"]),
+                Err(CliParseError::MissingFlagValue("--liveness-timeout-secs"))
+            );
+            assert_eq!(
+                parse_cli_args(["run-plan", "plan.yaml", "--build-cache", "--json"]),
+                Err(CliParseError::MissingFlagValue("--build-cache"))
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

@@ -159,6 +159,8 @@ fn base_options(plan_path: PlanPath) -> RunPlanOptions {
         max_ticks: MaxTicks::const_new::<256>(),
         poll_ms: PollIntervalMs::const_new::<1>(),
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
         format: OutputFormat::Json,
     }
 }
@@ -4062,15 +4064,20 @@ tasks:
             };
 
             // 1. Existing empty state directory stays empty and reusable after refusal.
-            assert!(matches!(
+            let interrupt = core::sync::atomic::AtomicBool::new(false);
+            let run_oversized = |target: &StateDirPath| {
                 super::super::execute_fresh_persistent(
-                    &empty_state,
+                    target,
                     &oversized_bindings,
                     &params,
                     make_worker(),
+                    &interrupt,
                     &mut std::thread::sleep,
                     &mut |_| {},
-                ),
+                )
+            };
+            assert!(matches!(
+                run_oversized(&empty_state),
                 Err(AppError::InvalidConfig { field: "plan_bindings", ref detail })
                     if detail.contains("exceed maximum")
             ));
@@ -4080,14 +4087,7 @@ tasks:
             let missing_dir = tmp.path.join("never-created");
             let missing_state = tmp.state_dir("never-created")?;
             assert!(matches!(
-                super::super::execute_fresh_persistent(
-                    &missing_state,
-                    &oversized_bindings,
-                    &params,
-                    make_worker(),
-                    &mut std::thread::sleep,
-                    &mut |_| {},
-                ),
+                run_oversized(&missing_state),
                 Err(AppError::InvalidConfig { field: "plan_bindings", .. })
             ));
             assert!(!missing_dir.exists());
@@ -8099,6 +8099,371 @@ mod worktree_provenance {
                 ),
                 Err(AppError::InvalidConfig { field: "provenance", .. })
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod streaming_telemetry_and_interrupt {
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use symbiote_adapter_cli::{
+        ProcessError, ProcessOutput, ProcessSpawner, SpawnedProcess, WorkerProgressTelemetry,
+    };
+    use symbiote_adapter_llm::{CostMicros, TokenCount, TokenUsage};
+    use symbiote_kernel::JobId;
+    use symbiote_runtime::{CoordinatorSteeringState, ManualClock, SteeringGuidance};
+
+    use super::*;
+    use crate::{
+        BudgetStopResumability, WorkerTelemetryEvent,
+        execute_plan_with_spawner_clock_and_interrupt, format_interrupted_ndjson,
+        format_steering_applied_ndjson, format_worker_telemetry_ndjson,
+    };
+
+    struct StreamingTestHandle {
+        polls_until_done: usize,
+        polls_seen: usize,
+        observed_bytes: Arc<AtomicU64>,
+        killed: Arc<AtomicBool>,
+        stdout: String,
+    }
+
+    impl SpawnedProcess for StreamingTestHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            self.polls_seen += 1;
+            if self.polls_seen > self.polls_until_done {
+                return Ok(Some(ProcessOutput::new(
+                    symbiote_adapter_cli::ProcessExit::Exited(
+                        symbiote_adapter_cli::ExitCode::SUCCESS,
+                    ),
+                    self.stdout.clone(),
+                    String::new(),
+                )));
+            }
+            if self.polls_seen == 1 {
+                self.observed_bytes.store(64, Ordering::Release);
+            }
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            self.killed.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn observed_output_bytes(&self) -> u64 {
+            self.observed_bytes.load(Ordering::Acquire)
+        }
+    }
+
+    struct StreamingTestSpawner {
+        polls_until_done: usize,
+        observed_bytes: Arc<AtomicU64>,
+        killed: Arc<AtomicBool>,
+        spawns: Arc<AtomicUsize>,
+        stdout: String,
+    }
+
+    impl ProcessSpawner for StreamingTestSpawner {
+        type Handle = StreamingTestHandle;
+
+        fn spawn(
+            &mut self,
+            _spec: &symbiote_adapter_cli::CommandSpec,
+        ) -> Result<Self::Handle, ProcessError> {
+            let _ = self.spawns.fetch_add(1, Ordering::AcqRel);
+            Ok(StreamingTestHandle {
+                polls_until_done: self.polls_until_done,
+                polls_seen: 0,
+                observed_bytes: Arc::clone(&self.observed_bytes),
+                killed: Arc::clone(&self.killed),
+                stdout: self.stdout.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn formats_worker_telemetry_steering_and_interrupted_ndjson() {
+        let checked = (|| -> Option<()> {
+            let progress = WorkerProgressTelemetry {
+                job_id: JobId::const_new::<7>(),
+                elapsed_ms: 420,
+                bytes_observed: 512,
+                idle_ms: 20,
+            };
+            let plain = WorkerTelemetryEvent::from_worker_progress(progress);
+            let plain_val: Value =
+                serde_json::from_str(&format_worker_telemetry_ndjson(&plain)).ok()?;
+            assert_eq!(plain_val["format_version"], json!(1));
+            assert_eq!(plain_val["event"], json!("worker_telemetry"));
+            assert_eq!(plain_val["job_id"], json!(7));
+            assert_eq!(plain_val["elapsed_ms"], json!(420));
+            assert_eq!(plain_val["bytes_observed"], json!(512));
+            assert!(plain_val["token_usage"].is_null());
+            assert!(plain_val["cost_micros"].is_null());
+
+            let usage = TokenUsage::try_new(
+                TokenCount::const_new::<1_000>(),
+                TokenCount::const_new::<200>(),
+                TokenCount::const_new::<300>(),
+                TokenCount::const_new::<50>(),
+            )
+            .ok()?;
+            let accounted =
+                plain.with_accounting(Some(usage), Some(CostMicros::const_new::<950>()));
+            let accounted_val: Value =
+                serde_json::from_str(&format_worker_telemetry_ndjson(&accounted)).ok()?;
+            assert_eq!(accounted_val["token_usage"]["input_tokens"], json!(1_000));
+            assert_eq!(accounted_val["token_usage"]["cached_input_tokens"], json!(200));
+            assert_eq!(accounted_val["token_usage"]["output_tokens"], json!(300));
+            assert_eq!(accounted_val["token_usage"]["reasoning_tokens"], json!(50));
+            assert_eq!(accounted_val["token_usage"]["total_tokens"], json!(1_300));
+            assert_eq!(accounted_val["cost_micros"], json!(950));
+
+            let guidance =
+                SteeringGuidance::try_new("focus on failing unit tests".to_owned()).ok()?;
+            let steering_val: Value = serde_json::from_str(&format_steering_applied_ndjson(
+                CoordinatorSteeringState::Paused,
+                1,
+                Some(&guidance),
+            ))
+            .ok()?;
+            assert_eq!(steering_val["format_version"], json!(1));
+            assert_eq!(steering_val["event"], json!("steering_applied"));
+            assert_eq!(steering_val["steering_state"], json!("paused"));
+            assert_eq!(steering_val["pending_guidance_count"], json!(1));
+            assert_eq!(steering_val["guidance"], json!("focus on failing unit tests"));
+
+            let interrupted_val: Value = serde_json::from_str(&format_interrupted_ndjson(
+                BudgetStopResumability::Resumable,
+                &[JobId::const_new::<2>(), JobId::const_new::<5>()],
+            ))
+            .ok()?;
+            assert_eq!(interrupted_val["format_version"], json!(1));
+            assert_eq!(interrupted_val["event"], json!("interrupted"));
+            assert_eq!(interrupted_val["resumability"], json!("resumable"));
+            assert_eq!(interrupted_val["cancelled_job_ids"], json!([2, 5]));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn streams_active_and_completed_telemetry_and_drains_interrupts_cleanly() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("telemetry-and-interrupt").ok()?;
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                "tasks:\n  - id: T-1\n    title: Streaming task\n    status: pending\n",
+            )?;
+
+            // 1. Streaming active + completed worker_telemetry NDJSON with advancing ManualClock.
+            let mut opts = base_options(plan_path.clone());
+            opts.liveness_timeout_secs =
+                Some(symbiote_adapter_cli::LivenessTimeoutSecs::const_new::<30>());
+            opts.build_cache = symbiote_adapter_cli::SharedBuildCacheMode::Sccache;
+            let clock = Arc::new(ManualClock::new());
+            let sleep_clock = Arc::clone(&clock);
+            let observed_bytes = Arc::new(AtomicU64::new(0));
+            let killed = Arc::new(AtomicBool::new(false));
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let interrupt = AtomicBool::new(false);
+            let mut lines = Vec::new();
+            let output = execute_plan_with_spawner_clock_and_interrupt(
+                &opts,
+                StreamingTestSpawner {
+                    polls_until_done: 2,
+                    observed_bytes: Arc::clone(&observed_bytes),
+                    killed: Arc::clone(&killed),
+                    spawns: Arc::clone(&spawns),
+                    stdout: agy_ok("streamed"),
+                },
+                Arc::clone(&clock),
+                &interrupt,
+                |_| {
+                    let _ = sleep_clock.advance_millis(100);
+                },
+                |line| lines.push(line.to_owned()),
+            )
+            .ok()?;
+            assert!(matches!(output, PlanExecutionOutput::Executed(_)));
+            let telemetry_events: Vec<Value> = lines
+                .iter()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|val| val["event"] == json!("worker_telemetry"))
+                .collect();
+            assert!(telemetry_events.len() >= 2);
+            assert!(telemetry_events.iter().any(|val| val["bytes_observed"] == json!(64)));
+            assert!(
+                telemetry_events.iter().any(|val| val["elapsed_ms"].as_u64().unwrap_or(0) >= 100)
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn cooperative_interrupt_drains_transient_and_durable_sessions_cleanly() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("interrupt-drain").ok()?;
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                "tasks:\n  - id: T-1\n    title: Streaming task\n    status: pending\n",
+            )?;
+            let opts = base_options(plan_path);
+
+            // 1. Cooperative interrupt during transient run pauses admissions and kills in-flight job.
+            let transient_killed = Arc::new(AtomicBool::new(false));
+            let transient_interrupt = Arc::new(AtomicBool::new(false));
+            let trigger_flag = Arc::clone(&transient_interrupt);
+            let mut transient_lines = Vec::new();
+            let transient_err = execute_plan_with_spawner_clock_and_interrupt(
+                &opts,
+                StreamingTestSpawner {
+                    polls_until_done: 100,
+                    observed_bytes: Arc::new(AtomicU64::new(0)),
+                    killed: Arc::clone(&transient_killed),
+                    spawns: Arc::new(AtomicUsize::new(0)),
+                    stdout: agy_ok("never"),
+                },
+                Arc::new(ManualClock::new()),
+                &transient_interrupt,
+                |_| {
+                    trigger_flag.store(true, Ordering::Release);
+                },
+                |line| transient_lines.push(line.to_owned()),
+            );
+            assert_eq!(
+                transient_err,
+                Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient })
+            );
+            assert!(transient_killed.load(Ordering::Acquire));
+            assert!(transient_lines.iter().any(|l| l.contains("\"event\":\"steering_applied\"")));
+            assert!(transient_lines.iter().any(|l| l.contains("\"event\":\"interrupted\"")));
+
+            // 3. Cooperative interrupt during durable run returns Resumable and persists cancellation.
+            let mut durable_opts = opts;
+            durable_opts.state_dir = Some(tmp.state_dir("durable-interrupt")?);
+            let durable_killed = Arc::new(AtomicBool::new(false));
+            let durable_interrupt = Arc::new(AtomicBool::new(false));
+            let durable_trigger = Arc::clone(&durable_interrupt);
+            let durable_err = execute_plan_with_spawner_clock_and_interrupt(
+                &durable_opts,
+                StreamingTestSpawner {
+                    polls_until_done: 100,
+                    observed_bytes: Arc::new(AtomicU64::new(0)),
+                    killed: Arc::clone(&durable_killed),
+                    spawns: Arc::new(AtomicUsize::new(0)),
+                    stdout: agy_ok("never"),
+                },
+                Arc::new(ManualClock::new()),
+                &durable_interrupt,
+                |_| {
+                    durable_trigger.store(true, Ordering::Release);
+                },
+                |_| {},
+            );
+            assert_eq!(
+                durable_err,
+                Err(AppError::Interrupted { resumability: BudgetStopResumability::Resumable })
+            );
+            assert!(durable_killed.load(Ordering::Acquire));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn handle_interrupt_cancels_already_cancel_requested_in_flight_job_cleanly() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("interrupt-pre-cancel").ok()?;
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                "tasks:\n  - id: T-1\n    title: Already cancelling task\n    status: pending\n",
+            )?;
+            let opts = base_options(plan_path.clone());
+            let compiled = load_and_compile_plan(&plan_path, opts.filter).ok()?;
+            let killed = Arc::new(AtomicBool::new(false));
+            let spawner = StreamingTestSpawner {
+                polls_until_done: 100,
+                observed_bytes: Arc::new(AtomicU64::new(0)),
+                killed: Arc::clone(&killed),
+                spawns: Arc::new(AtomicUsize::new(0)),
+                stdout: agy_ok("never"),
+            };
+            let provider_cfg = crate::session::build_cli_provider_config(
+                opts.provider.to_cli_provider_kind(),
+                None,
+                opts.worker_mode,
+                &opts.env_passthrough,
+            );
+            let worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
+                provider_cfg,
+                spawner,
+                Arc::new(ManualClock::new()),
+                Vec::new(),
+            );
+            let mut coord = symbiote_runtime::Coordinator::with_context_sink(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                worker,
+                symbiote_runtime::DeterministicEnv::new(),
+                symbiote_scheduler::SchedulerPolicy::new(
+                    symbiote_scheduler::Capacity::const_new::<1>(),
+                    symbiote_scheduler::CausalFifoRanker,
+                ),
+                symbiote_context::ContextStore::new(),
+                symbiote_runtime::NoopContextSink,
+            );
+            let session_id = symbiote_kernel::SessionId::const_new::<1>();
+            let init_ctx =
+                symbiote_context::Context::try_new(vec!["plan:pre-cancel".to_owned()]).ok()?;
+            drop(
+                coord
+                    .start_session(
+                        session_id,
+                        compiled.workflow().clone(),
+                        init_ctx,
+                        symbiote_petri::GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            // Step until the job is Submitted (tick 1: Create, tick 2: Submit).
+            for _ in 0..3 {
+                drop(coord.tick().ok()?);
+            }
+            // Mark cancel_requested before triggering interrupt while job is still in flight.
+            let job_id = JobId::const_new::<1>();
+            drop(coord.request_cancel(job_id).ok()?);
+            let params = super::super::execution::PlanLoopParams {
+                options: &opts,
+                compiled: &compiled,
+                steps: &[],
+                effective_capacity: symbiote_scheduler::Capacity::const_new::<1>(),
+                max_ticks: opts.max_ticks,
+                poll_ms: opts.poll_ms,
+                max_blocked_polls: opts.max_blocked_polls,
+            };
+            let interrupt = AtomicBool::new(true);
+            let mut events = Vec::new();
+            let err = super::super::execution::drive_plan_coordinator(
+                &mut coord,
+                session_id,
+                &params,
+                None,
+                &interrupt,
+                &mut |_| {},
+                &mut |line| events.push(line.to_owned()),
+            );
+            assert_eq!(
+                err,
+                Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient })
+            );
+            assert!(killed.load(Ordering::Acquire));
+            assert!(events.iter().any(|l| l.contains("\"event\":\"interrupted\"")));
             Some(())
         })();
         assert_eq!(checked, Some(()));

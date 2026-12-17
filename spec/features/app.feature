@@ -360,3 +360,13 @@ Feature: Symbiote composition root and CLI/session policy binary
       When the operator runs sym reconcile with explicit --evidence rationale targeting a retried Job and a cancel-requested Job
       Then sym status text and JSON outputs survive CLI exit and surface the persisted reconciliation rationale alongside the derived witness ID for the retried Job and without a witness ID for the cancelled Job
       And deleting or tampering with the persisted reconciliation rationale artifact causes sym status to report unavailable reconciliation provenance and classify the Session disposition as "corrupt"
+
+  Rule: run-plan streams per-worker telemetry NDJSON and handles SIGINT and SIGTERM with clean in-flight cancellation
+
+    @APP-38
+    Scenario: run-plan streams worker telemetry NDJSON with optional token and cost accounting and drains in-flight child processes cleanly on SIGTERM
+      Given a run-plan Session configured with a liveness timeout and shared Rust build cache mode
+      When run-plan streams active worker progress and formats token and cost accounting alongside steering updates
+      Then emitted telemetry and steering NDJSON lines carry format_version 1 with job identifier, elapsed milliseconds, observed bytes, and optional token and cost fields without breaking existing golden fixtures
+      When a live sym run-plan process with an in-flight worker receives SIGTERM
+      Then sym pauses new admissions, terminates the in-flight worker process group cleanly without leaving orphaned child processes, emits steering and interrupted NDJSON records, and exits with status 130

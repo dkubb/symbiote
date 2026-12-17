@@ -3,8 +3,9 @@ use std::process::ExitCode;
 
 use super::emit_cli_result;
 use crate::{
-    AppError, BudgetStopResumability, CliParseError, EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP,
-    EXIT_CODE_USAGE, InDoubtJobList, MaxBlockedPolls, MaxTicks, OutputFormat,
+    AppError, BudgetStopResumability, CliParseError, EXIT_CODE_IN_DOUBT, EXIT_CODE_INTERRUPTED,
+    EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_USAGE, InDoubtJobList, MaxBlockedPolls, MaxTicks,
+    OutputFormat,
 };
 
 struct FailingWriter {
@@ -230,5 +231,23 @@ mod emit_cli_result {
                 ExitCode::from(EXIT_CODE_IN_DOUBT)
             );
         }
+        assert_eq!(
+            emit_cli_result(
+                Err(AppError::Interrupted { resumability: BudgetStopResumability::Resumable }),
+                OutputFormat::Json,
+                &mut normal_out,
+                &mut normal_err,
+            ),
+            ExitCode::from(EXIT_CODE_INTERRUPTED)
+        );
+        assert_eq!(
+            emit_cli_result(
+                Err(AppError::Interrupted { resumability: BudgetStopResumability::Transient }),
+                OutputFormat::Text,
+                &mut normal_out,
+                &mut normal_err,
+            ),
+            ExitCode::from(EXIT_CODE_INTERRUPTED)
+        );
     }
 }

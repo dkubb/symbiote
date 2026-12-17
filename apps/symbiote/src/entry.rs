@@ -1,12 +1,28 @@
 //! Shared process entry point and pipe-safe output emission for `sym` and `symbiote`.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
-    AppError, OutputFormat, format_cli_error, requested_output_format_os, run_cli_os_with_progress,
+    AppError, OutputFormat, format_cli_error, requested_output_format_os,
+    run_cli_os_with_progress_and_interrupt,
 };
+
+static PROCESS_INTERRUPT_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+fn install_process_interrupt_handler() -> Arc<AtomicBool> {
+    Arc::clone(PROCESS_INTERRUPT_FLAG.get_or_init(|| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let signal_flag = Arc::clone(&flag);
+        drop(ctrlc::set_handler(move || {
+            signal_flag.store(true, Ordering::Release);
+        }));
+        flag
+    }))
+}
 
 fn write_line_and_flush(writer: &mut dyn io::Write, text: &str) -> io::Result<()> {
     writeln!(writer, "{text}")?;
@@ -50,10 +66,15 @@ pub(crate) fn emit_cli_result(
 }
 
 /// Execute the `sym` / `symbiote` CLI binary against process arguments and stdio.
+///
+/// Installs a safe process-wide `SIGINT`/`SIGTERM` handler wired to a
+/// cooperative [`AtomicBool`] flag so `run-plan` pauses admissions, cancels
+/// in-flight worker process groups, and exits with status `130` on interrupt.
 pub fn run_main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let format = requested_output_format_os(raw_args.iter().cloned());
-    let result = run_cli_os_with_progress(raw_args, |line| {
+    let interrupt = install_process_interrupt_handler();
+    let result = run_cli_os_with_progress_and_interrupt(raw_args, &interrupt, |line| {
         let mut stderr = std::io::stderr().lock();
         drop(write_line_and_flush(&mut stderr, line));
     });

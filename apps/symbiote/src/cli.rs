@@ -13,8 +13,8 @@ use std::ffi::{OsStr, OsString};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, ChildEnvPolicyError, CliExecutionMode, CliProviderKind, OperationalEnvProfile,
-    OperationalEnvVarName, SecretEnvVarName,
+    ChildEnvPolicy, ChildEnvPolicyError, CliExecutionMode, CliProviderKind, LivenessTimeoutSecs,
+    OperationalEnvProfile, OperationalEnvVarName, SecretEnvVarName, SharedBuildCacheMode,
 };
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_kernel::JobId;
@@ -657,6 +657,10 @@ pub struct RunPlanOptions {
     pub poll_ms: PollIntervalMs,
     /// Maximum consecutive `TickKind::Blocked` polls before timing out.
     pub max_blocked_polls: MaxBlockedPolls,
+    /// Optional worker liveness timeout in seconds (`1..=3600`).
+    pub liveness_timeout_secs: Option<LivenessTimeoutSecs>,
+    /// Shared Rust build cache configuration injected into isolated worker environments.
+    pub build_cache: SharedBuildCacheMode,
     /// Output formatting mode (`Text` or `Json`).
     pub format: OutputFormat,
 }
@@ -813,7 +817,7 @@ pub const fn usage_text() -> &'static str {
             "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
             "  schema\n",
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
-            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
+            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--json]\n",
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
         )
@@ -825,7 +829,7 @@ pub const fn usage_text() -> &'static str {
             "Commands:\n",
             "  schema\n",
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
-            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
+            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--json]\n",
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
         )
@@ -995,6 +999,12 @@ struct ClapRunPlanArgs {
     /// Maximum consecutive waiting polls without progress before timing out (1..=172800).
     #[arg(long = "max-blocked-polls", value_parser = parse_max_blocked_polls_clap)]
     max_blocked_polls: Option<MaxBlockedPolls>,
+    /// Worker liveness timeout in seconds before terminating silent workers (1..=3600).
+    #[arg(long = "liveness-timeout-secs", value_parser = parse_liveness_timeout_secs_clap)]
+    liveness_timeout_secs: Option<LivenessTimeoutSecs>,
+    /// Shared Rust build cache mode for worker environments (disabled, sccache, target-dir:DIR).
+    #[arg(long = "build-cache", value_parser = parse_build_cache_clap)]
+    build_cache: Option<SharedBuildCacheMode>,
     /// Emit pretty-printed JSON output.
     #[arg(long, action = ArgAction::SetTrue)]
     json: bool,
@@ -1116,6 +1126,14 @@ fn parse_max_blocked_polls_clap(raw: &str) -> Result<MaxBlockedPolls, String> {
     MaxBlockedPolls::from_str(raw).map_err(|err| err.to_string())
 }
 
+fn parse_liveness_timeout_secs_clap(raw: &str) -> Result<LivenessTimeoutSecs, String> {
+    LivenessTimeoutSecs::from_str(raw).map_err(|err| err.to_string())
+}
+
+fn parse_build_cache_clap(raw: &str) -> Result<SharedBuildCacheMode, String> {
+    SharedBuildCacheMode::from_str(raw).map_err(|err| err.to_string())
+}
+
 fn parse_job_id_value(raw: &str) -> Result<JobId, String> {
     let parsed = raw.parse::<u64>().map_err(|err| err.to_string())?;
     JobId::try_new(parsed).map_err(|err| err.to_string())
@@ -1170,6 +1188,8 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--dry-run" => "--dry-run",
         "--poll-ms" => "--poll-ms",
         "--max-blocked-polls" => "--max-blocked-polls",
+        "--liveness-timeout-secs" => "--liveness-timeout-secs",
+        "--build-cache" => "--build-cache",
         "--job" => "--job",
         "--all" => "--all",
         "--evidence" => "--evidence",
@@ -1217,6 +1237,8 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--state-dir" => Some("--state-dir"),
         "--poll-ms" => Some("--poll-ms"),
         "--max-blocked-polls" => Some("--max-blocked-polls"),
+        "--liveness-timeout-secs" => Some("--liveness-timeout-secs"),
+        "--build-cache" => Some("--build-cache"),
         "--job" => Some("--job"),
         "--evidence" => Some("--evidence"),
         _ => None,
@@ -1517,6 +1539,8 @@ fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliPa
         max_blocked_polls: args
             .max_blocked_polls
             .unwrap_or(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>()),
+        liveness_timeout_secs: args.liveness_timeout_secs,
+        build_cache: args.build_cache.unwrap_or(SharedBuildCacheMode::Disabled),
         format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
     })
 }

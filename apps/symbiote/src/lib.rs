@@ -22,11 +22,11 @@ pub use crate::entry::run_main;
 use core::time::Duration;
 use std::sync::atomic::AtomicBool;
 
-pub use symbiote_adapter_cli::CliExecutionMode;
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliProviderKind, CliTimeoutSecs, CliWorkerPort, CommandSpec, ProcessError,
     ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, SpawnedProcess, StdProcessRunner,
 };
+pub use symbiote_adapter_cli::{CliExecutionMode, LivenessTimeoutSecs, SharedBuildCacheMode};
 use symbiote_adapter_llm::{CurlHttpTransport, OpenResponsesWorkerPort};
 use symbiote_runtime::{ClockPort, SystemClock};
 #[cfg(feature = "sim")]
@@ -297,14 +297,16 @@ fn system_clock_sleep(duration: Duration) {
 
 fn execute_cli_command_with_system(
     command: &CliCommand,
+    interrupt: &AtomicBool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, AppError> {
     let clock = SystemClock::new();
     if let CliCommand::RunPlan(opts) = command {
-        let output = execute_plan_with_spawner_and_clock(
+        let output = execute_plan_with_spawner_clock_and_interrupt(
             opts,
             StdProcessRunner::with_clock(clock),
             clock,
+            interrupt,
             system_clock_sleep,
             progress,
         )?;
@@ -337,9 +339,11 @@ pub use crate::format::{format_demo_report, format_dst_reports};
 pub use crate::plan_runner::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
     InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,
-    PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, build_plan_router,
-    execute_plan_with_spawner_and_clock, format_fact_progress_ndjson,
-    format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
+    PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, WorkerTelemetryEvent,
+    build_plan_router, execute_plan_with_spawner_and_clock,
+    execute_plan_with_spawner_clock_and_interrupt, format_fact_progress_ndjson,
+    format_fact_progress_ndjson_with_diagnostic, format_interrupted_ndjson,
+    format_steering_applied_ndjson, format_worker_telemetry_ndjson, load_and_compile_plan,
     validate_concurrent_write_workdirs,
 };
 pub use crate::provenance::{
@@ -355,11 +359,11 @@ pub use crate::reconcile::{
 pub use crate::session::{
     AppError, BudgetStopResumability, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,
     CAP_TESTS, CAP_VERIFY, CliErrorKind, CliExitCode, DEFAULT_SESSION_CAPACITY, EXIT_CODE_FAILURE,
-    EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_SUCCESS, EXIT_CODE_USAGE, EventCount,
-    HaltKind, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList,
-    ScopeRollupListError, SessionSummary, build_cli_provider_config, build_starter_catalog,
-    build_starter_workflow, execute_session_with_worker, resolve_openresponses_config,
-    starter_catalog_ids,
+    EXIT_CODE_IN_DOUBT, EXIT_CODE_INTERRUPTED, EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_SUCCESS,
+    EXIT_CODE_USAGE, EventCount, HaltKind, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT,
+    PATTERN_REMEDIATION, ScopeRollupList, ScopeRollupListError, SessionSummary,
+    build_cli_provider_config, build_starter_catalog, build_starter_workflow,
+    execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
 };
 pub use symbiote_runtime::LogTailHealth;
 
@@ -415,6 +419,29 @@ where
 }
 
 /// Parse OS-native CLI arguments and execute the selected [`AppCommand`] with
+/// production [`StdProcessRunner`], process environment lookup, cooperative
+/// interrupt flag, and an injectable live NDJSON progress callback.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if argument parsing, configuration validation,
+/// simulation, plan execution, cooperative interruption, or provider `Session`
+/// execution fails.
+pub fn run_cli_os_with_progress_and_interrupt<I, S, O>(
+    args: I,
+    interrupt: &AtomicBool,
+    mut progress: O,
+) -> Result<String, AppError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+    O: FnMut(&str),
+{
+    let command = parse_cli_args_os(args)?;
+    execute_cli_command_with_system(&command, interrupt, &mut progress)
+}
+
+/// Parse OS-native CLI arguments and execute the selected [`AppCommand`] with
 /// production [`StdProcessRunner`] (both `ProcessRunner` and concurrent
 /// `ProcessSpawner`), process environment lookup, and an injectable live NDJSON
 /// progress callback.
@@ -423,14 +450,14 @@ where
 ///
 /// Returns [`AppError`] if argument parsing, configuration validation,
 /// simulation, plan execution, or provider `Session` execution fails.
-pub fn run_cli_os_with_progress<I, S, O>(args: I, mut progress: O) -> Result<String, AppError>
+pub fn run_cli_os_with_progress<I, S, O>(args: I, progress: O) -> Result<String, AppError>
 where
     I: IntoIterator<Item = S>,
     S: Into<std::ffi::OsString>,
     O: FnMut(&str),
 {
-    let command = parse_cli_args_os(args)?;
-    execute_cli_command_with_system(&command, &mut progress)
+    let interrupt = AtomicBool::new(false);
+    run_cli_os_with_progress_and_interrupt(args, &interrupt, progress)
 }
 
 /// Parse CLI arguments and execute the selected [`AppCommand`] with production

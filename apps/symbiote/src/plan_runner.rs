@@ -9,6 +9,7 @@ mod resume;
 mod routing;
 mod types;
 
+use core::sync::atomic::AtomicBool;
 use core::time::Duration;
 use std::fs;
 use std::path::Path;
@@ -32,7 +33,10 @@ use crate::cli::{
 use crate::session::{AppError, build_cli_provider_config, checked_event_count};
 use crate::status::{ContextLogTailHealth, OpenReadOnlyRegularError, open_readonly_regular_file};
 
-pub use self::ndjson::{format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic};
+pub use self::ndjson::{
+    WorkerTelemetryEvent, format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic,
+    format_interrupted_ndjson, format_steering_applied_ndjson, format_worker_telemetry_ndjson,
+};
 #[cfg(test)]
 use self::routing::compiled_binding_for_job;
 pub use self::routing::{build_plan_router, validate_concurrent_write_workdirs};
@@ -420,6 +424,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
     bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S, Clk>,
+    interrupt: &AtomicBool,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
@@ -460,15 +465,28 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
         params.steps,
         std::collections::BTreeMap::new(),
     );
-    drive_plan_coordinator(&mut coord, session_id, params, Some(&mut tracker), sleep, progress)
+    drive_plan_coordinator(
+        &mut coord,
+        session_id,
+        params,
+        Some(&mut tracker),
+        interrupt,
+        sleep,
+        progress,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards resumed state and interrupt flag into coordinator loop"
+)]
 fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
     state_dir: &StateDirPath,
     steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
     worker: ConcurrentCliWorkerPort<S, Clk>,
+    interrupt: &AtomicBool,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
@@ -539,6 +557,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         recovered_session,
         &resumed_params,
         Some(&mut tracker),
+        interrupt,
         sleep,
         progress,
     )
@@ -630,6 +649,9 @@ fn prepare_plan_execution(
         &options.env_passthrough,
     );
     provider_config.working_dir = Some(base_dir);
+    provider_config = provider_config
+        .with_liveness_timeout_secs(options.liveness_timeout_secs)
+        .with_build_cache(options.build_cache.clone());
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {
         router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
     }
@@ -638,17 +660,23 @@ fn prepare_plan_execution(
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
 /// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`],
-/// [`symbiote_runtime::ClockPort`], sleep strategy, and live NDJSON progress
-/// callback.
+/// [`symbiote_runtime::ClockPort`], cooperative interrupt flag, sleep
+/// strategy, and live NDJSON progress callback.
+///
+/// When `interrupt` becomes `true`, the coordinator pauses new admissions,
+/// cancels in-flight jobs cleanly (terminating child process groups), drains
+/// immediate cancellation notifications, emits an `interrupted` NDJSON record,
+/// and returns [`AppError::Interrupted`].
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
-/// recovery, or `Coordinator` execution fails.
-pub fn execute_plan_with_spawner_and_clock<S, Clk, P, O>(
+/// recovery, cooperative interruption, or `Coordinator` execution fails.
+pub fn execute_plan_with_spawner_clock_and_interrupt<S, Clk, P, O>(
     options: &RunPlanOptions,
     spawner: S,
     clock: Clk,
+    interrupt: &AtomicBool,
     mut sleep: P,
     mut progress: O,
 ) -> Result<PlanExecutionOutput, AppError>
@@ -682,13 +710,14 @@ where
 
     let summary = match (&options.state_dir, options.resume) {
         (None, ResumeMode::Fresh) => {
-            execute_fresh_in_memory(&params, worker, &mut sleep, &mut progress)?
+            execute_fresh_in_memory(&params, worker, interrupt, &mut sleep, &mut progress)?
         }
         (Some(state_dir), ResumeMode::Fresh) => execute_fresh_persistent(
             state_dir,
             &persisted_bindings,
             &params,
             worker,
+            interrupt,
             &mut sleep,
             &mut progress,
         )?,
@@ -698,6 +727,7 @@ where
             &persisted_bindings,
             &params,
             worker,
+            interrupt,
             &mut sleep,
             &mut progress,
         )?,
@@ -707,6 +737,34 @@ where
     };
 
     Ok(PlanExecutionOutput::Executed(summary))
+}
+
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`],
+/// [`symbiote_runtime::ClockPort`], sleep strategy, and live NDJSON progress
+/// callback.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, or `Coordinator` execution fails.
+pub fn execute_plan_with_spawner_and_clock<S, Clk, P, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    clock: Clk,
+    sleep: P,
+    progress: O,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort + Clone,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    let interrupt = AtomicBool::new(false);
+    execute_plan_with_spawner_clock_and_interrupt(
+        options, spawner, clock, &interrupt, sleep, progress,
+    )
 }
 
 #[cfg(test)]
