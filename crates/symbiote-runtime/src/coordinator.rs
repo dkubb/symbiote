@@ -8,9 +8,9 @@ use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
 use symbiote_context::{Context, ContextError, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
-    CapabilityId, Command, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
-    JobPhase, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, RetrySafetyKind,
-    SessionId, UnmatchedDataToken,
+    CapabilityId, Command, CompositeEntryRejectionReason, EpochMillis, ExecutionView, Fact,
+    FailureKind, JobId, JobPhase, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence,
+    RetrySafetyKind, SessionId, UnmatchedDataToken, check_cancel_observed_deadline_expired,
 };
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 use symbiote_scheduler::{
@@ -31,6 +31,74 @@ use crate::event_store::{
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
 use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+
+mod ownership_witness {
+    use symbiote_kernel::{ExecutionView, JobId, JobLifecycle, KernelError};
+
+    use crate::coordinator::RuntimeError;
+    use crate::domain::WorkerJobOwnership;
+
+    /// Move-once witness proving a `WorkerPort` does not report
+    /// [`WorkerJobOwnership::Owned`] for `job` when validated.
+    #[derive(Debug)]
+    pub(super) struct UnownedJobWitness {
+        job: JobId,
+    }
+
+    /// Move-once witness proving `job` is unowned and currently in
+    /// [`JobLifecycle::InDoubt`] with an active cancellation signal.
+    #[derive(Debug)]
+    pub(super) struct UnownedCancelledInDoubtWitness {
+        job: JobId,
+    }
+
+    impl UnownedJobWitness {
+        pub(super) const fn probe(
+            job: JobId,
+            ownership: WorkerJobOwnership,
+        ) -> Result<Self, RuntimeError> {
+            if ownership.is_owned() {
+                Err(RuntimeError::WorkerStillOwnsJob(job))
+            } else {
+                Ok(Self { job })
+            }
+        }
+
+        pub(super) fn into_cancelled_in_doubt(
+            self,
+            view: ExecutionView<'_>,
+        ) -> Result<UnownedCancelledInDoubtWitness, RuntimeError> {
+            let job = self.job;
+            let Some(record) = view.job(job) else {
+                return Err(RuntimeError::Kernel(KernelError::UnknownJob(job)));
+            };
+            match record.lifecycle {
+                JobLifecycle::InDoubt { cancel_request: Some(_), .. } => {
+                    Ok(UnownedCancelledInDoubtWitness { job })
+                }
+                JobLifecycle::InDoubt { cancel_request: None, .. } => {
+                    Err(RuntimeError::Kernel(KernelError::CancelNotRequested(job)))
+                }
+                _ => Err(RuntimeError::Kernel(KernelError::InvalidPhaseTransition {
+                    job,
+                    phase: record.phase(),
+                })),
+            }
+        }
+
+        pub(super) const fn into_job(self) -> JobId {
+            self.job
+        }
+    }
+
+    impl UnownedCancelledInDoubtWitness {
+        pub(super) const fn into_job(self) -> JobId {
+            self.job
+        }
+    }
+}
+
+use ownership_witness::UnownedJobWitness;
 
 mod persisted {
     use core::hash::Hash;
@@ -1375,6 +1443,15 @@ where
             .inspect(|accepted| self.worker.send_cancel_with_token(job, accepted.id()))
     }
 
+    fn probe_unowned_job(&mut self, job: JobId) -> Result<UnownedJobWitness, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.verify_or_bind_current_worker()?;
+        self.ensure_direct_command_ready()?;
+        UnownedJobWitness::probe(job, self.worker.job_ownership(job))
+    }
+
     /// Mark an unowned `Submitted` or `Running` `Job` as `InDoubt`, persisting [`Fact::JobInDoubt`].
     ///
     /// Enables a recovered [`Coordinator`] whose process crashed while a `Job` was
@@ -1392,17 +1469,14 @@ where
     where
         W: WorkerPort<Item>,
     {
-        self.verify_or_bind_current_worker()?;
-        self.ensure_direct_command_ready()?;
-        if self.worker.job_ownership(job).is_owned() {
-            return Err(RuntimeError::WorkerStillOwnsJob(job));
-        }
+        let witness = self.probe_unowned_job(job)?;
+        let job = witness.into_job();
         let accepted = self.apply_coordinator_command(Command::MarkInDoubt { job })?;
         let _ = self.recovered_jobs.remove(&job);
         Ok(accepted)
     }
 
-    /// Resolve an unowned `InDoubt` `Job` with an active cancellation request into
+    /// Resolve an unowned `InDoubt` `Job` with an active cancellation signal into
     /// `JobPhase::Cancelled`, persisting [`Fact::JobCancelled`].
     ///
     /// Enables a recovered [`Coordinator`] that crashed between [`Fact::CancelRequested`]
@@ -1416,29 +1490,15 @@ where
     /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
     /// bound to another `Session`, [`WorkerPort::job_ownership`] still reports
     /// [`crate::WorkerJobOwnership::Owned`] for `job`, `job` is unknown, not in
-    /// [`JobPhase::InDoubt`], or has no active cancellation request, or ID allocation,
+    /// [`JobPhase::InDoubt`], or has no active cancellation signal, or ID allocation,
     /// kernel admission, or persistence fails.
     pub fn resolve_in_doubt_cancelled(&mut self, job: JobId) -> Result<Accepted<Fact>, RuntimeError>
     where
         W: WorkerPort<Item>,
     {
-        self.verify_or_bind_current_worker()?;
-        self.ensure_direct_command_ready()?;
-        if self.worker.job_ownership(job).is_owned() {
-            return Err(RuntimeError::WorkerStillOwnsJob(job));
-        }
-        let Some(record) = self.persisted.view().job(job) else {
-            return Err(RuntimeError::Kernel(KernelError::UnknownJob(job)));
-        };
-        if record.phase() != JobPhase::InDoubt {
-            return Err(RuntimeError::Kernel(KernelError::InvalidPhaseTransition {
-                job,
-                phase: record.phase(),
-            }));
-        }
-        if !record.is_cancel_requested() {
-            return Err(RuntimeError::Kernel(KernelError::CancelNotRequested(job)));
-        }
+        let witness =
+            self.probe_unowned_job(job)?.into_cancelled_in_doubt(self.persisted.view())?;
+        let job = witness.into_job();
         let accepted = self.apply_coordinator_command(Command::ReportFailure {
             job,
             reason: FailureKind::Cancelled,
@@ -1469,12 +1529,11 @@ where
     where
         W: WorkerPort<Item>,
     {
-        self.verify_or_bind_current_worker()?;
-        self.ensure_direct_command_ready()?;
-        if self.worker.job_ownership(job).is_owned() {
-            return Err(RuntimeError::WorkerStillOwnsJob(job));
-        }
-        self.apply_coordinator_command(Command::RecordRetryEvidence { job, evidence })
+        let witness = self.probe_unowned_job(job)?;
+        self.apply_coordinator_command(Command::RecordRetryEvidence {
+            job: witness.into_job(),
+            evidence,
+        })
     }
 
     /// Supersede an `InDoubt` `Job` into `Retried` using an accepted [`Fact::RetryEvidenceRecorded`]
@@ -1495,14 +1554,10 @@ where
     where
         W: WorkerPort<Item>,
     {
-        self.verify_or_bind_current_worker()?;
-        self.ensure_direct_command_ready()?;
-        if self.worker.job_ownership(superseded).is_owned() {
-            return Err(RuntimeError::WorkerStillOwnsJob(superseded));
-        }
+        let witness = self.probe_unowned_job(superseded)?;
         self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
             self.apply_coordinator_command(Command::RetryJob {
-                superseded,
+                superseded: witness.into_job(),
                 replacement,
                 evidence_event,
             })
@@ -1598,7 +1653,10 @@ where
     ///    [`Command::MarkInDoubt`] (`Submitted` or `Running`, preserving any durable
     ///    `deadline_epoch_ms` on `JobRecord` and keeping scheduler capacity occupied even
     ///    past deadline expiry because wall-clock expiry does not prove physical stop) or
-    ///    [`Command::ReportFailure`] with [`FailureKind::Cancelled`] (`CancelObserved`).
+    ///    [`Command::ReportFailure`] with [`FailureKind::Cancelled`] (`CancelObserved`);
+    ///    then terminate any live `CancelObserved` `Job` whose durable `bounding_deadline`
+    ///    has been reached according to [`WorkerPort::current_epoch_millis`] via
+    ///    [`Command::ReportFailure`] with [`FailureKind::TimedOut`].
     /// 3. Admit an admissible pending `Splice` under the next strictly greater `RevisionId`,
     ///    or reject an inadmissible pending `Splice` once via [`Command::RejectSplice`].
     /// 4. Exit one ready child composite `ScopeInstance`.
@@ -1705,10 +1763,15 @@ where
             return self.process_pending_report(pending).map(Some);
         }
 
-        if !skip_orphan_sweep && let Some((job, command)) = self.next_unowned_recovered_job() {
+        if !skip_orphan_sweep && let Some((witness, command)) = self.next_unowned_recovered_job() {
+            let job = witness.into_job();
             let accepted = self.apply_coordinator_command(command)?;
             let _ = self.recovered_jobs.remove(&job);
             return Ok(Some(TickOutcome::Progressed(accepted)));
+        }
+
+        if !skip_orphan_sweep && let Some(outcome) = self.reconcile_expired_cancel_observed_job()? {
+            return Ok(Some(outcome));
         }
 
         if let Some((scope, source_result_event)) =
@@ -1825,16 +1888,32 @@ where
         Ok(dropped)
     }
 
-    fn next_unowned_recovered_job(&mut self) -> Option<(JobId, Command)> {
+    fn next_unowned_recovered_job(&mut self) -> Option<(UnownedJobWitness, Command)> {
         let view = self.persisted.view();
         self.recovered_jobs.retain(|job| recovered_reconcile_command(view, *job).is_some());
         self.recovered_jobs.iter().copied().find_map(|job| {
-            if self.worker.job_ownership(job).is_owned() {
-                None
-            } else {
-                recovered_reconcile_command(view, job).map(|cmd| (job, cmd))
-            }
+            let witness = UnownedJobWitness::probe(job, self.worker.job_ownership(job)).ok()?;
+            recovered_reconcile_command(view, job).map(|cmd| (witness, cmd))
         })
+    }
+
+    fn reconcile_expired_cancel_observed_job(
+        &mut self,
+    ) -> Result<Option<TickOutcome>, RuntimeError> {
+        let Some(now) = self.worker.current_epoch_millis() else {
+            return Ok(None);
+        };
+        let Some(job) = find_expired_cancel_observed_job(self.persisted.view(), now) else {
+            return Ok(None);
+        };
+        let accepted = self.apply_coordinator_command(Command::ReportFailure {
+            job,
+            reason: FailureKind::TimedOut,
+        })?;
+        let _ = self.recovered_jobs.remove(&job);
+        let _ = self.owned_jobs.remove(&job);
+        fence_worker_job(self.persisted.view(), &mut self.worker, job);
+        Ok(Some(TickOutcome::Progressed(accepted)))
     }
 
     fn process_pending_report(
@@ -2227,6 +2306,23 @@ fn collect_cancel_observed_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
         }
     }
     observed
+}
+
+fn find_expired_cancel_observed_job(view: ExecutionView<'_>, now: EpochMillis) -> Option<JobId> {
+    view.event_log()
+        .accepted()
+        .iter()
+        .filter_map(|accepted| match accepted.payload() {
+            Fact::CancelAcknowledged { job, .. }
+                if view.job(*job).is_some_and(|rec| {
+                    check_cancel_observed_deadline_expired(rec.lifecycle, now)
+                }) =>
+            {
+                Some(*job)
+            }
+            _ => None,
+        })
+        .min()
 }
 
 fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, EventId> {

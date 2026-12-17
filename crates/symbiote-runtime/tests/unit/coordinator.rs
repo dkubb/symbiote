@@ -12670,6 +12670,175 @@ pub(in crate::coordinator) mod coordinator {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[derive(Debug, Default)]
+        struct ClockedWorker {
+            now: Option<symbiote_kernel::EpochMillis>,
+            deadline: Option<symbiote_kernel::EpochMillis>,
+            owned: BTreeSet<JobId>,
+            cancelled: Vec<JobId>,
+            reports: VecDeque<WorkerReport<String>>,
+        }
+
+        impl WorkerPort<String> for ClockedWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                let _ = self.owned.insert(job.job_id);
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, job: JobId) {
+                self.cancelled.push(job);
+            }
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.reports.pop_front()
+            }
+
+            fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                if self.owned.contains(&job) {
+                    WorkerJobOwnership::Owned
+                } else {
+                    WorkerJobOwnership::Unknown
+                }
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                self.deadline
+            }
+
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                self.now
+            }
+        }
+
+        type ClockedCoord = Coordinator<
+            String,
+            InMemoryEventLogStore,
+            InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            ClockedWorker,
+            DeterministicEnv,
+            CausalFifoRanker,
+        >;
+
+        fn make_clocked_cancel_observed_coord(
+            session: SessionId,
+            deadline: symbiote_kernel::EpochMillis,
+        ) -> Option<(ClockedCoord, EventId, EventId)> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                ClockedWorker {
+                    now: Some(symbiote_kernel::EpochMillis::from_millis(1_000)),
+                    deadline: Some(deadline),
+                    ..ClockedWorker::default()
+                },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(coord.start_session(session, wf, Context::empty(), tag).ok()?);
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let cancel_ev = coord.request_cancel(j1).ok()?.id();
+            coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledgedWithToken {
+                job: j1,
+                cancel_event: cancel_ev,
+            });
+            let ack_ev = match coord.tick().ok()? {
+                TickOutcome::Progressed(accepted) => accepted.id(),
+                _ => return None,
+            };
+            Some((coord, cancel_ev, ack_ev))
+        }
+
+        #[test]
+        fn terminates_expired_cancel_observed_job_as_timed_out() {
+            use symbiote_kernel::{EpochMillis, JobLifecycle};
+
+            let checked = (|| -> Option<()> {
+                let j1 = JobId::const_new::<1>();
+                let deadline = EpochMillis::from_millis(5_000);
+                let (mut coord, cancel_ev, ack_ev) =
+                    make_clocked_cancel_observed_coord(SessionId::const_new::<111>(), deadline)?;
+                assert_eq!(
+                    coord.view().job(j1).map(|r| r.lifecycle),
+                    Some(JobLifecycle::CancelObserved {
+                        cancel_event: cancel_ev,
+                        ack_event: ack_ev,
+                        bounding_deadline: Some(deadline),
+                    })
+                );
+
+                // Before bounding_deadline: job stays CancelObserved and occupies capacity.
+                coord.worker_mut().now = Some(EpochMillis::from_millis(4_999));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(
+                    coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::CancelObserved)
+                );
+                assert_eq!(coord.view().admission_count(), 1);
+
+                // At bounding_deadline: Coordinator terminates CancelObserved as Failed(TimedOut),
+                // releases admission capacity, and fences the worker.
+                coord.worker_mut().now = Some(deadline);
+                let cancels_before = coord.worker().cancelled.len();
+                let timed_out = coord.tick().ok()?;
+                assert!(matches!(
+                    timed_out,
+                    TickOutcome::Progressed(ref accepted)
+                        if matches!(
+                            accepted.payload(),
+                            Fact::JobFailed { job, reason: FailureKind::TimedOut, .. } if *job == j1
+                        )
+                ));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Failed));
+                assert_eq!(coord.view().admission_count(), 0);
+                assert!(coord.worker().cancelled.len() > cancels_before);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn prefers_worker_cancelled_report_over_cancel_observed_deadline_expiry() {
+            use symbiote_kernel::EpochMillis;
+
+            let checked = (|| -> Option<()> {
+                let j1 = JobId::const_new::<1>();
+                let deadline = EpochMillis::from_millis(5_000);
+                let (mut coord, _, _) =
+                    make_clocked_cancel_observed_coord(SessionId::const_new::<112>(), deadline)?;
+                coord.worker_mut().now = Some(deadline);
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled });
+                let cancelled = coord.tick().ok()?;
+                assert!(matches!(
+                    cancelled,
+                    TickOutcome::Progressed(ref accepted)
+                        if matches!(accepted.payload(), Fact::JobCancelled { job, .. } if *job == j1)
+                ));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Cancelled));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 
     mod tick_drain_only {
