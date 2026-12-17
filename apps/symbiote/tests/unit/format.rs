@@ -650,12 +650,9 @@ mod format_session_status {
         let state_dir = StateDirPath::from_str(".symbiote/prov-full").ok()?;
         let c1 = crate::provenance::GitCommitOid::try_new("1".repeat(40)).ok()?;
         let c2 = crate::provenance::GitCommitOid::try_new("2".repeat(40)).ok()?;
-        let d1 = symbiote_kernel::ArtifactDigest::from_bytes(b"wt-done").ok()?;
-        let d2 = symbiote_kernel::ArtifactDigest::from_bytes(b"wt-started").ok()?;
-        let d3 = symbiote_kernel::ArtifactDigest::from_bytes(b"wt-bad").ok()?;
-        let r1 = symbiote_kernel::ArtifactDigest::from_bytes(b"rec-1").ok()?;
-        let r2 = symbiote_kernel::ArtifactDigest::from_bytes(b"rec-2").ok()?;
-        let r3 = symbiote_kernel::ArtifactDigest::from_bytes(b"rec-3").ok()?;
+        let digest = |b: &[u8]| symbiote_kernel::ArtifactDigest::from_bytes(b).ok();
+        let (d1, d2, d3) = (digest(b"wt-done")?, digest(b"wt-started")?, digest(b"wt-bad")?);
+        let (r1, r2, r3) = (digest(b"rec-1")?, digest(b"rec-2")?, digest(b"rec-3")?);
         let evidence =
             crate::cli::ReconcileEvidence::from_str("operator confirmed worker exited").ok()?;
         let cancel_evidence =
@@ -721,6 +718,12 @@ mod format_session_status {
                         artifact_digest: r3.clone(),
                         status: symbiote_runtime::ArtifactStatus::Invalid,
                         diagnostic: StatusDiagnostic::from_str("tampered rationale").ok(),
+                    },
+                    crate::provenance::ReconcileRationaleProvenance::Unavailable {
+                        witness_id: None,
+                        artifact_digest: r3.clone(),
+                        status: symbiote_runtime::ArtifactStatus::DurablyMissing,
+                        diagnostic: None,
                     },
                 ])
                 .ok()?,

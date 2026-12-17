@@ -943,4 +943,58 @@ mod provenance_writers {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn probe_and_record_worktree_provenance_propagate_oversized_and_store_errors() {
+        struct FailingArtifactStore;
+        impl ArtifactStore for FailingArtifactStore {
+            fn put(
+                &mut self,
+                _bytes: &[u8],
+            ) -> Result<ArtifactDigest, symbiote_runtime::ArtifactStoreError> {
+                Err(symbiote_runtime::ArtifactStoreError::Backend(
+                    "injected put failure".to_owned(),
+                ))
+            }
+            fn get(&self, _digest: &ArtifactDigest) -> symbiote_runtime::ArtifactLookup {
+                symbiote_runtime::ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+            }
+        }
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempProvDir::new("oversized-git-and-record-errors").ok()?;
+            let oversized_repo = tmp.path.join("oversized-dotgit");
+            fs::create_dir_all(&oversized_repo).ok()?;
+            fs::write(oversized_repo.join(".git"), vec![b'x'; 70_000]).ok()?;
+            assert_eq!(probe_git_head_oid(&oversized_repo), None);
+
+            let oid = GitCommitOid::try_new("a".repeat(40)).ok()?;
+            let span = WorktreeCommitSpan::started(oid);
+            let mut failing = FailingArtifactStore;
+            assert!(matches!(
+                record_worktree_commit_provenance(
+                    tmp.path(),
+                    &mut failing,
+                    JobId::const_new::<1>(),
+                    &span,
+                ),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Artifact(_)))
+            ));
+
+            let blocked_dir = tmp.path.join("blocked-prov");
+            fs::create_dir_all(blocked_dir.join(PROVENANCE_LOG_FILE_NAME)).ok()?;
+            let mut mem = InMemoryArtifactStore::new();
+            assert!(matches!(
+                record_worktree_commit_provenance(
+                    &blocked_dir,
+                    &mut mem,
+                    JobId::const_new::<1>(),
+                    &span,
+                ),
+                Err(AppError::Io { .. } | AppError::InvalidConfig { .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

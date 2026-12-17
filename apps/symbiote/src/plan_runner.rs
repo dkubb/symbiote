@@ -435,8 +435,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
     let canonical_dir = store.dir().to_path_buf();
     let persistence = SessionPersistence::open(&canonical_dir).map_err(RuntimeError::Store)?;
     let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
-    let mut provenance_artifacts =
-        persistence.open_artifact_store().map_err(RuntimeError::Store)?;
+    let mut provenance_artifacts = artifact_store.clone();
     let mut coord = Coordinator::with_context_sink(
         store,
         catalog_for_mode(bindings.run_config.catalog),
@@ -505,8 +504,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         .map_err(|err| err.0)?;
     let canonical_dir = store.dir().to_path_buf();
     let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
-    let mut provenance_artifacts =
-        persistence.open_artifact_store().map_err(RuntimeError::Store)?;
+    let mut provenance_artifacts = artifact_store.clone();
     let active_starts = load_active_worktree_starts(&canonical_dir, &provenance_artifacts)?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,

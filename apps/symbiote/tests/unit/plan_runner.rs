@@ -8031,6 +8031,74 @@ mod worktree_provenance {
                     .ok()?;
             assert_eq!(starts.len(), 1);
             assert_eq!(starts.get(&j1), Some(&c1));
+
+            fs::write(state_dir.join(crate::provenance::PROVENANCE_LOG_FILE_NAME), b"corrupt\n")
+                .ok()?;
+            assert!(
+                super::super::execution::load_active_worktree_starts(&state_dir, &artifacts)
+                    .is_err()
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fresh_and_resume_preflight_propagate_corrupt_event_and_provenance_logs() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("corrupt-event-and-prov").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+
+            // 1. Fresh run on a directory with a corrupt event_log.jsonl propagates the store error.
+            let bad_fresh_dir = tmp.path.join("bad-fresh");
+            fs::create_dir_all(&bad_fresh_dir).ok()?;
+            fs::write(bad_fresh_dir.join("event_log.jsonl"), b"not-json\n").ok()?;
+            let mut fresh_opts = base_options(plan_path.clone());
+            fresh_opts.state_dir = Some(tmp.state_dir("bad-fresh")?);
+            assert!(
+                execute_plan_with_spawner(
+                    &fresh_opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    std::thread::sleep,
+                    |_| {},
+                )
+                .is_err()
+            );
+
+            // 2. Resumed run with corrupt provenance.jsonl fails closed during read-only preflight.
+            let paused_state = tmp.state_dir("paused-corrupt-prov")?;
+            let mut first_opts = base_options(plan_path);
+            first_opts.state_dir = Some(paused_state.clone());
+            first_opts.max_ticks = MaxTicks::const_new::<1>();
+            assert!(
+                execute_plan_with_spawner(
+                    &first_opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    std::thread::sleep,
+                    |_| {},
+                )
+                .is_err()
+            );
+            fs::write(
+                Path::new(paused_state.as_str()).join(crate::provenance::PROVENANCE_LOG_FILE_NAME),
+                b"corrupt-prov\n",
+            )
+            .ok()?;
+            let mut resume_opts = first_opts;
+            resume_opts.resume = ResumeMode::Resume;
+            resume_opts.max_ticks = MaxTicks::const_new::<16>();
+            assert!(matches!(
+                execute_plan_with_spawner(
+                    &resume_opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    std::thread::sleep,
+                    |_| {},
+                ),
+                Err(AppError::InvalidConfig { field: "provenance", .. })
+            ));
             Some(())
         })();
         assert_eq!(checked, Some(()));

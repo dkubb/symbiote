@@ -1378,4 +1378,99 @@ mod reconcile_rationale_provenance {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn validate_reconcile_helpers_propagate_all_error_branches() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("validate-helpers-errors").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let ev = ReconcileEvidence::from_str("operator confirmed worker exited").ok()?;
+            let opts = ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::All,
+                evidence: ev.clone(),
+                format: OutputFormat::Json,
+            };
+
+            let readonly = SessionPersistence::open_readonly(state_dir.as_str()).ok()?;
+            let snap = readonly.load_readonly_event_log_snapshot().ok()?;
+            let ctxs = readonly.load_readonly_contexts::<String>().ok()?;
+
+            // 1. Corrupt event replay in validate_reconcile_event_snapshot (duplicate SessionStarted).
+            let mut bad_snap = snap.clone();
+            if let Some(first) = snap.accepted.first().cloned() {
+                bad_snap.accepted.push(first);
+            }
+            assert!(super::super::validate_reconcile_event_snapshot(&opts, &bad_snap).is_err());
+
+            // 2. Context replay failure with empty ContextStore.
+            let (state, session_id) =
+                super::super::validate_reconcile_event_snapshot(&opts, &snap).ok()?;
+            let empty_ctxs = symbiote_context::ContextStore::<String>::new();
+            assert!(
+                super::super::validate_reconcile_contexts_and_targets(
+                    &opts,
+                    &state,
+                    session_id,
+                    &snap,
+                    &empty_ctxs,
+                    1024,
+                )
+                .is_err()
+            );
+
+            // 3. Corrupt plan_bindings.json.
+            let bindings_path = tmp.path.join("plan_bindings.json");
+            fs::write(&bindings_path, b"not-json").ok()?;
+            assert!(
+                super::super::validate_reconcile_contexts_and_targets(
+                    &opts, &state, session_id, &snap, &ctxs, 1024,
+                )
+                .is_err()
+            );
+            fs::remove_file(&bindings_path).ok()?;
+
+            // 4. Corrupt provenance.jsonl.
+            let prov_path = tmp.path.join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
+            fs::write(&prov_path, b"bad-prov\n").ok()?;
+            assert!(
+                super::super::validate_reconcile_contexts_and_targets(
+                    &opts, &state, session_id, &snap, &ctxs, 1024,
+                )
+                .is_err()
+            );
+            fs::remove_file(&prov_path).ok()?;
+
+            // 5. Missing target job and insufficient max_events capacity.
+            let bad_target = ReconcileOptions {
+                target: ReconcileTarget::Job(JobId::const_new::<99>()),
+                ..opts.clone()
+            };
+            assert!(
+                super::super::validate_reconcile_contexts_and_targets(
+                    &bad_target,
+                    &state,
+                    session_id,
+                    &snap,
+                    &ctxs,
+                    1024,
+                )
+                .is_err()
+            );
+            assert!(
+                super::super::validate_reconcile_contexts_and_targets(
+                    &opts, &state, session_id, &snap, &ctxs, 1,
+                )
+                .is_err()
+            );
+
+            // 6. Corrupt contexts.jsonl refuses validate_reconcile_readonly cleanly.
+            let ctx_path = tmp.path.join(symbiote_runtime::CONTEXT_LOG_FILE_NAME);
+            fs::write(&ctx_path, b"corrupt-context\n").ok()?;
+            assert!(reconcile_session_jobs(&opts).is_err());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
