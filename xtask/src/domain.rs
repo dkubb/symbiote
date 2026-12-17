@@ -1,7 +1,7 @@
 //! Verus-verified `verin` domain types, closed sets, and models for `xtask`.
 
 use std::fmt;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View, int, use_type_invariant};
@@ -583,14 +583,17 @@ const _: () = assert!(std::mem::size_of::<Option<DstSeedCount>>() == std::mem::s
 
 /// Bounded replay-confluence trial count (`1..=64`) for `cargo xtask dst --trials <COUNT>`.
 ///
-/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
 /// `Option<DstConfluenceTrials>` carries zero size overhead.
 #[verin::domain(1..=64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DstConfluenceTrials(NonZeroU16);
+pub struct DstConfluenceTrials(NonZeroU8);
 
-const _: () =
-    assert!(std::mem::size_of::<Option<DstConfluenceTrials>>() == std::mem::size_of::<u16>());
+const _: () = assert!(
+    std::mem::size_of::<Option<DstConfluenceTrials>>()
+        == std::mem::size_of::<DstConfluenceTrials>()
+);
+const _: () = assert!(std::mem::size_of::<DstConfluenceTrials>() == std::mem::size_of::<u8>());
 
 /// Validated `nextest` filter expression for `cargo xtask dst --filter <EXPR>`
 /// (`1..=256` single-line printable bytes, never starting with `-`).
@@ -1601,13 +1604,13 @@ verin::verus! {
     pub const MAX_DST_SEED_COUNT: u32 = 100_000;
 
     /// Minimum permitted DST confluence trials (`1`).
-    pub const MIN_DST_CONFLUENCE_TRIALS: u16 = 1;
+    pub const MIN_DST_CONFLUENCE_TRIALS: u8 = 1;
 
     /// Default DST confluence trials (`8`).
-    pub const DEFAULT_DST_CONFLUENCE_TRIALS: u16 = 8;
+    pub const DEFAULT_DST_CONFLUENCE_TRIALS: u8 = 8;
 
     /// Maximum permitted DST confluence trials (`64`).
-    pub const MAX_DST_CONFLUENCE_TRIALS: u16 = 64;
+    pub const MAX_DST_CONFLUENCE_TRIALS: u8 = 64;
 
     /// Prove that all default DST sweep seed counts lie within [`DstSeedCount`] bounds.
     pub proof fn lemma_default_dst_seed_counts_in_bounds()
@@ -1667,7 +1670,7 @@ verin::verus! {
         /// Return the underlying trial count in `1..=64`.
         #[inline]
         #[must_use]
-        pub const fn as_u16(self) -> (out: u16)
+        pub const fn as_u8(self) -> (out: u8)
             ensures
                 out == self@,
                 MIN_DST_CONFLUENCE_TRIALS <= out && out <= MAX_DST_CONFLUENCE_TRIALS,
@@ -1675,15 +1678,15 @@ verin::verus! {
             self.as_inner().get()
         }
 
-        /// Construct a [`DstConfluenceTrials`] from a raw `u16` in `1..=64`.
+        /// Construct a [`DstConfluenceTrials`] from a raw `u8` in `1..=64`.
         #[inline]
         #[must_use]
-        pub fn from_u16(raw: u16) -> (out: Option<Self>)
+        pub fn from_u8(raw: u8) -> (out: Option<Self>)
             ensures
                 (MIN_DST_CONFLUENCE_TRIALS <= raw && raw <= MAX_DST_CONFLUENCE_TRIALS) <==> out is Some,
                 out matches Some(val) ==> val@ == raw,
         {
-            let nz = NonZeroU16::new(raw)?;
+            let nz = NonZeroU8::new(raw)?;
             Self::try_new(nz).ok()
         }
     }

@@ -28,8 +28,9 @@ or Verus gates over time. Every ratified entry carries structured provenance
     eliminating `Option<T>` size overhead.
     - `origin_task`: `T-MODEL-NONZERO-DOMAINS` (ratified in `04711006`,
       `6ba08e88`).
-    - `enforcement_owner`: `prose/rubric` (`active`); `xtask verify` domain
-      backing width check (`planned (T-MODEL-NONZERO-DOMAINS)`).
+    - `enforcement_owner`: `xtask verify`
+      (`xtask/src/verify_checks/domain_backing.rs::check_verin_domain_backing`)
+      (`active`).
     - `Revisit when:` `verin` automatically infers minimal integer and
       `NonZero*` backing types from declared bounds or the active AST check
       supersedes manual review.

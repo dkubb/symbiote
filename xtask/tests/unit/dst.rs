@@ -102,7 +102,7 @@ fn parses_defaults_and_all_supported_flag_forms() -> Result<(), String> {
             profile: DstSweepProfile::Bounded,
             start_seed: 42,
             seeds: DstSeedCount::from_u32(128).ok_or("128 valid")?,
-            trials: DstConfluenceTrials::from_u16(16).ok_or("16 valid")?,
+            trials: DstConfluenceTrials::from_u8(16).ok_or("16 valid")?,
             filter: Some(DstFilterExpr::try_new(s("test(sim_23)")).map_err(|e| e.to_string())?),
             dry_run: true,
         }
@@ -118,7 +118,7 @@ fn parses_defaults_and_all_supported_flag_forms() -> Result<(), String> {
     assert_eq!(eq_args.profile, DstSweepProfile::Full);
     assert_eq!(eq_args.start_seed, 99);
     assert_eq!(eq_args.seeds.as_u32(), 2048);
-    assert_eq!(eq_args.trials.as_u16(), 32);
+    assert_eq!(eq_args.trials.as_u8(), 32);
     assert_eq!(eq_args.filter.as_ref().map(DstFilterExpr::as_str), Some("test(tier0)"));
     assert!(!eq_args.dry_run);
     Ok(())

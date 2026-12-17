@@ -75,7 +75,7 @@ fn run_with_program(
         config.profile.as_str(),
         config.start_seed,
         config.seeds.as_u32(),
-        config.trials.as_u16(),
+        config.trials.as_u8(),
         isolated_dir.display(),
     )
     .map_err(|err| format!("failed to write dst header: {err}"))?;
@@ -115,12 +115,12 @@ fn parse_seeds(raw: &str) -> Result<DstSeedCount, String> {
 }
 
 fn parse_trials(raw: &str) -> Result<DstConfluenceTrials, String> {
-    let parsed = raw.trim().parse::<u16>().map_err(|err| {
+    let parsed = raw.trim().parse::<u8>().map_err(|err| {
         format!(
             "invalid `--trials` value `{raw}`: expected integer in {MIN_DST_CONFLUENCE_TRIALS}..={MAX_DST_CONFLUENCE_TRIALS} ({err})"
         )
     })?;
-    DstConfluenceTrials::from_u16(parsed).ok_or_else(|| {
+    DstConfluenceTrials::from_u8(parsed).ok_or_else(|| {
         format!(
             "out-of-range `--trials` value `{parsed}`: expected integer in {MIN_DST_CONFLUENCE_TRIALS}..={MAX_DST_CONFLUENCE_TRIALS}"
         )
@@ -231,7 +231,7 @@ fn build_dst_command_spec(
         ),
         (
             OsString::from("SYMBIOTE_DST_CONFLUENCE_TRIALS"),
-            OsString::from(config.trials.as_u16().to_string()),
+            OsString::from(config.trials.as_u8().to_string()),
         ),
     ];
     envs.extend(extra_envs.iter().cloned());

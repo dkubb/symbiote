@@ -4,6 +4,7 @@ mod architecture;
 mod cfg_resolver;
 mod composition_root;
 mod doc_refs;
+mod domain_backing;
 mod gherkin;
 mod glossary;
 mod import_resolver;
@@ -41,6 +42,9 @@ use composition_root::{
     verify_concrete_port_definition_exists,
 };
 pub(crate) use doc_refs::check_doc_repo_path_references;
+pub(crate) use domain_backing::check_verin_domain_backing;
+#[cfg(test)]
+use domain_backing::find_verin_domain_backing_violations;
 pub(crate) use gherkin::{
     check_gherkin_no_implementation_leakage, check_gherkin_scenario_tag_parity,
 };
@@ -268,6 +272,12 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         enforcement_owner: "xtask verify (xtask/src/verify_checks/os_clock.rs::check_no_direct_os_clock_or_sleep) (active)",
         revisit_when: "a workspace-wide Clippy disallowed-methods rule replaces the AST scan for Instant::now, SystemTime::now, and thread::sleep across crates/",
     },
+    VerifyCheckDescriptor {
+        name: "check_verin_domain_backing",
+        origin_task: "T-MODEL-NONZERO-DOMAINS",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/domain_backing.rs::check_verin_domain_backing) (active)",
+        revisit_when: "verin automatically infers minimal fixed-width and NonZero* integer backing types directly from declared #[verin::domain] bounds",
+    },
 ];
 
 /// Structured provenance manifest covering every allowlist and exemption
@@ -343,6 +353,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_constraint_provenance(repo_root)?;
     check_doc_repo_path_references(repo_root)?;
     check_no_direct_os_clock_or_sleep(repo_root)?;
+    check_verin_domain_backing(repo_root)?;
     Ok(())
 }
 

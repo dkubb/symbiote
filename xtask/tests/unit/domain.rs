@@ -402,19 +402,19 @@ fn dst_sweep_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> 
     assert_eq!("1".parse::<DstSeedCount>(), Ok(min_seeds));
     assert!("0".parse::<DstSeedCount>().is_err());
 
-    assert_eq!(DstConfluenceTrials::from_u16(0), None);
-    assert_eq!(DstConfluenceTrials::from_u16(MAX_DST_CONFLUENCE_TRIALS + 1), None);
-    assert_eq!(DstConfluenceTrials::default_trials().as_u16(), DEFAULT_DST_CONFLUENCE_TRIALS);
-    let min_t = DstConfluenceTrials::from_u16(MIN_DST_CONFLUENCE_TRIALS).ok_or("min trials")?;
-    let max_t = DstConfluenceTrials::from_u16(MAX_DST_CONFLUENCE_TRIALS).ok_or("max trials")?;
-    assert_eq!(min_t.as_u16(), MIN_DST_CONFLUENCE_TRIALS);
-    assert_eq!(max_t.as_u16(), MAX_DST_CONFLUENCE_TRIALS);
+    assert_eq!(DstConfluenceTrials::from_u8(0), None);
+    assert_eq!(DstConfluenceTrials::from_u8(MAX_DST_CONFLUENCE_TRIALS + 1), None);
+    assert_eq!(DstConfluenceTrials::default_trials().as_u8(), DEFAULT_DST_CONFLUENCE_TRIALS);
+    let min_t = DstConfluenceTrials::from_u8(MIN_DST_CONFLUENCE_TRIALS).ok_or("min trials")?;
+    let max_t = DstConfluenceTrials::from_u8(MAX_DST_CONFLUENCE_TRIALS).ok_or("max trials")?;
+    assert_eq!(min_t.as_u8(), MIN_DST_CONFLUENCE_TRIALS);
+    assert_eq!(max_t.as_u8(), MAX_DST_CONFLUENCE_TRIALS);
     assert_eq!(min_t.as_inner().get(), MIN_DST_CONFLUENCE_TRIALS);
     assert_eq!(min_t.into_inner().get(), MIN_DST_CONFLUENCE_TRIALS);
     assert_eq!(format!("{min_t}"), "1");
-    assert!(DstConfluenceTrials::try_new(std::num::NonZeroU16::MIN).is_ok());
-    assert!(DstConfluenceTrials::try_new(std::num::NonZeroU16::MAX).is_err());
-    assert_eq!(DstConfluenceTrials::try_from(std::num::NonZeroU16::MIN), Ok(min_t));
+    assert!(DstConfluenceTrials::try_new(std::num::NonZeroU8::MIN).is_ok());
+    assert!(DstConfluenceTrials::try_new(std::num::NonZeroU8::MAX).is_err());
+    assert_eq!(DstConfluenceTrials::try_from(std::num::NonZeroU8::MIN), Ok(min_t));
     assert_eq!("1".parse::<DstConfluenceTrials>(), Ok(min_t));
     assert!("0".parse::<DstConfluenceTrials>().is_err());
 

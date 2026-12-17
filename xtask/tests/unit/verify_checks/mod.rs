@@ -8,6 +8,7 @@ use common::{TempDir, sample_verin_lockfile, setup_composition_root_fixture};
 mod architecture;
 mod cfg_resolver;
 mod composition_root;
+mod domain_backing;
 mod gherkin;
 mod glossary;
 mod import_resolver;
