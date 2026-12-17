@@ -26,6 +26,7 @@ mod run_plan_dag_context_oracle_track {
 
     #[test]
     fn verifies_topologies_filters_budgets_and_exact_lineage_exit_context() {
+        assert_eq!(super::super::ref_context_join_strings(&[]), Vec::<String>::new());
         for seed in 1u64..=8 {
             let res = run_plan_dag_context_oracle_track(seed);
             assert!(res.is_ok(), "plan dag oracle seed {seed} failed: {res:?}");

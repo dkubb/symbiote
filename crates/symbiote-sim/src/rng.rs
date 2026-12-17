@@ -159,9 +159,8 @@ impl SimulationSeedTriple {
             }
             let zeroed = self.with_dimension(dim, 0);
             out.push(zeroed);
-            if let Some(halved) = self.shrink_step(dim)
-                && halved != zeroed
-            {
+            let halved = self.with_dimension(dim, cur / 2);
+            if halved != zeroed {
                 out.push(halved);
             }
         }

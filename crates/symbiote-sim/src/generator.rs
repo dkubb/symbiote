@@ -1284,7 +1284,12 @@ fn verify_petri_fire_semantics(wf: &WorkflowNet<CapabilityId, GuardTag>) -> bool
         .net()
         .transitions()
         .iter()
-        .find(|t| t.inputs().len() == 1 && t.inputs()[0].place() == wf.entry())
+        .find(|t| {
+            all_true(&[
+                t.inputs().len() == 1,
+                t.inputs().first().is_some_and(|port| port.place() == wf.entry()),
+            ])
+        })
         .map(Transition::id);
     let fire_ok =
         tokens.zip(first_tid).is_some_and(|((((entry_tok, produced), tok_a), tok_b), tid)| {
@@ -1300,19 +1305,20 @@ fn verify_petri_fire_semantics(wf: &WorkflowNet<CapabilityId, GuardTag>) -> bool
                     .filter(|t| t.inputs().len() == 1 && wf.is_enabled(&after_first, t.id(), &[0]))
                     .map(|t| (t.id(), t.inputs()[0].place()))
                     .collect();
-                let commute_ok = if enabled.len() >= 2 && enabled[0].1 != enabled[1].1 {
-                    let ab = wf
-                        .fire(&after_first, enabled[0].0, &[0], &tok_a)
-                        .and_then(|o| wf.fire(o.marking(), enabled[1].0, &[0], &tok_b));
-                    let ba = wf
-                        .fire(&after_first, enabled[1].0, &[0], &tok_b)
-                        .and_then(|o| wf.fire(o.marking(), enabled[0].0, &[0], &tok_a));
-                    ab.ok()
-                        .zip(ba.ok())
-                        .is_some_and(|(ab_out, ba_out)| ab_out.marking() == ba_out.marking())
-                } else {
-                    true
-                };
+                let commute_ok =
+                    if enabled.first().zip(enabled.get(1)).is_some_and(|(a, b)| a.1 != b.1) {
+                        let ab = wf
+                            .fire(&after_first, enabled[0].0, &[0], &tok_a)
+                            .and_then(|o| wf.fire(o.marking(), enabled[1].0, &[0], &tok_b));
+                        let ba = wf
+                            .fire(&after_first, enabled[1].0, &[0], &tok_b)
+                            .and_then(|o| wf.fire(o.marking(), enabled[0].0, &[0], &tok_a));
+                        ab.ok()
+                            .zip(ba.ok())
+                            .is_some_and(|(ab_out, ba_out)| ab_out.marking() == ba_out.marking())
+                    } else {
+                        true
+                    };
                 all_true(&[consumed.len() == 1, commute_ok])
             });
             all_true(&[enabled_ok, outcome_ok])

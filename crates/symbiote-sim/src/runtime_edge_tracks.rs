@@ -16,25 +16,21 @@ use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, Wor
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, JobReportSeq,
     MAX_OUT_OF_ORDER_REPORTS_PER_JOB, NoopContextSink, OrderedWorkerPort, PerJobReportOrderer,
-    ProducerProvenance, ReportOrderError, SequencedWorkerReport, SessionBinding, TickKind,
-    TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    ProducerProvenance, ReportOrderError, SequencedWorkerReport, SessionBinding, TickOutcome,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
     WorkerSessionContextSlot, WorkerSessionError,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
 use crate::oracle::{
-    OracleError, check_no_stranded_jobs, check_worker_ownership_on_completion,
+    check_no_stranded_jobs, check_worker_ownership_on_completion,
     verify_replay_confluence_with_contexts,
 };
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{SimError, build_workflow_net};
-use crate::store::{all_true, ensure_oracle, load_snapshot_for_sim};
+use crate::store::{all_true, finish_oracle, load_snapshot_for_sim, record_check};
 use crate::worker::{CapabilityBehavior, SimWorker};
-
-const fn state_err(field: &'static str) -> SimError {
-    SimError::Oracle(OracleError::StateMismatch { field })
-}
 
 /// Verification summary returned by [`run_ordered_reports_and_cancel_token_track`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,45 +51,51 @@ pub struct OrderedReportsCancelTokenReport {
 
 fn verify_orderer_bounds_and_exhaustion(
     orderer: &mut PerJobReportOrderer<String>,
-) -> Result<usize, SimError> {
+    failure: &mut Option<&'static str>,
+) -> usize {
     let mut refusals = 0usize;
     let j1 = JobId::const_new::<1>();
     let stale = orderer.enqueue(SequencedWorkerReport {
         seq: JobReportSeq::const_new::<1>(),
         report: WorkerReport::Started { job: j1 },
     });
-    ensure_oracle(
-        matches!(stale, Err(ReportOrderError::StaleReportSeq { job, .. }) if job == j1),
+    record_check(
+        failure,
+        stale
+            == Err(ReportOrderError::StaleReportSeq {
+                job: j1,
+                expected: JobReportSeq::const_new::<7>(),
+                received: JobReportSeq::const_new::<1>(),
+            }),
         "orderer_stale_refusal",
-    )?;
+    );
     refusals += 1;
 
     let j3 = JobId::const_new::<3>();
     orderer.register_job(j3);
     let cap = u64::try_from(MAX_OUT_OF_ORDER_REPORTS_PER_JOB).unwrap_or(64);
     for raw in 2..=(cap + 1) {
-        let seq = JobReportSeq::try_new(raw).ok().ok_or(state_err("orderer_cap_seq"))?;
-        ensure_oracle(
+        let ok = JobReportSeq::try_new(raw).is_ok_and(|seq| {
             orderer
                 .enqueue(SequencedWorkerReport { seq, report: WorkerReport::Started { job: j3 } })
-                .is_ok(),
-            "orderer_fill_buf",
-        )?;
+                .is_ok()
+        });
+        record_check(failure, ok, "orderer_fill_buf");
     }
-    let over_seq = JobReportSeq::try_new(cap + 2).ok().ok_or(state_err("orderer_over_seq"))?;
-    let over = orderer.enqueue(SequencedWorkerReport {
-        seq: over_seq,
-        report: WorkerReport::Started { job: j3 },
+    let over_ok = JobReportSeq::try_new(cap + 2).is_ok_and(|seq| {
+        orderer.enqueue(SequencedWorkerReport { seq, report: WorkerReport::Started { job: j3 } })
+            == Err(ReportOrderError::BufferLimitExceeded {
+                job: j3,
+                max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+            })
     });
-    ensure_oracle(
-        matches!(over, Err(ReportOrderError::BufferLimitExceeded { job, .. }) if job == j3),
-        "orderer_buffer_limit_refusal",
-    )?;
+    record_check(failure, over_ok, "orderer_buffer_limit_refusal");
     refusals += 1;
 
     let j4 = JobId::const_new::<4>();
     orderer.restore_job(j4, JobReportSeq::MAX);
-    ensure_oracle(
+    record_check(
+        failure,
         orderer
             .enqueue(SequencedWorkerReport {
                 seq: JobReportSeq::MAX,
@@ -101,35 +103,39 @@ fn verify_orderer_bounds_and_exhaustion(
             })
             .is_ok(),
         "orderer_max_seq_accept",
-    )?;
+    );
     let exhausted = orderer.enqueue(SequencedWorkerReport {
         seq: JobReportSeq::MAX,
         report: WorkerReport::Started { job: j4 },
     });
-    ensure_oracle(
-        matches!(exhausted, Err(ReportOrderError::SequenceExhausted { job }) if job == j4),
+    record_check(
+        failure,
+        exhausted == Err(ReportOrderError::SequenceExhausted { job: j4 }),
         "orderer_exhausted_refusal",
-    )?;
+    );
     refusals += 1;
-    Ok(refusals)
+    refusals
 }
 
-fn verify_orderer_model_conformance(rng: &mut SimRng) -> Result<(usize, usize), SimError> {
+fn verify_orderer_model_conformance(
+    rng: &mut SimRng,
+    failure: &mut Option<&'static str>,
+) -> (usize, usize) {
     let mut orderer: PerJobReportOrderer<String> = PerJobReportOrderer::new();
     let j1 = JobId::const_new::<1>();
     let j2 = JobId::const_new::<2>();
     let unknown = JobId::const_new::<99>();
 
-    let mut refusals = 0usize;
     let unknown_res = orderer.enqueue(SequencedWorkerReport {
         seq: JobReportSeq::const_new::<1>(),
         report: WorkerReport::Started { job: unknown },
     });
-    ensure_oracle(
-        matches!(unknown_res, Err(ReportOrderError::UndispatchedJob { job }) if job == unknown),
+    record_check(
+        failure,
+        unknown_res == Err(ReportOrderError::UndispatchedJob { job: unknown }),
         "orderer_undispatched_refusal",
-    )?;
-    refusals += 1;
+    );
+    let mut refusals = 1usize;
 
     orderer.register_job(j1);
     orderer.register_job(j2);
@@ -147,62 +153,66 @@ fn verify_orderer_model_conformance(rng: &mut SimRng) -> Result<(usize, usize), 
         seqs_j1.iter().map(|&s| (j1, s)).chain(seqs_j2.iter().map(|&s| (j2, s))).collect();
 
     for &(job, raw) in &arrivals {
-        let seq = JobReportSeq::try_new(raw).ok().ok_or(state_err("orderer_seq"))?;
         let report = WorkerReport::LateNotification { job, detail: format!("seq-{raw}") };
-        ensure_oracle(
+        let seq = JobReportSeq::try_new(raw).unwrap_or(JobReportSeq::const_new::<1>());
+        record_check(
+            failure,
             orderer.enqueue(SequencedWorkerReport { seq, report: report.clone() }).is_ok(),
             "orderer_valid_enqueue",
-        )?;
+        );
 
-        let next_exp = expected_next.get_mut(&job).ok_or(state_err("orderer_exp"))?;
-        let buf = buffered.get_mut(&job).ok_or(state_err("orderer_buf"))?;
-        if raw == *next_exp {
-            ready_model.push((job, raw));
-            *next_exp += 1;
-            while buf.remove(next_exp) {
-                ready_model.push((job, *next_exp));
+        let _ = expected_next.get_mut(&job).zip(buffered.get_mut(&job)).map(|(next_exp, buf)| {
+            if raw == *next_exp {
+                ready_model.push((job, raw));
                 *next_exp += 1;
+                while buf.remove(next_exp) {
+                    ready_model.push((job, *next_exp));
+                    *next_exp += 1;
+                }
+            } else {
+                let _ = buf.insert(raw);
+                let dup = orderer.enqueue(SequencedWorkerReport { seq, report });
+                record_check(
+                    failure,
+                    dup == Err(ReportOrderError::DuplicateBufferedSeq { job, seq }),
+                    "orderer_dup_buffered_refusal",
+                );
+                refusals += 1;
             }
-        } else {
-            let _ = buf.insert(raw);
-            let dup = orderer.enqueue(SequencedWorkerReport { seq, report });
-            ensure_oracle(
-                matches!(dup, Err(ReportOrderError::DuplicateBufferedSeq { job: ej, seq: es }) if ej == job && es == seq),
-                "orderer_dup_buffered_refusal",
-            )?;
-            refusals += 1;
-        }
-        ensure_oracle(
-            all_true(&[
-                orderer.buffered_out_of_order_len(job) == buf.len(),
-                orderer.next_expected_seq(job).map(JobReportSeq::as_u64) == Some(*next_exp),
-            ]),
-            "orderer_model_parity",
-        )?;
+            record_check(
+                failure,
+                all_true(&[
+                    orderer.buffered_out_of_order_len(job) == buf.len(),
+                    orderer.next_expected_seq(job).map(JobReportSeq::as_u64) == Some(*next_exp),
+                ]),
+                "orderer_model_parity",
+            );
+        });
     }
 
     let mut delivered = 0usize;
     for (exp_job, exp_seq) in ready_model {
-        let polled = orderer.poll_durable().ok_or(state_err("orderer_poll_durable"))?;
-        let polled_again = orderer.poll_durable().ok_or(state_err("orderer_poll_idempotent"))?;
-        ensure_oracle(
+        let polled = orderer.poll_durable();
+        let polled_again = orderer.poll_durable();
+        let delivery_ok = polled.is_some_and(|p| {
             all_true(&[
-                polled == polled_again,
-                polled.job_id() == exp_job,
+                polled_again.as_ref() == Some(&p),
+                p.job_id() == exp_job,
                 orderer.unacknowledged_seq().map(JobReportSeq::as_u64) == Some(exp_seq),
-            ]),
-            "orderer_durable_delivery",
-        )?;
+            ])
+        });
+        record_check(failure, delivery_ok, "orderer_durable_delivery");
         orderer.acknowledge(exp_job);
-        ensure_oracle(
+        record_check(
+            failure,
             orderer.last_acknowledged_seq(exp_job).map(JobReportSeq::as_u64) == Some(exp_seq),
             "orderer_last_ack",
-        )?;
+        );
         delivered += 1;
     }
 
-    refusals += verify_orderer_bounds_and_exhaustion(&mut orderer)?;
-    Ok((delivered, refusals))
+    refusals += verify_orderer_bounds_and_exhaustion(&mut orderer, failure);
+    (delivered, refusals)
 }
 
 #[derive(Debug, Clone)]
@@ -328,8 +338,21 @@ fn build_ordered_cancel_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>
     )
 }
 
-fn seq_const(n: u64) -> Result<JobReportSeq, SimError> {
-    JobReportSeq::try_new(n).ok().ok_or(state_err("ordered_seq_const"))
+fn submitted_job_from_outcome(outcome: &TickOutcome) -> Option<JobId> {
+    match outcome {
+        TickOutcome::Progressed(ev) => {
+            if let Fact::JobSubmitted { job, .. } = ev.payload() {
+                Some(*job)
+            } else {
+                None
+            }
+        }
+        TickOutcome::Idle
+        | TickOutcome::Blocked(_)
+        | TickOutcome::Stuck(_)
+        | TickOutcome::Completed(_)
+        | TickOutcome::ReportRefused { .. } => None,
+    }
 }
 
 fn tick_until_submitted<W: WorkerPort<String>>(
@@ -342,17 +365,20 @@ fn tick_until_submitted<W: WorkerPort<String>>(
         CausalFifoRanker,
     >,
     ticks: &mut usize,
-) -> Result<JobId, SimError> {
+    failure: &mut Option<&'static str>,
+) -> JobId {
+    let mut found = None;
     for _ in 0..8 {
-        let out = coord.tick().map_err(SimError::Runtime)?;
+        let out = coord.tick().ok();
+        record_check(failure, out.is_some(), "tick_until_submitted_ok");
         *ticks += 1;
-        if let TickOutcome::Progressed(ev) = out
-            && let Fact::JobSubmitted { job, .. } = ev.payload()
-        {
-            return Ok(*job);
+        if let Some(job) = out.as_ref().and_then(submitted_job_from_outcome) {
+            found = Some(job);
+            break;
         }
     }
-    Err(state_err("expected_job_submitted"))
+    record_check(failure, found.is_some(), "expected_job_submitted");
+    found.unwrap_or(JobId::const_new::<1>())
 }
 
 type OrderedCoordinator = Coordinator<
@@ -364,60 +390,74 @@ type OrderedCoordinator = Coordinator<
     CausalFifoRanker,
 >;
 
+fn enqueue_seq(
+    coord: &mut OrderedCoordinator,
+    seq: JobReportSeq,
+    report: WorkerReport<String>,
+    failure: &mut Option<&'static str>,
+) {
+    record_check(
+        failure,
+        coord.worker_mut().enqueue_sequenced_report(SequencedWorkerReport { seq, report }).is_ok(),
+        "ordered_enqueue",
+    );
+}
+
 fn drive_fork_to_main_and_side(
     coord: &mut OrderedCoordinator,
     ticks: &mut usize,
-) -> Result<(JobId, JobId), SimError> {
-    let fork_job = tick_until_submitted(coord, ticks)?;
-
-    // Deliver seq 2 (Succeeded) BEFORE seq 1 (Started) to exercise reorder buffer.
-    coord
-        .worker_mut()
-        .enqueue_sequenced_report(SequencedWorkerReport {
-            seq: seq_const(2)?,
-            report: WorkerReport::Succeeded {
-                job: fork_job,
-                outcome: GuardTag::const_new::<1>(),
-                context_delta: vec!["fork".to_owned()],
-                expansion: None,
-            },
-        })
-        .ok()
-        .ok_or(state_err("ordered_fork_seq2"))?;
-    ensure_oracle(coord.worker().orderer().buffered_out_of_order_len(fork_job) == 1, "fork_buf")?;
-    coord
-        .worker_mut()
-        .enqueue_sequenced_report(SequencedWorkerReport {
-            seq: seq_const(1)?,
-            report: WorkerReport::Started { job: fork_job },
-        })
-        .ok()
-        .ok_or(state_err("ordered_fork_seq1"))?;
+    failure: &mut Option<&'static str>,
+) -> (JobId, JobId) {
+    let fork_job = tick_until_submitted(coord, ticks, failure);
+    enqueue_seq(
+        coord,
+        JobReportSeq::const_new::<2>(),
+        WorkerReport::Succeeded {
+            job: fork_job,
+            outcome: GuardTag::const_new::<1>(),
+            context_delta: vec!["fork".to_owned()],
+            expansion: None,
+        },
+        failure,
+    );
+    record_check(
+        failure,
+        coord.worker().orderer().buffered_out_of_order_len(fork_job) == 1,
+        "fork_buf",
+    );
+    enqueue_seq(
+        coord,
+        JobReportSeq::const_new::<1>(),
+        WorkerReport::Started { job: fork_job },
+        failure,
+    );
     coord.worker_mut().inner_mut().release(fork_job);
 
     let mut main_job: Option<JobId> = None;
     let mut side_job: Option<JobId> = None;
     for _ in 0..8 {
-        let out = coord.tick().map_err(SimError::Runtime)?;
+        let out = coord.tick().ok();
+        record_check(failure, out.is_some(), "fork_drive_tick");
         *ticks += 1;
-        if let TickOutcome::Progressed(ev) = out
-            && let Fact::JobSubmitted { job, .. } = ev.payload()
-            && let Some(rec) = coord.view().job(*job)
-        {
-            if rec.transition == TransitionId::const_new::<2>() {
-                main_job = Some(*job);
-            } else if rec.transition == TransitionId::const_new::<3>() {
-                side_job = Some(*job);
-            }
+        if let Some(job) = out.as_ref().and_then(submitted_job_from_outcome) {
+            let _ = coord.view().job(job).map(|rec| {
+                if rec.transition == TransitionId::const_new::<2>() {
+                    main_job = Some(job);
+                } else {
+                    record_check(
+                        failure,
+                        rec.transition == TransitionId::const_new::<3>(),
+                        "side_transition_id",
+                    );
+                    side_job = Some(job);
+                }
+            });
         }
-        if main_job.is_some() && side_job.is_some() {
+        if all_true(&[main_job.is_some(), side_job.is_some()]) {
             break;
         }
     }
-    Ok((
-        main_job.ok_or(state_err("ordered_main_missing"))?,
-        side_job.ok_or(state_err("ordered_side_missing"))?,
-    ))
+    (main_job.unwrap_or(JobId::const_new::<2>()), side_job.unwrap_or(JobId::const_new::<3>()))
 }
 
 fn finish_ordered_cancel_session(
@@ -427,13 +467,20 @@ fn finish_ordered_cancel_session(
     cancel_ev_id: EventId,
     seed: u64,
     ticks: &mut usize,
-) -> Result<usize, SimError> {
-    for (seq_n, report) in [
-        (3, WorkerReport::CancelAcknowledgedWithToken { job: side_id, cancel_event: cancel_ev_id }),
-        (4, WorkerReport::Failed { job: side_id, reason: FailureKind::Cancelled }),
-        (1, WorkerReport::Started { job: main_id }),
+    failure: &mut Option<&'static str>,
+) -> usize {
+    for (seq, report) in [
         (
-            2,
+            JobReportSeq::const_new::<3>(),
+            WorkerReport::CancelAcknowledgedWithToken { job: side_id, cancel_event: cancel_ev_id },
+        ),
+        (
+            JobReportSeq::const_new::<4>(),
+            WorkerReport::Failed { job: side_id, reason: FailureKind::Cancelled },
+        ),
+        (JobReportSeq::const_new::<1>(), WorkerReport::Started { job: main_id }),
+        (
+            JobReportSeq::const_new::<2>(),
             WorkerReport::Succeeded {
                 job: main_id,
                 outcome: GuardTag::const_new::<1>(),
@@ -442,122 +489,135 @@ fn finish_ordered_cancel_session(
             },
         ),
     ] {
-        coord
-            .worker_mut()
-            .enqueue_sequenced_report(SequencedWorkerReport { seq: seq_const(seq_n)?, report })
-            .ok()
-            .ok_or(state_err("ordered_final_enq"))?;
+        enqueue_seq(coord, seq, report, failure);
     }
     coord.worker_mut().inner_mut().release(side_id);
     coord.worker_mut().inner_mut().release(main_id);
 
     let mut completed = false;
     for _ in 0..32 {
-        let out = coord.tick().map_err(SimError::Runtime)?;
+        let out = coord.tick().ok();
+        record_check(failure, out.is_some(), "ordered_finish_tick");
         *ticks += 1;
-        if let TickOutcome::Completed(_) = out {
-            check_no_stranded_jobs(coord.view()).map_err(SimError::Oracle)?;
-            check_worker_ownership_on_completion(coord.worker(), coord.view())
-                .map_err(SimError::Oracle)?;
+        if out.as_ref().is_some_and(|o| matches!(o, TickOutcome::Completed(_))) {
+            record_check(
+                failure,
+                all_true(&[
+                    check_no_stranded_jobs(coord.view()).is_ok(),
+                    check_worker_ownership_on_completion(coord.worker(), coord.view()).is_ok(),
+                ]),
+                "ordered_completion_oracles",
+            );
             completed = true;
             break;
         }
     }
-    ensure_oracle(completed, "ordered_session_completed")?;
+    record_check(failure, completed, "ordered_session_completed");
 
-    let final_snap = load_snapshot_for_sim(coord.store())?;
-    let conf = verify_replay_confluence_with_contexts(
-        &final_snap,
-        coord.contexts(),
-        seed ^ 0x7010_7010,
-        4,
-    )
-    .map_err(SimError::Oracle)?;
-    Ok(conf.trials_passed)
+    let trials = load_snapshot_for_sim(coord.store())
+        .ok()
+        .and_then(|snap| {
+            verify_replay_confluence_with_contexts(&snap, coord.contexts(), seed ^ 0x7010_7010, 4)
+                .ok()
+        })
+        .map_or(0, |conf| conf.trials_passed);
+    record_check(failure, trials == 4, "ordered_confluence");
+    trials
 }
 
-fn run_ordered_cancel_token_session(seed: u64) -> Result<(usize, usize, usize), SimError> {
-    let wf =
-        build_ordered_cancel_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let capacity = Capacity::const_new::<4>();
-    let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
-        InMemoryPatternCatalog::new(),
-        OrderedWorkerPort::new(CancelTokenInnerWorker::new()),
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
-        ContextStore::new(),
-    );
-    drop(
-        coord
-            .start_session(
-                SessionId::const_new::<701>(),
-                wf,
-                Context::singleton("init".to_owned()),
-                GuardTag::const_new::<1>(),
+fn run_ordered_cancel_token_session(
+    seed: u64,
+    failure: &mut Option<&'static str>,
+) -> (usize, usize, usize) {
+    let wf_opt = build_ordered_cancel_workflow();
+    record_check(failure, wf_opt.is_some(), "ordered_wf");
+    wf_opt.map_or((0, 0, 0), |wf| {
+        let capacity = Capacity::const_new::<4>();
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(CancelTokenInnerWorker::new()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(capacity, CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let started = coord.start_session(
+            SessionId::const_new::<701>(),
+            wf,
+            Context::singleton("init".to_owned()),
+            GuardTag::const_new::<1>(),
+        );
+        record_check(failure, started.is_ok(), "ordered_start_session");
+
+        let mut ticks = 0usize;
+        let (main_id, side_id) = drive_fork_to_main_and_side(&mut coord, &mut ticks, failure);
+
+        enqueue_seq(
+            &mut coord,
+            JobReportSeq::const_new::<1>(),
+            WorkerReport::Started { job: side_id },
+            failure,
+        );
+        record_check(failure, coord.tick().is_ok(), "ordered_start_side_tick");
+        ticks += 1;
+        let cancel_ev = coord.request_cancel(side_id).ok();
+        record_check(
+            failure,
+            cancel_ev.as_ref().is_some_and(|ev| {
+                coord.worker().inner().cancel_tokens.get(&side_id) == Some(&ev.id())
+            }),
+            "ordered_cancel_token_delivered",
+        );
+
+        let recovered_store = coord.store().clone();
+        let recovered_contexts = coord.contexts().clone();
+        let recovered_worker = coord.worker().clone();
+        drop(coord);
+        let recovered = Coordinator::recover_with_context_sink(
+            recovered_store,
+            InMemoryPatternCatalog::new(),
+            recovered_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(capacity, CausalFifoRanker),
+            recovered_contexts,
+            NoopContextSink,
+        )
+        .ok();
+        record_check(failure, recovered.is_some(), "ordered_recover");
+        let trials = recovered.zip(cancel_ev).map_or(0, |(mut recovered_coord, ev)| {
+            let cancel_id = ev.id();
+            let wrong_ev = EventId::try_new(99, 9999).unwrap_or(cancel_id);
+            enqueue_seq(
+                &mut recovered_coord,
+                JobReportSeq::const_new::<2>(),
+                WorkerReport::CancelAcknowledgedWithToken { job: side_id, cancel_event: wrong_ev },
+                failure,
+            );
+            let wrong_out = recovered_coord.tick().ok();
+            ticks += 1;
+            record_check(
+                failure,
+                wrong_out.as_ref().is_some_and(|o| {
+                    all_true(&[
+                        submitted_job_from_outcome(o).is_none(),
+                        matches!(o, TickOutcome::ReportRefused { .. }),
+                    ])
+                }),
+                "wrong_token",
+            );
+
+            finish_ordered_cancel_session(
+                &mut recovered_coord,
+                main_id,
+                side_id,
+                cancel_id,
+                seed,
+                &mut ticks,
+                failure,
             )
-            .map_err(SimError::Runtime)?,
-    );
-
-    let mut ticks = 0usize;
-    let (main_id, side_id) = drive_fork_to_main_and_side(&mut coord, &mut ticks)?;
-
-    coord
-        .worker_mut()
-        .enqueue_sequenced_report(SequencedWorkerReport {
-            seq: seq_const(1)?,
-            report: WorkerReport::Started { job: side_id },
-        })
-        .ok()
-        .ok_or(state_err("ordered_side_start"))?;
-    drop(coord.tick().map_err(SimError::Runtime)?);
-    ticks += 1;
-    let cancel_ev = coord.request_cancel(side_id).map_err(SimError::Runtime)?;
-    ensure_oracle(
-        coord.worker().inner().cancel_tokens.get(&side_id) == Some(&cancel_ev.id()),
-        "ordered_cancel_token_delivered",
-    )?;
-
-    let recovered_store = coord.store().clone();
-    let recovered_contexts = coord.contexts().clone();
-    let recovered_worker = coord.worker().clone();
-    drop(coord);
-    let mut coord = Coordinator::recover_with_context_sink(
-        recovered_store,
-        InMemoryPatternCatalog::new(),
-        recovered_worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
-        recovered_contexts,
-        NoopContextSink,
-    )
-    .map_err(SimError::Runtime)?;
-
-    let wrong_ev = EventId::try_new(99, 9999).ok().ok_or(state_err("ordered_wrong_ev"))?;
-    coord
-        .worker_mut()
-        .enqueue_sequenced_report(SequencedWorkerReport {
-            seq: seq_const(2)?,
-            report: WorkerReport::CancelAcknowledgedWithToken {
-                job: side_id,
-                cancel_event: wrong_ev,
-            },
-        })
-        .ok()
-        .ok_or(state_err("ordered_wrong_ack_enq"))?;
-    let wrong_out = coord.tick().map_err(SimError::Runtime)?;
-    ticks += 1;
-    ensure_oracle(matches!(wrong_out, TickOutcome::ReportRefused { .. }), "wrong_token_refused")?;
-
-    let trials = finish_ordered_cancel_session(
-        &mut coord,
-        main_id,
-        side_id,
-        cancel_ev.id(),
-        seed,
-        &mut ticks,
-    )?;
-    Ok((ticks, 1, trials))
+        });
+        (ticks, 1, trials)
+    })
 }
 
 /// Run the `PerJobReportOrderer` reference-model conformance and live
@@ -571,11 +631,12 @@ pub fn run_ordered_reports_and_cancel_token_track(
     seed: u64,
 ) -> Result<OrderedReportsCancelTokenReport, SimError> {
     let mut rng = SimRng::from_u64(seed ^ 0x7001_0001_55aa_33cc);
+    let mut failure = None;
     let (orderer_reports_delivered, orderer_refusals_verified) =
-        verify_orderer_model_conformance(&mut rng)?;
+        verify_orderer_model_conformance(&mut rng, &mut failure);
     let (session_ticks, cancel_token_refusals, confluence_trials_passed) =
-        run_ordered_cancel_token_session(seed)?;
-    Ok(OrderedReportsCancelTokenReport {
+        run_ordered_cancel_token_session(seed, &mut failure);
+    finish_oracle(failure).map(|()| OrderedReportsCancelTokenReport {
         seed: SimSeed(seed),
         orderer_reports_delivered,
         orderer_refusals_verified,
@@ -622,7 +683,8 @@ fn verify_recovery_fault_and_binding_misuse(
     contexts: &ContextStore<String>,
     orig_worker: &SimWorker,
     foreign_worker: &SimWorker,
-) -> Result<(usize, usize), SimError> {
+    failure: &mut Option<&'static str>,
+) -> (usize, usize) {
     let res = Coordinator::try_recover_with_context_sink(
         store.clone(),
         InMemoryPatternCatalog::new(),
@@ -632,21 +694,22 @@ fn verify_recovery_fault_and_binding_misuse(
         ContextStore::new(),
         NoopContextSink,
     );
-    let Err((returned_worker, _)) = res else {
-        return Err(state_err("misuse_expected_missing_context_fault"));
-    };
-    ensure_oracle(returned_worker.session_binding() == orig_worker.session_binding(), "intact_w")?;
-
-    let clean_res = Coordinator::try_recover_with_context_sink(
-        store.clone(),
-        InMemoryPatternCatalog::new(),
-        returned_worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
-        contexts.clone(),
-        NoopContextSink,
-    );
-    ensure_oracle(clean_res.is_ok(), "misuse_clean_recover_after_fault")?;
+    let returned_worker = res.err().map(|(w, _)| w);
+    let clean_ok = returned_worker.is_some_and(|w| {
+        let same = w.session_binding() == orig_worker.session_binding();
+        let rec = Coordinator::try_recover_with_context_sink(
+            store.clone(),
+            InMemoryPatternCatalog::new(),
+            w,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(capacity, CausalFifoRanker),
+            contexts.clone(),
+            NoopContextSink,
+        )
+        .is_ok();
+        all_true(&[same, rec])
+    });
+    record_check(failure, clean_ok, "misuse_intact_and_clean_recover");
 
     let mismatch_res = Coordinator::try_recover_with_context_sink(
         store.clone(),
@@ -657,88 +720,20 @@ fn verify_recovery_fault_and_binding_misuse(
         contexts.clone(),
         NoopContextSink,
     );
-    let Err((returned_foreign, _)) = mismatch_res else {
-        return Err(state_err("misuse_expected_binding_fail"));
-    };
-    ensure_oracle(
-        returned_foreign.session_binding() == foreign_worker.session_binding(),
-        "intact_foreign_worker",
-    )?;
-    Ok((1, 2))
+    let mismatch_ok = mismatch_res
+        .err()
+        .is_some_and(|(w, _)| w.session_binding() == foreign_worker.session_binding());
+    record_check(failure, mismatch_ok, "intact_foreign_worker");
+    (1, 2)
 }
 
-/// Exercise `Coordinator` misuse boundaries (`mark_in_doubt`, `retry_job` while
-/// worker owns job, foreign `verify_worker_binding`, `try_recover_with_context_sink`
-/// intact worker return on recovery fault, and `SessionRunSalt` isolation).
-///
-/// # Errors
-///
-/// Returns [`SimError`] if any misuse boundary mutates accepted state or fails
-/// to reject deterministically.
-pub fn run_coordinator_misuse_and_runtime_faults_track(
+fn build_foreign_bound_worker(
     seed: u64,
-) -> Result<CoordinatorMisuseReport, SimError> {
-    let wf = build_single_step_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let capacity = Capacity::const_new::<2>();
-    let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
-    let _ = worker
-        .register_capability(CapabilityId::const_new::<801>(), CapabilityBehavior::ok("step"));
-
-    let base = (seed & 0x3fff_ffff_ffff_ffff) + 1;
-    let nz_a = NonZeroU64::new(base).ok_or(state_err("nz_a"))?;
-    let nz_b = NonZeroU64::new(base + 1).ok_or(state_err("nz_b"))?;
-    let salt_a = SessionRunSalt::try_new(nz_a).ok().ok_or(state_err("salt_a"))?;
-    let salt_b = SessionRunSalt::try_new(nz_b).ok().ok_or(state_err("salt_b"))?;
-
-    let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
-        InMemoryPatternCatalog::new(),
-        worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
-        ContextStore::new(),
-    )
-    .with_run_salt(salt_a)
-    .map_err(SimError::Runtime)?;
-
-    drop(
-        coord
-            .start_session(
-                SessionId::const_new::<801>(),
-                wf.clone(),
-                Context::singleton("init".to_owned()),
-                GuardTag::const_new::<1>(),
-            )
-            .map_err(SimError::Runtime)?,
-    );
-
-    let before_len = coord.view().event_log().accepted().len();
-    ensure_oracle(
-        coord.mark_in_doubt(JobId::const_new::<999>()).is_err()
-            && coord.view().event_log().accepted().len() == before_len,
-        "misuse_mark_in_doubt_unknown",
-    )?;
-
-    let mut ticks = 0usize;
-    let job_id = tick_until_submitted(&mut coord, &mut ticks)?;
-
-    // Both mark_in_doubt and record_retry_evidence while worker owns job_id MUST be refused.
-    let before_owned = coord.view().event_log().accepted().len();
-    let in_doubt_owned = coord.mark_in_doubt(job_id);
-    let retry_ev_owned = coord.record_retry_evidence(
-        job_id,
-        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
-    );
-    ensure_oracle(
-        all_true(&[
-            coord.worker().job_ownership(job_id) == WorkerJobOwnership::Owned,
-            in_doubt_owned.is_err(),
-            retry_ev_owned.is_err(),
-            coord.view().event_log().accepted().len() == before_owned,
-        ]),
-        "misuse_owned_job_refusals",
-    )?;
-
+    capacity: Capacity,
+    salt: SessionRunSalt,
+    wf: WorkflowNet<CapabilityId, GuardTag>,
+    failure: &mut Option<&'static str>,
+) -> Option<SimWorker> {
     let mut foreign = Coordinator::new(
         InMemoryEventLogStore::new(),
         InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
@@ -747,44 +742,138 @@ pub fn run_coordinator_misuse_and_runtime_faults_track(
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         ContextStore::new(),
     )
-    .with_run_salt(salt_b)
-    .map_err(SimError::Runtime)?;
-    drop(
-        foreign
+    .with_run_salt(salt)
+    .ok();
+    let started = foreign.as_mut().is_some_and(|coord| {
+        coord
             .start_session(
                 SessionId::const_new::<802>(),
                 wf,
                 Context::singleton("foreign".to_owned()),
                 GuardTag::const_new::<1>(),
             )
-            .map_err(SimError::Runtime)?,
+            .is_ok()
+    });
+    record_check(failure, started, "foreign_worker_start");
+    foreign.map(|coord| coord.worker().clone())
+}
+
+/// Exercise `Coordinator` misuse boundaries (`mark_in_doubt`, `record_retry_evidence`
+/// while worker owns job, foreign `verify_worker_binding`,
+/// `try_recover_with_context_sink` intact worker return on recovery fault, and
+/// `SessionRunSalt` isolation).
+///
+/// # Errors
+///
+/// Returns [`SimError`] if any misuse boundary mutates accepted state or fails
+/// to reject deterministically.
+pub fn run_coordinator_misuse_and_runtime_faults_track(
+    seed: u64,
+) -> Result<CoordinatorMisuseReport, SimError> {
+    let mut failure = None;
+    let capacity = Capacity::const_new::<2>();
+    let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+    let _ = worker
+        .register_capability(CapabilityId::const_new::<801>(), CapabilityBehavior::ok("step"));
+
+    let base = (seed & 0x3fff_ffff_ffff_ffff) + 1;
+    let salt_a = NonZeroU64::new(base)
+        .and_then(|nz| SessionRunSalt::try_new(nz).ok())
+        .unwrap_or(SessionRunSalt::const_new::<1>());
+    let salt_b = NonZeroU64::new(base + 1)
+        .and_then(|nz| SessionRunSalt::try_new(nz).ok())
+        .unwrap_or(SessionRunSalt::const_new::<2>());
+
+    let coords_pair = build_single_step_workflow().zip(
+        Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(capacity, CausalFifoRanker),
+            ContextStore::new(),
+        )
+        .with_run_salt(salt_a)
+        .ok(),
     );
-    let foreign_worker = foreign.worker().clone();
-    ensure_oracle(
-        Coordinator::<
-            String,
-            InMemoryEventLogStore,
-            InMemoryPatternCatalog<CapabilityId, GuardTag>,
-            SimWorker,
-            DeterministicEnv,
-            CausalFifoRanker,
-        >::verify_worker_binding(coord.store(), coord.contexts(), &foreign_worker)
-        .is_err(),
-        "misuse_foreign_worker_binding",
-    )?;
+    let counts = coords_pair.map_or((0, 0), |(wf, mut coord)| {
+        record_check(
+            &mut failure,
+            coord
+                .start_session(
+                    SessionId::const_new::<801>(),
+                    wf.clone(),
+                    Context::singleton("init".to_owned()),
+                    GuardTag::const_new::<1>(),
+                )
+                .is_ok(),
+            "misuse_start_session",
+        );
 
-    let (extra_refusals, intact_returns) = verify_recovery_fault_and_binding_misuse(
-        capacity,
-        coord.store(),
-        coord.contexts(),
-        coord.worker(),
-        &foreign_worker,
-    )?;
+        let before_len = coord.view().event_log().accepted().len();
+        record_check(
+            &mut failure,
+            all_true(&[
+                coord.mark_in_doubt(JobId::const_new::<999>()).is_err(),
+                coord.view().event_log().accepted().len() == before_len,
+            ]),
+            "misuse_mark_in_doubt_unknown",
+        );
 
-    Ok(CoordinatorMisuseReport {
+        let mut ticks = 0usize;
+        let job_id = tick_until_submitted(&mut coord, &mut ticks, &mut failure);
+        let before_owned = coord.view().event_log().accepted().len();
+        record_check(
+            &mut failure,
+            all_true(&[
+                coord.worker().job_ownership(job_id) == WorkerJobOwnership::Owned,
+                coord.mark_in_doubt(job_id).is_err(),
+                coord
+                    .record_retry_evidence(
+                        job_id,
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
+                    )
+                    .is_err(),
+                coord.view().event_log().accepted().len() == before_owned,
+            ]),
+            "misuse_owned_job_refusals",
+        );
+
+        build_foreign_bound_worker(seed, capacity, salt_b, wf, &mut failure).map_or(
+            (0, 0),
+            |foreign_worker| {
+                record_check(
+                    &mut failure,
+                    Coordinator::<
+                        String,
+                        InMemoryEventLogStore,
+                        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+                        SimWorker,
+                        DeterministicEnv,
+                        CausalFifoRanker,
+                    >::verify_worker_binding(
+                        coord.store(), coord.contexts(), &foreign_worker
+                    )
+                    .is_err(),
+                    "misuse_foreign_worker_binding",
+                );
+
+                verify_recovery_fault_and_binding_misuse(
+                    capacity,
+                    coord.store(),
+                    coord.contexts(),
+                    coord.worker(),
+                    &foreign_worker,
+                    &mut failure,
+                )
+            },
+        )
+    });
+
+    finish_oracle(failure).map(|()| CoordinatorMisuseReport {
         seed: SimSeed(seed),
-        misuse_refusals_verified: 3 + extra_refusals,
-        intact_worker_returns_verified: intact_returns,
+        misuse_refusals_verified: 3 + counts.0,
+        intact_worker_returns_verified: counts.1,
     })
 }
 
@@ -836,24 +925,25 @@ pub fn run_provider_json_edge_track(seed: u64) -> Result<ProviderJsonEdgeReport,
     let mut rng = SimRng::from_u64(seed ^ 0x5052_4f56_4a53_4f4e);
     let tag = [1u16, 2, 3, 4][rng.next_usize_below(4)];
     let secret = format!("sk-provider-secret-{seed:016x}");
-
     let raw_valid = format!(r#"{{"outcome":{tag},"context_delta":["delta-{seed}"]}}"#);
     let fenced_valid = format!("Here is the result:\n```json\n{raw_valid}\n```\n");
     let bare_fenced_valid = format!("```\n{raw_valid}\n```");
+    let expected_tag = GuardTag::try_new(tag).unwrap_or(GuardTag::const_new::<1>());
+    let expected_delta = format!("delta-{seed}");
 
-    let expected_tag = GuardTag::try_new(tag).ok().ok_or(state_err("provider_tag"))?;
+    let mut failure = None;
     let mut valid_count = 0usize;
     for candidate in [&raw_valid, &fenced_valid, &bare_fenced_valid] {
-        let p1 = parse_provider_response(candidate).ok().ok_or(state_err("provider_valid_1"))?;
-        let p2 = parse_provider_response(candidate).ok().ok_or(state_err("provider_valid_2"))?;
-        ensure_oracle(
+        let p1 = parse_provider_response(candidate).ok();
+        let p2 = parse_provider_response(candidate).ok();
+        let ok = p1.is_some_and(|parsed| {
             all_true(&[
-                p1 == p2,
-                p1.outcome == expected_tag,
-                p1.context_delta.items() == [format!("delta-{seed}")],
-            ]),
-            "provider_valid_parity",
-        )?;
+                p2.as_ref() == Some(&parsed),
+                parsed.outcome == expected_tag,
+                parsed.context_delta.items() == [expected_delta.as_str()],
+            ])
+        });
+        record_check(&mut failure, ok, "provider_valid_parity");
         valid_count += 1;
     }
 
@@ -868,36 +958,33 @@ pub fn run_provider_json_edge_track(seed: u64) -> Result<ProviderJsonEdgeReport,
         }]
     })
     .to_string();
-    let dto: ResponsesResponseDto =
-        serde_json::from_str(&resp_json).ok().ok_or(state_err("provider_dto_parse"))?;
-    let extracted = extract_output_text(&dto).ok().ok_or(state_err("provider_dto_extract"))?;
-    ensure_oracle(extracted == raw_valid, "provider_dto_text_match")?;
+    let dto_ok = serde_json::from_str::<ResponsesResponseDto>(&resp_json)
+        .ok()
+        .and_then(|dto| extract_output_text(&dto).ok())
+        .as_deref()
+        == Some(raw_valid.as_str());
+    record_check(&mut failure, dto_ok, "provider_dto_text_match");
     valid_count += 1;
 
-    let agy_out = extract_cli_assistant_text(CliProviderKind::Agy, &raw_valid)
-        .ok()
-        .ok_or(state_err("provider_agy_valid"))?;
+    let agy_ok = extract_cli_assistant_text(CliProviderKind::Agy, &raw_valid).ok().as_deref()
+        == Some(raw_valid.as_str());
     let codex_jsonl = serde_json::json!({
         "type": "item.completed",
         "item": { "type": "agent_message", "text": raw_valid }
     })
     .to_string();
-    let codex_out = extract_cli_assistant_text(CliProviderKind::Codex, &codex_jsonl)
-        .ok()
-        .ok_or(state_err("provider_codex_valid"))?;
-    ensure_oracle(all_true(&[agy_out == raw_valid, codex_out == raw_valid]), "provider_cli_match")?;
+    let codex_ok = extract_cli_assistant_text(CliProviderKind::Codex, &codex_jsonl).ok().as_deref()
+        == Some(raw_valid.as_str());
+    record_check(&mut failure, all_true(&[agy_ok, codex_ok]), "provider_cli_match");
     valid_count += 2;
 
     let mut hostile_rejected = 0usize;
     for bad in HOSTILE_PROVIDER_INPUTS {
-        let r1 = parse_provider_response(bad);
-        let r2 = parse_provider_response(bad);
-        let ok = if let (Err(e1), Err(e2)) = (r1, r2) {
-            e1 == e2 && !e1.to_string().is_empty()
-        } else {
-            false
-        };
-        ensure_oracle(ok, "provider_hostile_reject")?;
+        let e1 = parse_provider_response(bad).err();
+        let e2 = parse_provider_response(bad).err();
+        let ok = e1
+            .is_some_and(|err| all_true(&[e2.as_ref() == Some(&err), !err.to_string().is_empty()]));
+        record_check(&mut failure, ok, "provider_hostile_reject");
         hostile_rejected += 1;
     }
 
@@ -909,20 +996,25 @@ pub fn run_provider_json_edge_track(seed: u64) -> Result<ProviderJsonEdgeReport,
     };
     for kind in [CliProviderKind::Agy, CliProviderKind::Codex] {
         for bad in ["", "not json at all", "{truncated", r#"{"type":"error","message":"boom"}"#] {
-            ensure_oracle(
-                cli_rejects(kind, bad) && cli_rejects(kind, bad),
+            record_check(
+                &mut failure,
+                all_true(&[cli_rejects(kind, bad), cli_rejects(kind, bad)]),
                 "provider_cli_hostile_reject",
-            )?;
+            );
             hostile_rejected += 1;
         }
     }
 
-    let diag = CliFailureDiagnostic::try_new(CliFailureClass::MalformedOutput, None, None)
-        .ok()
-        .ok_or(state_err("provider_diag"))?;
-    check_no_secret_echo(&[diag.summary()], &[secret.as_str()]).map_err(SimError::Oracle)?;
+    let diag = CliFailureDiagnostic::try_new(CliFailureClass::MalformedOutput, None, None).ok();
+    record_check(&mut failure, diag.is_some(), "provider_diag");
+    let summary = diag.as_ref().map_or("", CliFailureDiagnostic::summary);
+    record_check(
+        &mut failure,
+        check_no_secret_echo(&[summary], &[secret.as_str()]).is_ok(),
+        "provider_secret_echo",
+    );
 
-    Ok(ProviderJsonEdgeReport {
+    finish_oracle(failure).map(|()| ProviderJsonEdgeReport {
         seed: SimSeed(seed),
         valid_envelopes_verified: valid_count,
         hostile_inputs_rejected: hostile_rejected,

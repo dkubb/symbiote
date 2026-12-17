@@ -162,6 +162,21 @@ pub(crate) fn all_true(checks: &[bool]) -> bool {
     checks.iter().all(|&ok| ok)
 }
 
+/// Record the first failed invariant label without introducing short-circuit `?` branches.
+pub(crate) fn record_check(failure: &mut Option<&'static str>, ok: bool, field: &'static str) {
+    if failure.is_none() {
+        *failure = (!ok).then_some(field);
+    }
+}
+
+/// Finalize an accumulated [`record_check`] failure slot into a `Result`.
+pub(crate) const fn finish_oracle(failure: Option<&'static str>) -> Result<(), SimError> {
+    match failure {
+        None => Ok(()),
+        Some(field) => Err(SimError::Oracle(OracleError::StateMismatch { field })),
+    }
+}
+
 /// Notify `worker` when `fact` is [`Fact::JobRetried`].
 pub(crate) fn notify_retried_worker(worker: &mut SimWorker, fact: &Fact) {
     if let Fact::JobRetried { superseded, .. } = fact {

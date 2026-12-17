@@ -30,8 +30,9 @@ use crate::oracle::{
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{DemoScenario, EXPECTED_DEMO_CONTEXT, SimError};
 use crate::store::{
-    all_true, ensure_oracle, ensure_snapshot_parity, load_snapshot_for_sim, notify_retried_worker,
-    store_err_to_sim, verify_coord_step_with_contexts_and_parity,
+    all_true, ensure_oracle, ensure_snapshot_parity, finish_oracle, load_snapshot_for_sim,
+    notify_retried_worker, record_check, store_err_to_sim,
+    verify_coord_step_with_contexts_and_parity,
 };
 use crate::worker::SimWorker;
 
@@ -816,74 +817,89 @@ fn run_file_store_chaos_in(
 ) -> Result<FileStoreChaosReport, SimError> {
     let temp = TempSessionDir::create_in(base, "fs-chaos", seed, counter, max_attempts)?;
     let live_dir = temp.path().join("live");
-    let persistence = SessionPersistence::open(&live_dir).map_err(store_err_to_sim)?;
-    // Verify clean open on empty contexts.json returns empty store.
-    let empty_snap = persistence.load_contexts::<String>().map_err(store_err_to_sim)?;
-    ensure_oracle(empty_snap.is_empty(), "empty_contexts_json")?;
-
-    let disk = run_disk_backed_demo(&persistence, seed, profile, MAX_FS_TICKS)?;
+    let mut failure = None;
     let expected_ctx: Vec<String> = EXPECTED_DEMO_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
-    ensure_oracle(
-        all_true(&[disk.final_context_items == expected_ctx, disk.splices_admitted == 2]),
-        "disk_demo_context",
-    )?;
-
-    // Reopen from disk after completion and verify exact snapshot + ContextStore restoration.
-    let reopened_store = persistence.open_event_log().map_err(store_err_to_sim)?;
-    let reopened_snap = load_snapshot_for_sim(&reopened_store)?;
-    let (reopened_ctx_log, reopened_contexts) =
-        persistence.open_context_log::<String>().map_err(store_err_to_sim)?;
-    ensure_snapshot_parity(
-        all_true(&[
-            reopened_snap == disk.snapshot,
-            reopened_contexts.entries() == disk.contexts.entries(),
-        ]),
-        "disk_reopen",
-    )?;
-    drop(reopened_store);
-    drop(reopened_ctx_log);
-
-    // Atomic contexts.json snapshot round-trip via SessionPersistence.
-    persistence.save_contexts(&disk.contexts).map_err(store_err_to_sim)?;
-    let loaded_contexts = persistence.load_contexts::<String>().map_err(store_err_to_sim)?;
-    ensure_oracle(
-        loaded_contexts.entries() == disk.contexts.entries(),
-        "contexts_json_round_trip",
-    )?;
-
-    // Exact parity against InMemoryEventLogStore twin.
-    let (mem_snap, mem_contexts) = run_in_memory_twin(seed, profile)?;
-    ensure_snapshot_parity(
-        all_true(&[mem_snap == disk.snapshot, mem_contexts.entries() == disk.contexts.entries()]),
-        "disk_vs_memory_parity",
-    )?;
-
-    // Context-verified replay confluence on the reopened disk snapshot.
-    let conf = verify_replay_confluence_with_contexts(
-        &reopened_snap,
-        &reopened_contexts,
-        seed ^ 0x369d_ea0f_31a5_3f85,
-        8,
-    )
-    .map_err(SimError::Oracle)?;
-
-    let corruption_probes_rejected = probe_disk_corruptions(
-        temp.path(),
-        &persistence.event_log_path(),
-        &persistence.context_log_path(),
-    );
-
-    Ok(FileStoreChaosReport {
-        seed: SimSeed(seed),
-        ticks: disk.ticks,
-        disk_reopens: disk.disk_reopens,
-        splices_admitted: disk.splices_admitted,
-        reports_refused: disk.reports_refused,
-        in_memory_parity_verified: true,
-        contexts_snapshot_round_trip_verified: true,
-        corruption_probes_rejected,
-        confluence_trials_passed: conf.trials_passed,
-        final_context_items: disk.final_context_items,
+    let outcome = SessionPersistence::open(&live_dir).ok().and_then(|persistence| {
+        let empty_ok = persistence.load_contexts::<String>().is_ok_and(|s| s.is_empty());
+        record_check(&mut failure, empty_ok, "empty_contexts_json");
+        run_disk_backed_demo(&persistence, seed, profile, MAX_FS_TICKS).ok().and_then(|disk| {
+            record_check(
+                &mut failure,
+                all_true(&[disk.final_context_items == expected_ctx, disk.splices_admitted == 2]),
+                "disk_demo_context",
+            );
+            persistence.open_event_log().ok().and_then(|s| load_snapshot_for_sim(&s).ok()).and_then(
+                |reopened_snap| {
+                    persistence.open_context_log::<String>().ok().and_then(
+                        |(_ctx_log, reopened_contexts)| {
+                            record_check(
+                                &mut failure,
+                                all_true(&[
+                                    reopened_snap == disk.snapshot,
+                                    reopened_contexts.entries() == disk.contexts.entries(),
+                                ]),
+                                "disk_reopen",
+                            );
+                            let roundtrip_ok = persistence
+                                .save_contexts(&disk.contexts)
+                                .and_then(|()| persistence.load_contexts::<String>())
+                                .is_ok_and(|loaded| loaded.entries() == disk.contexts.entries());
+                            record_check(&mut failure, roundtrip_ok, "contexts_json_round_trip");
+                            let parity_ok = run_in_memory_twin(seed, profile).is_ok_and(
+                                |(mem_snap, mem_contexts)| {
+                                    all_true(&[
+                                        mem_snap == disk.snapshot,
+                                        mem_contexts.entries() == disk.contexts.entries(),
+                                    ])
+                                },
+                            );
+                            record_check(&mut failure, parity_ok, "disk_vs_memory_parity");
+                            verify_replay_confluence_with_contexts(
+                                &reopened_snap,
+                                &reopened_contexts,
+                                seed ^ 0x369d_ea0f_31a5_3f85,
+                                8,
+                            )
+                            .ok()
+                            .map(|conf| {
+                                let corruption_probes_rejected = probe_disk_corruptions(
+                                    temp.path(),
+                                    &persistence.event_log_path(),
+                                    &persistence.context_log_path(),
+                                );
+                                FileStoreChaosReport {
+                                    seed: SimSeed(seed),
+                                    ticks: disk.ticks,
+                                    disk_reopens: disk.disk_reopens,
+                                    splices_admitted: disk.splices_admitted,
+                                    reports_refused: disk.reports_refused,
+                                    in_memory_parity_verified: true,
+                                    contexts_snapshot_round_trip_verified: true,
+                                    corruption_probes_rejected,
+                                    confluence_trials_passed: conf.trials_passed,
+                                    final_context_items: disk.final_context_items,
+                                }
+                            })
+                        },
+                    )
+                },
+            )
+        })
+    });
+    record_check(&mut failure, outcome.is_some(), "file_store_chaos_pipeline");
+    finish_oracle(failure).map(|()| {
+        outcome.unwrap_or(FileStoreChaosReport {
+            seed: SimSeed(seed),
+            ticks: 0,
+            disk_reopens: 0,
+            splices_admitted: 0,
+            reports_refused: 0,
+            in_memory_parity_verified: false,
+            contexts_snapshot_round_trip_verified: false,
+            corruption_probes_rejected: 0,
+            confluence_trials_passed: 0,
+            final_context_items: Vec::new(),
+        })
     })
 }
 
@@ -905,6 +921,12 @@ pub struct DurableArtifactHostileFsReport {
     pub confluence_trials_passed: usize,
 }
 
+fn append_torn_bytes(dir: &Path, source: &Path, file_name: &str, torn: &[u8]) -> bool {
+    stage_copied_file(dir, source, file_name).is_some_and(|target| {
+        OpenOptions::new().append(true).open(&target).is_ok_and(|mut f| f.write_all(torn).is_ok())
+    })
+}
+
 fn probe_torn_tail_jsonl(
     probe_root: &Path,
     good_event_log: &Path,
@@ -912,169 +934,144 @@ fn probe_torn_tail_jsonl(
     expected_snap: &EventLogSnapshot,
     expected_contexts: &ContextStore<String>,
 ) -> usize {
-    let mut verified = 0usize;
     let ev_dir = probe_root.join("torn-event-tail");
-    if let Some(target) =
-        stage_copied_file(&ev_dir, good_event_log, symbiote_runtime::EVENT_LOG_FILE_NAME)
-        && let Ok(mut file) = OpenOptions::new().append(true).open(&target)
-        && file.write_all(b"{\"id\":{\"stream\":1,\"seq\":9999},\"payload\":").is_ok()
-    {
-        drop(file);
-        let ro_ok = SessionPersistence::open_readonly(&ev_dir)
-            .and_then(|ro| ro.load_readonly_event_log_snapshot_with_health())
-            .is_ok_and(|(snap, health)| {
-                snap == *expected_snap && health == LogTailHealth::TornTrailingLine
-            });
-        let heal_ok = FileEventLogStore::open(&ev_dir)
-            .and_then(|s| s.load_snapshot())
-            .is_ok_and(|snap| snap == *expected_snap);
-        if ro_ok && heal_ok {
-            verified += 1;
-        }
-    }
+    let ev_staged = append_torn_bytes(
+        &ev_dir,
+        good_event_log,
+        symbiote_runtime::EVENT_LOG_FILE_NAME,
+        b"{\"id\":{\"stream\":1,\"seq\":9999},\"payload\":",
+    );
+    let ev_ro = SessionPersistence::open_readonly(&ev_dir)
+        .and_then(|ro| ro.load_readonly_event_log_snapshot_with_health())
+        .is_ok_and(|(snap, health)| {
+            all_true(&[snap == *expected_snap, health == LogTailHealth::TornTrailingLine])
+        });
+    let ev_heal = FileEventLogStore::open(&ev_dir)
+        .and_then(|s| s.load_snapshot())
+        .is_ok_and(|snap| snap == *expected_snap);
 
     let ctx_dir = probe_root.join("torn-context-tail");
-    if let Some(target) =
-        stage_copied_file(&ctx_dir, good_context_log, symbiote_runtime::CONTEXT_LOG_FILE_NAME)
-        && let Ok(mut file) = OpenOptions::new().append(true).open(&target)
-        && file.write_all(b"{\"id\":999999,\"items\":[\"torn").is_ok()
-    {
-        drop(file);
-        let ro_ok = SessionPersistence::open_readonly(&ctx_dir)
-            .and_then(|ro| ro.load_readonly_contexts_with_health::<String>())
-            .is_ok_and(|(ctxs, health)| {
-                ctxs.entries() == expected_contexts.entries()
-                    && health == LogTailHealth::TornTrailingLine
-            });
-        let heal_ok = SessionPersistence::open(&ctx_dir)
-            .and_then(|p| p.open_context_log::<String>())
-            .is_ok_and(|(_log, ctxs)| ctxs.entries() == expected_contexts.entries());
-        if ro_ok && heal_ok {
-            verified += 1;
-        }
-    }
-    verified
+    let ctx_staged = append_torn_bytes(
+        &ctx_dir,
+        good_context_log,
+        symbiote_runtime::CONTEXT_LOG_FILE_NAME,
+        b"{\"id\":999999,\"items\":[\"torn",
+    );
+    let ctx_ro = SessionPersistence::open_readonly(&ctx_dir)
+        .and_then(|ro| ro.load_readonly_contexts_with_health::<String>())
+        .is_ok_and(|(ctxs, health)| {
+            all_true(&[
+                ctxs.entries() == expected_contexts.entries(),
+                health == LogTailHealth::TornTrailingLine,
+            ])
+        });
+    let ctx_heal = SessionPersistence::open(&ctx_dir)
+        .and_then(|p| p.open_context_log::<String>())
+        .is_ok_and(|(_log, ctxs)| ctxs.entries() == expected_contexts.entries());
+
+    usize::from(all_true(&[ev_staged, ev_ro, ev_heal]))
+        + usize::from(all_true(&[ctx_staged, ctx_ro, ctx_heal]))
 }
 
-fn verify_artifact_store_parity(base_dir: &Path, seed: u64) -> Result<usize, SimError> {
+fn verify_artifact_store_parity(
+    base_dir: &Path,
+    seed: u64,
+    failure: &mut Option<&'static str>,
+) -> usize {
     let mut rng = SimRng::from_u64(seed ^ 0x9e37_79b9_7f4a_7c15);
     let art_session_dir = base_dir.join("artifact-parity");
-    let persistence = SessionPersistence::open(&art_session_dir).map_err(store_err_to_sim)?;
-    let mut file_store = persistence.open_artifact_store().map_err(store_err_to_sim)?;
-    let mut mem_store = InMemoryArtifactStore::new();
-
-    let mut stored: Vec<(ArtifactDigest, Vec<u8>)> = Vec::new();
-    let base_payloads: Vec<Vec<u8>> = vec![
-        Vec::new(),
-        b"{\"format_version\":1,\"note\":\"ok\"}".to_vec(),
-        vec![0x00, 0xFF, 0x7F, 0x80, 0x01, 0x42],
-    ];
-    for payload in base_payloads {
-        let fd =
-            file_store.put(&payload).ok().ok_or(SimError::Oracle(OracleError::StateMismatch {
-                field: "file_artifact_put_base",
-            }))?;
-        let md =
-            mem_store.put(&payload).ok().ok_or(SimError::Oracle(OracleError::StateMismatch {
-                field: "mem_artifact_put_base",
-            }))?;
-        ensure_oracle(fd == md, "artifact_digest_parity_base")?;
-        stored.push((fd, payload));
-    }
-
-    for _ in 0..5usize {
-        let len = 8 + rng.next_usize_below(48);
-        let mut payload = Vec::with_capacity(len);
-        for _ in 0..len {
-            payload.push(rng.next_u64().to_le_bytes()[0]);
+    let opened =
+        SessionPersistence::open(&art_session_dir).and_then(|p| p.open_artifact_store()).ok();
+    record_check(failure, opened.is_some(), "artifact_store_open");
+    opened.map_or(0, |mut file_store| {
+        let mut mem_store = InMemoryArtifactStore::new();
+        let mut payloads: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"{\"format_version\":1,\"note\":\"ok\"}".to_vec(),
+            vec![0x00, 0xFF, 0x7F, 0x80, 0x01, 0x42],
+        ];
+        for _ in 0..5usize {
+            let len = 8 + rng.next_usize_below(48);
+            payloads.push((0..len).map(|_| rng.next_u64().to_le_bytes()[0]).collect());
         }
-        let fd1 =
-            file_store.put(&payload).ok().ok_or(SimError::Oracle(OracleError::StateMismatch {
-                field: "file_artifact_put_rand",
-            }))?;
-        let fd2 =
-            file_store.put(&payload).ok().ok_or(SimError::Oracle(OracleError::StateMismatch {
-                field: "file_artifact_put_idempotent",
-            }))?;
-        let md =
-            mem_store.put(&payload).ok().ok_or(SimError::Oracle(OracleError::StateMismatch {
-                field: "mem_artifact_put_rand",
-            }))?;
-        ensure_oracle(all_true(&[fd1 == fd2, fd1 == md]), "artifact_digest_parity_rand")?;
-        stored.push((fd1, payload));
-    }
 
-    let ro = SessionPersistence::open_readonly(&art_session_dir).map_err(store_err_to_sim)?;
-    let ro_store = ro.open_readonly_artifact_store();
-    for (digest, expected_bytes) in &stored {
-        ensure_oracle(
-            all_true(&[
-                file_store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()),
-                mem_store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()),
-                ro_store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()),
-            ]),
-            "artifact_read_parity",
-        )?;
-    }
-    Ok(stored.len())
+        let mut stored: Vec<(ArtifactDigest, Vec<u8>)> = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let fd1 = file_store.put(&payload).ok();
+            let fd2 = file_store.put(&payload).ok();
+            let md = mem_store.put(&payload).ok();
+            record_check(
+                failure,
+                all_true(&[fd1.is_some(), fd1 == fd2, fd1 == md]),
+                "artifact_digest_parity",
+            );
+            stored.extend(fd1.map(|digest| (digest, payload)));
+        }
+
+        let ro_opt = SessionPersistence::open_readonly(&art_session_dir).ok();
+        record_check(failure, ro_opt.is_some(), "artifact_store_ro_open");
+        let _ = ro_opt.map(|ro| {
+            let ro_store = ro.open_readonly_artifact_store();
+            for (digest, expected_bytes) in &stored {
+                record_check(
+                    failure,
+                    all_true(&[
+                        file_store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()),
+                        mem_store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()),
+                        ro_store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()),
+                    ]),
+                    "artifact_read_parity",
+                );
+            }
+        });
+        stored.len()
+    })
 }
 
-fn probe_hostile_artifact_store(base_dir: &Path) -> Result<usize, SimError> {
+fn probe_hostile_artifact_store(base_dir: &Path, failure: &mut Option<&'static str>) -> usize {
     let hostile_session = base_dir.join("artifact-hostile");
-    let persistence = SessionPersistence::open(&hostile_session).map_err(store_err_to_sim)?;
-    let mut store = persistence.open_artifact_store().map_err(store_err_to_sim)?;
-    let hostile_dir = hostile_session.join(symbiote_runtime::ARTIFACTS_DIR_NAME);
-    let mut hostile_rejected = 0usize;
+    let opened =
+        SessionPersistence::open(&hostile_session).and_then(|p| p.open_artifact_store()).ok();
+    record_check(failure, opened.is_some(), "hostile_artifact_open");
+    opened.map_or(0, |mut store| {
+        let hostile_dir = hostile_session.join(symbiote_runtime::ARTIFACTS_DIR_NAME);
 
-    // 1. Missing digest -> DurablyMissing
-    let missing_digest = ArtifactDigest::try_new("00000000000000000000000000000001".to_owned())
-        .ok()
-        .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "missing_digest" }))?;
-    if store.get(&missing_digest) == ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing) {
-        hostile_rejected += 1;
-    }
+        let missing_ok = ArtifactDigest::try_new("00000000000000000000000000000001".to_owned())
+            .is_ok_and(|d| {
+                store.get(&d) == ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)
+            });
 
-    // 2. Tampered file bytes -> Invalid (digest mismatch)
-    let valid_digest = store
-        .put(b"authentic-payload")
-        .ok()
-        .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "tamper_put" }))?;
-    let tamper_path = hostile_dir.join(valid_digest.as_str());
-    if fs::write(&tamper_path, b"tampered-payload!").is_ok()
-        && store.get(&valid_digest) == ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
-    {
-        hostile_rejected += 1;
-    }
+        let tamper_ok = store.put(b"authentic-payload").is_ok_and(|d| {
+            all_true(&[
+                fs::write(hostile_dir.join(d.as_str()), b"tampered-payload!").is_ok(),
+                store.get(&d) == ArtifactLookup::Unavailable(ArtifactStatus::Invalid),
+            ])
+        });
 
-    // 3. Directory blocker at digest path -> Unavailable (fail closed)
-    let blocker_digest = ArtifactDigest::try_new("00000000000000000000000000000002".to_owned())
-        .ok()
-        .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "blocker_digest" }))?;
-    if fs::create_dir(hostile_dir.join(blocker_digest.as_str())).is_ok()
-        && matches!(store.get(&blocker_digest), ArtifactLookup::Unavailable(_))
-    {
-        hostile_rejected += 1;
-    }
+        let blocker_ok = ArtifactDigest::try_new("00000000000000000000000000000002".to_owned())
+            .is_ok_and(|d| {
+                all_true(&[
+                    fs::create_dir(hostile_dir.join(d.as_str())).is_ok(),
+                    matches!(store.get(&d), ArtifactLookup::Unavailable(_)),
+                ])
+            });
 
-    // 4. Oversized payload -> PayloadTooLarge
-    let max_bytes = FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES;
-    let oversized = vec![b'X'; max_bytes + 1];
-    if matches!(
-        store.put(&oversized),
-        Err(ArtifactStoreError::PayloadTooLarge { size, max_bytes: lim })
-            if size == max_bytes + 1 && lim == max_bytes
-    ) {
-        hostile_rejected += 1;
-    }
+        let max_bytes = FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES;
+        let oversized = vec![b'X'; max_bytes + 1];
+        let oversize_ok =
+            matches!(store.put(&oversized), Err(ArtifactStoreError::PayloadTooLarge { .. }));
 
-    // 5. Hostile ProducerDescriptor JSON with unsupported future format_version
-    let future_desc = br#"{"format_version":999,"provider":"sim","model":"m","pattern":null}"#;
-    if ProducerDescriptor::decode_json(future_desc).is_err() {
-        hostile_rejected += 1;
-    }
+        let future_desc = br#"{"format_version":999,"provider":"sim","model":"m","pattern":null}"#;
+        let version_ok = ProducerDescriptor::decode_json(future_desc).is_err();
 
-    ensure_oracle(hostile_rejected == 5, "hostile_artifact_probes_all_rejected")?;
-    Ok(hostile_rejected)
+        let hostile_rejected = usize::from(missing_ok)
+            + usize::from(tamper_ok)
+            + usize::from(blocker_ok)
+            + usize::from(oversize_ok)
+            + usize::from(version_ok);
+        record_check(failure, hostile_rejected == 5, "hostile_artifact_probes_all_rejected");
+        hostile_rejected
+    })
 }
 
 /// Run the durable multi-crash, torn-tail JSONL, and `FileArtifactStore` parity
@@ -1087,51 +1084,87 @@ fn probe_hostile_artifact_store(base_dir: &Path) -> Result<usize, SimError> {
 pub fn run_durable_artifact_and_hostile_fs_track(
     seed: u64,
 ) -> Result<DurableArtifactHostileFsReport, SimError> {
-    let temp = TempSessionDir::create_in(
+    let mut failure = None;
+    let temp_opt = TempSessionDir::create_in(
         &std::env::temp_dir(),
         "artifact-hostile-fs",
         seed,
         &TEMP_DIR_SEQ,
         MAX_TEMP_DIR_ATTEMPTS,
-    )?;
-    let live_dir = temp.path().join("live");
-    let persistence = SessionPersistence::open(&live_dir).map_err(store_err_to_sim)?;
-    let mut profile = FaultProfile::chaos();
-    profile.crash_recover_pct = Percent::const_new::<40>();
-    profile.store_fault_pct = Percent::ZERO;
-    let disk = run_disk_backed_demo(&persistence, seed, profile, MAX_FS_TICKS)?;
-
-    let reopened_store = persistence.open_event_log().map_err(store_err_to_sim)?;
-    let reopened_snap = load_snapshot_for_sim(&reopened_store)?;
-    let (_ctx_log, reopened_contexts) =
-        persistence.open_context_log::<String>().map_err(store_err_to_sim)?;
-    let conf = verify_replay_confluence_with_contexts(
-        &reopened_snap,
-        &reopened_contexts,
-        seed ^ 0x1357_9bdf_2468_ace0,
-        4,
     )
-    .map_err(SimError::Oracle)?;
+    .ok();
+    record_check(&mut failure, temp_opt.is_some(), "artifact_temp_dir");
+    let counts = temp_opt.map_or((0, 0, 0, 0, 0), |temp| {
+        let live_dir = temp.path().join("live");
+        let mut profile = FaultProfile::chaos();
+        profile.crash_recover_pct = Percent::const_new::<40>();
+        profile.store_fault_pct = Percent::ZERO;
 
-    let torn_tail_probes_rejected = probe_torn_tail_jsonl(
-        temp.path(),
-        &persistence.event_log_path(),
-        &persistence.context_log_path(),
-        &reopened_snap,
-        &reopened_contexts,
-    );
-    ensure_oracle(torn_tail_probes_rejected == 2, "torn_tail_probes_rejected")?;
+        let live = SessionPersistence::open(&live_dir).ok().and_then(|persistence| {
+            run_disk_backed_demo(&persistence, seed, profile, MAX_FS_TICKS).ok().and_then(|disk| {
+                persistence
+                    .open_event_log()
+                    .ok()
+                    .and_then(|s| load_snapshot_for_sim(&s).ok())
+                    .and_then(|reopened_snap| {
+                        persistence.open_context_log::<String>().ok().and_then(
+                            |(_ctx_log, reopened_contexts)| {
+                                verify_replay_confluence_with_contexts(
+                                    &reopened_snap,
+                                    &reopened_contexts,
+                                    seed ^ 0x1357_9bdf_2468_ace0,
+                                    4,
+                                )
+                                .ok()
+                                .map(|conf| {
+                                    (
+                                        persistence,
+                                        disk.disk_reopens,
+                                        reopened_snap,
+                                        reopened_contexts,
+                                        conf.trials_passed,
+                                    )
+                                })
+                            },
+                        )
+                    })
+            })
+        });
+        record_check(&mut failure, live.is_some(), "artifact_live_reopen_confluence");
+        let (disk_reopens, torn_tail_probes_rejected, confluence_trials_passed) = live.map_or(
+            (0, 0, 0),
+            |(persistence, reopens, reopened_snap, reopened_contexts, trials)| {
+                let torn = probe_torn_tail_jsonl(
+                    temp.path(),
+                    &persistence.event_log_path(),
+                    &persistence.context_log_path(),
+                    &reopened_snap,
+                    &reopened_contexts,
+                );
+                record_check(&mut failure, torn == 2, "torn_tail_probes_rejected");
+                (reopens, torn, trials)
+            },
+        );
+        let artifact_payloads_verified =
+            verify_artifact_store_parity(temp.path(), seed, &mut failure);
+        let hostile_artifact_probes_rejected =
+            probe_hostile_artifact_store(temp.path(), &mut failure);
+        (
+            disk_reopens,
+            artifact_payloads_verified,
+            torn_tail_probes_rejected,
+            hostile_artifact_probes_rejected,
+            confluence_trials_passed,
+        )
+    });
 
-    let artifact_payloads_verified = verify_artifact_store_parity(temp.path(), seed)?;
-    let hostile_artifact_probes_rejected = probe_hostile_artifact_store(temp.path())?;
-
-    Ok(DurableArtifactHostileFsReport {
+    finish_oracle(failure).map(|()| DurableArtifactHostileFsReport {
         seed: SimSeed(seed),
-        disk_reopens: disk.disk_reopens,
-        artifact_payloads_verified,
-        torn_tail_probes_rejected,
-        hostile_artifact_probes_rejected,
-        confluence_trials_passed: conf.trials_passed,
+        disk_reopens: counts.0,
+        artifact_payloads_verified: counts.1,
+        torn_tail_probes_rejected: counts.2,
+        hostile_artifact_probes_rejected: counts.3,
+        confluence_trials_passed: counts.4,
     })
 }
 

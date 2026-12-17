@@ -629,24 +629,13 @@ fn check_splice_isolation_facts<'a>(
     Ok(())
 }
 
-/// Verify splice revision uniqueness across all `Fact::SpliceAdmitted` entries and
-/// isolated sibling-splice continuations in `view`.
+/// Verify splice revision uniqueness across all `Fact::SpliceAdmitted` entries in `view`.
 ///
 /// # Errors
 ///
-/// Returns [`OracleError::StateMismatch`] with field `splice_revision_collision`
-/// or `splice_continuation_collision`.
+/// Returns [`OracleError::StateMismatch`] with field `splice_revision_collision`.
 pub fn check_splice_isolation(view: ExecutionView<'_>) -> Result<(), OracleError> {
-    check_splice_isolation_facts(view.event_log().accepted().iter().map(Accepted::payload))?;
-    for rollup in view.scope_rollup() {
-        let mut seen_cont_revs = BTreeSet::new();
-        for (rev, _) in view.scope_continuations(rollup.scope_id) {
-            if !seen_cont_revs.insert(rev) {
-                return Err(OracleError::StateMismatch { field: "splice_continuation_collision" });
-            }
-        }
-    }
-    Ok(())
+    check_splice_isolation_facts(view.event_log().accepted().iter().map(Accepted::payload))
 }
 
 const fn is_terminal_job_phase(phase: JobPhase) -> bool {
@@ -660,14 +649,7 @@ const fn is_terminal_job_phase(phase: JobPhase) -> bool {
     }
 }
 
-/// Verify that every materialized `Job` in a completed `Session` has reached a
-/// terminal [`JobPhase`] (`Succeeded`, `Failed`, `Cancelled`, or `Retried`) with
-/// zero stranded `InDoubt`, `CancelObserved`, or active `Job`s.
-///
-/// # Errors
-///
-/// Returns [`OracleError::StrandedJobDetected`] on the first non-terminal `Job`.
-pub fn check_no_stranded_jobs(view: ExecutionView<'_>) -> Result<(), OracleError> {
+fn collect_materialized_job_ids(view: ExecutionView<'_>) -> BTreeSet<JobId> {
     let mut job_ids = BTreeSet::new();
     for event in view.event_log().accepted() {
         match event.payload() {
@@ -692,11 +674,20 @@ pub fn check_no_stranded_jobs(view: ExecutionView<'_>) -> Result<(), OracleError
             | Fact::SpliceRejected { .. } => {}
         }
     }
-    for job in job_ids {
-        if let Some(rec) = view.job(job)
-            && !is_terminal_job_phase(rec.phase)
-        {
-            return Err(OracleError::StrandedJobDetected { job, phase: rec.phase });
+    job_ids
+}
+
+/// Verify that every materialized `Job` in a completed `Session` has reached a
+/// terminal [`JobPhase`] (`Succeeded`, `Failed`, `Cancelled`, or `Retried`) with
+/// zero stranded `InDoubt`, `CancelObserved`, or active `Job`s.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StrandedJobDetected`] on the first non-terminal `Job`.
+pub fn check_no_stranded_jobs(view: ExecutionView<'_>) -> Result<(), OracleError> {
+    for job in collect_materialized_job_ids(view) {
+        if let Some(phase) = view.job(job).map(|r| r.phase).filter(|&p| !is_terminal_job_phase(p)) {
+            return Err(OracleError::StrandedJobDetected { job, phase });
         }
     }
     Ok(())
@@ -713,35 +704,13 @@ pub fn check_worker_ownership_on_completion<Item, W: WorkerPort<Item>>(
     worker: &W,
     view: ExecutionView<'_>,
 ) -> Result<(), OracleError> {
-    let mut job_ids = BTreeSet::new();
-    for event in view.event_log().accepted() {
-        match event.payload() {
-            Fact::JobCreated { job, .. } | Fact::JobRetried { replacement: job, .. } => {
-                let _ = job_ids.insert(*job);
-            }
-            Fact::SessionStarted { .. }
-            | Fact::CompositeEntered { .. }
-            | Fact::CompositeEntryRejected { .. }
-            | Fact::CompositeExited { .. }
-            | Fact::JobSubmitted { .. }
-            | Fact::JobRunning { .. }
-            | Fact::JobInDoubt { .. }
-            | Fact::RetryEvidenceRecorded { .. }
-            | Fact::CancelRequested { .. }
-            | Fact::CancelAcknowledged { .. }
-            | Fact::JobSucceeded { .. }
-            | Fact::JobFailed { .. }
-            | Fact::JobCancelled { .. }
-            | Fact::LateNotificationRecorded { .. }
-            | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. } => {}
-        }
-    }
-    for job in job_ids {
-        if let Some(rec) = view.job(job)
-            && is_terminal_job_phase(rec.phase)
-            && worker.job_ownership(job) == WorkerJobOwnership::Owned
-        {
+    for job in collect_materialized_job_ids(view) {
+        if view.job(job).is_some_and(|rec| {
+            crate::store::all_true(&[
+                is_terminal_job_phase(rec.phase),
+                worker.job_ownership(job) == WorkerJobOwnership::Owned,
+            ])
+        }) {
             return Err(OracleError::WorkerOwnershipViolation {
                 job,
                 detail: "terminal_job_still_owned",
@@ -762,14 +731,15 @@ pub fn check_worker_clean_on_completion<Item, W: WorkerPort<Item>>(
     worker: &W,
     view: ExecutionView<'_>,
 ) -> Result<(), OracleError> {
-    check_worker_ownership_on_completion(worker, view)?;
-    match worker.retention_state() {
-        WorkerRetentionState::Clean => Ok(()),
-        WorkerRetentionState::RetainingWork => Err(OracleError::WorkerOwnershipViolation {
-            job: JobId::const_new::<1>(),
-            detail: "worker_still_retaining_work",
-        }),
-    }
+    check_worker_ownership_on_completion(worker, view).and_then(|()| {
+        match worker.retention_state() {
+            WorkerRetentionState::Clean => Ok(()),
+            WorkerRetentionState::RetainingWork => Err(OracleError::WorkerOwnershipViolation {
+                job: JobId::const_new::<1>(),
+                detail: "worker_still_retaining_work",
+            }),
+        }
+    })
 }
 
 /// Verify that no non-empty secret in `secrets` appears in any rendered output

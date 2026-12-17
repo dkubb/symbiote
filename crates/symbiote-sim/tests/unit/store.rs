@@ -1278,3 +1278,22 @@ mod faulty_event_log_store {
         ));
     }
 }
+
+mod record_check {
+    use crate::oracle::OracleError;
+    use crate::scenario::SimError;
+    use crate::store::{finish_oracle, record_check};
+
+    #[test]
+    fn preserves_first_failure_label_and_finalizes_clean_or_mismatch() {
+        let mut fail = None;
+        record_check(&mut fail, true, "ok");
+        assert_eq!(finish_oracle(fail), Ok(()));
+        record_check(&mut fail, false, "first_fail");
+        record_check(&mut fail, false, "second_fail");
+        assert_eq!(
+            finish_oracle(fail),
+            Err(SimError::Oracle(OracleError::StateMismatch { field: "first_fail" }))
+        );
+    }
+}

@@ -20,25 +20,21 @@ use symbiote_plan::{
     PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskBranch, TaskDescription,
     TaskGraph, TaskId, TaskStatus, TaskTitle, TaskWorktreePath, parse_plan_yaml,
 };
-use symbiote_runtime::{Coordinator, DeterministicEnv, TickKind, TickOutcome};
+use symbiote_runtime::{Coordinator, DeterministicEnv, TickOutcome};
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::{FaultProfile, Percent};
 use crate::oracle::{
-    OracleError, check_no_stranded_jobs, check_worker_ownership_on_completion,
+    check_no_stranded_jobs, check_worker_ownership_on_completion,
     verify_replay_confluence_with_contexts,
 };
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 use crate::store::{
-    FaultyEventLogStore, all_true, ensure_oracle, load_snapshot_for_sim,
+    FaultyEventLogStore, all_true, finish_oracle, load_snapshot_for_sim, record_check,
     start_session_with_retries, step_sim_worker_or_halt, step_tick_with_store_parity,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
-
-const fn state_err(field: &'static str) -> SimError {
-    SimError::Oracle(OracleError::StateMismatch { field })
-}
 
 /// Verification counters returned by [`run_plan_grammar_and_hostile_yaml_track`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +82,6 @@ fn escape_dq(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             other => out.push(other),
         }
@@ -102,15 +97,19 @@ fn render_grammar_scalar(raw: &str, rng: &mut SimRng) -> String {
         0 => format!("'{}'", raw.replace('\'', "''")),
         1 => format!("\"{}\"", escape_dq(raw)),
         _ => {
-            let safe_plain = !raw.is_empty()
-                && !raw.starts_with([
+            let safe_plain = all_true(&[
+                !raw.is_empty(),
+                !raw.starts_with([
                     '\'', '"', '|', '>', '[', ']', '{', '}', ',', '&', '*', '!', '?', '-', ':',
                     '#', '%', '@', '`',
-                ])
-                && !raw.contains(": ")
-                && !raw.contains(" #")
-                && !raw.ends_with(':')
-                && !matches!(raw, "~" | "null" | "Null" | "NULL");
+                ]),
+                !raw.contains(": "),
+                !raw.contains(" #"),
+                !raw.contains('\\'),
+                !raw.contains('\t'),
+                !raw.ends_with(':'),
+                !matches!(raw, "~" | "null" | "Null" | "NULL"),
+            ]);
             if safe_plain { raw.to_owned() } else { format!("\"{}\"", escape_dq(raw)) }
         }
     }
@@ -204,40 +203,46 @@ fn build_adversarial_valid_graph(rng: &mut SimRng) -> Option<TaskGraph> {
     let count = 2 + rng.next_usize_below(5);
     let statuses =
         [TaskStatus::Pending, TaskStatus::Active, TaskStatus::Completed, TaskStatus::Error];
-    let mut tasks = Vec::with_capacity(count);
-    for idx in 0..count {
-        let id = TaskId::from_str(&format!("G-{idx:02}")).ok()?;
-        let raw_title = tricky_titles[rng.next_usize_below(tricky_titles.len())];
-        let title = TaskTitle::from_str(&format!("{raw_title} {idx}")).ok()?;
-        let status = statuses[rng.next_usize_below(statuses.len())];
-        let mut deps = Vec::new();
-        for prev in 0..idx {
-            if rng.chance_percent(45) {
-                deps.push(TaskId::from_str(&format!("G-{prev:02}")).ok()?);
-            }
-        }
-        let mut task = PlanTask::new(id, title, status).with_depends_on(deps);
-        if rng.chance_percent(60) {
-            let desc = if rng.chance_percent(50) {
-                format!("line one {idx}\nline two: # note — café → ok")
-            } else {
-                format!("single line desc {idx}: unicode café")
-            };
-            task = task.with_description(TaskDescription::from_str(&desc).ok()?);
-        }
-        if rng.chance_percent(40) {
-            task = task.with_git_branch(TaskBranch::from_str(&format!("dkubb/add/g-{idx}")).ok()?);
-        }
-        if rng.chance_percent(40) {
-            task = task
-                .with_git_worktree_path(TaskWorktreePath::from_str(&format!("wt/g-{idx}")).ok()?);
-        }
-        if rng.chance_percent(40) {
-            task = task.with_assignee(TaskAssignee::from_str(&format!("agent-{idx}")).ok()?);
-        }
-        tasks.push(task);
-    }
-    TaskGraph::try_new(tasks).ok()
+    let tasks: Option<Vec<PlanTask>> = (0..count)
+        .map(|idx| {
+            let raw_title = tricky_titles[rng.next_usize_below(tricky_titles.len())];
+            let status = statuses[rng.next_usize_below(statuses.len())];
+            let deps: Vec<TaskId> = (0..idx)
+                .filter(|_| rng.chance_percent(45))
+                .filter_map(|prev| TaskId::from_str(&format!("G-{prev:02}")).ok())
+                .collect();
+            let desc = rng.chance_percent(60).then(|| {
+                if rng.chance_percent(50) {
+                    format!("line one {idx}\t\\escaped\nline two: # note — café → ok")
+                } else {
+                    format!("single line desc {idx}: unicode café")
+                }
+            });
+            let br = rng.chance_percent(40).then(|| format!("dkubb/add/g-{idx}"));
+            let wt = rng.chance_percent(40).then(|| format!("wt/g-{idx}"));
+            let assignee = rng.chance_percent(40).then(|| format!("agent-{idx}"));
+            TaskId::from_str(&format!("G-{idx:02}"))
+                .ok()
+                .zip(TaskTitle::from_str(&format!("{raw_title} {idx}")).ok())
+                .map(|(id, title)| {
+                    let mut task = PlanTask::new(id, title, status).with_depends_on(deps);
+                    if let Some(d) = desc.and_then(|s| TaskDescription::from_str(&s).ok()) {
+                        task = task.with_description(d);
+                    }
+                    if let Some(b) = br.and_then(|s| TaskBranch::from_str(&s).ok()) {
+                        task = task.with_git_branch(b);
+                    }
+                    if let Some(w) = wt.and_then(|s| TaskWorktreePath::from_str(&s).ok()) {
+                        task = task.with_git_worktree_path(w);
+                    }
+                    if let Some(a) = assignee.and_then(|s| TaskAssignee::from_str(&s).ok()) {
+                        task = task.with_assignee(a);
+                    }
+                    task
+                })
+        })
+        .collect();
+    tasks.and_then(|list| TaskGraph::try_new(list).ok())
 }
 
 /// Run the grammar-aware YAML round-tripper and hostile YAML classifier track.
@@ -248,19 +253,17 @@ fn build_adversarial_valid_graph(rng: &mut SimRng) -> Option<TaskGraph> {
 /// hostile YAML document fails to reject deterministically.
 pub fn run_plan_grammar_and_hostile_yaml_track(seed: u64) -> Result<PlanGrammarReport, SimError> {
     let mut rng = SimRng::from_u64(seed ^ 0x6a09_e667_bb67_ae85);
+    let mut failure = None;
     let mut valid_round_trips = 0usize;
     for _ in 0..4 {
-        let graph =
-            build_adversarial_valid_graph(&mut rng).ok_or(state_err("plan_grammar_build"))?;
-        let yaml = render_grammar_yaml(&graph, &mut rng);
-        let parsed = parse_plan_yaml(
-            &PlanYaml::try_new(yaml.clone()).ok().ok_or(state_err("plan_grammar_yaml_bounds"))?,
-        )
-        .ok()
-        .ok_or(state_err("plan_grammar_parse"))?;
-        ensure_oracle(parsed == graph, "plan_grammar_round_trip")?;
-        let reparsed = TaskGraph::from_str(&yaml).ok().ok_or(state_err("plan_grammar_from_str"))?;
-        ensure_oracle(reparsed == graph, "plan_grammar_determinism")?;
+        let round_trip_ok = build_adversarial_valid_graph(&mut rng).is_some_and(|graph| {
+            let yaml = render_grammar_yaml(&graph, &mut rng);
+            let parsed =
+                PlanYaml::try_new(yaml.clone()).ok().and_then(|y| parse_plan_yaml(&y).ok());
+            let reparsed = TaskGraph::from_str(&yaml).ok();
+            all_true(&[parsed.as_ref() == Some(&graph), reparsed.as_ref() == Some(&graph)])
+        });
+        record_check(&mut failure, round_trip_ok, "plan_grammar_round_trip");
         valid_round_trips += 1;
     }
 
@@ -280,35 +283,34 @@ pub fn run_plan_grammar_and_hostile_yaml_track(seed: u64) -> Result<PlanGrammarR
     ];
     let mut hostile_rejections = 0usize;
     for raw in hostile_docs {
-        let first = TaskGraph::from_str(raw);
-        let second = TaskGraph::from_str(raw);
-        let ok = match (first, second) {
-            (Err(e1), Err(e2)) => e1 == e2 && !e1.to_string().is_empty(),
-            _ => false,
-        };
-        ensure_oracle(ok, "plan_hostile_reject_deterministic")?;
+        let e1 = TaskGraph::from_str(raw).err();
+        let e2 = TaskGraph::from_str(raw).err();
+        let ok = e1
+            .is_some_and(|err| all_true(&[e2.as_ref() == Some(&err), !err.to_string().is_empty()]));
+        record_check(&mut failure, ok, "plan_hostile_reject_deterministic");
         hostile_rejections += 1;
     }
 
-    let empty_graph =
-        TaskGraph::from_str("tasks: []\n").ok().ok_or(state_err("plan_empty_graph_parse"))?;
-    ensure_oracle(
-        empty_graph.is_empty() && empty_graph.compile(PlanFilter::All).is_err(),
-        "plan_empty_graph_compile_refused",
-    )?;
+    let empty_ok = TaskGraph::from_str("tasks: []\n").is_ok_and(|empty_graph| {
+        all_true(&[empty_graph.is_empty(), empty_graph.compile(PlanFilter::All).is_err()])
+    });
+    record_check(&mut failure, empty_ok, "plan_empty_graph_compile_refused");
 
-    Ok(PlanGrammarReport { seed: SimSeed(seed), valid_round_trips, hostile_rejections })
+    finish_oracle(failure).map(|()| PlanGrammarReport {
+        seed: SimSeed(seed),
+        valid_round_trips,
+        hostile_rejections,
+    })
 }
 
 fn build_topology_tasks(kind: usize, rng: &mut SimRng) -> Option<Vec<PlanTask>> {
     let mk = |idx: usize, status: TaskStatus, deps: Vec<usize>| -> Option<PlanTask> {
-        let id = TaskId::from_str(&format!("D-{idx:02}")).ok()?;
-        let title = TaskTitle::from_str(&format!("Dag task {idx}")).ok()?;
-        let dep_ids: Vec<TaskId> = deps
-            .into_iter()
-            .map(|d| TaskId::from_str(&format!("D-{d:02}")).ok())
-            .collect::<Option<_>>()?;
-        Some(PlanTask::new(id, title, status).with_depends_on(dep_ids))
+        let dep_ids: Vec<TaskId> =
+            deps.into_iter().filter_map(|d| TaskId::from_str(&format!("D-{d:02}")).ok()).collect();
+        TaskId::from_str(&format!("D-{idx:02}"))
+            .ok()
+            .zip(TaskTitle::from_str(&format!("Dag task {idx}")).ok())
+            .map(|(id, title)| PlanTask::new(id, title, status).with_depends_on(dep_ids))
     };
     let st = |rng: &mut SimRng, force_pending: bool| -> TaskStatus {
         if force_pending {
@@ -379,17 +381,17 @@ fn ref_filter_ids(graph: &TaskGraph, filter: PlanFilter) -> BTreeSet<TaskId> {
 }
 
 fn ref_context_join_strings(branches: &[Vec<String>]) -> Vec<String> {
-    let Some(first) = branches.first() else {
-        return Vec::new();
-    };
-    let mut prefix = first.len();
-    for branch in &branches[1..] {
-        let lcp = first.iter().zip(branch.iter()).take_while(|(a, b)| a == b).count();
-        prefix = prefix.min(lcp);
-    }
-    let mut out = first[..prefix].to_vec();
-    for branch in branches {
-        out.extend_from_slice(&branch[prefix..]);
+    let mut out = Vec::new();
+    if let Some(first) = branches.first() {
+        let mut prefix = first.len();
+        for branch in &branches[1..] {
+            let lcp = first.iter().zip(branch.iter()).take_while(|(a, b)| a == b).count();
+            prefix = prefix.min(lcp);
+        }
+        out.extend_from_slice(&first[..prefix]);
+        for branch in branches {
+            out.extend_from_slice(&branch[prefix..]);
+        }
     }
     out
 }
@@ -437,16 +439,16 @@ fn execute_compiled_plan_exact(
     seed: u64,
     capacity: Capacity,
     profile: FaultProfile,
-) -> Result<(Vec<String>, usize), SimError> {
+    failure: &mut Option<&'static str>,
+) -> (Vec<String>, usize) {
     let mut worker = SimWorker::new(SimSeed(seed), profile);
     for (&cap_id, binding) in compiled.bindings() {
         let delta = match binding.kind() {
             PlanStepKind::PlanFork => "plan-fork".to_owned(),
             PlanStepKind::PlanJoin => "plan-join".to_owned(),
-            PlanStepKind::Task => binding.task().map_or_else(
-                || "task:unknown".to_owned(),
-                |t| format!("task:{}", t.task_id().as_str()),
-            ),
+            PlanStepKind::Task => {
+                binding.task().map_or_default(|t| format!("task:{}", t.task_id().as_str()))
+            }
         };
         let _ = worker.register_capability(cap_id, CapabilityBehavior::ok(delta));
     }
@@ -460,7 +462,7 @@ fn execute_compiled_plan_exact(
         ContextStore::new(),
     );
     let mut store_faults = 0usize;
-    start_session_with_retries(
+    let started = start_session_with_retries(
         &mut coord,
         SessionId::const_new::<1>(),
         compiled.workflow().clone(),
@@ -468,42 +470,62 @@ fn execute_compiled_plan_exact(
         GuardTag::const_new::<1>(),
         capacity,
         &mut store_faults,
-    )?;
+    );
+    record_check(failure, started.is_ok(), "plan_dag_start_session");
 
     let mut ticks = 0usize;
-    while ticks < 1024 {
-        let Some(outcome) =
-            step_tick_with_store_parity(&mut coord, capacity, &mut ticks, &mut store_faults)?
-        else {
+    let mut result = None;
+    for _ in 0..1024 {
+        let step_res =
+            step_tick_with_store_parity(&mut coord, capacity, &mut ticks, &mut store_faults);
+        record_check(failure, step_res.is_ok(), "plan_dag_step");
+        let Some(outcome) = step_res.ok().flatten() else {
             continue;
         };
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
-                check_no_stranded_jobs(coord.view()).map_err(SimError::Oracle)?;
-                check_worker_ownership_on_completion(coord.worker(), coord.view())
-                    .map_err(SimError::Oracle)?;
-                let snap = load_snapshot_for_sim(coord.store())?;
-                let conf = verify_replay_confluence_with_contexts(
-                    &snap,
-                    coord.contexts(),
-                    seed ^ 0x9988_7766,
-                    4,
-                )
-                .map_err(SimError::Oracle)?;
+                record_check(
+                    failure,
+                    all_true(&[
+                        check_no_stranded_jobs(coord.view()).is_ok(),
+                        check_worker_ownership_on_completion(coord.worker(), coord.view()).is_ok(),
+                    ]),
+                    "plan_dag_completion_oracles",
+                );
+                let trials = load_snapshot_for_sim(coord.store())
+                    .ok()
+                    .and_then(|snap| {
+                        verify_replay_confluence_with_contexts(
+                            &snap,
+                            coord.contexts(),
+                            seed ^ 0x9988_7766,
+                            4,
+                        )
+                        .ok()
+                    })
+                    .map_or(0, |conf| conf.trials_passed);
+                record_check(failure, trials == 4, "plan_dag_confluence");
                 let items = exit_tokens
                     .first()
                     .and_then(|t| coord.contexts().get(*t.data()))
                     .map_or_default(|c| c.items().to_vec());
-                return Ok((items, conf.trials_passed));
+                result = Some((items, trials));
+                break;
             }
-            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::Progressed(_)
+            | TickOutcome::ReportRefused { .. }
+            | TickOutcome::Stuck(_) => {}
             TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
+                record_check(
+                    failure,
+                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind()).is_ok(),
+                    "plan_dag_worker_step",
+                );
             }
-            TickOutcome::Stuck(_) => return Err(SimError::SessionDidNotComplete(TickKind::Stuck)),
         }
     }
-    Err(SimError::TickBudgetExceeded { limit: 1024 })
+    record_check(failure, result.is_some(), "plan_dag_completed");
+    result.unwrap_or_default()
 }
 
 /// Run the structured plan-DAG topology and exact independent `Context` oracle track.
@@ -514,59 +536,76 @@ fn execute_compiled_plan_exact(
 /// exact exit `Context` oracle, or replay confluence fail.
 pub fn run_plan_dag_context_oracle_track(seed: u64) -> Result<PlanDagOracleReport, SimError> {
     let mut rng = SimRng::from_u64(seed ^ 0x3c6e_f372_fe94_f82b);
+    let mut failure = None;
     let mut topologies_verified = 0usize;
     let mut exact_context_runs_verified = 0usize;
     let mut confluence_trials_passed = 0usize;
 
     for kind in 0..4usize {
-        let tasks = build_topology_tasks(kind, &mut rng).ok_or(state_err("plan_dag_build"))?;
-        let graph = TaskGraph::try_new(tasks.clone()).ok().ok_or(state_err("plan_dag_new"))?;
-        let mut shuffled = tasks;
-        rng.shuffle(&mut shuffled);
-        let perm_graph = TaskGraph::try_new(shuffled).ok().ok_or(state_err("plan_dag_perm"))?;
-        ensure_oracle(graph == perm_graph, "plan_dag_permutation_invariance")?;
+        let built = build_topology_tasks(kind, &mut rng)
+            .and_then(|tasks| TaskGraph::try_new(tasks.clone()).ok().map(|graph| (tasks, graph)));
+        record_check(&mut failure, built.is_some(), "plan_dag_build");
+        let _ = built.map(|(mut shuffled, graph)| {
+            rng.shuffle(&mut shuffled);
+            let perm_graph = TaskGraph::try_new(shuffled).ok();
+            record_check(
+                &mut failure,
+                perm_graph.as_ref() == Some(&graph),
+                "plan_dag_permutation_invariance",
+            );
 
-        for filter in [PlanFilter::All, PlanFilter::PendingOnly, PlanFilter::Runnable] {
-            let filtered = graph.filter(filter);
-            let actual_ids: BTreeSet<TaskId> =
-                filtered.tasks().iter().map(|t| t.id().clone()).collect();
-            ensure_oracle(actual_ids == ref_filter_ids(&graph, filter), "plan_dag_filter_model")?;
-            if !filtered.tasks().is_empty() {
-                let budget = filtered.compiled_budget();
-                let compiled = graph.compile(filter).ok().ok_or(state_err("plan_dag_compile"))?;
-                ensure_oracle(budget.is_some(), "plan_dag_budget_parity")?;
-                if filter == PlanFilter::All {
-                    let expected_ctx = compute_exact_dag_exit_context(&filtered);
-                    let (clean_ctx, t1) = execute_compiled_plan_exact(
-                        &compiled,
-                        seed.wrapping_add(u64::try_from(kind).unwrap_or(0)),
-                        Capacity::const_new::<4>(),
-                        FaultProfile::clean(),
-                    )?;
-                    let chaos_profile = FaultProfile {
-                        reorder_pct: Percent::HUNDRED,
-                        store_fault_pct: Percent::const_new::<25>(),
-                        ..FaultProfile::clean()
-                    };
-                    let (chaos_ctx, t2) = execute_compiled_plan_exact(
-                        &compiled,
-                        seed.wrapping_add(100 + u64::try_from(kind).unwrap_or(0)),
-                        Capacity::const_new::<1>(),
-                        chaos_profile,
-                    )?;
-                    ensure_oracle(
-                        clean_ctx == expected_ctx && chaos_ctx == expected_ctx,
-                        "plan_dag_exact_exit_context",
-                    )?;
-                    exact_context_runs_verified += 2;
-                    confluence_trials_passed += t1 + t2;
-                }
+            for filter in [PlanFilter::All, PlanFilter::PendingOnly, PlanFilter::Runnable] {
+                let filtered = graph.filter(filter);
+                let actual_ids: BTreeSet<TaskId> =
+                    filtered.tasks().iter().map(|t| t.id().clone()).collect();
+                record_check(
+                    &mut failure,
+                    actual_ids == ref_filter_ids(&graph, filter),
+                    "plan_dag_filter_model",
+                );
+                let compiled_opt = graph.compile(filter).ok();
+                record_check(
+                    &mut failure,
+                    all_true(&[filtered.compiled_budget().is_some(), compiled_opt.is_some()]),
+                    "plan_dag_budget_and_compile",
+                );
+                let _ = compiled_opt.map(|compiled| {
+                    if filter == PlanFilter::All {
+                        let expected_ctx = compute_exact_dag_exit_context(&filtered);
+                        let (clean_ctx, t1) = execute_compiled_plan_exact(
+                            &compiled,
+                            seed.wrapping_add(u64::try_from(kind).unwrap_or(0)),
+                            Capacity::const_new::<4>(),
+                            FaultProfile::clean(),
+                            &mut failure,
+                        );
+                        let chaos_profile = FaultProfile {
+                            reorder_pct: Percent::HUNDRED,
+                            store_fault_pct: Percent::const_new::<25>(),
+                            ..FaultProfile::clean()
+                        };
+                        let (chaos_ctx, t2) = execute_compiled_plan_exact(
+                            &compiled,
+                            seed.wrapping_add(100 + u64::try_from(kind).unwrap_or(0)),
+                            Capacity::const_new::<1>(),
+                            chaos_profile,
+                            &mut failure,
+                        );
+                        record_check(
+                            &mut failure,
+                            all_true(&[clean_ctx == expected_ctx, chaos_ctx == expected_ctx]),
+                            "plan_dag_exact_exit_context",
+                        );
+                        exact_context_runs_verified += 2;
+                        confluence_trials_passed += t1 + t2;
+                    }
+                });
             }
-        }
-        topologies_verified += 1;
+            topologies_verified += 1;
+        });
     }
 
-    Ok(PlanDagOracleReport {
+    finish_oracle(failure).map(|()| PlanDagOracleReport {
         seed: SimSeed(seed),
         topologies_verified,
         exact_context_runs_verified,
@@ -574,28 +613,25 @@ pub fn run_plan_dag_context_oracle_track(seed: u64) -> Result<PlanDagOracleRepor
     })
 }
 
-fn sample_model_route(rng: &mut SimRng, idx: usize) -> Result<ModelRoute, SimError> {
+fn sample_model_route(rng: &mut SimRng, idx: usize) -> Option<ModelRoute> {
     let providers = ProviderFamily::members();
     let provider = providers[rng.next_usize_below(providers.len())];
-    let model =
-        ModelName::try_new(format!("model-{idx}")).ok().ok_or(state_err("atlas_route_model"))?;
     let budgets = [1u32, 64, 4096, 32_768];
     let raw_budget = budgets[rng.next_usize_below(budgets.len())];
-    let budget = TokenBudget::try_new(
-        core::num::NonZeroU32::new(raw_budget).ok_or(state_err("atlas_route_budget_nz"))?,
-    )
-    .ok()
-    .ok_or(state_err("atlas_route_budget"))?;
-    Ok(ModelRoute::new(provider, model, budget))
+    ModelName::try_new(format!("model-{idx}"))
+        .ok()
+        .zip(core::num::NonZeroU32::new(raw_budget).and_then(|nz| TokenBudget::try_new(nz).ok()))
+        .map(|(model, budget)| ModelRoute::new(provider, model, budget))
 }
 
-fn verify_atlas_combinators_and_catalog(rng: &mut SimRng) -> Result<(usize, usize), SimError> {
+fn verify_atlas_combinators_and_catalog(
+    rng: &mut SimRng,
+    failure: &mut Option<&'static str>,
+) -> (usize, usize) {
     let mut rejections = 0usize;
-    rejections += usize::from(matches!(sequence::<u32>(vec![]), Err(CombinatorError::EmptySteps)));
-    rejections += usize::from(matches!(
-        fan_out_join::<u32>(1, vec![], 2),
-        Err(CombinatorError::EmptyBranches)
-    ));
+    rejections += usize::from(sequence::<u32>(vec![]) == Err(CombinatorError::EmptySteps));
+    rejections +=
+        usize::from(fan_out_join::<u32>(1, vec![], 2) == Err(CombinatorError::EmptyBranches));
     rejections += usize::from(
         guarded_branch::<u32>(
             1,
@@ -605,185 +641,203 @@ fn verify_atlas_combinators_and_catalog(rng: &mut SimRng) -> Result<(usize, usiz
         .is_err(),
     );
 
-    // Exercise with_terminal_branch and composite_step on valid combinator outputs.
-    let branched = with_terminal_branch::<u32>(1, 2).ok().ok_or(state_err("atlas_term"))?;
-    let comp = composite_step(branched).ok().ok_or(state_err("atlas_comp"))?;
-    ensure_oracle(comp.net().transitions().len() == 1, "atlas_comp_single")?;
+    let comp_ok = with_terminal_branch::<u32>(1, 2)
+        .ok()
+        .and_then(|b| composite_step(b).ok())
+        .is_some_and(|c| c.net().transitions().len() == 1);
+    record_check(failure, comp_ok, "atlas_comp_single");
 
-    // Differential multi-version PatternCatalog vs BTreeMap reference.
     let mut catalog: InMemoryPatternCatalog<u32, GuardTag> = InMemoryPatternCatalog::new();
     let mut model: BTreeMap<(PatternId, PatternVersion), WorkflowNet<u32, GuardTag>> =
         BTreeMap::new();
     let mut checks = 0usize;
     for p_idx in 0..3usize {
-        let pid =
-            PatternId::try_new(format!("pat/track-{p_idx}")).ok().ok_or(state_err("atlas_pid"))?;
-        for ver_num in 1u16..=3u16 {
-            let ver = PatternVersion::try_new(ver_num).ok().ok_or(state_err("atlas_ver"))?;
-            let step_cap = 100 + u32::try_from(rng.next_usize_below(50)).unwrap_or(0);
-            let wf = sequence(vec![step_cap]).ok().ok_or(state_err("atlas_pat_wf"))?;
-            catalog
-                .register(Pattern::new(pid.clone(), ver, wf.clone()))
-                .ok()
-                .ok_or(state_err("atlas_pat_reg"))?;
-            drop(model.insert((pid.clone(), ver), wf.clone()));
-            ensure_oracle(
-                catalog.register(Pattern::new(pid.clone(), ver, wf)).is_err(),
-                "atlas_pat_dup",
-            )?;
-            checks += 1;
-        }
-        let latest = catalog.latest(&pid).ok_or(state_err("atlas_pat_latest"))?;
-        ensure_oracle(latest.version() == PatternVersion::const_new::<3>(), "atlas_latest_ver")?;
-        for ver_num in 1u16..=3u16 {
-            let ver = PatternVersion::try_new(ver_num).ok().ok_or(state_err("atlas_ver2"))?;
-            let found = catalog.get(&pid, ver).ok_or(state_err("atlas_pat_exact"))?;
-            ensure_oracle(
-                model.get(&(pid.clone(), ver)) == Some(found.workflow()),
-                "atlas_pat_exact_match",
-            )?;
-            checks += 1;
-        }
+        let _ = PatternId::try_new(format!("pat/track-{p_idx}")).map(|pid| {
+            for ver_num in 1u16..=3u16 {
+                let step_cap = 100 + u32::try_from(rng.next_usize_below(50)).unwrap_or(0);
+                let _ = PatternVersion::try_new(ver_num)
+                    .ok()
+                    .zip(sequence(vec![step_cap]).ok())
+                    .map(|(ver, wf)| {
+                        let reg1 =
+                            catalog.register(Pattern::new(pid.clone(), ver, wf.clone())).is_ok();
+                        drop(model.insert((pid.clone(), ver), wf.clone()));
+                        let reg_dup = catalog.register(Pattern::new(pid.clone(), ver, wf)).is_err();
+                        record_check(failure, all_true(&[reg1, reg_dup]), "atlas_pat_reg_dup");
+                        checks += 1;
+                    });
+            }
+            record_check(
+                failure,
+                catalog.latest(&pid).map(Pattern::version)
+                    == Some(PatternVersion::const_new::<3>()),
+                "atlas_latest_ver",
+            );
+            for ver_num in 1u16..=3u16 {
+                let exact_ok = PatternVersion::try_new(ver_num).is_ok_and(|ver| {
+                    catalog.get(&pid, ver).map(Pattern::workflow) == model.get(&(pid.clone(), ver))
+                });
+                record_check(failure, exact_ok, "atlas_pat_exact_match");
+                checks += 1;
+            }
+        });
     }
-    Ok((rejections, checks))
+    (rejections, checks)
+}
+
+fn verify_builtin_sdlc_catalog(
+    policy: &RoutingPolicy,
+    failure: &mut Option<&'static str>,
+) -> usize {
+    let mut sdlc_catalog = InMemoryPatternCatalog::new();
+    record_check(
+        failure,
+        register_builtin_sdlc_patterns(&mut sdlc_catalog).is_ok(),
+        "atlas_sdlc_register",
+    );
+    let builtins = builtin_sdlc_patterns();
+    for pat in &builtins {
+        let resolved = sdlc_catalog.get(pat.id(), pat.version());
+        let summary_ok = policy
+            .summarize_workflow(pat.workflow())
+            .is_ok_and(|summary| *summary.total_transitions() > 0);
+        record_check(failure, all_true(&[resolved == Some(pat), summary_ok]), "atlas_sdlc_match");
+    }
+    builtins.len()
+}
+
+fn verify_cost_summary_identities(
+    policy: &RoutingPolicy,
+    actions: &[WorkflowAction],
+    expected_native: u16,
+    expected_llm: u16,
+    expected_budget: u64,
+    failure: &mut Option<&'static str>,
+) {
+    let from_wf = sequence::<WorkflowAction>(actions.to_vec())
+        .ok()
+        .and_then(|wf| policy.summarize_workflow(&wf).ok());
+    let from_slice = WorkflowCostSummary::summarize_actions(policy, actions);
+    let folded =
+        actions.iter().try_fold(WorkflowCostSummary::zero(), |acc, a| acc.record_action(policy, a));
+    let split = actions.len() / 2;
+    let left = WorkflowCostSummary::summarize_actions(policy, &actions[..split]);
+    let right = WorkflowCostSummary::summarize_actions(policy, &actions[split..]);
+    let merged_lr = left.zip(right).and_then(|(l, r)| l.merge(r));
+    let merged_rl = right.zip(left).and_then(|(r, l)| r.merge(l));
+
+    let ok = from_wf.is_some_and(|summary| {
+        all_true(&[
+            from_slice == Some(summary),
+            folded == Some(summary),
+            merged_lr == Some(summary),
+            merged_rl == Some(summary),
+            *summary.native_transitions() == expected_native,
+            *summary.llm_transitions() == expected_llm,
+            *summary.total_transitions() == expected_native + expected_llm,
+            *summary.max_llm_token_budget() == expected_budget,
+            (*summary.max_llm_token_budget() == 0) == (*summary.llm_transitions() == 0),
+        ])
+    });
+    record_check(failure, ok, "atlas_cost_summary_identities");
+}
+
+fn verify_atlas_routing_and_sdlc(
+    rng: &mut SimRng,
+    failure: &mut Option<&'static str>,
+) -> Option<(usize, usize)> {
+    let routes: Vec<ModelRoute> = (0..5).filter_map(|i| sample_model_route(rng, i)).collect();
+    routes.try_into().ok().map(|[r0, r1, r2, r3, r4]: [ModelRoute; 5]| {
+        let policy = RoutingPolicy::new(r0.clone(), r1.clone(), r2.clone(), r3.clone(), r4.clone());
+        record_check(
+            failure,
+            all_true(&[
+                policy.route_for(CapabilityClass::Plan) == &r0,
+                policy.route_for(CapabilityClass::Implement) == &r1,
+                policy.route_for(CapabilityClass::Review) == &r2,
+                policy.route_for(CapabilityClass::Fixup) == &r3,
+                policy.route_for(CapabilityClass::Summarize) == &r4,
+            ]),
+            "atlas_route_for",
+        );
+
+        let ops = NativeOperation::members();
+        let caps = CapabilityClass::members();
+        let mut actions = Vec::new();
+        let mut expected_native = 0u16;
+        let mut expected_llm = 0u16;
+        let mut expected_budget = 0u64;
+        let action_count = 3 + rng.next_usize_below(4);
+        for idx in 0..action_count {
+            let _ = StepLabel::try_new(format!("step-{idx}")).map(|label| {
+                let action = if rng.chance_percent(50) {
+                    let op = ops[rng.next_usize_below(ops.len())];
+                    expected_native += 1;
+                    let act = WorkflowAction::native(label, op);
+                    let plan = policy.resolve_action(&act);
+                    record_check(
+                        failure,
+                        all_true(&[
+                            plan == ActionExecutionPlan::Native { operation: op },
+                            plan.token_cost_bound() == 0,
+                        ]),
+                        "atlas_resolve_native",
+                    );
+                    act
+                } else {
+                    let cap = caps[rng.next_usize_below(caps.len())];
+                    expected_llm += 1;
+                    let expected_route = policy.route_for(cap);
+                    let cost = expected_route.token_budget().as_inner().get();
+                    expected_budget += u64::from(cost);
+                    let act = WorkflowAction::llm(label, cap);
+                    let plan = policy.resolve_action(&act);
+                    record_check(
+                        failure,
+                        all_true(&[
+                            plan == ActionExecutionPlan::Llm {
+                                capability: cap,
+                                route: expected_route.clone(),
+                            },
+                            plan.token_cost_bound() == cost,
+                        ]),
+                        "atlas_resolve_llm",
+                    );
+                    act
+                };
+                actions.push(action);
+            });
+        }
+
+        verify_cost_summary_identities(
+            &policy,
+            &actions,
+            expected_native,
+            expected_llm,
+            expected_budget,
+            failure,
+        );
+        let sdlc_count = verify_builtin_sdlc_catalog(&policy, failure);
+        (actions.len(), sdlc_count)
+    })
 }
 
 /// Run the Atlas combinator, multi-version catalog, `RoutingPolicy`,
 /// `WorkflowCostSummary`, and built-in SDLC pattern conformance track.
 ///
-fn verify_builtin_sdlc_catalog(policy: &RoutingPolicy) -> Result<usize, SimError> {
-    let mut sdlc_catalog = InMemoryPatternCatalog::new();
-    register_builtin_sdlc_patterns(&mut sdlc_catalog)
-        .ok()
-        .ok_or(state_err("atlas_sdlc_register"))?;
-    let builtins = builtin_sdlc_patterns();
-    for pat in &builtins {
-        let resolved =
-            sdlc_catalog.get(pat.id(), pat.version()).ok_or(state_err("atlas_sdlc_resolve"))?;
-        ensure_oracle(resolved == pat, "atlas_sdlc_match")?;
-        let summary = policy
-            .summarize_workflow(pat.workflow())
-            .ok()
-            .ok_or(state_err("atlas_sdlc_summary"))?;
-        ensure_oracle(*summary.total_transitions() > 0, "atlas_sdlc_nonempty")?;
-    }
-    Ok(builtins.len())
-}
-
-fn verify_atlas_routing_and_sdlc(rng: &mut SimRng) -> Result<(usize, usize), SimError> {
-    let r_plan = sample_model_route(rng, 0)?;
-    let r_impl = sample_model_route(rng, 1)?;
-    let r_review = sample_model_route(rng, 2)?;
-    let r_fixup = sample_model_route(rng, 3)?;
-    let r_sum = sample_model_route(rng, 4)?;
-    let policy = RoutingPolicy::new(
-        r_plan.clone(),
-        r_impl.clone(),
-        r_review.clone(),
-        r_fixup.clone(),
-        r_sum.clone(),
-    );
-    ensure_oracle(
-        all_true(&[
-            policy.route_for(CapabilityClass::Plan) == &r_plan,
-            policy.route_for(CapabilityClass::Implement) == &r_impl,
-            policy.route_for(CapabilityClass::Review) == &r_review,
-            policy.route_for(CapabilityClass::Fixup) == &r_fixup,
-            policy.route_for(CapabilityClass::Summarize) == &r_sum,
-        ]),
-        "atlas_route_for",
-    )?;
-
-    let ops = NativeOperation::members();
-    let caps = CapabilityClass::members();
-    let mut actions = Vec::new();
-    let mut expected_native = 0u16;
-    let mut expected_llm = 0u16;
-    let mut expected_budget = 0u64;
-    let action_count = 3 + rng.next_usize_below(4);
-    for idx in 0..action_count {
-        let label =
-            StepLabel::try_new(format!("step-{idx}")).ok().ok_or(state_err("atlas_step_label"))?;
-        let action = if rng.chance_percent(50) {
-            let op = ops[rng.next_usize_below(ops.len())];
-            expected_native += 1;
-            let act = WorkflowAction::native(label, op);
-            ensure_oracle(
-                matches!(
-                    policy.resolve_action(&act),
-                    ActionExecutionPlan::Native { operation } if operation == op
-                ) && policy.resolve_action(&act).token_cost_bound() == 0,
-                "atlas_resolve_native",
-            )?;
-            act
-        } else {
-            let cap = caps[rng.next_usize_below(caps.len())];
-            expected_llm += 1;
-            let expected_route = policy.route_for(cap);
-            let cost = expected_route.token_budget().as_inner().get();
-            expected_budget += u64::from(cost);
-            let act = WorkflowAction::llm(label, cap);
-            let plan = policy.resolve_action(&act);
-            ensure_oracle(
-                matches!(
-                    &plan,
-                    ActionExecutionPlan::Llm { capability, route }
-                        if *capability == cap && route == expected_route
-                ) && plan.token_cost_bound() == cost,
-                "atlas_resolve_llm",
-            )?;
-            act
-        };
-        actions.push(action);
-    }
-
-    let wf =
-        sequence::<WorkflowAction>(actions.clone()).ok().ok_or(state_err("atlas_action_wf"))?;
-    let from_wf = policy.summarize_workflow(&wf).ok().ok_or(state_err("atlas_sum_wf"))?;
-    let from_slice = WorkflowCostSummary::summarize_actions(&policy, &actions)
-        .ok_or(state_err("atlas_sum_slice"))?;
-    let mut folded = WorkflowCostSummary::zero();
-    for action in &actions {
-        folded = folded.record_action(&policy, action).ok_or(state_err("atlas_fold"))?;
-    }
-    let split = actions.len() / 2;
-    let left = WorkflowCostSummary::summarize_actions(&policy, &actions[..split])
-        .ok_or(state_err("atlas_left"))?;
-    let right = WorkflowCostSummary::summarize_actions(&policy, &actions[split..])
-        .ok_or(state_err("atlas_right"))?;
-    let merged_lr = left.merge(right).ok_or(state_err("atlas_merge_lr"))?;
-    let merged_rl = right.merge(left).ok_or(state_err("atlas_merge_rl"))?;
-
-    ensure_oracle(
-        all_true(&[
-            from_wf == from_slice,
-            from_wf == folded,
-            from_wf == merged_lr,
-            merged_lr == merged_rl,
-            *from_wf.native_transitions() == expected_native,
-            *from_wf.llm_transitions() == expected_llm,
-            *from_wf.total_transitions() == expected_native + expected_llm,
-            *from_wf.max_llm_token_budget() == expected_budget,
-            (*from_wf.max_llm_token_budget() == 0) == (*from_wf.llm_transitions() == 0),
-        ]),
-        "atlas_cost_summary_identities",
-    )?;
-
-    let sdlc_count = verify_builtin_sdlc_catalog(&policy)?;
-    Ok((actions.len(), sdlc_count))
-}
-
 /// # Errors
 ///
 /// Returns [`SimError`] if any combinator, catalog, routing, cost-summary, or
 /// SDLC pattern invariant diverges.
 pub fn run_atlas_combinator_and_routing_track(seed: u64) -> Result<AtlasRoutingReport, SimError> {
     let mut rng = SimRng::from_u64(seed ^ 0x510e_527f_9b05_688c);
+    let mut failure = None;
     let (combinator_rejections, catalog_checks_verified) =
-        verify_atlas_combinators_and_catalog(&mut rng)?;
-    let (actions_verified, sdlc_patterns_verified) = verify_atlas_routing_and_sdlc(&mut rng)?;
+        verify_atlas_combinators_and_catalog(&mut rng, &mut failure);
+    let (actions_verified, sdlc_patterns_verified) =
+        verify_atlas_routing_and_sdlc(&mut rng, &mut failure).unwrap_or((0, 0));
 
-    Ok(AtlasRoutingReport {
+    finish_oracle(failure).map(|()| AtlasRoutingReport {
         seed: SimSeed(seed),
         combinator_rejections,
         catalog_checks_verified,

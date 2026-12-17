@@ -67,7 +67,27 @@ mod simulation_seed_triple {
             let zero = SimulationSeedTriple::new(0, 0, 0);
             for &dim in SeedDimension::members() {
                 assert_eq!(zero.shrink_step(dim), None);
+                assert_eq!(dim.to_string(), dim.as_str());
+                assert_eq!(dim.as_str().parse::<SeedDimension>(), Ok(dim));
+                let dim_json = serde_json::to_string(&dim);
+                assert!(dim_json.is_ok());
+                if let Ok(raw) = dim_json {
+                    assert_eq!(serde_json::from_str::<SeedDimension>(&raw).ok(), Some(dim));
+                }
             }
+            assert!("invalid".parse::<SeedDimension>().is_err());
+            assert!(serde_json::from_str::<SeedDimension>("\"bogus\"").is_err());
+            assert!(serde_json::from_str::<SeedDimension>("123").is_err());
+            let sample = SimulationSeedTriple::new(11, 22, 33);
+            assert_eq!(sample.into_parts(), (11, 22, 33));
+            let triple_json = serde_json::to_string(&sample);
+            assert!(triple_json.is_ok());
+            if let Ok(raw) = triple_json {
+                assert_eq!(serde_json::from_str::<SimulationSeedTriple>(&raw).ok(), Some(sample));
+            }
+            assert!(serde_json::from_str::<SimulationSeedTriple>("{}").is_err());
+            assert!(serde_json::from_str::<SimulationSeedTriple>("[11,22,33]").is_err());
+            assert!(serde_json::from_str::<SimulationSeedTriple>("123").is_err());
             let triple = SimulationSeedTriple::new(10, 1, 7);
             assert_eq!(
                 triple.shrink_step(SeedDimension::Workflow),
