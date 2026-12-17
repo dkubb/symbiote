@@ -210,7 +210,7 @@ mod parse_cli_args {
 
         #[test]
         fn parses_run_plan_default_and_custom_max_blocked_polls(
-            override_polls in prop::option::of(1usize..=crate::cli::MAX_BLOCKED_POLLS),
+            override_polls in prop::option::of(1u32..=crate::cli::MAX_BLOCKED_POLLS),
         ) {
             let mut args = vec!["run-plan".to_owned(), "plan.yaml".to_owned()];
             if let Some(polls) = override_polls {
@@ -222,7 +222,7 @@ mod parse_cli_args {
             let matched = matches!(
                 parsed,
                 Ok(CliCommand::RunPlan(opts))
-                    if opts.max_blocked_polls.as_usize() == expected
+                    if opts.max_blocked_polls.as_u32() == expected
             );
             prop_assert!(matched);
         }

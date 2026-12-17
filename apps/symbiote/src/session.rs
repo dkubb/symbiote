@@ -2,7 +2,6 @@
 //! configuration, and injectable `WorkerPort` execution into `Coordinator`.
 
 use core::fmt;
-use core::num::NonZeroUsize;
 
 use symbiote_adapter_cli::{CliExecutionMode, CliProviderConfig, CliProviderKind};
 use symbiote_adapter_llm::{BearerToken, EndpointUrl, ModelName, OpenResponsesConfig};
@@ -63,11 +62,24 @@ pub const DEFAULT_SESSION_CAPACITY: Capacity = Capacity::const_new::<4>();
 /// Bounded count of observable session `Event`s or `Splice`s (`0..=1_000_000`).
 #[verin::domain(0..=1_000_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EventCount(usize);
+pub struct EventCount(u32);
+
+const _: () = assert!(core::mem::size_of::<EventCount>() == core::mem::size_of::<u32>());
 
 verin::verus! {
     impl EventCount {
-        /// Return the underlying bounded event count (`0..=1_000_000`).
+        /// Return the underlying bounded event count as `u32` (`0..=1_000_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                out <= 1_000_000,
+        {
+            *self.as_inner()
+        }
+
+        /// Return the underlying bounded event count widened to `usize` (`0..=1_000_000`).
         #[inline]
         #[must_use]
         pub const fn as_usize(self) -> (out: usize)
@@ -75,13 +87,31 @@ verin::verus! {
                 out == self@,
                 out <= 1_000_000,
         {
-            *self.as_inner()
+            self.as_u32() as usize
+        }
+
+        /// Validate `raw` (`0..=1_000_000`) and construct an [`EventCount`].
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Verus proves raw <= u32::MAX before narrowing to u32"
+        )]
+        pub fn try_from_usize(raw: usize) -> (out: Option<Self>)
+            ensures
+                (raw <= 1_000_000) <==> out is Some,
+                out matches Some(count) ==> count@ == raw,
+        {
+            if raw > u32::MAX as usize {
+                return None;
+            }
+            Self::try_new(raw as u32).ok()
         }
     }
 
     /// Maximum number of [`ScopeRollup`] entries retained in a [`ScopeRollupList`]
     /// (`10_001`: root scope plus at most one `EnterComposite` per tick up to `MaxTicks`).
-    pub const MAX_SCOPE_ROLLUPS: usize = MAX_SESSION_TICKS + 1;
+    pub const MAX_SCOPE_ROLLUPS: usize = MAX_SESSION_TICKS as usize + 1;
 
     /// Error returned when a [`ScopeRollupList`] exceeds [`MAX_SCOPE_ROLLUPS`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -840,20 +870,20 @@ pub(crate) fn checked_context(items: Vec<String>) -> Result<Context<String>, App
 }
 
 fn checked_tick_count(tick: usize) -> Result<MaxTicks, AppError> {
-    let nz = NonZeroUsize::new(tick).ok_or_else(|| AppError::InvalidConfig {
+    MaxTicks::try_from_usize(tick).ok_or_else(|| AppError::InvalidConfig {
         field: "ticks",
-        detail: "tick count must be at least 1".to_owned(),
-    })?;
-    MaxTicks::try_new(nz)
-        .map_err(|err| AppError::InvalidConfig { field: "ticks", detail: err.to_string() })
+        detail: format!("tick count `{tick}` must be in 1..={MAX_SESSION_TICKS}"),
+    })
 }
 
 pub(crate) fn checked_event_count(
     field: &'static str,
     count: usize,
 ) -> Result<EventCount, AppError> {
-    EventCount::try_new(count)
-        .map_err(|err| AppError::InvalidConfig { field, detail: err.to_string() })
+    EventCount::try_from_usize(count).ok_or_else(|| AppError::InvalidConfig {
+        field,
+        detail: format!("event count `{count}` exceeds maximum 1_000_000"),
+    })
 }
 
 pub(crate) fn checked_scope_rollup(rollup: Vec<ScopeRollup>) -> Result<ScopeRollupList, AppError> {

@@ -1130,10 +1130,8 @@ mod execute_session_with_worker {
             // One or more empty polls between Started and Succeeded complete cleanly.
             for empty_polls in [0usize, 1, 3] {
                 let expected_ticks = 9 + 2 * empty_polls;
-                let exact_budget = core::num::NonZeroUsize::new(expected_ticks)
-                    .and_then(|nz| MaxTicks::try_new(nz).ok());
-                let tight_budget = core::num::NonZeroUsize::new(expected_ticks - 1)
-                    .and_then(|nz| MaxTicks::try_new(nz).ok());
+                let exact_budget = MaxTicks::try_from_usize(expected_ticks);
+                let tight_budget = MaxTicks::try_from_usize(expected_ticks - 1);
                 assert!(exact_budget.is_some());
                 assert!(tight_budget.is_some());
 
@@ -1415,7 +1413,11 @@ mod execute_session_with_worker {
             Err(AppError::InvalidConfig { field: "ticks", .. })
         ));
         assert!(matches!(
-            checked_tick_count(crate::cli::MAX_SESSION_TICKS + 1),
+            checked_tick_count(usize::from(crate::cli::MAX_SESSION_TICKS) + 1),
+            Err(AppError::InvalidConfig { field: "ticks", .. })
+        ));
+        assert!(matches!(
+            checked_tick_count(usize::MAX),
             Err(AppError::InvalidConfig { field: "ticks", .. })
         ));
 
@@ -1426,6 +1428,10 @@ mod execute_session_with_worker {
         );
         assert!(matches!(
             checked_event_count("rejected_events", 1_000_001),
+            Err(AppError::InvalidConfig { field: "rejected_events", .. })
+        ));
+        assert!(matches!(
+            checked_event_count("rejected_events", usize::MAX),
             Err(AppError::InvalidConfig { field: "rejected_events", .. })
         ));
 

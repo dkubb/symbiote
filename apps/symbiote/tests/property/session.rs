@@ -64,14 +64,14 @@ mod app_error {
                     CliExitCode::Failure
                 };
                 if is_tick {
-                    if let Some(Ok(limit)) =
-                        core::num::NonZeroUsize::new(ticks).map(MaxTicks::try_new)
-                    {
+                    if let Some(limit) = MaxTicks::try_from_usize(ticks) {
                         let err = AppError::TickBudgetExceeded { limit, resumability };
                         prop_assert_eq!(err.cli_exit_code(), expected);
                         prop_assert!(!err.cli_exit_code().is_success());
                     }
-                } else if let Some(Ok(limit)) = core::num::NonZeroUsize::new(polls)
+                } else if let Some(Ok(limit)) = u32::try_from(polls)
+                    .ok()
+                    .and_then(core::num::NonZeroU32::new)
                     .map(crate::cli::MaxBlockedPolls::try_new)
                 {
                     let err = AppError::BlockedPollBudgetExceeded { limit, resumability };
@@ -116,8 +116,8 @@ mod event_count {
     proptest! {
         #[test]
         fn as_usize_matches_validated_count(raw in 0usize..=1_000_000) {
-            let count = EventCount::try_new(raw);
-            prop_assert_eq!(count.map(EventCount::as_usize), Ok(raw));
+            let count = EventCount::try_from_usize(raw);
+            prop_assert_eq!(count.map(EventCount::as_usize), Some(raw));
         }
     }
 }
@@ -311,9 +311,7 @@ mod execute_session_with_worker {
         ) {
             if let Ok(goal) = GoalText::try_new(goal_raw.clone()) {
                 let expected_ticks = 9 + 2 * empty_polls;
-                if let Some(Ok(exact_budget)) =
-                    core::num::NonZeroUsize::new(expected_ticks).map(MaxTicks::try_new)
-                {
+                if let Some(exact_budget) = MaxTicks::try_from_usize(expected_ticks) {
                     let res = execute_session_with_worker(
                         ProviderChoice::Codex,
                         &goal,
@@ -335,9 +333,7 @@ mod execute_session_with_worker {
                     }
                 }
 
-                if let Some(Ok(short_budget)) =
-                    core::num::NonZeroUsize::new(expected_ticks - 1).map(MaxTicks::try_new)
-                {
+                if let Some(short_budget) = MaxTicks::try_from_usize(expected_ticks - 1) {
                     let exceeded = execute_session_with_worker(
                         ProviderChoice::Codex,
                         &goal,

@@ -6,7 +6,7 @@
 
 use core::error::Error as _;
 use core::fmt;
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU16, NonZeroU32};
 use core::str::FromStr as _;
 use std::ffi::{OsStr, OsString};
 
@@ -28,13 +28,13 @@ verin::verus! {
     pub const DEFAULT_SEED: u64 = 1;
 
     /// Default seed count for the `dst` chaos sweep (`25`).
-    pub const DEFAULT_DST_SEEDS: u64 = 25;
+    pub const DEFAULT_DST_SEEDS: u32 = 25;
 
     /// Default maximum `Coordinator::tick` budget for `run` (`128`).
-    pub const DEFAULT_MAX_TICKS: usize = 128;
+    pub const DEFAULT_MAX_TICKS: u16 = 128;
 
     /// Maximum permitted `Coordinator::tick` budget for a live `Session` (`10_000`).
-    pub const MAX_SESSION_TICKS: usize = 10_000;
+    pub const MAX_SESSION_TICKS: u16 = 10_000;
 
     /// Default concurrent `Job` admission capacity for `run-plan` (`2`).
     pub const DEFAULT_PLAN_CAPACITY: u16 = 2;
@@ -43,17 +43,17 @@ verin::verus! {
     pub const MAX_PLAN_CAPACITY: u16 = 64;
 
     /// Default maximum kernel-transition tick budget for `run-plan` (`4_096`).
-    pub const DEFAULT_PLAN_MAX_TICKS: usize = 4_096;
+    pub const DEFAULT_PLAN_MAX_TICKS: u16 = 4_096;
 
     /// Default poll interval in milliseconds between `TickKind::Blocked` ticks (`50`).
-    pub const DEFAULT_POLL_INTERVAL_MS: u64 = 50;
+    pub const DEFAULT_POLL_INTERVAL_MS: u16 = 50;
 
     /// Default consecutive `TickKind::Blocked` poll budget for `run-plan`
     /// (`72_000`: 60 minutes at [`DEFAULT_POLL_INTERVAL_MS`] = `50` ms).
-    pub const DEFAULT_MAX_BLOCKED_POLLS: usize = 72_000;
+    pub const DEFAULT_MAX_BLOCKED_POLLS: u32 = 72_000;
 
     /// Maximum permitted consecutive `TickKind::Blocked` poll budget (`172_800`).
-    pub const MAX_BLOCKED_POLLS: usize = 172_800;
+    pub const MAX_BLOCKED_POLLS: u32 = 172_800;
 
     /// Formal proof that every CLI default constant lies strictly within its
     /// corresponding `verin` domain bound and that worst-case total blocked
@@ -265,25 +265,29 @@ pub enum ExecutionMode {
 
 /// Bounded sleep duration in milliseconds between `TickKind::Blocked` polls (`1..=60_000`).
 ///
-/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
 /// `Option<PollIntervalMs>` carries zero size overhead.
 #[verin::domain(1..=60_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PollIntervalMs(NonZeroU64);
+pub struct PollIntervalMs(NonZeroU16);
 
-const _: () =
-    assert!(core::mem::size_of::<Option<PollIntervalMs>>() == core::mem::size_of::<u64>());
+const _: () = assert!(
+    core::mem::size_of::<Option<PollIntervalMs>>() == core::mem::size_of::<PollIntervalMs>()
+);
+const _: () = assert!(core::mem::size_of::<PollIntervalMs>() == core::mem::size_of::<u16>());
 
 /// Bounded consecutive `TickKind::Blocked` poll budget before timing out (`1..=172_800`).
 ///
-/// Backed by [`NonZeroUsize`] so `0` is unrepresentable in layout and
+/// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout and
 /// `Option<MaxBlockedPolls>` carries zero size overhead.
 #[verin::domain(1..=172_800)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MaxBlockedPolls(NonZeroUsize);
+pub struct MaxBlockedPolls(NonZeroU32);
 
-const _: () =
-    assert!(core::mem::size_of::<Option<MaxBlockedPolls>>() == core::mem::size_of::<usize>());
+const _: () = assert!(
+    core::mem::size_of::<Option<MaxBlockedPolls>>() == core::mem::size_of::<MaxBlockedPolls>()
+);
+const _: () = assert!(core::mem::size_of::<MaxBlockedPolls>() == core::mem::size_of::<u32>());
 
 /// Bounded rendered CLI help or version banner text (`1..=16_384` UTF-8 bytes).
 #[verin::domain(bytes(1..=16_384))]
@@ -306,27 +310,41 @@ pub enum ReconcileTarget {
 
 /// Bounded count of consecutive seeds executed by `dst` (`1..=100_000`).
 ///
-/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout and
 /// `Option<SeedCount>` carries zero size overhead.
 #[verin::domain(1..=100_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SeedCount(NonZeroU64);
+pub struct SeedCount(NonZeroU32);
 
-const _: () = assert!(core::mem::size_of::<Option<SeedCount>>() == core::mem::size_of::<u64>());
+const _: () =
+    assert!(core::mem::size_of::<Option<SeedCount>>() == core::mem::size_of::<SeedCount>());
+const _: () = assert!(core::mem::size_of::<SeedCount>() == core::mem::size_of::<u32>());
 
 /// Bounded maximum `Coordinator::tick` limit for a live `Session` (`1..=10_000`).
 ///
-/// Backed by [`NonZeroUsize`] so `0` is unrepresentable in layout and
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
 /// `Option<MaxTicks>` carries zero size overhead.
 #[verin::domain(1..=10_000)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MaxTicks(NonZeroUsize);
+pub struct MaxTicks(NonZeroU16);
 
-const _: () = assert!(core::mem::size_of::<Option<MaxTicks>>() == core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Option<MaxTicks>>() == core::mem::size_of::<MaxTicks>());
+const _: () = assert!(core::mem::size_of::<MaxTicks>() == core::mem::size_of::<u16>());
 
 verin::verus! {
     impl PollIntervalMs {
-        /// Return the underlying poll interval in milliseconds (`1..=60_000`).
+        /// Return the underlying poll interval in milliseconds as `u16` (`1..=60_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= 60_000,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying poll interval in milliseconds widened to `u64` (`1..=60_000`).
         #[inline]
         #[must_use]
         pub const fn as_u64(self) -> (out: u64)
@@ -334,12 +352,23 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 60_000,
         {
-            self.as_inner().get()
+            self.as_u16() as u64
         }
     }
 
     impl MaxBlockedPolls {
-        /// Return the underlying consecutive blocked-poll limit (`1..=172_800`).
+        /// Return the underlying consecutive blocked-poll limit as `u32` (`1..=172_800`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_BLOCKED_POLLS,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying consecutive blocked-poll limit widened to `usize` (`1..=172_800`).
         #[inline]
         #[must_use]
         pub const fn as_usize(self) -> (out: usize)
@@ -347,12 +376,23 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= MAX_BLOCKED_POLLS,
         {
-            self.as_inner().get()
+            self.as_u32() as usize
         }
     }
 
     impl SeedCount {
-        /// Return the underlying DST seed count (`1..=100_000`).
+        /// Return the underlying DST seed count as `u32` (`1..=100_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                1 <= out && out <= 100_000,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying DST seed count widened to `u64` (`1..=100_000`).
         #[inline]
         #[must_use]
         pub const fn as_u64(self) -> (out: u64)
@@ -360,12 +400,23 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 100_000,
         {
-            self.as_inner().get()
+            self.as_u32() as u64
         }
     }
 
     impl MaxTicks {
-        /// Return the underlying positive tick limit (`1..=10_000`).
+        /// Return the underlying positive tick limit as `u16` (`1..=10_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_SESSION_TICKS,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying positive tick limit widened to `usize` (`1..=10_000`).
         #[inline]
         #[must_use]
         pub const fn as_usize(self) -> (out: usize)
@@ -373,7 +424,26 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= MAX_SESSION_TICKS,
         {
-            self.as_inner().get()
+            self.as_u16() as usize
+        }
+
+        /// Validate `raw` (`1..=10_000`) and construct a [`MaxTicks`].
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Verus proves raw <= u16::MAX before narrowing to u16"
+        )]
+        pub fn try_from_usize(raw: usize) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= MAX_SESSION_TICKS) <==> out is Some,
+                out matches Some(ticks) ==> ticks@ == raw,
+        {
+            if raw > u16::MAX as usize {
+                return None;
+            }
+            let nz = NonZeroU16::new(raw as u16)?;
+            Self::try_new(nz).ok()
         }
     }
 }

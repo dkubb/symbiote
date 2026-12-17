@@ -125,7 +125,7 @@ mod reconcile_session_jobs {
                 summary.reconciled_jobs.iter().map(|entry| entry.original_job).collect();
             prop_assert_eq!(actual_ids, expected_ids);
             prop_assert_eq!(summary.reconciled_jobs.len(), expected_count);
-            prop_assert_eq!(summary.remaining_in_doubt.into_inner(), expected_remaining);
+            prop_assert_eq!(summary.remaining_in_doubt.as_usize(), expected_remaining);
             prop_assert_eq!(summary.disposition, expected_disposition);
             for entry in summary.reconciled_jobs.as_slice() {
                 if entry.original_job == j2 && cancel_j2 {

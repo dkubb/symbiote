@@ -147,17 +147,17 @@ mod format_session_summary {
         ) {
             let provider = ProviderChoice::members()[provider_idx];
             if let (
-                Some(Ok(ticks_dom)),
-                Ok(accepted_dom),
-                Ok(rejected_dom),
-                Ok(splices_dom),
+                Some(ticks_dom),
+                Some(accepted_dom),
+                Some(rejected_dom),
+                Some(splices_dom),
                 Ok(final_context),
                 Ok(scope_rollup),
             ) = (
-                core::num::NonZeroUsize::new(ticks).map(MaxTicks::try_new),
-                EventCount::try_new(accepted),
-                EventCount::try_new(rejected),
-                EventCount::try_new(splices),
+                MaxTicks::try_from_usize(ticks),
+                EventCount::try_from_usize(accepted),
+                EventCount::try_from_usize(rejected),
+                EventCount::try_from_usize(splices),
                 Context::try_new(items.clone()),
                 ScopeRollupList::try_new(vec![ScopeRollup {
                     scope_id: ROOT_SCOPE_ID,
@@ -269,10 +269,10 @@ mod format_plan_run_summary {
             blocked_polls in 0u64..200,
             accepted in 1usize..200,
         ) {
-            if let (Ok(plan_path), Ok(ticks_dom), Ok(accepted_dom), Ok(final_context)) = (
+            if let (Ok(plan_path), Some(ticks_dom), Some(accepted_dom), Ok(final_context)) = (
                 PlanPath::from_str("plan.yaml"),
-                EventCount::try_new(ticks),
-                EventCount::try_new(accepted),
+                EventCount::try_from_usize(ticks),
+                EventCount::try_from_usize(accepted),
                 Context::try_new(vec!["done".to_owned()]),
             ) {
                 let summary = PlanRunSummary {
@@ -322,10 +322,10 @@ mod format_session_status {
         ) {
             let disposition = StatusDisposition::members()[disp_idx];
             let phase = JobPhase::members()[phase_idx];
-            if let (Ok(state_dir), Ok(accepted_dom), Ok(rejected_dom), Ok(jobs)) = (
+            if let (Ok(state_dir), Some(accepted_dom), Some(rejected_dom), Ok(jobs)) = (
                 StateDirPath::from_str(".symbiote/prop"),
-                EventCount::try_new(accepted),
-                EventCount::try_new(rejected),
+                EventCount::try_from_usize(accepted),
+                EventCount::try_from_usize(rejected),
                 JobStatusList::try_new(vec![JobStatusSummary {
                     job_id: JobId::const_new::<1>(),
                     scope: ROOT_SCOPE_ID,
@@ -378,10 +378,10 @@ mod format_reconcile_summary {
             remaining in 0usize..16,
             is_cancelled in any::<bool>(),
         ) {
-            if let (Ok(state_dir), Ok(evidence), Ok(remaining_dom), Ok(ev_id)) = (
+            if let (Ok(state_dir), Ok(evidence), Some(remaining_dom), Ok(ev_id)) = (
                 StateDirPath::from_str(".symbiote/rec"),
                 ReconcileEvidence::from_str("operator confirmed worker exit"),
-                EventCount::try_new(remaining),
+                EventCount::try_from_usize(remaining),
                 EventId::try_new(1, 5),
             ) {
                 let resolution = if is_cancelled {
@@ -457,9 +457,9 @@ mod format_plan_execution_output {
                     );
                     prop_assert_eq!(actual, expected);
                 }
-            } else if let (Ok(plan_path), Ok(ticks_dom), Ok(final_context)) = (
+            } else if let (Ok(plan_path), Some(ticks_dom), Ok(final_context)) = (
                 PlanPath::from_str("plan.yaml"),
-                EventCount::try_new(ticks),
+                EventCount::try_from_usize(ticks),
                 Context::try_new(vec!["done".to_owned()]),
             ) {
                 let summary = PlanRunSummary {

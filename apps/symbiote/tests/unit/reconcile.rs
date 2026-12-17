@@ -455,7 +455,7 @@ mod reconcile_session_jobs {
             let state_dir = tmp.state_dir()?;
             seed_two_in_doubt_jobs(&state_dir)?;
             let j2 = JobId::const_new::<2>();
-            let current_len = inspect_session_status(&state_dir).ok()?.accepted_events.into_inner();
+            let current_len = inspect_session_status(&state_dir).ok()?.accepted_events.as_usize();
             let ev = ReconcileEvidence::from_str("verified worker exited").ok()?;
             let before = snapshot_dir(&tmp.path)?;
 
@@ -550,7 +550,7 @@ mod reconcile_session_jobs {
             drop(coord);
 
             let ev = ReconcileEvidence::from_str("verified cancelled worker exited").ok()?;
-            let current_len = inspect_session_status(&state_dir).ok()?.accepted_events.into_inner();
+            let current_len = inspect_session_status(&state_dir).ok()?.accepted_events.as_usize();
             let before = snapshot_dir(&tmp.path)?;
 
             // Total needed for --all: j2 needs 1 (JobCancelled), j3 needs 2 (JobInDoubt + JobCancelled) = 3.

@@ -536,9 +536,9 @@ mod execute_plan_with_spawner_and_clock {
                             "expected DryRun output, got {out:?}"
                         )));
                     };
-                    prop_assert_eq!(dry.task_count.into_inner(), count);
+                    prop_assert_eq!(dry.task_count.as_usize(), count);
                     let expected_synthetic = usize::from(count > 1) * 2;
-                    prop_assert_eq!(dry.transition_count.into_inner(), count + expected_synthetic);
+                    prop_assert_eq!(dry.transition_count.as_usize(), count + expected_synthetic);
                     prop_assert_eq!(dry.has_plan_fork.is_present(), count > 1);
                     prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
                 }
