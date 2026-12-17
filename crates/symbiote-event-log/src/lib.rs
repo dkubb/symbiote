@@ -10,6 +10,7 @@ mod log;
 mod proofs;
 
 use core::fmt;
+use core::num::{NonZeroU16, NonZeroU64};
 
 pub use crate::log::{
     Accepted, DEFAULT_MAX_EVENTS, DEFAULT_MAX_REJECTED, EventLog, EventLogIdSnapshot,
@@ -18,16 +19,25 @@ pub use crate::log::{
 /// Unique identifier for one event producer in `1..=65535`.
 ///
 /// Zero is invalid. Two distinct producers do not share a causal order.
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<ProducerId>` carries zero size overhead.
 #[verin::domain(1..=65535)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProducerId(u16);
+pub struct ProducerId(NonZeroU16);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<ProducerId>>() == core::mem::size_of::<ProducerId>());
 
 /// Per-producer sequence number in `1..=9223372036854775807` (`1..=i64::MAX`).
 ///
 /// Zero is invalid. Values above `i64::MAX` are invalid.
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<LocalSeq>` carries zero size overhead.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LocalSeq(u64);
+pub struct LocalSeq(NonZeroU64);
+
+const _: () = assert!(core::mem::size_of::<Option<LocalSeq>>() == core::mem::size_of::<LocalSeq>());
 
 /// Unique `(ProducerId, LocalSeq)` event identifier.
 ///
@@ -56,7 +66,9 @@ impl fmt::Display for EventId {
 /// equal to `1 + max(depth(cause))` over its direct causes.
 #[verin::domain(0..=65535)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CausalDepth(u32);
+pub struct CausalDepth(u16);
+
+const _: () = assert!(core::mem::size_of::<CausalDepth>() == core::mem::size_of::<u16>());
 
 impl CausalDepth {
     /// Depth of a root event with zero causes.
@@ -236,7 +248,19 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 65_535,
         {
-            *self.as_inner()
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=65535`) and construct a [`ProducerId`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u16(raw: u16) -> (out: Option<Self>)
+            ensures
+                (raw >= 1) <==> out is Some,
+                out matches Some(id) ==> id@ == raw,
+        {
+            let nz = NonZeroU16::new(raw)?;
+            Self::try_new(nz).ok()
         }
     }
 
@@ -249,7 +273,19 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 9_223_372_036_854_775_807,
         {
-            *self.as_inner()
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=9223372036854775807`) and construct a [`LocalSeq`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                out matches Some(seq) ==> seq@ == raw,
+        {
+            let nz = NonZeroU64::new(raw)?;
+            Self::try_new(nz).ok()
         }
 
         /// Return the next sequence number, or `None` at `i64::MAX`.
@@ -262,7 +298,7 @@ verin::verus! {
         {
             let raw = self.as_u64();
             if raw < 9_223_372_036_854_775_807 {
-                Self::try_new(raw + 1).ok()
+                Self::try_from_u64(raw + 1)
             } else {
                 None
             }
@@ -295,7 +331,17 @@ verin::verus! {
     }
 
     impl CausalDepth {
-        /// Return the underlying raw `u32` value in `0..=65535`.
+        /// Return the underlying raw `u16` value in `0..=65535`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+        {
+            *self.as_inner()
+        }
+
+        /// Return the underlying value widened to `u32` (`0..=65535`).
         #[inline]
         #[must_use]
         pub const fn as_u32(self) -> (out: u32)
@@ -303,7 +349,7 @@ verin::verus! {
                 out == self@,
                 out <= 65_535,
         {
-            *self.as_inner()
+            self.as_u16() as u32
         }
 
         /// Return `self + 1`, or `None` when already at `65535`.
@@ -314,7 +360,7 @@ verin::verus! {
                 out matches Some(next) ==> (next@ == self@ + 1 && next@ <= 65_535),
                 out is None ==> self@ == 65_535,
         {
-            let raw = self.as_u32();
+            let raw = self.as_u16();
             if raw < 65_535 {
                 Self::try_new(raw + 1).ok()
             } else {

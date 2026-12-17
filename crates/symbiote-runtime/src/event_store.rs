@@ -249,11 +249,11 @@ pub(crate) fn validate_accepted_report_metadata(
     if metadata.is_empty() {
         return Ok(());
     }
-    if event.id().producer() != WORKER_PRODUCER.as_inner() {
+    if *event.id().producer() != WORKER_PRODUCER.as_u16() {
         return Err(format!(
             "accepted report metadata for {} requires worker producer {}, found {}",
             event.id(),
-            WORKER_PRODUCER.as_inner(),
+            WORKER_PRODUCER.as_u16(),
             event.id().producer()
         ));
     }
@@ -344,10 +344,10 @@ pub(crate) fn validate_rejected_cursor(
     id: EventId,
     cursor: Option<(JobId, JobReportCursor)>,
 ) -> Result<(), String> {
-    if cursor.is_some() && id.producer() != WORKER_PRODUCER.as_inner() {
+    if cursor.is_some() && *id.producer() != WORKER_PRODUCER.as_u16() {
         return Err(format!(
             "rejected report cursor for {id} requires worker producer {}, found {}",
-            WORKER_PRODUCER.as_inner(),
+            WORKER_PRODUCER.as_u16(),
             id.producer()
         ));
     }

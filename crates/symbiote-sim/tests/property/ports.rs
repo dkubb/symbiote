@@ -220,7 +220,7 @@ mod sim_env {
                     producer_raw in 1u16..=100,
                     count in 1usize..=8,
                 ) {
-                    let Ok(producer) = ProducerId::try_new(producer_raw) else {
+                    let Some(producer) = ProducerId::try_from_u16(producer_raw) else {
                         return Err(TestCaseError::fail("valid producer id"));
                     };
                     let mut env = SimEnv::new();

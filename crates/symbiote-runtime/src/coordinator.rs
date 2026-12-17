@@ -2302,7 +2302,7 @@ fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
         if let Fact::JobSubmitted { job, .. } = accepted.payload() {
             let _ = counts.entry(*job).or_insert(0);
         }
-        if accepted.id().producer() == WORKER_PRODUCER.as_inner()
+        if *accepted.id().producer() == WORKER_PRODUCER.as_u16()
             && let Some(job) = fact_worker_report_job(accepted.payload())
         {
             let _ = counts.entry(job).and_modify(|count| *count = count.saturating_add(1));
@@ -2471,7 +2471,7 @@ fn is_succeeded_report_already_persisted<Item: Clone + Eq + Hash + ContextItemBy
     let recorded_metadata =
         |ev_id: EventId| lookup_metadata(ev_id).or_else(|| in_memory_metadata.get(&ev_id).cloned());
     accepted.iter().enumerate().any(|(idx, ev)| {
-        if ev.id().producer() != WORKER_PRODUCER.as_inner() {
+        if *ev.id().producer() != WORKER_PRODUCER.as_u16() {
             return false;
         }
         match ev.payload() {
@@ -2594,13 +2594,13 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
     match report {
         WorkerReport::CancelAcknowledged { job } => {
             !requires_cancel_token && accepted.iter().any(|ev| {
-                ev.id().producer() == WORKER_PRODUCER.as_inner()
+                *ev.id().producer() == WORKER_PRODUCER.as_u16()
                     && matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)
             })
         }
         WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
             view.cancel_requested_event(*job) == Some(*cancel_event) && accepted.iter().any(|ev| {
-                ev.id().producer() == WORKER_PRODUCER.as_inner()
+                *ev.id().producer() == WORKER_PRODUCER.as_u16()
                     && matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)
             })
         }
@@ -2623,13 +2623,13 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
             )
         }
         WorkerReport::Failed { job, reason: FailureKind::Cancelled } => accepted.iter().any(|ev| {
-            ev.id().producer() == WORKER_PRODUCER.as_inner()
+            *ev.id().producer() == WORKER_PRODUCER.as_u16()
                 && matches!(ev.payload(), Fact::JobCancelled { job: j, .. } if j == job)
                 && in_memory_reports.get(&ev.id()).is_none_or(|orig| orig == report)
         }),
         WorkerReport::Failed { job, reason: FailureKind::ValidationRejected } => {
             accepted.iter().any(|ev| {
-                ev.id().producer() == WORKER_PRODUCER.as_inner()
+                *ev.id().producer() == WORKER_PRODUCER.as_u16()
                     && matches!(
                         ev.payload(),
                         Fact::JobFailed { job: j, reason: FailureKind::ValidationRejected, .. }
@@ -2645,7 +2645,7 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
             })
         }
         WorkerReport::Failed { job, reason } => accepted.iter().any(|ev| {
-            ev.id().producer() == WORKER_PRODUCER.as_inner()
+            *ev.id().producer() == WORKER_PRODUCER.as_u16()
                 && matches!(
                     ev.payload(),
                     Fact::JobFailed { job: j, reason: r, .. } if j == job && r == reason

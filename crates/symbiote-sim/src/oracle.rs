@@ -1277,7 +1277,7 @@ fn check_store_parity_dyn(
     for ev in view.event_log().accepted() {
         let metadata = store.accepted_report_metadata(ev.id());
         if let Some(kind) = classify_worker_report_fact(ev.payload())
-            && ev.id().producer() == WORKER_PRODUCER.as_inner()
+            && *ev.id().producer() == WORKER_PRODUCER.as_u16()
         {
             let Some(meta) = metadata else {
                 return Err(OracleError::StoreSnapshotMismatch {

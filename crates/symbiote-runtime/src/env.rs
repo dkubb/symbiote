@@ -180,8 +180,9 @@ impl DeterministicEnv {
     }
 
     fn advance_event_id(&mut self, id: EventId) {
-        let producer = ProducerId::try_new(*id.producer()).unwrap_or(ProducerId::const_new::<1>());
-        let seq = LocalSeq::try_new(*id.seq()).unwrap_or(LocalSeq::const_new::<1>());
+        let producer =
+            ProducerId::try_from_u16(*id.producer()).unwrap_or(ProducerId::const_new::<1>());
+        let seq = LocalSeq::try_from_u64(*id.seq()).unwrap_or(LocalSeq::const_new::<1>());
         let slot =
             self.per_producer_next.entry(producer).or_insert(Some(LocalSeq::const_new::<1>()));
         advance_opt(slot, seq.next());

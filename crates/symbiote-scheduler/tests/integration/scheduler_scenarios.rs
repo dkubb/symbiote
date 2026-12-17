@@ -53,7 +53,7 @@ impl Driver {
     }
 }
 
-fn summary(job_id: u64, capability: u16, depth: u32) -> TestResult<CreatedJobSummary> {
+fn summary(job_id: u64, capability: u16, depth: u16) -> TestResult<CreatedJobSummary> {
     Ok(CreatedJobSummary {
         job_id: JobId::try_new(job_id)?,
         scope: ROOT_SCOPE_ID,

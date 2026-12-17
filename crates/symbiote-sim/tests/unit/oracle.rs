@@ -741,7 +741,7 @@ mod check_store_parity {
         accepted: &Accepted<Fact>,
         next_seq_by_job: &mut BTreeMap<JobId, u64>,
     ) -> AcceptedReportMetadata {
-        if accepted.id().producer() != WORKER_PRODUCER.as_inner() {
+        if *accepted.id().producer() != WORKER_PRODUCER.as_u16() {
             return AcceptedReportMetadata::default();
         }
         let Some((job, outcome, expansion)) = (match accepted.payload() {
@@ -1013,7 +1013,7 @@ mod check_store_parity {
             let coord_ev = snap
                 .accepted
                 .iter()
-                .find(|ev| ev.id().producer() != WORKER_PRODUCER.as_inner())?
+                .find(|ev| *ev.id().producer() != WORKER_PRODUCER.as_u16())?
                 .id();
             let mut stray_meta = all_meta;
             drop(stray_meta.insert(

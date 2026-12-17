@@ -30,8 +30,8 @@ mod causal_fifo_ranker {
                     job_raw_b in 1u64..=10_000,
                     cap_raw_a in 1u16..=10_000,
                     cap_raw_b in 1u16..=10_000,
-                    depth_raw_a in 0u32..=10_000,
-                    depth_raw_b in 0u32..=10_000,
+                    depth_raw_a in 0u16..=10_000,
+                    depth_raw_b in 0u16..=10_000,
                 ) {
                     if let (
                         Ok(job_a),
@@ -89,7 +89,7 @@ mod capability_priority_ranker {
                 fn returns_exact_summary_capability_id(
                     job_raw in 1u64..=10_000,
                     cap_raw in 1u16..=65_535,
-                    depth_raw in 0u32..=10_000,
+                    depth_raw in 0u16..=10_000,
                 ) {
                     if let (Ok(job_id), Ok(capability), Ok(causal_depth)) = (
                         JobId::try_new(job_raw),

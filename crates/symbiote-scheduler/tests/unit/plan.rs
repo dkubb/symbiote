@@ -17,7 +17,7 @@ use super::{
 use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind};
 use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
 
-fn summary(job_id: u64, capability: u16, depth: u32) -> CreatedJobSummary {
+fn summary(job_id: u64, capability: u16, depth: u16) -> CreatedJobSummary {
     let job_res = JobId::try_new(job_id);
     assert!(job_res.is_ok(), "invalid test JobId({job_id}): {job_res:?}");
     let cap_res = CapabilityId::try_new(capability);

@@ -8,9 +8,10 @@ use symbiote_event_log::CausalDepth;
 
 #[test]
 fn causal_depth_enforces_bounds_and_increments() -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(CausalDepth::ZERO.as_u16(), 0);
     assert_eq!(CausalDepth::ZERO.as_u32(), 0);
+    assert_eq!(CausalDepth::MAX.as_u16(), 65_535);
     assert_eq!(CausalDepth::MAX.as_u32(), 65_535);
-    assert!(CausalDepth::try_new(65_536).is_err());
 
     let one = CausalDepth::try_new(1)?;
     assert_eq!(CausalDepth::ZERO.increment(), Some(one));
@@ -44,7 +45,8 @@ fn causal_depth_serde_round_trips_and_rejects_above_max() -> Result<(), Box<dyn 
 
 proptest! {
     #[test]
-    fn causal_depth_round_trips_valid_range(raw in 0u32..=65_535u32) {
-        prop_assert_eq!(CausalDepth::try_new(raw).map(CausalDepth::as_u32), Ok(raw));
+    fn causal_depth_round_trips_valid_range(raw in 0u16..=65_535u16) {
+        prop_assert_eq!(CausalDepth::try_new(raw).map(CausalDepth::as_u16), Ok(raw));
+        prop_assert_eq!(CausalDepth::try_new(raw).map(CausalDepth::as_u32), Ok(u32::from(raw)));
     }
 }

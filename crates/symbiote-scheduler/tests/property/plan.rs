@@ -161,7 +161,7 @@ mod rank_created_jobs {
     proptest! {
         #[test]
         fn is_permutation_invariant_and_strictly_ordered(
-            entries in prop::collection::vec((1u16..=4, 0u32..=4), 0..=12),
+            entries in prop::collection::vec((1u16..=4, 0u16..=4), 0..=12),
             rotation in 0usize..=12,
         ) {
             let mut summaries = Vec::with_capacity(entries.len());

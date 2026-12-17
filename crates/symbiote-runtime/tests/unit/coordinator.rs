@@ -6441,7 +6441,7 @@ pub(in crate::coordinator) mod coordinator {
                 let mut contexts = ContextStore::<String>::new();
                 let init_ctx_id = contexts.intern(Context::empty()).ok()?;
                 let mut state = symbiote_kernel::ExecutionState::new();
-                let start_ev = EventId::try_new(*WORKER_PRODUCER.as_inner(), 1).ok()?;
+                let start_ev = EventId::try_new(WORKER_PRODUCER.as_u16(), 1).ok()?;
                 let proposal = symbiote_event_log::Proposal::new(
                     start_ev,
                     symbiote_kernel::Command::StartSession {
