@@ -683,4 +683,173 @@ verin::verus! {
             assert(accepted[i].depth <= i as nat);
         }
     }
+
+    /// Return `true` when `clock` holds, for every producer `p` present in `idx`'s
+    /// causal cone, the highest-sequence ancestor from `p` in that cone, and maps
+    /// absent producers to `None`.
+    pub open spec fn spec_clock_matches_causal_cone(
+        accepted: Seq<SpecAccepted>,
+        idx: int,
+        clock: Map<int, SpecEventId>,
+    ) -> bool {
+        0 <= idx < accepted.len()
+        && (forall|p: int|
+            #[trigger] clock.dom().contains(p) ==> (
+                clock[p].producer == p
+                && spec_in_causal_cone(accepted, clock[p], idx)
+            ))
+        && (forall|anc: SpecEventId|
+            #[trigger] spec_in_causal_cone(accepted, anc, idx) ==> (
+                clock.dom().contains(anc.producer)
+                && anc.seq <= clock[anc.producer].seq
+            ))
+    }
+
+    /// Law: checking same-producer monotonicity against direct causes' exact causal
+    /// clocks is equivalent to checking every transitive ancestor in their causal cones.
+    pub proof fn lemma_clock_monotonic_iff_cone_monotonic(
+        accepted: Seq<SpecAccepted>,
+        cause_idx: int,
+        clock: Map<int, SpecEventId>,
+        proposed: SpecEventId,
+    )
+        requires
+            spec_clock_matches_causal_cone(accepted, cause_idx, clock),
+        ensures
+            (!clock.dom().contains(proposed.producer)
+                || clock[proposed.producer].seq < proposed.seq)
+            <==> (forall|anc: SpecEventId|
+                #[trigger] spec_in_causal_cone(accepted, anc, cause_idx)
+                    && anc.producer == proposed.producer
+                    ==> anc.seq < proposed.seq),
+    {
+        if !clock.dom().contains(proposed.producer) || clock[proposed.producer].seq < proposed.seq {
+            assert forall|anc: SpecEventId|
+                #[trigger] spec_in_causal_cone(accepted, anc, cause_idx)
+                    && anc.producer == proposed.producer
+                implies anc.seq < proposed.seq by {
+                assert(clock.dom().contains(anc.producer));
+                assert(anc.seq <= clock[anc.producer].seq);
+            };
+        }
+        if forall|anc: SpecEventId|
+            #[trigger] spec_in_causal_cone(accepted, anc, cause_idx)
+                && anc.producer == proposed.producer
+            ==> anc.seq < proposed.seq
+        {
+            if clock.dom().contains(proposed.producer) {
+                let best = clock[proposed.producer];
+                assert(spec_in_causal_cone(accepted, best, cause_idx));
+                assert(best.producer == proposed.producer);
+                assert(best.seq < proposed.seq);
+            }
+        }
+    }
+
+    /// Law (`PROOF-CANDIDATE-017`): when each direct cause `j` has an exact causal clock
+    /// `clocks[j]`, any merged clock `merged` satisfying the postconditions of
+    /// `merge_causal_clock` (mapping `item.id.producer` to `item.id` and every other
+    /// producer to the maximum-sequence entry across direct causes) holds, per producer,
+    /// the exact highest-sequence ancestor in the newly accepted event's causal cone.
+    pub proof fn lemma_merged_clock_matches_causal_cone(
+        log: SpecEventLog,
+        clocks: Seq<Map<int, SpecEventId>>,
+        item: SpecAccepted,
+        merged: Map<int, SpecEventId>,
+    )
+        requires
+            spec_log_wf(log),
+            spec_can_accept(log, item),
+            clocks.len() == log.accepted.len(),
+            forall|j: int|
+                0 <= j < log.accepted.len()
+                    ==> #[trigger] spec_clock_matches_causal_cone(log.accepted, j, clocks[j]),
+            merged.dom().contains(item.id.producer),
+            merged[item.id.producer] == item.id,
+            forall|p: int|
+                p != item.id.producer ==> (
+                    #[trigger] merged.dom().contains(p) <==> exists|k: int, j: int|
+                        0 <= k < item.causes.len()
+                        && 0 <= j < log.accepted.len()
+                        && (#[trigger] log.accepted[j]).id == (#[trigger] item.causes[k])
+                        && clocks[j].dom().contains(p)
+                ),
+            forall|p: int|
+                p != item.id.producer && #[trigger] merged.dom().contains(p) ==> (
+                    merged[p].producer == p
+                    && (exists|k: int, j: int|
+                        0 <= k < item.causes.len()
+                        && 0 <= j < log.accepted.len()
+                        && (#[trigger] log.accepted[j]).id == (#[trigger] item.causes[k])
+                        && clocks[j].dom().contains(p)
+                        && clocks[j][p] == merged[p])
+                    && (forall|k: int, j: int|
+                        0 <= k < item.causes.len()
+                        && 0 <= j < log.accepted.len()
+                        && (#[trigger] log.accepted[j]).id == (#[trigger] item.causes[k])
+                        && clocks[j].dom().contains(p)
+                        ==> clocks[j][p].seq <= merged[p].seq)
+                ),
+        ensures
+            spec_clock_matches_causal_cone(
+                spec_accept(log, item).accepted,
+                log.accepted.len() as int,
+                merged,
+            ),
+    {
+        let next = spec_accept(log, item).accepted;
+        let n = log.accepted.len() as int;
+        assert(next[n] == item);
+
+        assert forall|p: int| #[trigger] merged.dom().contains(p) implies (
+            merged[p].producer == p && spec_in_causal_cone(next, merged[p], n)
+        ) by {
+            if p == item.id.producer {
+                assert(merged[p] == item.id);
+                assert(next[n].id == item.id);
+                assert(spec_in_causal_cone(next, item.id, n));
+            } else {
+                let (k, j) = choose|k: int, j: int|
+                    0 <= k < item.causes.len()
+                    && 0 <= j < log.accepted.len()
+                    && (#[trigger] log.accepted[j]).id == (#[trigger] item.causes[k])
+                    && clocks[j].dom().contains(p)
+                    && clocks[j][p] == merged[p];
+                assert(spec_clock_matches_causal_cone(log.accepted, j, clocks[j]));
+                assert(spec_in_causal_cone(log.accepted, merged[p], j));
+                lemma_causal_cone_stable_on_push(log.accepted, item, merged[p], j);
+                assert(next[j] == log.accepted[j]);
+                assert(next[n].causes[k] == item.causes[k]);
+                assert(spec_in_causal_cone(next, merged[p], n));
+            }
+        };
+
+        assert forall|anc: SpecEventId|
+            #[trigger] spec_in_causal_cone(next, anc, n)
+            implies (merged.dom().contains(anc.producer) && anc.seq <= merged[anc.producer].seq) by {
+            if anc == item.id {
+                assert(merged.dom().contains(anc.producer));
+                assert(merged[anc.producer] == item.id);
+            } else {
+                let (k, j) = choose|k: int, j: int|
+                    0 <= k < next[n].causes.len()
+                    && 0 <= j < n
+                    && (#[trigger] next[j]).id == (#[trigger] next[n].causes[k])
+                    && spec_in_causal_cone(next, anc, j);
+                assert(next[j] == log.accepted[j]);
+                assert(next[n].causes[k] == item.causes[k]);
+                lemma_causal_cone_stable_on_push(log.accepted, item, anc, j);
+                assert(spec_clock_matches_causal_cone(log.accepted, j, clocks[j]));
+                assert(clocks[j].dom().contains(anc.producer));
+                assert(anc.seq <= clocks[j][anc.producer].seq);
+                if anc.producer == item.id.producer {
+                    assert(anc.seq < item.id.seq);
+                    assert(merged[anc.producer] == item.id);
+                } else {
+                    assert(merged.dom().contains(anc.producer));
+                    assert(clocks[j][anc.producer].seq <= merged[anc.producer].seq);
+                }
+            }
+        };
+    }
 }

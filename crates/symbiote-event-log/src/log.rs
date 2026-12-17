@@ -4,7 +4,7 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{View, int};
+use vstd::prelude::{Seq, View, int};
 
 use crate::{CausalDepth, CausalRecord, EventCapacity, EventId, Proposal, Refusal};
 
@@ -309,6 +309,772 @@ verin::verus! {
             None => CausalDepth::const_new::<65_535>(),
         }
     }
+
+    /// Specification predicate: `entries` is strictly ascending by producer identifier.
+    pub open spec fn spec_clock_sorted(entries: Seq<EventId>) -> bool {
+        forall|a: int, b: int|
+            0 <= a && a < b && b < entries.len()
+                ==> (#[trigger] entries[a]).spec_producer()
+                    < (#[trigger] entries[b]).spec_producer()
+    }
+
+    /// Specification lookup of the highest-sequence ancestor entry for `producer` in `entries`.
+    pub open spec fn spec_clock_lookup(entries: Seq<EventId>, producer: u16) -> Option<EventId>
+        decreases entries.len(),
+    {
+        if entries.len() == 0 {
+            None
+        } else if entries.last().spec_producer() == producer {
+            Some(entries.last())
+        } else {
+            spec_clock_lookup(entries.drop_last(), producer)
+        }
+    }
+
+    /// Lemma: in a producer-sorted sequence, `spec_clock_lookup` returns `Some(ev)` iff
+    /// `ev` appears in `entries` with `ev.spec_producer() == producer`.
+    proof fn lemma_clock_lookup_iff_exists(entries: Seq<EventId>, producer: u16)
+        requires
+            spec_clock_sorted(entries),
+        ensures
+            spec_clock_lookup(entries, producer) matches Some(ev) ==> (
+                ev.spec_producer() == producer
+                && exists|i: int|
+                    0 <= i && i < entries.len() && (#[trigger] entries[i]) == ev
+            ),
+            forall|i: int|
+                0 <= i && i < entries.len()
+                    && (#[trigger] entries[i]).spec_producer() == producer
+                    ==> spec_clock_lookup(entries, producer) == Some(entries[i]),
+        decreases entries.len(),
+    {
+        if entries.len() > 0 {
+            let prefix = entries.drop_last();
+            let last_idx = entries.len() - 1;
+            let last = entries.last();
+            assert(entries[last_idx] == last);
+            assert(spec_clock_sorted(prefix)) by {
+                assert forall|a: int, b: int|
+                    0 <= a && a < b && b < prefix.len()
+                    implies (#[trigger] prefix[a]).spec_producer()
+                        < (#[trigger] prefix[b]).spec_producer() by {
+                    assert(prefix[a] == entries[a]);
+                    assert(prefix[b] == entries[b]);
+                };
+            };
+            lemma_clock_lookup_iff_exists(prefix, producer);
+            if last.spec_producer() == producer {
+                assert(0 <= last_idx && last_idx < entries.len() && entries[last_idx] == last);
+                assert forall|i: int|
+                    0 <= i && i < entries.len()
+                        && (#[trigger] entries[i]).spec_producer() == producer
+                    implies spec_clock_lookup(entries, producer) == Some(entries[i]) by {
+                    if i < last_idx {
+                        assert(entries[i].spec_producer() < entries[last_idx].spec_producer());
+                    }
+                };
+            } else {
+                if let Some(ev) = spec_clock_lookup(prefix, producer) {
+                    let i = choose|i: int|
+                        0 <= i && i < prefix.len() && (#[trigger] prefix[i]) == ev;
+                    assert(entries[i] == prefix[i]);
+                }
+                assert forall|i: int|
+                    0 <= i && i < entries.len()
+                        && (#[trigger] entries[i]).spec_producer() == producer
+                    implies spec_clock_lookup(entries, producer) == Some(entries[i]) by {
+                    assert(i < last_idx);
+                    assert(prefix[i] == entries[i]);
+                };
+            }
+        }
+    }
+
+    /// Lemma: any sorted sequence whose entries all have producer `< bound` has `None` for `p >= bound`.
+    proof fn lemma_clock_lookup_above_max_none(entries: Seq<EventId>, bound: u16, p: u16)
+        requires
+            spec_clock_sorted(entries),
+            p >= bound,
+            forall|i: int|
+                0 <= i && i < entries.len() ==> (#[trigger] entries[i]).spec_producer() < bound,
+        ensures
+            spec_clock_lookup(entries, p) is None,
+    {
+        lemma_clock_lookup_iff_exists(entries, p);
+        if let Some(ev) = spec_clock_lookup(entries, p) {
+            let i = choose|i: int| 0 <= i && i < entries.len() && (#[trigger] entries[i]) == ev;
+            assert(entries[i].spec_producer() < bound);
+        }
+    }
+
+    /// Specification of taking the higher-sequence entry between two optional same-producer entries.
+    pub open spec fn spec_merge_option_entry(a: Option<EventId>, b: Option<EventId>) -> Option<EventId> {
+        match (a, b) {
+            (Some(ea), Some(eb)) => if eb.spec_seq() > ea.spec_seq() { Some(eb) } else { Some(ea) },
+            (Some(ea), None) => Some(ea),
+            (None, Some(eb)) => Some(eb),
+            (None, None) => None,
+        }
+    }
+
+    /// Strictly producer-sorted vector clock mapping each ancestor producer to its
+    /// highest-sequence [`EventId`] in an accepted event's causal cone.
+    ///
+    /// Storing sorted `EventId` entries makes producer-key mismatches unrepresentable
+    /// by construction and enables Verus-verified lookup, monotonicity admission, and
+    /// causal-clock merging directly on shipped code.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct CausalClock {
+        entries: Vec<EventId>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for CausalClock {
+        type V = Seq<EventId>;
+
+        closed spec fn view(&self) -> Seq<EventId> {
+            self.entries@
+        }
+    }
+
+    impl CausalClock {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_clock_sorted(self.entries@)
+        }
+
+        /// Specification lookup of `producer` in this [`CausalClock`].
+        pub open spec fn spec_lookup(self, producer: u16) -> Option<EventId> {
+            spec_clock_lookup(self@, producer)
+        }
+
+        /// Create an empty [`CausalClock`].
+        #[inline]
+        #[must_use]
+        pub(crate) const fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+                forall|p: u16| #[trigger] out.spec_lookup(p) is None,
+        {
+            Self { entries: Vec::new() }
+        }
+
+        /// Look up the highest-sequence ancestor [`EventId`] for `producer` via binary search.
+        #[must_use]
+        pub(crate) fn get(&self, producer: u16) -> (out: Option<EventId>)
+            ensures
+                out == self.spec_lookup(producer),
+                out matches Some(ev) ==> ev.spec_producer() == producer,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+                lemma_clock_lookup_iff_exists(self.entries@, producer);
+            }
+            let mut lo: usize = 0;
+            let mut hi: usize = self.entries.len();
+            while lo < hi
+                invariant
+                    lo <= hi && hi <= self.entries@.len(),
+                    spec_clock_sorted(self.entries@),
+                    forall|i: int|
+                        0 <= i && i < lo ==> (#[trigger] self.entries@[i]).spec_producer() < producer,
+                    forall|i: int|
+                        hi <= i && i < self.entries@.len()
+                            ==> (#[trigger] self.entries@[i]).spec_producer() > producer,
+                decreases hi - lo,
+            {
+                let mid = lo + (hi - lo) / 2;
+                let entry = self.entries[mid];
+                let mid_prod = *entry.producer();
+                if mid_prod < producer {
+                    proof {
+                        assert forall|i: int|
+                            0 <= i && i < (mid + 1) as int
+                            implies (#[trigger] self.entries@[i]).spec_producer() < producer by {
+                            if i < mid as int {
+                                assert(self.entries@[i].spec_producer()
+                                    < self.entries@[mid as int].spec_producer());
+                            }
+                        };
+                    }
+                    lo = mid + 1;
+                } else if mid_prod > producer {
+                    proof {
+                        assert forall|i: int|
+                            mid as int <= i && i < self.entries@.len()
+                            implies (#[trigger] self.entries@[i]).spec_producer() > producer by {
+                            if i > mid as int {
+                                assert(self.entries@[mid as int].spec_producer()
+                                    < self.entries@[i].spec_producer());
+                            }
+                        };
+                    }
+                    hi = mid;
+                } else {
+                    proof {
+                        lemma_clock_lookup_iff_exists(self.entries@, producer);
+                        assert(self.entries@[mid as int] == entry);
+                        assert(entry.spec_producer() == producer);
+                    }
+                    return Some(entry);
+                }
+            }
+            proof {
+                if let Some(ev) = spec_clock_lookup(self.entries@, producer) {
+                    let i = choose|i: int|
+                        0 <= i && i < self.entries@.len() && (#[trigger] self.entries@[i]) == ev;
+                    if i < lo as int {
+                        assert(self.entries@[i].spec_producer() < producer);
+                    } else {
+                        assert(self.entries@[i].spec_producer() > producer);
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    /// Verify same-producer causal monotonicity for `proposed` against one cause's
+    /// [`CausalClock`].
+    ///
+    /// Returns `Ok(())` when no ancestor from `proposed.producer()` has sequence
+    /// `>= proposed.seq()`, or `Err(ancestor)` naming the violating ancestor.
+    #[inline]
+    pub(crate) fn check_causal_clock_monotonic(
+        clock: &CausalClock,
+        proposed: EventId,
+    ) -> (out: Result<(), EventId>)
+        ensures
+            out is Ok <==> match clock.spec_lookup(proposed.spec_producer()) {
+                Some(anc) => anc.spec_seq() < proposed.spec_seq(),
+                None => true,
+            },
+            out matches Err(anc) ==> (
+                clock.spec_lookup(proposed.spec_producer()) == Some(anc)
+                && anc.spec_producer() == proposed.spec_producer()
+                && anc.spec_seq() >= proposed.spec_seq()
+            ),
+    {
+        match clock.get(*proposed.producer()) {
+            Some(ancestor) => {
+                if *ancestor.seq() >= *proposed.seq() {
+                    Err(ancestor)
+                } else {
+                    Ok(())
+                }
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Merge two producer-sorted [`CausalClock`] values, retaining per producer the
+    /// entry with the maximum sequence number.
+    pub(crate) fn merge_two_clocks(lhs: &CausalClock, rhs: &CausalClock) -> (out: CausalClock)
+        ensures
+            forall|p: u16|
+                #[trigger] out.spec_lookup(p)
+                    == spec_merge_option_entry(lhs.spec_lookup(p), rhs.spec_lookup(p)),
+    {
+        proof {
+            vstd::prelude::use_type_invariant(lhs);
+            vstd::prelude::use_type_invariant(rhs);
+        }
+        let mut merged: Vec<EventId> =
+            Vec::with_capacity(lhs.entries.len().saturating_add(rhs.entries.len()));
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < lhs.entries.len() || j < rhs.entries.len()
+            invariant
+                i <= lhs.entries@.len(),
+                j <= rhs.entries@.len(),
+                spec_clock_sorted(lhs.entries@),
+                spec_clock_sorted(rhs.entries@),
+                spec_clock_sorted(merged@),
+                i < lhs.entries@.len() ==> forall|k: int|
+                    0 <= k && k < merged@.len()
+                        ==> (#[trigger] merged@[k]).spec_producer()
+                            < lhs.entries@[i as int].spec_producer(),
+                j < rhs.entries@.len() ==> forall|k: int|
+                    0 <= k && k < merged@.len()
+                        ==> (#[trigger] merged@[k]).spec_producer()
+                            < rhs.entries@[j as int].spec_producer(),
+                forall|p: u16|
+                    #[trigger] spec_clock_lookup(merged@, p) == spec_merge_option_entry(
+                        spec_clock_lookup(lhs.entries@.subrange(0, i as int), p),
+                        spec_clock_lookup(rhs.entries@.subrange(0, j as int), p),
+                    ),
+            decreases (lhs.entries@.len() - i) + (rhs.entries@.len() - j),
+        {
+            let take_lhs = if i < lhs.entries.len() && j < rhs.entries.len() {
+                let l_prod = *lhs.entries[i].producer();
+                let r_prod = *rhs.entries[j].producer();
+                #[expect(
+                    clippy::comparison_chain,
+                    reason = "Verus verifies integer inequality directly without Ord::cmp"
+                )]
+                if l_prod < r_prod {
+                    1u8
+                } else if r_prod < l_prod {
+                    2u8
+                } else {
+                    0u8
+                }
+            } else if i < lhs.entries.len() {
+                1u8
+            } else {
+                2u8
+            };
+
+            let next_entry = if take_lhs == 1 {
+                let ev = lhs.entries[i];
+                i += 1;
+                ev
+            } else if take_lhs == 2 {
+                let ev = rhs.entries[j];
+                j += 1;
+                ev
+            } else {
+                let l_ev = lhs.entries[i];
+                let r_ev = rhs.entries[j];
+                i += 1;
+                j += 1;
+                if *r_ev.seq() > *l_ev.seq() { r_ev } else { l_ev }
+            };
+
+            proof {
+                let prev_merged = merged@;
+                let prev_i = if take_lhs == 2 { i as int } else { (i - 1) as int };
+                let prev_j = if take_lhs == 1 { j as int } else { (j - 1) as int };
+                let next_merged = prev_merged.push(next_entry);
+                assert(spec_clock_sorted(next_merged)) by {
+                    assert forall|a: int, b: int|
+                        0 <= a && a < b && b < next_merged.len()
+                        implies (#[trigger] next_merged[a]).spec_producer()
+                            < (#[trigger] next_merged[b]).spec_producer() by {
+                        if b < prev_merged.len() {
+                            assert(next_merged[a] == prev_merged[a]);
+                            assert(next_merged[b] == prev_merged[b]);
+                        } else {
+                            assert(next_merged[a] == prev_merged[a]);
+                            assert(next_merged[b] == next_entry);
+                        }
+                    };
+                };
+                let lhs_prev = lhs.entries@.subrange(0, prev_i);
+                let rhs_prev = rhs.entries@.subrange(0, prev_j);
+                let lhs_cur = lhs.entries@.subrange(0, i as int);
+                let rhs_cur = rhs.entries@.subrange(0, j as int);
+                assert(spec_clock_sorted(lhs_prev)) by {
+                    assert forall|a: int, b: int|
+                        0 <= a && a < b && b < lhs_prev.len()
+                        implies (#[trigger] lhs_prev[a]).spec_producer()
+                            < (#[trigger] lhs_prev[b]).spec_producer() by {
+                        assert(lhs_prev[a] == lhs.entries@[a]);
+                        assert(lhs_prev[b] == lhs.entries@[b]);
+                    };
+                };
+                assert(spec_clock_sorted(rhs_prev)) by {
+                    assert forall|a: int, b: int|
+                        0 <= a && a < b && b < rhs_prev.len()
+                        implies (#[trigger] rhs_prev[a]).spec_producer()
+                            < (#[trigger] rhs_prev[b]).spec_producer() by {
+                        assert(rhs_prev[a] == rhs.entries@[a]);
+                        assert(rhs_prev[b] == rhs.entries@[b]);
+                    };
+                };
+                if take_lhs != 2 {
+                    assert(lhs_cur.drop_last() =~= lhs_prev);
+                    assert(lhs_cur.last() == lhs.entries@[prev_i]);
+                }
+                if take_lhs != 1 {
+                    assert(rhs_cur.drop_last() =~= rhs_prev);
+                    assert(rhs_cur.last() == rhs.entries@[prev_j]);
+                }
+                assert(next_merged.drop_last() =~= prev_merged);
+                assert(next_merged.last() == next_entry);
+                let p_new = next_entry.spec_producer();
+                assert forall|k: int|
+                    0 <= k && k < lhs_prev.len()
+                    implies (#[trigger] lhs_prev[k]).spec_producer() < p_new by {
+                    assert(lhs_prev[k] == lhs.entries@[k]);
+                    if take_lhs == 2 {
+                        if i < lhs.entries@.len() {
+                            assert(lhs.entries@[k].spec_producer()
+                                < lhs.entries@[i as int].spec_producer());
+                        }
+                        assert(spec_clock_lookup(lhs_prev, lhs_prev[k].spec_producer())
+                            == Some(lhs_prev[k])) by {
+                            lemma_clock_lookup_iff_exists(lhs_prev, lhs_prev[k].spec_producer());
+                        };
+                        assert(spec_clock_lookup(prev_merged, lhs_prev[k].spec_producer()) is Some);
+                        lemma_clock_lookup_iff_exists(prev_merged, lhs_prev[k].spec_producer());
+                        let w = choose|w: int|
+                            0 <= w && w < prev_merged.len()
+                                && (#[trigger] prev_merged[w]).spec_producer()
+                                    == lhs_prev[k].spec_producer();
+                        assert(prev_merged[w].spec_producer() < p_new);
+                    } else {
+                        assert(lhs.entries@[k].spec_producer()
+                            < lhs.entries@[prev_i].spec_producer());
+                    }
+                };
+                assert forall|k: int|
+                    0 <= k && k < rhs_prev.len()
+                    implies (#[trigger] rhs_prev[k]).spec_producer() < p_new by {
+                    assert(rhs_prev[k] == rhs.entries@[k]);
+                    if take_lhs == 1 {
+                        assert(spec_clock_lookup(rhs_prev, rhs_prev[k].spec_producer())
+                            == Some(rhs_prev[k])) by {
+                            lemma_clock_lookup_iff_exists(rhs_prev, rhs_prev[k].spec_producer());
+                        };
+                        assert(spec_clock_lookup(prev_merged, rhs_prev[k].spec_producer()) is Some);
+                        lemma_clock_lookup_iff_exists(prev_merged, rhs_prev[k].spec_producer());
+                        let w = choose|w: int|
+                            0 <= w && w < prev_merged.len()
+                                && (#[trigger] prev_merged[w]).spec_producer()
+                                    == rhs_prev[k].spec_producer();
+                        assert(prev_merged[w].spec_producer() < p_new);
+                    } else {
+                        assert(rhs.entries@[k].spec_producer()
+                            < rhs.entries@[prev_j].spec_producer());
+                    }
+                };
+                assert forall|p: u16|
+                    #[trigger] spec_clock_lookup(next_merged, p) == spec_merge_option_entry(
+                        spec_clock_lookup(lhs_cur, p),
+                        spec_clock_lookup(rhs_cur, p),
+                    ) by {
+                    if p == p_new {
+                        lemma_clock_lookup_above_max_none(lhs_prev, p_new, p_new);
+                        lemma_clock_lookup_above_max_none(rhs_prev, p_new, p_new);
+                    } else {
+                        assert(spec_clock_lookup(next_merged, p) == spec_clock_lookup(prev_merged, p));
+                        assert(spec_clock_lookup(lhs_cur, p) == spec_clock_lookup(lhs_prev, p));
+                        assert(spec_clock_lookup(rhs_cur, p) == spec_clock_lookup(rhs_prev, p));
+                    }
+                };
+            }
+            merged.push(next_entry);
+        }
+        proof {
+            assert(lhs.entries@.subrange(0, lhs.entries@.len() as int) =~= lhs.entries@);
+            assert(rhs.entries@.subrange(0, rhs.entries@.len() as int) =~= rhs.entries@);
+        }
+        CausalClock { entries: merged }
+    }
+
+    /// Insert or replace `id` in `clock`, preserving strict producer order.
+    pub(crate) fn insert_clock_entry(clock: &CausalClock, id: EventId) -> (out: CausalClock)
+        ensures
+            out.spec_lookup(id.spec_producer()) == Some(id),
+            forall|p: u16|
+                p != id.spec_producer() ==> #[trigger] out.spec_lookup(p) == clock.spec_lookup(p),
+    {
+        proof {
+            vstd::prelude::use_type_invariant(clock);
+        }
+        let target_prod = *id.producer();
+        let mut out: Vec<EventId> = Vec::with_capacity(clock.entries.len().saturating_add(1));
+        let mut idx: usize = 0;
+        let mut inserted = false;
+        while idx < clock.entries.len()
+            invariant
+                idx <= clock.entries@.len(),
+                target_prod == id.spec_producer(),
+                spec_clock_sorted(clock.entries@),
+                spec_clock_sorted(out@),
+                idx < clock.entries@.len() ==> forall|k: int|
+                    0 <= k && k < out@.len()
+                        ==> (#[trigger] out@[k]).spec_producer()
+                            < clock.entries@[idx as int].spec_producer(),
+                !inserted ==> forall|k: int|
+                    0 <= k && k < out@.len()
+                        ==> (#[trigger] out@[k]).spec_producer() < target_prod,
+                !inserted ==> spec_clock_lookup(out@, target_prod) is None,
+                inserted ==> spec_clock_lookup(out@, target_prod) == Some(id),
+                inserted && idx < clock.entries@.len()
+                    ==> target_prod < clock.entries@[idx as int].spec_producer(),
+                forall|p: u16|
+                    p != target_prod ==> #[trigger] spec_clock_lookup(out@, p)
+                        == spec_clock_lookup(clock.entries@.subrange(0, idx as int), p),
+            decreases clock.entries@.len() - idx,
+        {
+            let entry = clock.entries[idx];
+            let entry_prod = *entry.producer();
+            if !inserted && entry_prod >= target_prod {
+                proof {
+                    let prev_out = out@;
+                    let next_out = prev_out.push(id);
+                    assert(next_out.drop_last() =~= prev_out);
+                    assert(next_out.last() == id);
+                    assert(spec_clock_sorted(next_out)) by {
+                        assert forall|a: int, b: int|
+                            0 <= a && a < b && b < next_out.len()
+                            implies (#[trigger] next_out[a]).spec_producer()
+                                < (#[trigger] next_out[b]).spec_producer() by {
+                            if b < prev_out.len() {
+                                assert(next_out[a] == prev_out[a]);
+                                assert(next_out[b] == prev_out[b]);
+                            } else {
+                                assert(next_out[a] == prev_out[a]);
+                                assert(next_out[b] == id);
+                            }
+                        };
+                    };
+                    assert forall|p: u16|
+                        p != target_prod
+                        implies #[trigger] spec_clock_lookup(next_out, p)
+                            == spec_clock_lookup(prev_out, p) by {};
+                }
+                out.push(id);
+                inserted = true;
+                if entry_prod == target_prod {
+                    proof {
+                        let sub_prev = clock.entries@.subrange(0, idx as int);
+                        let sub_next = clock.entries@.subrange(0, (idx + 1) as int);
+                        assert(sub_next.drop_last() =~= sub_prev);
+                        assert(sub_next.last() == entry);
+                        assert forall|p: u16|
+                            p != target_prod
+                            implies #[trigger] spec_clock_lookup(sub_next, p)
+                                == spec_clock_lookup(sub_prev, p) by {};
+                        if idx + 1 < clock.entries@.len() {
+                            assert(clock.entries@[idx as int].spec_producer()
+                                < clock.entries@[(idx + 1) as int].spec_producer());
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+            }
+            proof {
+                let prev_out = out@;
+                let next_out = prev_out.push(entry);
+                let sub_prev = clock.entries@.subrange(0, idx as int);
+                let sub_next = clock.entries@.subrange(0, (idx + 1) as int);
+                assert(sub_next.drop_last() =~= sub_prev);
+                assert(sub_next.last() == entry);
+                assert(next_out.drop_last() =~= prev_out);
+                assert(next_out.last() == entry);
+                assert(entry_prod != target_prod);
+                assert forall|p: u16|
+                    p != target_prod
+                    implies #[trigger] spec_clock_lookup(next_out, p)
+                        == spec_clock_lookup(sub_next, p) by {
+                    if p == entry_prod {
+                        assert(spec_clock_lookup(next_out, p) == Some(entry));
+                        assert(spec_clock_lookup(sub_next, p) == Some(entry));
+                    } else {
+                        assert(spec_clock_lookup(next_out, p) == spec_clock_lookup(prev_out, p));
+                        assert(spec_clock_lookup(sub_next, p) == spec_clock_lookup(sub_prev, p));
+                    }
+                };
+                if inserted && idx + 1 < clock.entries@.len() {
+                    assert(clock.entries@[idx as int].spec_producer()
+                        < clock.entries@[(idx + 1) as int].spec_producer());
+                }
+                assert(spec_clock_sorted(next_out)) by {
+                    assert forall|a: int, b: int|
+                        0 <= a && a < b && b < next_out.len()
+                        implies (#[trigger] next_out[a]).spec_producer()
+                            < (#[trigger] next_out[b]).spec_producer() by {
+                        if b < prev_out.len() {
+                            assert(next_out[a] == prev_out[a]);
+                            assert(next_out[b] == prev_out[b]);
+                        } else {
+                            assert(next_out[a] == prev_out[a]);
+                            assert(next_out[b] == entry);
+                        }
+                    };
+                };
+            }
+            out.push(entry);
+            idx += 1;
+        }
+        if !inserted {
+            proof {
+                let prev_out = out@;
+                let next_out = prev_out.push(id);
+                assert(next_out.drop_last() =~= prev_out);
+                assert(next_out.last() == id);
+                assert forall|p: u16|
+                    p != target_prod
+                    implies #[trigger] spec_clock_lookup(next_out, p)
+                        == spec_clock_lookup(prev_out, p) by {};
+                assert(spec_clock_sorted(next_out)) by {
+                    assert forall|a: int, b: int|
+                        0 <= a && a < b && b < next_out.len()
+                        implies (#[trigger] next_out[a]).spec_producer()
+                            < (#[trigger] next_out[b]).spec_producer() by {
+                        if b < prev_out.len() {
+                            assert(next_out[a] == prev_out[a]);
+                            assert(next_out[b] == prev_out[b]);
+                        } else {
+                            assert(next_out[a] == prev_out[a]);
+                            assert(next_out[b] == id);
+                        }
+                    };
+                };
+            }
+            out.push(id);
+        }
+        proof {
+            assert(clock.entries@.subrange(0, clock.entries@.len() as int) =~= clock.entries@);
+            assert forall|p: u16|
+                p != id.spec_producer()
+                implies #[trigger] spec_clock_lookup(out@, p) == clock.spec_lookup(p) by {};
+        }
+        CausalClock { entries: out }
+    }
+
+    /// Merge all direct-cause [`CausalClock`]s in `cause_indices` and insert `id`,
+    /// proving that every non-`id` producer maps to the exact maximum-sequence ancestor
+    /// across the direct causes and `id.producer()` maps to `id`.
+    pub(crate) fn merge_causal_clock(
+        causal_clocks: &[CausalClock],
+        cause_indices: &[usize],
+        id: EventId,
+    ) -> (out: CausalClock)
+        requires
+            forall|c: int|
+                0 <= c && c < cause_indices@.len()
+                    ==> (#[trigger] cause_indices@[c]) < causal_clocks@.len(),
+        ensures
+            out.spec_lookup(id.spec_producer()) == Some(id),
+            forall|p: u16|
+                p != id.spec_producer() ==> (
+                    ((#[trigger] out.spec_lookup(p)) is Some
+                        <==> exists|c: int|
+                            0 <= c && c < cause_indices@.len()
+                                && causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                    .spec_lookup(p) is Some)
+                    && (match out.spec_lookup(p) {
+                        Some(best) => (
+                            best.spec_producer() == p
+                            && (forall|c: int|
+                                0 <= c && c < cause_indices@.len()
+                                    ==> match causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                        .spec_lookup(p)
+                                    {
+                                        Some(ev) => ev.spec_seq() <= best.spec_seq(),
+                                        None => true,
+                                    })
+                            && (exists|c: int|
+                                0 <= c && c < cause_indices@.len()
+                                    && causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                        .spec_lookup(p) == Some(best))
+                        ),
+                        None => true,
+                    })
+                ),
+    {
+        let mut acc = CausalClock::empty();
+        let mut idx: usize = 0;
+        while idx < cause_indices.len()
+            invariant
+                idx <= cause_indices@.len(),
+                forall|c: int|
+                    0 <= c && c < cause_indices@.len()
+                        ==> (#[trigger] cause_indices@[c]) < causal_clocks@.len(),
+                forall|p: u16|
+                    ((#[trigger] acc.spec_lookup(p)) is Some
+                        <==> exists|c: int|
+                            0 <= c && c < idx
+                                && causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                    .spec_lookup(p) is Some)
+                    && (match acc.spec_lookup(p) {
+                        Some(best) => (
+                            best.spec_producer() == p
+                            && (forall|c: int|
+                                0 <= c && c < idx
+                                    ==> match causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                        .spec_lookup(p)
+                                    {
+                                        Some(ev) => ev.spec_seq() <= best.spec_seq(),
+                                        None => true,
+                                    })
+                            && (exists|c: int|
+                                0 <= c && c < idx
+                                    && causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                        .spec_lookup(p) == Some(best))
+                        ),
+                        None => true,
+                    }),
+            decreases cause_indices@.len() - idx,
+        {
+            let cause_idx = cause_indices[idx];
+            let cause_clock = &causal_clocks[cause_idx];
+            let next_acc = merge_two_clocks(&acc, cause_clock);
+            proof {
+                vstd::prelude::use_type_invariant(cause_clock);
+                assert forall|p: u16|
+                    ((#[trigger] next_acc.spec_lookup(p)) is Some
+                        <==> exists|c: int|
+                            0 <= c && c < (idx + 1) as int
+                                && causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                    .spec_lookup(p) is Some)
+                    && (match next_acc.spec_lookup(p) {
+                        Some(best) => (
+                            best.spec_producer() == p
+                            && (forall|c: int|
+                                0 <= c && c < (idx + 1) as int
+                                    ==> match causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                        .spec_lookup(p)
+                                    {
+                                        Some(ev) => ev.spec_seq() <= best.spec_seq(),
+                                        None => true,
+                                    })
+                            && (exists|c: int|
+                                0 <= c && c < (idx + 1) as int
+                                    && causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                        .spec_lookup(p) == Some(best))
+                        ),
+                        None => true,
+                    }) by {
+                    let cur_entry = causal_clocks@[cause_idx as int].spec_lookup(p);
+                    lemma_clock_lookup_iff_exists(causal_clocks@[cause_idx as int]@, p);
+                    let prev_entry = acc.spec_lookup(p);
+                    assert(next_acc.spec_lookup(p) == spec_merge_option_entry(prev_entry, cur_entry));
+                    match (prev_entry, cur_entry) {
+                        (Some(pa), Some(ca)) => {
+                            if ca.spec_seq() > pa.spec_seq() {
+                                assert(cause_indices@[idx as int] == cause_idx);
+                                assert(0 <= idx as int && (idx as int) < (idx + 1) as int);
+                            } else {
+                                let w = choose|c: int|
+                                    0 <= c && c < idx
+                                        && causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                            .spec_lookup(p) == Some(pa);
+                                assert(0 <= w && w < (idx + 1) as int);
+                            }
+                        }
+                        (Some(pa), None) => {
+                            let w = choose|c: int|
+                                0 <= c && c < idx
+                                    && causal_clocks@[#[trigger] cause_indices@[c] as int]
+                                        .spec_lookup(p) == Some(pa);
+                            assert(0 <= w && w < (idx + 1) as int);
+                        }
+                        (None, Some(ca)) => {
+                            assert(cause_indices@[idx as int] == cause_idx);
+                            assert(0 <= idx as int && (idx as int) < (idx + 1) as int);
+                        }
+                        (None, None) => {}
+                    }
+                };
+            }
+            acc = next_acc;
+            idx += 1;
+        }
+        insert_clock_entry(&acc, id)
+    }
+}
+
+impl Clone for CausalClock {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { entries: self.entries.clone() }
+    }
 }
 
 /// Typed full-capacity refusal returned when inserting a fresh [`EventId`]
@@ -452,7 +1218,7 @@ impl RejectedIdSet {
 pub struct EventLog<E> {
     accepted: Vec<Accepted<E>>,
     accepted_index: BTreeMap<EventId, usize>,
-    causal_clocks: Vec<BTreeMap<u16, EventId>>,
+    causal_clocks: Vec<CausalClock>,
     rejected: RejectedIdSet,
     max_events: EventCapacity,
 }
@@ -789,8 +1555,7 @@ impl<E> EventLog<E> {
                 return Err(Refusal::MissingCause(cause_id));
             };
 
-            if let Some(&ancestor) = self.causal_clocks[cause_idx].get(id.producer())
-                && *ancestor.seq() >= *id.seq()
+            if let Err(ancestor) = check_causal_clock_monotonic(&self.causal_clocks[cause_idx], id)
             {
                 return Err(Refusal::NonMonotonicProducerCause { proposed: id, cause: ancestor });
             }
@@ -816,30 +1581,6 @@ impl<E> EventLog<E> {
 
 fn is_fresh_refusal<D>(refusal: &Refusal<D>) -> bool {
     !matches!(refusal, Refusal::RepeatedAcceptedId(_) | Refusal::RepeatedRejectedId(_))
-}
-
-fn merge_causal_clock(
-    causal_clocks: &[BTreeMap<u16, EventId>],
-    cause_indices: &[usize],
-    id: EventId,
-) -> BTreeMap<u16, EventId> {
-    let mut clock: BTreeMap<u16, EventId> = BTreeMap::new();
-    for &cause_idx in cause_indices {
-        for (&producer, &ancestor) in &causal_clocks[cause_idx] {
-            match clock.get_mut(&producer) {
-                Some(existing) => {
-                    if *ancestor.seq() > *existing.seq() {
-                        *existing = ancestor;
-                    }
-                }
-                None => {
-                    clock.insert(producer, ancestor);
-                }
-            }
-        }
-    }
-    clock.insert(*id.producer(), id);
-    clock
 }
 
 #[cfg(test)]

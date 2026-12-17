@@ -295,3 +295,70 @@ mod event_log_id_snapshot {
         }
     }
 }
+
+mod causal_clock {
+    use super::super::{
+        CausalClock, check_causal_clock_monotonic, insert_clock_entry, merge_causal_clock,
+        merge_two_clocks,
+    };
+    use crate::EventId;
+
+    #[test]
+    fn binary_search_merge_insert_and_monotonic_check_cover_all_ordering_branches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let p1_s1 = EventId::try_new(1, 1)?;
+        let p1_s3 = EventId::try_new(1, 3)?;
+        let p2_s2 = EventId::try_new(2, 2)?;
+        let p2_s5 = EventId::try_new(2, 5)?;
+        let p3_s4 = EventId::try_new(3, 4)?;
+        let p4_s1 = EventId::try_new(4, 1)?;
+
+        let empty = CausalClock::empty();
+        assert_eq!(empty.get(1), None);
+        assert_eq!(check_causal_clock_monotonic(&empty, p1_s1), Ok(()));
+
+        // Insert out-of-order producers: trailing append, middle insert, leading insert, replace.
+        let c1 = insert_clock_entry(&empty, p2_s2);
+        let c2 = insert_clock_entry(&c1, p4_s1);
+        let c3 = insert_clock_entry(&c2, p1_s1);
+        let c4 = insert_clock_entry(&c3, p3_s4);
+        let c5 = insert_clock_entry(&c4, p2_s5);
+
+        assert_eq!(c5.get(1), Some(p1_s1));
+        assert_eq!(c5.get(2), Some(p2_s5));
+        assert_eq!(c5.get(3), Some(p3_s4));
+        assert_eq!(c5.get(4), Some(p4_s1));
+        assert_eq!(c5.get(5), None);
+        assert_eq!(c5.clone(), c5);
+
+        // Monotonicity check: strictly greater succeeds, equal or lower fails with exact ancestor.
+        assert_eq!(check_causal_clock_monotonic(&c5, p1_s3), Ok(()));
+        assert_eq!(check_causal_clock_monotonic(&c5, p2_s5), Err(p2_s5));
+        assert_eq!(check_causal_clock_monotonic(&c5, p2_s2), Err(p2_s5));
+        assert_eq!(check_causal_clock_monotonic(&c5, EventId::try_new(9, 1)?), Ok(()));
+
+        // Merge two clocks exercising lhs < rhs, rhs < lhs, lhs == rhs (both seq branches), and tails.
+        let lhs = insert_clock_entry(&insert_clock_entry(&empty, p1_s3), p2_s2);
+        let rhs = insert_clock_entry(
+            &insert_clock_entry(&insert_clock_entry(&empty, p1_s1), p2_s5),
+            p3_s4,
+        );
+        let merged = merge_two_clocks(&lhs, &rhs);
+        assert_eq!(merged.get(1), Some(p1_s3));
+        assert_eq!(merged.get(2), Some(p2_s5));
+        assert_eq!(merged.get(3), Some(p3_s4));
+
+        let merged_rev = merge_two_clocks(&rhs, &lhs);
+        assert_eq!(merged_rev, merged);
+
+        // Full merge_causal_clock over multiple direct causes plus self entry.
+        let clocks = vec![lhs, rhs];
+        let p4_s2 = EventId::try_new(4, 2)?;
+        let full = merge_causal_clock(&clocks, &[0, 1], p4_s2);
+        assert_eq!(full.get(1), Some(p1_s3));
+        assert_eq!(full.get(2), Some(p2_s5));
+        assert_eq!(full.get(3), Some(p3_s4));
+        assert_eq!(full.get(4), Some(p4_s2));
+        Ok(())
+    }
+}

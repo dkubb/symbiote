@@ -139,3 +139,72 @@ mod event_log_id_snapshot {
         }
     }
 }
+
+mod causal_clock {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+
+    use super::super::{
+        CausalClock, check_causal_clock_monotonic, insert_clock_entry, merge_causal_clock,
+    };
+    use crate::EventId;
+
+    proptest! {
+        #[test]
+        fn merge_causal_clock_matches_btreemap_pointwise_max_and_enforces_monotonicity(
+            cause_entries in prop::collection::vec(
+                prop::collection::vec((1u16..=8, 1u64..=64), 0..=8),
+                0..=4,
+            ),
+            self_prod in 1u16..=8,
+            self_seq in 1u64..=80,
+        ) {
+            let mut clocks = Vec::with_capacity(cause_entries.len());
+            let mut ref_clocks = Vec::with_capacity(cause_entries.len());
+            for entries in cause_entries {
+                let mut clock = CausalClock::empty();
+                let mut ref_map: BTreeMap<u16, EventId> = BTreeMap::new();
+                for (p, s) in entries {
+                    if let Ok(id) = EventId::try_new(p, s) {
+                        clock = insert_clock_entry(&clock, id);
+                        let _ = ref_map.insert(p, id);
+                    }
+                }
+                clocks.push(clock);
+                ref_clocks.push(ref_map);
+            }
+
+            if let Ok(self_id) = EventId::try_new(self_prod, self_seq) {
+                let indices: Vec<usize> = (0..clocks.len()).collect();
+                let merged = merge_causal_clock(&clocks, &indices, self_id);
+
+                let mut expected: BTreeMap<u16, EventId> = BTreeMap::new();
+                for ref_clock in &ref_clocks {
+                    for (&p, &anc) in ref_clock {
+                        expected
+                            .entry(p)
+                            .and_modify(|cur| {
+                                if *anc.seq() > *cur.seq() {
+                                    *cur = anc;
+                                }
+                            })
+                            .or_insert(anc);
+                    }
+                }
+                let _ = expected.insert(self_prod, self_id);
+
+                for p in 1u16..=9 {
+                    prop_assert_eq!(merged.get(p), expected.get(&p).copied());
+                }
+                for (clock, ref_clock) in clocks.iter().zip(ref_clocks.iter()) {
+                    let expected_check = match ref_clock.get(&self_prod).copied() {
+                        Some(anc) if *anc.seq() >= self_seq => Err(anc),
+                        _ => Ok(()),
+                    };
+                    prop_assert_eq!(check_causal_clock_monotonic(clock, self_id), expected_check);
+                }
+            }
+        }
+    }
+}
