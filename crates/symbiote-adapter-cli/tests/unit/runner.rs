@@ -10859,6 +10859,15 @@ mod liveness_policy {
         assert_eq!(LivenessTimeoutSecs::MAX.as_u16(), MAX_LIVENESS_TIMEOUT_SECS);
         assert_eq!(LivenessTimeoutSecs::from_str("120"), Ok(default_live));
         assert!(LivenessTimeoutSecs::from_str("0").is_err());
+        let encoded_live = serde_json::to_string(&default_live).ok();
+        assert_eq!(
+            encoded_live
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<LivenessTimeoutSecs>(s).ok()),
+            Some(default_live)
+        );
+        assert!(serde_json::from_str::<LivenessTimeoutSecs>("0").is_err());
+        assert!(serde_json::from_str::<LivenessTimeoutSecs>("\"120\"").is_err());
 
         for (idx, &state) in LivenessState::members().iter().enumerate() {
             assert_eq!(state.index(), idx);

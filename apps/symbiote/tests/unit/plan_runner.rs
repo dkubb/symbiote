@@ -8468,4 +8468,382 @@ mod streaming_telemetry_and_interrupt {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn telemetry_emission_tracker_deduplicates_active_and_completed_snapshots() {
+        let mut tracker = super::super::execution::TelemetryEmissionTracker::default();
+        let mut lines = Vec::new();
+        let job_id = JobId::const_new::<1>();
+
+        let zero = symbiote_adapter_cli::WorkerProgressTelemetry {
+            job_id,
+            elapsed_ms: 0,
+            bytes_observed: 0,
+            idle_ms: 0,
+        };
+        let bytes_only =
+            symbiote_adapter_cli::WorkerProgressTelemetry { bytes_observed: 12, ..zero };
+        let elapsed_only = symbiote_adapter_cli::WorkerProgressTelemetry {
+            elapsed_ms: 50,
+            bytes_observed: 0,
+            ..zero
+        };
+
+        // Zero elapsed and zero bytes is suppressed; bytes-only emits once; duplicate is suppressed.
+        tracker.emit_active(&[zero, bytes_only, bytes_only], &mut |l| lines.push(l.to_owned()));
+        assert_eq!(lines.len(), 1);
+
+        // Completed with identical (elapsed_ms, bytes_observed) as prior is suppressed.
+        tracker.emit_completed(job_id, Some(bytes_only), &mut |l| lines.push(l.to_owned()));
+        assert_eq!(lines.len(), 1);
+
+        // Active with prior followed by zero completed snapshot still emits because prior was present.
+        tracker.emit_active(&[bytes_only], &mut |l| lines.push(l.to_owned()));
+        assert_eq!(lines.len(), 2);
+        tracker.emit_completed(job_id, Some(zero), &mut |l| lines.push(l.to_owned()));
+        assert_eq!(lines.len(), 3);
+
+        // Completed with no prior and zero elapsed is suppressed; elapsed > 0 emits; None is no-op.
+        tracker.emit_completed(job_id, Some(zero), &mut |l| lines.push(l.to_owned()));
+        assert_eq!(lines.len(), 3);
+        tracker.emit_completed(job_id, Some(elapsed_only), &mut |l| lines.push(l.to_owned()));
+        assert_eq!(lines.len(), 4);
+        tracker.emit_completed(job_id, None, &mut |l| lines.push(l.to_owned()));
+        assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn validate_concurrent_write_workdirs_handles_external_deps_and_reverse_step_order() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("workdir-reverse-order").ok()?;
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                concat!(
+                    "tasks:\n",
+                    "  - id: T-DONE\n",
+                    "    title: Completed prereq\n",
+                    "    status: completed\n",
+                    "  - id: T-FIRST\n",
+                    "    title: First runnable task\n",
+                    "    status: pending\n",
+                    "    depends_on:\n",
+                    "      - T-DONE\n",
+                    "  - id: T-SECOND\n",
+                    "    title: Dependent runnable task\n",
+                    "    status: pending\n",
+                    "    depends_on:\n",
+                    "      - T-FIRST\n",
+                ),
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let workdir =
+                symbiote_adapter_cli::WorkingDir::try_new(tmp.path.to_string_lossy().into_owned())
+                    .ok()?;
+            let mut steps: Vec<super::super::CompiledStepSummary> = compiled
+                .bindings()
+                .values()
+                .filter_map(|binding| {
+                    binding.task().map(|task| super::super::CompiledStepSummary::Task {
+                        transition_id: binding.transition_id(),
+                        task: task.clone(),
+                        working_dir: workdir.clone(),
+                    })
+                })
+                .collect();
+            steps.reverse();
+            assert_eq!(
+                validate_concurrent_write_workdirs(
+                    &steps,
+                    CliExecutionMode::WorkspaceWrite,
+                    Capacity::const_new::<2>(),
+                ),
+                Ok(())
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn classify_terminal_view_and_plan_serde_cover_composite_and_plan_domain_types() {
+        use symbiote_kernel::CapabilityId;
+        use symbiote_petri::{
+            GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionBody, TransitionId,
+            WorkflowNet,
+        };
+
+        let checked = (|| -> Option<()> {
+            let p_in = PlaceId::const_new::<1>();
+            let p_out = PlaceId::const_new::<2>();
+            let t_comp = TransitionId::const_new::<1>();
+            let child_wf =
+                symbiote_atlas::sequence(vec![CapabilityId::const_new::<1001>()]).ok()?;
+            let comp_net = PetriNet::try_new(
+                vec![p_in, p_out],
+                vec![
+                    Transition::try_new(
+                        t_comp,
+                        vec![InputPort::dependency(p_in, None)],
+                        vec![p_out],
+                        TransitionBody::Composite(Box::new(child_wf)),
+                    )
+                    .ok()?,
+                ],
+            )
+            .ok()?;
+            let comp_wf = WorkflowNet::try_new(comp_net, p_in, p_out, Vec::new()).ok()?;
+
+            let mut fake_runner = FakeProcessRunner::new();
+            fake_runner.push_stdout(agy_ok("child-ok"));
+            let worker = symbiote_adapter_cli::CliWorkerPort::with_clock(
+                symbiote_adapter_cli::CliProviderConfig::agy(),
+                fake_runner,
+                ManualClock::new(),
+                Vec::new(),
+            );
+            let mut coord = symbiote_runtime::Coordinator::with_context_sink(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                worker,
+                symbiote_runtime::DeterministicEnv::new(),
+                symbiote_scheduler::SchedulerPolicy::new(
+                    Capacity::const_new::<1>(),
+                    symbiote_scheduler::CausalFifoRanker,
+                ),
+                symbiote_context::ContextStore::new(),
+                symbiote_runtime::NoopContextSink,
+            );
+            drop(
+                coord
+                    .start_session(
+                        symbiote_kernel::SessionId::const_new::<1>(),
+                        comp_wf,
+                        symbiote_context::Context::try_new(vec!["comp".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            assert!(super::super::execution::classify_terminal_view(coord.view()).is_none());
+
+            let mut saw_ready_exit = false;
+            for _ in 0..8 {
+                drop(coord.tick().ok()?);
+                if !coord.view().ready_composite_exits().is_empty() {
+                    assert!(
+                        super::super::execution::classify_terminal_view(coord.view()).is_none()
+                    );
+                    saw_ready_exit = true;
+                    break;
+                }
+            }
+            assert!(saw_ready_exit);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn unrecoverable_in_doubt_at_budget_returns_none_for_synthetic_in_doubt() {
+        use symbiote_petri::GuardTag;
+        use symbiote_runtime::EventLogStore as _;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("synth-in-doubt-budget").ok()?;
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                concat!(
+                    "tasks:\n",
+                    "  - id: T-A\n",
+                    "    title: Root A\n",
+                    "    status: pending\n",
+                    "  - id: T-B\n",
+                    "    title: Root B\n",
+                    "    status: pending\n",
+                ),
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::All).ok()?;
+            let mut synth_coord = symbiote_runtime::Coordinator::with_context_sink(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
+                    symbiote_adapter_cli::CliProviderConfig::agy(),
+                    StreamingTestSpawner {
+                        polls_until_done: 100,
+                        observed_bytes: Arc::new(AtomicU64::new(0)),
+                        killed: Arc::new(AtomicBool::new(false)),
+                        spawns: Arc::new(AtomicUsize::new(0)),
+                        stdout: agy_ok("never"),
+                    },
+                    Arc::new(ManualClock::new()),
+                    Vec::new(),
+                ),
+                symbiote_runtime::DeterministicEnv::new(),
+                symbiote_scheduler::SchedulerPolicy::new(
+                    Capacity::const_new::<1>(),
+                    symbiote_scheduler::CausalFifoRanker,
+                ),
+                symbiote_context::ContextStore::new(),
+                symbiote_runtime::NoopContextSink,
+            );
+            drop(
+                synth_coord
+                    .start_session(
+                        symbiote_kernel::SessionId::const_new::<1>(),
+                        compiled.workflow().clone(),
+                        symbiote_context::Context::try_new(vec!["synth".to_owned()]).ok()?,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            drop(synth_coord.tick().ok()?);
+            drop(synth_coord.tick().ok()?);
+            // Recover with an unowned worker so mark_in_doubt accepts the in-flight synthetic job.
+            let snap = synth_coord.store().load_snapshot().ok()?;
+            let mut rec_store = symbiote_runtime::InMemoryEventLogStore::new();
+            for acc in snap.accepted {
+                drop(rec_store.persist_accepted(&acc));
+            }
+            let mut recovered = symbiote_runtime::Coordinator::recover_with_context_sink(
+                rec_store,
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
+                    symbiote_adapter_cli::CliProviderConfig::agy(),
+                    StreamingTestSpawner {
+                        polls_until_done: 100,
+                        observed_bytes: Arc::new(AtomicU64::new(0)),
+                        killed: Arc::new(AtomicBool::new(false)),
+                        spawns: Arc::new(AtomicUsize::new(0)),
+                        stdout: agy_ok("never"),
+                    },
+                    Arc::new(ManualClock::new()),
+                    Vec::new(),
+                ),
+                symbiote_runtime::DeterministicEnv::new(),
+                *synth_coord.policy(),
+                synth_coord.contexts().clone(),
+                symbiote_runtime::NoopContextSink,
+            )
+            .ok()?;
+            drop(recovered.mark_in_doubt(JobId::const_new::<1>()).ok()?);
+            assert_eq!(
+                super::super::execution::unrecoverable_in_doubt_at_budget(
+                    recovered.view(),
+                    &compiled,
+                    *recovered.policy(),
+                ),
+                Ok(None)
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn plan_domain_types_round_trip_serde_json_and_reject_invalid_values() {
+        fn check_serde<T>(val: T, bad: &str) -> Option<()>
+        where
+            T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + core::fmt::Debug,
+        {
+            let encoded = serde_json::to_string(&val).ok()?;
+            assert_eq!(serde_json::from_str::<T>(&encoded).ok(), Some(val));
+            assert!(serde_json::from_str::<T>(bad).is_err());
+            Some(())
+        }
+
+        let checked = (|| -> Option<()> {
+            check_serde(symbiote_plan::PlanYaml::try_new("tasks: []".to_owned()).ok()?, "\"\"")?;
+            check_serde(symbiote_plan::TaskId::try_new("T-1".to_owned()).ok()?, "\"\"")?;
+            check_serde(symbiote_plan::TaskTitle::try_new("Title".to_owned()).ok()?, "\"\"")?;
+            check_serde(symbiote_plan::TaskDescription::try_new("Desc".to_owned()).ok()?, "\"\"")?;
+            check_serde(
+                symbiote_plan::TaskBranch::try_new("dkubb/add/x".to_owned()).ok()?,
+                "\"\"",
+            )?;
+            check_serde(
+                symbiote_plan::TaskWorktreePath::try_new("/tmp/wt".to_owned()).ok()?,
+                "\"\"",
+            )?;
+            check_serde(symbiote_plan::TaskAssignee::try_new("alice".to_owned()).ok()?, "\"\"")?;
+            for status in [
+                symbiote_plan::TaskStatus::Pending,
+                symbiote_plan::TaskStatus::Active,
+                symbiote_plan::TaskStatus::Completed,
+                symbiote_plan::TaskStatus::Error,
+            ] {
+                check_serde(status, "\"invalid\"")?;
+            }
+            for filter in [
+                symbiote_plan::PlanFilter::All,
+                symbiote_plan::PlanFilter::Runnable,
+                symbiote_plan::PlanFilter::PendingOnly,
+            ] {
+                check_serde(filter, "\"invalid\"")?;
+            }
+            for kind in [PlanStepKind::PlanFork, PlanStepKind::Task, PlanStepKind::PlanJoin] {
+                check_serde(kind, "\"invalid\"")?;
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn validate_resume_state_readonly_rejects_missing_or_empty_event_log() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("resume-empty-state").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path.clone());
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+
+            // Empty directory (no event_log.jsonl) fails with empty_resume_state_error.
+            let empty_dir = tmp.path.join("empty-state");
+            fs::create_dir(&empty_dir).ok()?;
+            let empty_state_dir = tmp.state_dir("empty-state")?;
+            let missing_log = super::super::validate_resume_state_readonly(
+                &empty_state_dir,
+                &compiled,
+                &steps,
+                &bindings,
+                opts.capacity,
+            );
+            assert!(matches!(
+                missing_log,
+                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                    if detail.contains("zero persisted events")
+            ));
+
+            // Directory with zero-byte event_log.jsonl also hits empty_resume_state_error.
+            fs::write(empty_dir.join("event_log.jsonl"), b"").ok()?;
+            let zero_log = super::super::validate_resume_state_readonly(
+                &empty_state_dir,
+                &compiled,
+                &steps,
+                &bindings,
+                opts.capacity,
+            );
+            assert!(matches!(
+                zero_log,
+                Err(AppError::InvalidConfig { field: "state_dir", ref detail })
+                    if detail.contains("zero persisted events")
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

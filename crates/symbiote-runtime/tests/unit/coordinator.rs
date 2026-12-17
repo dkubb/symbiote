@@ -14239,10 +14239,19 @@ mod coordinator_steering_state {
                 );
                 assert_eq!(state.to_string(), state.as_str());
                 assert_eq!(state.is_paused(), !state.allows_admissions());
+                let encoded = serde_json::to_string(&state).ok();
+                assert_eq!(
+                    encoded
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<CoordinatorSteeringState>(s).ok()),
+                    Some(state)
+                );
             }
             assert_eq!(CoordinatorSteeringState::verus_from_index(2), None);
             assert_eq!(CoordinatorSteeringState::verus_parse_bytes(b"other"), None);
             assert!(CoordinatorSteeringState::from_str("other").is_err());
+            assert!(serde_json::from_str::<CoordinatorSteeringState>("\"other\"").is_err());
+            assert!(serde_json::from_str::<CoordinatorSteeringState>("123").is_err());
         }
     }
 }
@@ -14261,6 +14270,17 @@ mod steering_guidance {
             assert_eq!(valid.as_ref().map(SteeringGuidance::as_str), Ok("focus tests"));
             assert_eq!(valid.as_ref().map(ToString::to_string).as_deref(), Ok("focus tests"));
             assert_eq!(SteeringGuidance::from_str("  focus tests  "), valid);
+            if let Ok(ref guidance) = valid {
+                let encoded = serde_json::to_string(guidance).ok();
+                assert_eq!(
+                    encoded
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<SteeringGuidance>(s).ok()),
+                    Some(guidance.clone())
+                );
+            }
+            assert!(serde_json::from_str::<SteeringGuidance>("\"   \"").is_err());
+            assert!(serde_json::from_str::<SteeringGuidance>("123").is_err());
             assert_eq!(valid.map(SteeringGuidance::into_inner).as_deref(), Ok("focus tests"));
             assert!(SteeringGuidance::try_new("   ".to_owned()).is_err());
             assert!(SteeringGuidance::from_str("   ").is_err());

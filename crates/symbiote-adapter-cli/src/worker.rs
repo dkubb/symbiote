@@ -949,6 +949,34 @@ enum PreparedCliJob {
     Command { spec: CommandSpec, schema_file: Option<CodexSchemaTempFile> },
 }
 
+fn enqueue_pending_steering(
+    pending: &mut BTreeMap<JobId, Vec<SteeringGuidance>>,
+    job: JobId,
+    guidance: &[SteeringGuidance],
+) {
+    if !guidance.is_empty() {
+        pending.entry(job).or_default().extend(guidance.iter().cloned());
+    }
+}
+
+fn enqueue_completed_cli_job(
+    failure_diagnostics: &mut FailureDiagnosticCache,
+    completed_telemetry: &mut CompletedTelemetryCache,
+    reports: &mut VecDeque<WorkerReport<String>>,
+    done: CompletedCliJob,
+) {
+    if let Some(diag) = done.diagnostic {
+        failure_diagnostics.record(done.job_id, diag);
+    }
+    if let Some(telemetry) = done.telemetry {
+        completed_telemetry.record(telemetry);
+    }
+    reports.push_back(done.report);
+    if let Some(follow_up) = done.follow_up {
+        reports.push_back(follow_up);
+    }
+}
+
 fn append_steering_guidance(mut rendered: String, steering: &[SteeringGuidance]) -> String {
     if steering.is_empty() {
         return rendered;
@@ -1638,9 +1666,7 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     }
 
     fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
-        if !guidance.is_empty() {
-            self.pending_steering.entry(job).or_default().extend(guidance.iter().cloned());
-        }
+        enqueue_pending_steering(&mut self.pending_steering, job, guidance);
     }
 }
 
@@ -1720,6 +1746,101 @@ struct CompletedCliJob {
     telemetry: Option<WorkerProgressTelemetry>,
 }
 
+fn record_observed_bytes(
+    observed: u64,
+    last_observed_bytes: &mut u64,
+    now: MonotonicInstant,
+    last_activity_at: &mut MonotonicInstant,
+) {
+    if observed > *last_observed_bytes {
+        *last_observed_bytes = observed;
+        *last_activity_at = now;
+    }
+}
+
+fn update_activity_and_check_liveness(
+    observed: u64,
+    last_observed_bytes: &mut u64,
+    poll_now: MonotonicInstant,
+    last_activity_at: &mut MonotonicInstant,
+    liveness_timeout: Option<LivenessTimeoutSecs>,
+) -> Option<StopReason> {
+    record_observed_bytes(observed, last_observed_bytes, poll_now, last_activity_at);
+    let timeout = liveness_timeout?;
+    let idle_ms = poll_now.saturating_duration_since(*last_activity_at);
+    (idle_ms >= timeout.as_millis()).then_some(StopReason::LivenessTimedOut { timeout })
+}
+
+fn check_deadline_expired(
+    deadline: MonotonicInstant,
+    deadline_epoch_ms: Option<EpochMillis>,
+    clock: &dyn ClockPort,
+) -> (bool, MonotonicInstant) {
+    let now = clock.now();
+    let expired = now.has_reached(deadline)
+        || deadline_epoch_ms
+            .is_some_and(|epoch_deadline| clock.now_epoch_millis().has_reached(epoch_deadline));
+    (expired, now)
+}
+
+fn build_telemetry_snapshot(
+    job_id: JobId,
+    started_at: MonotonicInstant,
+    last_activity_at: MonotonicInstant,
+    last_observed_bytes: u64,
+    handle_bytes: u64,
+    now: MonotonicInstant,
+) -> WorkerProgressTelemetry {
+    WorkerProgressTelemetry {
+        job_id,
+        elapsed_ms: now.saturating_duration_since(started_at),
+        bytes_observed: last_observed_bytes.max(handle_bytes),
+        idle_ms: now.saturating_duration_since(last_activity_at),
+    }
+}
+
+fn finish_running_exit(
+    job_id: JobId,
+    provider: CliProviderKind,
+    output: &ProcessOutput,
+    after_expired: bool,
+    finish_now: MonotonicInstant,
+    last_observed_bytes: &mut u64,
+    last_activity_at: &mut MonotonicInstant,
+) -> CompletedCliJob {
+    let output_bytes =
+        u64::try_from(output.stdout.len().saturating_add(output.stderr.len())).unwrap_or(u64::MAX);
+    record_observed_bytes(output_bytes, last_observed_bytes, finish_now, last_activity_at);
+    if after_expired {
+        return StopReason::TimedOut.into_confirmed_completion(job_id);
+    }
+    let (report, diagnostic) = translate_cli_output(provider, job_id, output);
+    CompletedCliJob { job_id, report, follow_up: None, diagnostic, telemetry: None }
+}
+
+fn finish_running_poll_error(
+    job_id: JobId,
+    err: &ProcessError,
+    kill_succeeded: bool,
+) -> Result<CompletedCliJob, StopReason> {
+    let is_timeout = matches!(err, ProcessError::TimedOut { .. });
+    let diag = diagnostic_from_process_error(err);
+    if kill_succeeded {
+        let reason = diag.reason();
+        Ok(CompletedCliJob {
+            job_id,
+            report: WorkerReport::Failed { job: job_id, reason },
+            follow_up: None,
+            diagnostic: Some(diag),
+            telemetry: None,
+        })
+    } else if is_timeout {
+        Err(StopReason::TimedOut)
+    } else {
+        Err(StopReason::PollFailure(diag))
+    }
+}
+
 #[derive(Debug)]
 struct LiveProcess<H> {
     handle: H,
@@ -1739,11 +1860,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         deadline_epoch_ms: Option<EpochMillis>,
         clock: &C,
     ) -> (bool, MonotonicInstant) {
-        let now = clock.now();
-        let expired = now.has_reached(deadline)
-            || deadline_epoch_ms
-                .is_some_and(|epoch_deadline| clock.now_epoch_millis().has_reached(epoch_deadline));
-        (expired, now)
+        check_deadline_expired(deadline, deadline_epoch_ms, clock)
     }
 
     fn record_heartbeat<C: ClockPort>(&mut self, clock: &C) {
@@ -1755,13 +1872,14 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         job_id: JobId,
         now: MonotonicInstant,
     ) -> WorkerProgressTelemetry {
-        let bytes_observed = self.last_observed_bytes.max(self.handle.observed_output_bytes());
-        WorkerProgressTelemetry {
+        build_telemetry_snapshot(
             job_id,
-            elapsed_ms: now.saturating_duration_since(self.started_at),
-            bytes_observed,
-            idle_ms: now.saturating_duration_since(self.last_activity_at),
-        }
+            self.started_at,
+            self.last_activity_at,
+            self.last_observed_bytes,
+            self.handle.observed_output_bytes(),
+            now,
+        )
     }
 
     fn telemetry_snapshot<C: ClockPort>(
@@ -1842,78 +1960,47 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             Ok(Some(output)) => {
                 let (after_expired, finish_now) =
                     Self::check_expired(self.deadline, self.deadline_epoch_ms, clock);
-                let output_bytes =
-                    u64::try_from(output.stdout.len().saturating_add(output.stderr.len()))
-                        .unwrap_or(u64::MAX);
-                if output_bytes > self.last_observed_bytes {
-                    self.last_observed_bytes = output_bytes;
-                    self.last_activity_at = finish_now;
-                }
-                if after_expired {
-                    return Some((
-                        StopReason::TimedOut.into_confirmed_completion(job_id),
-                        finish_now,
-                    ));
-                }
-                let (report, diagnostic) = translate_cli_output(provider, job_id, &output);
-                Some((
-                    CompletedCliJob {
-                        job_id,
-                        report,
-                        follow_up: None,
-                        diagnostic,
-                        telemetry: None,
-                    },
+                let completed = finish_running_exit(
+                    job_id,
+                    provider,
+                    &output,
+                    after_expired,
                     finish_now,
-                ))
+                    &mut self.last_observed_bytes,
+                    &mut self.last_activity_at,
+                );
+                Some((completed, finish_now))
             }
             Ok(None) => {
                 let observed = self.handle.observed_output_bytes();
-                if observed > self.last_observed_bytes {
-                    self.last_observed_bytes = observed;
-                    self.last_activity_at = poll_now;
-                }
-                if let Some(liveness_timeout) = self.liveness_timeout {
-                    let idle_ms = poll_now.saturating_duration_since(self.last_activity_at);
-                    if idle_ms >= liveness_timeout.as_millis() {
-                        let reason = StopReason::LivenessTimedOut { timeout: liveness_timeout };
-                        if self.handle.kill().is_ok() {
-                            return Some((reason.into_confirmed_completion(job_id), poll_now));
-                        }
-                        self.state = LiveProcessState::Stopping {
-                            reason,
-                            attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
-                        };
+                if let Some(reason) = update_activity_and_check_liveness(
+                    observed,
+                    &mut self.last_observed_bytes,
+                    poll_now,
+                    &mut self.last_activity_at,
+                    self.liveness_timeout,
+                ) {
+                    if self.handle.kill().is_ok() {
+                        return Some((reason.into_confirmed_completion(job_id), poll_now));
                     }
+                    self.state = LiveProcessState::Stopping {
+                        reason,
+                        attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
+                    };
                 }
                 None
             }
             Err(err) => {
-                let is_timeout = matches!(err, ProcessError::TimedOut { .. });
-                let diag = diagnostic_from_process_error(&err);
-                if self.handle.kill().is_ok() {
-                    let reason = diag.reason();
-                    Some((
-                        CompletedCliJob {
-                            job_id,
-                            report: WorkerReport::Failed { job: job_id, reason },
-                            follow_up: None,
-                            diagnostic: Some(diag),
-                            telemetry: None,
-                        },
-                        poll_now,
-                    ))
-                } else {
-                    let stop_reason = if is_timeout {
-                        StopReason::TimedOut
-                    } else {
-                        StopReason::PollFailure(diag)
-                    };
-                    self.state = LiveProcessState::Stopping {
-                        reason: stop_reason,
-                        attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
-                    };
-                    None
+                let kill_ok = self.handle.kill().is_ok();
+                match finish_running_poll_error(job_id, &err, kill_ok) {
+                    Ok(completed) => Some((completed, poll_now)),
+                    Err(stop_reason) => {
+                        self.state = LiveProcessState::Stopping {
+                            reason: stop_reason,
+                            attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
+                        };
+                        None
+                    }
                 }
             }
         }
@@ -2306,16 +2393,12 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
     }
 
     fn enqueue_completed_job(&mut self, done: CompletedCliJob) {
-        if let Some(diag) = done.diagnostic {
-            self.failure_diagnostics.record(done.job_id, diag);
-        }
-        if let Some(telemetry) = done.telemetry {
-            self.completed_telemetry.record(telemetry);
-        }
-        self.reports.push_back(done.report);
-        if let Some(follow_up) = done.follow_up {
-            self.reports.push_back(follow_up);
-        }
+        enqueue_completed_cli_job(
+            &mut self.failure_diagnostics,
+            &mut self.completed_telemetry,
+            &mut self.reports,
+            done,
+        );
     }
 }
 
@@ -2607,9 +2690,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     }
 
     fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
-        if !guidance.is_empty() {
-            self.pending_steering.entry(job).or_default().extend(guidance.iter().cloned());
-        }
+        enqueue_pending_steering(&mut self.pending_steering, job, guidance);
     }
 }
 

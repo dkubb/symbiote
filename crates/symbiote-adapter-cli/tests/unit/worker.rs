@@ -6478,4 +6478,49 @@ mod concurrent_cli_worker_port {
         assert_eq!(synth_worker.dispatch(synth_job), Ok(()));
         assert_eq!(synth_worker.active_job_telemetry(), Vec::new());
     }
+
+    #[test]
+    fn completed_telemetry_and_failure_diagnostic_caches_replace_and_evict_bounded_entries() {
+        let mut telemetry_cache = super::super::CompletedTelemetryCache::new();
+        let mut diagnostic_cache = super::super::FailureDiagnosticCache::new();
+        let cap = super::super::MAX_RETAINED_FAILURE_DIAGNOSTICS;
+        let first_id = JobId::const_new::<1>();
+
+        // Fill up to capacity + 1 to trigger oldest-entry eviction.
+        for raw in 1..=(cap as u64 + 1) {
+            if let Ok(job_id) = JobId::try_new(raw) {
+                telemetry_cache.record(super::super::WorkerProgressTelemetry {
+                    job_id,
+                    elapsed_ms: raw,
+                    bytes_observed: raw * 2,
+                    idle_ms: 0,
+                });
+                diagnostic_cache.record(
+                    job_id,
+                    CliFailureDiagnostic::from_kind(super::super::CliFailureKind::TimedOut, None),
+                );
+            }
+        }
+        assert_eq!(telemetry_cache.get(first_id), None);
+        assert_eq!(diagnostic_cache.get(first_id), None);
+
+        // Overwrite an existing retained entry to cover the in-place replacement branch.
+        let retained_id = JobId::const_new::<2>();
+        let updated = super::super::WorkerProgressTelemetry {
+            job_id: retained_id,
+            elapsed_ms: 999,
+            bytes_observed: 42,
+            idle_ms: 7,
+        };
+        telemetry_cache.record(updated);
+        assert_eq!(telemetry_cache.get(retained_id), Some(updated));
+        diagnostic_cache.record(
+            retained_id,
+            CliFailureDiagnostic::from_kind(super::super::CliFailureKind::Cancelled, None),
+        );
+        assert_eq!(
+            diagnostic_cache.get(retained_id).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::Cancelled)
+        );
+    }
 }

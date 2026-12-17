@@ -152,6 +152,28 @@ impl<'a> WorktreeProvenanceTracker<'a> {
         }
         Ok(())
     }
+
+    pub(super) fn prepare_for_tick_opt(
+        tracker: Option<&mut Self>,
+        view: ExecutionView<'_>,
+        policy: SchedulerPolicy<CausalFifoRanker>,
+        tick_mode: TickMode,
+    ) {
+        if let Some(tracker) = tracker {
+            tracker.prepare_for_tick(view, policy, tick_mode);
+        }
+    }
+
+    pub(super) fn on_progressed_fact_opt(
+        tracker: Option<&mut Self>,
+        view: ExecutionView<'_>,
+        fact: &Fact,
+    ) -> Result<(), AppError> {
+        if let Some(tracker) = tracker {
+            tracker.on_progressed_fact(view, fact)?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn load_active_worktree_starts(
@@ -580,15 +602,12 @@ pub(super) struct TelemetryEmissionTracker {
 }
 
 impl TelemetryEmissionTracker {
-    fn emit_active<SP, Clk>(
+    pub(super) fn emit_active(
         &mut self,
-        worker: &ConcurrentCliWorkerPort<SP, Clk>,
+        snapshots: &[symbiote_adapter_cli::WorkerProgressTelemetry],
         progress: &mut dyn FnMut(&str),
-    ) where
-        SP: ProcessSpawner,
-        Clk: symbiote_runtime::ClockPort,
-    {
-        for snapshot in worker.active_job_telemetry() {
+    ) {
+        for &snapshot in snapshots {
             let current = (snapshot.elapsed_ms, snapshot.bytes_observed);
             if (snapshot.elapsed_ms > 0 || snapshot.bytes_observed > 0)
                 && self.last_emitted.get(&snapshot.job_id).copied() != Some(current)
@@ -600,23 +619,37 @@ impl TelemetryEmissionTracker {
         }
     }
 
-    fn emit_completed<SP, Clk>(
+    pub(super) fn emit_completed(
         &mut self,
         job_id: JobId,
-        worker: &ConcurrentCliWorkerPort<SP, Clk>,
+        snapshot: Option<symbiote_adapter_cli::WorkerProgressTelemetry>,
         progress: &mut dyn FnMut(&str),
-    ) where
-        SP: ProcessSpawner,
-        Clk: symbiote_runtime::ClockPort,
-    {
+    ) {
         let prior = self.last_emitted.remove(&job_id);
-        if let Some(snapshot) = worker.completed_job_telemetry(job_id) {
+        if let Some(snapshot) = snapshot {
             let current = (snapshot.elapsed_ms, snapshot.bytes_observed);
             if (snapshot.elapsed_ms > 0 || prior.is_some()) && prior != Some(current) {
                 let event = WorkerTelemetryEvent::from_worker_progress(snapshot);
                 progress(&format_worker_telemetry_ndjson(&event));
             }
         }
+    }
+}
+
+fn emit_progressed_fact_inner(
+    accepted: &Accepted<Fact>,
+    compiled: &CompiledPlan,
+    failure_diagnostic: Option<&symbiote_adapter_cli::CliFailureDiagnostic>,
+    completed_telemetry: Option<symbiote_adapter_cli::WorkerProgressTelemetry>,
+    telemetry: &mut TelemetryEmissionTracker,
+    progress: &mut dyn FnMut(&str),
+) {
+    progress(&format_fact_progress_ndjson_with_diagnostic(accepted, compiled, failure_diagnostic));
+    if let Fact::JobSucceeded { job, .. }
+    | Fact::JobFailed { job, .. }
+    | Fact::JobCancelled { job, .. } = accepted.payload()
+    {
+        telemetry.emit_completed(*job, completed_telemetry, progress);
     }
 }
 
@@ -634,13 +667,41 @@ pub(super) fn emit_progressed_fact<SP, Clk>(
         Fact::JobFailed { job, .. } => worker.failure_diagnostic(*job),
         _ => None,
     };
-    progress(&format_fact_progress_ndjson_with_diagnostic(accepted, compiled, failure_diagnostic));
-    if let Fact::JobSucceeded { job, .. }
-    | Fact::JobFailed { job, .. }
-    | Fact::JobCancelled { job, .. } = accepted.payload()
-    {
-        telemetry.emit_completed(*job, worker, progress);
-    }
+    let completed_telemetry = match accepted.payload() {
+        Fact::JobSucceeded { job, .. }
+        | Fact::JobFailed { job, .. }
+        | Fact::JobCancelled { job, .. } => worker.completed_job_telemetry(*job),
+        _ => None,
+    };
+    emit_progressed_fact_inner(
+        accepted,
+        compiled,
+        failure_diagnostic,
+        completed_telemetry,
+        telemetry,
+        progress,
+    );
+}
+
+fn plan_interrupt_cancellations(admitted: &AdmittedJobClassification) -> Vec<(JobId, bool)> {
+    admitted
+        .in_flight_jobs
+        .iter()
+        .map(|job| (job.job_id, admitted.in_flight_cancel_requested.contains(&job.job_id)))
+        .collect()
+}
+
+fn finish_interrupt_emission(
+    persistence: StatePersistenceMode,
+    cancelled_job_ids: &[JobId],
+    progress: &mut dyn FnMut(&str),
+) -> AppError {
+    let resumability = match persistence {
+        StatePersistenceMode::Durable => BudgetStopResumability::Resumable,
+        StatePersistenceMode::Transient => BudgetStopResumability::Transient,
+    };
+    progress(&format_interrupted_ndjson(resumability, cancelled_job_ids));
+    AppError::Interrupted { resumability }
 }
 
 fn handle_interrupt<S, C, SP, Clk, A>(
@@ -667,13 +728,14 @@ where
         None,
     ));
     let admitted = classify_admitted_jobs(coord.view(), params.compiled);
-    let mut cancelled_job_ids = Vec::with_capacity(admitted.in_flight_jobs.len());
-    for job in &admitted.in_flight_jobs {
-        cancelled_job_ids.push(job.job_id);
-        if admitted.in_flight_cancel_requested.contains(&job.job_id) {
-            coord.worker_mut().send_cancel(job.job_id);
+    let actions = plan_interrupt_cancellations(&admitted);
+    let mut cancelled_job_ids = Vec::with_capacity(actions.len());
+    for (job_id, already_requested) in actions {
+        cancelled_job_ids.push(job_id);
+        if already_requested {
+            coord.worker_mut().send_cancel(job_id);
         } else {
-            let accepted = coord.request_cancel(job.job_id)?;
+            let accepted = coord.request_cancel(job_id)?;
             progress(&format_fact_progress_ndjson(&accepted, params.compiled));
         }
     }
@@ -682,17 +744,14 @@ where
         let TickOutcome::Progressed(accepted) = coord.tick_with_mode(TickMode::DrainOnly)? else {
             break;
         };
-        if let Some(tracker) = worktree_tracker.as_deref_mut() {
-            tracker.on_progressed_fact(coord.view(), accepted.payload())?;
-        }
+        WorktreeProvenanceTracker::on_progressed_fact_opt(
+            worktree_tracker.as_deref_mut(),
+            coord.view(),
+            accepted.payload(),
+        )?;
         emit_progressed_fact(&accepted, params.compiled, coord.worker(), telemetry, progress);
     }
-    let resumability = match persistence {
-        StatePersistenceMode::Durable => BudgetStopResumability::Resumable,
-        StatePersistenceMode::Transient => BudgetStopResumability::Transient,
-    };
-    progress(&format_interrupted_ndjson(resumability, &cancelled_job_ids));
-    Ok(AppError::Interrupted { resumability })
+    Ok(finish_interrupt_emission(persistence, &cancelled_job_ids, progress))
 }
 
 pub(super) fn check_normal_in_doubt_halt(
@@ -834,17 +893,23 @@ where
 
         let tick_mode =
             if matches!(mode, LoopMode::Normal) { TickMode::Normal } else { TickMode::DrainOnly };
-        if let Some(tracker) = worktree_tracker.as_deref_mut() {
-            tracker.prepare_for_tick(coord.view(), *coord.policy(), tick_mode);
-        }
+        WorktreeProvenanceTracker::prepare_for_tick_opt(
+            worktree_tracker.as_deref_mut(),
+            coord.view(),
+            *coord.policy(),
+            tick_mode,
+        );
         let outcome = coord.tick_with_mode(tick_mode)?;
         if matches!(outcome, TickOutcome::Blocked(_)) {
-            telemetry.emit_active(coord.worker(), progress);
+            let active = coord.worker().active_job_telemetry();
+            telemetry.emit_active(&active, progress);
         }
-        if let TickOutcome::Progressed(ref accepted) = outcome
-            && let Some(tracker) = worktree_tracker.as_deref_mut()
-        {
-            tracker.on_progressed_fact(coord.view(), accepted.payload())?;
+        if let TickOutcome::Progressed(ref accepted) = outcome {
+            WorktreeProvenanceTracker::on_progressed_fact_opt(
+                worktree_tracker.as_deref_mut(),
+                coord.view(),
+                accepted.payload(),
+            )?;
         }
         match apply_tick_outcome(
             outcome,

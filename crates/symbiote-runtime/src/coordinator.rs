@@ -369,6 +369,35 @@ impl fmt::Display for SteeringError {
 
 impl core::error::Error for SteeringError {}
 
+fn push_pending_guidance(
+    queue: &mut VecDeque<SteeringGuidance>,
+    guidance: SteeringGuidance,
+) -> Result<usize, SteeringError> {
+    if queue.len() >= MAX_PENDING_STEERING_GUIDANCE {
+        return Err(SteeringError::QueueFull { max: MAX_PENDING_STEERING_GUIDANCE });
+    }
+    queue.push_back(guidance);
+    Ok(queue.len())
+}
+
+fn deliver_pending_guidance(
+    queue: &VecDeque<SteeringGuidance>,
+    deliver: &mut dyn FnMut(&[SteeringGuidance]),
+) -> bool {
+    if queue.is_empty() {
+        return false;
+    }
+    let guidance: Vec<SteeringGuidance> = queue.iter().cloned().collect();
+    deliver(&guidance);
+    true
+}
+
+fn clear_delivered_guidance(queue: &mut VecDeque<SteeringGuidance>, delivered: bool) {
+    if delivered {
+        queue.clear();
+    }
+}
+
 /// Typed runtime error returned by [`Coordinator`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -964,11 +993,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
     /// Returns [`SteeringError::QueueFull`] when [`MAX_PENDING_STEERING_GUIDANCE`]
     /// guidance entries are already buffered.
     pub fn inject_guidance(&mut self, guidance: SteeringGuidance) -> Result<usize, SteeringError> {
-        if self.pending_guidance.len() >= MAX_PENDING_STEERING_GUIDANCE {
-            return Err(SteeringError::QueueFull { max: MAX_PENDING_STEERING_GUIDANCE });
-        }
-        self.pending_guidance.push_back(guidance);
-        Ok(self.pending_guidance.len())
+        push_pending_guidance(&mut self.pending_guidance, guidance)
     }
 
     /// Borrow the FIFO queue of pending [`SteeringGuidance`] awaiting delivery
@@ -2136,16 +2161,12 @@ where
             deadline_epoch_ms,
             producer_descriptor_id,
         })?;
-        let had_guidance = !self.pending_guidance.is_empty();
-        if had_guidance {
-            let guidance: Vec<SteeringGuidance> = self.pending_guidance.iter().cloned().collect();
-            self.worker.deliver_steering_guidance(job_id, &guidance);
-        }
+        let had_guidance = deliver_pending_guidance(&self.pending_guidance, &mut |guidance| {
+            self.worker.deliver_steering_guidance(job_id, guidance);
+        });
         match self.worker.dispatch(dispatched) {
             Ok(()) => {
-                if had_guidance {
-                    self.pending_guidance.clear();
-                }
+                clear_delivered_guidance(&mut self.pending_guidance, had_guidance);
                 if self.worker.job_ownership(job_id).is_owned() {
                     let _ = self.owned_jobs.insert(job_id);
                 }
