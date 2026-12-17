@@ -227,3 +227,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then varying only the fault seed preserves the generated WorkflowNet topology and scheduler policy identically while changing injected faults
       And varying only the schedule seed preserves the generated WorkflowNet topology identically while independently exploring scheduling policies
       And per-dimension shrinking converges monotonically to the exact minimal failing three-seed triple with structured reporting in simulation and sweep reports
+
+  Rule: Strict default DST oracles fail closed on cancel lineage, splice isolation, worker ownership, stranded jobs, secret echo, working directory, and fault-fired floors
+
+    @SIM-24 @DST
+    Scenario: Strict default simulation oracles reject injected defects and pass across chaos runs
+      Given strict default DST oracles enabled across simulation drivers and negative-control defect fixtures
+      When chaos simulations run alongside negative-control probes for cancel lineage, splice revision collision, worker ownership retention, stranded non-terminal Jobs, secret echo, working directory mismatch, and under-fired fault sweeps
+      Then every valid chaos simulation satisfies all strict default oracles cleanly
+      And every negative-control defect fails closed with its exact typed oracle error

@@ -1433,3 +1433,43 @@ fn sim_23_three_seed_separation_isolates_workflow_schedule_and_fault_dimensions(
         }
     }
 }
+
+/// Bound to `spec/features/sim.feature` (`@SIM-24`).
+#[test]
+fn sim_24_strict_default_oracles_enforce_lineage_ownership_isolation_secret_workdir_and_fault_floors()
+ {
+    use symbiote_sim::{
+        FaultFiredCounts, FaultFiredFloor, OracleError, check_min_faults_fired,
+        check_no_secret_echo, check_working_dir_contract,
+    };
+
+    // Valid chaos simulations enforce cancel-lineage, splice-isolation, no-stranded-jobs,
+    // and worker-ownership oracles by default.
+    for seed in 1u64..=6 {
+        let demo = run_hierarchical_splice_demo(seed, FaultProfile::chaos());
+        assert!(demo.is_ok(), "strict-oracle demo seed {seed} failed: {demo:?}");
+        let generated = run_generated_workflow_chaos(seed);
+        assert!(generated.is_ok(), "strict-oracle generated seed {seed} failed: {generated:?}");
+    }
+
+    // Secret-echo negative control & clean pass.
+    assert_eq!(check_no_secret_echo(&["normal output"], &["top-secret-token"]), Ok(()));
+    assert_eq!(
+        check_no_secret_echo(&["err: leaked top-secret-token"], &["top-secret-token"]),
+        Err(OracleError::SecretEchoDetected { output_index: 0 })
+    );
+
+    // Working-directory contract check.
+    assert_eq!(check_working_dir_contract(Some("/workspace/wt"), Some("/workspace/wt")), Ok(()));
+    assert!(matches!(
+        check_working_dir_contract(Some("/workspace/wt"), Some("/other")),
+        Err(OracleError::WorkingDirMismatch { .. })
+    ));
+
+    // Minimum fault-fired floor enforcement for 10+ seed chaos sweeps.
+    let floor = FaultFiredFloor::for_chaos_sweep(FaultProfile::chaos(), 10);
+    assert!(matches!(
+        check_min_faults_fired(FaultFiredCounts::default(), floor),
+        Err(OracleError::InsufficientFaultsFired { fault_class: "crashes", .. })
+    ));
+}

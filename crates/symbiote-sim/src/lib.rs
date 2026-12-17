@@ -109,10 +109,13 @@ pub use crate::nested_terminal_chaos::{
     run_nested_terminal_chaos_scenario,
 };
 pub use crate::oracle::{
-    ConfluenceReport, InvariantOracle, OracleError, StateFingerprint, check_disjoint_event_ids,
-    check_fingerprint_match, check_last_submission_ranked_prefix, check_ranked_prefix,
-    check_step_invariants, check_step_invariants_with_contexts, check_store_parity,
-    verify_producer_provenance, verify_replay_confluence, verify_replay_confluence_with_contexts,
+    ConfluenceReport, FaultFiredCounts, FaultFiredFloor, InvariantOracle, OracleError,
+    StateFingerprint, check_cancel_lineage, check_disjoint_event_ids, check_fingerprint_match,
+    check_last_submission_ranked_prefix, check_min_faults_fired, check_no_secret_echo,
+    check_no_stranded_jobs, check_ranked_prefix, check_splice_isolation, check_step_invariants,
+    check_step_invariants_with_contexts, check_store_parity, check_worker_clean_on_completion,
+    check_worker_ownership_on_completion, check_working_dir_contract, verify_producer_provenance,
+    verify_replay_confluence, verify_replay_confluence_with_contexts,
 };
 pub use crate::plan_chaos::{
     PlanChaosReport, generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos,

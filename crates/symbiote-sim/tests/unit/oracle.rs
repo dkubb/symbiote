@@ -4079,3 +4079,296 @@ mod verify_producer_provenance {
         }
     }
 }
+
+mod strict_default_oracles {
+    use symbiote_atlas::sequence;
+    use symbiote_context::{Context, ContextId, ContextStore};
+    use symbiote_kernel::{
+        CapabilityId, Command, ExecutionState, Fact, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId,
+        SessionId,
+    };
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{
+        DispatchedJob, ProducerProvenance, WorkerError, WorkerJobOwnership, WorkerPort,
+        WorkerReport, WorkerRetentionState,
+    };
+
+    use super::super::{
+        FaultFiredCounts, FaultFiredFloor, OracleError, check_cancel_lineage_facts,
+        check_min_faults_fired, check_no_secret_echo, check_no_stranded_jobs,
+        check_splice_isolation, check_splice_isolation_facts, check_worker_clean_on_completion,
+        check_worker_ownership_on_completion, check_working_dir_contract,
+    };
+    use crate::fault::{FaultProfile, Percent};
+
+    struct OwnershipProbeWorker {
+        owned_job: Option<JobId>,
+        retaining: bool,
+    }
+
+    impl WorkerPort<String> for OwnershipProbeWorker {
+        fn producer_provenance(&self, _job: &DispatchedJob<String>) -> ProducerProvenance {
+            ProducerProvenance::Synthetic
+        }
+
+        fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn send_cancel(&mut self, _job: JobId) {}
+
+        fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            None
+        }
+
+        fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+            if self.owned_job == Some(job) {
+                WorkerJobOwnership::Owned
+            } else {
+                WorkerJobOwnership::Unknown
+            }
+        }
+
+        fn retention_state(&self) -> WorkerRetentionState {
+            if self.retaining {
+                WorkerRetentionState::RetainingWork
+            } else {
+                WorkerRetentionState::Clean
+            }
+        }
+    }
+
+    #[test]
+    fn displays_all_new_strict_oracle_error_variants() {
+        let errs = [
+            OracleError::SecretEchoDetected { output_index: 2 },
+            OracleError::WorkingDirMismatch {
+                expected: Some("/work/a".to_owned()),
+                observed: Some("/work/b".to_owned()),
+            },
+            OracleError::WorkerOwnershipViolation {
+                job: JobId::const_new::<3>(),
+                detail: "terminal_job_still_owned",
+            },
+            OracleError::StrandedJobDetected {
+                job: JobId::const_new::<4>(),
+                phase: JobPhase::InDoubt,
+            },
+            OracleError::InsufficientFaultsFired {
+                fault_class: "crashes",
+                observed: 0,
+                minimum: 1,
+            },
+        ];
+        for err in errs {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+
+    #[test]
+    fn cancel_lineage_and_splice_isolation_negative_controls_fail_closed() {
+        let j1 = JobId::const_new::<1>();
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        if let (Ok(e1), Ok(e2), Ok(e3)) = (
+            symbiote_event_log::EventId::try_new(1, 1),
+            symbiote_event_log::EventId::try_new(1, 2),
+            symbiote_event_log::EventId::try_new(1, 3),
+        ) {
+            let ack_then_success = [
+                Fact::CancelAcknowledged { job: j1, causes: vec![e1] },
+                Fact::JobSucceeded {
+                    job: j1,
+                    outcome: tag,
+                    output_context_id: ctx,
+                    proposed_expansion: None,
+                    causes: vec![e1],
+                },
+            ];
+            assert_eq!(
+                check_cancel_lineage_facts(&ack_then_success),
+                Err(OracleError::StateMismatch { field: "cancel_lineage_observed_success" })
+            );
+
+            let duplicate_rev = [
+                Fact::SpliceAdmitted {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event: e2,
+                    new_revision: RevisionId::const_new::<2>(),
+                    causes: vec![e2],
+                },
+                Fact::SpliceAdmitted {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event: e3,
+                    new_revision: RevisionId::const_new::<2>(),
+                    causes: vec![e3],
+                },
+            ];
+            assert_eq!(
+                check_splice_isolation_facts(&duplicate_rev),
+                Err(OracleError::StateMismatch { field: "splice_revision_collision" })
+            );
+        }
+    }
+
+    #[test]
+    fn stranded_job_and_worker_ownership_negative_controls_fail_closed() {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
+        let mut contexts = ContextStore::new();
+        let init_ctx = contexts.intern(Context::singleton("init".to_owned())).ok();
+        let eid = |seq: u64| symbiote_event_log::EventId::try_new(1, seq).ok();
+        if let (Some(wf), Some(ctx_id), Some(e1), Some(e2), Some(e3), Some(e4), Some(e5)) =
+            (wf, init_ctx, eid(1), eid(2), eid(3), eid(4), eid(5))
+        {
+            let mut state = ExecutionState::new();
+            let job1 = JobId::const_new::<1>();
+            let cmds = [
+                (
+                    e1,
+                    Command::StartSession {
+                        session: SessionId::const_new::<1>(),
+                        workflow: wf,
+                        initial_context_id: ctx_id,
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                ),
+                (
+                    e2,
+                    Command::CreateJob {
+                        job: job1,
+                        scope: ROOT_SCOPE_ID,
+                        transition: symbiote_petri::TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                ),
+            ];
+            for (ev, cmd) in cmds {
+                assert!(state.apply(symbiote_event_log::Proposal::new(ev, cmd)).is_ok());
+            }
+            assert_eq!(check_splice_isolation(state.view()), Ok(()));
+            assert_eq!(
+                check_no_stranded_jobs(state.view()),
+                Err(OracleError::StrandedJobDetected { job: job1, phase: JobPhase::Created })
+            );
+
+            let finish = [
+                (
+                    e3,
+                    Command::SubmitJob {
+                        job: job1,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
+                ),
+                (e4, Command::MarkRunning { job: job1 }),
+                (
+                    e5,
+                    Command::ReportSuccess {
+                        job: job1,
+                        outcome: GuardTag::const_new::<1>(),
+                        output_context_id: ctx_id,
+                        proposed_expansion: None,
+                    },
+                ),
+            ];
+            for (ev, cmd) in finish {
+                assert!(state.apply(symbiote_event_log::Proposal::new(ev, cmd)).is_ok());
+            }
+            assert_eq!(check_no_stranded_jobs(state.view()), Ok(()));
+
+            let clean = OwnershipProbeWorker { owned_job: None, retaining: false };
+            assert_eq!(check_worker_ownership_on_completion(&clean, state.view()), Ok(()));
+            assert_eq!(check_worker_clean_on_completion(&clean, state.view()), Ok(()));
+
+            let leaking = OwnershipProbeWorker { owned_job: Some(job1), retaining: false };
+            assert_eq!(
+                check_worker_ownership_on_completion(&leaking, state.view()),
+                Err(OracleError::WorkerOwnershipViolation {
+                    job: job1,
+                    detail: "terminal_job_still_owned",
+                })
+            );
+
+            let retaining = OwnershipProbeWorker { owned_job: None, retaining: true };
+            assert_eq!(
+                check_worker_clean_on_completion(&retaining, state.view()),
+                Err(OracleError::WorkerOwnershipViolation {
+                    job: job1,
+                    detail: "worker_still_retaining_work",
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn secret_echo_working_dir_and_min_fault_fired_oracles_enforce_contracts() {
+        assert_eq!(
+            check_no_secret_echo(&["clean stdout", "ok stderr"], &["sk-live-secret", ""]),
+            Ok(())
+        );
+        assert_eq!(
+            check_no_secret_echo(&["clean", "leaked sk-live-secret here"], &["sk-live-secret"]),
+            Err(OracleError::SecretEchoDetected { output_index: 1 })
+        );
+
+        assert_eq!(check_working_dir_contract(None, None), Ok(()));
+        assert_eq!(check_working_dir_contract(Some("/repo/wt"), Some("/repo/wt")), Ok(()));
+        assert_eq!(
+            check_working_dir_contract(Some("/repo/wt"), None),
+            Err(OracleError::WorkingDirMismatch {
+                expected: Some("/repo/wt".to_owned()),
+                observed: None,
+            })
+        );
+
+        let small_floor = FaultFiredFloor::for_chaos_sweep(FaultProfile::chaos(), 5);
+        assert_eq!(small_floor, FaultFiredFloor::default());
+
+        let clean_floor = FaultFiredFloor::for_chaos_sweep(FaultProfile::clean(), 12);
+        assert_eq!(clean_floor, FaultFiredFloor::default());
+
+        let chaos_floor = FaultFiredFloor::for_chaos_sweep(FaultProfile::chaos(), 10);
+        assert_eq!(chaos_floor.min_crashes, 1);
+        assert_eq!(chaos_floor.min_store_faults, 1);
+        assert_eq!(chaos_floor.min_retries, 1);
+        assert_eq!(chaos_floor.min_cancel_races, 1);
+        assert_eq!(chaos_floor.min_splices_rejected, 1);
+        assert_eq!(chaos_floor.min_reports_refused, 1);
+
+        let partial_profile =
+            FaultProfile { reorder_pct: Percent::HUNDRED, ..FaultProfile::clean() };
+        let partial_floor = FaultFiredFloor::for_chaos_sweep(partial_profile, 10);
+        assert_eq!(partial_floor.min_crashes, 0);
+        assert_eq!(partial_floor.min_reports_refused, 1);
+
+        let full_ok = FaultFiredCounts {
+            crashes: 1,
+            store_faults: 1,
+            retries: 1,
+            cancel_races: 1,
+            splices_rejected: 1,
+            reports_refused: 1,
+        };
+        assert_eq!(check_min_faults_fired(full_ok, chaos_floor), Ok(()));
+
+        let cases: &[(FaultFiredCounts, &'static str)] = &[
+            (FaultFiredCounts { crashes: 0, ..full_ok }, "crashes"),
+            (FaultFiredCounts { store_faults: 0, ..full_ok }, "store_faults"),
+            (FaultFiredCounts { retries: 0, ..full_ok }, "retries"),
+            (FaultFiredCounts { cancel_races: 0, ..full_ok }, "cancel_races"),
+            (FaultFiredCounts { splices_rejected: 0, ..full_ok }, "splices_rejected"),
+            (FaultFiredCounts { reports_refused: 0, ..full_ok }, "reports_refused"),
+        ];
+        for &(counts, expected_class) in cases {
+            assert_eq!(
+                check_min_faults_fired(counts, chaos_floor),
+                Err(OracleError::InsufficientFaultsFired {
+                    fault_class: expected_class,
+                    observed: 0,
+                    minimum: 1,
+                })
+            );
+        }
+    }
+}

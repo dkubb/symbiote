@@ -19,7 +19,10 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::{FaultProfile, Percent};
-use crate::oracle::{OracleError, verify_producer_provenance, verify_replay_confluence};
+use crate::oracle::{
+    OracleError, check_no_stranded_jobs, check_worker_ownership_on_completion,
+    verify_producer_provenance, verify_replay_confluence,
+};
 use crate::ports::SimArtifactStore;
 use crate::rng::{SimRng, SimSeed, SimulationSeedTriple};
 use crate::store::{
@@ -559,7 +562,9 @@ impl DemoScenario {
         >,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<SimReport, SimError> {
-        verify_producer_provenance(&coord.view(), coord.artifacts())
+        check_no_stranded_jobs(coord.view())
+            .and_then(|()| check_worker_ownership_on_completion(coord.worker(), coord.view()))
+            .and_then(|()| verify_producer_provenance(&coord.view(), coord.artifacts()))
             .map_err(SimError::Oracle)
             .and_then(|_| load_snapshot_for_sim(coord.store()))
             .and_then(|snapshot| {

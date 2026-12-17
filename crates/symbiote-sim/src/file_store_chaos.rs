@@ -21,7 +21,8 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::{FaultProfile, Percent};
 use crate::oracle::{
-    OracleError, check_last_submission_ranked_prefix, verify_producer_provenance,
+    OracleError, check_last_submission_ranked_prefix, check_no_stranded_jobs,
+    check_worker_ownership_on_completion, verify_producer_provenance,
     verify_replay_confluence_with_contexts,
 };
 use crate::rng::{SimRng, SimSeed};
@@ -181,6 +182,8 @@ fn finalize_disk_run_result(
     disk_reopens: usize,
     reports_refused: usize,
 ) -> Result<DiskRunResult, SimError> {
+    check_no_stranded_jobs(coord.view()).map_err(SimError::Oracle)?;
+    check_worker_ownership_on_completion(coord.worker(), coord.view()).map_err(SimError::Oracle)?;
     let resolved_provenance =
         verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
     ensure_oracle(resolved_provenance > 0, "disk_producer_provenance_empty")?;

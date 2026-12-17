@@ -270,6 +270,67 @@ mod check_disjoint_event_ids {
     }
 }
 
+mod strict_default_oracles {
+    use super::super::{
+        FaultFiredCounts, FaultFiredFloor, check_min_faults_fired, check_no_secret_echo,
+        check_working_dir_contract,
+    };
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn secret_echo_fails_iff_any_nonempty_secret_is_a_substring(
+            prefix in "[a-z0-9 ]{0,16}",
+            secret in "[A-Z0-9_-]{0,12}",
+            suffix in "[a-z0-9 ]{0,16}",
+            inject in any::<bool>(),
+        ) {
+            let output = if inject {
+                format!("{prefix}{secret}{suffix}")
+            } else {
+                format!("{prefix}{suffix}")
+            };
+            let res = check_no_secret_echo(&[output.as_str()], &[secret.as_str()]);
+            let should_fail = !secret.is_empty() && output.contains(secret.as_str());
+            prop_assert_eq!(res.is_err(), should_fail);
+        }
+
+        #[test]
+        fn working_dir_contract_matches_exact_option_equality(
+            expected in prop::option::of("[a-z0-9/_-]{1,16}"),
+            observed in prop::option::of("[a-z0-9/_-]{1,16}"),
+        ) {
+            let res = check_working_dir_contract(expected.as_deref(), observed.as_deref());
+            prop_assert_eq!(res.is_ok(), expected == observed);
+        }
+
+        #[test]
+        fn min_faults_fired_holds_iff_every_axis_meets_floor(
+            obs in prop::array::uniform6(0usize..=8),
+            min in prop::array::uniform6(0usize..=8),
+        ) {
+            let counts = FaultFiredCounts {
+                crashes: obs[0],
+                store_faults: obs[1],
+                retries: obs[2],
+                cancel_races: obs[3],
+                splices_rejected: obs[4],
+                reports_refused: obs[5],
+            };
+            let floor = FaultFiredFloor {
+                min_crashes: min[0],
+                min_store_faults: min[1],
+                min_retries: min[2],
+                min_cancel_races: min[3],
+                min_splices_rejected: min[4],
+                min_reports_refused: min[5],
+            };
+            let all_met = (0..6).all(|i| obs[i] >= min[i]);
+            prop_assert_eq!(check_min_faults_fired(counts, floor).is_ok(), all_met);
+        }
+    }
+}
+
 mod check_fingerprint_match {
     use std::collections::BTreeMap;
 

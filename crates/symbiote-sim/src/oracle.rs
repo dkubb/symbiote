@@ -9,18 +9,20 @@ use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, CausalRecord, EventId};
 use symbiote_kernel::{
     ArtifactDigest, CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact,
-    FailureKind, INITIAL_REVISION_ID, JobId, JobRecord, KernelError, KernelToken, ReadyTransition,
-    RetrySafetyEvidence, RevisionId, ScopeInstanceId, ScopeRollup, SessionId,
+    FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, JobRecord, KernelError, KernelToken,
+    ReadyTransition, RetrySafetyEvidence, RevisionId, ScopeInstanceId, ScopeRollup, SessionId,
     SessionLateNotificationCount, SessionRunSalt, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{
     AcceptedReportMetadata, ArtifactLookup, ArtifactStore, EventLogSnapshot, EventLogStore,
     ExpansionProposalIdentity, JobReportCursor, JobReportSeq, ProducerDescriptor,
-    ProducerDescriptorLookup, StoreError, WORKER_PRODUCER,
+    ProducerDescriptorLookup, StoreError, WORKER_PRODUCER, WorkerJobOwnership, WorkerPort,
+    WorkerRetentionState,
 };
 use symbiote_scheduler::{Capacity, Ranker, SchedulerPolicy};
 
+use crate::fault::FaultProfile;
 use crate::rng::{SimRng, SimSeed};
 
 /// Typed invariant violation returned by [`InvariantOracle`] checks.
@@ -63,6 +65,41 @@ pub enum OracleError {
         /// Human-readable diagnostic describing the provenance mismatch.
         detail: String,
     },
+    /// A configured secret value leaked into an output or diagnostic string.
+    SecretEchoDetected {
+        /// Zero-based index of the output string containing the leaked secret.
+        output_index: usize,
+    },
+    /// Observed subprocess working directory disagreed with the configured contract.
+    WorkingDirMismatch {
+        /// Expected working directory, if any.
+        expected: Option<String>,
+        /// Observed working directory, if any.
+        observed: Option<String>,
+    },
+    /// Worker port ownership or retention disagreed with completed `Job` state.
+    WorkerOwnershipViolation {
+        /// `JobId` whose worker ownership check failed, or `JobId(1)` for port-wide retention.
+        job: JobId,
+        /// Short machine-readable detail naming the violated ownership invariant.
+        detail: &'static str,
+    },
+    /// A non-terminal `Job` remained stranded when the `Session` completed.
+    StrandedJobDetected {
+        /// Stranded `JobId`.
+        job: JobId,
+        /// Observed non-terminal [`JobPhase`].
+        phase: JobPhase,
+    },
+    /// Chaos sweep failed to exercise the required minimum count for a fault class.
+    InsufficientFaultsFired {
+        /// Name of the under-exercised fault class.
+        fault_class: &'static str,
+        /// Observed count fired during the sweep.
+        observed: usize,
+        /// Required minimum count.
+        minimum: usize,
+    },
 }
 
 impl fmt::Display for OracleError {
@@ -89,6 +126,27 @@ impl fmt::Display for OracleError {
             }
             Self::ProducerProvenanceMismatch { job, detail } => {
                 write!(f, "producer provenance mismatch for job {job}: {detail}")
+            }
+            Self::SecretEchoDetected { output_index } => {
+                write!(f, "secret value echoed in output index {output_index}")
+            }
+            Self::WorkingDirMismatch { expected, observed } => {
+                write!(
+                    f,
+                    "working directory mismatch: expected {expected:?}, observed {observed:?}"
+                )
+            }
+            Self::WorkerOwnershipViolation { job, detail } => {
+                write!(f, "worker ownership violation for job {job}: {detail}")
+            }
+            Self::StrandedJobDetected { job, phase } => {
+                write!(f, "stranded non-terminal job {job} detected in phase {phase:?}")
+            }
+            Self::InsufficientFaultsFired { fault_class, observed, minimum } => {
+                write!(
+                    f,
+                    "fault class `{fault_class}` fired {observed} times (minimum required: {minimum})"
+                )
             }
         }
     }
@@ -487,13 +545,22 @@ fn check_cancel_lineage_facts<'a>(
     facts: impl IntoIterator<Item = &'a Fact>,
 ) -> Result<(), OracleError> {
     let mut cancel_requested = BTreeSet::new();
+    let mut cancel_acknowledged = BTreeSet::new();
     for fact in facts {
         match fact {
             Fact::CancelRequested { job, .. } => {
                 let _ = cancel_requested.insert(*job);
             }
+            Fact::CancelAcknowledged { job, .. } => {
+                let _ = cancel_acknowledged.insert(*job);
+            }
             Fact::JobRetried { superseded, .. } if cancel_requested.contains(superseded) => {
                 return Err(OracleError::StateMismatch { field: "cancel_lineage_retry" });
+            }
+            Fact::JobSucceeded { job, .. } if cancel_acknowledged.contains(job) => {
+                return Err(OracleError::StateMismatch {
+                    field: "cancel_lineage_observed_success",
+                });
             }
             Fact::SessionStarted { .. }
             | Fact::JobCreated { .. }
@@ -505,7 +572,6 @@ fn check_cancel_lineage_facts<'a>(
             | Fact::JobInDoubt { .. }
             | Fact::RetryEvidenceRecorded { .. }
             | Fact::JobRetried { .. }
-            | Fact::CancelAcknowledged { .. }
             | Fact::JobSucceeded { .. }
             | Fact::JobFailed { .. }
             | Fact::JobCancelled { .. }
@@ -518,13 +584,348 @@ fn check_cancel_lineage_facts<'a>(
 }
 
 /// Check that no `Fact::JobRetried` supersedes a `Job` with an active
-/// `Fact::CancelRequested`.
+/// `Fact::CancelRequested` and no `Fact::JobSucceeded` follows a
+/// `Fact::CancelAcknowledged` for the same `Job`.
 ///
 /// # Errors
 ///
-/// Returns [`OracleError::StateMismatch`] with field `cancel_lineage_retry`.
+/// Returns [`OracleError::StateMismatch`] with field `cancel_lineage_retry` or
+/// `cancel_lineage_observed_success`.
 pub fn check_cancel_lineage(view: ExecutionView<'_>) -> Result<(), OracleError> {
     check_cancel_lineage_facts(view.event_log().accepted().iter().map(Accepted::payload))
+}
+
+fn check_splice_isolation_facts<'a>(
+    facts: impl IntoIterator<Item = &'a Fact>,
+) -> Result<(), OracleError> {
+    let mut assigned_revisions = BTreeSet::new();
+    let _ = assigned_revisions.insert(INITIAL_REVISION_ID);
+    for fact in facts {
+        match fact {
+            Fact::SpliceAdmitted { new_revision, .. } => {
+                if !assigned_revisions.insert(*new_revision) {
+                    return Err(OracleError::StateMismatch { field: "splice_revision_collision" });
+                }
+            }
+            Fact::SessionStarted { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceRejected { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// Verify splice revision uniqueness across all `Fact::SpliceAdmitted` entries and
+/// isolated sibling-splice continuations in `view`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] with field `splice_revision_collision`
+/// or `splice_continuation_collision`.
+pub fn check_splice_isolation(view: ExecutionView<'_>) -> Result<(), OracleError> {
+    check_splice_isolation_facts(view.event_log().accepted().iter().map(Accepted::payload))?;
+    for rollup in view.scope_rollup() {
+        let mut seen_cont_revs = BTreeSet::new();
+        for (rev, _) in view.scope_continuations(rollup.scope_id) {
+            if !seen_cont_revs.insert(rev) {
+                return Err(OracleError::StateMismatch { field: "splice_continuation_collision" });
+            }
+        }
+    }
+    Ok(())
+}
+
+const fn is_terminal_job_phase(phase: JobPhase) -> bool {
+    match phase {
+        JobPhase::Succeeded | JobPhase::Failed | JobPhase::Cancelled | JobPhase::Retried => true,
+        JobPhase::Created
+        | JobPhase::Submitted
+        | JobPhase::Running
+        | JobPhase::InDoubt
+        | JobPhase::CancelObserved => false,
+    }
+}
+
+/// Verify that every materialized `Job` in a completed `Session` has reached a
+/// terminal [`JobPhase`] (`Succeeded`, `Failed`, `Cancelled`, or `Retried`) with
+/// zero stranded `InDoubt`, `CancelObserved`, or active `Job`s.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StrandedJobDetected`] on the first non-terminal `Job`.
+pub fn check_no_stranded_jobs(view: ExecutionView<'_>) -> Result<(), OracleError> {
+    let mut job_ids = BTreeSet::new();
+    for event in view.event_log().accepted() {
+        match event.payload() {
+            Fact::JobCreated { job, .. } | Fact::JobRetried { replacement: job, .. } => {
+                let _ = job_ids.insert(*job);
+            }
+            Fact::SessionStarted { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
+        }
+    }
+    for job in job_ids {
+        if let Some(rec) = view.job(job)
+            && !is_terminal_job_phase(rec.phase)
+        {
+            return Err(OracleError::StrandedJobDetected { job, phase: rec.phase });
+        }
+    }
+    Ok(())
+}
+
+/// Verify that `worker` no longer claims [`WorkerJobOwnership::Owned`] for any
+/// terminal `Job` recorded in `view`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::WorkerOwnershipViolation`] if any terminal `Job` is
+/// still reported as owned by `worker`.
+pub fn check_worker_ownership_on_completion<Item, W: WorkerPort<Item>>(
+    worker: &W,
+    view: ExecutionView<'_>,
+) -> Result<(), OracleError> {
+    let mut job_ids = BTreeSet::new();
+    for event in view.event_log().accepted() {
+        match event.payload() {
+            Fact::JobCreated { job, .. } | Fact::JobRetried { replacement: job, .. } => {
+                let _ = job_ids.insert(*job);
+            }
+            Fact::SessionStarted { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
+        }
+    }
+    for job in job_ids {
+        if let Some(rec) = view.job(job)
+            && is_terminal_job_phase(rec.phase)
+            && worker.job_ownership(job) == WorkerJobOwnership::Owned
+        {
+            return Err(OracleError::WorkerOwnershipViolation {
+                job,
+                detail: "terminal_job_still_owned",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Verify both [`check_worker_ownership_on_completion`] and that `worker` reports
+/// [`WorkerRetentionState::Clean`] after all `Job`s drain.
+///
+/// # Errors
+///
+/// Returns [`OracleError::WorkerOwnershipViolation`] if any terminal `Job` is
+/// still owned or if `worker` still retains work.
+pub fn check_worker_clean_on_completion<Item, W: WorkerPort<Item>>(
+    worker: &W,
+    view: ExecutionView<'_>,
+) -> Result<(), OracleError> {
+    check_worker_ownership_on_completion(worker, view)?;
+    match worker.retention_state() {
+        WorkerRetentionState::Clean => Ok(()),
+        WorkerRetentionState::RetainingWork => Err(OracleError::WorkerOwnershipViolation {
+            job: JobId::const_new::<1>(),
+            detail: "worker_still_retaining_work",
+        }),
+    }
+}
+
+/// Verify that no non-empty secret in `secrets` appears in any rendered output
+/// or diagnostic string in `outputs`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::SecretEchoDetected`] naming the first offending output index.
+pub fn check_no_secret_echo(outputs: &[&str], secrets: &[&str]) -> Result<(), OracleError> {
+    for (idx, output) in outputs.iter().enumerate() {
+        for &secret in secrets {
+            if !secret.is_empty() && output.contains(secret) {
+                return Err(OracleError::SecretEchoDetected { output_index: idx });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that an observed child-process working directory matches `expected`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::WorkingDirMismatch`] when `expected != observed`.
+pub fn check_working_dir_contract(
+    expected: Option<&str>,
+    observed: Option<&str>,
+) -> Result<(), OracleError> {
+    if expected == observed {
+        Ok(())
+    } else {
+        Err(OracleError::WorkingDirMismatch {
+            expected: expected.map(str::to_owned),
+            observed: observed.map(str::to_owned),
+        })
+    }
+}
+
+/// Observed aggregate fault-injection counts collected across a DST chaos sweep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FaultFiredCounts {
+    /// Mid-flight `Coordinator` crash recoveries executed.
+    pub crashes: usize,
+    /// Transient `EventLogStore` persistence faults injected and recovered.
+    pub store_faults: usize,
+    /// Guarded `InDoubt` `Job` retries executed.
+    pub retries: usize,
+    /// Cooperative cancellation races exercised.
+    pub cancel_races: usize,
+    /// Inadmissible `Splice` proposals rejected.
+    pub splices_rejected: usize,
+    /// Protocol-hostile or stale worker reports refused.
+    pub reports_refused: usize,
+}
+
+/// Minimum fault-fired thresholds enforced by [`check_min_faults_fired`] so
+/// chaos sweeps cannot pass vacuously with zero faults exercised.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FaultFiredFloor {
+    /// Minimum required crash recoveries.
+    pub min_crashes: usize,
+    /// Minimum required transient store faults.
+    pub min_store_faults: usize,
+    /// Minimum required `InDoubt` retries.
+    pub min_retries: usize,
+    /// Minimum required cooperative cancel races.
+    pub min_cancel_races: usize,
+    /// Minimum required `Splice` rejections.
+    pub min_splices_rejected: usize,
+    /// Minimum required refused worker reports.
+    pub min_reports_refused: usize,
+}
+
+impl FaultFiredFloor {
+    /// Derive default minimum fault-fired floors for a continuous chaos sweep of
+    /// `seed_count` seeds under `profile`.
+    ///
+    /// Sweeps of fewer than `10` seeds return zero floors (small unit sweeps may
+    /// legitimately miss a low-probability class); sweeps of `10` or more seeds
+    /// require at least one firing for every non-zero fault class in `profile`.
+    #[inline]
+    #[must_use]
+    pub const fn for_chaos_sweep(profile: FaultProfile, seed_count: u64) -> Self {
+        if seed_count < 10 {
+            return Self {
+                min_crashes: 0,
+                min_store_faults: 0,
+                min_retries: 0,
+                min_cancel_races: 0,
+                min_splices_rejected: 0,
+                min_reports_refused: 0,
+            };
+        }
+        Self {
+            min_crashes: if profile.crash_recover_pct.is_nonzero() { 1 } else { 0 },
+            min_store_faults: if profile.store_fault_pct.is_nonzero() { 1 } else { 0 },
+            min_retries: if profile.in_doubt_pct.is_nonzero() { 1 } else { 0 },
+            min_cancel_races: if profile.cancel_race_pct.is_nonzero() { 1 } else { 0 },
+            min_splices_rejected: if profile.oversized_splice_pct.is_nonzero() { 1 } else { 0 },
+            min_reports_refused: if profile.has_any_fault() { 1 } else { 0 },
+        }
+    }
+}
+
+/// Verify that every observed fault count in `observed` meets or exceeds `floor`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::InsufficientFaultsFired`] on the first under-exercised fault class.
+pub const fn check_min_faults_fired(
+    observed: FaultFiredCounts,
+    floor: FaultFiredFloor,
+) -> Result<(), OracleError> {
+    if observed.crashes < floor.min_crashes {
+        return Err(OracleError::InsufficientFaultsFired {
+            fault_class: "crashes",
+            observed: observed.crashes,
+            minimum: floor.min_crashes,
+        });
+    }
+    if observed.store_faults < floor.min_store_faults {
+        return Err(OracleError::InsufficientFaultsFired {
+            fault_class: "store_faults",
+            observed: observed.store_faults,
+            minimum: floor.min_store_faults,
+        });
+    }
+    if observed.retries < floor.min_retries {
+        return Err(OracleError::InsufficientFaultsFired {
+            fault_class: "retries",
+            observed: observed.retries,
+            minimum: floor.min_retries,
+        });
+    }
+    if observed.cancel_races < floor.min_cancel_races {
+        return Err(OracleError::InsufficientFaultsFired {
+            fault_class: "cancel_races",
+            observed: observed.cancel_races,
+            minimum: floor.min_cancel_races,
+        });
+    }
+    if observed.splices_rejected < floor.min_splices_rejected {
+        return Err(OracleError::InsufficientFaultsFired {
+            fault_class: "splices_rejected",
+            observed: observed.splices_rejected,
+            minimum: floor.min_splices_rejected,
+        });
+    }
+    if observed.reports_refused < floor.min_reports_refused {
+        return Err(OracleError::InsufficientFaultsFired {
+            fault_class: "reports_refused",
+            observed: observed.reports_refused,
+            minimum: floor.min_reports_refused,
+        });
+    }
+    Ok(())
 }
 
 fn verify_context_entries_bijection<Item: Clone + Eq + Hash + ContextItemBytes>(
@@ -679,7 +1080,7 @@ pub fn check_step_invariants(
     view: &ExecutionView<'_>,
     capacity: Capacity,
 ) -> Result<(), OracleError> {
-    check_cancel_lineage(*view).and_then(|()| {
+    check_cancel_lineage(*view).and_then(|()| check_splice_isolation(*view)).and_then(|()| {
         let admitted = view.admission_count();
         if admitted > capacity.as_usize() {
             return Err(OracleError::CapacityExceeded { admitted, capacity });
@@ -719,7 +1120,7 @@ pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash + ContextItem
     contexts: &ContextStore<Item>,
     capacity: Capacity,
 ) -> Result<(), OracleError> {
-    check_cancel_lineage(*view).and_then(|()| {
+    check_cancel_lineage(*view).and_then(|()| check_splice_isolation(*view)).and_then(|()| {
         let admitted = view.admission_count();
         if admitted > capacity.as_usize() {
             return Err(OracleError::CapacityExceeded { admitted, capacity });

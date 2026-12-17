@@ -22,7 +22,10 @@ use symbiote_scheduler::{
 };
 
 use crate::fault::{FaultProfile, Percent};
-use crate::oracle::verify_replay_confluence_with_contexts;
+use crate::oracle::{
+    check_no_stranded_jobs, check_worker_ownership_on_completion,
+    verify_replay_confluence_with_contexts,
+};
 use crate::rng::{SimRng, SimSeed, SimulationSeedTriple};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::scheduler_stress::RankerKind;
@@ -924,6 +927,8 @@ fn finalize_generated_run<R: Ranker>(
     clean: bool,
     counters: &GenLoopCounters,
 ) -> Result<GenRunMetrics, SimError> {
+    check_no_stranded_jobs(coord.view()).map_err(SimError::Oracle)?;
+    check_worker_ownership_on_completion(coord.worker(), coord.view()).map_err(SimError::Oracle)?;
     let snapshot = load_snapshot_for_sim(coord.store())?;
     let trials = if clean { 4 } else { 12 };
     let conf = verify_replay_confluence_with_contexts(

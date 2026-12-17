@@ -16,7 +16,7 @@ use crate::guarded_branching::{
     TAG_CONTROL_DENY, TAG_PATH_UNMATCHED,
 };
 use crate::nested_terminal_chaos::{EXPECTED_NESTED_TERMINAL_CONTEXT, NestedTerminalChaosScenario};
-use crate::oracle::OracleError;
+use crate::oracle::{FaultFiredCounts, FaultFiredFloor, OracleError, check_min_faults_fired};
 use crate::plan_chaos::run_plan_to_petri_chaos;
 use crate::rng::{SimSeed, SimulationSeedTriple};
 use crate::scenario::{
@@ -540,7 +540,18 @@ fn run_continuous_sweep_internal(
                     }
                 })
         })
-        .map(|()| metrics)
+        .and_then(|()| {
+            let observed = FaultFiredCounts {
+                crashes: metrics.total_crashes_recovered,
+                store_faults: metrics.total_store_faults_recovered,
+                retries: metrics.total_retries_executed,
+                cancel_races: metrics.total_cancel_races,
+                splices_rejected: metrics.total_splices_rejected,
+                reports_refused: metrics.total_reports_refused,
+            };
+            let floor = FaultFiredFloor::for_chaos_sweep(profile, seed_count);
+            check_min_faults_fired(observed, floor).map_err(SimError::Oracle).map(|()| metrics)
+        })
 }
 
 const fn record_sim_report(rep: &crate::scenario::SimReport, metrics: &mut ContinuousSweepMetrics) {
