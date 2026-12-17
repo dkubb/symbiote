@@ -795,6 +795,137 @@ mod execute_plan_with_spawner_and_clock {
             }
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn post_publication_drift_rolls_back_bindings_and_preserves_replacements(
+            swap_dir in any::<bool>(),
+            sentinel in "[a-z0-9]{4,24}",
+        ) {
+            let Ok(tmp) = PropPlanDir::new() else {
+                return Err(TestCaseError::fail("failed to create PropPlanDir"));
+            };
+            let file_path = tmp.0.join("plan.yaml");
+            prop_assert!(
+                fs::write(&file_path, "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n")
+                    .is_ok()
+            );
+            let Some(raw) = file_path.to_str() else {
+                return Err(TestCaseError::fail("non-UTF-8 plan path"));
+            };
+            let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid PlanPath"));
+            };
+            let state_path = tmp.0.join("state");
+            let old_path = tmp.0.join("old");
+            let other_path = tmp.0.join("other");
+            prop_assert!(fs::create_dir(&state_path).is_ok());
+            let ev_bytes = format!("{{\"sentinel\":\"{sentinel}-ev\"}}\n").into_bytes();
+            let ctx_bytes = format!("{{\"sentinel\":\"{sentinel}-ctx\"}}\n").into_bytes();
+            let bind_bytes = format!("{{\"sentinel\":\"{sentinel}-bind\"}}").into_bytes();
+            if swap_dir {
+                prop_assert!(fs::create_dir(&other_path).is_ok());
+                prop_assert!(fs::write(other_path.join("event_log.jsonl"), &ev_bytes).is_ok());
+                prop_assert!(fs::write(other_path.join("contexts.jsonl"), &ctx_bytes).is_ok());
+                prop_assert!(
+                    fs::write(other_path.join("plan_bindings.json"), &bind_bytes).is_ok()
+                );
+            }
+            let Some(state_raw) = state_path.to_str() else {
+                return Err(TestCaseError::fail("non-UTF-8 state path"));
+            };
+            let Ok(state_dir) = crate::cli::StateDirPath::try_new(state_raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid StateDirPath"));
+            };
+            let opts = RunPlanOptions {
+                plan_path: plan_path.clone(),
+                provider: CliProviderChoice::Agy,
+                worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                env_passthrough: crate::CliEnvPassthrough::empty(),
+                model: None,
+                capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
+                filter: PlanFilterMode::Runnable,
+                catalog: crate::cli::CatalogMode::None,
+                state_dir: Some(state_dir.clone()),
+                resume: ResumeMode::Fresh,
+                execution_mode: ExecutionMode::Execute,
+                max_ticks: MaxTicks::const_new::<256>(),
+                poll_ms: PollIntervalMs::const_new::<1>(),
+                max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                format: OutputFormat::Json,
+            };
+            let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
+            else {
+                return Err(TestCaseError::fail("failed to compile plan"));
+            };
+            let Ok((_, steps, base_dir)) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            ) else {
+                return Err(TestCaseError::fail("failed to build plan router"));
+            };
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let Ok(encoded) = super::super::SerializedPlanBindings::try_encode(&bindings)
+            else {
+                return Err(TestCaseError::fail("failed to encode bindings"));
+            };
+            let Ok(init_ctx) = super::super::initial_plan_context(&opts) else {
+                return Err(TestCaseError::fail("failed to build initial context"));
+            };
+            let mut sync_calls = 0usize;
+            let res = super::super::open_fresh_persistent_logs_and_bindings_with_sync_hook(
+                &state_dir,
+                &encoded,
+                &init_ctx,
+                || {},
+                |_| Ok(()),
+                |_| Ok(()),
+                |anchor, dir| {
+                    sync_calls += 1;
+                    anchor.sync_all(dir)?;
+                    if sync_calls == 1 {
+                        if swap_dir {
+                            fs::rename(dir, &old_path)
+                                .and_then(|()| fs::rename(&other_path, dir))
+                                .map_err(|err| crate::session::AppError::Io {
+                                    operation: "swap prop dir after publish",
+                                    detail: err.to_string(),
+                                })?;
+                        } else {
+                            fs::remove_file(dir.join("event_log.jsonl")).map_err(|err| {
+                                crate::session::AppError::Io {
+                                    operation: "remove event log after publish",
+                                    detail: err.to_string(),
+                                }
+                            })?;
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            prop_assert!(res.is_err());
+            if swap_dir {
+                prop_assert_eq!(sync_calls, 1);
+                prop_assert_eq!(fs::read(state_path.join("event_log.jsonl")).ok(), Some(ev_bytes));
+                prop_assert_eq!(fs::read(state_path.join("contexts.jsonl")).ok(), Some(ctx_bytes));
+                prop_assert_eq!(
+                    fs::read(state_path.join("plan_bindings.json")).ok(),
+                    Some(bind_bytes)
+                );
+            } else {
+                prop_assert_eq!(sync_calls, 2);
+                prop_assert!(!state_path.join("event_log.jsonl").exists());
+                prop_assert!(!state_path.join("contexts.jsonl").exists());
+                prop_assert!(!state_path.join("plan_bindings.json").exists());
+            }
+        }
+
         #[test]
         fn pinned_worktree_spawner_deducts_validation_delay_and_rejects_exhaustion(
             budget_ms in 0u64..=2_000,

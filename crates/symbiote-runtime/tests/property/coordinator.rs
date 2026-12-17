@@ -332,136 +332,6 @@ pub(in crate::coordinator) mod coordinator {
         }
 
         #[test]
-        fn crash_after_failed_report_persist_always_recovers_without_stranding(
-            cap_raw in 1u16..=64,
-            retain_worker in any::<bool>(),
-            fail_on_running in any::<bool>(),
-        ) {
-            let Ok(cap) = CapabilityId::try_new(cap_raw) else {
-                return Err(TestCaseError::fail(format!(
-                    "invalid generated CapabilityId {cap_raw}"
-                )));
-            };
-            let Ok(wf) = sequence(vec![cap]) else {
-                return Err(TestCaseError::fail("sequence workflow construction must succeed"));
-            };
-            let mut before = Coordinator::new(
-                TransientFaultStore {
-                    inner: InMemoryEventLogStore::new(),
-                    fail_next: false,
-                    fail_next_reject: false,
-                },
-                InMemoryPatternCatalog::new(),
-                PropDurableWorker::default(),
-                DeterministicEnv::new(),
-                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                ContextStore::<u16>::new(),
-            );
-            prop_assert!(
-                before
-                    .start_session(
-                        SessionId::const_new::<1>(),
-                        wf,
-                        Context::empty(),
-                        GuardTag::const_new::<1>(),
-                    )
-                    .is_ok()
-            );
-            // CreateJob(1), SubmitJob(1).
-            prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            if fail_on_running {
-                // Started(1) succeeds, then Succeeded(1) fails store persist.
-                prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            }
-            before.store_mut().fail_next = true;
-            prop_assert!(matches!(before.tick(), Err(RuntimeError::Store(_))));
-
-            let recovered_worker = if retain_worker {
-                before.worker().clone()
-            } else {
-                PropDurableWorker::default()
-            };
-            let recovered = Coordinator::recover(
-                before.store().inner.clone(),
-                InMemoryPatternCatalog::new(),
-                recovered_worker,
-                DeterministicEnv::new(),
-                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                before.contexts().clone(),
-            );
-            let mut after = match recovered {
-                Ok(after) => after,
-                Err(err) => {
-                    return Err(TestCaseError::fail(format!(
-                        "Coordinator::recover must succeed, got {err:?}"
-                    )));
-                }
-            };
-            let j1 = JobId::const_new::<1>();
-            if retain_worker {
-                let mut completed = false;
-                for _ in 0..6 {
-                    match after.tick() {
-                        Ok(TickOutcome::Completed(_)) => {
-                            completed = true;
-                            break;
-                        }
-                        Ok(TickOutcome::Progressed(_)) => {}
-                        other => {
-                            return Err(TestCaseError::fail(format!(
-                                "expected Progressed or Completed during retained recovery, got {other:?}"
-                            )));
-                        }
-                    }
-                }
-                prop_assert!(completed);
-            } else {
-                let first = after.tick();
-                prop_assert_eq!(first.map(|o| o.kind()), Ok(TickKind::Progressed));
-                prop_assert_eq!(
-                    after.view().job(j1).map(|r| r.phase),
-                    Some(JobPhase::InDoubt)
-                );
-                let evidence = RetrySafetyEvidence::typed_semantics(
-                    RetryWitnessId::const_new::<1>(),
-                );
-                after.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
-                    job: j1,
-                    evidence,
-                });
-                let evidence_tick = after.tick();
-                let Ok(TickOutcome::Progressed(ev)) = evidence_tick else {
-                    return Err(TestCaseError::fail(format!(
-                        "expected Progressed for RetryEvidence tick, got {evidence_tick:?}"
-                    )));
-                };
-                prop_assert!(after.retry_job(j1, ev.id()).is_ok());
-                let mut completed = false;
-                for _ in 0..8 {
-                    match after.tick() {
-                        Ok(TickOutcome::Completed(_)) => {
-                            completed = true;
-                            break;
-                        }
-                        Ok(TickOutcome::Progressed(_)) => {}
-                        other => {
-                            return Err(TestCaseError::fail(format!(
-                                "expected Progressed or Completed during retried recovery, got {other:?}"
-                            )));
-                        }
-                    }
-                }
-                prop_assert!(completed);
-            }
-            prop_assert_eq!(
-                ExecutionState::replay(after.store().accepted())
-                    .map(|st| st.view().event_log().accepted().to_vec()),
-                Ok(after.view().event_log().accepted().to_vec())
-            );
-        }
-
-        #[test]
         fn recovered_cancel_observed_reconciles_to_cancelled_when_unowned_or_waits_when_owned(
             cap_raw in 1u16..=64,
             retain_worker in any::<bool>(),
@@ -948,6 +818,136 @@ pub(in crate::coordinator) mod coordinator {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn crash_after_failed_report_persist_always_recovers_without_stranding(
+                cap_raw in 1u16..=64,
+                retain_worker in any::<bool>(),
+                fail_on_running in any::<bool>(),
+            ) {
+                let Ok(cap) = CapabilityId::try_new(cap_raw) else {
+                    return Err(TestCaseError::fail(format!(
+                        "invalid generated CapabilityId {cap_raw}"
+                    )));
+                };
+                let Ok(wf) = sequence(vec![cap]) else {
+                    return Err(TestCaseError::fail("sequence workflow construction must succeed"));
+                };
+                let mut before = Coordinator::new(
+                    TransientFaultStore {
+                        inner: InMemoryEventLogStore::new(),
+                        fail_next: false,
+                        fail_next_reject: false,
+                    },
+                    InMemoryPatternCatalog::new(),
+                    PropDurableWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ContextStore::<u16>::new(),
+                );
+                prop_assert!(
+                    before
+                        .start_session(
+                            SessionId::const_new::<1>(),
+                            wf,
+                            Context::empty(),
+                            GuardTag::const_new::<1>(),
+                        )
+                        .is_ok()
+                );
+                // CreateJob(1), SubmitJob(1).
+                prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                if fail_on_running {
+                    // Started(1) succeeds, then Succeeded(1) fails store persist.
+                    prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                before.store_mut().fail_next = true;
+                prop_assert!(matches!(before.tick(), Err(RuntimeError::Store(_))));
+
+                let recovered_worker = if retain_worker {
+                    before.worker().clone()
+                } else {
+                    PropDurableWorker::default()
+                };
+                let recovered = Coordinator::recover(
+                    before.store().inner.clone(),
+                    InMemoryPatternCatalog::new(),
+                    recovered_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    before.contexts().clone(),
+                );
+                let mut after = match recovered {
+                    Ok(after) => after,
+                    Err(err) => {
+                        return Err(TestCaseError::fail(format!(
+                            "Coordinator::recover must succeed, got {err:?}"
+                        )));
+                    }
+                };
+                let j1 = JobId::const_new::<1>();
+                if retain_worker {
+                    let mut completed = false;
+                    for _ in 0..6 {
+                        match after.tick() {
+                            Ok(TickOutcome::Completed(_)) => {
+                                completed = true;
+                                break;
+                            }
+                            Ok(TickOutcome::Progressed(_)) => {}
+                            other => {
+                                return Err(TestCaseError::fail(format!(
+                                    "expected Progressed or Completed during retained recovery, got {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                    prop_assert!(completed);
+                } else {
+                    let first = after.tick();
+                    prop_assert_eq!(first.map(|o| o.kind()), Ok(TickKind::Progressed));
+                    prop_assert_eq!(
+                        after.view().job(j1).map(|r| r.phase),
+                        Some(JobPhase::InDoubt)
+                    );
+                    let evidence = RetrySafetyEvidence::typed_semantics(
+                        RetryWitnessId::const_new::<1>(),
+                    );
+                    after.worker_mut().reports.push_back(WorkerReport::RetryEvidence {
+                        job: j1,
+                        evidence,
+                    });
+                    let evidence_tick = after.tick();
+                    let Ok(TickOutcome::Progressed(ev)) = evidence_tick else {
+                        return Err(TestCaseError::fail(format!(
+                            "expected Progressed for RetryEvidence tick, got {evidence_tick:?}"
+                        )));
+                    };
+                    prop_assert!(after.retry_job(j1, ev.id()).is_ok());
+                    let mut completed = false;
+                    for _ in 0..8 {
+                        match after.tick() {
+                            Ok(TickOutcome::Completed(_)) => {
+                                completed = true;
+                                break;
+                            }
+                            Ok(TickOutcome::Progressed(_)) => {}
+                            other => {
+                                return Err(TestCaseError::fail(format!(
+                                    "expected Progressed or Completed during retried recovery, got {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                    prop_assert!(completed);
+                }
+                prop_assert_eq!(
+                    ExecutionState::replay(after.store().accepted())
+                        .map(|st| st.view().event_log().accepted().to_vec()),
+                    Ok(after.view().event_log().accepted().to_vec())
+                );
+            }
 
             #[test]
             fn acknowledges_versionless_pattern_ref_after_catalog_advances_to_higher_version(

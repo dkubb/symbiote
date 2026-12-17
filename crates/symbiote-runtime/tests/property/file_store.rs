@@ -1174,6 +1174,7 @@ mod session_persistence {
                 let Ok(bundle) = SessionPersistence::open(&state) else {
                     return Err(TestCaseError::fail("failed to open SessionPersistence"));
                 };
+                let mut rollback_commit_calls = 0usize;
                 let res = bundle.open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                     |_, _, _| Ok(()),
                     |canonical_dir, _| {
@@ -1186,8 +1187,12 @@ mod session_persistence {
                             Err(StoreError::Backend("commit failed".to_owned()))
                         }
                     },
-                    |()| Ok(()),
+                    |()| {
+                        rollback_commit_calls += 1;
+                        Ok(())
+                    },
                 );
+                prop_assert_eq!(rollback_commit_calls, usize::from(commit_ok));
                 let failed_closed = matches!(
                     res,
                     Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")

@@ -986,6 +986,51 @@ mod file_event_log_store {
 
         #[cfg(unix)]
         #[test]
+        fn open_or_create_locked_rejects_parent_swap_with_existing_log() {
+            let checked = (|| -> Option<()> {
+                // Pass 54 P1 #3 sibling counterexample: when the replacement directory ALSO
+                // has an existing event_log.jsonl, open_or_create_locked MUST NOT treat it
+                // as clean AlreadyExists contention, delete the replacement temp file, or
+                // reopen the other session's event log!
+                let d3 = TempSessionDir::new("create-parent-swap-existing").ok()?;
+                let swap_state2 = d3.parent_path().join("create-swap-state-2");
+                let swap_old2 = d3.parent_path().join("create-swap-old-2");
+                let swap_other2 = d3.parent_path().join("create-swap-other-2");
+                fs::create_dir_all(&swap_state2).ok()?;
+                fs::create_dir_all(&swap_other2).ok()?;
+                let other_existing = b"{\"other\":\"existing\"}\n";
+                fs::write(swap_other2.join(EVENT_LOG_FILE_NAME), other_existing).ok()?;
+                let swap_target2 = swap_state2.join(EVENT_LOG_FILE_NAME);
+                let mut captured_tmp_name2: Option<std::ffi::OsString> = None;
+                let res_swap2 = LockedFile::open_or_create_locked_with_hook(
+                    &swap_target2,
+                    "open event log",
+                    |tmp_path| {
+                        if let Some(name) = tmp_path.file_name() {
+                            captured_tmp_name2 = Some(name.to_os_string());
+                            drop(fs::write(swap_other2.join(name), b"other-tmp-2"));
+                        }
+                        drop(fs::rename(&swap_state2, &swap_old2));
+                        drop(fs::rename(&swap_other2, &swap_state2));
+                    },
+                );
+                assert!(matches!(
+                    res_swap2,
+                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                ));
+                assert_eq!(fs::read(&swap_target2).ok().as_deref(), Some(&other_existing[..]));
+                let swap_tmp_name2 = captured_tmp_name2?;
+                assert_eq!(
+                    fs::read(swap_state2.join(&swap_tmp_name2)).ok().as_deref(),
+                    Some(&b"other-tmp-2"[..])
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn open_retains_dir_anchor_for_sync_and_final_verification() {
             use std::io::Write as _;
 
@@ -4247,51 +4292,6 @@ mod session_persistence {
                     });
                 assert!(res_pre.is_err());
                 assert!(pre_ev_bundle.event_log_path().is_file());
-                Some(())
-            })();
-            assert_eq!(checked, Some(()));
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn open_or_create_locked_rejects_parent_swap_with_existing_log() {
-            let checked = (|| -> Option<()> {
-                // Pass 54 P1 #3 sibling counterexample: when the replacement directory ALSO
-                // has an existing event_log.jsonl, open_or_create_locked MUST NOT treat it
-                // as clean AlreadyExists contention, delete the replacement temp file, or
-                // reopen the other session's event log!
-                let d3 = TempSessionDir::new("create-parent-swap-existing").ok()?;
-                let swap_state2 = d3.parent_path().join("create-swap-state-2");
-                let swap_old2 = d3.parent_path().join("create-swap-old-2");
-                let swap_other2 = d3.parent_path().join("create-swap-other-2");
-                fs::create_dir_all(&swap_state2).ok()?;
-                fs::create_dir_all(&swap_other2).ok()?;
-                let other_existing = b"{\"other\":\"existing\"}\n";
-                fs::write(swap_other2.join(EVENT_LOG_FILE_NAME), other_existing).ok()?;
-                let swap_target2 = swap_state2.join(EVENT_LOG_FILE_NAME);
-                let mut captured_tmp_name2: Option<std::ffi::OsString> = None;
-                let res_swap2 = LockedFile::open_or_create_locked_with_hook(
-                    &swap_target2,
-                    "open event log",
-                    |tmp_path| {
-                        if let Some(name) = tmp_path.file_name() {
-                            captured_tmp_name2 = Some(name.to_os_string());
-                            drop(fs::write(swap_other2.join(name), b"other-tmp-2"));
-                        }
-                        drop(fs::rename(&swap_state2, &swap_old2));
-                        drop(fs::rename(&swap_other2, &swap_state2));
-                    },
-                );
-                assert!(matches!(
-                    res_swap2,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
-                ));
-                assert_eq!(fs::read(&swap_target2).ok().as_deref(), Some(&other_existing[..]));
-                let swap_tmp_name2 = captured_tmp_name2?;
-                assert_eq!(
-                    fs::read(swap_state2.join(&swap_tmp_name2)).ok().as_deref(),
-                    Some(&b"other-tmp-2"[..])
-                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));

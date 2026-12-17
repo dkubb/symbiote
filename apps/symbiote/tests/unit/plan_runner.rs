@@ -3895,8 +3895,10 @@ tasks:
                                 operation: "probe event log lock",
                                 detail: err.to_string(),
                             })?;
-                        observed_event_lock =
-                            matches!(ev_probe.try_lock(), Err(fs::TryLockError::WouldBlock));
+                        observed_event_lock = matches!(
+                            ev_probe.try_lock_shared(),
+                            Err(fs::TryLockError::WouldBlock)
+                        );
                         let ctx_probe = fs::OpenOptions::new()
                             .read(true)
                             .append(true)
@@ -3905,8 +3907,10 @@ tasks:
                                 operation: "probe context log lock",
                                 detail: err.to_string(),
                             })?;
-                        observed_context_lock =
-                            matches!(ctx_probe.try_lock(), Err(fs::TryLockError::WouldBlock));
+                        observed_context_lock = matches!(
+                            ctx_probe.try_lock_shared(),
+                            Err(fs::TryLockError::WouldBlock)
+                        );
                         Ok(())
                     },
                 )
@@ -4522,14 +4526,17 @@ tasks:
 
             // 1. Pass 54 P1 #2a: removing event_log.jsonl in before_commit while keeping
             //    the directory intact MUST fail closed BEFORE publishing plan_bindings.json
-            //    and roll back contexts.jsonl so zero orphan plan_bindings.json remains!
+            //    (zero bindings sync calls) and roll back contexts.jsonl so zero orphan
+            //    plan_bindings.json remains!
             let state3 = tmp.path.join("state3-remove-ev");
             fs::create_dir(&state3).ok()?;
             let state_dir3 = tmp.state_dir("state3-remove-ev")?;
-            let res_rm_ev = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+            let mut pre_publish_sync_calls = 0usize;
+            let res_rm_ev = super::super::open_fresh_persistent_logs_and_bindings_with_sync_hook(
                 &state_dir3,
                 &encoded,
                 &init_ctx,
+                || {},
                 |_| Ok(()),
                 |canonical_dir| {
                     fs::remove_file(canonical_dir.join("event_log.jsonl")).map_err(|err| {
@@ -4539,7 +4546,12 @@ tasks:
                         }
                     })
                 },
+                |anchor, dir| {
+                    pre_publish_sync_calls += 1;
+                    anchor.sync_all(dir)
+                },
             );
+            assert_eq!(pre_publish_sync_calls, 0);
             assert!(matches!(
                 res_rm_ev,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
