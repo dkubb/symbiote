@@ -251,6 +251,55 @@ mod context {
             }
         }
     }
+    mod try_from_slices {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn concatenates_exact_items_and_enforces_item_and_byte_caps(
+                chunks in prop::collection::vec(
+                    prop::collection::vec(
+                        prop_oneof![
+                            0usize..=1024,
+                            (MAX_CONTEXT_TOTAL_BYTES / 2)..=(MAX_CONTEXT_TOTAL_BYTES / 2 + 2),
+                        ],
+                        0..=90,
+                    ),
+                    0..=5,
+                ),
+            ) {
+                let item_vecs: Vec<Vec<PropSyntheticBytes>> = chunks
+                    .iter()
+                    .map(|c| c.iter().copied().map(PropSyntheticBytes).collect())
+                    .collect();
+                let slices: Vec<&[PropSyntheticBytes]> =
+                    item_vecs.iter().map(Vec::as_slice).collect();
+                let total_items: usize = chunks.iter().map(Vec::len).sum();
+                let total_bytes: u128 = chunks
+                    .iter()
+                    .flat_map(|c| c.iter())
+                    .map(|&n| u128::try_from(n).unwrap_or(0))
+                    .sum();
+                let res = Context::try_from_slices(&slices);
+                if total_items > MAX_CONTEXT_ITEMS {
+                    prop_assert_eq!(res, Err(ContextError::LimitExceeded));
+                } else if total_bytes > u128::try_from(MAX_CONTEXT_TOTAL_BYTES).unwrap_or(0) {
+                    prop_assert_eq!(res, Err(ContextError::ByteLimitExceeded));
+                } else {
+                    let expected: Vec<PropSyntheticBytes> =
+                        item_vecs.into_iter().flatten().collect();
+                    prop_assert!(res.is_ok());
+                    if let Ok(ctx) = res {
+                        prop_assert_eq!(ctx.items(), expected.as_slice());
+                        prop_assert_eq!(
+                            ctx.total_payload_bytes(),
+                            usize::try_from(total_bytes).unwrap_or(0)
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 mod context_store {

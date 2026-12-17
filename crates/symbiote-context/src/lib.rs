@@ -14,9 +14,13 @@ use core::hash::{Hash, Hasher};
 use core::num::NonZeroU64;
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-use vstd::pervasive::FnWithRequiresEnsures;
+use vstd::laws_eq::obeys_concrete_eq;
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-use vstd::prelude::{Seq, View, int, nat, old};
+use vstd::pervasive::{FnWithRequiresEnsures, cloned, obeys_clone_eq};
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+use vstd::prelude::{Seq, View, int, nat, old, seq};
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+use vstd::std_specs::cmp::PartialEqSpec;
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 #[allow(
@@ -24,6 +28,16 @@ use vstd::prelude::{Seq, View, int, nat, old};
     reason = "private Verus proof module is compiled only under verus_keep_ghost"
 )]
 mod verus_proofs;
+
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+use verus_proofs::{
+    join_preserves_common_prefix_and_port_order, join_respects_bound, join_singleton_is_identity,
+    lemma_common_prefix_unique, lemma_concat_slices_upto_mono, lemma_concat_slices_upto_step,
+    lemma_suffix_concat_upto_mono, lemma_suffix_concat_upto_step, spec_common_prefix_len,
+    spec_concat_slices, spec_concat_slices_upto, spec_context_views, spec_is_common_prefix,
+    spec_is_maximal_common_prefix, spec_join, spec_slice_views, spec_suffix_concat,
+    spec_suffix_concat_upto,
+};
 
 verin::verus! {
     /// Expected realistic worst-case (`1x`) item count inside one [`Context`] (`128`).
@@ -807,6 +821,693 @@ verin::verus! {
         }
         Ok(acc.total())
     }
+
+    /// Computes the length of the longest common prefix across all `inputs`.
+    ///
+    /// Returns `0` when `inputs` is empty. Under Verus, proves directly on the
+    /// shipped generic implementation that every input has length at least `out`,
+    /// and for any `Item: Eq` obeying concrete equality (`obeys_concrete_eq`),
+    /// `out` equals the unique maximal longest common prefix length
+    /// `spec_common_prefix_len`.
+    #[must_use]
+    pub fn common_prefix_len<Item: Eq>(inputs: &[&[Item]]) -> (out: usize)
+        ensures
+            inputs@.len() == 0 ==> out == 0,
+            inputs@.len() > 0 ==> (
+                forall|k: int| 0 <= k && k < inputs@.len() ==> out <= (#[trigger] inputs@[k])@.len()
+            ),
+            (inputs@.len() > 0 && obeys_concrete_eq::<Item>()) ==> (
+                out as int == spec_common_prefix_len(spec_slice_views(inputs@))
+                && spec_is_common_prefix(spec_slice_views(inputs@), out as int)
+                && spec_is_maximal_common_prefix(spec_slice_views(inputs@), out as int)
+            ),
+    {
+        if inputs.is_empty() {
+            return 0;
+        }
+        let first = inputs[0];
+        let mut prefix_len: usize = first.len();
+        let mut idx: usize = 1;
+        proof {
+            if obeys_concrete_eq::<Item>() {
+                reveal(obeys_concrete_eq);
+                let init = spec_slice_views(inputs@).subrange(0, 1);
+                assert(init[0] == first@);
+                assert(init[0].len() == prefix_len as int);
+            }
+        }
+        while idx < inputs.len()
+            invariant
+                1 <= idx && idx <= inputs@.len(),
+                first@ == inputs@[0]@,
+                prefix_len <= first@.len(),
+                forall|k: int| 0 <= k && k < idx ==> prefix_len <= (#[trigger] inputs@[k])@.len(),
+                obeys_concrete_eq::<Item>() ==> (
+                    spec_is_common_prefix(
+                        spec_slice_views(inputs@).subrange(0, idx as int),
+                        prefix_len as int,
+                    )
+                    && spec_is_maximal_common_prefix(
+                        spec_slice_views(inputs@).subrange(0, idx as int),
+                        prefix_len as int,
+                    )
+                ),
+            decreases inputs@.len() - idx,
+        {
+            let other = inputs[idx];
+            let limit = if prefix_len <= other.len() { prefix_len } else { other.len() };
+            let mut matched: usize = 0;
+            while matched < limit && first[matched] == other[matched]
+                invariant
+                    matched <= limit,
+                    limit <= prefix_len,
+                    limit <= other@.len(),
+                    prefix_len <= first@.len(),
+                    obeys_concrete_eq::<Item>() ==> (
+                        forall|i: int| 0 <= i && i < matched ==> #[trigger] other@[i] == first@[i]
+                    ),
+                decreases limit - matched,
+            {
+                proof {
+                    if obeys_concrete_eq::<Item>() {
+                        reveal(obeys_concrete_eq);
+                    }
+                }
+                matched += 1;
+            }
+            proof {
+                if obeys_concrete_eq::<Item>() {
+                    let prev_len = prefix_len as int;
+                    let prev_sub = spec_slice_views(inputs@).subrange(0, idx as int);
+                    reveal(obeys_concrete_eq);
+                    let next_sub = spec_slice_views(inputs@).subrange(0, (idx + 1) as int);
+                    assert(next_sub[0] == first@);
+                    assert(prev_sub[0] == first@);
+                    assert(next_sub[idx as int] == other@);
+                    assert forall|k: int|
+                        #![trigger next_sub[k]]
+                        0 <= k && k < next_sub.len() implies (
+                            matched as int <= next_sub[k].len()
+                            && (forall|i: int|
+                                0 <= i && i < matched as int
+                                    ==> #[trigger] next_sub[k][i] == next_sub[0][i])
+                        ) by {
+                        if k < idx as int {
+                            assert(prev_sub[k] == next_sub[k]);
+                            assert(matched as int <= prev_len);
+                            assert forall|i: int|
+                                0 <= i && i < matched as int
+                                implies #[trigger] next_sub[k][i] == next_sub[0][i] by {
+                                assert(prev_sub[k][i] == prev_sub[0][i]);
+                            };
+                        } else {
+                            assert(next_sub[k] == other@);
+                        }
+                    };
+                    if matched < limit {
+                        assert(other@[matched as int] != first@[matched as int]);
+                        assert(
+                            next_sub[idx as int][matched as int] != next_sub[0][matched as int]
+                        );
+                    } else if prev_len > other@.len() {
+                        assert(matched as int == other@.len());
+                        assert(next_sub[idx as int].len() == matched as int);
+                    } else {
+                        assert(matched as int == prev_len);
+                        if exists|k: int|
+                            0 <= k && k < prev_sub.len() && (#[trigger] prev_sub[k]).len() == prev_len
+                        {
+                            let k = choose|k: int|
+                                0 <= k && k < prev_sub.len()
+                                    && (#[trigger] prev_sub[k]).len() == prev_len;
+                            assert(next_sub[k] == prev_sub[k]);
+                            assert(next_sub[k].len() == matched as int);
+                        } else {
+                            let k = choose|k: int|
+                                0 <= k && k < prev_sub.len()
+                                    && prev_len < (#[trigger] prev_sub[k]).len()
+                                    && prev_len < prev_sub[0].len()
+                                    && prev_sub[k][prev_len] != prev_sub[0][prev_len];
+                            assert(next_sub[k] == prev_sub[k]);
+                            assert(
+                                next_sub[k][matched as int] != next_sub[0][matched as int]
+                            );
+                        }
+                    }
+                }
+            }
+            prefix_len = matched;
+            idx += 1;
+        }
+        proof {
+            if obeys_concrete_eq::<Item>() {
+                let views = spec_slice_views(inputs@);
+                assert(views.subrange(0, views.len() as int) =~= views);
+                lemma_common_prefix_unique(views, prefix_len as int);
+            }
+        }
+        prefix_len
+    }
+
+    impl<Item: Clone> Context<Item> {
+        /// Verified generic concatenation of borrowed `slices`, enforcing both
+        /// [`MAX_CONTEXT_ITEMS`] and [`MAX_CONTEXT_TOTAL_BYTES`] before cloning
+        /// any item.
+        pub(crate) fn try_from_slices_with_size_fn<F: Fn(&Item) -> usize>(
+            slices: &[&[Item]],
+            size_of: F,
+        ) -> (out: Result<Self, ContextError>)
+            requires
+                forall|x: &Item| #[trigger] size_of.requires((x,)),
+            ensures
+                out matches Ok(ctx) ==> (
+                    ctx@.len() <= MAX_CONTEXT_ITEMS
+                    && ctx@.len() == spec_concat_slices(spec_slice_views(slices@)).len()
+                    && ctx.spec_total_bytes() <= MAX_CONTEXT_TOTAL_BYTES
+                    && (obeys_clone_eq::<Item>()
+                        ==> ctx@ =~= spec_concat_slices(spec_slice_views(slices@)))
+                ),
+                out matches Err(ContextError::LimitExceeded) ==> (
+                    spec_concat_slices(spec_slice_views(slices@)).len() > MAX_CONTEXT_ITEMS
+                ),
+                out matches Err(ContextError::ByteLimitExceeded) ==> (
+                    spec_concat_slices(spec_slice_views(slices@)).len() <= MAX_CONTEXT_ITEMS
+                ),
+                out matches Err(err) ==> (
+                    err == ContextError::LimitExceeded || err == ContextError::ByteLimitExceeded
+                ),
+        {
+            let mut total_len: usize = 0;
+            let mut s_idx: usize = 0;
+            while s_idx < slices.len()
+                invariant
+                    s_idx <= slices@.len(),
+                    total_len <= MAX_CONTEXT_ITEMS,
+                    total_len as nat
+                        == spec_concat_slices_upto(spec_slice_views(slices@), s_idx as int).len(),
+                decreases slices@.len() - s_idx,
+            {
+                let slice = slices[s_idx];
+                if slice.len() > MAX_CONTEXT_ITEMS - total_len {
+                    proof {
+                        let views = spec_slice_views(slices@);
+                        lemma_concat_slices_upto_step(views, (s_idx + 1) as int);
+                        lemma_concat_slices_upto_mono(views, (s_idx + 1) as int, views.len() as int);
+                    }
+                    return Err(ContextError::LimitExceeded);
+                }
+                total_len += slice.len();
+                s_idx += 1;
+                proof {
+                    lemma_concat_slices_upto_step(spec_slice_views(slices@), s_idx as int);
+                }
+            }
+            #[expect(
+                clippy::question_mark,
+                reason = "Verus requires explicit match instead of ? inside verin::verus!"
+            )]
+            let total_bytes = match checked_slices_byte_limit_streaming(slices, size_of) {
+                Ok(bytes) => bytes,
+                Err(err) => return Err(err),
+            };
+            let mut joined: Vec<Item> = Vec::with_capacity(total_len);
+            let mut p_idx: usize = 0;
+            while p_idx < slices.len()
+                invariant
+                    p_idx <= slices@.len(),
+                    total_len <= MAX_CONTEXT_ITEMS,
+                    total_len as nat == spec_concat_slices(spec_slice_views(slices@)).len(),
+                    joined@.len()
+                        == spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int).len(),
+                    obeys_clone_eq::<Item>()
+                        ==> joined@
+                            =~= spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int),
+                decreases slices@.len() - p_idx,
+            {
+                let slice = slices[p_idx];
+                let mut i_idx: usize = 0;
+                while i_idx < slice.len()
+                    invariant
+                        p_idx < slices@.len(),
+                        slice@ == slices@[p_idx as int]@,
+                        i_idx <= slice@.len(),
+                        joined@.len()
+                            == spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int)
+                                .len() + i_idx,
+                        obeys_clone_eq::<Item>() ==> (
+                            joined@
+                                =~= spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int)
+                                    + slice@.subrange(0, i_idx as int)
+                        ),
+                    decreases slice@.len() - i_idx,
+                {
+                    let cloned_item = slice[i_idx].clone();
+                    proof {
+                        assert(cloned(slice@[i_idx as int], cloned_item));
+                    }
+                    joined.push(cloned_item);
+                    i_idx += 1;
+                    proof {
+                        if obeys_clone_eq::<Item>() {
+                            assert(cloned_item == slice@[(i_idx - 1) as int]);
+                            assert(
+                                joined@
+                                    =~= spec_concat_slices_upto(
+                                        spec_slice_views(slices@),
+                                        p_idx as int,
+                                    ) + slice@.subrange(0, i_idx as int)
+                            );
+                        }
+                    }
+                }
+                p_idx += 1;
+                proof {
+                    let views = spec_slice_views(slices@);
+                    lemma_concat_slices_upto_step(views, p_idx as int);
+                    if obeys_clone_eq::<Item>() {
+                        assert(slice@.subrange(0, slice@.len() as int) =~= slice@);
+                        assert(joined@ =~= spec_concat_slices_upto(views, p_idx as int));
+                    }
+                }
+            }
+            Ok(Self { items: joined, total_bytes })
+        }
+
+        /// Verified generic [`Context::extend`] enforcing both
+        /// [`MAX_CONTEXT_ITEMS`] and [`MAX_CONTEXT_TOTAL_BYTES`] on borrowed
+        /// slices before cloning any item.
+        pub(crate) fn extend_with_size_fn<F: Fn(&Item) -> usize>(
+            &self,
+            suffix: &[Item],
+            size_of: F,
+        ) -> (out: Result<Self, ContextError>)
+            requires
+                forall|x: &Item| #[trigger] size_of.requires((x,)),
+            ensures
+                out matches Ok(ctx) ==> (
+                    ctx@.len() == self@.len() + suffix@.len()
+                    && ctx@.len() <= MAX_CONTEXT_ITEMS
+                    && ctx.spec_total_bytes() <= MAX_CONTEXT_TOTAL_BYTES
+                    && (obeys_clone_eq::<Item>() ==> ctx@ =~= self@ + suffix@)
+                ),
+                out matches Err(ContextError::LimitExceeded) ==> (
+                    self@.len() + suffix@.len() > MAX_CONTEXT_ITEMS
+                ),
+                out matches Err(ContextError::ByteLimitExceeded) ==> (
+                    self@.len() + suffix@.len() <= MAX_CONTEXT_ITEMS
+                ),
+                out matches Err(err) ==> (
+                    err == ContextError::LimitExceeded || err == ContextError::ByteLimitExceeded
+                ),
+        {
+            let base_items = self.items();
+            let parts = [base_items, suffix];
+            proof {
+                let views = spec_slice_views(parts@);
+                assert(views.len() == 2);
+                assert(views[0] == base_items@);
+                assert(views[1] == suffix@);
+                assert(spec_concat_slices_upto(views, 0) =~= Seq::<Item>::empty());
+                assert(spec_concat_slices_upto(views, 1) =~= base_items@);
+                assert(spec_concat_slices(views) =~= base_items@ + suffix@);
+            }
+            Self::try_from_slices_with_size_fn(&parts, size_of)
+        }
+    }
+
+    impl<Item: Clone + Eq> Context<Item> {
+        /// Verified generic [`Context::join`] enforcing empty-input rejection,
+        /// maximal common prefix extraction, exact declared port-order suffix
+        /// concatenation, singleton identity, [`MAX_CONTEXT_ITEMS`], and
+        /// [`MAX_CONTEXT_TOTAL_BYTES`] on borrowed slices before cloning.
+        pub(crate) fn join_with_size_fn<F: Fn(&Item) -> usize>(
+            inputs_in_port_order: &[&Self],
+            size_of: F,
+        ) -> (out: Result<Self, ContextError>)
+            requires
+                forall|x: &Item| #[trigger] size_of.requires((x,)),
+            ensures
+                inputs_in_port_order@.len() == 0 ==> out == Err(ContextError::EmptyJoin),
+                out matches Err(ContextError::EmptyJoin) ==> inputs_in_port_order@.len() == 0,
+                out matches Err(ContextError::LimitExceeded) ==> (
+                    inputs_in_port_order@.len() > 0
+                    && (obeys_concrete_eq::<Item>()
+                        ==> spec_join(spec_context_views(inputs_in_port_order@)).len()
+                            > MAX_CONTEXT_ITEMS)
+                ),
+                out matches Err(ContextError::ByteLimitExceeded) ==> (
+                    inputs_in_port_order@.len() > 0
+                    && (obeys_concrete_eq::<Item>()
+                        ==> spec_join(spec_context_views(inputs_in_port_order@)).len()
+                            <= MAX_CONTEXT_ITEMS)
+                ),
+                out matches Ok(ctx) ==> (
+                    inputs_in_port_order@.len() > 0
+                    && ctx@.len() <= MAX_CONTEXT_ITEMS
+                    && ctx.spec_total_bytes() <= MAX_CONTEXT_TOTAL_BYTES
+                    && ((obeys_concrete_eq::<Item>() && obeys_clone_eq::<Item>()) ==> (
+                        ctx@ =~= spec_join(spec_context_views(inputs_in_port_order@))
+                        && ({
+                            let views = spec_context_views(inputs_in_port_order@);
+                            let p = spec_common_prefix_len(views);
+                            p <= ctx@.len()
+                                && ctx@.subrange(0, p) =~= views[0].subrange(0, p)
+                                && ctx@.subrange(p, ctx@.len() as int)
+                                    =~= spec_suffix_concat(views, p)
+                        })
+                        && (inputs_in_port_order@.len() == 1
+                            ==> ctx@ =~= inputs_in_port_order@[0]@)
+                    ))
+                ),
+        {
+            if inputs_in_port_order.is_empty() {
+                return Err(ContextError::EmptyJoin);
+            }
+            let mut slices: Vec<&[Item]> = Vec::with_capacity(inputs_in_port_order.len());
+            let mut s_idx: usize = 0;
+            while s_idx < inputs_in_port_order.len()
+                invariant
+                    s_idx <= inputs_in_port_order@.len(),
+                    slices@.len() == s_idx,
+                    forall|k: int|
+                        0 <= k && k < s_idx ==> (
+                            (#[trigger] slices@[k])@ == spec_context_views(inputs_in_port_order@)[k]
+                            && slices@[k]@.len() <= MAX_CONTEXT_ITEMS
+                        ),
+                decreases inputs_in_port_order@.len() - s_idx,
+            {
+                slices.push(inputs_in_port_order[s_idx].items());
+                s_idx += 1;
+            }
+            proof {
+                assert(spec_slice_views(slices@) =~= spec_context_views(inputs_in_port_order@));
+            }
+            let prefix_len = common_prefix_len(slices.as_slice());
+
+            let first_slice = slices[0];
+            let mut total_len: usize = prefix_len;
+            let mut c_idx: usize = 0;
+            proof {
+                let views = spec_context_views(inputs_in_port_order@);
+                assert(slices@[0]@.len() <= MAX_CONTEXT_ITEMS);
+                assert(prefix_len <= MAX_CONTEXT_ITEMS);
+                if obeys_concrete_eq::<Item>() {
+                    assert(spec_is_common_prefix(views, prefix_len as int));
+                    assert(views[0] == slices@[0]@);
+                }
+            }
+            while c_idx < slices.len()
+                invariant
+                    c_idx <= slices@.len(),
+                    slices@.len() == inputs_in_port_order@.len(),
+                    inputs_in_port_order@.len() > 0,
+                    spec_slice_views(slices@) =~= spec_context_views(inputs_in_port_order@),
+                    forall|k: int|
+                        0 <= k && k < slices@.len() ==> prefix_len <= (#[trigger] slices@[k])@.len(),
+                    total_len <= MAX_CONTEXT_ITEMS,
+                    total_len as int
+                        == prefix_len as int
+                            + spec_suffix_concat_upto(
+                                spec_context_views(inputs_in_port_order@),
+                                prefix_len as int,
+                                c_idx as int,
+                            ).len(),
+                    obeys_concrete_eq::<Item>() ==> (
+                        prefix_len as int
+                            == spec_common_prefix_len(spec_context_views(inputs_in_port_order@))
+                        && spec_is_common_prefix(
+                            spec_context_views(inputs_in_port_order@),
+                            prefix_len as int,
+                        )
+                    ),
+                decreases slices@.len() - c_idx,
+            {
+                let slice = slices[c_idx];
+                let suffix_len = slice.len() - prefix_len;
+                if suffix_len > MAX_CONTEXT_ITEMS - total_len {
+                    proof {
+                        let views = spec_context_views(inputs_in_port_order@);
+                        if obeys_concrete_eq::<Item>() {
+                            lemma_suffix_concat_upto_step(
+                                views,
+                                prefix_len as int,
+                                (c_idx + 1) as int,
+                            );
+                            lemma_suffix_concat_upto_mono(
+                                views,
+                                prefix_len as int,
+                                (c_idx + 1) as int,
+                                views.len() as int,
+                            );
+                            assert(
+                                views[0].subrange(0, prefix_len as int).len()
+                                    == prefix_len as int
+                            );
+                            assert(spec_join(views).len() > MAX_CONTEXT_ITEMS);
+                        }
+                    }
+                    return Err(ContextError::LimitExceeded);
+                }
+                total_len += suffix_len;
+                c_idx += 1;
+                proof {
+                    if obeys_concrete_eq::<Item>() {
+                        lemma_suffix_concat_upto_step(
+                            spec_context_views(inputs_in_port_order@),
+                            prefix_len as int,
+                            c_idx as int,
+                        );
+                    }
+                }
+            }
+
+            proof {
+                let views = spec_context_views(inputs_in_port_order@);
+                if obeys_concrete_eq::<Item>() {
+                    assert(views[0].subrange(0, prefix_len as int).len() == prefix_len as int);
+                    assert(spec_join(views).len() == total_len as nat);
+                    assert(spec_join(views).len() <= MAX_CONTEXT_ITEMS);
+                }
+            }
+
+            let mut acc = PayloadByteAccumulator::new();
+            let mut bp_idx: usize = 0;
+            while bp_idx < prefix_len
+                invariant
+                    inputs_in_port_order@.len() > 0,
+                    obeys_concrete_eq::<Item>()
+                        ==> spec_join(spec_context_views(inputs_in_port_order@)).len()
+                            <= MAX_CONTEXT_ITEMS,
+                    bp_idx <= prefix_len,
+                    prefix_len <= first_slice@.len(),
+                    forall|x: &Item| #[trigger] size_of.requires((x,)),
+                decreases prefix_len - bp_idx,
+            {
+                match acc.add_item_bytes(size_of(&first_slice[bp_idx])) {
+                    Ok(()) => {}
+                    Err(err) => return Err(err),
+                }
+                bp_idx += 1;
+            }
+            let mut bs_idx: usize = 0;
+            while bs_idx < slices.len()
+                invariant
+                    inputs_in_port_order@.len() > 0,
+                    obeys_concrete_eq::<Item>()
+                        ==> spec_join(spec_context_views(inputs_in_port_order@)).len()
+                            <= MAX_CONTEXT_ITEMS,
+                    bs_idx <= slices@.len(),
+                    forall|k: int|
+                        0 <= k && k < slices@.len() ==> prefix_len <= (#[trigger] slices@[k])@.len(),
+                    forall|x: &Item| #[trigger] size_of.requires((x,)),
+                decreases slices@.len() - bs_idx,
+            {
+                let slice = slices[bs_idx];
+                let mut bi_idx: usize = prefix_len;
+                while bi_idx < slice.len()
+                    invariant
+                        inputs_in_port_order@.len() > 0,
+                        obeys_concrete_eq::<Item>()
+                            ==> spec_join(spec_context_views(inputs_in_port_order@)).len()
+                                <= MAX_CONTEXT_ITEMS,
+                        prefix_len <= bi_idx && bi_idx <= slice@.len(),
+                        forall|x: &Item| #[trigger] size_of.requires((x,)),
+                    decreases slice@.len() - bi_idx,
+                {
+                    match acc.add_item_bytes(size_of(&slice[bi_idx])) {
+                        Ok(()) => {}
+                        Err(err) => return Err(err),
+                    }
+                    bi_idx += 1;
+                }
+                bs_idx += 1;
+            }
+            let total_bytes = acc.total();
+
+            let mut joined: Vec<Item> = Vec::with_capacity(total_len);
+            let mut p_idx: usize = 0;
+            while p_idx < prefix_len
+                invariant
+                    inputs_in_port_order@.len() > 0,
+                    p_idx <= prefix_len,
+                    prefix_len <= first_slice@.len(),
+                    first_slice@ == spec_context_views(inputs_in_port_order@)[0],
+                    joined@.len() == p_idx,
+                    obeys_clone_eq::<Item>() ==> (
+                        joined@
+                            =~= spec_context_views(inputs_in_port_order@)[0]
+                                .subrange(0, p_idx as int)
+                    ),
+                decreases prefix_len - p_idx,
+            {
+                let cloned_item = first_slice[p_idx].clone();
+                proof {
+                    assert(cloned(first_slice@[p_idx as int], cloned_item));
+                }
+                joined.push(cloned_item);
+                p_idx += 1;
+                proof {
+                    if obeys_clone_eq::<Item>() {
+                        assert(cloned_item == first_slice@[(p_idx - 1) as int]);
+                        assert(
+                            joined@
+                                =~= spec_context_views(inputs_in_port_order@)[0]
+                                    .subrange(0, p_idx as int)
+                        );
+                    }
+                }
+            }
+
+            let mut port_idx: usize = 0;
+            while port_idx < slices.len()
+                invariant
+                    port_idx <= slices@.len(),
+                    slices@.len() == inputs_in_port_order@.len(),
+                    inputs_in_port_order@.len() > 0,
+                    spec_slice_views(slices@) =~= spec_context_views(inputs_in_port_order@),
+                    forall|k: int|
+                        0 <= k && k < slices@.len() ==> prefix_len <= (#[trigger] slices@[k])@.len(),
+                    total_len <= MAX_CONTEXT_ITEMS,
+                    total_len as int
+                        == prefix_len as int
+                            + spec_suffix_concat(
+                                spec_context_views(inputs_in_port_order@),
+                                prefix_len as int,
+                            ).len(),
+                    joined@.len()
+                        == prefix_len as int
+                            + spec_suffix_concat_upto(
+                                spec_context_views(inputs_in_port_order@),
+                                prefix_len as int,
+                                port_idx as int,
+                            ).len(),
+                    obeys_clone_eq::<Item>() ==> (
+                        joined@
+                            =~= spec_context_views(inputs_in_port_order@)[0]
+                                .subrange(0, prefix_len as int)
+                                + spec_suffix_concat_upto(
+                                    spec_context_views(inputs_in_port_order@),
+                                    prefix_len as int,
+                                    port_idx as int,
+                                )
+                    ),
+                    obeys_concrete_eq::<Item>() ==> (
+                        prefix_len as int
+                            == spec_common_prefix_len(spec_context_views(inputs_in_port_order@))
+                        && spec_is_common_prefix(
+                            spec_context_views(inputs_in_port_order@),
+                            prefix_len as int,
+                        )
+                    ),
+                decreases slices@.len() - port_idx,
+            {
+                let slice = slices[port_idx];
+                let mut item_idx: usize = prefix_len;
+                while item_idx < slice.len()
+                    invariant
+                        inputs_in_port_order@.len() > 0,
+                        port_idx < slices@.len(),
+                        slice@ == slices@[port_idx as int]@,
+                        prefix_len <= spec_context_views(inputs_in_port_order@)[0].len(),
+                        prefix_len <= item_idx && item_idx <= slice@.len(),
+                        joined@.len()
+                            == prefix_len as int
+                                + spec_suffix_concat_upto(
+                                    spec_context_views(inputs_in_port_order@),
+                                    prefix_len as int,
+                                    port_idx as int,
+                                ).len() + (item_idx - prefix_len),
+                        obeys_clone_eq::<Item>() ==> (
+                            joined@
+                                =~= spec_context_views(inputs_in_port_order@)[0]
+                                    .subrange(0, prefix_len as int)
+                                    + spec_suffix_concat_upto(
+                                        spec_context_views(inputs_in_port_order@),
+                                        prefix_len as int,
+                                        port_idx as int,
+                                    ) + slice@.subrange(prefix_len as int, item_idx as int)
+                        ),
+                    decreases slice@.len() - item_idx,
+                {
+                    let cloned_item = slice[item_idx].clone();
+                    proof {
+                        assert(cloned(slice@[item_idx as int], cloned_item));
+                    }
+                    joined.push(cloned_item);
+                    item_idx += 1;
+                    proof {
+                        if obeys_clone_eq::<Item>() {
+                            assert(cloned_item == slice@[(item_idx - 1) as int]);
+                            assert(
+                                joined@
+                                    =~= spec_context_views(inputs_in_port_order@)[0]
+                                        .subrange(0, prefix_len as int)
+                                        + spec_suffix_concat_upto(
+                                            spec_context_views(inputs_in_port_order@),
+                                            prefix_len as int,
+                                            port_idx as int,
+                                        ) + slice@.subrange(prefix_len as int, item_idx as int)
+                            );
+                        }
+                    }
+                }
+                port_idx += 1;
+                proof {
+                    let views = spec_context_views(inputs_in_port_order@);
+                    if obeys_concrete_eq::<Item>() {
+                        lemma_suffix_concat_upto_step(views, prefix_len as int, port_idx as int);
+                    }
+                    if obeys_clone_eq::<Item>() {
+                        assert(
+                            joined@
+                                =~= views[0].subrange(0, prefix_len as int)
+                                    + spec_suffix_concat_upto(
+                                        views,
+                                        prefix_len as int,
+                                        port_idx as int,
+                                    )
+                        );
+                    }
+                }
+            }
+
+            proof {
+                let views = spec_context_views(inputs_in_port_order@);
+                if obeys_concrete_eq::<Item>() {
+                    join_preserves_common_prefix_and_port_order(views);
+                    join_respects_bound(views);
+                    if obeys_clone_eq::<Item>() {
+                        assert(joined@ =~= spec_join(views));
+                        if inputs_in_port_order@.len() == 1 {
+                            assert(views =~= seq![inputs_in_port_order@[0]@]);
+                            join_singleton_is_identity(inputs_in_port_order@[0]@);
+                        }
+                    }
+                }
+            }
+            Ok(Self { items: joined, total_bytes })
+        }
+    }
 }
 
 /// Validate that total raw item payload bytes across borrowed `slices` do not
@@ -885,6 +1586,19 @@ impl<Item: ContextItemBytes> Context<Item> {
 }
 
 impl<Item: Clone + ContextItemBytes> Context<Item> {
+    /// Concatenates borrowed item `slices` in order into a bounded [`Context`],
+    /// enforcing both [`MAX_CONTEXT_ITEMS`] and [`MAX_CONTEXT_TOTAL_BYTES`] on
+    /// borrowed items before cloning any item.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::LimitExceeded`] when total items exceed
+    /// [`MAX_CONTEXT_ITEMS`], or [`ContextError::ByteLimitExceeded`] when
+    /// combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub fn try_from_slices(slices: &[&[Item]]) -> Result<Self, ContextError> {
+        Self::try_from_slices_with_size_fn(slices, ContextItemBytes::context_item_bytes)
+    }
+
     /// Returns a new [`Context`] containing this context's items followed by
     /// `suffix`, enforcing both [`MAX_CONTEXT_ITEMS`] and
     /// [`MAX_CONTEXT_TOTAL_BYTES`] on borrowed items before cloning.
@@ -898,15 +1612,7 @@ impl<Item: Clone + ContextItemBytes> Context<Item> {
     /// exceeds [`MAX_CONTEXT_ITEMS`], or [`ContextError::ByteLimitExceeded`]
     /// when combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
     pub fn extend(&self, suffix: &[Item]) -> Result<Self, ContextError> {
-        let remaining = MAX_CONTEXT_ITEMS - self.items.len();
-        if suffix.len() > remaining {
-            return Err(ContextError::LimitExceeded);
-        }
-        let total_bytes = check_slices_byte_limit(&[self.items.as_slice(), suffix])?;
-        let mut combined = Vec::with_capacity(self.items.len() + suffix.len());
-        combined.extend_from_slice(&self.items);
-        combined.extend_from_slice(suffix);
-        Ok(Self { items: combined, total_bytes })
+        self.extend_with_size_fn(suffix, ContextItemBytes::context_item_bytes)
     }
 }
 
@@ -925,30 +1631,7 @@ impl<Item: Clone + PartialEq + Eq + ContextItemBytes> Context<Item> {
     /// [`MAX_CONTEXT_ITEMS`], or [`ContextError::ByteLimitExceeded`] when
     /// combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
     pub fn join(inputs_in_port_order: &[&Self]) -> Result<Self, ContextError> {
-        let Some((first, _)) = inputs_in_port_order.split_first() else {
-            return Err(ContextError::EmptyJoin);
-        };
-        let slices: Vec<&[Item]> = inputs_in_port_order.iter().map(|ctx| ctx.items()).collect();
-        let prefix_len = common_prefix_len(&slices);
-
-        let mut total_len = prefix_len;
-        let mut parts: Vec<&[Item]> = Vec::with_capacity(slices.len() + 1);
-        parts.push(&first.items()[..prefix_len]);
-        for slice in &slices {
-            let suffix = &slice[prefix_len..];
-            if suffix.len() > MAX_CONTEXT_ITEMS - total_len {
-                return Err(ContextError::LimitExceeded);
-            }
-            total_len += suffix.len();
-            parts.push(suffix);
-        }
-        let total_bytes = check_slices_byte_limit(&parts)?;
-
-        let mut joined = Vec::with_capacity(total_len);
-        for part in parts {
-            joined.extend_from_slice(part);
-        }
-        Ok(Self { items: joined, total_bytes })
+        Self::join_with_size_fn(inputs_in_port_order, ContextItemBytes::context_item_bytes)
     }
 }
 
@@ -1550,26 +2233,6 @@ impl<Item> Default for ContextStore<Item> {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Computes the length of the longest common prefix across all `inputs`.
-///
-/// Returns `0` when `inputs` is empty.
-#[must_use]
-pub fn common_prefix_len<Item: Eq>(inputs: &[&[Item]]) -> usize {
-    let Some((first, rest)) = inputs.split_first() else {
-        return 0;
-    };
-    let mut prefix_len = first.len();
-    for other in rest {
-        let limit = prefix_len.min(other.len());
-        let mut matched = 0;
-        while matched < limit && first[matched] == other[matched] {
-            matched += 1;
-        }
-        prefix_len = matched;
-    }
-    prefix_len
 }
 
 #[cfg(feature = "serde")]

@@ -689,19 +689,9 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
         ensures: "2 <= out && out <= 9_223_372_036_854_775_808 , out == id @ + 1",
     },
     ExportedHelperEnsures {
-        rel_path: "crates/symbiote-context/src/verus_proofs.rs",
-        fn_name: "exec_common_prefix_len_u64",
-        ensures: "inputs @. len () == 0 ==> out == 0 , inputs @. len () > 0 ==> (out as int == spec_common_prefix_len (spec_slice_views (inputs @)) && spec_is_common_prefix (spec_slice_views (inputs @) , out as int) && spec_is_maximal_common_prefix (spec_slice_views (inputs @) , out as int))",
-    },
-    ExportedHelperEnsures {
-        rel_path: "crates/symbiote-context/src/verus_proofs.rs",
-        fn_name: "exec_extend_u64",
-        ensures: "out matches Ok (ctx) ==> (ctx @ =~= base @ + suffix @ && ctx @. len () <= MAX_CONTEXT_ITEMS) , out matches Err (err) ==> (err == ContextError :: LimitExceeded && base @. len () + suffix @. len () > MAX_CONTEXT_ITEMS)",
-    },
-    ExportedHelperEnsures {
-        rel_path: "crates/symbiote-context/src/verus_proofs.rs",
-        fn_name: "exec_join_u64",
-        ensures: "inputs_in_port_order @. len () == 0 ==> out == Err (ContextError :: EmptyJoin) , out matches Err (ContextError :: EmptyJoin) ==> inputs_in_port_order @. len () == 0 , out matches Err (ContextError :: LimitExceeded) ==> (inputs_in_port_order @. len () > 0 && spec_join (spec_context_views (inputs_in_port_order @)) . len () > MAX_CONTEXT_ITEMS) , out matches Ok (ctx) ==> (inputs_in_port_order @. len () > 0 && ctx @. len () <= MAX_CONTEXT_ITEMS && ctx @ =~= spec_join (spec_context_views (inputs_in_port_order @)) && ({let views = spec_context_views (inputs_in_port_order @) ; let p = spec_common_prefix_len (views) ; p <= ctx @. len () && ctx @. subrange (0 , p) =~= views [0] . subrange (0 , p) && ctx @. subrange (p , ctx @. len () as int) =~= spec_suffix_concat (views , p)}) && (inputs_in_port_order @. len () == 1 ==> ctx @ =~= inputs_in_port_order @ [0] @))",
+        rel_path: "crates/symbiote-context/src/lib.rs",
+        fn_name: "common_prefix_len",
+        ensures: "inputs @. len () == 0 ==> out == 0 , inputs @. len () > 0 ==> (forall | k : int | 0 <= k && k < inputs @. len () ==> out <= (# [trigger] inputs @ [k]) @. len ()) , (inputs @. len () > 0 && obeys_concrete_eq ::< Item > ()) ==> (out as int == spec_common_prefix_len (spec_slice_views (inputs @)) && spec_is_common_prefix (spec_slice_views (inputs @) , out as int) && spec_is_maximal_common_prefix (spec_slice_views (inputs @) , out as int))",
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-kernel/src/proofs.rs",

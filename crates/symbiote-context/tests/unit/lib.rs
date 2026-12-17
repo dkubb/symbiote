@@ -572,6 +572,59 @@ mod context {
 
     use super::*;
 
+    mod try_from_slices {
+        use super::*;
+
+        #[test]
+        fn concatenates_slices_and_rejects_item_and_byte_overflows_with_zero_clones() {
+            let clones = alloc::sync::Arc::new(AtomicUsize::new(0));
+            let a = [
+                CountedItem { tag: 1, bytes: 10, clones: alloc::sync::Arc::clone(&clones) },
+                CountedItem { tag: 2, bytes: 20, clones: alloc::sync::Arc::clone(&clones) },
+            ];
+            let b = [CountedItem { tag: 3, bytes: 30, clones: alloc::sync::Arc::clone(&clones) }];
+
+            let empty = Context::<CountedItem>::try_from_slices(&[]);
+            assert!(empty.is_ok_and(|c| c.is_empty() && c.total_payload_bytes() == 0));
+
+            let ok = Context::try_from_slices(&[&a[..], &b[..]]);
+            assert!(ok.is_ok());
+            if let Ok(ctx) = ok {
+                assert_eq!(ctx.len(), 3);
+                assert_eq!(ctx.total_payload_bytes(), 60);
+                assert_eq!(ctx.items()[0].tag, 1);
+                assert_eq!(ctx.items()[1].tag, 2);
+                assert_eq!(ctx.items()[2].tag, 3);
+            }
+            assert_eq!(clones.load(Ordering::Relaxed), 3);
+
+            // Item count overflow (> MAX_CONTEXT_ITEMS) rejects with zero clones.
+            clones.store(0, Ordering::Relaxed);
+            let full: Vec<CountedItem> = (0..MAX_CONTEXT_ITEMS)
+                .map(|_| CountedItem { tag: 7, bytes: 1, clones: alloc::sync::Arc::clone(&clones) })
+                .collect();
+            let extra =
+                [CountedItem { tag: 8, bytes: 1, clones: alloc::sync::Arc::clone(&clones) }];
+            assert_eq!(
+                Context::try_from_slices(&[full.as_slice(), extra.as_slice()]),
+                Err(ContextError::LimitExceeded)
+            );
+            assert_eq!(clones.load(Ordering::Relaxed), 0);
+
+            // Byte limit overflow (> MAX_CONTEXT_TOTAL_BYTES) rejects with zero clones.
+            let half = [CountedItem {
+                tag: 9,
+                bytes: MAX_CONTEXT_TOTAL_BYTES,
+                clones: alloc::sync::Arc::clone(&clones),
+            }];
+            assert_eq!(
+                Context::try_from_slices(&[half.as_slice(), extra.as_slice()]),
+                Err(ContextError::ByteLimitExceeded)
+            );
+            assert_eq!(clones.load(Ordering::Relaxed), 0);
+        }
+    }
+
     mod try_singleton {
         use super::*;
 

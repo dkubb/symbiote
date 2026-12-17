@@ -1,9 +1,8 @@
-//! Verus formal proofs for `symbiote-context`.
+//! Verus formal proofs and specification definitions for `symbiote-context`.
 
-use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use crate::{Context, ContextError, ContextId, MAX_CONTEXT_ITEMS};
+use crate::{Context, ContextId, MAX_CONTEXT_ITEMS};
 
 verin::verus! {
     /// Proves that a [`ContextId`] carries its verified range invariant
@@ -17,66 +16,52 @@ verin::verus! {
         id.as_u64() + 1
     }
 
-    /// Proves that extending a bounded [`Context<u64>`] enforces
-    /// `MAX_CONTEXT_ITEMS` and preserves exact item concatenation.
-    pub fn exec_extend_u64(
-        base: &Context<u64>,
-        suffix: &[u64],
-    ) -> (out: Result<Context<u64>, ContextError>)
-        ensures
-            out matches Ok(ctx) ==> (
-                ctx@ =~= base@ + suffix@
-                && ctx@.len() <= MAX_CONTEXT_ITEMS
-            ),
-            out matches Err(err) ==> (
-                err == ContextError::LimitExceeded
-                && base@.len() + suffix@.len() > MAX_CONTEXT_ITEMS
-            ),
-    {
-        let base_items = base.items();
-        let remaining = MAX_CONTEXT_ITEMS - base_items.len();
-        if suffix.len() > remaining {
-            return Err(ContextError::LimitExceeded);
-        }
-        let mut combined: Vec<u64> = Vec::new();
-        let mut i: usize = 0;
-        while i < base_items.len()
-            invariant
-                i <= base_items.len(),
-                combined@.len() == i,
-                forall|k: int| 0 <= k && k < i ==> #[trigger] combined@[k] == base_items@[k],
-            decreases base_items.len() - i,
-        {
-            combined.push(base_items[i]);
-            i = i + 1;
-        }
-        let mut j: usize = 0;
-        while j < suffix.len()
-            invariant
-                j <= suffix.len(),
-                base_items@.len() + suffix@.len() <= MAX_CONTEXT_ITEMS,
-                combined@.len() == base_items@.len() + j,
-                forall|k: int|
-                    0 <= k && k < base_items@.len() ==> #[trigger] combined@[k] == base_items@[k],
-                forall|m: int|
-                    base_items@.len() <= m && m < base_items@.len() + j ==> #[trigger] combined@[m]
-                        == suffix@[m - base_items@.len()],
-            decreases suffix.len() - j,
-        {
-            combined.push(suffix[j]);
-            j = j + 1;
-        }
-        proof {
-            assert(combined@ =~= base@ + suffix@);
-            assert(combined@.len() <= MAX_CONTEXT_ITEMS);
-        }
-        let total_bytes = combined.len() * 8;
-        Context::from_verified_parts(combined, total_bytes)
-    }
-
     /// Lifts a slice of slices into a sequence of sequences for specifications.
     pub open spec fn spec_slice_views<T>(inputs: Seq<&[T]>) -> Seq<Seq<T>> {
         Seq::new(inputs.len(), |k: int| inputs[k]@)
+    }
+
+    /// Concatenates the first `count` sequences in `slices`.
+    pub open spec fn spec_concat_slices_upto<T>(slices: Seq<Seq<T>>, count: int) -> Seq<T>
+        decreases count,
+    {
+        if count <= 0 || slices.len() == 0 {
+            Seq::empty()
+        } else {
+            spec_concat_slices_upto(slices, count - 1) + slices[count - 1]
+        }
+    }
+
+    /// Concatenates all sequences in `slices` in order.
+    pub open spec fn spec_concat_slices<T>(slices: Seq<Seq<T>>) -> Seq<T> {
+        spec_concat_slices_upto(slices, slices.len() as int)
+    }
+
+    /// Step decomposition of [`spec_concat_slices_upto`].
+    pub(crate) proof fn lemma_concat_slices_upto_step<T>(slices: Seq<Seq<T>>, count: int)
+        requires
+            1 <= count && count <= slices.len(),
+        ensures
+            spec_concat_slices_upto(slices, count)
+                =~= spec_concat_slices_upto(slices, count - 1) + slices[count - 1],
+            spec_concat_slices_upto(slices, count).len()
+                == spec_concat_slices_upto(slices, count - 1).len() + slices[count - 1].len(),
+    {
+    }
+
+    /// Monotonicity of [`spec_concat_slices_upto`] length as `count` increases.
+    pub(crate) proof fn lemma_concat_slices_upto_mono<T>(slices: Seq<Seq<T>>, lo: int, hi: int)
+        requires
+            0 <= lo && lo <= hi && hi <= slices.len(),
+        ensures
+            spec_concat_slices_upto(slices, lo).len()
+                <= spec_concat_slices_upto(slices, hi).len(),
+        decreases hi - lo,
+    {
+        if lo < hi {
+            lemma_concat_slices_upto_mono(slices, lo, hi - 1);
+            lemma_concat_slices_upto_step(slices, hi);
+        }
     }
 
     /// Returns `true` when every input sequence starts with `inputs[0][0..p]`.
@@ -260,7 +245,7 @@ verin::verus! {
     }
 
     /// Any integer satisfying both common-prefix and maximality equals [`spec_common_prefix_len`].
-    proof fn lemma_common_prefix_unique<T>(inputs: Seq<Seq<T>>, p: int)
+    pub(crate) proof fn lemma_common_prefix_unique<T>(inputs: Seq<Seq<T>>, p: int)
         requires
             inputs.len() > 0,
             spec_is_common_prefix(inputs, p),
@@ -296,116 +281,6 @@ verin::verus! {
                 assert(inputs[k][q] == inputs[0][q]);
             }
         }
-    }
-
-    /// Verified executable longest-common-prefix computation over `&[&[u64]]`.
-    pub fn exec_common_prefix_len_u64(inputs: &[&[u64]]) -> (out: usize)
-        ensures
-            inputs@.len() == 0 ==> out == 0,
-            inputs@.len() > 0 ==> (
-                out as int == spec_common_prefix_len(spec_slice_views(inputs@))
-                && spec_is_common_prefix(spec_slice_views(inputs@), out as int)
-                && spec_is_maximal_common_prefix(spec_slice_views(inputs@), out as int)
-            ),
-    {
-        if inputs.len() == 0 {
-            return 0;
-        }
-        let first = inputs[0];
-        let mut prefix_len: usize = first.len();
-        let mut idx: usize = 1;
-        proof {
-            let init = spec_slice_views(inputs@).subrange(0, 1);
-            assert(init[0] == first@);
-            assert(init[0].len() == prefix_len as int);
-        }
-        while idx < inputs.len()
-            invariant
-                1 <= idx && idx <= inputs@.len(),
-                first@ == inputs@[0]@,
-                prefix_len <= first@.len(),
-                spec_is_common_prefix(
-                    spec_slice_views(inputs@).subrange(0, idx as int),
-                    prefix_len as int,
-                ),
-                spec_is_maximal_common_prefix(
-                    spec_slice_views(inputs@).subrange(0, idx as int),
-                    prefix_len as int,
-                ),
-            decreases inputs@.len() - idx,
-        {
-            let other = inputs[idx];
-            let limit = if prefix_len <= other.len() { prefix_len } else { other.len() };
-            let mut matched: usize = 0;
-            while matched < limit && first[matched] == other[matched]
-                invariant
-                    matched <= limit,
-                    limit <= prefix_len,
-                    limit <= other@.len(),
-                    prefix_len <= first@.len(),
-                    forall|i: int| 0 <= i && i < matched ==> #[trigger] other@[i] == first@[i],
-                decreases limit - matched,
-            {
-                matched = matched + 1;
-            }
-            let ghost prev_len = prefix_len as int;
-            let ghost prev_sub = spec_slice_views(inputs@).subrange(0, idx as int);
-            prefix_len = matched;
-            idx = idx + 1;
-            proof {
-                let next_sub = spec_slice_views(inputs@).subrange(0, idx as int);
-                assert(next_sub[0] == first@);
-                assert(prev_sub[0] == first@);
-                assert(next_sub[(idx - 1) as int] == other@);
-                assert forall|k: int|
-                    #![trigger next_sub[k]]
-                    0 <= k && k < next_sub.len() implies (
-                        prefix_len as int <= next_sub[k].len()
-                        && (forall|i: int|
-                            0 <= i && i < prefix_len as int ==> #[trigger] next_sub[k][i] == next_sub[0][i])
-                    ) by {
-                    if k < (idx - 1) as int {
-                        assert(prev_sub[k] == next_sub[k]);
-                        assert(prefix_len as int <= prev_len);
-                        assert forall|i: int|
-                            0 <= i && i < prefix_len as int implies #[trigger] next_sub[k][i] == next_sub[0][i] by {
-                            assert(prev_sub[k][i] == prev_sub[0][i]);
-                        };
-                    } else {
-                        assert(next_sub[k] == other@);
-                    }
-                };
-                if prefix_len < limit {
-                    assert(other@[prefix_len as int] != first@[prefix_len as int]);
-                    assert(next_sub[(idx - 1) as int][prefix_len as int] != next_sub[0][prefix_len as int]);
-                } else if prev_len > other@.len() {
-                    assert(prefix_len as int == other@.len());
-                    assert(next_sub[(idx - 1) as int].len() == prefix_len as int);
-                } else {
-                    assert(prefix_len as int == prev_len);
-                    if exists|k: int| 0 <= k && k < prev_sub.len() && (#[trigger] prev_sub[k]).len() == prev_len {
-                        let k = choose|k: int|
-                            0 <= k && k < prev_sub.len() && (#[trigger] prev_sub[k]).len() == prev_len;
-                        assert(next_sub[k] == prev_sub[k]);
-                        assert(next_sub[k].len() == prefix_len as int);
-                    } else {
-                        let k = choose|k: int|
-                            0 <= k && k < prev_sub.len()
-                            && prev_len < (#[trigger] prev_sub[k]).len()
-                            && prev_len < prev_sub[0].len()
-                            && prev_sub[k][prev_len] != prev_sub[0][prev_len];
-                        assert(next_sub[k] == prev_sub[k]);
-                        assert(next_sub[k][prefix_len as int] != next_sub[0][prefix_len as int]);
-                    }
-                }
-            }
-        }
-        proof {
-            let views = spec_slice_views(inputs@);
-            assert(views.subrange(0, views.len() as int) =~= views);
-            lemma_common_prefix_unique(views, prefix_len as int);
-        }
-        prefix_len
     }
 
     /// Lifts a slice of [`Context`] references into a sequence of item sequences.
@@ -492,7 +367,7 @@ verin::verus! {
     }
 
     /// Length decomposition of [`spec_suffix_concat_upto`] at step `count`.
-    proof fn lemma_suffix_concat_upto_step<T>(inputs: Seq<Seq<T>>, p: int, count: int)
+    pub(crate) proof fn lemma_suffix_concat_upto_step<T>(inputs: Seq<Seq<T>>, p: int, count: int)
         requires
             1 <= count && count <= inputs.len(),
             spec_is_common_prefix(inputs, p),
@@ -508,7 +383,12 @@ verin::verus! {
     }
 
     /// Monotonicity of [`spec_suffix_concat_upto`] length as `count` increases.
-    proof fn lemma_suffix_concat_upto_mono<T>(inputs: Seq<Seq<T>>, p: int, lo: int, hi: int)
+    pub(crate) proof fn lemma_suffix_concat_upto_mono<T>(
+        inputs: Seq<Seq<T>>,
+        p: int,
+        lo: int,
+        hi: int,
+    )
         requires
             0 <= lo && lo <= hi && hi <= inputs.len(),
             spec_is_common_prefix(inputs, p),
@@ -521,186 +401,5 @@ verin::verus! {
             lemma_suffix_concat_upto_mono(inputs, p, lo, hi - 1);
             lemma_suffix_concat_upto_step(inputs, p, hi);
         }
-    }
-
-    /// Verified executable longest-common-prefix join over `&[&Context<u64>]`.
-    ///
-    /// Proves empty-input rejection, maximal common prefix extraction, exact
-    /// declared port-order suffix concatenation, singleton identity, and
-    /// `MAX_CONTEXT_ITEMS` bound enforcement with zero `requires`.
-    pub fn exec_join_u64(
-        inputs_in_port_order: &[&Context<u64>],
-    ) -> (out: Result<Context<u64>, ContextError>)
-        ensures
-            inputs_in_port_order@.len() == 0 ==> out == Err(ContextError::EmptyJoin),
-            out matches Err(ContextError::EmptyJoin) ==> inputs_in_port_order@.len() == 0,
-            out matches Err(ContextError::LimitExceeded) ==> (
-                inputs_in_port_order@.len() > 0
-                && spec_join(spec_context_views(inputs_in_port_order@)).len() > MAX_CONTEXT_ITEMS
-            ),
-            out matches Ok(ctx) ==> (
-                inputs_in_port_order@.len() > 0
-                && ctx@.len() <= MAX_CONTEXT_ITEMS
-                && ctx@ =~= spec_join(spec_context_views(inputs_in_port_order@))
-                && ({
-                    let views = spec_context_views(inputs_in_port_order@);
-                    let p = spec_common_prefix_len(views);
-                    p <= ctx@.len()
-                        && ctx@.subrange(0, p) =~= views[0].subrange(0, p)
-                        && ctx@.subrange(p, ctx@.len() as int) =~= spec_suffix_concat(views, p)
-                })
-                && (inputs_in_port_order@.len() == 1 ==> ctx@ =~= inputs_in_port_order@[0]@)
-            ),
-    {
-        if inputs_in_port_order.len() == 0 {
-            return Err(ContextError::EmptyJoin);
-        }
-        let ghost views = spec_context_views(inputs_in_port_order@);
-        let mut slices: Vec<&[u64]> = Vec::new();
-        let mut s_idx: usize = 0;
-        while s_idx < inputs_in_port_order.len()
-            invariant
-                s_idx <= inputs_in_port_order@.len(),
-                slices@.len() == s_idx,
-                views == spec_context_views(inputs_in_port_order@),
-                forall|k: int|
-                    0 <= k && k < s_idx ==> (
-                        (#[trigger] slices@[k])@ == views[k]
-                        && slices@[k]@.len() <= MAX_CONTEXT_ITEMS
-                    ),
-            decreases inputs_in_port_order@.len() - s_idx,
-        {
-            slices.push(inputs_in_port_order[s_idx].items());
-            s_idx = s_idx + 1;
-        }
-        proof {
-            assert(spec_slice_views(slices@) =~= views);
-        }
-        let prefix_len = exec_common_prefix_len_u64(slices.as_slice());
-
-        let mut total_len: usize = prefix_len;
-        let mut c_idx: usize = 0;
-        proof {
-            assert(spec_is_common_prefix(views, prefix_len as int));
-            assert(slices@[0]@.len() <= MAX_CONTEXT_ITEMS);
-            assert(views[0] == slices@[0]@);
-            assert(prefix_len <= MAX_CONTEXT_ITEMS);
-        }
-        while c_idx < slices.len()
-            invariant
-                c_idx <= slices@.len(),
-                slices@.len() == inputs_in_port_order@.len(),
-                inputs_in_port_order@.len() > 0,
-                views == spec_context_views(inputs_in_port_order@),
-                spec_slice_views(slices@) =~= views,
-                prefix_len as int == spec_common_prefix_len(views),
-                spec_is_common_prefix(views, prefix_len as int),
-                total_len <= MAX_CONTEXT_ITEMS,
-                total_len as int
-                    == prefix_len as int
-                        + spec_suffix_concat_upto(views, prefix_len as int, c_idx as int).len(),
-            decreases slices@.len() - c_idx,
-        {
-            let slice = slices[c_idx];
-            proof {
-                assert(views[c_idx as int] == slice@);
-                assert(prefix_len as int <= views[c_idx as int].len());
-            }
-            let suffix_len = slice.len() - prefix_len;
-            if suffix_len > MAX_CONTEXT_ITEMS - total_len {
-                proof {
-                    lemma_suffix_concat_upto_step(views, prefix_len as int, (c_idx + 1) as int);
-                    lemma_suffix_concat_upto_mono(
-                        views,
-                        prefix_len as int,
-                        (c_idx + 1) as int,
-                        views.len() as int,
-                    );
-                    assert(views[0].subrange(0, prefix_len as int).len() == prefix_len as int);
-                    assert(spec_join(views).len() > MAX_CONTEXT_ITEMS);
-                }
-                return Err(ContextError::LimitExceeded);
-            }
-            total_len = total_len + suffix_len;
-            c_idx = c_idx + 1;
-            proof {
-                lemma_suffix_concat_upto_step(views, prefix_len as int, c_idx as int);
-            }
-        }
-
-        let first_slice = slices[0];
-        let mut joined: Vec<u64> = Vec::new();
-        let mut p_idx: usize = 0;
-        while p_idx < prefix_len
-            invariant
-                p_idx <= prefix_len,
-                prefix_len <= first_slice@.len(),
-                first_slice@ == views[0],
-                joined@ =~= views[0].subrange(0, p_idx as int),
-            decreases prefix_len - p_idx,
-        {
-            joined.push(first_slice[p_idx]);
-            p_idx = p_idx + 1;
-            proof {
-                assert(joined@ =~= views[0].subrange(0, p_idx as int));
-            }
-        }
-
-        let mut port_idx: usize = 0;
-        while port_idx < slices.len()
-            invariant
-                port_idx <= slices@.len(),
-                slices@.len() == inputs_in_port_order@.len(),
-                inputs_in_port_order@.len() > 0,
-                views == spec_context_views(inputs_in_port_order@),
-                spec_slice_views(slices@) =~= views,
-                prefix_len as int == spec_common_prefix_len(views),
-                spec_is_common_prefix(views, prefix_len as int),
-                total_len <= MAX_CONTEXT_ITEMS,
-                total_len as int == spec_join(views).len(),
-                joined@
-                    =~= views[0].subrange(0, prefix_len as int)
-                        + spec_suffix_concat_upto(views, prefix_len as int, port_idx as int),
-            decreases slices@.len() - port_idx,
-        {
-            let slice = slices[port_idx];
-            proof {
-                assert(views[port_idx as int] == slice@);
-                assert(prefix_len as int <= slice@.len());
-            }
-            let ghost before_port = joined@;
-            let mut item_idx: usize = prefix_len;
-            while item_idx < slice.len()
-                invariant
-                    prefix_len <= item_idx && item_idx <= slice@.len(),
-                    joined@ =~= before_port + slice@.subrange(prefix_len as int, item_idx as int),
-                decreases slice@.len() - item_idx,
-            {
-                joined.push(slice[item_idx]);
-                item_idx = item_idx + 1;
-                proof {
-                    assert(joined@ =~= before_port + slice@.subrange(prefix_len as int, item_idx as int));
-                }
-            }
-            port_idx = port_idx + 1;
-            proof {
-                lemma_suffix_concat_upto_step(views, prefix_len as int, port_idx as int);
-                assert(joined@ =~= views[0].subrange(0, prefix_len as int)
-                    + spec_suffix_concat_upto(views, prefix_len as int, port_idx as int));
-            }
-        }
-
-        proof {
-            assert(joined@ =~= spec_join(views));
-            assert(joined@.len() <= MAX_CONTEXT_ITEMS);
-            join_preserves_common_prefix_and_port_order(views);
-            join_respects_bound(views);
-            if inputs_in_port_order@.len() == 1 {
-                assert(views =~= seq![inputs_in_port_order@[0]@]);
-                join_singleton_is_identity(inputs_in_port_order@[0]@);
-            }
-        }
-        let total_bytes = joined.len() * 8;
-        Context::from_verified_parts(joined, total_bytes)
     }
 }
