@@ -958,47 +958,121 @@ mod context_store {
                 )
             }
 
-            let ok_ctx = Context::try_new(vec![MeasuredItem { tag: 1, bytes: 1 }]);
-            let huge_ctx =
-                Context::try_new(vec![MeasuredItem { tag: 2, bytes: MAX_CONTEXT_TOTAL_BYTES + 1 }]);
-            let checked = ok_ctx.ok().zip(huge_ctx.ok()).map(|(ok_ctx, huge_ctx)| {
+            let checked = (|| -> Option<()> {
+                let ok_ctx = Context::try_new(vec![MeasuredItem { tag: 1, bytes: 1 }]).ok()?;
+                let huge_ctx = Context::try_new(vec![MeasuredItem {
+                    tag: 2,
+                    bytes: MAX_CONTEXT_TOTAL_BYTES + 1,
+                }])
+                .ok()?;
                 let mut store: ContextStore<MeasuredItem> = ContextStore::new();
                 assert_eq!(
                     intern_once(&mut store, huge_ctx, false),
                     Ok(Err(ContextError::ByteLimitExceeded))
                 );
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<1>()));
                 assert_eq!(intern_once(&mut store, ok_ctx.clone(), true), Err("persist"));
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<1>()));
                 assert_eq!(
                     intern_once(&mut store, ok_ctx.clone(), false),
                     Ok(Ok(ContextId::const_new::<1>()))
                 );
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
                 assert_eq!(
                     intern_once(&mut store, ok_ctx.clone(), true),
                     Ok(Ok(ContextId::const_new::<1>()))
                 );
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
 
                 let mut max_store: ContextStore<MeasuredItem> = ContextStore::with_start_id(
                     ContextId::const_new::<9_223_372_036_854_775_807>(),
                 );
                 assert!(matches!(intern_once(&mut max_store, ok_ctx, false), Ok(Ok(_))));
-                if let Ok(next_ctx) = Context::try_new(vec![MeasuredItem { tag: 3, bytes: 1 }]) {
-                    assert_eq!(
-                        intern_once(&mut max_store, next_ctx, false),
-                        Ok(Err(ContextError::LimitExceeded))
-                    );
-                }
+                assert_eq!(max_store.next_id(), None);
+                let next_ctx = Context::try_new(vec![MeasuredItem { tag: 3, bytes: 1 }]).ok()?;
+                assert_eq!(
+                    intern_once(&mut max_store, next_ctx, false),
+                    Ok(Err(ContextError::LimitExceeded))
+                );
+                assert_eq!(max_store.next_id(), None);
 
                 let entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
-                if let Ok(mut full_store) = ContextStore::from_entries(entries)
-                    && let Ok(extra_ctx) =
-                        Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }])
-                {
-                    assert_eq!(
-                        intern_once(&mut full_store, extra_ctx, false),
-                        Ok(Err(ContextError::StoreCapacityExceeded))
-                    );
-                }
-            });
+                let mut full_store = ContextStore::from_entries(entries).ok()?;
+                let full_next = full_store.next_id();
+                let extra_ctx =
+                    Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }]).ok()?;
+                assert_eq!(
+                    intern_once(&mut full_store, extra_ctx, false),
+                    Ok(Err(ContextError::StoreCapacityExceeded))
+                );
+                assert_eq!(full_store.next_id(), full_next);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn resolves_hash_collisions_and_skips_persist_only_for_equal_values() {
+            let checked = (|| -> Option<()> {
+                let mut store = ContextStore::<CollidingByte>::new();
+                let a = Context::try_new(vec![CollidingByte(1)]).ok()?;
+                let b = Context::try_new(vec![CollidingByte(2)]).ok()?;
+
+                let mut calls = 0usize;
+                assert_eq!(
+                    store.intern_with_persist(a.clone(), |id, _| -> Result<(), &'static str> {
+                        calls += 1;
+                        assert_eq!(id, ContextId::const_new::<1>());
+                        Ok(())
+                    }),
+                    Ok(Ok(ContextId::const_new::<1>()))
+                );
+                assert_eq!(calls, 1);
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
+
+                // Failed persist of distinct colliding value preserves store & next_id.
+                assert_eq!(
+                    store.intern_with_persist(b.clone(), |id, _| {
+                        calls += 1;
+                        assert_eq!(id, ContextId::const_new::<2>());
+                        Err("disk")
+                    }),
+                    Err("disk")
+                );
+                assert_eq!(calls, 2);
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
+                assert_eq!(store.find_id(&b), None);
+
+                // Succeeding persist of distinct colliding value commits under a fresh ID.
+                assert_eq!(
+                    store.intern_with_persist(b.clone(), |id, _| -> Result<(), &'static str> {
+                        calls += 1;
+                        assert_eq!(id, ContextId::const_new::<2>());
+                        Ok(())
+                    }),
+                    Ok(Ok(ContextId::const_new::<2>()))
+                );
+                assert_eq!(calls, 3);
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<3>()));
+
+                // Re-interning either colliding value skips persist and returns existing ID.
+                assert_eq!(
+                    store.intern_with_persist(a, |_, _| -> Result<(), &'static str> {
+                        calls += 1;
+                        Ok(())
+                    }),
+                    Ok(Ok(ContextId::const_new::<1>()))
+                );
+                assert_eq!(
+                    store.intern_with_persist(b, |_, _| -> Result<(), &'static str> {
+                        calls += 1;
+                        Ok(())
+                    }),
+                    Ok(Ok(ContextId::const_new::<2>()))
+                );
+                assert_eq!(calls, 3);
+                Some(())
+            })();
             assert_eq!(checked, Some(()));
         }
     }

@@ -411,6 +411,46 @@ mod context_store {
                     }
                 }
             }
+
+            #[test]
+            fn distinguishes_hash_colliding_values_and_preserves_next_id_on_persist_err(
+                steps in prop::collection::vec((0_u8..12, any::<bool>()), 0..=24),
+            ) {
+                let mut store = ContextStore::<PropCollidingByte>::new();
+                for (val, fail_persist) in steps {
+                    let Ok(ctx) = Context::try_new(vec![PropCollidingByte(val)]) else {
+                        return Err(TestCaseError::fail("failed to build colliding context"));
+                    };
+                    let existing = store.find_id(&ctx);
+                    let next_before = store.next_id();
+                    let len_before = store.len();
+                    let mut called = false;
+                    let res = store.intern_with_persist(ctx.clone(), |_, _| {
+                        called = true;
+                        if fail_persist { Err("persist-err") } else { Ok(()) }
+                    });
+                    if let Some(id) = existing {
+                        prop_assert_eq!(res, Ok(Ok(id)));
+                        prop_assert!(!called);
+                        prop_assert_eq!(store.len(), len_before);
+                        prop_assert_eq!(store.next_id(), next_before);
+                    } else if fail_persist {
+                        prop_assert_eq!(res, Err("persist-err"));
+                        prop_assert!(called);
+                        prop_assert_eq!(store.len(), len_before);
+                        prop_assert_eq!(store.next_id(), next_before);
+                        prop_assert_eq!(store.find_id(&ctx), None);
+                    } else {
+                        prop_assert_eq!(res, Ok(Ok(next_before.unwrap_or(ContextId::const_new::<1>()))));
+                        prop_assert!(called);
+                        prop_assert_eq!(store.len(), len_before + 1);
+                        prop_assert_eq!(
+                            store.next_id().map(ContextId::into_inner),
+                            next_before.map(|id| id.into_inner() + 1)
+                        );
+                    }
+                }
+            }
         }
     }
 
