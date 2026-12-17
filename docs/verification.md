@@ -32,9 +32,9 @@ or specialized mirror, bridged to runtime code via tests and DST).
 | `symbiote-event-log` | Bounded `EventId`, `ProducerId`, `LocalSeq`, `CausalDepth`, `compute_next_depth`, `can_record_rejected`, and `SpecEventLog` model laws for accepted/rejected disjointness, permanent rejected-ID consumption, causal closure, same-producer causal monotonicity, and view-independent `causal_depth`. | `exec ensures` (`lib.rs`, `log.rs`); `model + tests/DST` (`proofs.rs` `SpecEventLog` invariants). |
 | `symbiote-context` | Bounded `Context` constructors and queries, `EffectiveInput::into_parts`, checked byte-limit summation (`sum_bytes_checked`), and `u64`-specialized/spec proofs for longest-common-prefix deduplication, declared port-order preservation, and join bound safety. | `exec ensures` (`lib.rs`); `model + tests/DST` (`verus_proofs.rs` `u64`/spec `extend`, LCP, and `join`). |
 | `symbiote-atlas` | Bounded normalized `PatternId`, overflow-safe `PatternVersion`, canonical `ModelName`, combinator place and transition capacity bounds, and (under the non-default `routing` feature) zero-token `NativeTransition`, `NonZeroU32`-backed `TokenBudget`, total per-capability `RoutingPolicy` dispatch and `ActionExecutionPlan` resolution, `WorkflowCostSummary` accounting, recursive `ActionTreeNode` summarization equivalence, zero-budget pure native workflows, and monotonic budget reduction. | `exec ensures` (`id.rs`, `combinators.rs`, plus `routing`-gated `action.rs`, `routing.rs`); `model + tests/DST` (`WorkflowNet` to `ActionTreeNode` projection under `routing`). |
-| `symbiote-kernel` | Bounded kernel domains and closed sets (`domain.rs`, including `ArtifactDigest`), lifecycle/scope/expansion/splice/retry/revision decision helpers (`proofs.rs`), and model laws for lowering safety, `ObservedNoSuccess`, `RetryAfterEvidence`, and revision-transport preservation of open jobs. | `exec ensures` (`domain.rs`); `verified helper call` (`state.rs` calling `proofs.rs` checkers); `model + tests/DST` (end-to-end `ExecutionState` replay, lowering, and splice laws). |
+| `symbiote-kernel` | Bounded kernel domains and closed sets (`domain.rs`, including `DigestAlgorithm`, `ArtifactDigestError`, and `ArtifactDigest` grammar, algorithm-dispatch, labeling, and panic-free `first_hex_byte` invariants), lifecycle/scope/expansion/splice/retry/revision decision helpers (`proofs.rs`), and model laws for lowering safety, `ObservedNoSuccess`, `RetryAfterEvidence`, and revision-transport preservation of open jobs. | `exec ensures` (`domain.rs`); `verified helper call` (`state.rs` calling `proofs.rs` checkers); `model + tests/DST` (end-to-end `ExecutionState` replay, lowering, and splice laws). |
 | `symbiote-scheduler` | Bounded scheduler capacity and policy domains (`domain.rs`), selected batch-size limit helpers (`selected_batch_limit`, `selected_count`), and model proof of deterministic `(rank, causal_depth, job_id)` ordering stability. | `exec ensures` (`domain.rs`); `verified helper call` (`plan.rs` calling `proofs.rs` batch limits); `model + tests/DST` (ordering stability proof). |
-| `symbiote-runtime` | Bounded `FormatVersion` (`0..=2`, `decode_optional`, `format_version_partition_and_fail_closed`), `ProviderName` (`producer.rs`, `first_byte`), `JobReportSeq`, closed-set `PersistedArtifactKind`, `UnsupportedFormatVersion`, `ArtifactStatus` (`is_available`, `is_retryable`), `TickKind` (`made_progress`, `is_terminal`), `TickMode`, `WorkerJobOwnership`, `WorkerRetentionState`, `LogTailHealth`, `ReportSeqDisposition`, single-bind `SessionBinding` transitions (`bind_or_verify`, `bind_or_verify_with_state`), `SessionOriginDigest`, and `MonotonicInstant` clock domains. | `exec ensures` (`domain.rs`, `clock.rs`, `producer.rs`). |
+| `symbiote-runtime` | Bounded `FormatVersion` (`0..=2`, `decode_optional`, `format_version_partition_and_fail_closed`), `ProviderName` (`producer.rs`, `first_byte`), `format_version_allows_labeled_digest` (`producer.rs`), `JobReportSeq`, closed-set `PersistedArtifactKind`, `UnsupportedFormatVersion`, `ArtifactStatus` (`is_available`, `is_retryable`), `TickKind` (`made_progress`, `is_terminal`), `TickMode`, `WorkerJobOwnership`, `WorkerRetentionState`, `LogTailHealth`, `ReportSeqDisposition`, single-bind `SessionBinding` transitions (`bind_or_verify`, `bind_or_verify_with_state`), `SessionOriginDigest`, and `MonotonicInstant` clock domains. | `exec ensures` (`domain.rs`, `clock.rs`, `producer.rs`). |
 | `symbiote-plan` | Bounded plan domains and closed sets (`PlanYaml`, `TaskId`, `TaskTitle`, `TaskDescription`, `TaskStatus`, `TaskOrigin`), `PlanTopology`/`CompiledBudget` models, `compiled_net_budget`, `is_topologically_ordered`, `task_capability_raw`, `classify_dependency_ports`, and transitive-reduction reachability and dependency-port preservation lemmas. | `exec ensures` (`domain.rs`, `PlanTopology`, `CompiledBudget`); `verified helper call` (`graph.rs`, `compile.rs` calling `proofs.rs`); `model + tests/DST` (YAML parsing and full DAG compilation). |
 | `symbiote-provider-contract` | Bounded `PromptText` (`1..=MAX_PROMPT_BYTES`) and closed-set `ResponseSchemaProfile` wire domains shared across provider adapters. | `exec ensures` (`prompt.rs`, `envelope.rs`). |
 | `symbiote-adapter-cli` | Bounded CLI timeout, output, command, argument, and cgroup domains and closed sets, `ChildEnvPolicy` allowlist/denylist and per-provider secret isolation invariants, `CgroupPath`/`CgroupPolicy` path and cleanup invariants, and process-group/session termination witness transitions. | `exec ensures` (`runner.rs`, `env_policy.rs`, `provider.rs`, `cgroup.rs`, `routing.rs`, `worker.rs`). |
@@ -133,3 +133,55 @@ suite (`crates/symbiote-provider-contract/tests/`).
         downstream `symbiote-adapter-cli` assertion expecting
         `"invalid pattern identifier"` were only discoverable from unit tests
         rather than external specs.
+
+## 6. Content-Addressed Artifact Integrity Threat Model
+
+`ArtifactDigest` separates non-adversarial legacy integrity checks from
+cryptographic collision-resistant integrity checks across `symbiote-kernel` and
+`symbiote-runtime`:
+
+- **Legacy non-adversarial integrity (`DigestAlgorithm::Fnv1a128`):**
+    - Accepts legacy unlabeled `<32-lowercase-hex>` digests and explicitly
+        labeled `fnv1a128:<32-lowercase-hex>` digests.
+    - Detects accidental disk corruption, truncation, and random bit-flips in
+        trusted local storage and preserves full read compatibility for
+        historical `FormatVersion` `0`, `1`, and `2` fixtures.
+    - **Not collision-resistant:** FNV-1a-128 is non-cryptographic and MUST NOT
+        be relied on to prevent chosen-prefix or second-preimage collisions when
+        an adversary controls artifact input bytes (such as untrusted plan text
+        or external provider outputs).
+- **Cryptographic collision-resistant integrity (`DigestAlgorithm::Sha256`):**
+    - Emits explicitly labeled `sha256:<64-lowercase-hex>` digests computed by
+        a pure-Rust, `#![forbid(unsafe_code)]`, zero-dependency FIPS 180-4
+        SHA-256 implementation in `crates/symbiote-kernel/src/sha256.rs`
+        validated against NIST FIPS 180-4 golden vectors.
+    - Provides 256-bit collision resistance and second-preimage resistance for
+        content-addressed prompt artifacts, standing instructions, and
+        `ProducerDescriptor` payloads incorporating untrusted plan text or
+        external provider outputs.
+    - `ArtifactDigest::verify_bytes` dispatches explicitly on the closed
+        `DigestAlgorithm` enum and compares SHA-256 hex digests in constant
+        time.
+- **Fail-closed algorithm and `FormatVersion` discrimination:**
+    - `ArtifactDigest::try_new` is Verus-verified to accept only the closed
+        grammar (`<32-hex>`, `fnv1a128:<32-hex>`, or `sha256:<64-hex>`). Unknown
+        algorithm prefixes (such as `md5:`, `sha1:`, `blake2:`, `blake3:`, or
+        uppercase prefixes), bare 64-hex strings without `sha256:`, wrong
+        lengths, and non-lowercase-hex bytes fail closed with
+        `ArtifactDigestError`.
+    - `ProducerDescriptor` enforces Verus-verified
+        `format_version_allows_labeled_digest`: legacy `FormatVersion` `0` and
+        `1` payloads accept only unlabeled legacy FNV-1a-128 digests,
+        `FormatVersion::CURRENT` (`2`) accepts both legacy unlabeled FNV-1a-128
+        and algorithm-labeled `fnv1a128:`/`sha256:` digests, and any
+        `format_version > 2` fails closed with `UnsupportedFormatVersion`.
+- **Portable on-disk storage bijection:**
+    - `FileArtifactStore` maps validated wire digests to cross-platform
+        filenames via `ArtifactDigest::storage_file_name` (`<32-hex>`,
+        `fnv1a128_<32-hex>`, `sha256_<64-hex>`), avoiding `:` filename hazards
+        and `-` delimiter collisions in temporary artifact files.
+- **Explicit non-goals:**
+    - Content-addressed digests provide payload integrity and (under `Sha256`)
+        collision resistance only. They do not provide confidentiality
+        (artifacts are stored plaintext on disk) or cryptographic sender
+        authentication (no asymmetric signatures or keyed MACs).
