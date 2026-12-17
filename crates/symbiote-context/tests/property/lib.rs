@@ -581,6 +581,75 @@ mod context_store {
                     }
                 }
             }
+
+            #[test]
+            fn enforces_duplicate_byte_limit_and_collision_contracts_with_explicit_watermark(
+                raw_ids in prop::collection::vec(1_u64..=32, 1..=6),
+                raw_vals in prop::collection::vec(0_u8..8, 1..=6),
+                oversize_first in any::<bool>(),
+                watermark_offset in 0_u64..=4,
+            ) {
+                let count = raw_ids.len().min(raw_vals.len());
+                let max_id = raw_ids[..count].iter().copied().max().unwrap_or(1);
+                let watermark = ContextId::try_new(max_id + watermark_offset).ok();
+
+                if oversize_first {
+                    let Ok(id) = ContextId::try_new(raw_ids[0]) else {
+                        return Err(TestCaseError::fail("invalid id"));
+                    };
+                    let Ok(huge) =
+                        Context::try_new(vec![PropSyntheticBytes(MAX_CONTEXT_TOTAL_BYTES + 1)])
+                    else {
+                        return Err(TestCaseError::fail("invalid huge context"));
+                    };
+                    let res = ContextStore::from_entries_with_next_id([(id, huge)], watermark);
+                    let is_byte_err =
+                        matches!(res, Err(ContextStoreError::ByteLimitExceeded { .. }));
+                    prop_assert!(is_byte_err);
+                } else {
+                    let mut entries = Vec::with_capacity(count);
+                    let mut seen_ids = alloc::collections::BTreeSet::new();
+                    let mut seen_vals = alloc::collections::BTreeSet::new();
+                    let mut dup_id = None;
+                    let mut dup_val = false;
+                    for i in 0..count {
+                        let Ok(id) = ContextId::try_new(raw_ids[i]) else {
+                            return Err(TestCaseError::fail("invalid id"));
+                        };
+                        let Ok(ctx) = Context::try_new(vec![PropCollidingByte(raw_vals[i])]) else {
+                            return Err(TestCaseError::fail("invalid colliding ctx"));
+                        };
+                        if dup_id.is_none() && !dup_val {
+                            if !seen_ids.insert(id) {
+                                dup_id = Some(id);
+                            } else if !seen_vals.insert(raw_vals[i]) {
+                                dup_val = true;
+                            }
+                        }
+                        entries.push((id, ctx));
+                    }
+                    let res = ContextStore::from_entries_with_next_id(entries.clone(), watermark);
+                    if let Some(id) = dup_id {
+                        prop_assert_eq!(res, Err(ContextStoreError::DuplicateId(id)));
+                    } else if dup_val {
+                        let is_dup_ctx =
+                            matches!(res, Err(ContextStoreError::DuplicateContext { .. }));
+                        prop_assert!(is_dup_ctx);
+                    } else if watermark_offset == 0 {
+                        let is_bad_wm =
+                            matches!(res, Err(ContextStoreError::NextIdNotPastMax { .. }));
+                        prop_assert!(is_bad_wm);
+                    } else {
+                        let Ok(store) = res else {
+                            return Err(TestCaseError::fail("expected valid store"));
+                        };
+                        prop_assert_eq!(store.next_id(), watermark);
+                        for (id, ctx) in &entries {
+                            prop_assert_eq!(store.find_id(ctx), Some(*id));
+                        }
+                    }
+                }
+            }
         }
     }
 

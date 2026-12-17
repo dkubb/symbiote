@@ -1238,6 +1238,75 @@ mod context_store {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn enforces_capacity_duplicate_byte_limit_and_hash_collision_contracts() {
+            let checked = (|| -> Option<()> {
+                let id1 = ContextId::const_new::<1>();
+                let id2 = ContextId::const_new::<2>();
+                let id10 = ContextId::const_new::<10>();
+
+                // Hash-colliding distinct values succeed and preserve explicit watermark.
+                let a = Context::try_new(vec![CollidingByte(1)]).ok()?;
+                let b = Context::try_new(vec![CollidingByte(2)]).ok()?;
+                let col = ContextStore::from_entries_with_next_id(
+                    [(id1, a.clone()), (id2, b.clone())],
+                    Some(id10),
+                )
+                .ok()?;
+                assert_eq!(col.next_id(), Some(id10));
+                assert_eq!(col.find_id(&a), Some(id1));
+                assert_eq!(col.find_id(&b), Some(id2));
+
+                // DuplicateId fails closed.
+                assert_eq!(
+                    ContextStore::from_entries_with_next_id(
+                        [(id1, a.clone()), (id1, b)],
+                        Some(id10)
+                    ),
+                    Err(ContextStoreError::DuplicateId(id1))
+                );
+
+                // DuplicateContext (same hash + equal value) fails closed.
+                assert_eq!(
+                    ContextStore::from_entries_with_next_id(
+                        [(id1, a.clone()), (id2, a)],
+                        Some(id10)
+                    ),
+                    Err(ContextStoreError::DuplicateContext { existing: id1, duplicate: id2 })
+                );
+
+                // ByteLimitExceeded fails closed.
+                let huge = Context::try_new(vec![MeasuredItem {
+                    tag: 9,
+                    bytes: MAX_CONTEXT_TOTAL_BYTES + 1,
+                }])
+                .ok()?;
+                assert_eq!(
+                    ContextStore::from_entries_with_next_id([(id1, huge)], Some(id10)),
+                    Err(ContextStoreError::ByteLimitExceeded {
+                        id: id1,
+                        actual: MAX_CONTEXT_TOTAL_BYTES + 1,
+                        max: MAX_CONTEXT_TOTAL_BYTES,
+                    })
+                );
+
+                // CapacityExceeded fails closed.
+                let mut entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
+                let extra_ctx =
+                    Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }]).ok()?;
+                let extra_id =
+                    ContextId::try_new(u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).ok()?)
+                        .ok()?;
+                entries.push((extra_id, extra_ctx));
+                assert!(matches!(
+                    ContextStore::from_entries_with_next_id(entries, None),
+                    Err(ContextStoreError::CapacityExceeded { .. })
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 
     mod provenance_witness {
