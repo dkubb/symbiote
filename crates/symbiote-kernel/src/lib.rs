@@ -9,6 +9,7 @@
 mod domain;
 mod proofs;
 mod protocol;
+mod sha256;
 mod state;
 
 pub use crate::domain::{
@@ -32,4 +33,5 @@ pub use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
     ScopeRollup, UnmatchedDataToken,
 };
+pub use crate::sha256::{sha256, sha256_hex};
 pub use crate::state::{ExecutionState, ExecutionView};
