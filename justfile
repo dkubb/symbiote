@@ -40,6 +40,11 @@ verus:
 coverage *args:
     cargo xtask coverage "$@"
 
+# Run opt-in DST deep-sweep verification (never in ci)
+[positional-arguments]
+dst *args:
+    cargo xtask dst "$@"
+
 # Run opt-in DST-only LLVM-cov coverage across production crates
 [positional-arguments]
 dst-cov *args:

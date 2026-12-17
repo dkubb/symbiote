@@ -556,6 +556,54 @@ pub struct GitBaseRef(String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MutantsPathFilter(String);
 
+/// Execution profile for opt-in `cargo xtask dst` deep-sweep runs.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DstSweepProfile {
+    /// Fast bounded sweep running active `symbiote-sim` tests (`64` default seeds).
+    #[verin(wire = "bounded")]
+    Bounded,
+    /// Deeper scheduled/opt-in sweep including `#[ignore]` stress tests (`256` default seeds).
+    #[verin(wire = "deep")]
+    Deep,
+    /// Full soak sweep including `#[ignore]` stress tests (`1024` default seeds).
+    #[verin(wire = "full")]
+    Full,
+}
+
+/// Bounded seed count (`1..=100_000`) for `cargo xtask dst --seeds <COUNT>`.
+///
+/// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout and
+/// `Option<DstSeedCount>` carries zero size overhead.
+#[verin::domain(1..=100_000)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DstSeedCount(NonZeroU32);
+
+const _: () = assert!(std::mem::size_of::<Option<DstSeedCount>>() == std::mem::size_of::<u32>());
+
+/// Bounded replay-confluence trial count (`1..=64`) for `cargo xtask dst --trials <COUNT>`.
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<DstConfluenceTrials>` carries zero size overhead.
+#[verin::domain(1..=64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DstConfluenceTrials(NonZeroU16);
+
+const _: () =
+    assert!(std::mem::size_of::<Option<DstConfluenceTrials>>() == std::mem::size_of::<u16>());
+
+/// Validated `nextest` filter expression for `cargo xtask dst --filter <EXPR>`
+/// (`1..=256` single-line printable bytes, never starting with `-`).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=256),
+    printable_line,
+    predicate(NoLeadingDash),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DstFilterExpr(String);
+
 verin::verus! {
     impl AxisCounts {
         /// Specification predicate enforcing exact axis accounting (`covered + notcovered == count`).
@@ -1534,6 +1582,144 @@ verin::verus! {
                 out == self.spec_is_list_only(),
         {
             matches!(self, Self::List)
+        }
+    }
+
+    /// Minimum permitted DST sweep seed count (`1`).
+    pub const MIN_DST_SEED_COUNT: u32 = 1;
+
+    /// Default seed count for `DstSweepProfile::Bounded` (`64`).
+    pub const BOUNDED_DST_SEED_COUNT: u32 = 64;
+
+    /// Default seed count for `DstSweepProfile::Deep` (`256`).
+    pub const DEFAULT_DST_SEED_COUNT: u32 = 256;
+
+    /// Default seed count for `DstSweepProfile::Full` (`1024`).
+    pub const FULL_DST_SEED_COUNT: u32 = 1024;
+
+    /// Maximum permitted DST sweep seed count (`100_000`).
+    pub const MAX_DST_SEED_COUNT: u32 = 100_000;
+
+    /// Minimum permitted DST confluence trials (`1`).
+    pub const MIN_DST_CONFLUENCE_TRIALS: u16 = 1;
+
+    /// Default DST confluence trials (`8`).
+    pub const DEFAULT_DST_CONFLUENCE_TRIALS: u16 = 8;
+
+    /// Maximum permitted DST confluence trials (`64`).
+    pub const MAX_DST_CONFLUENCE_TRIALS: u16 = 64;
+
+    /// Prove that all default DST sweep seed counts lie within [`DstSeedCount`] bounds.
+    pub proof fn lemma_default_dst_seed_counts_in_bounds()
+        ensures
+            MIN_DST_SEED_COUNT <= BOUNDED_DST_SEED_COUNT,
+            BOUNDED_DST_SEED_COUNT <= DEFAULT_DST_SEED_COUNT,
+            DEFAULT_DST_SEED_COUNT <= FULL_DST_SEED_COUNT,
+            FULL_DST_SEED_COUNT <= MAX_DST_SEED_COUNT,
+    {
+    }
+
+    /// Prove that [`DEFAULT_DST_CONFLUENCE_TRIALS`] lies within [`DstConfluenceTrials`] bounds.
+    pub proof fn lemma_default_dst_confluence_trials_in_bounds()
+        ensures
+            MIN_DST_CONFLUENCE_TRIALS <= DEFAULT_DST_CONFLUENCE_TRIALS,
+            DEFAULT_DST_CONFLUENCE_TRIALS <= MAX_DST_CONFLUENCE_TRIALS,
+    {
+    }
+
+    impl DstSeedCount {
+        /// Return the underlying seed count in `1..=100_000`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                MIN_DST_SEED_COUNT <= out && out <= MAX_DST_SEED_COUNT,
+        {
+            self.as_inner().get()
+        }
+
+        /// Construct a [`DstSeedCount`] from a raw `u32` in `1..=100_000`.
+        #[inline]
+        #[must_use]
+        pub fn from_u32(raw: u32) -> (out: Option<Self>)
+            ensures
+                (MIN_DST_SEED_COUNT <= raw && raw <= MAX_DST_SEED_COUNT) <==> out is Some,
+                out matches Some(val) ==> val@ == raw,
+        {
+            let nz = NonZeroU32::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    impl DstConfluenceTrials {
+        /// Construct the default replay-confluence trial count (`8`).
+        #[inline]
+        #[must_use]
+        pub const fn default_trials() -> (out: Self)
+            ensures
+                out@ == DEFAULT_DST_CONFLUENCE_TRIALS,
+                MIN_DST_CONFLUENCE_TRIALS <= out@ && out@ <= MAX_DST_CONFLUENCE_TRIALS,
+        {
+            Self::const_new::<DEFAULT_DST_CONFLUENCE_TRIALS>()
+        }
+
+        /// Return the underlying trial count in `1..=64`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                MIN_DST_CONFLUENCE_TRIALS <= out && out <= MAX_DST_CONFLUENCE_TRIALS,
+        {
+            self.as_inner().get()
+        }
+
+        /// Construct a [`DstConfluenceTrials`] from a raw `u16` in `1..=64`.
+        #[inline]
+        #[must_use]
+        pub fn from_u16(raw: u16) -> (out: Option<Self>)
+            ensures
+                (MIN_DST_CONFLUENCE_TRIALS <= raw && raw <= MAX_DST_CONFLUENCE_TRIALS) <==> out is Some,
+                out matches Some(val) ==> val@ == raw,
+        {
+            let nz = NonZeroU16::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    impl DstSweepProfile {
+        /// Specification predicate: `true` when `self` includes `#[ignore]` deep-sweep tests.
+        pub open spec fn spec_runs_ignored(self) -> bool {
+            !matches!(self, DstSweepProfile::Bounded)
+        }
+
+        /// Return `true` when this profile runs `#[ignore]` stress tests (`Deep` or `Full`).
+        #[inline]
+        #[must_use]
+        pub const fn runs_ignored(self) -> (out: bool)
+            ensures
+                out == self.spec_runs_ignored(),
+        {
+            !matches!(self, Self::Bounded)
+        }
+
+        /// Return the calibrated default [`DstSeedCount`] for this profile.
+        #[inline]
+        #[must_use]
+        pub const fn default_seed_count(self) -> (out: DstSeedCount)
+            ensures
+                match self {
+                    DstSweepProfile::Bounded => out@ == BOUNDED_DST_SEED_COUNT,
+                    DstSweepProfile::Deep => out@ == DEFAULT_DST_SEED_COUNT,
+                    DstSweepProfile::Full => out@ == FULL_DST_SEED_COUNT,
+                },
+        {
+            match self {
+                Self::Bounded => DstSeedCount::const_new::<BOUNDED_DST_SEED_COUNT>(),
+                Self::Deep => DstSeedCount::const_new::<DEFAULT_DST_SEED_COUNT>(),
+                Self::Full => DstSeedCount::const_new::<FULL_DST_SEED_COUNT>(),
+            }
         }
     }
 }

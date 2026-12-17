@@ -5,6 +5,7 @@
 mod commit_msg;
 mod coverage;
 mod domain;
+mod dst;
 mod dst_cov;
 mod dst_mutants;
 mod hygiene;
@@ -73,6 +74,9 @@ enum TaskCommand {
     /// Run LLVM-cov coverage gate (`--floor`, `--report-only`, or strict default) across the workspace.
     #[verin(wire = "coverage")]
     Coverage,
+    /// Run opt-in DST deep-sweep verification (`symbiote-sim` release + debug/overflow assertions).
+    #[verin(wire = "dst")]
+    Dst,
     /// Run opt-in DST-only LLVM-cov coverage across production crates.
     #[verin(wire = "dst-cov")]
     DstCov,
@@ -139,6 +143,10 @@ fn print_usage() {
             eprintln!("  coverage [--floor|--report-only]");
         } else if variant == TaskCommand::CommitMsg {
             eprintln!("  commit-msg [RANGE]");
+        } else if variant == TaskCommand::Dst {
+            eprintln!(
+                "  dst [--profile <bounded|deep|full>] [--start-seed <U64>] [--seeds <COUNT>] [--trials <COUNT>] [--filter <EXPR>] [--dry-run]"
+            );
         } else if variant == TaskCommand::DstMutants {
             eprintln!(
                 "  dst-mutants [--base <REV>] [--file <PATH>]... [--timeout <SECS>] [--list]"
@@ -169,6 +177,7 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
         TaskCommand::CommitMsg => commit_msg::run(repo_root, extra_args),
         TaskCommand::Verus => verus_runner::run_verus(repo_root),
         TaskCommand::Coverage => coverage::run(repo_root, extra_args),
+        TaskCommand::Dst => dst::run(repo_root, extra_args),
         TaskCommand::DstCov => dst_cov::run_dst_coverage(repo_root, extra_args),
         TaskCommand::DstMutants => dst_mutants::run(repo_root, extra_args),
         TaskCommand::Deny => runner::run_deny(repo_root),

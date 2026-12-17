@@ -366,3 +366,47 @@ fn dst_mutants_domains_and_closed_set_enforce_bounds_and_flag_safety() -> Result
     assert!(MutantsPathFilter::try_new("a".repeat(513)).is_err());
     Ok(())
 }
+
+#[test]
+fn dst_sweep_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> {
+    use super::{
+        BOUNDED_DST_SEED_COUNT, DEFAULT_DST_CONFLUENCE_TRIALS, DEFAULT_DST_SEED_COUNT,
+        DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile, FULL_DST_SEED_COUNT,
+        MAX_DST_CONFLUENCE_TRIALS, MAX_DST_SEED_COUNT, MIN_DST_CONFLUENCE_TRIALS,
+        MIN_DST_SEED_COUNT,
+    };
+
+    for &profile in DstSweepProfile::members() {
+        assert_eq!(DstSweepProfile::parse(profile.as_str()), Ok(profile));
+    }
+    assert!(DstSweepProfile::parse("invalid").is_err());
+    assert!(!DstSweepProfile::Bounded.runs_ignored());
+    assert!(DstSweepProfile::Deep.runs_ignored());
+    assert!(DstSweepProfile::Full.runs_ignored());
+    assert_eq!(DstSweepProfile::Bounded.default_seed_count().as_u32(), BOUNDED_DST_SEED_COUNT);
+    assert_eq!(DstSweepProfile::Deep.default_seed_count().as_u32(), DEFAULT_DST_SEED_COUNT);
+    assert_eq!(DstSweepProfile::Full.default_seed_count().as_u32(), FULL_DST_SEED_COUNT);
+
+    assert_eq!(DstSeedCount::from_u32(0), None);
+    assert_eq!(DstSeedCount::from_u32(MAX_DST_SEED_COUNT + 1), None);
+    let min_seeds = DstSeedCount::from_u32(MIN_DST_SEED_COUNT).ok_or("min seeds valid")?;
+    let max_seeds = DstSeedCount::from_u32(MAX_DST_SEED_COUNT).ok_or("max seeds valid")?;
+    assert_eq!(min_seeds.as_u32(), MIN_DST_SEED_COUNT);
+    assert_eq!(max_seeds.as_u32(), MAX_DST_SEED_COUNT);
+
+    assert_eq!(DstConfluenceTrials::from_u16(0), None);
+    assert_eq!(DstConfluenceTrials::from_u16(MAX_DST_CONFLUENCE_TRIALS + 1), None);
+    assert_eq!(DstConfluenceTrials::default_trials().as_u16(), DEFAULT_DST_CONFLUENCE_TRIALS);
+    let min_t = DstConfluenceTrials::from_u16(MIN_DST_CONFLUENCE_TRIALS).ok_or("min trials")?;
+    let max_t = DstConfluenceTrials::from_u16(MAX_DST_CONFLUENCE_TRIALS).ok_or("max trials")?;
+    assert_eq!(min_t.as_u16(), MIN_DST_CONFLUENCE_TRIALS);
+    assert_eq!(max_t.as_u16(), MAX_DST_CONFLUENCE_TRIALS);
+
+    let expr = DstFilterExpr::try_new("  test(sim_23)  ".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(expr.as_str(), "test(sim_23)");
+    assert!(DstFilterExpr::try_new(String::new()).is_err());
+    assert!(DstFilterExpr::try_new("--release".to_owned()).is_err());
+    assert!(DstFilterExpr::try_new("a\nb".to_owned()).is_err());
+    assert!(DstFilterExpr::try_new("x".repeat(257)).is_err());
+    Ok(())
+}

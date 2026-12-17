@@ -72,6 +72,8 @@ fn command_wire_round_trip() {
     for &cmd in TaskCommand::members() {
         assert_eq!(TaskCommand::parse(cmd.as_str()), Ok(cmd));
     }
+    assert_eq!(TaskCommand::parse("dst"), Ok(TaskCommand::Dst));
+    assert!(super::is_valid_xtask_command("dst"));
     assert_eq!(TaskCommand::parse("dst-mutants"), Ok(TaskCommand::DstMutants));
     assert!(super::is_valid_xtask_command("dst-mutants"));
     super::print_usage();

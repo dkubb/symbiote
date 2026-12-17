@@ -1,0 +1,271 @@
+//! Opt-in deep DST sweep runner (`cargo xtask dst`).
+//!
+//! Runs `symbiote-sim` under an isolated release-like verification profile
+//! (`target/dst-sweep`, `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`,
+//! `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true`) with Verus-bounded seed,
+//! trial, profile, and filter controls so deeper simulation sweeps run at
+//! optimized speed with all debug and overflow assertions active without
+//! invalidating the main Cargo build cache.
+//!
+//! This command is strictly opt-in / scheduled and is NEVER wired into
+//! `cargo xtask ci`.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+use crate::domain::{
+    DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile, MAX_DST_CONFLUENCE_TRIALS,
+    MAX_DST_SEED_COUNT, MIN_DST_CONFLUENCE_TRIALS, MIN_DST_SEED_COUNT,
+};
+
+/// Subdirectory under `<repo_root>/target/` isolating `dst` sweep artifacts
+/// from the main workspace Cargo build cache.
+pub(crate) const ISOLATED_TARGET_SUBDIR: &str = "dst-sweep";
+
+/// Fixed Cargo package providing the DST oracle and chaos tracks.
+pub(crate) const DST_TEST_PACKAGE: &str = "symbiote-sim";
+
+/// Default starting seed for `cargo xtask dst`.
+pub(crate) const DEFAULT_START_SEED: u64 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DstSweepConfig {
+    profile: DstSweepProfile,
+    start_seed: u64,
+    seeds: DstSeedCount,
+    trials: DstConfluenceTrials,
+    filter: Option<DstFilterExpr>,
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandSpec {
+    program: OsString,
+    args: Vec<OsString>,
+    envs: Vec<(OsString, OsString)>,
+}
+
+/// Run `cargo xtask dst` against `repo_root`.
+///
+/// # Errors
+///
+/// Returns an error if CLI flags are invalid, header output cannot be written,
+/// or the underlying `cargo nextest` invocation fails to spawn or exits non-zero.
+pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    let mut stdout = io::stdout();
+    run_with_program(repo_root, extra_args, OsStr::new("cargo"), &[], &mut stdout)
+}
+
+fn run_with_program(
+    repo_root: &Path,
+    extra_args: &[String],
+    cargo_program: &OsStr,
+    extra_envs: &[(OsString, OsString)],
+    out: &mut impl io::Write,
+) -> Result<(), String> {
+    let config = parse_args(extra_args)?;
+    let isolated_dir = repo_root.join("target").join(ISOLATED_TARGET_SUBDIR);
+    let spec = build_dst_command_spec(cargo_program, &isolated_dir, &config, extra_envs);
+
+    writeln!(
+        out,
+        "dst: profile={}, start_seed={}, seeds={}, trials={}, target_dir={}",
+        config.profile.as_str(),
+        config.start_seed,
+        config.seeds.as_u32(),
+        config.trials.as_u16(),
+        isolated_dir.display(),
+    )
+    .map_err(|err| format!("failed to write dst header: {err}"))?;
+
+    if config.dry_run {
+        writeln!(out, "dst: dry-run command: {}", format_command_spec(&spec))
+            .map_err(|err| format!("failed to write dst dry-run plan: {err}"))?;
+        return Ok(());
+    }
+
+    run_command_spec(repo_root, &spec)
+}
+
+fn parse_profile(raw: &str) -> Result<DstSweepProfile, String> {
+    DstSweepProfile::parse(raw.trim()).map_err(|_| {
+        format!("invalid `--profile` value `{raw}`: expected one of `bounded`, `deep`, or `full`")
+    })
+}
+
+fn parse_start_seed(raw: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|err| format!("invalid `--start-seed` value `{raw}`: expected u64 ({err})"))
+}
+
+fn parse_seeds(raw: &str) -> Result<DstSeedCount, String> {
+    let parsed = raw.trim().parse::<u32>().map_err(|err| {
+        format!(
+            "invalid `--seeds` value `{raw}`: expected integer in {MIN_DST_SEED_COUNT}..={MAX_DST_SEED_COUNT} ({err})"
+        )
+    })?;
+    DstSeedCount::from_u32(parsed).ok_or_else(|| {
+        format!(
+            "out-of-range `--seeds` value `{parsed}`: expected integer in {MIN_DST_SEED_COUNT}..={MAX_DST_SEED_COUNT}"
+        )
+    })
+}
+
+fn parse_trials(raw: &str) -> Result<DstConfluenceTrials, String> {
+    let parsed = raw.trim().parse::<u16>().map_err(|err| {
+        format!(
+            "invalid `--trials` value `{raw}`: expected integer in {MIN_DST_CONFLUENCE_TRIALS}..={MAX_DST_CONFLUENCE_TRIALS} ({err})"
+        )
+    })?;
+    DstConfluenceTrials::from_u16(parsed).ok_or_else(|| {
+        format!(
+            "out-of-range `--trials` value `{parsed}`: expected integer in {MIN_DST_CONFLUENCE_TRIALS}..={MAX_DST_CONFLUENCE_TRIALS}"
+        )
+    })
+}
+
+fn parse_filter(raw: &str) -> Result<DstFilterExpr, String> {
+    DstFilterExpr::try_new(raw.to_owned())
+        .map_err(|err| format!("invalid `--filter` expression `{raw}`: {err}"))
+}
+
+fn take_opt_value<'a>(
+    flag: &str,
+    arg: &'a str,
+    iter: &mut std::slice::Iter<'a, String>,
+) -> Result<Option<&'a str>, String> {
+    if let Some(rest) = arg.strip_prefix(flag) {
+        if let Some(val) = rest.strip_prefix('=') {
+            return Ok(Some(val));
+        }
+        if rest.is_empty() {
+            let next =
+                iter.next().ok_or_else(|| format!("option `{flag}` requires a value argument"))?;
+            return Ok(Some(next.as_str()));
+        }
+    }
+    Ok(None)
+}
+
+fn set_once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate `{flag}` option; specify `{flag}` at most once"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_args(extra_args: &[String]) -> Result<DstSweepConfig, String> {
+    let mut profile: Option<DstSweepProfile> = None;
+    let mut start_seed: Option<u64> = None;
+    let mut seeds: Option<DstSeedCount> = None;
+    let mut trials: Option<DstConfluenceTrials> = None;
+    let mut filter: Option<DstFilterExpr> = None;
+    let mut dry_run = false;
+
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = take_opt_value("--profile", arg, &mut iter)? {
+            set_once(&mut profile, "--profile", parse_profile(val)?)?;
+        } else if let Some(val) = take_opt_value("--start-seed", arg, &mut iter)? {
+            set_once(&mut start_seed, "--start-seed", parse_start_seed(val)?)?;
+        } else if let Some(val) = take_opt_value("--seeds", arg, &mut iter)? {
+            set_once(&mut seeds, "--seeds", parse_seeds(val)?)?;
+        } else if let Some(val) = take_opt_value("--trials", arg, &mut iter)? {
+            set_once(&mut trials, "--trials", parse_trials(val)?)?;
+        } else if let Some(val) = take_opt_value("--filter", arg, &mut iter)? {
+            set_once(&mut filter, "--filter", parse_filter(val)?)?;
+        } else if arg == "--dry-run" {
+            dry_run = true;
+        } else {
+            return Err(format!(
+                "unsupported dst argument `{arg}`; expected `[--profile <bounded|deep|full>] [--start-seed <U64>] [--seeds <COUNT>] [--trials <COUNT>] [--filter <EXPR>] [--dry-run]`"
+            ));
+        }
+    }
+
+    let resolved_profile = profile.unwrap_or(DstSweepProfile::Deep);
+    Ok(DstSweepConfig {
+        profile: resolved_profile,
+        start_seed: start_seed.unwrap_or(DEFAULT_START_SEED),
+        seeds: seeds.unwrap_or_else(|| resolved_profile.default_seed_count()),
+        trials: trials.unwrap_or_else(DstConfluenceTrials::default_trials),
+        filter,
+        dry_run,
+    })
+}
+
+fn build_dst_command_spec(
+    cargo_program: &OsStr,
+    isolated_dir: &Path,
+    config: &DstSweepConfig,
+    extra_envs: &[(OsString, OsString)],
+) -> CommandSpec {
+    let mut args = vec![
+        OsString::from("nextest"),
+        OsString::from("run"),
+        OsString::from("-p"),
+        OsString::from(DST_TEST_PACKAGE),
+        OsString::from("--release"),
+    ];
+    if config.profile.runs_ignored() {
+        args.push(OsString::from("--run-ignored"));
+        args.push(OsString::from("all"));
+    }
+    if let Some(expr) = &config.filter {
+        args.push(OsString::from("-E"));
+        args.push(OsString::from(expr.as_str()));
+    }
+
+    let mut envs = vec![
+        (OsString::from("CARGO_TARGET_DIR"), isolated_dir.as_os_str().to_os_string()),
+        (OsString::from("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS"), OsString::from("true")),
+        (OsString::from("CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS"), OsString::from("true")),
+        (OsString::from("PROPTEST_DISABLE_FAILURE_PERSISTENCE"), OsString::from("1")),
+        (OsString::from("SYMBIOTE_DST_PROFILE"), OsString::from(config.profile.as_str())),
+        (OsString::from("SYMBIOTE_DST_START_SEED"), OsString::from(config.start_seed.to_string())),
+        (
+            OsString::from("SYMBIOTE_DST_SEED_COUNT"),
+            OsString::from(config.seeds.as_u32().to_string()),
+        ),
+        (
+            OsString::from("SYMBIOTE_DST_CONFLUENCE_TRIALS"),
+            OsString::from(config.trials.as_u16().to_string()),
+        ),
+    ];
+    envs.extend(extra_envs.iter().cloned());
+
+    CommandSpec { program: cargo_program.to_os_string(), args, envs }
+}
+
+fn format_command_spec(spec: &CommandSpec) -> String {
+    let mut parts = Vec::with_capacity(1 + spec.args.len());
+    parts.push(spec.program.to_string_lossy().into_owned());
+    for arg in &spec.args {
+        parts.push(arg.to_string_lossy().into_owned());
+    }
+    parts.join(" ")
+}
+
+fn run_command_spec(repo_root: &Path, spec: &CommandSpec) -> Result<(), String> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.current_dir(repo_root).args(&spec.args);
+    for (key, value) in &spec.envs {
+        cmd.env(key, value);
+    }
+    let status = cmd
+        .status()
+        .map_err(|err| format!("failed to spawn `{}`: {err}", format_command_spec(spec)))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("command `{}` exited with {status}", format_command_spec(spec)))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/dst.rs"]
+mod tests;

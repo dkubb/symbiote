@@ -1,0 +1,308 @@
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{
+    DEFAULT_START_SEED, DST_TEST_PACKAGE, DstSweepConfig, ISOLATED_TARGET_SUBDIR,
+    build_dst_command_spec, format_command_spec, parse_args, run, run_with_program,
+};
+use crate::domain::{DstConfluenceTrials, DstFilterExpr, DstSeedCount, DstSweepProfile};
+
+fn s(raw: &str) -> String {
+    raw.to_owned()
+}
+
+struct FailingWriter;
+
+impl io::Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("simulated write failure"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct FailAfterFirstLine {
+    saw_newline: bool,
+}
+
+impl io::Write for FailAfterFirstLine {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.saw_newline {
+            return Err(io::Error::other("second-line failure"));
+        }
+        if buf.contains(&b'\n') {
+            self.saw_newline = true;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Result<Self, String> {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("symbiote-xtask-dst-{label}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+#[test]
+fn parses_defaults_and_all_supported_flag_forms() -> Result<(), String> {
+    let defaults = parse_args(&[])?;
+    assert_eq!(
+        defaults,
+        DstSweepConfig {
+            profile: DstSweepProfile::Deep,
+            start_seed: DEFAULT_START_SEED,
+            seeds: DstSweepProfile::Deep.default_seed_count(),
+            trials: DstConfluenceTrials::default_trials(),
+            filter: None,
+            dry_run: false,
+        }
+    );
+
+    let space_args = parse_args(&[
+        s("--profile"),
+        s("bounded"),
+        s("--start-seed"),
+        s("42"),
+        s("--seeds"),
+        s("128"),
+        s("--trials"),
+        s("16"),
+        s("--filter"),
+        s("test(sim_23)"),
+        s("--dry-run"),
+    ])?;
+    assert_eq!(
+        space_args,
+        DstSweepConfig {
+            profile: DstSweepProfile::Bounded,
+            start_seed: 42,
+            seeds: DstSeedCount::from_u32(128).ok_or("128 valid")?,
+            trials: DstConfluenceTrials::from_u16(16).ok_or("16 valid")?,
+            filter: Some(DstFilterExpr::try_new(s("test(sim_23)")).map_err(|e| e.to_string())?),
+            dry_run: true,
+        }
+    );
+
+    let eq_args = parse_args(&[
+        s("--profile=full"),
+        s("--start-seed=99"),
+        s("--seeds=2048"),
+        s("--trials=32"),
+        s("--filter=test(tier0)"),
+    ])?;
+    assert_eq!(eq_args.profile, DstSweepProfile::Full);
+    assert_eq!(eq_args.start_seed, 99);
+    assert_eq!(eq_args.seeds.as_u32(), 2048);
+    assert_eq!(eq_args.trials.as_u16(), 32);
+    assert_eq!(eq_args.filter.as_ref().map(DstFilterExpr::as_str), Some("test(tier0)"));
+    assert!(!eq_args.dry_run);
+    Ok(())
+}
+
+#[test]
+fn rejects_missing_duplicate_invalid_and_unsupported_arguments() {
+    let error_cases: &[(&[&str], &str)] = &[
+        (&["--profile"], "requires a value argument"),
+        (&["--profile=bogus"], "invalid `--profile`"),
+        (&["--profile=deep", "--profile=full"], "duplicate `--profile`"),
+        (&["--start-seed"], "requires a value argument"),
+        (&["--start-seed=abc"], "invalid `--start-seed`"),
+        (&["--start-seed=1", "--start-seed=2"], "duplicate `--start-seed`"),
+        (&["--seeds"], "requires a value argument"),
+        (&["--seeds=abc"], "invalid `--seeds`"),
+        (&["--seeds=0"], "out-of-range `--seeds`"),
+        (&["--seeds=100001"], "out-of-range `--seeds`"),
+        (&["--seeds=10", "--seeds=20"], "duplicate `--seeds`"),
+        (&["--trials"], "requires a value argument"),
+        (&["--trials=abc"], "invalid `--trials`"),
+        (&["--trials=0"], "out-of-range `--trials`"),
+        (&["--trials=65"], "out-of-range `--trials`"),
+        (&["--trials=4", "--trials=8"], "duplicate `--trials`"),
+        (&["--filter"], "requires a value argument"),
+        (&["--filter="], "invalid `--filter`"),
+        (&["--filter=--release"], "invalid `--filter`"),
+        (&["--filter=a", "--filter=b"], "duplicate `--filter`"),
+        (&["--unknown"], "unsupported dst argument"),
+        (&["positional"], "unsupported dst argument"),
+    ];
+
+    for &(raw_args, expected_fragment) in error_cases {
+        let owned: Vec<String> = raw_args.iter().map(|arg| (*arg).to_owned()).collect();
+        let err = parse_args(&owned);
+        assert!(
+            err.as_ref().is_err_and(|msg| msg.contains(expected_fragment)),
+            "expected `{expected_fragment}` for {raw_args:?}, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn builds_isolated_dst_verification_profile_command_spec() -> Result<(), String> {
+    let isolated_dir = Path::new("/repo/target").join(ISOLATED_TARGET_SUBDIR);
+
+    let bounded_cfg = parse_args(&[s("--profile=bounded")])?;
+    let bounded_spec =
+        build_dst_command_spec(OsStr::new("cargo"), &isolated_dir, &bounded_cfg, &[]);
+    assert_eq!(
+        bounded_spec.args,
+        vec![
+            OsString::from("nextest"),
+            OsString::from("run"),
+            OsString::from("-p"),
+            OsString::from(DST_TEST_PACKAGE),
+            OsString::from("--release"),
+        ]
+    );
+    assert!(
+        bounded_spec.envs.contains(&(
+            OsString::from("CARGO_TARGET_DIR"),
+            isolated_dir.as_os_str().to_os_string(),
+        ))
+    );
+    assert!(bounded_spec.envs.contains(&(
+        OsString::from("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS"),
+        OsString::from("true"),
+    )));
+    assert!(bounded_spec.envs.contains(&(
+        OsString::from("CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS"),
+        OsString::from("true"),
+    )));
+
+    let deep_cfg = parse_args(&[s("--profile=deep"), s("--filter=test(sim_23)")])?;
+    let deep_spec = build_dst_command_spec(
+        OsStr::new("cargo"),
+        &isolated_dir,
+        &deep_cfg,
+        &[(OsString::from("EXTRA_KEY"), OsString::from("extra_val"))],
+    );
+    assert!(deep_spec.args.contains(&OsString::from("--run-ignored")));
+    assert!(deep_spec.args.contains(&OsString::from("all")));
+    assert!(deep_spec.args.contains(&OsString::from("-E")));
+    assert!(deep_spec.args.contains(&OsString::from("test(sim_23)")));
+    assert!(deep_spec.envs.contains(&(OsString::from("EXTRA_KEY"), OsString::from("extra_val"))));
+
+    let formatted = format_command_spec(&deep_spec);
+    assert!(formatted.contains("cargo nextest run -p symbiote-sim --release --run-ignored all"));
+    Ok(())
+}
+
+#[test]
+fn runs_dry_run_and_propagates_write_spawn_and_exit_errors() -> Result<(), String> {
+    let temp = TempDir::new("exec")?;
+
+    // Dry-run succeeds via public `run` entry point too without spawning cargo.
+    run(&temp.path, &[s("--dry-run"), s("--profile=bounded")])?;
+
+    let mut out = Vec::new();
+    run_with_program(
+        &temp.path,
+        &[s("--dry-run"), s("--profile=deep")],
+        OsStr::new("cargo"),
+        &[],
+        &mut out,
+    )?;
+    let rendered = String::from_utf8(out).map_err(|e| e.to_string())?;
+    assert!(rendered.contains("dst: profile=deep"));
+    assert!(rendered.contains("dst: dry-run command: cargo nextest run"));
+
+    // Writer failures on header and dry-run plan line.
+    let header_err = run_with_program(
+        &temp.path,
+        &[s("--dry-run")],
+        OsStr::new("cargo"),
+        &[],
+        &mut FailingWriter,
+    );
+    assert!(header_err.as_ref().is_err_and(|m| m.contains("failed to write dst header")));
+    let plan_err = run_with_program(
+        &temp.path,
+        &[s("--dry-run")],
+        OsStr::new("cargo"),
+        &[],
+        &mut FailAfterFirstLine { saw_newline: false },
+    );
+    assert!(plan_err.as_ref().is_err_and(|m| m.contains("failed to write dst dry-run plan")));
+
+    // Fake executable returning 0 and non-zero.
+    let ok_sh = temp.path.join("fake-cargo-ok.sh");
+    fs::write(&ok_sh, "#!/bin/sh\nexit 0\n").map_err(|e| e.to_string())?;
+    let fail_sh = temp.path.join("fake-cargo-fail.sh");
+    fs::write(&fail_sh, "#!/bin/sh\nexit 7\n").map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&ok_sh, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        fs::set_permissions(&fail_sh, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut ok_out = Vec::new();
+    run_with_program(&temp.path, &[s("--profile=bounded")], ok_sh.as_os_str(), &[], &mut ok_out)?;
+
+    let mut fail_out = Vec::new();
+    let exit_err = run_with_program(
+        &temp.path,
+        &[s("--profile=bounded")],
+        fail_sh.as_os_str(),
+        &[],
+        &mut fail_out,
+    );
+    assert!(exit_err.as_ref().is_err_and(|m| m.contains("exited with")));
+
+    let mut spawn_out = Vec::new();
+    let spawn_err = run_with_program(
+        &temp.path,
+        &[s("--profile=bounded")],
+        OsStr::new("/nonexistent/symbiote-missing-cargo"),
+        &[],
+        &mut spawn_out,
+    );
+    assert!(spawn_err.as_ref().is_err_and(|m| m.contains("failed to spawn")));
+    Ok(())
+}
+
+#[test]
+fn dst_is_never_wired_into_xtask_ci() -> Result<(), String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let main_src = fs::read_to_string(manifest_dir.join("src/main.rs"))
+        .map_err(|err| format!("failed to read xtask/src/main.rs: {err}"))?;
+    let ci_arm_start = main_src
+        .find("TaskCommand::Ci =>")
+        .ok_or_else(|| "TaskCommand::Ci arm missing in xtask/src/main.rs".to_owned())?;
+    let ci_arm_slice = &main_src[ci_arm_start..];
+    let ci_arm_end = ci_arm_slice
+        .find("\n    }\n")
+        .ok_or_else(|| "failed to locate end of dispatch match in xtask/src/main.rs".to_owned())?;
+    let ci_block = &ci_arm_slice[..ci_arm_end];
+    assert!(
+        !ci_block.contains("dst::run") && !ci_block.contains("dst_mutants::run"),
+        "heavy opt-in DST commands must never be wired into `cargo xtask ci`: {ci_block}"
+    );
+    Ok(())
+}
