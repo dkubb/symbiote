@@ -120,12 +120,10 @@ or Verus gates over time. Every ratified entry carries structured provenance
     arrival-order-invariant `ExecutionView` accessor.
     - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `53e41ae9`).
     - `enforcement_owner`: `xtask verify` (`check_no_oracle_fingerprint_sort`)
-      (`active`); full oracle independence audit
-      (`planned (T-VERIFY-SIM-ORACLE-INDEPENDENCE)`).
+      and `crates/symbiote-sim` independent oracles (`active`).
     - `Revisit when:` `ExecutionView` outputs are canonically ordered by type
       invariant and proven arrival-order invariant directly in Verus.
-- **Exhaustive enum matching in `symbiote-sim` — planned
-    (`T-VERIFY-SIM-EXHAUSTIVE-MATCH`):** Enforce
+- **Exhaustive enum matching in `symbiote-sim`:** Enforce
     `#![deny(clippy::wildcard_enum_match_arm)]` in `crates/symbiote-sim`
     generators, oracles, scenario runners, and fault injectors so adding any
     variant to a product `#[verin::closed_set]` or product enum fails simulator
@@ -135,9 +133,9 @@ or Verus gates over time. Every ratified entry carries structured provenance
     genuinely non-exhaustive external enums (such as `std::io::ErrorKind`).
     - `origin_task`: `T-VERIFY-SIM-EXHAUSTIVE-MATCH` (ratified in `0e6ece44`).
     - `enforcement_owner`: `clippy` (`clippy::wildcard_enum_match_arm` in
-      `crates/symbiote-sim`) (`planned (T-VERIFY-SIM-EXHAUSTIVE-MATCH)`).
-    - `Revisit when:` `crates/symbiote-sim` enables the lint as active or
-      replaces hand-written dispatch matches with generated exhaustive tables.
+      `crates/symbiote-sim`) (`active`).
+    - `Revisit when:` `crates/symbiote-sim` replaces hand-written dispatch
+      matches with generated exhaustive tables.
 - **Mechanical `@DST` contract tags:** Tag observable contract scenarios
     governed by DST oracles (exit codes, refusal semantics, status or
     disposition classification, caps and limits, and recovery outcomes) with
@@ -439,8 +437,7 @@ or Verus gates over time. Every ratified entry carries structured provenance
     delete the runtime oracle assertion only once mutation testing proves the
     type or proof makes it redundant.
     - `origin_task`: `T-DST-GEN-AND-ORACLE-HARDENING` (ratified in `b5c86507`).
-    - `enforcement_owner`: `prose/rubric` and `test/proof` (`crates/symbiote-sim`
-      DST and Verus) (`active`); `cargo xtask dst-mutants`
-      (`planned (T-DST-DIFF-MUTANTS)`).
+    - `enforcement_owner`: `prose/rubric`, `test/proof` (`crates/symbiote-sim`
+      DST and Verus), and `cargo xtask dst-mutants` (`active`).
     - `Revisit when:` DST oracles are synthesized automatically from formal
       specs rather than discovered empirically.

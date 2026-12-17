@@ -10,9 +10,9 @@ commit, PR handoff, or periodic drift audit.
 | --- | --- | --- |
 | **Inner edit loop** (rapid iteration on one type or function) | Narrowest targeted check: `cargo xtask check`, targeted `cargo nextest run` (or `cargo test --doc` for doctests), or single-function RTI (`--function <REL_FILE_PATH> <MOD_PATH::FN_NAME>`). | `cargo xtask ci`, full `coverage`, `rti-all`, `dst-cov`. |
 | **`provisional` / `[WIP]` checkpoint** (exploratory or in-progress commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `dst-cov`. |
-| **`publishable` commit** (every retained atomic commit ready for publication) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (exhaustive enum matching in `symbiote-sim`: planned `T-VERIFY-SIM-EXHAUSTIVE-MATCH`), `cargo xtask verify` (port parity, composition-root isolation, and `@DST` tag linkage), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed production functions (0 survivors). | Full-workspace `rti-all`, `dst-cov` (unless explicitly requested). |
+| **`publishable` commit** (every retained atomic commit ready for publication) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (including exhaustive enum matching in `symbiote-sim`), `cargo xtask verify` (port parity, composition-root isolation, and `@DST` tag linkage), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed production functions (0 survivors). | Full-workspace `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
 | **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci` (including bounded `symbiote-sim` tracks under `.config/nextest.toml` seed windows), `cargo xtask coverage --floor` (enforcing the ratcheted workspace and standalone `xtask` 4-axis floors; switch to strict `cargo xtask coverage` 100.00% once `T-TEST-COVERAGE-100-BURNDOWN` closes), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` commits, valid `Task:` trailers, and reconciled `plan.yaml`. After pushing to `main`, confirm the hosted Linux GitHub Actions CI run for the pushed SHA is green before starting the next wave. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
-| **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask primitive-audit`; planned opt-in subcommands: `dst-mutants` (`T-DST-DIFF-MUTANTS`) and deep `dst` sweep (`T-DST-GEN-AND-ORACLE-HARDENING`). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
+| **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask dst-mutants` (diff-scoped `cargo mutants` against `sim_scenarios` in isolated `target/dst-mutants`), `cargo xtask primitive-audit`; planned opt-in subcommand: deep `dst` sweep (`T-DST-GEN-AND-ORACLE-HARDENING`). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
 
 Rules:
 
@@ -255,11 +255,10 @@ For each surviving mutant:
 Catch simulator compile lag, seam bypasses, generator lag, and oracle lag with
 fast commit-time gates instead of running full DST sweeps on every commit:
 
-1. **Exhaustive enum matches (`cargo xtask lint`, planned
-   `T-VERIFY-SIM-EXHAUSTIVE-MATCH`)**: `crates/symbiote-sim` enforces
-   `#![deny(clippy::wildcard_enum_match_arm)]` so adding any variant to a
-   product `#[verin::closed_set]` or product enum fails simulator compilation
-   until generator and oracle arms are added.
+1. **Exhaustive enum matches (`cargo xtask lint`)**: `crates/symbiote-sim`
+   enforces `#![deny(clippy::wildcard_enum_match_arm)]` so adding any variant
+   to a product `#[verin::closed_set]` or product enum fails simulator
+   compilation until generator and oracle arms are added.
 1. **Port parity and composition-root isolation (`cargo xtask verify`)**:
    every `pub trait` in runtime, scheduler, and adapter crates must be
    classified in the closed port manifest, every declared `Port` must have an
@@ -288,6 +287,6 @@ fast commit-time gates instead of running full DST sweeps on every commit:
    generator, oracle, or port update (or an explicit `N/A` rationale) in the
    handoff's Contract & Spec Delta and Verification Evidence.
 1. **Opt-in deep audits (never in `cargo xtask ci`)**: run `cargo xtask dst-cov`
-   (plus planned `dst-mutants` in `T-DST-DIFF-MUTANTS` and deep `dst` sweeps in
+   and `cargo xtask dst-mutants` (plus planned deep `dst` sweeps in
    `T-DST-GEN-AND-ORACLE-HARDENING`) periodically or when auditing oracle
    strength on critical modules.
