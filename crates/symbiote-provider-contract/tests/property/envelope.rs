@@ -329,6 +329,23 @@ mod response_schema_profile {
             prop_assert_eq!(profile.json_schema(), expected);
         }
     }
+
+    mod json_schema {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn dispatches_every_profile_member_to_its_authoritative_schema(idx in 0usize..2) {
+                let profile = ResponseSchemaProfile::members()[idx];
+                let schema = profile.json_schema();
+                let expected = match profile {
+                    ResponseSchemaProfile::Standard => provider_response_json_schema(),
+                    ResponseSchemaProfile::OpenAiStrict => provider_response_openai_strict_schema(),
+                };
+                prop_assert_eq!(schema, expected);
+            }
+        }
+    }
 }
 
 mod render_job_prompt_for_profile {

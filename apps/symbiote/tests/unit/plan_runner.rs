@@ -8911,3 +8911,213 @@ mod streaming_telemetry_and_interrupt {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod compiled_step_summary {
+    use core::str::FromStr;
+
+    use symbiote_adapter_cli::WorkingDir;
+    use symbiote_kernel::CapabilityId;
+    use symbiote_petri::TransitionId;
+    use symbiote_plan::{
+        BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, JoinedLeaves, PlanStepKind, PlanTask, TaskBranch,
+        TaskId, TaskStatus, TaskTitle,
+    };
+
+    use super::super::CompiledStepSummary;
+
+    fn sample_steps() -> Option<(CompiledStepSummary, CompiledStepSummary, CompiledStepSummary)> {
+        let t1 = TaskId::from_str("T-1").ok()?;
+        let t2 = TaskId::from_str("T-2").ok()?;
+        let t3 = TaskId::from_str("T-3").ok()?;
+        let title = TaskTitle::from_str("Implement feature").ok()?;
+        let branch = TaskBranch::from_str("dkubb/change/demo").ok()?;
+        let plan_task = PlanTask::new(t3.clone(), title, TaskStatus::Pending)
+            .with_depends_on(vec![t1.clone()])
+            .with_git_branch(branch);
+        let bound =
+            BoundTask::try_from_plan_task(CapabilityId::const_new::<1001>(), &plan_task).ok()?;
+        let wd = WorkingDir::try_new("/workspace/demo".to_owned()).ok()?;
+        let leaves = JoinedLeaves::try_new(vec![t1, t2]).ok()?;
+
+        let fork = CompiledStepSummary::PlanFork { transition_id: TransitionId::const_new::<1>() };
+        let task = CompiledStepSummary::Task {
+            transition_id: TransitionId::const_new::<2>(),
+            task: bound,
+            working_dir: wd,
+        };
+        let join =
+            CompiledStepSummary::PlanJoin { transition_id: TransitionId::const_new::<3>(), leaves };
+        Some((fork, task, join))
+    }
+
+    mod capability_id {
+        use super::*;
+
+        #[test]
+        fn returns_fork_task_and_join_capabilities() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert_eq!(fork.capability_id(), CAP_PLAN_FORK);
+                assert_eq!(task.capability_id(), CapabilityId::const_new::<1001>());
+                assert_eq!(join.capability_id(), CAP_PLAN_JOIN);
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod transition_id {
+        use super::*;
+
+        #[test]
+        fn returns_bound_transition_id_for_all_variants() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert_eq!(fork.transition_id(), TransitionId::const_new::<1>());
+                assert_eq!(task.transition_id(), TransitionId::const_new::<2>());
+                assert_eq!(join.transition_id(), TransitionId::const_new::<3>());
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod kind {
+        use super::*;
+
+        #[test]
+        fn returns_closed_step_kind_for_all_variants() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert_eq!(fork.kind(), PlanStepKind::PlanFork);
+                assert_eq!(task.kind(), PlanStepKind::Task);
+                assert_eq!(join.kind(), PlanStepKind::PlanJoin);
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod task {
+        use super::*;
+
+        #[test]
+        fn returns_some_only_for_task_variant() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert!(fork.task().is_none());
+                assert_eq!(task.task().map(|b| b.task_id().as_str()), Some("T-3"));
+                assert!(join.task().is_none());
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod joined_leaves {
+        use super::*;
+
+        #[test]
+        fn returns_some_only_for_plan_join_variant() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert!(fork.joined_leaves().is_none());
+                assert!(task.joined_leaves().is_none());
+                assert_eq!(join.joined_leaves().map(|l| l.as_slice().len()), Some(2));
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod task_id {
+        use super::*;
+
+        #[test]
+        fn returns_task_id_only_for_task_variant() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert!(fork.task_id().is_none());
+                assert_eq!(task.task_id().map(TaskId::as_str), Some("T-3"));
+                assert!(join.task_id().is_none());
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod title {
+        use super::*;
+
+        #[test]
+        fn returns_title_only_for_task_variant() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert!(fork.title().is_none());
+                assert_eq!(task.title().map(TaskTitle::as_str), Some("Implement feature"));
+                assert!(join.title().is_none());
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod status {
+        use super::*;
+
+        #[test]
+        fn returns_status_only_for_task_variant() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert_eq!(fork.status(), None);
+                assert_eq!(task.status(), Some(TaskStatus::Pending));
+                assert_eq!(join.status(), None);
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod depends_on {
+        use super::*;
+
+        #[test]
+        fn returns_empty_for_fork_prereqs_for_task_and_leaves_for_join() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert_eq!(fork.depends_on(), []);
+                assert_eq!(
+                    task.depends_on().iter().map(TaskId::as_str).collect::<Vec<_>>(),
+                    vec!["T-1"]
+                );
+                assert_eq!(
+                    join.depends_on().iter().map(TaskId::as_str).collect::<Vec<_>>(),
+                    vec!["T-1", "T-2"]
+                );
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod git_branch {
+        use super::*;
+
+        #[test]
+        fn returns_branch_only_for_task_variant() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert!(fork.git_branch().is_none());
+                assert_eq!(task.git_branch().map(TaskBranch::as_str), Some("dkubb/change/demo"));
+                assert!(join.git_branch().is_none());
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+
+    mod working_dir {
+        use super::*;
+
+        #[test]
+        fn returns_working_dir_only_for_task_variant() {
+            if let Some((fork, task, join)) = sample_steps() {
+                assert!(fork.working_dir().is_none());
+                assert_eq!(task.working_dir().map(WorkingDir::as_str), Some("/workspace/demo"));
+                assert!(join.working_dir().is_none());
+            } else {
+                assert!(sample_steps().is_some());
+            }
+        }
+    }
+}

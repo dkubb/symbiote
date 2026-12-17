@@ -6,16 +6,61 @@ use schemars::JsonSchema;
 use super::ColoredToken;
 use crate::id::GuardTag;
 
+struct CommaLeft;
+impl JsonSchema for CommaLeft {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("CommaLeft")
+    }
+    fn schema_id() -> Cow<'static, str> {
+        Cow::Borrowed("A, B")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+struct CommaRight;
+impl JsonSchema for CommaRight {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("CommaRight")
+    }
+    fn schema_id() -> Cow<'static, str> {
+        Cow::Borrowed("B, C")
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        u16::json_schema(generator)
+    }
+}
+
 fn pick_token_id(origin: u8, data: u8, guard: u8) -> Cow<'static, str> {
-    match (origin % 2, data % 2, guard % 2) {
+    match (origin % 3, data % 3, guard % 3) {
         (0, 0, 0) => <ColoredToken<u64, String, GuardTag> as JsonSchema>::schema_id(),
-        (0, 0, _) => <ColoredToken<u64, String, bool> as JsonSchema>::schema_id(),
-        (0, _, 0) => <ColoredToken<u64, u16, GuardTag> as JsonSchema>::schema_id(),
-        (0, _, _) => <ColoredToken<u64, u16, bool> as JsonSchema>::schema_id(),
-        (_, 0, 0) => <ColoredToken<u16, String, GuardTag> as JsonSchema>::schema_id(),
-        (_, 0, _) => <ColoredToken<u16, String, bool> as JsonSchema>::schema_id(),
-        (_, _, 0) => <ColoredToken<u16, u16, GuardTag> as JsonSchema>::schema_id(),
-        (_, _, _) => <ColoredToken<u16, u16, bool> as JsonSchema>::schema_id(),
+        (0, 0, 1) => <ColoredToken<u64, String, bool> as JsonSchema>::schema_id(),
+        (0, 0, _) => <ColoredToken<u64, String, CommaRight> as JsonSchema>::schema_id(),
+        (0, 1, 0) => <ColoredToken<u64, u16, GuardTag> as JsonSchema>::schema_id(),
+        (0, 1, 1) => <ColoredToken<u64, u16, bool> as JsonSchema>::schema_id(),
+        (0, 1, _) => <ColoredToken<u64, u16, CommaRight> as JsonSchema>::schema_id(),
+        (0, _, 0) => <ColoredToken<u64, CommaLeft, GuardTag> as JsonSchema>::schema_id(),
+        (0, _, 1) => <ColoredToken<u64, CommaLeft, bool> as JsonSchema>::schema_id(),
+        (0, _, _) => <ColoredToken<u64, CommaLeft, CommaRight> as JsonSchema>::schema_id(),
+        (1, 0, 0) => <ColoredToken<u16, String, GuardTag> as JsonSchema>::schema_id(),
+        (1, 0, 1) => <ColoredToken<u16, String, bool> as JsonSchema>::schema_id(),
+        (1, 0, _) => <ColoredToken<u16, String, CommaRight> as JsonSchema>::schema_id(),
+        (1, 1, 0) => <ColoredToken<u16, u16, GuardTag> as JsonSchema>::schema_id(),
+        (1, 1, 1) => <ColoredToken<u16, u16, bool> as JsonSchema>::schema_id(),
+        (1, 1, _) => <ColoredToken<u16, u16, CommaRight> as JsonSchema>::schema_id(),
+        (1, _, 0) => <ColoredToken<u16, CommaLeft, GuardTag> as JsonSchema>::schema_id(),
+        (1, _, 1) => <ColoredToken<u16, CommaLeft, bool> as JsonSchema>::schema_id(),
+        (1, _, _) => <ColoredToken<u16, CommaLeft, CommaRight> as JsonSchema>::schema_id(),
+        (_, 0, 0) => <ColoredToken<CommaLeft, String, GuardTag> as JsonSchema>::schema_id(),
+        (_, 0, 1) => <ColoredToken<CommaLeft, String, bool> as JsonSchema>::schema_id(),
+        (_, 0, _) => <ColoredToken<CommaLeft, String, CommaRight> as JsonSchema>::schema_id(),
+        (_, 1, 0) => <ColoredToken<CommaLeft, u16, GuardTag> as JsonSchema>::schema_id(),
+        (_, 1, 1) => <ColoredToken<CommaLeft, u16, bool> as JsonSchema>::schema_id(),
+        (_, 1, _) => <ColoredToken<CommaLeft, u16, CommaRight> as JsonSchema>::schema_id(),
+        (_, _, 0) => <ColoredToken<CommaLeft, CommaRight, GuardTag> as JsonSchema>::schema_id(),
+        (_, _, 1) => <ColoredToken<CommaLeft, CommaRight, bool> as JsonSchema>::schema_id(),
+        (_, _, _) => <ColoredToken<CommaLeft, CommaRight, CommaLeft> as JsonSchema>::schema_id(),
     }
 }
 
@@ -27,12 +72,12 @@ mod colored_token {
             proptest! {
                 #[test]
                 fn injective_across_parameter_triples(
-                    r1 in 0u8..2,
-                    d1 in 0u8..2,
-                    g1 in 0u8..2,
-                    r2 in 0u8..2,
-                    d2 in 0u8..2,
-                    g2 in 0u8..2,
+                    r1 in 0u8..3,
+                    d1 in 0u8..3,
+                    g1 in 0u8..3,
+                    r2 in 0u8..3,
+                    d2 in 0u8..3,
+                    g2 in 0u8..3,
                 ) {
                     let id1 = pick_token_id(r1, d1, g1);
                     let id2 = pick_token_id(r2, d2, g2);
@@ -43,7 +88,11 @@ mod colored_token {
             }
         }
 
-        mod required_fields {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors JsonSchema::json_schema"
+        )]
+        mod json_schema {
             use alloc::string::String;
             use proptest::prelude::*;
             use serde_json::Value;

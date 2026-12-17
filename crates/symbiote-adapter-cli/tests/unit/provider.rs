@@ -146,6 +146,23 @@ mod cli_provider_kind {
             assert!(!codex.allows_any_secret());
         }
     }
+
+    mod schema_profile {
+        use super::*;
+
+        #[test]
+        fn selects_standard_for_agy_and_openai_strict_for_codex() {
+            assert_eq!(CliProviderKind::Agy.schema_profile(), ResponseSchemaProfile::Standard);
+            assert_eq!(
+                CliProviderKind::Codex.schema_profile(),
+                ResponseSchemaProfile::OpenAiStrict
+            );
+            assert_eq!(
+                CliProviderKind::Agy.schema_profile().json_schema(),
+                provider_response_json_schema()
+            );
+        }
+    }
 }
 
 mod cli_execution_mode {

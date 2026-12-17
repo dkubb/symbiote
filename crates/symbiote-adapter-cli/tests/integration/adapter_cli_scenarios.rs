@@ -2048,10 +2048,12 @@ fn assert_agy_schema_parity(
         agy_conc.poll_report(),
         Some(WorkerReport::Started { job: JobId::const_new::<2>() })
     );
+    let deadline = Instant::now() + Duration::from_secs(5);
     let agy_conc_terminal = loop {
         if let Some(report) = agy_conc.poll_report() {
             break report;
         }
+        assert!(Instant::now() < deadline, "timed out waiting for agy concurrent terminal report");
         thread::yield_now();
     };
     assert!(matches!(agy_conc_terminal, WorkerReport::Succeeded { .. }));
@@ -2116,10 +2118,15 @@ fn assert_codex_schema_parity(
         codex_conc.poll_report(),
         Some(WorkerReport::Started { job: JobId::const_new::<4>() })
     );
+    let deadline = Instant::now() + Duration::from_secs(5);
     let codex_conc_terminal = loop {
         if let Some(report) = codex_conc.poll_report() {
             break report;
         }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for codex concurrent terminal report"
+        );
         thread::yield_now();
     };
     assert!(matches!(codex_conc_terminal, WorkerReport::Succeeded { .. }));
@@ -2550,10 +2557,12 @@ fn run_acli_18_child(
             agy_port.poll_report(),
             Some(symbiote_runtime::WorkerReport::Started { job: JobId::const_new::<2>() })
         );
+        let deadline = Instant::now() + Duration::from_secs(5);
         let agy_terminal = loop {
             if let Some(report) = agy_port.poll_report() {
                 break report;
             }
+            assert!(Instant::now() < deadline, "timed out waiting for agy terminal report");
             thread::yield_now();
         };
         assert!(matches!(agy_terminal, symbiote_runtime::WorkerReport::Succeeded { .. }));

@@ -1940,3 +1940,238 @@ mod format_worker_telemetry_ndjson {
         }
     }
 }
+
+mod compiled_step_summary {
+    use core::str::FromStr;
+
+    use proptest::prelude::*;
+    use symbiote_adapter_cli::WorkingDir;
+    use symbiote_kernel::CapabilityId;
+    use symbiote_petri::TransitionId;
+    use symbiote_plan::{
+        BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, JoinedLeaves,
+        LAST_TASK_CAPABILITY_ID, PlanStepKind, PlanTask, TaskBranch, TaskId, TaskStatus, TaskTitle,
+    };
+
+    use super::super::CompiledStepSummary;
+
+    fn build_step(
+        variant: u8,
+        tr_raw: u16,
+        cap_raw: u16,
+        status_idx: usize,
+        has_branch: bool,
+    ) -> Option<CompiledStepSummary> {
+        let tr = TransitionId::try_from_u16(tr_raw)?;
+        match variant % 3 {
+            0 => Some(CompiledStepSummary::PlanFork { transition_id: tr }),
+            1 => {
+                let cap = CapabilityId::try_from_u16(cap_raw)?;
+                let tid = TaskId::from_str("T-TASK").ok()?;
+                let dep = TaskId::from_str("T-DEP").ok()?;
+                let title = TaskTitle::from_str("Task Title").ok()?;
+                let status = TaskStatus::members()[status_idx % TaskStatus::members().len()];
+                let mut plan_task = PlanTask::new(tid, title, status).with_depends_on(vec![dep]);
+                if has_branch {
+                    let branch = TaskBranch::from_str("dkubb/change/prop").ok()?;
+                    plan_task = plan_task.with_git_branch(branch);
+                }
+                let bound = BoundTask::try_from_plan_task(cap, &plan_task).ok()?;
+                let wd = WorkingDir::try_new("/workspace/prop".to_owned()).ok()?;
+                Some(CompiledStepSummary::Task { transition_id: tr, task: bound, working_dir: wd })
+            }
+            _ => {
+                let l1 = TaskId::from_str("T-A").ok()?;
+                let l2 = TaskId::from_str("T-B").ok()?;
+                let leaves = JoinedLeaves::try_new(vec![l1, l2]).ok()?;
+                Some(CompiledStepSummary::PlanJoin { transition_id: tr, leaves })
+            }
+        }
+    }
+
+    mod capability_id {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn agrees_with_step_variant_and_bound_task_capability(
+                variant in 0u8..3,
+                tr_raw in 1u16..=1024,
+                cap_raw in FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID,
+            ) {
+                if let Some(step) = build_step(variant, tr_raw, cap_raw, 0, false) {
+                    let expected = match variant % 3 {
+                        0 => Some(CAP_PLAN_FORK),
+                        1 => CapabilityId::try_from_u16(cap_raw),
+                        _ => Some(CAP_PLAN_JOIN),
+                    };
+                    prop_assert_eq!(Some(step.capability_id()), expected);
+                }
+            }
+        }
+    }
+
+    mod transition_id {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_exact_transition_id_for_every_variant(
+                variant in 0u8..3,
+                tr_raw in 1u16..=1024,
+            ) {
+                if let Some(step) = build_step(variant, tr_raw, FIRST_TASK_CAPABILITY_ID, 0, false) {
+                    prop_assert_eq!(step.transition_id().as_u16(), tr_raw);
+                }
+            }
+        }
+    }
+
+    mod kind {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_variant_step_kind(variant in 0u8..3, tr_raw in 1u16..=64) {
+                if let Some(step) = build_step(variant, tr_raw, FIRST_TASK_CAPABILITY_ID, 0, false) {
+                    let expected = match variant % 3 {
+                        0 => PlanStepKind::PlanFork,
+                        1 => PlanStepKind::Task,
+                        _ => PlanStepKind::PlanJoin,
+                    };
+                    prop_assert_eq!(step.kind(), expected);
+                }
+            }
+        }
+    }
+
+    mod task {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn present_iff_variant_is_task(
+                variant in 0u8..3,
+                cap_raw in FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID,
+            ) {
+                if let Some(step) = build_step(variant, 1, cap_raw, 0, false) {
+                    prop_assert_eq!(step.task().is_some(), variant % 3 == 1);
+                }
+            }
+        }
+    }
+
+    mod joined_leaves {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn present_iff_variant_is_plan_join(variant in 0u8..3, tr_raw in 1u16..=64) {
+                if let Some(step) = build_step(variant, tr_raw, FIRST_TASK_CAPABILITY_ID, 0, false) {
+                    prop_assert_eq!(step.joined_leaves().is_some(), variant % 3 == 2);
+                }
+            }
+        }
+    }
+
+    mod task_id {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_bound_task_id_iff_task(variant in 0u8..3, tr_raw in 1u16..=64) {
+                if let Some(step) = build_step(variant, tr_raw, FIRST_TASK_CAPABILITY_ID, 0, false) {
+                    prop_assert_eq!(
+                        step.task_id().map(TaskId::as_str),
+                        (variant % 3 == 1).then_some("T-TASK")
+                    );
+                }
+            }
+        }
+    }
+
+    mod title {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_bound_task_title_iff_task(variant in 0u8..3, tr_raw in 1u16..=64) {
+                if let Some(step) = build_step(variant, tr_raw, FIRST_TASK_CAPABILITY_ID, 0, false) {
+                    prop_assert_eq!(
+                        step.title().map(TaskTitle::as_str),
+                        (variant % 3 == 1).then_some("Task Title")
+                    );
+                }
+            }
+        }
+    }
+
+    mod status {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_bound_task_status_iff_task(
+                variant in 0u8..3,
+                status_idx in 0usize..TaskStatus::members().len(),
+            ) {
+                if let Some(step) =
+                    build_step(variant, 1, FIRST_TASK_CAPABILITY_ID, status_idx, false)
+                {
+                    let expected = (variant % 3 == 1).then(|| TaskStatus::members()[status_idx]);
+                    prop_assert_eq!(step.status(), expected);
+                }
+            }
+        }
+    }
+
+    mod depends_on {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn reflects_variant_prerequisite_slice(variant in 0u8..3, tr_raw in 1u16..=64) {
+                if let Some(step) = build_step(variant, tr_raw, FIRST_TASK_CAPABILITY_ID, 0, false) {
+                    let expected_len = match variant % 3 {
+                        0 => 0,
+                        1 => 1,
+                        _ => 2,
+                    };
+                    prop_assert_eq!(step.depends_on().len(), expected_len);
+                }
+            }
+        }
+    }
+
+    mod git_branch {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_branch_iff_task_with_branch(variant in 0u8..3, has_branch in any::<bool>()) {
+                if let Some(step) =
+                    build_step(variant, 1, FIRST_TASK_CAPABILITY_ID, 0, has_branch)
+                {
+                    let expected = (variant % 3 == 1 && has_branch).then_some("dkubb/change/prop");
+                    prop_assert_eq!(step.git_branch().map(TaskBranch::as_str), expected);
+                }
+            }
+        }
+    }
+
+    mod working_dir {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn returns_working_dir_iff_task(variant in 0u8..3, tr_raw in 1u16..=64) {
+                if let Some(step) = build_step(variant, tr_raw, FIRST_TASK_CAPABILITY_ID, 0, false) {
+                    prop_assert_eq!(
+                        step.working_dir().map(WorkingDir::as_str),
+                        (variant % 3 == 1).then_some("/workspace/prop")
+                    );
+                }
+            }
+        }
+    }
+}

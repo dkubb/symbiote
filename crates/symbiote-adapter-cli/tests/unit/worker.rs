@@ -4416,10 +4416,15 @@ mod concurrent_cli_worker_port {
             conc_port.poll_report(),
             Some(WorkerReport::Started { job: JobId::const_new::<2>() })
         );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let conc_terminal = loop {
             if let Some(report) = conc_port.poll_report() {
                 break report;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for concurrent terminal report"
+            );
             std::thread::yield_now();
         };
         assert!(matches!(conc_terminal, WorkerReport::Succeeded { .. }));
@@ -4521,10 +4526,15 @@ mod concurrent_cli_worker_port {
             conc_port.poll_report(),
             Some(WorkerReport::Started { job: JobId::const_new::<2>() })
         );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let conc_terminal = loop {
             if let Some(report) = conc_port.poll_report() {
                 break report;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for concurrent terminal report"
+            );
             std::thread::yield_now();
         };
         assert!(matches!(conc_terminal, WorkerReport::Succeeded { .. }));

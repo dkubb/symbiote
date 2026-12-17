@@ -227,6 +227,37 @@ mod colored_token {
                 );
             }
         }
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors JsonSchema::json_schema"
+        )]
+        mod json_schema {
+            use alloc::string::String;
+            use serde_json::Value;
+
+            use crate::id::GuardTag;
+            use crate::token::ColoredToken;
+
+            #[test]
+            fn marks_origin_data_and_tag_required_and_closed_even_for_option_fields() {
+                for schema in [
+                    schemars::schema_for!(ColoredToken<u64, String, GuardTag>),
+                    schemars::schema_for!(
+                        ColoredToken<Option<u64>, Option<String>, Option<GuardTag>>
+                    ),
+                ] {
+                    let value = schema.as_value();
+                    assert_eq!(
+                        value.get("additionalProperties").and_then(Value::as_bool),
+                        Some(false)
+                    );
+                    assert_eq!(
+                        value.get("required"),
+                        Some(&serde_json::json!(["origin", "data", "tag"]))
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(feature = "serde")]

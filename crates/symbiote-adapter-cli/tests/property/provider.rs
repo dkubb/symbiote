@@ -200,6 +200,25 @@ mod cli_provider_kind {
             }
         }
     }
+
+    mod schema_profile {
+        use symbiote_provider_contract::ResponseSchemaProfile;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn maps_every_provider_member_to_exact_response_schema_profile(idx in 0usize..2) {
+                let kind = CliProviderKind::members()[idx];
+                let expected = match kind {
+                    CliProviderKind::Agy => ResponseSchemaProfile::Standard,
+                    CliProviderKind::Codex => ResponseSchemaProfile::OpenAiStrict,
+                };
+                prop_assert_eq!(kind.schema_profile(), expected);
+                prop_assert_eq!(kind.schema_profile().json_schema(), expected.json_schema());
+            }
+        }
+    }
 }
 
 mod cli_provider_config {

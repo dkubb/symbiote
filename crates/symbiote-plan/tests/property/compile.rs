@@ -124,38 +124,43 @@ proptest! {
 }
 
 mod bound_task {
-    use core::str::FromStr;
+    mod try_from_plan_task {
+        use core::str::FromStr;
 
-    use proptest::prelude::*;
-    use symbiote_kernel::CapabilityId;
+        use proptest::prelude::*;
+        use symbiote_kernel::CapabilityId;
 
-    use crate::compile::{BoundTask, TaskBindingError};
-    use crate::domain::{
-        FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID, PlanTask, TaskId, TaskStatus, TaskTitle,
-    };
+        use crate::compile::{BoundTask, TaskBindingError};
+        use crate::domain::{
+            FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID, PlanTask, TaskId, TaskStatus,
+            TaskTitle,
+        };
 
-    proptest! {
-        #[test]
-        fn try_from_plan_task_enforces_compiler_capability_range(
-            raw_cap in prop_oneof![
-                1u16..=1005,
-                (LAST_TASK_CAPABILITY_ID - 6)..=(LAST_TASK_CAPABILITY_ID + 14),
-                65_000u16..=u16::MAX
-            ]
-        ) {
-            if let (Some(cap), Ok(tid), Ok(title)) = (
-                CapabilityId::try_from_u16(raw_cap),
-                TaskId::from_str("T-1"),
-                TaskTitle::from_str("Work"),
+        proptest! {
+            #[test]
+            fn enforces_full_compiler_capability_range_including_1001_to_1256(
+                raw_cap in prop_oneof![
+                    1u16..=1000,
+                    FIRST_TASK_CAPABILITY_ID..=1256,
+                    FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID,
+                    (LAST_TASK_CAPABILITY_ID + 1)..=(LAST_TASK_CAPABILITY_ID + 32),
+                    65_000u16..=u16::MAX
+                ]
             ) {
-                let task = PlanTask::new(tid, title, TaskStatus::Pending);
-                let res = BoundTask::try_from_plan_task(cap, &task);
-                if raw_cap < FIRST_TASK_CAPABILITY_ID {
-                    prop_assert_eq!(res, Err(TaskBindingError::ReservedTaskCapability(cap)));
-                } else if raw_cap > LAST_TASK_CAPABILITY_ID {
-                    prop_assert_eq!(res, Err(TaskBindingError::TaskCapabilityOutOfRange(cap)));
-                } else {
-                    prop_assert!(res.is_ok_and(|b| b.capability_id() == cap));
+                if let (Some(cap), Ok(tid), Ok(title)) = (
+                    CapabilityId::try_from_u16(raw_cap),
+                    TaskId::from_str("T-1"),
+                    TaskTitle::from_str("Work"),
+                ) {
+                    let task = PlanTask::new(tid, title, TaskStatus::Pending);
+                    let res = BoundTask::try_from_plan_task(cap, &task);
+                    if raw_cap < FIRST_TASK_CAPABILITY_ID {
+                        prop_assert_eq!(res, Err(TaskBindingError::ReservedTaskCapability(cap)));
+                    } else if raw_cap > LAST_TASK_CAPABILITY_ID {
+                        prop_assert_eq!(res, Err(TaskBindingError::TaskCapabilityOutOfRange(cap)));
+                    } else {
+                        prop_assert!(res.is_ok_and(|b| b.capability_id() == cap));
+                    }
                 }
             }
         }

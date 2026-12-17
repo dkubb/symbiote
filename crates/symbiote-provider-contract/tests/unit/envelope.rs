@@ -1117,6 +1117,26 @@ mod response_schema_profile {
         );
     }
 
+    mod json_schema {
+        use super::*;
+
+        #[test]
+        fn returns_standard_and_openai_strict_schema_documents() {
+            assert_eq!(
+                ResponseSchemaProfile::Standard.json_schema(),
+                provider_response_json_schema()
+            );
+            assert_eq!(
+                ResponseSchemaProfile::OpenAiStrict.json_schema(),
+                provider_response_openai_strict_schema()
+            );
+            assert_ne!(
+                ResponseSchemaProfile::Standard.json_schema(),
+                ResponseSchemaProfile::OpenAiStrict.json_schema()
+            );
+        }
+    }
+
     mod deserialize {
         #[expect(
             clippy::module_inception,

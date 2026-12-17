@@ -635,3 +635,45 @@ mod compile_plan {
         Ok(())
     }
 }
+
+mod bound_task {
+    mod try_from_plan_task {
+        use core::str::FromStr;
+
+        use symbiote_kernel::CapabilityId;
+
+        use crate::compile::{BoundTask, TaskBindingError};
+        use crate::domain::{
+            FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID, PlanTask, TaskId, TaskStatus,
+            TaskTitle,
+        };
+
+        #[test]
+        fn accepts_full_1001_to_2024_range_and_rejects_reserved_or_out_of_range() {
+            if let (Ok(tid), Ok(title)) = (TaskId::from_str("T-1"), TaskTitle::from_str("Work")) {
+                let task = PlanTask::new(tid, title, TaskStatus::Pending);
+                for raw in FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID {
+                    if let Some(cap) = CapabilityId::try_from_u16(raw) {
+                        assert!(BoundTask::try_from_plan_task(cap, &task).is_ok());
+                    }
+                }
+                for reserved in [1u16, 2, 1000] {
+                    if let Some(cap) = CapabilityId::try_from_u16(reserved) {
+                        assert_eq!(
+                            BoundTask::try_from_plan_task(cap, &task),
+                            Err(TaskBindingError::ReservedTaskCapability(cap))
+                        );
+                    }
+                }
+                for above in [LAST_TASK_CAPABILITY_ID + 1, u16::MAX] {
+                    if let Some(cap) = CapabilityId::try_from_u16(above) {
+                        assert_eq!(
+                            BoundTask::try_from_plan_task(cap, &task),
+                            Err(TaskBindingError::TaskCapabilityOutOfRange(cap))
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

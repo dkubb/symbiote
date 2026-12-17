@@ -397,10 +397,15 @@ mod cli_worker_port {
                     prop_assert_eq!(first.clone(), Some(WorkerReport::Started { job: job_id }));
                     prop_assert_eq!(port.poll_durable_report(), first);
                     port.acknowledge_report(job_id);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                     let terminal = loop {
                         if let Some(report) = port.poll_durable_report() {
                             break report;
                         }
+                        prop_assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out waiting for concurrent durable terminal report"
+                        );
                         std::thread::yield_now();
                     };
                     prop_assert_eq!(port.poll_durable_report(), Some(terminal));
@@ -483,10 +488,16 @@ mod cli_worker_port {
                     .with_task_router(router);
                     prop_assert_eq!(port.dispatch(syn_job), Ok(()));
                     drop(port.poll_report());
+                    let syn_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5);
                     let syn_rep = loop {
                         if let Some(rep) = port.poll_report() {
                             break rep;
                         }
+                        prop_assert!(
+                            std::time::Instant::now() < syn_deadline,
+                            "timed out waiting for synthetic concurrent report"
+                        );
                         std::thread::yield_now();
                     };
                     let expected_syn_outcome = if matches_syn {
@@ -502,10 +513,16 @@ mod cli_worker_port {
 
                     prop_assert_eq!(port.dispatch(cli_job), Ok(()));
                     drop(port.poll_report());
+                    let cli_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5);
                     let _cli_rep = loop {
                         if let Some(rep) = port.poll_report() {
                             break rep;
                         }
+                        prop_assert!(
+                            std::time::Instant::now() < cli_deadline,
+                            "timed out waiting for cli concurrent report"
+                        );
                         std::thread::yield_now();
                     };
                     let recorded = port.spawner().runner().recorded();
