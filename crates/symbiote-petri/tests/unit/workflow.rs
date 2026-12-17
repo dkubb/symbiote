@@ -216,4 +216,52 @@ mod workflow_net {
             }
         }
     }
+
+    mod debug {
+        mod fmt {
+            use crate::id::{PlaceId, TransitionId};
+            use crate::net::{PetriNet, Transition, TransitionBody};
+            use crate::port::InputPort;
+            use crate::workflow::WorkflowNet;
+
+            #[test]
+            fn formats_net_endpoints_and_terminals_and_distinguishes_endpoints_in_eq() {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let built = (|| -> Option<()> {
+                    let net = PetriNet::try_new(
+                        alloc::vec![p1, p2, p3, p4],
+                        alloc::vec![
+                            Transition::try_new(
+                                TransitionId::const_new::<1>(),
+                                alloc::vec![InputPort::dependency(p1, None)],
+                                alloc::vec![p2, p3, p4],
+                                TransitionBody::Atomic(1u8),
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?;
+                    let wf_a =
+                        WorkflowNet::<u8, u8>::try_new(net.clone(), p1, p2, alloc::vec![p3, p4])
+                            .ok()?;
+                    let wf_b =
+                        WorkflowNet::<u8, u8>::try_new(net.clone(), p1, p3, alloc::vec![p2, p4])
+                            .ok()?;
+                    let wf_c =
+                        WorkflowNet::<u8, u8>::try_new(net, p1, p2, alloc::vec![p4, p3]).ok()?;
+                    let rendered = alloc::format!("{wf_a:?}");
+                    assert!(rendered.contains("WorkflowNet"));
+                    assert!(rendered.contains("endpoints"));
+                    assert_ne!(wf_a, wf_b);
+                    assert_ne!(wf_a, wf_c);
+                    assert_eq!(wf_a, wf_a.clone());
+                    Some(())
+                })();
+                assert_eq!(built, Some(()));
+            }
+        }
+    }
 }

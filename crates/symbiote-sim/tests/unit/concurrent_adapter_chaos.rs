@@ -142,6 +142,30 @@ mod run_concurrent_cli_adapter_chaos {
     }
 
     #[test]
+    fn scripted_handles_return_errors_and_none_after_exhaustion() {
+        use symbiote_adapter_cli::{ProcessError, SpawnedProcess};
+        use symbiote_adapter_llm::{SpawnedHttpRequest, TransportError};
+
+        let mut proc_handle = super::super::ScriptedProcessHandle {
+            polls_remaining: 0,
+            cancel_errors_remaining: 0,
+            outcome: Some(Err(ProcessError::IoFailed("scripted wait err".to_owned()))),
+            killed: false,
+        };
+        assert!(matches!(proc_handle.try_wait(), Err(ProcessError::IoFailed(_))));
+        assert_eq!(proc_handle.try_wait(), Ok(None));
+
+        let mut http_handle = super::super::ScriptedHttpHandle {
+            polls_remaining: 0,
+            cancel_errors_remaining: 0,
+            outcome: Some(Err(TransportError::IoFailed("scripted poll err".to_owned()))),
+            cancelled: false,
+        };
+        assert!(matches!(http_handle.try_poll(), Err(TransportError::IoFailed(_))));
+        assert_eq!(http_handle.try_poll(), Ok(None));
+    }
+
+    #[test]
     fn shared_port_forwards_deadline_and_epoch_clock_queries() {
         use std::sync::Arc;
 

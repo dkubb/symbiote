@@ -788,7 +788,7 @@ impl ProducerDescriptor {
     /// Resolve, integrity-verify, and canonically decode the [`ProducerDescriptor`]
     /// addressed by `digest` from `artifacts` without requiring `serde`.
     #[must_use]
-    pub fn load_canonical_from<A: ArtifactStore>(
+    pub fn load_canonical_from<A: ArtifactStore + ?Sized>(
         artifacts: &A,
         digest: &ArtifactDigest,
     ) -> ProducerDescriptorLookup {
@@ -855,7 +855,7 @@ impl ProducerDescriptor {
     /// Resolve, integrity-verify, and decode the [`ProducerDescriptor`] addressed by `digest`
     /// from `artifacts`.
     #[must_use]
-    pub fn load_from<A: ArtifactStore>(
+    pub fn load_from<A: ArtifactStore + ?Sized>(
         artifacts: &A,
         digest: &ArtifactDigest,
     ) -> ProducerDescriptorLookup {

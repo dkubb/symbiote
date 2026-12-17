@@ -376,6 +376,48 @@ mod boundary_loop_and_retry_chaos_scenario {
                 }),)
         ));
     }
+
+    #[test]
+    fn assert_cancel_refused_reports_unexpected_acceptance_for_active_job() {
+        let mut coord = Coordinator::new(
+            FaultyEventLogStore::new(SimSeed(1), Percent::ZERO),
+            symbiote_atlas::InMemoryPatternCatalog::new(),
+            AdversarialLoopWorker::new(SimSeed(1), FaultProfile::clean()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let mut refused_count = 0usize;
+        let mut store_faults = 0usize;
+        let wf = BoundaryLoopAndRetryChaosScenario::build_workflow();
+        assert!(wf.is_some());
+        if let Some(wf) = wf {
+            assert!(
+                coord
+                    .start_session(
+                        symbiote_kernel::SessionId::const_new::<1>(),
+                        wf,
+                        Context::singleton("goal".to_owned()),
+                        symbiote_petri::GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            assert!(coord.tick().is_ok());
+            assert!(coord.tick().is_ok());
+            assert_eq!(
+                assert_cancel_refused(
+                    &mut coord,
+                    JobId::const_new::<1>(),
+                    Capacity::const_new::<2>(),
+                    &mut refused_count,
+                    &mut store_faults,
+                ),
+                Err(SimError::Oracle(OracleError::StateMismatch {
+                    field: "invalid_cancel_unexpectedly_accepted",
+                }))
+            );
+        }
+    }
 }
 
 mod boundary_context_join_scenario {

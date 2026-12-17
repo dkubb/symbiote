@@ -693,6 +693,26 @@ pub fn check_no_stranded_jobs(view: ExecutionView<'_>) -> Result<(), OracleError
     Ok(())
 }
 
+fn check_worker_ownership_on_completion_dyn(
+    view: ExecutionView<'_>,
+    ownership_of: &dyn Fn(JobId) -> WorkerJobOwnership,
+) -> Result<(), OracleError> {
+    for job in collect_materialized_job_ids(view) {
+        if view.job(job).is_some_and(|rec| {
+            crate::store::all_true(&[
+                is_terminal_job_phase(rec.phase),
+                ownership_of(job) == WorkerJobOwnership::Owned,
+            ])
+        }) {
+            return Err(OracleError::WorkerOwnershipViolation {
+                job,
+                detail: "terminal_job_still_owned",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Verify that `worker` no longer claims [`WorkerJobOwnership::Owned`] for any
 /// terminal `Job` recorded in `view`.
 ///
@@ -704,20 +724,21 @@ pub fn check_worker_ownership_on_completion<Item, W: WorkerPort<Item>>(
     worker: &W,
     view: ExecutionView<'_>,
 ) -> Result<(), OracleError> {
-    for job in collect_materialized_job_ids(view) {
-        if view.job(job).is_some_and(|rec| {
-            crate::store::all_true(&[
-                is_terminal_job_phase(rec.phase),
-                worker.job_ownership(job) == WorkerJobOwnership::Owned,
-            ])
-        }) {
-            return Err(OracleError::WorkerOwnershipViolation {
-                job,
-                detail: "terminal_job_still_owned",
-            });
-        }
-    }
-    Ok(())
+    check_worker_ownership_on_completion_dyn(view, &|job| worker.job_ownership(job))
+}
+
+fn check_worker_clean_on_completion_dyn(
+    view: ExecutionView<'_>,
+    retention: WorkerRetentionState,
+    ownership_of: &dyn Fn(JobId) -> WorkerJobOwnership,
+) -> Result<(), OracleError> {
+    check_worker_ownership_on_completion_dyn(view, ownership_of).and_then(|()| match retention {
+        WorkerRetentionState::Clean => Ok(()),
+        WorkerRetentionState::RetainingWork => Err(OracleError::WorkerOwnershipViolation {
+            job: JobId::const_new::<1>(),
+            detail: "worker_still_retaining_work",
+        }),
+    })
 }
 
 /// Verify both [`check_worker_ownership_on_completion`] and that `worker` reports
@@ -731,14 +752,8 @@ pub fn check_worker_clean_on_completion<Item, W: WorkerPort<Item>>(
     worker: &W,
     view: ExecutionView<'_>,
 ) -> Result<(), OracleError> {
-    check_worker_ownership_on_completion(worker, view).and_then(|()| {
-        match worker.retention_state() {
-            WorkerRetentionState::Clean => Ok(()),
-            WorkerRetentionState::RetainingWork => Err(OracleError::WorkerOwnershipViolation {
-                job: JobId::const_new::<1>(),
-                detail: "worker_still_retaining_work",
-            }),
-        }
+    check_worker_clean_on_completion_dyn(view, worker.retention_state(), &|job| {
+        worker.job_ownership(job)
     })
 }
 
@@ -1499,6 +1514,13 @@ pub fn verify_producer_provenance<A: ArtifactStore>(
     view: &ExecutionView<'_>,
     artifacts: &A,
 ) -> Result<usize, OracleError> {
+    verify_producer_provenance_dyn(*view, artifacts)
+}
+
+fn verify_producer_provenance_dyn(
+    view: ExecutionView<'_>,
+    artifacts: &dyn ArtifactStore,
+) -> Result<usize, OracleError> {
     let mut resolved = 0usize;
     for accepted in view.event_log().accepted() {
         let Fact::JobSubmitted { job, producer_descriptor_id, .. } = accepted.payload() else {
@@ -1519,11 +1541,11 @@ pub fn verify_producer_provenance<A: ArtifactStore>(
     Ok(resolved)
 }
 
-fn verify_referenced_artifact<A: ArtifactStore>(
+fn verify_referenced_artifact(
     job: JobId,
     label: &'static str,
     digest: &ArtifactDigest,
-    artifacts: &A,
+    artifacts: &dyn ArtifactStore,
 ) -> Result<(), OracleError> {
     match artifacts.get(digest) {
         ArtifactLookup::Available(bytes) => {
@@ -1544,8 +1566,8 @@ fn verify_referenced_artifact<A: ArtifactStore>(
     }
 }
 
-fn load_producer_descriptor<A: ArtifactStore>(
-    artifacts: &A,
+fn load_producer_descriptor(
+    artifacts: &dyn ArtifactStore,
     digest: &ArtifactDigest,
 ) -> ProducerDescriptorLookup {
     #[cfg(feature = "file-store")]
@@ -1558,10 +1580,10 @@ fn load_producer_descriptor<A: ArtifactStore>(
     }
 }
 
-fn verify_producer_artifact<A: ArtifactStore>(
+fn verify_producer_artifact(
     job: JobId,
     digest: &ArtifactDigest,
-    artifacts: &A,
+    artifacts: &dyn ArtifactStore,
 ) -> Result<(), OracleError> {
     match load_producer_descriptor(artifacts, digest) {
         ProducerDescriptorLookup::Available(descriptor) => {
