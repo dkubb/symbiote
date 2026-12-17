@@ -342,3 +342,21 @@ Feature: Symbiote composition root and CLI/session policy binary
       When each failing command runs with --json
       Then stderr decodes as a JSON object with "format_version" 1 and "error" containing closed "kind" and "message" fields
       And stdout remains empty, process exit codes preserve the exact closed exit code contract, and secret values never appear in JSON error output
+
+  Rule: Durable run-plan executions record Git worktree start and end commit OIDs per Job and surface them in sym status
+
+    @APP-36
+    Scenario: run-plan records Git worktree start and end commit OIDs across commits and linked worktrees and sym status fails closed on tampered commit artifacts
+      Given a durable run-plan Session targeting a real Git repository and a linked Git worktree with initial commits
+      When run-plan executes a Task whose worker advances the worktree HEAD with a new commit alongside a non-mutating Task in the linked worktree
+      Then sym status text and JSON outputs surface each Job's start commit OID, end commit OID, and change classification matching the actual Git commit hashes
+      And deleting or tampering with a persisted worktree commit artifact causes sym status to report unavailable commit provenance and classify the Session disposition as "corrupt"
+
+  Rule: Offline sym reconcile durably persists operator rationale alongside the witness ID and surfaces it in sym status
+
+    @APP-37
+    Scenario: sym reconcile durably persists operator rationale text into the Session artifact store so sym status surfaces it across CLI exit and detects tampering
+      Given a durable Session containing stranded InDoubt Jobs including a cancel-requested Job
+      When the operator runs sym reconcile with explicit --evidence rationale targeting a retried Job and a cancel-requested Job
+      Then sym status text and JSON outputs survive CLI exit and surface the persisted reconciliation rationale alongside the derived witness ID for the retried Job and without a witness ID for the cancelled Job
+      And deleting or tampering with the persisted reconciliation rationale artifact causes sym status to report unavailable reconciliation provenance and classify the Session disposition as "corrupt"

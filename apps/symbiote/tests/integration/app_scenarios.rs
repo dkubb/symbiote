@@ -5422,3 +5422,366 @@ fn app_35_json_flag_emits_structured_json_errors_preserving_closed_exit_codes() 
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn run_git_checked(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Symbiote Test")
+        .env("GIT_AUTHOR_EMAIL", "test@symbiote.local")
+        .env("GIT_COMMITTER_NAME", "Symbiote Test")
+        .env("GIT_COMMITTER_EMAIL", "test@symbiote.local")
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+}
+
+#[derive(Clone)]
+struct GitCommittingWorkerRunner {
+    commit_repo: PathBuf,
+}
+
+impl ProcessRunner for GitCommittingWorkerRunner {
+    fn run(&mut self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+        let note = if prompt.contains("`T-COMMIT`") {
+            fs::write(self.commit_repo.join("worker.txt"), "worker change\n")
+                .map_err(|err| ProcessError::IoFailed(format!("write worker file: {err}")))?;
+            drop(
+                run_git_checked(&self.commit_repo, &["add", "worker.txt"])
+                    .ok_or_else(|| ProcessError::IoFailed("git add failed".to_owned()))?,
+            );
+            drop(
+                run_git_checked(&self.commit_repo, &["commit", "-m", "worker commit"])
+                    .ok_or_else(|| ProcessError::IoFailed("git commit failed".to_owned()))?,
+            );
+            "committed"
+        } else {
+            "clean"
+        };
+        let stdout = json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+            }
+        })
+        .to_string();
+        Ok(ProcessOutput::new(ProcessExit::SUCCESS, stdout, String::new()))
+    }
+}
+
+struct App36Fixture {
+    dir: PathBuf,
+    repo: PathBuf,
+    linked_wt: PathBuf,
+    state_path: PathBuf,
+    plan_file: PathBuf,
+    start_oid: String,
+    linked_start_oid: String,
+}
+
+fn setup_app_36_fixture() -> Option<App36Fixture> {
+    let dir = std::env::temp_dir()
+        .join(format!("symbiote-app-36-worktree-commits-{}", std::process::id()));
+    drop(fs::remove_dir_all(&dir));
+    let repo = dir.join("repo");
+    let linked_wt = dir.join("linked-wt");
+    let state_path = dir.join("state");
+    fs::create_dir_all(&repo).ok()?;
+
+    drop(run_git_checked(&repo, &["init", "-b", "main"])?);
+    fs::write(repo.join("README.md"), "initial\n").ok()?;
+    drop(run_git_checked(&repo, &["add", "README.md"])?);
+    drop(run_git_checked(&repo, &["commit", "-m", "initial commit"])?);
+    let start_oid = run_git_checked(&repo, &["rev-parse", "HEAD"])?;
+    drop(run_git_checked(&repo, &["worktree", "add", "-b", "linked-branch", linked_wt.to_str()?])?);
+    let linked_start_oid = run_git_checked(&linked_wt, &["rev-parse", "HEAD"])?;
+    assert_eq!(start_oid, linked_start_oid);
+
+    let plan_file = dir.join("plan.yaml");
+    fs::write(
+        &plan_file,
+        format!(
+            "tasks:\n\
+             \x20 - id: T-COMMIT\n\
+             \x20   title: Advance main repo HEAD\n\
+             \x20   status: pending\n\
+             \x20   git_worktree_path: {}\n\
+             \x20 - id: T-CLEAN\n\
+             \x20   title: Inspect linked worktree without commit\n\
+             \x20   status: pending\n\
+             \x20   depends_on:\n\
+             \x20     - T-COMMIT\n\
+             \x20   git_worktree_path: {}\n",
+            repo.display(),
+            linked_wt.display(),
+        ),
+    )
+    .ok()?;
+    Some(App36Fixture { dir, repo, linked_wt, state_path, plan_file, start_oid, linked_start_oid })
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-36`).
+#[test]
+fn app_36_run_plan_records_git_worktree_start_and_end_commits_and_status_detects_tampering() {
+    let checked = (|| -> Option<()> {
+        let fx = setup_app_36_fixture()?;
+        let state_dir = StateDirPath::try_new(fx.state_path.to_str()?.to_owned()).ok()?;
+        let opts = RunPlanOptions {
+            plan_path: PlanPath::try_new(fx.plan_file.to_str()?.to_owned()).ok()?,
+            provider: CliProviderChoice::Codex,
+            model: None,
+            worker_mode: CliExecutionMode::WorkspaceWrite,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
+            catalog: CatalogMode::None,
+            filter: PlanFilterMode::Runnable,
+            capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
+            max_ticks: MaxTicks::const_new::<64>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<500>(),
+            execution_mode: ExecutionMode::Execute,
+            state_dir: Some(state_dir.clone()),
+            resume: ResumeMode::Fresh,
+            format: OutputFormat::Json,
+        };
+        let out = execute_plan_with_spawner_and_clock(
+            &opts,
+            ThreadedProcessSpawner::new(GitCommittingWorkerRunner { commit_repo: fx.repo.clone() }),
+            Arc::new(ManualClock::new()),
+            std::thread::sleep,
+            |_| {},
+        )
+        .ok()?;
+        assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+
+        let end_oid = run_git_checked(&fx.repo, &["rev-parse", "HEAD"])?;
+        assert_ne!(fx.start_oid, end_oid);
+        assert_eq!(symbiote::probe_git_head_oid(&fx.repo)?.as_str(), end_oid);
+        assert_eq!(symbiote::probe_git_head_oid(&fx.linked_wt)?.as_str(), fx.linked_start_oid);
+
+        let status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(status.disposition, StatusDisposition::Completed);
+        let json_val: Value =
+            serde_json::from_str(&symbiote::format_session_status(&status, OutputFormat::Json))
+                .ok()?;
+        let text = symbiote::format_session_status(&status, OutputFormat::Text);
+
+        let commit_job = &json_val["jobs"][0]["worktree_commits"];
+        assert_eq!(commit_job["status"], json!("available"));
+        assert_eq!(commit_job["start_commit"], json!(fx.start_oid));
+        assert_eq!(commit_job["end_commit"], json!(end_oid));
+        assert_eq!(commit_job["change"], json!("changed"));
+        let commit_digest = commit_job["artifact_digest"].as_str()?.to_owned();
+
+        let clean_job = &json_val["jobs"][1]["worktree_commits"];
+        assert_eq!(clean_job["status"], json!("available"));
+        assert_eq!(clean_job["start_commit"], json!(fx.linked_start_oid));
+        assert_eq!(clean_job["end_commit"], json!(fx.linked_start_oid));
+        assert_eq!(clean_job["change"], json!("unchanged"));
+
+        assert!(text.contains(&format!("worktree_start_commit={}", fx.start_oid)));
+        assert!(text.contains(&format!("worktree_end_commit={end_oid}")));
+        assert!(text.contains("worktree_change=changed"));
+        assert!(text.contains("worktree_change=unchanged"));
+
+        let artifact_path = fx.state_path.join("artifacts").join(&commit_digest);
+        fs::remove_file(&artifact_path).ok()?;
+        let missing_status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(missing_status.disposition, StatusDisposition::Corrupt);
+        let missing_json: Value = serde_json::from_str(&symbiote::format_session_status(
+            &missing_status,
+            OutputFormat::Json,
+        ))
+        .ok()?;
+        assert_eq!(missing_json["jobs"][0]["worktree_commits"]["status"], json!("durably_missing"));
+
+        fs::write(&artifact_path, b"tampered-worktree-span").ok()?;
+        let tampered_status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(tampered_status.disposition, StatusDisposition::Corrupt);
+        let tampered_json: Value = serde_json::from_str(&symbiote::format_session_status(
+            &tampered_status,
+            OutputFormat::Json,
+        ))
+        .ok()?;
+        assert_eq!(tampered_json["jobs"][0]["worktree_commits"]["status"], json!("invalid"));
+
+        drop(fs::remove_dir_all(&fx.dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+struct App37SeedWorker {
+    reports: VecDeque<WorkerReport<String>>,
+}
+
+impl WorkerPort<String> for App37SeedWorker {
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.reports.push_back(WorkerReport::Started { job: job.job_id });
+        if job.job_id == JobId::const_new::<1>() {
+            self.reports.push_back(WorkerReport::Succeeded {
+                job: job.job_id,
+                outcome: GuardTag::const_new::<1>(),
+                context_delta: vec!["forked".to_owned()],
+                expansion: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, _job: JobId) {}
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.reports.pop_front()
+    }
+}
+
+fn seed_app_37_in_doubt_session(state_dir: &Path) -> Option<()> {
+    let wf = symbiote_atlas::fan_out_join(
+        CapabilityId::const_new::<1000>(),
+        vec![CapabilityId::const_new::<1001>(), CapabilityId::const_new::<1002>()],
+        CapabilityId::const_new::<1003>(),
+    )
+    .ok()?;
+    let persistence = symbiote_runtime::SessionPersistence::open(state_dir).ok()?;
+    let (store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+    let mut coord = symbiote_runtime::Coordinator::with_context_sink(
+        store,
+        symbiote_atlas::InMemoryPatternCatalog::new(),
+        App37SeedWorker { reports: VecDeque::new() },
+        symbiote_runtime::DeterministicEnv::new(),
+        symbiote_scheduler::SchedulerPolicy::new(
+            Capacity::const_new::<2>(),
+            symbiote_scheduler::CausalFifoRanker,
+        ),
+        ctxs,
+        ctx_log,
+    );
+    drop(
+        coord
+            .start_session(
+                symbiote_kernel::SessionId::const_new::<1>(),
+                wf,
+                symbiote_context::Context::try_new(vec!["goal:app-37".to_owned()]).ok()?,
+                GuardTag::const_new::<1>(),
+            )
+            .ok()?,
+    );
+    for _ in 0..10 {
+        drop(coord.tick().ok()?);
+    }
+    let j2 = JobId::const_new::<2>();
+    let j3 = JobId::const_new::<3>();
+    assert_eq!(coord.view().job(j2)?.phase, JobPhase::Running);
+    assert_eq!(coord.view().job(j3)?.phase, JobPhase::Running);
+    drop(coord.request_cancel(j3).ok()?);
+    drop(coord.mark_in_doubt(j2).ok()?);
+    drop(coord.mark_in_doubt(j3).ok()?);
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-37`).
+#[test]
+fn app_37_reconcile_persists_operator_rationale_across_cli_exit_and_status_detects_tampering() {
+    let checked = (|| -> Option<()> {
+        let dir = std::env::temp_dir()
+            .join(format!("symbiote-app-37-reconcile-rationale-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).ok()?;
+        seed_app_37_in_doubt_session(&dir)?;
+
+        let bin = env!("CARGO_BIN_EXE_sym");
+        let dir_str = dir.to_str()?;
+        let retry_rationale = "operator verified external worker process exited cleanly";
+        let cancel_rationale = "operator confirmed cancelled subprocess terminated";
+
+        let rec_retry = Command::new(bin)
+            .args([
+                "reconcile",
+                "--state-dir",
+                dir_str,
+                "--job",
+                "2",
+                "--evidence",
+                retry_rationale,
+                "--json",
+            ])
+            .output()
+            .ok()?;
+        assert_eq!(rec_retry.status.code(), Some(0));
+
+        let rec_cancel = Command::new(bin)
+            .args([
+                "reconcile",
+                "--state-dir",
+                dir_str,
+                "--job",
+                "3",
+                "--evidence",
+                cancel_rationale,
+                "--json",
+            ])
+            .output()
+            .ok()?;
+        assert_eq!(rec_cancel.status.code(), Some(0));
+
+        let status_json_out =
+            Command::new(bin).args(["status", dir_str, "--json"]).output().ok()?;
+        assert_eq!(status_json_out.status.code(), Some(0));
+        let status_val: Value = serde_json::from_slice(&status_json_out.stdout).ok()?;
+        assert_eq!(status_val["disposition"], json!("active"));
+
+        let jobs = status_val["jobs"].as_array()?;
+        let retried_job = jobs.iter().find(|j| j["job_id"] == json!(2))?;
+        let cancelled_job = jobs.iter().find(|j| j["job_id"] == json!(3))?;
+        assert_eq!(retried_job["reconciliations"][0]["status"], json!("available"));
+        assert!(retried_job["reconciliations"][0]["witness_id"].as_u64().is_some_and(|w| w > 0));
+        assert_eq!(retried_job["reconciliations"][0]["rationale"], json!(retry_rationale));
+        let retry_digest =
+            retried_job["reconciliations"][0]["artifact_digest"].as_str()?.to_owned();
+
+        assert_eq!(cancelled_job["reconciliations"][0]["status"], json!("available"));
+        assert!(cancelled_job["reconciliations"][0]["witness_id"].is_null());
+        assert_eq!(cancelled_job["reconciliations"][0]["rationale"], json!(cancel_rationale));
+
+        let status_text_out = Command::new(bin).args(["status", dir_str]).output().ok()?;
+        assert_eq!(status_text_out.status.code(), Some(0));
+        let status_text = String::from_utf8(status_text_out.stdout).ok()?;
+        assert!(status_text.contains(retry_rationale));
+        assert!(status_text.contains(cancel_rationale));
+
+        let artifact_path = dir.join("artifacts").join(&retry_digest);
+        fs::write(&artifact_path, b"tampered-rationale").ok()?;
+        let tampered_out = Command::new(bin).args(["status", dir_str, "--json"]).output().ok()?;
+        assert_eq!(tampered_out.status.code(), Some(0));
+        let tampered_val: Value = serde_json::from_slice(&tampered_out.stdout).ok()?;
+        assert_eq!(tampered_val["disposition"], json!("corrupt"));
+        let tampered_job2 =
+            tampered_val["jobs"].as_array()?.iter().find(|j| j["job_id"] == json!(2))?;
+        assert_eq!(tampered_job2["reconciliations"][0]["status"], json!("invalid"));
+
+        fs::remove_file(&artifact_path).ok()?;
+        let missing_out = Command::new(bin).args(["status", dir_str, "--json"]).output().ok()?;
+        assert_eq!(missing_out.status.code(), Some(0));
+        let missing_val: Value = serde_json::from_slice(&missing_out.stdout).ok()?;
+        assert_eq!(missing_val["disposition"], json!("corrupt"));
+        let missing_job2 =
+            missing_val["jobs"].as_array()?.iter().find(|j| j["job_id"] == json!(2))?;
+        assert_eq!(missing_job2["reconciliations"][0]["status"], json!("durably_missing"));
+
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
