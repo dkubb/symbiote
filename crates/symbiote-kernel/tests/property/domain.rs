@@ -61,6 +61,24 @@ proptest! {
     }
 
     #[test]
+    fn retry_witness_id_from_masked_u64_masks_63_bits_and_maps_zero_to_one(raw in any::<u64>()) {
+        let witness = RetryWitnessId::from_masked_u64(raw);
+        let masked = raw & MAX_I64_U64;
+        let expected = if masked == 0 { 1 } else { masked };
+        prop_assert_eq!(witness.as_u64(), expected);
+    }
+
+    #[test]
+    fn retry_witness_id_from_job_id_is_lossless(raw in 1u64..=MAX_I64_U64) {
+        if let Some(job_id) = JobId::try_from_u64(raw) {
+            let via_fn = RetryWitnessId::from_job_id(job_id);
+            let via_from = RetryWitnessId::from(job_id);
+            prop_assert_eq!(via_fn, via_from);
+            prop_assert_eq!(via_from.as_u64(), raw);
+        }
+    }
+
+    #[test]
     fn scope_output_state_index_and_predicate_match(idx in 0usize..=4) {
         let parsed = ScopeOutputState::verus_from_index(idx);
         prop_assert_eq!(parsed.is_some(), idx < 2);

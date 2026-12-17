@@ -463,6 +463,19 @@ fn failure_kind_and_retry_safety_evidence_round_trip() {
     assert_eq!(RetryWitnessId::MAX.as_u64(), MAX_I64_U64);
     assert_eq!(RetryWitnessId::const_new::<42>().as_inner().get(), 42);
     assert_eq!(RetryWitnessId::const_new::<42>().to_string(), "42");
+    assert_eq!(RetryWitnessId::from_masked_u64(0), RetryWitnessId::const_new::<1>());
+    assert_eq!(
+        RetryWitnessId::from_masked_u64(0x8000_0000_0000_0000),
+        RetryWitnessId::const_new::<1>()
+    );
+    assert_eq!(RetryWitnessId::from_masked_u64(u64::MAX), RetryWitnessId::MAX);
+    assert_eq!(RetryWitnessId::from_masked_u64(0x8000_0000_0000_002a).as_u64(), 42);
+    assert_eq!(RetryWitnessId::from_job_id(JobId::const_new::<42>()).as_u64(), 42);
+    assert_eq!(RetryWitnessId::from(JobId::const_new::<1>()), RetryWitnessId::const_new::<1>());
+    assert_eq!(
+        RetryWitnessId::from(JobId::const_new::<9_223_372_036_854_775_807>()),
+        RetryWitnessId::MAX
+    );
 
     let w42 = RetryWitnessId::const_new::<42>();
     let w99 = RetryWitnessId::const_new::<99>();

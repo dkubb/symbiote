@@ -926,9 +926,9 @@ mod reconcile_session_jobs {
             assert_eq!(rw.bind_session(b1), Ok(()));
             assert_eq!(rw.bind_session(b2), Err(WorkerSessionError::AlreadyBound(b1)));
 
-            assert_eq!(super::super::witness_id_from_hash(0), RetryWitnessId::const_new::<1>());
+            assert_eq!(RetryWitnessId::from_masked_u64(0), RetryWitnessId::const_new::<1>());
             assert_eq!(
-                super::super::witness_id_from_hash(0x8000_0000_0000_0000),
+                RetryWitnessId::from_masked_u64(0x8000_0000_0000_0000),
                 RetryWitnessId::const_new::<1>()
             );
 

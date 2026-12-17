@@ -279,12 +279,6 @@ fn select_target_jobs(
     }
 }
 
-fn witness_id_from_hash(hash: u64) -> RetryWitnessId {
-    let masked = hash & 0x7fff_ffff_ffff_ffff;
-    let raw = if masked == 0 { 1 } else { masked };
-    RetryWitnessId::try_from_u64(raw).unwrap_or(RetryWitnessId::const_new::<1>())
-}
-
 pub(crate) fn derive_retry_witness_id(
     session_id: SessionId,
     job_id: JobId,
@@ -305,7 +299,7 @@ pub(crate) fn derive_retry_witness_id(
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    witness_id_from_hash(hash)
+    RetryWitnessId::from_masked_u64(hash)
 }
 
 fn find_matching_evidence_for_current_in_doubt(

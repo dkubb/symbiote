@@ -411,8 +411,7 @@ impl SimWorker {
             }
             InFlightPhase::InDoubt { will_retry: true } => {
                 let mut batch = self.hostile_probes_for_in_doubt(job_id);
-                let witness_id = RetryWitnessId::try_from_u64(job_id.as_u64())
-                    .unwrap_or(RetryWitnessId::const_new::<1>());
+                let witness_id = RetryWitnessId::from(job_id);
                 let evidence = if self.rng.chance_percent(50) {
                     self.explicit_policy_retries += 1;
                     RetrySafetyEvidence::explicit_policy(witness_id)
@@ -520,10 +519,7 @@ impl SimWorker {
             1 => WorkerReport::Reconciled { job: job_id },
             2 => WorkerReport::RetryEvidence {
                 job: job_id,
-                evidence: RetrySafetyEvidence::explicit_policy(
-                    RetryWitnessId::try_from_u64(job_id.as_u64())
-                        .unwrap_or(RetryWitnessId::const_new::<1>()),
-                ),
+                evidence: RetrySafetyEvidence::explicit_policy(RetryWitnessId::from(job_id)),
             },
             3 => WorkerReport::CancelAcknowledged { job: job_id },
             _ => WorkerReport::LateNotification {
@@ -566,10 +562,7 @@ impl SimWorker {
             2 => WorkerReport::Reconciled { job: job_id },
             3 => WorkerReport::RetryEvidence {
                 job: job_id,
-                evidence: RetrySafetyEvidence::typed_semantics(
-                    RetryWitnessId::try_from_u64(job_id.as_u64())
-                        .unwrap_or(RetryWitnessId::const_new::<1>()),
-                ),
+                evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::from(job_id)),
             },
             4 => WorkerReport::LateNotification {
                 job: job_id,

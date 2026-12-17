@@ -8,7 +8,7 @@ use symbiote_context::ContextId;
 use symbiote_event_log::EventId;
 use symbiote_petri::{ColoredToken, GuardTag, SpliceError};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View, int};
+use vstd::prelude::{Seq, SpecBitAnd, View, int};
 
 /// Bounded identifier for a top-level `Session` in `1..=9223372036854775807`.
 ///
@@ -619,6 +619,13 @@ const _: () = assert!(
 impl RetryWitnessId {
     /// Maximum representable [`RetryWitnessId`] (`9223372036854775807`, `i64::MAX`).
     pub const MAX: Self = Self::const_new::<9_223_372_036_854_775_807>();
+}
+
+impl From<JobId> for RetryWitnessId {
+    #[inline]
+    fn from(job_id: JobId) -> Self {
+        Self::from_job_id(job_id)
+    }
 }
 
 /// Closed classification of accepted [`RetrySafetyEvidence`] sources.
@@ -1371,6 +1378,53 @@ verin::verus! {
         {
             let nz = NonZeroU64::new(raw)?;
             Self::try_new(nz).ok()
+        }
+
+        /// Construct a [`RetryWitnessId`] from an arbitrary 64-bit hash or seed
+        /// by masking to 63 bits (`hash & 0x7fff_ffff_ffff_ffff`) and mapping
+        /// zero to `1`.
+        ///
+        /// Verus proves that the output always lies in `1..=9223372036854775807`
+        /// and equals `1` when the low 63 bits of `hash` are zero.
+        #[inline]
+        #[must_use]
+        pub fn from_masked_u64(hash: u64) -> (out: Self)
+            ensures
+                1 <= out@ && out@ <= 9_223_372_036_854_775_807,
+                out@ == if (hash & 0x7fff_ffff_ffff_ffffu64) == 0 {
+                    1int
+                } else {
+                    (hash & 0x7fff_ffff_ffff_ffffu64) as int
+                },
+        {
+            let masked = hash & 0x7fff_ffff_ffff_ffffu64;
+            proof {
+                assert(masked <= 9_223_372_036_854_775_807u64) by (bit_vector)
+                    requires
+                        masked == (hash & 0x7fff_ffff_ffff_ffffu64);
+            }
+            match Self::try_from_u64(masked) {
+                Some(id) => id,
+                None => Self::const_new::<1>(),
+            }
+        }
+
+        /// Convert a validated [`JobId`] into a [`RetryWitnessId`] preserving its
+        /// exact positive 63-bit numeric value (`1..=9223372036854775807`).
+        #[inline]
+        #[must_use]
+        pub fn from_job_id(job_id: JobId) -> (out: Self)
+            ensures
+                out@ == job_id@,
+                1 <= out@ && out@ <= 9_223_372_036_854_775_807,
+        {
+            let raw = job_id.as_u64();
+            proof {
+                assert((raw & 0x7fff_ffff_ffff_ffffu64) == raw) by (bit_vector)
+                    requires
+                        1u64 <= raw && raw <= 9_223_372_036_854_775_807u64;
+            }
+            Self::from_masked_u64(raw)
         }
     }
 
