@@ -11,7 +11,7 @@ commit, PR handoff, or periodic drift audit.
 | **Inner edit loop** (rapid iteration on one type or function) | Narrowest targeted check: `cargo xtask check`, targeted `cargo nextest run` (or `cargo test --doc` for doctests), or single-function RTI (`--function <REL_FILE_PATH> <MOD_PATH::FN_NAME>`). | `cargo xtask ci`, full `coverage`, `rti-all`, `dst-cov`. |
 | **`provisional` / `[WIP]` checkpoint** (exploratory or in-progress commit on an unshared task branch) | Fast dev loop only: `cargo xtask fmt-check`, `cargo xtask check`, `cargo xtask lint`, targeted `cargo xtask test`, `cargo xtask docs` (if Markdown changed). | `coverage`, `rti --mutate`, `rti-all`, `dst-cov`. |
 | **`publishable` commit** (every retained atomic commit ready for publication) | 1. Fast dev loop: `cargo xtask fmt-check`, `cargo xtask lint` (including exhaustive enum matching in `symbiote-sim`), `cargo xtask verify` (port parity, composition-root isolation, and `@DST` tag linkage), `cargo xtask docs` (if Markdown changed). 2. Formal checks: `cargo xtask verus` (if domain types or proofs changed) and sparing Lean check (if Lean changed). 3. Diff-scoped RTI: `cargo xtask rti` (or `"$RTI_BIN" --coverage --mutate`) on added/changed production functions (0 survivors). | Full-workspace `rti-all`, `dst-cov`, `dst-mutants` (unless explicitly requested). |
-| **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci` (including bounded `symbiote-sim` tracks under `.config/nextest.toml` seed windows), `cargo xtask coverage --floor` (enforcing the ratcheted workspace and standalone `xtask` 4-axis floors; switch to strict `cargo xtask coverage` 100.00% once `T-TEST-COVERAGE-100-BURNDOWN` closes), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` commits, valid `Task:` trailers, and reconciled `plan.yaml`. After pushing to `main`, confirm the hosted Linux GitHub Actions CI run for the pushed SHA is green before starting the next wave. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
+| **Pre-push / PR / milestone `HEAD` gate** (branch ready to push or integrate into `main`) | Full `HEAD` bar: `cargo xtask ci` (including bounded `symbiote-sim` tracks under `.config/nextest.toml` seed windows), `cargo xtask coverage --floor` (enforcing the ratcheted workspace and standalone `xtask` 4-axis floors; switch to strict `cargo xtask coverage` 100.00% once `T-TEST-COVERAGE-100-BURNDOWN` closes), `cargo xtask doc-build`, `cargo xtask deny`, `cargo xtask verus`, sparing Lean (where adopted), zero `[WIP]` commits, valid `Task:` trailers, and reconciled `plan.yaml`. Push verified branches to `dkubb/${verb}/${slug}` and watch hosted Linux CI without blocking downstream fan-out; fast-forward `main` once CI is green. | Heavy fuzzing or full-workspace mutation sweeps inside `cargo xtask ci`. |
 | **Periodic / explicit deep audit** (drift check, DST plateau check, release hardening, or requested audit) | `cargo xtask rti-all`, `cargo xtask dst-cov` (isolated target dir running `sim_scenarios` via `cargo llvm-cov nextest` to measure DST coverage plateaus), `cargo xtask dst-mutants` (diff-scoped `cargo mutants` against `sim_scenarios` in isolated `target/dst-mutants`), `cargo xtask primitive-audit`; planned opt-in subcommand: deep `dst` sweep (`T-DST-GEN-AND-ORACLE-HARDENING`). | Never run on every edit or wire into ordinary `cargo xtask ci`. |
 
 Rules:
@@ -42,12 +42,22 @@ Rules:
   `git_head_revision` OIDs, host platform, and exact executed results for `ci`,
   4-axis `coverage`, `verus`, and diff-scoped `rti` with 0 survivors, or an
   explicit ratified exception) or explicitly split into a named follow-up task.
-- **Authoritative Linux CI feedback**: Linux CI (`.github/workflows/ci.yml`) is
-  the authoritative cross-platform verification gate covering Linux-only
-  process-containment paths (`target_os = "linux"`). Push in bounded batches,
-  verify the hosted CI run for the pushed SHA completes green (recording the
-  passing `ci_run` ID in wave closure notes where applicable), and never start
-  a new implementation wave while `origin/main` is red.
+- **Pipelined Linux CI staging branches**: Linux CI (`.github/workflows/ci.yml`)
+  is the authoritative cross-platform verification gate covering Linux-only
+  process-containment paths (`target_os = "linux"`), but remote CI latency must
+  not stall parallel fan-out. Push ready batches to named staging branches
+  (`dkubb/${verb}/${slug}`) and run CI on those branches (via PR or
+  `gh workflow run ci.yml --ref <branch>`), continue running downstream parallel
+  worktrees ahead while CI executes, and fast-forward `main` only once a branch
+  turns green (recording the passing `ci_run` ID in closure notes where
+  applicable). If CI fails on a staging branch, reproduce the failure, fold the
+  fix into the commit that introduced the defect, rebase downstream branches,
+  and re-push until green before fast-forwarding `main`.
+- **Canonical branch naming (`dkubb/${verb}/${slug}`)**: name every task,
+  worktree, and CI staging branch `dkubb/${verb}/${slug}`, where `${verb}` is
+  drawn from the closed nine-verb set (`remove`, `fix`, `move`, `rename`,
+  `refactor`, `change`, `add`, `upgrade`, `downgrade`) and describes the main
+  point of the branch matching `${slug}`.
 - Never silently weaken a gate, skip a required tier check, or add
   `#[coverage(off)]` to force a green run.
 - If a required tool is unavailable in the environment, stop and report the
