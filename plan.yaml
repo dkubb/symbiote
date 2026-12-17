@@ -55,17 +55,23 @@ tasks:
 - id: T-APP-CLI-ENV-PASSTHROUGH-OPTIN
   title: Expose explicit provider-scoped env and secret passthrough opt-in on sym run-plan and sym run
   description: 'Maturity: publishable. Completes operator-facing child environment passthrough in apps/symbiote: crates/symbiote-adapter-cli already supports typed per-provider secret forwarding (ChildEnvPolicy / try_with_secret_var) and extra operational variables, but apps/symbiote/src/session.rs::build_cli_provider_config hardcodes default policies with no CLI opt-in. Fix: add explicit opt-in CLI flags (accepting environment variable NAMES only, never inline secret values, validated via verin domain types) to forward declared secret variable names strictly to the active provider ChildEnvPolicy and optional extra operational variable names; enforce zero secret-value leakage across CLI errors, Debug/Display, JSON/NDJSON outputs, and persisted plan_bindings.json; add lockstep @APP Gherkin scenarios and secret-canary regression tests. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-BUG-CHILD-ENV-PASS70
+  evidence: 4f9310b2b
+  git_base_revision: ecb6f1dc5eb05d8a751ec32b49909c72d3b669f4
+  git_head_revision: 4f9310b2bf3521811d403c42c8fd78bb0cafc438
 - id: T-APP-CLI-HELP-CLEANUP-AND-JSON-ERRORS
   title: Remove internal symbols from CLI help, emit structured JSON errors under --json, and complete CLI and provider-contract fixtures
   description: 'Maturity: publishable. Hardens user-facing CLI and contract surfaces: (1) reword sym run-plan --help in user terms to remove leaked internal Rust symbol names (Coordinator::recover_with_context_sink, TickKind::Blocked, PatternCatalog, PatternRef) and add an @APP scenario verifying --help output contains no Rust path leakage; (2) when --json is passed, emit structured JSON errors (format_version: 1, error: { kind, message }) while preserving closed exit codes; (3) check in v1 golden JSON fixtures for demo, dst, run, run-plan, and reconcile under apps/symbiote/tests/fixtures/; (4) add spec/features/provider-contract.feature and black-box integration contract tests for crates/symbiote-provider-contract. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-APP-CLI-ENV-PASSTHROUGH-OPTIN
+  evidence: 4913e243266ed8f2a78d85c1313624d5233a77cc
+  git_base_revision: ecb6f1dc5eb05d8a751ec32b49909c72d3b669f4
+  git_head_revision: 4913e243266ed8f2a78d85c1313624d5233a77cc
 - id: T-BUG-LINUX-CI-PROCESS-GROUP-ID-AND-DRAIN-TIMING
   title: Bound POSIX PID/PGID domain and replace yield-only drain spin to restore green Linux CI
   description: 'Fix two Linux CI failures on main (run 49706469104): (1) introduce a Verus-verified bounded PosixPid domain (1..=i32::MAX, NonZeroU32) in symbiote-adapter-cli so out-of-range PIDs/PGIDs cannot wrap to signed pid_t values under Linux procps kill, parse Child::id() and schema-dir PIDs at the boundary, extract pure kill output classifiers, and update runner unit tests to avoid OS-dependent u32::MAX kill probes; (2) replace the 1,000-iteration yield_now spin loop in apps/symbiote/tests/unit/plan_runner.rs::drain_spawned_handle with a bounded deadline wait; (3) update skills/symbiote-sdlc/references/gates.md to require checking remote Linux CI status and recording platform/CI run in completion evidence before starting the next wave.'
@@ -151,8 +157,11 @@ tasks:
 - id: T-DST-DIFF-MUTANTS
   title: Add opt-in cargo xtask dst-mutants diff-scoped oracle mutation audit
   description: 'Maturity: publishable. Tier: periodic / explicit deep audit only (NEVER in cargo xtask ci). Add an opt-in cargo xtask dst-mutants subcommand running cargo mutants --in-diff (with optional --base <REV> or explicit path filter) strictly against crates/symbiote-sim test targets (--package symbiote-sim --test sim_scenarios) in an isolated target directory with bounded per-mutant timeout, exposing product code that the DST executes without verifying (historically weak in coordinator, plan_runner, and artifact_store). Acceptance: cargo xtask dst-mutants runs cleanly against a sample diff without mutating the main build cache, remains excluded from cargo xtask ci, and cargo xtask ci + cargo xtask verify pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  evidence: 1fe7a2686
+  git_base_revision: ecb6f1dc5eb05d8a751ec32b49909c72d3b669f4
+  git_head_revision: 734c52ff3db3b662cd9c8ed561517b6b63de0051
 - id: T-EVENT-LOG
   title: Implement symbiote-event-log causal EventLog with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-event-log + spec/features/event-log.feature. Model ProducerId, LocalSeq, EventId, CausalRecord trait, Proposal, sealed Accepted<E>, Refusal, and EventLog enforcing fresh IDs, causal closure, same-producer causal monotonicity, permanent rejected-ID consumption, and view-independent causal_depth using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
@@ -370,10 +379,13 @@ tasks:
 - id: T-REFACTOR-FEATURE-GATE-SIM-IN-APP
   title: Feature-gate sym demo and sym dst simulator integration in apps/symbiote
   description: 'Maturity: publishable. Decouples the production CLI binary from the 17K-line deterministic simulator harness: place symbiote-sim dependency and the demo/dst subcommands behind a Cargo feature flag (sim, default-enabled to preserve existing CLI workflows unless disabled with --no-default-features) in apps/symbiote/Cargo.toml, verify both default and --no-default-features builds/tests/clippy pass cleanly, and tighten composition-root allowlist scoping for simulator harnesses when sim is disabled. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-APP-CLI-HELP-CLEANUP-AND-JSON-ERRORS
+  evidence: 6cf40f4b5
+  git_base_revision: ecb6f1dc5eb05d8a751ec32b49909c72d3b669f4
+  git_head_revision: 6cf40f4b55f1a2880ec494715cd3aaf23c52d478
 - id: T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING
   title: Decouple Gherkin behavioral scenarios from Rust symbol paths and test-double names
   description: 'Maturity: publishable. Spec-independence finding: across spec/features/*.feature (210 scenarios, 1,023 step lines), 378 step lines (37%) cite Rust Type::path or snake_case internal function names (e.g., apply_with_persist, ExecutionState::replay_with_max_events, run_cli, pending_report, worker_mut) and 47 name test doubles (FakeProcessRunner, InMemoryEventLogStore, DeterministicEnv, etc.), coupling behavioral specs to current Rust symbol names rather than observable boundary contracts. Fix: pilot on spec/features/event-log.feature by rewriting steps as observable obligations while keeping Rust bindings in test doc comments alongside @TAG; add an xtask verify ratchet rejecting :: and test-double prefixes (Fake, InMemory, Scripted, Deterministic) in .feature step lines with a shrinking allowlist of the remaining 11 feature files; burn down the allowlist across all 12 feature files without weakening any bound test. Pass cargo xtask ci, cargo xtask docs, and cargo xtask verify.'
@@ -1675,8 +1687,11 @@ tasks:
 - id: T-VERIFY-SIM-EXHAUSTIVE-MATCH
   title: Enforce exhaustive enum matching in symbiote-sim via clippy::wildcard_enum_match_arm
   description: 'Maturity: publishable. Tier: fast dev loop (cargo xtask lint / cargo xtask ci). Enable #![deny(clippy::wildcard_enum_match_arm)] in crates/symbiote-sim (generators, oracles, scenario runners, fault injectors, and test tracks) so adding any variant to a product #[verin::closed_set] or product enum breaks symbiote-sim compilation until both generator coverage and oracle expectations are updated. Permit explicit Rust 2024 #[expect(clippy::wildcard_enum_match_arm, reason = "...")] strictly for genuinely non-exhaustive external enums (such as std::io::ErrorKind). Acceptance: crates/symbiote-sim compiles cleanly under #![deny(clippy::wildcard_enum_match_arm)] with explicit match arms for all product closed sets, and cargo xtask ci + cargo xtask verify pass.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  evidence: 13dd35298
+  git_base_revision: ecb6f1dc5eb05d8a751ec32b49909c72d3b669f4
+  git_head_revision: 734c52ff3db3b662cd9c8ed561517b6b63de0051
 - id: T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV
   title: Harden xtask verify with syn Verus-escape scanning, Tier 0/Python checks, branch coverage, and CI workflow
   description: 'Opus Audit High #4, Medium #7 + Low verification hygiene: (1) parse Rust AST with syn in xtask verify to catch path-qualified vstd::prelude::admit()/verus_builtin::assume(), uninterp, fndecl, verus_verify, axiom fn, #[verifier::external], #![coverage(off)], and scan xtask/ itself; (2) enable true 4-axis branch coverage (--branch via pinned nightly toolchain or explicit mode) in xtask coverage so branch misses actually fail the gate; (3) harden Tier 0 isolation check against [dependencies.symbiote-*], renamed packages, and CamelCase harness vocabulary, harden no-Python check for python shebangs, enable clippy::allow_attributes_without_reason, and add SHA-pinned .github/workflows/ci.yml.'
@@ -2030,10 +2045,13 @@ tasks:
 - id: T-VERIFY-SIM-ORACLE-INDEPENDENCE
   title: Eliminate circular production reuse and projection blind spots in symbiote-sim oracles
   description: 'Maturity: publishable. Oracle-independence audit findings in crates/symbiote-sim/src/oracle.rs: (1) check_ranked_prefix (lines 546-556) delegates directly to production symbiote_scheduler::verify_ranked_prefix (sharing cmp_ranked_jobs), so a shared comparator bug changes producer and oracle together; (2) ExecutionViewFingerprint::from_view (lines 169-212) reconstructs retry_evidence_events from view.event_log().accepted() (lines 183-187) instead of verifying ExecutionView''s materialized retry-evidence lookup (crates/symbiote-kernel/src/state.rs:2815-2831), and omits arrival-order-invariant accessors (run_salt, highest revision, session-wide late-notification count); (3) check_store_parity (lines 521-537) compares accepted and rejected EventIds but ignores persisted report metadata and sequenced worker cursors, letting a store that drops metadata/cursors pass parity. Fix: implement an independent reference ranking oracle over explicit (rank, causal_depth, job_id) tuples, assert exact equality between fact-derived retry evidence and ExecutionView''s materialized lookup plus remaining invariant accessors, extend check_store_parity to check persisted metadata and cursors, and add negative-control unit tests proving deliberately injected ranking, projection, and cursor/metadata defects fail the oracles. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-DST-GEN-AND-ORACLE-HARDENING
+  evidence: 0b46157f6
+  git_base_revision: ecb6f1dc5eb05d8a751ec32b49909c72d3b669f4
+  git_head_revision: 734c52ff3db3b662cd9c8ed561517b6b63de0051
 - id: T-VERUS-PROD-PROOF-LINKAGE
   title: Link Verus proofs directly to production Context, EventLog, PetriNet, and Scheduler implementations
   description: 'Maturity: publishable. Prevention-map Cluster 2 + Opus Audit Medium #11 + DST Ledger BUG-003, BUG-025, BUG-026, PROOF-CANDIDATE-002..009, PROOF-CANDIDATE-014..018: close proof-to-production gaps and replace unreachable defensive code with proofs/types: (1) BUG-025: prove shipped generic Context::join/extend/common_prefix_len directly in symbiote-context inside verin::verus! and delete unlinked u64-only copies, AND prove the kernel''s actual lineage-deduplication join (join_dependency_contexts_with_contributions in symbiote-kernel/src/state.rs, or lift it into symbiote-context as the proved join) so proved and shipped join semantics cannot diverge; (2) PROOF-CANDIDATE-017: link symbiote-event-log vector-clock admission and merge_causal_clock directly into verin::verus!; (3) BUG-003 + BUG-026 + PROOF-CANDIDATE-002 + PROOF-CANDIDATE-018: formalize guard disjointness on sibling branches in symbiote-petri (closed-set GuardTag equality contract or trait disjointness obligation), add a real Verus ConflictsResolved invariant plus a sibling-isolation lemma for WorkflowNet::splice_isolated (and make non-isolated WorkflowNet::splice crate-private if unused externally), and enforce transition output-place cap via bounded type or Verus splice postcondition; (4) PROOF-CANDIDATE-014/015/016: use Verus-verified TieBreakKey in symbiote-scheduler production ordering, prove waiting implies drained scopes, prove greedy port assignment completeness, and make workflow revision lookup total by keying continuations with a revision-existence witness (eliminating silent Option fallback); (5) PROOF-CANDIDATE-003..009: prove derived bounds (status job count <= event count, context-log entries <= events + 1, CLI prompt <= command stdin, selected-batch and compiled-step/rollup caps) and delete unreachable bucket-C error arms where proven. Codex Pass 32 polish: (6) reconnect Verus-verified classify_disposition to production plan_submissions in symbiote-scheduler and add multi-unmatched-token Stuck assertion; (7) align CompiledBudget upper-bound spec in spec/features/plan.feature and error diagnostic; (8) add isolated RTI unit+property test paths for CliProviderKind::schema_profile, ResponseSchemaProfile::json_schema, CompiledStepSummary accessors, BoundTask::try_from_plan_task, ColoredToken::json_schema, full 1001..=1256 capability proptest coverage, comma-bearing schema_id proptests, and bounded poll loops in concurrent parity tests.'
