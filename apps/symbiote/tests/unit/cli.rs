@@ -1,6 +1,9 @@
 use core::str::FromStr;
 
-use symbiote_adapter_cli::{CliExecutionMode, CliProviderKind};
+use symbiote_adapter_cli::{
+    ChildEnvPolicyError, CliExecutionMode, CliProviderKind, EnvVarName, MAX_OPERATIONAL_ENV_VARS,
+    MAX_SECRET_ENV_VARS, OperationalEnvVarName, SecretEnvVarName,
+};
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_plan::PlanFilter;
 use symbiote_scheduler::Capacity;
@@ -8,13 +11,13 @@ use symbiote_sim::SimSeed;
 use verin::ClosedSet;
 
 use super::{
-    AppCommand, CatalogMode, CliCommand, CliParseError, CliProviderChoice, DEFAULT_DST_SEEDS,
-    DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY, DEFAULT_PLAN_MAX_TICKS,
-    DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions, DstOptions, ExecutionMode,
-    GoalText, MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks, OutputFormat, PlanCapacity,
-    PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileOptions,
-    ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions, SeedCount, StateDirPath,
-    StatusOptions, parse_cli_args, parse_cli_args_os, usage_text,
+    AppCommand, CatalogMode, CliCommand, CliEnvPassthrough, CliParseError, CliProviderChoice,
+    DEFAULT_DST_SEEDS, DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY,
+    DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions,
+    DstOptions, ExecutionMode, GoalText, MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks,
+    OutputFormat, PlanCapacity, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice,
+    ReconcileEvidence, ReconcileOptions, ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions,
+    SeedCount, StateDirPath, StatusOptions, parse_cli_args, parse_cli_args_os, usage_text,
 };
 
 mod output_format_and_demo_mode {
@@ -1389,5 +1392,78 @@ mod parse_cli_args {
             super::super::map_clap_error(&clap::Error::new(ErrorKind::DisplayVersion), &argv_ver),
             Err(CliParseError::MissingFlagValue("--seed"))
         );
+    }
+}
+
+mod cli_env_passthrough {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_bounds_and_materializes_provider_scoped_policies() {
+        let checked = (|| -> Option<()> {
+            let empty = CliEnvPassthrough::empty();
+            assert_eq!(empty, CliEnvPassthrough::default());
+            assert!(empty.is_empty());
+            assert_eq!(empty.operational_vars(), &[]);
+            assert_eq!(empty.secret_vars(), &[]);
+            assert_eq!(
+                empty.for_provider(CliProviderKind::Agy),
+                CliProviderKind::Agy.default_env_policy()
+            );
+            assert_eq!(
+                empty.for_provider(CliProviderKind::Codex),
+                CliProviderKind::Codex.default_env_policy()
+            );
+
+            let op_z = OperationalEnvVarName::try_new("Z_APP_FLAG").ok()?;
+            let op_a = OperationalEnvVarName::try_new("A_APP_FLAG").ok()?;
+            let sec_b = SecretEnvVarName::try_new("B_API_KEY").ok()?;
+            let sec_a = SecretEnvVarName::try_new("A_API_KEY").ok()?;
+
+            let only_op = CliEnvPassthrough::try_new(vec![op_z.clone()], Vec::new()).ok()?;
+            assert!(!only_op.is_empty());
+
+            let only_sec = CliEnvPassthrough::try_new(Vec::new(), vec![sec_a.clone()]).ok()?;
+            assert!(!only_sec.is_empty());
+
+            let passthrough = CliEnvPassthrough::try_new(
+                vec![op_z.clone(), op_a.clone(), op_z.clone()],
+                vec![sec_b.clone(), sec_a.clone(), sec_b.clone()],
+            )
+            .ok()?;
+            assert!(!passthrough.is_empty());
+            assert_eq!(passthrough.operational_vars(), &[op_a.clone(), op_z.clone()]);
+            assert_eq!(passthrough.secret_vars(), &[sec_a.clone(), sec_b.clone()]);
+
+            let agy_policy = passthrough.for_provider(CliProviderKind::Agy);
+            let codex_policy = passthrough.for_provider(CliProviderKind::Codex);
+            let codex_home = EnvVarName::try_new("CODEX_HOME").ok()?;
+            assert!(!agy_policy.allows_env_var(&codex_home));
+            assert!(codex_policy.allows_env_var(&codex_home));
+            assert!(agy_policy.allows_env_var(op_a.as_env_var_name()));
+            assert!(agy_policy.allows_env_var(sec_a.as_env_var_name()));
+            assert!(codex_policy.allows_env_var(op_z.as_env_var_name()));
+            assert!(codex_policy.allows_env_var(sec_b.as_env_var_name()));
+
+            let too_many_ops: Vec<OperationalEnvVarName> = (0..=MAX_OPERATIONAL_ENV_VARS)
+                .filter_map(|i| OperationalEnvVarName::try_new(format!("APP_OPT_{i}")).ok())
+                .collect();
+            assert_eq!(
+                CliEnvPassthrough::try_new(too_many_ops, Vec::new()),
+                Err(ChildEnvPolicyError::TooManyOperationalVars {
+                    actual: MAX_OPERATIONAL_ENV_VARS + 1,
+                })
+            );
+
+            let too_many_secs: Vec<SecretEnvVarName> = (0..=MAX_SECRET_ENV_VARS)
+                .filter_map(|i| SecretEnvVarName::try_new(format!("APP_KEY_{i}")).ok())
+                .collect();
+            assert_eq!(
+                CliEnvPassthrough::try_new(Vec::new(), too_many_secs),
+                Err(ChildEnvPolicyError::TooManySecretVars { actual: MAX_SECRET_ENV_VARS + 1 })
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

@@ -12,7 +12,10 @@ use std::ffi::{OsStr, OsString};
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, Parser, Subcommand};
-use symbiote_adapter_cli::{CliExecutionMode, CliProviderKind};
+use symbiote_adapter_cli::{
+    ChildEnvPolicy, ChildEnvPolicyError, CliExecutionMode, CliProviderKind, OperationalEnvProfile,
+    OperationalEnvVarName, SecretEnvVarName,
+};
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_kernel::JobId;
 use symbiote_plan::PlanFilter;
@@ -417,6 +420,90 @@ impl Default for DstOptions {
             seeds: SeedCount::const_new::<DEFAULT_DST_SEEDS>(),
             format: OutputFormat::Text,
         }
+    }
+}
+
+/// Validated, canonicalized provider-scoped child environment passthrough opt-in.
+///
+/// Stores only validated POSIX environment variable **names** (never values):
+/// - non-secret operational variable names (`--pass-env`, up to
+///   [`symbiote_adapter_cli::MAX_OPERATIONAL_ENV_VARS`])
+/// - explicit opt-in secret variable names (`--pass-secret-env`, up to
+///   [`symbiote_adapter_cli::MAX_SECRET_ENV_VARS`])
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliEnvPassthrough {
+    policy: ChildEnvPolicy,
+}
+
+impl CliEnvPassthrough {
+    /// Construct an empty [`CliEnvPassthrough`] forwarding zero extra variables
+    /// and zero secrets.
+    #[inline]
+    #[must_use]
+    pub fn empty() -> Self {
+        Self { policy: ChildEnvPolicy::minimal() }
+    }
+
+    /// Validate, deduplicate, and canonicalize explicit non-secret operational
+    /// and opt-in secret environment variable **names**.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChildEnvPolicyError`] when raw `operational_vars.len()` exceeds
+    /// [`symbiote_adapter_cli::MAX_OPERATIONAL_ENV_VARS`] (`32`) or raw
+    /// `secret_vars.len()` exceeds [`symbiote_adapter_cli::MAX_SECRET_ENV_VARS`] (`16`).
+    pub fn try_new(
+        operational_vars: Vec<OperationalEnvVarName>,
+        secret_vars: Vec<SecretEnvVarName>,
+    ) -> Result<Self, ChildEnvPolicyError> {
+        ChildEnvPolicy::try_new(Vec::new(), operational_vars, secret_vars)
+            .map(|policy| Self { policy })
+    }
+
+    /// Return `true` when neither extra operational variables nor secret
+    /// variables are opted in.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.policy.operational_vars().is_empty() && self.policy.secret_vars().is_empty()
+    }
+
+    /// Borrow the canonical sorted slice of extra non-secret
+    /// [`OperationalEnvVarName`] entries.
+    #[inline]
+    #[must_use]
+    pub fn operational_vars(&self) -> &[OperationalEnvVarName] {
+        self.policy.operational_vars()
+    }
+
+    /// Borrow the canonical sorted slice of explicit opt-in
+    /// [`SecretEnvVarName`] entries.
+    #[inline]
+    #[must_use]
+    pub fn secret_vars(&self) -> &[SecretEnvVarName] {
+        self.policy.secret_vars()
+    }
+
+    /// Materialize the scoped [`ChildEnvPolicy`] for `provider`, combining
+    /// `provider`'s default non-secret operational profiles with this opt-in's
+    /// extra operational and secret variable names.
+    #[must_use]
+    pub fn for_provider(&self, provider: CliProviderKind) -> ChildEnvPolicy {
+        let mut policy = self.policy.clone();
+        match provider {
+            CliProviderKind::Agy => {
+                policy = policy
+                    .with_profile(OperationalEnvProfile::NetworkProxy)
+                    .with_profile(OperationalEnvProfile::CaBundle);
+            }
+            CliProviderKind::Codex => {
+                policy = policy
+                    .with_profile(OperationalEnvProfile::NetworkProxy)
+                    .with_profile(OperationalEnvProfile::CaBundle)
+                    .with_profile(OperationalEnvProfile::CodexConfig);
+            }
+        }
+        policy
     }
 }
 

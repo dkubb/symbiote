@@ -1,10 +1,11 @@
 use proptest::prelude::*;
+use symbiote_adapter_cli::{CliProviderKind, OperationalEnvVarName, SecretEnvVarName};
 use symbiote_scheduler::Capacity;
 use symbiote_sim::SimSeed;
 
 use super::{
-    CliCommand, CliParseError, DEFAULT_PLAN_CAPACITY, DemoMode, MAX_PLAN_CAPACITY, OutputFormat,
-    PlanCapacity, ProviderChoice, parse_cli_args,
+    CliCommand, CliEnvPassthrough, CliParseError, DEFAULT_PLAN_CAPACITY, DemoMode,
+    MAX_PLAN_CAPACITY, OutputFormat, PlanCapacity, ProviderChoice, parse_cli_args,
 };
 
 mod plan_capacity {
@@ -235,6 +236,40 @@ mod parse_cli_args {
                 Ok(CliCommand::RunPlan(opts)) if opts.poll_ms.as_u64() == poll_ms
             );
             prop_assert!(matched);
+        }
+    }
+}
+
+mod cli_env_passthrough {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn preserves_only_declared_vars_and_provider_default_profiles(
+            op_ids in prop::collection::vec(0u8..20, 0..=8),
+            sec_ids in prop::collection::vec(0u8..12, 0..=6),
+            use_codex in any::<bool>(),
+        ) {
+            let ops: Vec<OperationalEnvVarName> = op_ids
+                .iter()
+                .filter_map(|id| OperationalEnvVarName::try_new(format!("APP_CFG_{id}")).ok())
+                .collect();
+            let secs: Vec<SecretEnvVarName> = sec_ids
+                .iter()
+                .filter_map(|id| SecretEnvVarName::try_new(format!("APP_SECRET_{id}")).ok())
+                .collect();
+            let provider = if use_codex { CliProviderKind::Codex } else { CliProviderKind::Agy };
+            if let Ok(passthrough) = CliEnvPassthrough::try_new(ops.clone(), secs.clone()) {
+                let policy = passthrough.for_provider(provider);
+                prop_assert_eq!(policy.allows_any_secret(), !secs.is_empty());
+                for op in &ops {
+                    prop_assert!(policy.allows_env_var(op.as_env_var_name()));
+                }
+                for sec in &secs {
+                    prop_assert!(policy.allows_env_var(sec.as_env_var_name()));
+                }
+                prop_assert_eq!(policy.profiles(), provider.default_env_policy().profiles());
+            }
         }
     }
 }
