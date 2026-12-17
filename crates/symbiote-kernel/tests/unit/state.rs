@@ -4168,6 +4168,68 @@ pub(super) mod execution_state {
             assert_eq!(checked, Some(()));
         }
     }
+
+    mod derive_effective_input {
+        use symbiote_context::{Context, ContextStore};
+
+        use super::*;
+
+        #[test]
+        fn validates_missing_ancestors_and_matches_unchecked_replay_on_swapped_and_partial_stores()
+        {
+            let checked = (|| -> Option<()> {
+                let c1 = ContextId::const_new::<1>();
+                let c2 = ContextId::const_new::<2>();
+
+                // 1. Overlapping diamond with empty seed omitted from partial store:
+                //    checked state and unchecked replay must both reject MissingContext(c1)
+                //    before falling back to provenance.
+                let empty_seed_store = ContextStore::from_entries([
+                    (c1, Context::empty()),
+                    (c2, Context::try_new(vec!["same"]).ok()?),
+                ])
+                .ok()?;
+                let partial_store =
+                    ContextStore::from_entries([(c2, Context::try_new(vec!["same"]).ok()?)])
+                        .ok()?;
+                let checked_state =
+                    apply_with_contexts::build_two_branch_join_state(&empty_seed_store, c1, c2)?;
+                let unchecked_state =
+                    ExecutionState::replay(checked_state.event_log().accepted()).ok()?;
+
+                let checked_missing =
+                    checked_state.derive_effective_input(JobId::const_new::<4>(), &partial_store);
+                let unchecked_missing =
+                    unchecked_state.derive_effective_input(JobId::const_new::<4>(), &partial_store);
+                assert_eq!(checked_missing, Err(KernelError::MissingContext(c1)));
+                assert_eq!(checked_missing, unchecked_missing);
+
+                // 2. Swapped sibling value in replacement store produces identical effective
+                //    input for both checked and unchecked states.
+                let orig_store = ContextStore::from_entries([
+                    (c1, Context::try_new(vec!["r"]).ok()?),
+                    (c2, Context::try_new(vec!["r", "x"]).ok()?),
+                ])
+                .ok()?;
+                let swapped_store = ContextStore::from_entries([
+                    (c1, Context::try_new(vec!["r"]).ok()?),
+                    (c2, Context::try_new(vec!["r", "x", "y"]).ok()?),
+                ])
+                .ok()?;
+                let checked_swapped =
+                    apply_with_contexts::build_two_branch_join_state(&orig_store, c1, c2)?;
+                let unchecked_swapped =
+                    ExecutionState::replay(checked_swapped.event_log().accepted()).ok()?;
+                assert_eq!(
+                    checked_swapped.derive_effective_input(JobId::const_new::<4>(), &swapped_store),
+                    unchecked_swapped
+                        .derive_effective_input(JobId::const_new::<4>(), &swapped_store)
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
 }
 
 pub(super) mod execution_view {
