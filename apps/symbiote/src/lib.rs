@@ -220,7 +220,7 @@ fn execute_command_dyn(
                         CliProviderKind::Agy,
                         opts.model.clone(),
                         opts.worker_mode,
-                        &CliEnvPassthrough::empty(),
+                        &opts.env_passthrough,
                     );
                     let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids);
                     execute_session_with_worker(
@@ -235,7 +235,7 @@ fn execute_command_dyn(
                         CliProviderKind::Codex,
                         opts.model.clone(),
                         opts.worker_mode,
-                        &CliEnvPassthrough::empty(),
+                        &opts.env_passthrough,
                     );
                     let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids);
                     execute_session_with_worker(

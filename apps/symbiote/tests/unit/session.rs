@@ -51,6 +51,7 @@ fn sample_run_options(
         model,
         base_url,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
         max_ticks: MaxTicks::const_new::<64>(),
         format: OutputFormat::Text,
     })

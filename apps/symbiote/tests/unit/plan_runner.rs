@@ -148,6 +148,7 @@ fn base_options(plan_path: PlanPath) -> RunPlanOptions {
         plan_path,
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
         model: None,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
         filter: PlanFilterMode::Runnable,
@@ -5960,6 +5961,8 @@ tasks:
                 base_dir: symbiote_adapter_cli::WorkingDir::try_new("/tmp/base-a".to_owned())
                     .ok()?,
                 capacity: Capacity::const_new::<2>(),
+                pass_env: Vec::new(),
+                pass_secret_env: Vec::new(),
             };
             assert_eq!(base_cfg.scheduler_policy().capacity(), Capacity::const_new::<2>());
             assert_eq!(base_cfg.verify_structural_match(&base_cfg), Ok(()));
@@ -6000,6 +6003,22 @@ tasks:
                 Err(AppError::InvalidConfig { field: "model", .. })
             ));
 
+            let mut diff_pass_env = base_cfg.clone();
+            diff_pass_env.pass_env =
+                vec![symbiote_adapter_cli::OperationalEnvVarName::try_new("RUST_LOG").ok()?];
+            assert!(matches!(
+                base_cfg.verify_structural_match(&diff_pass_env),
+                Err(AppError::InvalidConfig { field: "pass_env", .. })
+            ));
+
+            let mut diff_pass_secret = base_cfg.clone();
+            diff_pass_secret.pass_secret_env =
+                vec![symbiote_adapter_cli::SecretEnvVarName::try_new("OPENAI_API_KEY").ok()?];
+            assert!(matches!(
+                base_cfg.verify_structural_match(&diff_pass_secret),
+                Err(AppError::InvalidConfig { field: "pass_secret_env", .. })
+            ));
+
             let mut diff_base = base_cfg.clone();
             diff_base.base_dir =
                 symbiote_adapter_cli::WorkingDir::try_new("/tmp/base-b".to_owned()).ok()?;
@@ -6007,7 +6026,25 @@ tasks:
                 base_cfg.verify_structural_match(&diff_base),
                 Err(AppError::InvalidConfig { field: "plan_path", .. })
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 
+    #[test]
+    fn legacy_run_config_projection_and_oversized_env_passthrough_decode_fail_closed() {
+        let checked = (|| -> Option<()> {
+            let base_cfg = super::super::SessionRunConfig {
+                worker_mode: CliExecutionMode::ReadOnly,
+                catalog: CatalogMode::None,
+                provider: CliProviderChoice::Agy,
+                model: None,
+                base_dir: symbiote_adapter_cli::WorkingDir::try_new("/tmp/base-a".to_owned())
+                    .ok()?,
+                capacity: Capacity::const_new::<2>(),
+                pass_env: Vec::new(),
+                pass_secret_env: Vec::new(),
+            };
             let legacy_omitted = super::super::PersistedRunConfig::Legacy(
                 super::super::bindings::LegacySessionRunConfig {
                     worker_mode: base_cfg.worker_mode,
@@ -6016,6 +6053,8 @@ tasks:
                     model: None,
                     base_dir: None,
                     capacity: base_cfg.capacity,
+                    pass_env: Vec::new(),
+                    pass_secret_env: Vec::new(),
                 },
             );
             let rel_syn = super::super::bindings::PersistedPlanBinding {
@@ -6040,6 +6079,8 @@ tasks:
                     model: None,
                     base_dir: Some(base_cfg.base_dir.clone()),
                     capacity: base_cfg.capacity,
+                    pass_env: Vec::new(),
+                    pass_secret_env: Vec::new(),
                 },
             );
             assert_eq!(
@@ -6050,6 +6091,61 @@ tasks:
                 ),
                 Ok(base_cfg)
             );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn oversized_persisted_env_passthrough_decode_fails_closed() {
+        let checked = (|| -> Option<()> {
+            let too_many_ops: Vec<String> = (0..=symbiote_adapter_cli::MAX_OPERATIONAL_ENV_VARS)
+                .map(|i| format!("APP_OPT_{i}"))
+                .collect();
+            let ops_payload = serde_json::to_vec(&serde_json::json!({
+                "format_version": 2,
+                "filter": "runnable",
+                "worker_mode": "read-only",
+                "catalog": "none",
+                "provider": "agy",
+                "model": null,
+                "base_dir": "/tmp/base-a",
+                "capacity": 2,
+                "pass_env": too_many_ops,
+                "bindings": []
+            }))
+            .ok()?;
+            assert!(matches!(
+                super::super::decode_plan_bindings_bytes(
+                    &ops_payload,
+                    Path::new("plan_bindings.json")
+                ),
+                Err(AppError::InvalidConfig { field: "pass_env", .. })
+            ));
+
+            let too_many_secs: Vec<String> = (0..=symbiote_adapter_cli::MAX_SECRET_ENV_VARS)
+                .map(|i| format!("APP_KEY_{i}"))
+                .collect();
+            let secs_payload = serde_json::to_vec(&serde_json::json!({
+                "format_version": 2,
+                "filter": "runnable",
+                "worker_mode": "read-only",
+                "catalog": "none",
+                "provider": "agy",
+                "model": null,
+                "base_dir": "/tmp/base-a",
+                "capacity": 2,
+                "pass_secret_env": too_many_secs,
+                "bindings": []
+            }))
+            .ok()?;
+            assert!(matches!(
+                super::super::decode_plan_bindings_bytes(
+                    &secs_payload,
+                    Path::new("plan_bindings.json")
+                ),
+                Err(AppError::InvalidConfig { field: "pass_secret_env", .. })
+            ));
             Some(())
         })();
         assert_eq!(checked, Some(()));

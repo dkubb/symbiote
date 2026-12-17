@@ -520,6 +520,8 @@ pub struct RunOptions {
     pub base_url: Option<EndpointUrl>,
     /// Sandbox execution mode forwarded to local CLI providers (`agy` or `codex`).
     pub worker_mode: CliExecutionMode,
+    /// Explicit provider-scoped operational and secret environment variable name opt-ins.
+    pub env_passthrough: CliEnvPassthrough,
     /// Maximum `Coordinator::tick` budget before halting with a budget error.
     pub max_ticks: MaxTicks,
     /// Output formatting mode (`Text` or `Json`).
@@ -605,6 +607,8 @@ pub struct RunPlanOptions {
     pub provider: CliProviderChoice,
     /// Sandbox execution mode forwarded to local CLI workers (`read-only` by default).
     pub worker_mode: CliExecutionMode,
+    /// Explicit provider-scoped operational and secret environment variable name opt-ins.
+    pub env_passthrough: CliEnvPassthrough,
     /// Optional validated model identifier forwarded to the CLI adapter.
     pub model: Option<ModelName>,
     /// Concurrent `Job` admission capacity selection (`Default` or explicit `1..=64`).
@@ -776,8 +780,8 @@ pub const fn usage_text() -> &'static str {
         "  demo     [--seed <u64>] [--chaos] [--json]\n",
         "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
         "  schema\n",
-        "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--max-ticks <1..=10000>] [--json]\n",
-        "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
+        "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
+        "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
         "  status    <state-dir> [--json]\n",
         "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
     )
@@ -858,6 +862,22 @@ struct ClapRunArgs {
     /// Sandbox execution mode forwarded to local CLI providers (`read-only`, `workspace-write`).
     #[arg(long = "worker-mode", value_parser = parse_worker_mode_value)]
     worker_mode: Option<CliExecutionMode>,
+    /// Forward an extra non-secret environment variable name to the provider process (repeatable; name only).
+    #[arg(
+        long = "pass-env",
+        value_name = "NAME",
+        action = ArgAction::Append,
+        value_parser = parse_operational_env_var_name_value
+    )]
+    pass_env: Vec<OperationalEnvVarName>,
+    /// Forward a declared secret environment variable name strictly to the active provider process (repeatable; name only).
+    #[arg(
+        long = "pass-secret-env",
+        value_name = "NAME",
+        action = ArgAction::Append,
+        value_parser = parse_secret_env_var_name_value
+    )]
+    pass_secret_env: Vec<SecretEnvVarName>,
     /// Maximum `Coordinator::tick` budget before halting (`1..=10000`).
     #[arg(long = "max-ticks", value_parser = parse_max_ticks_clap)]
     max_ticks: Option<MaxTicks>,
@@ -877,6 +897,22 @@ struct ClapRunPlanArgs {
     /// Sandbox execution mode forwarded to local CLI workers (`read-only`, `workspace-write`).
     #[arg(long = "worker-mode", value_parser = parse_worker_mode_value)]
     worker_mode: Option<CliExecutionMode>,
+    /// Forward an extra non-secret environment variable name to the provider process (repeatable; name only).
+    #[arg(
+        long = "pass-env",
+        value_name = "NAME",
+        action = ArgAction::Append,
+        value_parser = parse_operational_env_var_name_value
+    )]
+    pass_env: Vec<OperationalEnvVarName>,
+    /// Forward a declared secret environment variable name strictly to the active provider process (repeatable; name only).
+    #[arg(
+        long = "pass-secret-env",
+        value_name = "NAME",
+        action = ArgAction::Append,
+        value_parser = parse_secret_env_var_name_value
+    )]
+    pass_secret_env: Vec<SecretEnvVarName>,
     /// Optional model identifier forwarded to the CLI adapter.
     #[arg(long, value_parser = parse_model_name_value)]
     model: Option<ModelName>,
@@ -960,6 +996,20 @@ fn parse_cli_provider_choice_value(raw: &str) -> Result<CliProviderChoice, Strin
 fn parse_worker_mode_value(raw: &str) -> Result<CliExecutionMode, String> {
     CliExecutionMode::parse(raw)
         .map_err(|_| "expected one of: read-only, workspace-write".to_owned())
+}
+
+fn parse_operational_env_var_name_value(raw: &str) -> Result<OperationalEnvVarName, String> {
+    if raw.contains('=') {
+        return Err("environment variable name only; do not pass inline NAME=VALUE".to_owned());
+    }
+    OperationalEnvVarName::try_new(raw).map_err(|err| err.to_string())
+}
+
+fn parse_secret_env_var_name_value(raw: &str) -> Result<SecretEnvVarName, String> {
+    if raw.contains('=') {
+        return Err("environment variable name only; do not pass inline NAME=VALUE".to_owned());
+    }
+    SecretEnvVarName::try_new(raw).map_err(|err| err.to_string())
 }
 
 fn parse_goal_text_value(raw: &str) -> Result<GoalText, String> {
@@ -1051,6 +1101,8 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--model" => "--model",
         "--base-url" => "--base-url",
         "--worker-mode" => "--worker-mode",
+        "--pass-env" => "--pass-env",
+        "--pass-secret-env" => "--pass-secret-env",
         "--max-ticks" => "--max-ticks",
         "--capacity" => "--capacity",
         "--filter" => "--filter",
@@ -1095,6 +1147,8 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--model" => Some("--model"),
         "--base-url" => Some("--base-url"),
         "--worker-mode" => Some("--worker-mode"),
+        "--pass-env" => Some("--pass-env"),
+        "--pass-secret-env" => Some("--pass-secret-env"),
         "--max-ticks" => Some("--max-ticks"),
         "--capacity" => Some("--capacity"),
         "--filter" => Some("--filter"),
@@ -1139,6 +1193,28 @@ fn value_flag_missing_before_flag_token(argv: &[String]) -> Option<&'static str>
         }
     }
     None
+}
+
+fn is_redacted_value_flag(flag: &str) -> bool {
+    matches!(flag, "--pass-env" | "--pass-secret-env")
+}
+
+fn build_env_passthrough(
+    pass_env: Vec<OperationalEnvVarName>,
+    pass_secret_env: Vec<SecretEnvVarName>,
+) -> Result<CliEnvPassthrough, CliParseError> {
+    CliEnvPassthrough::try_new(pass_env, pass_secret_env).map_err(|err| {
+        let flag = if matches!(err, ChildEnvPolicyError::TooManySecretVars { .. }) {
+            "--pass-secret-env"
+        } else {
+            "--pass-env"
+        };
+        CliParseError::InvalidFlagValue {
+            flag,
+            value: "<redacted>".to_owned(),
+            detail: err.to_string(),
+        }
+    })
 }
 
 fn map_clap_error(err: &clap::Error, argv: &[String]) -> Result<CliCommand, CliParseError> {
@@ -1193,18 +1269,34 @@ fn map_clap_error(err: &clap::Error, argv: &[String]) -> Result<CliCommand, CliP
             match value {
                 None => Err(CliParseError::MissingFlagValue(flag)),
                 Some(val) if val.is_empty() => Err(CliParseError::MissingFlagValue(flag)),
-                Some(val) => Err(CliParseError::InvalidFlagValue {
-                    flag,
-                    value: val,
-                    detail: err.to_string(),
-                }),
+                Some(val) => {
+                    let (safe_value, detail) = if is_redacted_value_flag(flag) {
+                        ("<redacted>".to_owned(), "invalid environment variable name".to_owned())
+                    } else {
+                        (val, err.to_string())
+                    };
+                    Err(CliParseError::InvalidFlagValue { flag, value: safe_value, detail })
+                }
             }
         }
         ErrorKind::ValueValidation => {
             let raw_arg = err.get(ContextKind::InvalidArg).map_or_default(ToString::to_string);
             let flag = canonical_flag_name(&raw_arg);
-            let value = err.get(ContextKind::InvalidValue).map_or_default(ToString::to_string);
-            let detail = err.source().map_or_else(|| err.to_string(), ToString::to_string);
+            let value = if is_redacted_value_flag(flag) {
+                "<redacted>".to_owned()
+            } else {
+                err.get(ContextKind::InvalidValue).map_or_default(ToString::to_string)
+            };
+            let detail = err.source().map_or_else(
+                || {
+                    if is_redacted_value_flag(flag) {
+                        "invalid environment variable name".to_owned()
+                    } else {
+                        err.to_string()
+                    }
+                },
+                ToString::to_string,
+            );
             Err(CliParseError::InvalidFlagValue { flag, value, detail })
         }
         ErrorKind::MissingRequiredArgument => {
@@ -1291,12 +1383,26 @@ fn parse_cli_args_os_vec(raw_args: Vec<OsString>) -> Result<CliCommand, CliParse
                     provider: args.provider,
                 });
             }
+            if !args.pass_env.is_empty() && args.provider == ProviderChoice::OpenResponses {
+                return Err(CliParseError::UnsupportedFlagForProvider {
+                    flag: "--pass-env",
+                    provider: args.provider,
+                });
+            }
+            if !args.pass_secret_env.is_empty() && args.provider == ProviderChoice::OpenResponses {
+                return Err(CliParseError::UnsupportedFlagForProvider {
+                    flag: "--pass-secret-env",
+                    provider: args.provider,
+                });
+            }
+            let env_passthrough = build_env_passthrough(args.pass_env, args.pass_secret_env)?;
             Ok(CliCommand::Run(RunOptions {
                 provider: args.provider,
                 goal: args.goal,
                 model: args.model,
                 base_url: args.base_url,
                 worker_mode: args.worker_mode.unwrap_or(CliExecutionMode::ReadOnly),
+                env_passthrough,
                 max_ticks: args.max_ticks.unwrap_or(MaxTicks::const_new::<DEFAULT_MAX_TICKS>()),
                 format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
             }))
@@ -1330,10 +1436,12 @@ fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliPa
     if resume == ResumeMode::Resume && args.state_dir.is_none() {
         return Err(CliParseError::MissingRequiredFlag("--state-dir"));
     }
+    let env_passthrough = build_env_passthrough(args.pass_env, args.pass_secret_env)?;
     Ok(RunPlanOptions {
         plan_path: args.plan_path,
         provider: args.provider.unwrap_or(CliProviderChoice::Agy),
         worker_mode,
+        env_passthrough,
         model: args.model,
         capacity: args.capacity.map_or(PlanCapacity::Default, PlanCapacity::Explicit),
         filter: args.filter.unwrap_or(PlanFilterMode::Runnable),

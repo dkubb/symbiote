@@ -1112,6 +1112,7 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
             filter: PlanFilterMode::Runnable,
@@ -1261,6 +1262,7 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
             filter: PlanFilterMode::Runnable,
@@ -1371,6 +1373,7 @@ tasks:
                 plan_path,
                 provider: CliProviderChoice::Agy,
                 worker_mode: CliExecutionMode::ReadOnly,
+                env_passthrough: symbiote::CliEnvPassthrough::empty(),
                 model: None,
                 capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
                 filter: PlanFilterMode::Runnable,
@@ -1534,6 +1537,7 @@ fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<
         plan_path,
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         model: None,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
         filter: PlanFilterMode::Runnable,
@@ -1648,6 +1652,7 @@ fn make_workspace_write_plan_opts(plan_path: PlanPath, state_dir: StateDirPath) 
         plan_path,
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::WorkspaceWrite,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         model: None,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
         filter: PlanFilterMode::Runnable,
@@ -1725,6 +1730,7 @@ tasks:
         let mismatched = RunPlanOptions {
             resume: ResumeMode::Resume,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             max_ticks: MaxTicks::const_new::<32>(),
             ..part1_opts.clone()
         };
@@ -1824,6 +1830,7 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
             filter: PlanFilterMode::Runnable,
@@ -1945,6 +1952,7 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
             filter: PlanFilterMode::Runnable,
@@ -2153,6 +2161,7 @@ fn app_17_run_plan_starter_catalog_executes_pattern_ref_splices_and_persists_cat
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
             filter: PlanFilterMode::Runnable,
@@ -2191,6 +2200,7 @@ fn app_17_run_plan_starter_catalog_executes_pattern_ref_splices_and_persists_cat
         // 2. Programmatic CatalogMode::Starter + WorkspaceWrite fails closed.
         let bad_combo = RunPlanOptions {
             worker_mode: CliExecutionMode::WorkspaceWrite,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             ..starter_opts.clone()
         };
         assert!(matches!(
@@ -2353,6 +2363,7 @@ tasks:
         plan_path,
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         model: None,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<4>()),
         filter: PlanFilterMode::Runnable,
@@ -2431,6 +2442,7 @@ fn assert_single_task_completes_during_drain() -> Option<()> {
         plan_path,
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         model: None,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
         filter: PlanFilterMode::Runnable,
@@ -2471,6 +2483,7 @@ fn assert_hung_worker_never_returns_resumable_rc3() -> Option<()> {
         plan_path: plan_path.clone(),
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         model: None,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
         filter: PlanFilterMode::Runnable,
@@ -2589,6 +2602,7 @@ tasks:
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<3>()),
             filter: PlanFilterMode::Runnable,
@@ -2677,6 +2691,7 @@ tasks:
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
             filter: PlanFilterMode::Runnable,
@@ -2757,6 +2772,7 @@ fn app_22_plan_options(
         plan_path,
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         model: None,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
         filter: PlanFilterMode::Runnable,
@@ -3151,6 +3167,7 @@ fn run_plan_forwards_scoped_child_env_policies_through_sync_and_pinned_spawners(
                 plan_path: plan_path.clone(),
                 provider,
                 worker_mode: CliExecutionMode::ReadOnly,
+                env_passthrough: symbiote::CliEnvPassthrough::empty(),
                 model: None,
                 capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
                 filter: PlanFilterMode::Runnable,
@@ -3356,6 +3373,7 @@ fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_fu
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
             filter: PlanFilterMode::Runnable,
@@ -3450,6 +3468,7 @@ fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it()
             provider: CliProviderChoice::Codex,
             model: Some(model.clone()),
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             catalog: CatalogMode::None,
             filter: PlanFilterMode::All,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
@@ -3557,6 +3576,7 @@ fn setup_app_25_durable_run() -> Option<(ScenarioTempDir, std::path::PathBuf, St
         provider: CliProviderChoice::Agy,
         model: Some(symbiote_atlas::ModelName::try_new("gemini-3.1-pro".to_owned()).ok()?),
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         catalog: CatalogMode::None,
         filter: PlanFilterMode::All,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
@@ -4023,6 +4043,7 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
             provider: CliProviderChoice::Codex,
             model: Some(symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?),
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             catalog: CatalogMode::None,
             filter: PlanFilterMode::Runnable,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
@@ -4048,11 +4069,7 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
             let val: Value = serde_json::from_str(line).ok()?;
             assert_eq!(val["format_version"].as_u64(), Some(expected_version));
             let event_name = val["event"].as_str()?;
-            assert_eq!(
-                golden_keys_by_event.get(event_name),
-                Some(&sorted_json_keys(&val)),
-                "live NDJSON event `{event_name}` schema drifted from run_plan_ndjson_v1.jsonl"
-            );
+            assert_eq!(golden_keys_by_event.get(event_name), Some(&sorted_json_keys(&val)));
         }
 
         let live_plan_json: Value = serde_json::from_str(&symbiote::format_plan_execution_output(
@@ -4061,7 +4078,6 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
         ))
         .ok()?;
         assert_eq!(live_plan_json["format_version"].as_u64(), Some(expected_version));
-
         let live_status = inspect_session_status(&state_dir).ok()?;
         let live_status_json: Value = serde_json::from_str(&symbiote::format_session_status(
             &live_status,
@@ -4210,6 +4226,7 @@ fn app_27_concurrent_writable_tasks_require_exclusive_working_directories() {
             plan_path: colliding_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::WorkspaceWrite,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
             filter: PlanFilterMode::Runnable,
@@ -4255,6 +4272,7 @@ fn assert_app_28_synthetic_plan_fork_status_and_resume(tmp_dir: &Path) -> Option
         plan_path,
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         model: None,
         capacity: PlanCapacity::Explicit(Capacity::const_new::<2>()),
         filter: PlanFilterMode::Runnable,
@@ -4409,6 +4427,7 @@ fn app_28_plain_resume_persisted_capacity_quiescence_and_synthetic_status_parity
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: None,
             capacity: PlanCapacity::Explicit(Capacity::const_new::<3>()),
             filter: PlanFilterMode::Runnable,
@@ -4554,6 +4573,7 @@ fn setup_app_29_two_step_session()
         plan_path,
         provider: CliProviderChoice::Agy,
         worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
         model: Some(symbiote_atlas::ModelName::try_new("gemini-3.1-pro".to_owned()).ok()?),
         capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
         filter: PlanFilterMode::Runnable,
@@ -4897,6 +4917,7 @@ fn app_31_typed_session_run_config_enforces_structural_resume_and_shared_validat
             plan_path,
             provider: CliProviderChoice::Agy,
             worker_mode: CliExecutionMode::ReadOnly,
+            env_passthrough: symbiote::CliEnvPassthrough::empty(),
             model: Some(symbiote_atlas::ModelName::try_new("gemini-3.1-pro".to_owned()).ok()?),
             capacity: PlanCapacity::Explicit(Capacity::const_new::<3>()),
             filter: PlanFilterMode::Runnable,
@@ -5043,4 +5064,190 @@ fn app_32_shared_read_only_validation_aligns_status_corrupt_and_resume_refusal_w
         Some(())
     })();
     assert_eq!(checked, Some(()));
+}
+
+fn assert_app_33_run_and_binary_secret_redaction(canary: &str) -> Option<()> {
+    let bin = env!("CARGO_BIN_EXE_sym");
+    let bad_output = Command::new(bin)
+        .args([
+            "run",
+            "--provider",
+            "codex",
+            "--goal",
+            "check",
+            "--pass-secret-env",
+            &format!("OPENAI_API_KEY={canary}"),
+        ])
+        .output()
+        .ok()?;
+    assert_eq!(bad_output.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad_output.stdout).contains(canary));
+    assert!(!String::from_utf8_lossy(&bad_output.stderr).contains(canary));
+
+    let cmd = parse_cli_args([
+        "run",
+        "--provider",
+        "codex",
+        "--goal",
+        "env-test",
+        "--pass-env",
+        "APP_REGION",
+        "--pass-secret-env",
+        "OPENAI_API_KEY",
+        "--json",
+    ])
+    .ok()?;
+    let mut runner = FakeProcessRunner::new();
+    for note in ["plan-done", "verify-done"] {
+        runner.push_stdout(
+            json!({
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                }
+            })
+            .to_string(),
+        );
+    }
+    let shared = symbiote_adapter_cli::SharedProcessRunner::new(runner);
+    let rendered = execute_command_with(&cmd, shared.clone(), |_| None).ok()?;
+    assert!(!rendered.contains(canary));
+    let policies = shared.inspect(|r| r.recorded_env_policies().to_vec()).ok()?;
+    assert_eq!(policies.len(), 2);
+    let allowed_op = symbiote_adapter_cli::EnvVarName::try_new("APP_REGION").ok()?;
+    let allowed_sec = symbiote_adapter_cli::EnvVarName::try_new("OPENAI_API_KEY").ok()?;
+    let other_sec = symbiote_adapter_cli::EnvVarName::try_new("ANTHROPIC_API_KEY").ok()?;
+    for policy in &policies {
+        assert!(policy.allows_env_var(&allowed_op));
+        assert!(policy.allows_env_var(&allowed_sec));
+        assert!(!policy.allows_env_var(&other_sec));
+    }
+    Some(())
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-33`).
+#[test]
+fn app_33_provider_scoped_env_and_secret_passthrough_opt_in_with_zero_secret_leakage() {
+    let checked =
+        (|| -> Option<()> {
+            let canary = "CANARY_SECRET_TOKEN_774411";
+            assert_app_33_run_and_binary_secret_redaction(canary)?;
+
+            let dir = ScenarioTempDir::new("app-33-env-passthrough").ok()?;
+            let plan_file = dir.0.join("plan.yaml");
+            fs::write(
+                &plan_file,
+                "tasks:\n\
+             - id: T-ONE\n\
+             \x20 title: First step\n\
+             \x20 status: pending\n\
+             - id: T-TWO\n\
+             \x20 title: Second step\n\
+             \x20 status: pending\n\
+             \x20 depends_on: [T-ONE]\n",
+            )
+            .ok()?;
+            let state_path = dir.0.join("state");
+            let parsed = parse_cli_args([
+                "run-plan",
+                plan_file.to_str()?,
+                "--provider",
+                "agy",
+                "--state-dir",
+                state_path.to_str()?,
+                "--pass-env",
+                "RUST_LOG",
+                "--pass-secret-env",
+                "GEMINI_API_KEY",
+                "--max-ticks",
+                "5",
+                "--poll-ms",
+                "1",
+                "--json",
+            ])
+            .ok()?;
+            let symbiote::CliCommand::RunPlan(fresh_opts) = parsed else {
+                return None;
+            };
+
+            let mut runner1 = FakeProcessRunner::new();
+            runner1.push_stdout(agy_success_stdout("step-1-done"));
+            let shared1 = symbiote_adapter_cli::SharedProcessRunner::new(runner1);
+            let mut ndjson_lines = Vec::new();
+            let pause = execute_plan_with_spawner_and_clock(
+                &fresh_opts,
+                ThreadedProcessSpawner::new(shared1.clone()),
+                Arc::new(ManualClock::new()),
+                std::thread::sleep,
+                |line| ndjson_lines.push(line.to_owned()),
+            );
+            assert!(matches!(pause, Err(AppError::TickBudgetExceeded { .. })));
+            let policies1 = shared1.inspect(|r| r.recorded_env_policies().to_vec()).ok()?;
+            assert_eq!(policies1.len(), 1);
+            assert!(
+                policies1[0]
+                    .allows_env_var(&symbiote_adapter_cli::EnvVarName::try_new("RUST_LOG").ok()?)
+            );
+            assert!(policies1[0].allows_env_var(
+                &symbiote_adapter_cli::EnvVarName::try_new("GEMINI_API_KEY").ok()?
+            ));
+            assert!(!policies1[0].allows_env_var(
+                &symbiote_adapter_cli::EnvVarName::try_new("OPENAI_API_KEY").ok()?
+            ));
+            assert!(
+                !policies1[0]
+                    .allows_env_var(&symbiote_adapter_cli::EnvVarName::try_new("CODEX_HOME").ok()?)
+            );
+
+            let bindings_raw = fs::read_to_string(state_path.join("plan_bindings.json")).ok()?;
+            let bindings_json: Value = serde_json::from_str(&bindings_raw).ok()?;
+            assert_eq!(bindings_json["pass_env"], json!(["RUST_LOG"]));
+            assert_eq!(bindings_json["pass_secret_env"], json!(["GEMINI_API_KEY"]));
+            assert!(!bindings_raw.contains(canary));
+            assert!(ndjson_lines.iter().all(|line| !line.contains(canary)));
+
+            assert_app_33_resume_parity(fresh_opts, canary)?;
+            Some(())
+        })();
+    assert_eq!(checked, Some(()));
+}
+
+fn assert_app_33_resume_parity(fresh_opts: RunPlanOptions, canary: &str) -> Option<()> {
+    let mismatched_resume = RunPlanOptions {
+        resume: ResumeMode::Resume,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
+        max_ticks: MaxTicks::const_new::<64>(),
+        ..fresh_opts.clone()
+    };
+    let mismatch_err = execute_plan_with_spawner_and_clock(
+        &mismatched_resume,
+        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+        Arc::new(ManualClock::new()),
+        std::thread::sleep,
+        |_| {},
+    )
+    .err()?;
+    assert!(matches!(mismatch_err, AppError::InvalidConfig { field: "pass_env", .. }));
+
+    let matched_resume = RunPlanOptions {
+        resume: ResumeMode::Resume,
+        max_ticks: MaxTicks::const_new::<64>(),
+        ..fresh_opts
+    };
+    let mut runner2 = FakeProcessRunner::new();
+    runner2.push_stdout(agy_success_stdout("step-2-done"));
+    let shared2 = symbiote_adapter_cli::SharedProcessRunner::new(runner2);
+    let done = execute_plan_with_spawner_and_clock(
+        &matched_resume,
+        ThreadedProcessSpawner::new(shared2.clone()),
+        Arc::new(ManualClock::new()),
+        std::thread::sleep,
+        |_| {},
+    )
+    .ok()?;
+    let done_json = symbiote::format_plan_execution_output(&done, OutputFormat::Json);
+    assert!(!done_json.contains(canary));
+    assert_eq!(shared2.inspect(|r| r.recorded_env_policies().len()).ok(), Some(1));
+    Some(())
 }

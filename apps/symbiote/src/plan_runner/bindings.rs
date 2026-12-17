@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize as _;
-use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
+use symbiote_adapter_cli::{
+    ChildEnvPolicyError, CliExecutionMode, OperationalEnvVarName, SecretEnvVarName, WorkingDir,
+};
 use symbiote_adapter_llm::ModelName;
 use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::TransitionId;
@@ -18,7 +20,8 @@ use symbiote_runtime::{
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::cli::{
-    CatalogMode, CliProviderChoice, MAX_PLAN_CAPACITY, PlanCapacity, PlanFilterMode, RunPlanOptions,
+    CatalogMode, CliEnvPassthrough, CliProviderChoice, MAX_PLAN_CAPACITY, PlanCapacity,
+    PlanFilterMode, RunPlanOptions,
 };
 use crate::session::AppError;
 use crate::status::{OpenReadOnlyRegularError, open_readonly_regular_file};
@@ -115,6 +118,10 @@ pub(crate) struct SessionRunConfig {
     pub(crate) model: Option<ModelName>,
     pub(crate) base_dir: WorkingDir,
     pub(crate) capacity: Capacity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pass_env: Vec<OperationalEnvVarName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pass_secret_env: Vec<SecretEnvVarName>,
 }
 
 impl SessionRunConfig {
@@ -133,6 +140,8 @@ impl SessionRunConfig {
             model: options.model.clone(),
             base_dir,
             capacity,
+            pass_env: options.env_passthrough.operational_vars().to_vec(),
+            pass_secret_env: options.env_passthrough.secret_vars().to_vec(),
         }
     }
 
@@ -149,7 +158,16 @@ impl SessionRunConfig {
         if self == expected {
             return Ok(());
         }
-        let Self { worker_mode, catalog, provider, model, base_dir: _, capacity } = self;
+        let Self {
+            worker_mode,
+            catalog,
+            provider,
+            model,
+            base_dir: _,
+            capacity,
+            pass_env,
+            pass_secret_env,
+        } = self;
         if *capacity != expected.capacity {
             return Err(AppError::InvalidConfig {
                 field: "capacity",
@@ -200,6 +218,20 @@ impl SessionRunConfig {
                 ),
             });
         }
+        if pass_env != &expected.pass_env {
+            return Err(AppError::InvalidConfig {
+                field: "pass_env",
+                detail: "resumed --pass-env variable names do not match persisted pass_env in plan_bindings.json"
+                    .to_owned(),
+            });
+        }
+        if pass_secret_env != &expected.pass_secret_env {
+            return Err(AppError::InvalidConfig {
+                field: "pass_secret_env",
+                detail: "resumed --pass-secret-env variable names do not match persisted pass_secret_env in plan_bindings.json"
+                    .to_owned(),
+            });
+        }
         Err(AppError::InvalidConfig {
             field: "plan_path",
             detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
@@ -217,6 +249,8 @@ pub(crate) struct LegacySessionRunConfig {
     pub(crate) model: Option<ModelName>,
     pub(crate) base_dir: Option<WorkingDir>,
     pub(crate) capacity: Capacity,
+    pub(crate) pass_env: Vec<OperationalEnvVarName>,
+    pub(crate) pass_secret_env: Vec<SecretEnvVarName>,
 }
 
 impl LegacySessionRunConfig {
@@ -228,6 +262,8 @@ impl LegacySessionRunConfig {
             model: None,
             base_dir: None,
             capacity: default_legacy_plan_capacity(),
+            pass_env: Vec::new(),
+            pass_secret_env: Vec::new(),
         }
     }
 
@@ -269,6 +305,8 @@ impl LegacySessionRunConfig {
             model: effective_model,
             base_dir: effective_base_dir,
             capacity: self.capacity,
+            pass_env: self.pass_env.clone(),
+            pass_secret_env: self.pass_secret_env.clone(),
         })
     }
 }
@@ -332,6 +370,10 @@ struct RawPersistedPlanBindings {
     base_dir: Option<WorkingDir>,
     #[serde(default, deserialize_with = "deserialize_present_capacity")]
     capacity: Option<Capacity>,
+    #[serde(default)]
+    pass_env: Vec<OperationalEnvVarName>,
+    #[serde(default)]
+    pass_secret_env: Vec<SecretEnvVarName>,
     bindings: Vec<PersistedPlanBinding>,
 }
 
@@ -1028,6 +1070,23 @@ pub(super) fn decode_plan_bindings_bytes(
         };
         AppError::InvalidConfig { field: "capacity", detail }
     })?;
+    let passthrough =
+        CliEnvPassthrough::try_new(raw.pass_env, raw.pass_secret_env).map_err(|err| {
+            let field = if matches!(err, ChildEnvPolicyError::TooManySecretVars { .. }) {
+                "pass_secret_env"
+            } else {
+                "pass_env"
+            };
+            AppError::InvalidConfig {
+                field,
+                detail: format!(
+                    "corrupt `{PLAN_BINDINGS_FILE_NAME}` at `{}`: {err}",
+                    path.display()
+                ),
+            }
+        })?;
+    let pass_env = passthrough.operational_vars().to_vec();
+    let pass_secret_env = passthrough.secret_vars().to_vec();
     let run_config = match (raw.provider, raw.base_dir) {
         (Some(provider), Some(base_dir)) => PersistedRunConfig::Typed(SessionRunConfig {
             worker_mode: raw.worker_mode,
@@ -1036,6 +1095,8 @@ pub(super) fn decode_plan_bindings_bytes(
             model: raw.model,
             base_dir,
             capacity,
+            pass_env,
+            pass_secret_env,
         }),
         (provider, base_dir) => PersistedRunConfig::Legacy(LegacySessionRunConfig {
             worker_mode: raw.worker_mode,
@@ -1044,6 +1105,8 @@ pub(super) fn decode_plan_bindings_bytes(
             model: raw.model,
             base_dir,
             capacity,
+            pass_env,
+            pass_secret_env,
         }),
     };
     Ok(DecodedPlanBindings {

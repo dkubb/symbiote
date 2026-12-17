@@ -314,3 +314,13 @@ Feature: Symbiote composition root and CLI/session policy binary
       And run-plan --resume fails closed before opening writable logs and leaves the state directory byte-for-byte unchanged
       When the intact contexts.jsonl is restored
       Then sym status reports disposition "active" and run-plan --resume completes the Session to Completed
+
+  Rule: Local CLI providers accept explicit opt-in operational and secret environment variable names without leaking values
+
+    @APP-33
+    Scenario: --pass-env and --pass-secret-env scope forwarded variables to the active provider, enforce resume parity, and never leak secret values
+      Given run and run-plan invocations specifying repeatable --pass-env and --pass-secret-env variable names alongside inline secret-assignment attempts
+      When the CLI parses invalid assignments, runs local CLI providers, persists plan_bindings.json, and resumes with mismatched then matched variable lists
+      Then inline NAME=VALUE assignments, secret-shaped --pass-env names, oversized lists, and openresponses invocations fail closed without echoing any secret canary value
+      And only the declared operational and secret variable names are enabled on the active provider child environment policy while undeclared secrets stay blocked
+      And plan_bindings.json stores only validated variable names, refuses mismatched --resume passthrough flags, and completes with matched flags without leaking secret values in outputs or errors

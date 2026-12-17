@@ -266,6 +266,7 @@ mod execute_plan_with_spawner {
                     plan_path,
                     provider: CliProviderChoice::Agy,
                     worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                     model: None,
                     capacity: crate::PlanCapacity::Explicit(
                         symbiote_scheduler::Capacity::const_new::<1>(),

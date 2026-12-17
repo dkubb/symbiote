@@ -473,6 +473,7 @@ mod execute_plan_with_spawner_and_clock {
                         plan_path,
                         provider: CliProviderChoice::Agy,
                         worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                         model: None,
                         capacity: PlanCapacity::Explicit(capacity),
                         filter: PlanFilterMode::Runnable,
@@ -572,6 +573,7 @@ mod execute_plan_with_spawner_and_clock {
                 plan_path: plan_path.clone(),
                 provider: CliProviderChoice::Agy,
                 worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                 model: None,
                 capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
                 filter: PlanFilterMode::Runnable,
@@ -726,6 +728,7 @@ mod execute_plan_with_spawner_and_clock {
                 plan_path: plan_path.clone(),
                 provider: CliProviderChoice::Agy,
                 worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                 model: None,
                 capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
                 filter: PlanFilterMode::Runnable,
@@ -1019,6 +1022,8 @@ mod execute_plan_with_spawner_and_clock {
                 model: if has_model { Some(model_a.clone()) } else { None },
                 base_dir: base_a.clone(),
                 capacity: cap_a,
+                pass_env: Vec::new(),
+                pass_secret_env: Vec::new(),
             };
             prop_assert_eq!(cfg.scheduler_policy().capacity(), cap_a);
             prop_assert_eq!(cfg.verify_structural_match(&cfg), Ok(()));
@@ -1100,6 +1105,8 @@ mod execute_plan_with_spawner_and_clock {
                     model: None,
                     base_dir: None,
                     capacity: cap_a,
+                    pass_env: Vec::new(),
+                    pass_secret_env: Vec::new(),
                 },
             );
             prop_assert_eq!(
@@ -1120,6 +1127,8 @@ mod execute_plan_with_spawner_and_clock {
                     model: Some(model_a),
                     base_dir: Some(base_a),
                     capacity: cap_a,
+                    pass_env: Vec::new(),
+                    pass_secret_env: Vec::new(),
                 },
             );
             let with_base_res = legacy_with_base.resolve_for_resume(&cfg, PlanCapacity::Default, &[]);
@@ -1183,6 +1192,7 @@ mod execute_plan_with_spawner_and_clock {
                 plan_path,
                 provider: CliProviderChoice::Agy,
                 worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                 model: None,
                 capacity: PlanCapacity::Explicit(Capacity::const_new::<1>()),
                 filter: PlanFilterMode::Runnable,
@@ -1375,6 +1385,7 @@ mod execute_plan_with_spawner_and_clock {
                         plan_path,
                         provider: CliProviderChoice::Agy,
                         worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                         model: None,
                         capacity: PlanCapacity::Explicit(cap),
                         filter: PlanFilterMode::Runnable,
@@ -1448,6 +1459,7 @@ mod execute_plan_with_spawner_and_clock {
                         plan_path,
                         provider: CliProviderChoice::Agy,
                         worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                         model: None,
                         capacity: PlanCapacity::Explicit(cap),
                         filter: PlanFilterMode::Runnable,
@@ -1493,6 +1505,7 @@ mod execute_plan_with_spawner_and_clock {
                         plan_path,
                         provider: CliProviderChoice::Agy,
                         worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                         model: None,
                         capacity: PlanCapacity::Explicit(cap),
                         filter: PlanFilterMode::Runnable,
@@ -1534,6 +1547,7 @@ mod execute_plan_with_spawner_and_clock {
                         plan_path,
                         provider: CliProviderChoice::Agy,
                         worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                         model: None,
                         capacity: PlanCapacity::Explicit(cap3),
                         filter: PlanFilterMode::Runnable,

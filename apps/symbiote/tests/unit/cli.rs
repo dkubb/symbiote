@@ -404,6 +404,7 @@ mod parse_cli_args {
                         model: Some(m),
                         base_url: Some(url),
                         worker_mode: CliExecutionMode::ReadOnly,
+                        env_passthrough: crate::CliEnvPassthrough::empty(),
                         max_ticks: MaxTicks::const_new::<64>(),
                         format: OutputFormat::Json,
                     }))
@@ -432,6 +433,7 @@ mod parse_cli_args {
                     model: None,
                     base_url: None,
                     worker_mode: CliExecutionMode::WorkspaceWrite,
+                    env_passthrough: crate::CliEnvPassthrough::empty(),
                     max_ticks: MaxTicks::const_new::<DEFAULT_MAX_TICKS>(),
                     format: OutputFormat::Text,
                 }))
@@ -452,6 +454,7 @@ mod parse_cli_args {
                     model: None,
                     base_url: None,
                     worker_mode: CliExecutionMode::ReadOnly,
+                    env_passthrough: crate::CliEnvPassthrough::empty(),
                     max_ticks: MaxTicks::const_new::<DEFAULT_MAX_TICKS>(),
                     format: OutputFormat::Text,
                 }))
@@ -639,6 +642,7 @@ mod parse_cli_args {
                         plan_path: path.clone(),
                         provider: CliProviderChoice::Agy,
                         worker_mode: CliExecutionMode::ReadOnly,
+                        env_passthrough: crate::CliEnvPassthrough::empty(),
                         model: None,
                         capacity: PlanCapacity::Default,
                         filter: PlanFilterMode::Runnable,
@@ -683,6 +687,7 @@ mod parse_cli_args {
                         plan_path: path.clone(),
                         provider: CliProviderChoice::Codex,
                         worker_mode: CliExecutionMode::WorkspaceWrite,
+                        env_passthrough: crate::CliEnvPassthrough::empty(),
                         model: Some(model),
                         capacity: PlanCapacity::Explicit(Capacity::const_new::<8>()),
                         filter: PlanFilterMode::Pending,
@@ -711,6 +716,7 @@ mod parse_cli_args {
                         plan_path: path,
                         provider: CliProviderChoice::Agy,
                         worker_mode: CliExecutionMode::ReadOnly,
+                        env_passthrough: crate::CliEnvPassthrough::empty(),
                         model: None,
                         capacity: PlanCapacity::Default,
                         filter: PlanFilterMode::All,
@@ -1392,6 +1398,201 @@ mod parse_cli_args {
             super::super::map_clap_error(&clap::Error::new(ErrorKind::DisplayVersion), &argv_ver),
             Err(CliParseError::MissingFlagValue("--seed"))
         );
+
+        let mut inv_redacted = clap::Error::new(ErrorKind::InvalidValue);
+        inv_redacted
+            .insert(ContextKind::InvalidArg, ContextValue::String("--pass-secret-env".to_owned()));
+        inv_redacted.insert(
+            ContextKind::InvalidValue,
+            ContextValue::String("KEY=SUPER_SECRET_CANARY".to_owned()),
+        );
+        let mapped_inv = super::super::map_clap_error(&inv_redacted, &[]);
+        assert!(matches!(
+            &mapped_inv,
+            Err(CliParseError::InvalidFlagValue { flag: "--pass-secret-env", value, .. })
+                if value == "<redacted>"
+        ));
+        assert!(!format!("{mapped_inv:?}").contains("SUPER_SECRET_CANARY"));
+
+        let mut val_redacted = clap::Error::new(ErrorKind::ValueValidation);
+        val_redacted.insert(ContextKind::InvalidArg, ContextValue::String("--pass-env".to_owned()));
+        val_redacted.insert(
+            ContextKind::InvalidValue,
+            ContextValue::String("VAR=SUPER_SECRET_CANARY".to_owned()),
+        );
+        let mapped_val = super::super::map_clap_error(&val_redacted, &[]);
+        assert!(matches!(
+            &mapped_val,
+            Err(CliParseError::InvalidFlagValue { flag: "--pass-env", value, .. })
+                if value == "<redacted>"
+        ));
+        assert!(!format!("{mapped_val:?}").contains("SUPER_SECRET_CANARY"));
+    }
+
+    #[test]
+    fn parses_and_redacts_provider_scoped_env_passthrough_flags() {
+        let checked = (|| -> Option<()> {
+            let parsed_run = parse_cli_args([
+                "run",
+                "--provider",
+                "codex",
+                "--goal",
+                "ship",
+                "--pass-env",
+                "RUST_LOG",
+                "--pass-env",
+                "APP_REGION",
+                "--pass-env",
+                "RUST_LOG",
+                "--pass-secret-env",
+                "OPENAI_API_KEY",
+                "--pass-secret-env",
+                "CUSTOM_TOKEN",
+            ])
+            .ok()?;
+            let CliCommand::Run(run_opts) = parsed_run else {
+                return None;
+            };
+            assert_eq!(
+                run_opts
+                    .env_passthrough
+                    .operational_vars()
+                    .iter()
+                    .map(OperationalEnvVarName::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["APP_REGION", "RUST_LOG"]
+            );
+            assert_eq!(
+                run_opts
+                    .env_passthrough
+                    .secret_vars()
+                    .iter()
+                    .map(SecretEnvVarName::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["CUSTOM_TOKEN", "OPENAI_API_KEY"]
+            );
+
+            let parsed_plan = parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--pass-env",
+                "RUST_BACKTRACE",
+                "--pass-secret-env",
+                "GEMINI_API_KEY",
+            ])
+            .ok()?;
+            let CliCommand::RunPlan(plan_opts) = parsed_plan else {
+                return None;
+            };
+            assert_eq!(
+                plan_opts
+                    .env_passthrough
+                    .operational_vars()
+                    .iter()
+                    .map(OperationalEnvVarName::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["RUST_BACKTRACE"]
+            );
+            assert_eq!(
+                plan_opts
+                    .env_passthrough
+                    .secret_vars()
+                    .iter()
+                    .map(SecretEnvVarName::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["GEMINI_API_KEY"]
+            );
+
+            for (flag, var_name) in
+                [("--pass-env", "RUST_LOG"), ("--pass-secret-env", "OPENAI_API_KEY")]
+            {
+                assert_eq!(
+                    parse_cli_args([
+                        "run",
+                        "--provider",
+                        "openresponses",
+                        "--goal",
+                        "ship",
+                        flag,
+                        var_name,
+                    ]),
+                    Err(CliParseError::UnsupportedFlagForProvider {
+                        flag,
+                        provider: ProviderChoice::OpenResponses,
+                    })
+                );
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn rejects_invalid_and_oversized_env_passthrough_flags_without_leaking_values() {
+        let checked = (|| -> Option<()> {
+            let canary = "CANARY_VALUE_987654";
+            for bad_args in [
+                vec![
+                    "run".to_owned(),
+                    "--provider".to_owned(),
+                    "codex".to_owned(),
+                    "--goal".to_owned(),
+                    "ship".to_owned(),
+                    "--pass-secret-env".to_owned(),
+                    format!("OPENAI_API_KEY={canary}"),
+                ],
+                vec![
+                    "run-plan".to_owned(),
+                    "plan.yaml".to_owned(),
+                    "--pass-env".to_owned(),
+                    format!("RUST_LOG={canary}"),
+                ],
+                vec![
+                    "run-plan".to_owned(),
+                    "plan.yaml".to_owned(),
+                    "--pass-env".to_owned(),
+                    "OPENAI_API_KEY".to_owned(),
+                ],
+                vec![
+                    "run-plan".to_owned(),
+                    "plan.yaml".to_owned(),
+                    "--pass-secret-env".to_owned(),
+                    format!("sk-live-{canary}"),
+                ],
+            ] {
+                let err = parse_cli_args(&bad_args).err()?;
+                assert!(
+                    matches!(err, CliParseError::InvalidFlagValue { ref value, .. } if value == "<redacted>")
+                );
+                assert!(!err.to_string().contains(canary));
+                assert!(!format!("{err:?}").contains(canary));
+            }
+
+            let mut too_many_ops = vec!["run-plan".to_owned(), "plan.yaml".to_owned()];
+            for idx in 0..=MAX_OPERATIONAL_ENV_VARS {
+                too_many_ops.push("--pass-env".to_owned());
+                too_many_ops.push(format!("APP_FLAG_{idx}"));
+            }
+            assert!(matches!(
+                parse_cli_args(&too_many_ops),
+                Err(CliParseError::InvalidFlagValue { flag: "--pass-env", .. })
+            ));
+
+            let mut too_many_secs = vec!["run-plan".to_owned(), "plan.yaml".to_owned()];
+            for idx in 0..=MAX_SECRET_ENV_VARS {
+                too_many_secs.push("--pass-secret-env".to_owned());
+                too_many_secs.push(format!("APP_KEY_{idx}"));
+            }
+            assert!(matches!(
+                parse_cli_args(&too_many_secs),
+                Err(CliParseError::InvalidFlagValue { flag: "--pass-secret-env", .. })
+            ));
+
+            assert!(usage_text().contains("--pass-env"));
+            assert!(usage_text().contains("--pass-secret-env"));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }
 

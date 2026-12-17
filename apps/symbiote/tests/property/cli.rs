@@ -237,6 +237,29 @@ mod parse_cli_args {
             );
             prop_assert!(matched);
         }
+
+        #[test]
+        fn redacts_any_inline_assignment_on_pass_env_flags(
+            is_secret_flag in any::<bool>(),
+            name in "[A-Z][A-Z0-9_]{2,12}",
+            canary in "[a-zA-Z0-9_-]{8,24}",
+        ) {
+            let flag = if is_secret_flag { "--pass-secret-env" } else { "--pass-env" };
+            let inline = format!("{name}={canary}");
+            let res = parse_cli_args(["run-plan", "plan.yaml", flag, inline.as_str()]);
+            let matched = matches!(
+                &res,
+                Err(CliParseError::InvalidFlagValue { flag: f, value, .. })
+                    if *f == flag && value == "<redacted>"
+            );
+            prop_assert!(matched);
+            if let Err(err) = res {
+                let display = err.to_string();
+                let debug = format!("{err:?}");
+                prop_assert!(!display.contains(&canary));
+                prop_assert!(!debug.contains(&canary));
+            }
+        }
     }
 }
 

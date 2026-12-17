@@ -161,6 +161,7 @@ mod resolve_openresponses_config {
                     model: Some(parsed_model),
                     base_url: Some(parsed_url),
                     worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: crate::CliEnvPassthrough::empty(),
                     max_ticks: MaxTicks::const_new::<32>(),
                     format: OutputFormat::Text,
                 };
