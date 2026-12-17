@@ -102,7 +102,7 @@ impl<T> FireOutcome<T> {
     }
 }
 
-impl<A, G> PetriNet<A, G> {
+impl<A, G: Eq> PetriNet<A, G> {
     fn validate_fire_selection<T: GuardedToken<G>>(
         &self,
         marking: &Marking<T>,
@@ -138,7 +138,7 @@ impl<A, G> PetriNet<A, G> {
                 return Err(FireError::DuplicateTokenSelection { place, index: token_index });
             }
             if let Some(guard) = port.guard()
-                && !token.matches_guard(guard)
+                && token.guard_tag() != guard
             {
                 return Err(FireError::GuardMismatch { place, port_index });
             }
@@ -211,7 +211,7 @@ impl<A, G> PetriNet<A, G> {
     }
 }
 
-impl<A, G> WorkflowNet<A, G> {
+impl<A, G: Eq> WorkflowNet<A, G> {
     /// Return `true` when `transition_id` can fire in this `WorkflowNet` with `selected_indices`.
     #[must_use]
     pub fn is_enabled<T: GuardedToken<G>>(

@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use vstd::prelude::{Map, Seq, int, nat, old};
 
 use crate::id::{PlaceId, TransitionId};
+use crate::net::MAX_OUTPUT_PLACES;
 
 /// Flattened input-arc tuple `(transition_idx, place_raw, guard_class)` for Verus checking.
 pub(crate) type RawInputArc = (usize, u16, Option<usize>);
@@ -169,6 +170,54 @@ verin::verus! {
             arcs[j].1 == place,
             arcs[i].2 == Some(guard),
             arcs[j].2 == Some(guard),
+        ensures
+            arcs[i].0 == arcs[j].0,
+    {
+        assert(!spec_pair_has_conflict(arcs[i], arcs[j]));
+    }
+
+    /// Return `true` when input arc `arc` matches a `Token` carrying canonical guard tag `token_tag`.
+    ///
+    /// Mirrors [`crate::token::GuardedToken::guard_tag`]: an unguarded arc (`None`) matches
+    /// every token, and a guarded arc (`Some(guard)`) matches iff `guard == token_tag`.
+    pub open spec fn spec_arc_matches_tag(arc: RawInputArc, token_tag: usize) -> bool {
+        match arc.2 {
+            None => true,
+            Some(guard) => guard == token_tag,
+        }
+    }
+
+    /// Prove that equality-based guard matching against a token's single canonical
+    /// `guard_tag` makes distinct sibling guards (`g1 != g2`) mutually disjoint on
+    /// every token (`BUG-026` / `PROOF-CANDIDATE-002`).
+    pub proof fn distinct_guards_disjoint_on_token<G>(token_tag: G, g1: G, g2: G)
+        requires
+            token_tag == g1,
+            token_tag == g2,
+        ensures
+            g1 == g2,
+    {
+    }
+
+    /// Prove that under `ConflictsResolved` (`spec_arcs_conflict_resolved`) and
+    /// single-tag guard matching (`spec_arc_matches_tag`), at most one `Transition`
+    /// reading from `place` can match any given token tag (covering both guarded
+    /// and unguarded arcs).
+    pub proof fn conflicts_resolved_at_most_one_transition_matches_token(
+        arcs: Seq<RawInputArc>,
+        i: int,
+        j: int,
+        place: u16,
+        token_tag: usize,
+    )
+        requires
+            spec_arcs_conflict_resolved(arcs),
+            0 <= i < arcs.len(),
+            0 <= j < arcs.len(),
+            arcs[i].1 == place,
+            arcs[j].1 == place,
+            spec_arc_matches_tag(arcs[i], token_tag),
+            spec_arc_matches_tag(arcs[j], token_tag),
         ensures
             arcs[i].0 == arcs[j].0,
     {
@@ -1219,6 +1268,292 @@ verin::verus! {
         lemma_continuation_physical_vs_logical_places(cont_places);
         lemma_fresh_count_lower_bound(existing_places_raw, 1, 4096);
         lemma_fresh_count_lower_bound(existing_transitions_raw, 1, 4096);
+    }
+
+    /// Recursive weighted rewritten output-place count for one child transition under
+    /// `child_exit -> target_outputs` substitution (`PROOF-CANDIDATE-018`).
+    pub open spec fn spec_rewritten_output_count(
+        child_outputs: Seq<u16>,
+        child_exit: u16,
+        exit_weight: nat,
+    ) -> nat
+        decreases child_outputs.len(),
+    {
+        if child_outputs.len() == 0 {
+            0
+        } else {
+            let prefix = child_outputs.drop_last();
+            let weight: nat = if child_outputs.last() == child_exit { exit_weight } else { 1 };
+            spec_rewritten_output_count(prefix, child_exit, exit_weight) + weight
+        }
+    }
+
+    /// Prove that `spec_substitute_child_outputs` produces a sequence whose exact length
+    /// equals `spec_rewritten_output_count(child_outputs, child_exit, target_outputs.len())`.
+    pub proof fn lemma_substitute_child_outputs_len_eq_rewritten_count(
+        child_outputs: Seq<u16>,
+        child_exit: u16,
+        target_outputs: Seq<u16>,
+        place_map: Map<u16, u16>,
+    )
+        ensures
+            spec_substitute_child_outputs(child_outputs, child_exit, target_outputs, place_map)
+                .len() == spec_rewritten_output_count(
+                child_outputs,
+                child_exit,
+                target_outputs.len(),
+            ),
+        decreases child_outputs.len(),
+    {
+        if child_outputs.len() > 0 {
+            lemma_substitute_child_outputs_len_eq_rewritten_count(
+                child_outputs.drop_last(),
+                child_exit,
+                target_outputs,
+                place_map,
+            );
+        }
+    }
+
+    /// Prove that injective remapping of transition outputs (`splice_isolated`) preserves
+    /// exact length and therefore preserves `<= MAX_OUTPUT_PLACES`.
+    pub proof fn lemma_remap_places_preserves_output_cap(
+        child_outputs: Seq<u16>,
+        place_map: Map<u16, u16>,
+    )
+        requires
+            child_outputs.len() <= MAX_OUTPUT_PLACES,
+        ensures
+            spec_remap_places(child_outputs, place_map).len() == child_outputs.len(),
+            spec_remap_places(child_outputs, place_map).len() <= MAX_OUTPUT_PLACES,
+    {
+    }
+
+    /// Verified executable check that rewriting `child_outputs` with `exit_weight` per
+    /// `child_exit` occurrence stays within [`MAX_OUTPUT_PLACES`] (`64`).
+    ///
+    /// Returns `Ok(count)` iff `spec_rewritten_output_count(...) <= MAX_OUTPUT_PLACES`,
+    /// or `Err(saturated_total)` with `saturated_total > MAX_OUTPUT_PLACES` otherwise.
+    pub(crate) fn check_rewritten_output_count(
+        child_outputs: &[u16],
+        child_exit: u16,
+        exit_weight: usize,
+    ) -> (out: Result<usize, usize>)
+        ensures
+            out matches Ok(count) ==> (
+                count as nat
+                    == spec_rewritten_output_count(child_outputs@, child_exit, exit_weight as nat)
+                && count <= MAX_OUTPUT_PLACES
+            ),
+            out matches Err(overflow) ==> (
+                overflow > MAX_OUTPUT_PLACES
+                && spec_rewritten_output_count(child_outputs@, child_exit, exit_weight as nat)
+                    > MAX_OUTPUT_PLACES
+                && (spec_rewritten_output_count(child_outputs@, child_exit, exit_weight as nat)
+                    <= usize::MAX as nat
+                    ==> overflow as nat
+                        == spec_rewritten_output_count(
+                            child_outputs@,
+                            child_exit,
+                            exit_weight as nat,
+                        ))
+                && (spec_rewritten_output_count(child_outputs@, child_exit, exit_weight as nat)
+                    > usize::MAX as nat
+                    ==> overflow == usize::MAX)
+            ),
+    {
+        let mut total: usize = 0;
+        let mut idx: usize = 0;
+        while idx < child_outputs.len()
+            invariant
+                idx <= child_outputs@.len(),
+                ({
+                    let expected = spec_rewritten_output_count(
+                        child_outputs@.subrange(0, idx as int),
+                        child_exit,
+                        exit_weight as nat,
+                    );
+                    (expected <= usize::MAX as nat ==> total as nat == expected)
+                        && (expected > usize::MAX as nat ==> total == usize::MAX)
+                }),
+            decreases child_outputs@.len() - idx,
+        {
+            let weight = if child_outputs[idx] == child_exit { exit_weight } else { 1 };
+            let next_total = total.saturating_add(weight);
+            proof {
+                let sub_prev = child_outputs@.subrange(0, idx as int);
+                let sub_next = child_outputs@.subrange(0, (idx + 1) as int);
+                assert(sub_next.drop_last() =~= sub_prev);
+                assert(sub_next.last() == child_outputs@[idx as int]);
+                let prev_expected = spec_rewritten_output_count(
+                    sub_prev,
+                    child_exit,
+                    exit_weight as nat,
+                );
+                let next_expected = spec_rewritten_output_count(
+                    sub_next,
+                    child_exit,
+                    exit_weight as nat,
+                );
+                assert(next_expected == prev_expected + weight as nat);
+            }
+            total = next_total;
+            idx += 1;
+        }
+        proof {
+            assert(child_outputs@.subrange(0, child_outputs@.len() as int) =~= child_outputs@);
+        }
+        if total > MAX_OUTPUT_PLACES {
+            Err(total)
+        } else {
+            Ok(total)
+        }
+    }
+
+    /// Prove sibling isolation and `ConflictsResolved` preservation for `WorkflowNet::splice_isolated`
+    /// (`BUG-003`):
+    ///
+    /// When parent `parent_arcs` remains unmodified and two sibling continuations `child1_arcs`
+    /// and `child2_arcs` are remapped through injective fresh ID maps where `C1` is disjoint
+    /// from `parent` and `C2` reserves `parent` + `C1`:
+    /// 1. `parent_arcs`, `remapped_c1`, `remapped_c2`, and their union `parent + C1 + C2` all
+    ///    satisfy `spec_arcs_conflict_resolved`.
+    /// 2. `C1` and `C2` have pairwise disjoint places and transitions from `parent` and from
+    ///    each other, so an unspliced sibling token flowing through `parent` never enters `C1`
+    ///    or `C2`.
+    /// 3. Firing any transition inside `C1` (with inputs/outputs strictly in `C1`'s fresh place
+    ///    set) preserves every token count on every place belonging to `parent` or `C2`.
+    pub proof fn splice_isolated_preserves_sibling_isolation(
+        parent_arcs: Seq<RawInputArc>,
+        child1_arcs: Seq<RawInputArc>,
+        trans_map_1: Map<usize, usize>,
+        place_map_1: Map<u16, u16>,
+        child2_arcs: Seq<RawInputArc>,
+        trans_map_2: Map<usize, usize>,
+        place_map_2: Map<u16, u16>,
+        m: Map<u16, nat>,
+        c1_fire_in: Seq<u16>,
+        c1_fire_out: Seq<u16>,
+        other_place: u16,
+    )
+        requires
+            spec_arcs_conflict_resolved(parent_arcs),
+            spec_arcs_conflict_resolved(child1_arcs),
+            spec_arcs_conflict_resolved(child2_arcs),
+            // Child 1 maps are total, injective, and disjoint from parent.
+            forall|k: int|
+                0 <= k < child1_arcs.len() ==> (
+                    trans_map_1.dom().contains((#[trigger] child1_arcs[k]).0)
+                    && place_map_1.dom().contains(child1_arcs[k].1)
+                ),
+            forall|a: int, b: int|
+                0 <= a < child1_arcs.len() && 0 <= b < child1_arcs.len()
+                && place_map_1[(#[trigger] child1_arcs[a]).1]
+                    == place_map_1[(#[trigger] child1_arcs[b]).1]
+                ==> child1_arcs[a].1 == child1_arcs[b].1,
+            forall|a: int, b: int|
+                0 <= a < child1_arcs.len() && 0 <= b < child1_arcs.len()
+                && trans_map_1[(#[trigger] child1_arcs[a]).0]
+                    == trans_map_1[(#[trigger] child1_arcs[b]).0]
+                ==> child1_arcs[a].0 == child1_arcs[b].0,
+            forall|p_idx: int, c_idx: int|
+                0 <= p_idx < parent_arcs.len() && 0 <= c_idx < child1_arcs.len()
+                ==> (
+                    place_map_1[(#[trigger] child1_arcs[c_idx]).1]
+                        != (#[trigger] parent_arcs[p_idx]).1
+                    && trans_map_1[child1_arcs[c_idx].0] != parent_arcs[p_idx].0
+                ),
+            // Child 2 maps are total, injective, and disjoint from both parent and remapped C1.
+            forall|k: int|
+                0 <= k < child2_arcs.len() ==> (
+                    trans_map_2.dom().contains((#[trigger] child2_arcs[k]).0)
+                    && place_map_2.dom().contains(child2_arcs[k].1)
+                ),
+            forall|a: int, b: int|
+                0 <= a < child2_arcs.len() && 0 <= b < child2_arcs.len()
+                && place_map_2[(#[trigger] child2_arcs[a]).1]
+                    == place_map_2[(#[trigger] child2_arcs[b]).1]
+                ==> child2_arcs[a].1 == child2_arcs[b].1,
+            forall|a: int, b: int|
+                0 <= a < child2_arcs.len() && 0 <= b < child2_arcs.len()
+                && trans_map_2[(#[trigger] child2_arcs[a]).0]
+                    == trans_map_2[(#[trigger] child2_arcs[b]).0]
+                ==> child2_arcs[a].0 == child2_arcs[b].0,
+            forall|p_idx: int, c_idx: int|
+                0 <= p_idx < parent_arcs.len() && 0 <= c_idx < child2_arcs.len()
+                ==> (
+                    place_map_2[(#[trigger] child2_arcs[c_idx]).1]
+                        != (#[trigger] parent_arcs[p_idx]).1
+                    && trans_map_2[child2_arcs[c_idx].0] != parent_arcs[p_idx].0
+                ),
+            forall|c1_idx: int, c2_idx: int|
+                0 <= c1_idx < child1_arcs.len() && 0 <= c2_idx < child2_arcs.len()
+                ==> (
+                    place_map_2[(#[trigger] child2_arcs[c2_idx]).1]
+                        != place_map_1[(#[trigger] child1_arcs[c1_idx]).1]
+                    && trans_map_2[child2_arcs[c2_idx].0] != trans_map_1[child1_arcs[c1_idx].0]
+                ),
+            // Firing inside C1 only reads/writes C1's own places, disjoint from `other_place`.
+            spec_enabled(m, c1_fire_in),
+            forall|i: int| 0 <= i < c1_fire_in.len() ==> (#[trigger] c1_fire_in[i]) != other_place,
+            forall|i: int| 0 <= i < c1_fire_out.len() ==> (#[trigger] c1_fire_out[i]) != other_place,
+        ensures
+            ({
+                let remapped_1 = Seq::new(
+                    child1_arcs.len(),
+                    |k: int| spec_remap_arc(child1_arcs[k], trans_map_1, place_map_1),
+                );
+                let remapped_2 = Seq::new(
+                    child2_arcs.len(),
+                    |k: int| spec_remap_arc(child2_arcs[k], trans_map_2, place_map_2),
+                );
+                let combined = parent_arcs + remapped_1 + remapped_2;
+                spec_arcs_conflict_resolved(remapped_1)
+                    && spec_arcs_conflict_resolved(remapped_2)
+                    && spec_arcs_conflict_resolved(combined)
+                    && (forall|i: int, j: int|
+                        0 <= i < remapped_1.len() && 0 <= j < remapped_2.len()
+                        ==> (
+                            (#[trigger] remapped_1[i]).1 != (#[trigger] remapped_2[j]).1
+                            && remapped_1[i].0 != remapped_2[j].0
+                        ))
+                    && spec_marking_count(spec_fire_marking(m, c1_fire_in, c1_fire_out), other_place)
+                        == spec_marking_count(m, other_place)
+            }),
+    {
+        splice_preserves_conflicts_resolved(parent_arcs, child1_arcs, trans_map_1, place_map_1);
+        let remapped_1 = Seq::new(
+            child1_arcs.len(),
+            |k: int| spec_remap_arc(child1_arcs[k], trans_map_1, place_map_1),
+        );
+        let parent_plus_1 = parent_arcs + remapped_1;
+        assert forall|e_idx: int, c_idx: int|
+            0 <= e_idx < parent_plus_1.len() && 0 <= c_idx < child2_arcs.len()
+            implies (
+                place_map_2[(#[trigger] child2_arcs[c_idx]).1]
+                    != (#[trigger] parent_plus_1[e_idx]).1
+                && trans_map_2[child2_arcs[c_idx].0] != parent_plus_1[e_idx].0
+            ) by {
+            if e_idx < parent_arcs.len() {
+                assert(parent_plus_1[e_idx] == parent_arcs[e_idx]);
+            } else {
+                let c1_idx = e_idx - parent_arcs.len();
+                assert(parent_plus_1[e_idx] == remapped_1[c1_idx]);
+            }
+        };
+        splice_preserves_conflicts_resolved(parent_plus_1, child2_arcs, trans_map_2, place_map_2);
+        remap_preserves_conflicts_resolved(parent_arcs, child1_arcs, trans_map_1, place_map_1);
+        remap_preserves_conflicts_resolved(parent_plus_1, child2_arcs, trans_map_2, place_map_2);
+
+        fire_count_preservation(m, c1_fire_in, c1_fire_out, other_place);
+        if spec_count_in_seq(c1_fire_in, other_place) > 0 {
+            let idx = lemma_count_pos_implies_exists(c1_fire_in, other_place);
+            assert(c1_fire_in[idx] == other_place);
+        }
+        if spec_count_in_seq(c1_fire_out, other_place) > 0 {
+            let idx = lemma_count_pos_implies_exists(c1_fire_out, other_place);
+            assert(c1_fire_out[idx] == other_place);
+        }
     }
 }
 

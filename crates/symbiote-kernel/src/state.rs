@@ -12,9 +12,9 @@ use symbiote_event_log::{
     Accepted, CausalDepth, EventCapacity, EventId, EventLog, Proposal, Refusal,
 };
 use symbiote_petri::{
-    ExitOutputFanout, FireError, GuardTag, GuardedToken, InputPort, IsolatedSplice, Marking,
-    PetriNet, PlaceId, PortKind, SpliceError, SpliceReservation, SplicedWorkflowNet, Transition,
-    TransitionBody, TransitionId, WorkflowNet,
+    ExitOutputFanout, FireError, GuardTag, InputPort, IsolatedSplice, Marking, PetriNet, PlaceId,
+    PortKind, SpliceError, SpliceReservation, SplicedWorkflowNet, Transition, TransitionBody,
+    TransitionId, WorkflowNet,
 };
 
 use crate::domain::{

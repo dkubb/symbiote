@@ -10,7 +10,8 @@ use crate::net::{
 };
 use crate::port::InputPort;
 use crate::proofs::{
-    allocate_fresh_place_ids, allocate_fresh_transition_ids, count_place_occurrences,
+    allocate_fresh_place_ids, allocate_fresh_transition_ids, check_rewritten_output_count,
+    count_place_occurrences,
 };
 use crate::workflow::WorkflowNet;
 
@@ -445,16 +446,15 @@ fn validate_splice_bounds_and_terminals<A, G>(
         };
         acc.saturating_add(weight)
     });
+    let child_exit_raw = child.exit().as_u16();
     for child_tr in child.net().transitions() {
-        let mut rewritten_len: usize = 0;
-        for &out_place in child_tr.outputs() {
-            let weight = if out_place == child.exit() { effective_target_outputs_len } else { 1 };
-            rewritten_len = rewritten_len.saturating_add(weight);
-        }
-        if rewritten_len > MAX_OUTPUT_PLACES {
+        let outputs_raw: Vec<u16> = child_tr.outputs().iter().map(|p| p.as_u16()).collect();
+        if let Err(count) =
+            check_rewritten_output_count(&outputs_raw, child_exit_raw, effective_target_outputs_len)
+        {
             return Err(SpliceError::OutputPortLimitExceeded {
                 transition: child_tr.id(),
-                count: rewritten_len,
+                count,
                 max: MAX_OUTPUT_PLACES,
             });
         }

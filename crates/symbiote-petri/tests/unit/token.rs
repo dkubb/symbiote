@@ -10,9 +10,52 @@ fn colored_token_exposes_parts_and_matches_guard() {
     assert_eq!(*token.origin(), 10);
     assert_eq!(*token.data(), 20);
     assert_eq!(*token.tag(), g1);
+    assert_eq!(*GuardedToken::guard_tag(&token), g1);
     assert!(token.matches_guard(&g1));
     assert!(!token.matches_guard(&g2));
     assert_eq!(token.into_parts(), (10, 20, g1));
+}
+
+#[test]
+fn guarded_token_single_tag_contract_guarantees_sibling_guard_disjointness() {
+    use alloc::vec;
+
+    use crate::{InputPort, Marking, PetriNet, PlaceId, Transition, TransitionId};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct SingleTagToken(u16);
+
+    impl GuardedToken<u16> for SingleTagToken {
+        fn guard_tag(&self) -> &u16 {
+            &self.0
+        }
+    }
+
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let t1 = TransitionId::const_new::<1>();
+    let t2 = TransitionId::const_new::<2>();
+
+    let tr1 =
+        Transition::try_atomic(t1, vec![InputPort::dependency(p1, Some(2u16))], vec![p2], 1u8);
+    let tr2 =
+        Transition::try_atomic(t2, vec![InputPort::dependency(p1, Some(3u16))], vec![p3], 2u8);
+    assert!(tr1.is_ok() && tr2.is_ok());
+    if let (Ok(tr1), Ok(tr2)) = (tr1, tr2) {
+        let net = PetriNet::try_new(vec![p1, p2, p3], vec![tr1, tr2]);
+        assert!(net.is_ok());
+        if let Ok(net) = net {
+            for tag in [0u16, 2, 3, 6] {
+                let m = Marking::with_token(p1, SingleTagToken(tag));
+                let e1 = net.is_enabled(&m, t1, &[0]);
+                let e2 = net.is_enabled(&m, t2, &[0]);
+                assert!(!(e1 && e2), "distinct sibling guards must never both match token {tag}");
+                assert_eq!(e1, tag == 2);
+                assert_eq!(e2, tag == 3);
+            }
+        }
+    }
 }
 
 mod colored_token {

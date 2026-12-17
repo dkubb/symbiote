@@ -2,10 +2,16 @@
 
 use crate::id::GuardTag;
 
-/// Trait for a colored `Token` that matches input-arc guard values.
-pub trait GuardedToken<G> {
-    /// Return `true` when this `Token` satisfies `guard`.
-    fn matches_guard(&self, guard: &G) -> bool;
+/// Trait for a colored `Token` whose guard classification is a single total
+/// projection into an equivalence-class guard domain `G: Eq`.
+///
+/// Because every `Token` exposes one canonical [`Self::guard_tag`] and `PetriNet`
+/// firing matches guards strictly by `Eq` equality against that tag, distinct
+/// guards (`g1 != g2`) on sibling transitions are mutually disjoint by
+/// construction: no `Token` can satisfy two distinct guards simultaneously.
+pub trait GuardedToken<G: Eq> {
+    /// Return the single canonical guard tag carried by this `Token`.
+    fn guard_tag(&self) -> &G;
 }
 
 /// Generic immutable colored `Token` carrying provenance, data reference, and guard tag.
@@ -118,9 +124,19 @@ impl<R, D, G> ColoredToken<R, D, G> {
     }
 }
 
-impl<R, D, G: PartialEq> GuardedToken<G> for ColoredToken<R, D, G> {
-    fn matches_guard(&self, guard: &G) -> bool {
-        self.tag == *guard
+impl<R, D, G: Eq> ColoredToken<R, D, G> {
+    /// Return `true` when this `Token`'s canonical guard tag equals `guard`.
+    #[inline]
+    #[must_use]
+    pub fn matches_guard(&self, guard: &G) -> bool {
+        self.guard_tag() == guard
+    }
+}
+
+impl<R, D, G: Eq> GuardedToken<G> for ColoredToken<R, D, G> {
+    #[inline]
+    fn guard_tag(&self) -> &G {
+        &self.tag
     }
 }
 

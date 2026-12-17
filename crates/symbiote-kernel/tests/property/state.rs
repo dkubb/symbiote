@@ -1260,7 +1260,7 @@ mod execution_view {
     mod find_matching_indices_oracle {
         use std::collections::BTreeSet;
 
-        use symbiote_petri::{GuardedToken, Marking};
+        use symbiote_petri::Marking;
 
         use super::super::super::find_matching_indices;
         use super::*;
