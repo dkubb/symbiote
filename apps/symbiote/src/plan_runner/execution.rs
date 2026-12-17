@@ -5,7 +5,9 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use symbiote_adapter_cli::{ConcurrentCliWorkerPort, ProcessSpawner};
+use symbiote_adapter_cli::{
+    ConcurrentCliWorkerPort, OrderedConcurrentCliWorkerPort, ProcessSpawner,
+};
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
@@ -530,7 +532,7 @@ pub(super) type PlanCoordinator<S, C, SP, Clk, A = InMemoryArtifactStore> = Coor
     String,
     S,
     symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-    ConcurrentCliWorkerPort<SP, Clk>,
+    OrderedConcurrentCliWorkerPort<SP, Clk>,
     DeterministicEnv,
     CausalFifoRanker,
     C,
@@ -749,7 +751,13 @@ where
             coord.view(),
             accepted.payload(),
         )?;
-        emit_progressed_fact(&accepted, params.compiled, coord.worker(), telemetry, progress);
+        emit_progressed_fact(
+            &accepted,
+            params.compiled,
+            coord.worker().inner(),
+            telemetry,
+            progress,
+        );
     }
     Ok(finish_interrupt_emission(persistence, &cancelled_job_ids, progress))
 }
@@ -901,7 +909,7 @@ where
         );
         let outcome = coord.tick_with_mode(tick_mode)?;
         if matches!(outcome, TickOutcome::Blocked(_)) {
-            let active = coord.worker().active_job_telemetry();
+            let active = coord.worker().inner().active_job_telemetry();
             telemetry.emit_active(&active, progress);
         }
         if let TickOutcome::Progressed(ref accepted) = outcome {
@@ -922,7 +930,7 @@ where
                 emit_progressed_fact(
                     accepted,
                     params.compiled,
-                    coord.worker(),
+                    coord.worker().inner(),
                     &mut telemetry,
                     progress_out,
                 );
@@ -1068,7 +1076,7 @@ pub(super) fn catalog_ids_for_mode(mode: CatalogMode) -> Vec<symbiote_atlas::Pat
 
 pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
     params: &PlanLoopParams<'_>,
-    worker: ConcurrentCliWorkerPort<S, Clk>,
+    worker: OrderedConcurrentCliWorkerPort<S, Clk>,
     interrupt: &AtomicBool,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),

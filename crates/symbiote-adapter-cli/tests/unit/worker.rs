@@ -6603,4 +6603,93 @@ mod concurrent_cli_worker_port {
             Some(CliFailureClass::Cancelled)
         );
     }
+
+    #[test]
+    fn ordered_cli_workers_stream_monotonic_sequenced_reports_and_honor_fence_retired() {
+        use symbiote_runtime::{JobReportCursor, JobReportSeq};
+
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout(
+            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"sync-ok\"]}"}"#,
+        );
+        let mut ordered_sync =
+            CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new()).into_ordered();
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        assert_eq!(
+            ordered_sync.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(ordered_sync.poll_durable_report(), Some(WorkerReport::Started { job: j1 }));
+        assert_eq!(ordered_sync.unacknowledged_report_seq(), Some(JobReportSeq::const_new::<1>()));
+        ordered_sync.acknowledge_report(j1);
+        assert_eq!(ordered_sync.unacknowledged_report_seq(), None);
+        assert!(matches!(
+            ordered_sync.poll_durable_report(),
+            Some(WorkerReport::Succeeded { job, .. }) if job == j1
+        ));
+        assert_eq!(ordered_sync.unacknowledged_report_seq(), Some(JobReportSeq::const_new::<2>()));
+        ordered_sync.acknowledge_report(j1);
+
+        // FenceRetired suppresses CancelAcknowledged and emits only Failed(Cancelled).
+        assert_eq!(
+            ordered_sync.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        ordered_sync.send_cancel(j2, CancelSignal::FenceRetired);
+        assert_eq!(ordered_sync.poll_report(), Some(WorkerReport::Started { job: j2 }));
+        assert_eq!(
+            ordered_sync.poll_report(),
+            Some(WorkerReport::Failed { job: j2, reason: FailureKind::Cancelled })
+        );
+        assert_eq!(ordered_sync.poll_report(), None);
+
+        // ConcurrentCliWorkerPort::into_ordered() streams monotonic sequences and honors cursor restore.
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(ScriptedHandle::new(
+            Some(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"conc-ok\"]}"}"#,
+                String::new(),
+            ))),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )));
+        spawner.next.push_back(Ok(ScriptedHandle::new(
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )));
+        let mut ordered_conc =
+            ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new())
+                .into_ordered();
+        let j3 = JobId::const_new::<3>();
+        let j4 = JobId::const_new::<4>();
+        ordered_conc
+            .restore_job_report_cursor(j3, JobReportCursor::Next(JobReportSeq::const_new::<5>()));
+        assert_eq!(
+            ordered_conc.dispatch(make_job(j3, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(ordered_conc.poll_durable_report(), Some(WorkerReport::Started { job: j3 }));
+        assert_eq!(ordered_conc.unacknowledged_report_seq(), Some(JobReportSeq::const_new::<5>()));
+        ordered_conc.acknowledge_report(j3);
+        assert!(matches!(
+            ordered_conc.poll_durable_report(),
+            Some(WorkerReport::Succeeded { job, .. }) if job == j3
+        ));
+        assert_eq!(ordered_conc.unacknowledged_report_seq(), Some(JobReportSeq::const_new::<6>()));
+        ordered_conc.acknowledge_report(j3);
+
+        // FenceRetired on concurrent worker emits Failed(Cancelled) without CancelAcknowledged.
+        assert_eq!(
+            ordered_conc.dispatch(make_job(j4, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        ordered_conc.send_cancel(j4, CancelSignal::FenceRetired);
+        assert_eq!(ordered_conc.poll_report(), Some(WorkerReport::Started { job: j4 }));
+        assert_eq!(
+            ordered_conc.poll_report(),
+            Some(WorkerReport::Failed { job: j4, reason: FailureKind::Cancelled })
+        );
+        assert_eq!(ordered_conc.poll_report(), None);
+    }
 }

@@ -208,6 +208,12 @@ mod worker_messages {
                     WorkerReport::LateNotification { job, detail: "late".to_owned() },
                 ];
                 assert_eq!(reports.len(), 8);
+                let terminal_flags: Vec<bool> =
+                    reports.iter().map(WorkerReport::is_terminal).collect();
+                assert_eq!(
+                    terminal_flags,
+                    vec![false, false, false, false, false, true, true, false]
+                );
             });
         assert_eq!(checked, Some(()));
     }
@@ -2198,5 +2204,281 @@ mod ordered_worker_port {
                 Err(ReportOrderError::SequenceExhausted { job })
             );
         }
+    }
+
+    mod drain_inner_sequenced {
+        use std::collections::VecDeque;
+
+        use super::*;
+        use crate::domain::JobReportCursor;
+        use crate::worker::{DrainSequencedAction, classify_drain_enqueue_outcome};
+        use crate::{
+            EpochMillis, MAX_OUT_OF_ORDER_REPORTS_PER_JOB, ProducerProvenance, ReportOrderError,
+            SteeringGuidance,
+        };
+
+        #[derive(Default)]
+        struct SequencedInnerWorker {
+            queued: VecDeque<SequencedWorkerReport<u8>>,
+            acked: Vec<JobId>,
+            restored: Vec<(JobId, JobReportCursor)>,
+        }
+
+        impl WorkerPort<u8> for SequencedInnerWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId, _signal: CancelSignal) {}
+
+            fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> ProducerProvenance {
+                ProducerProvenance::Synthetic
+            }
+
+            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                self.queued.pop_front().map(|s| s.report)
+            }
+
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<u8>> {
+                self.queued.front().map(|s| s.report.clone())
+            }
+
+            fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<u8>> {
+                self.queued.front().cloned()
+            }
+
+            fn acknowledge_report(&mut self, job: JobId) {
+                self.acked.push(job);
+                if self.queued.front().is_some_and(|s| s.report.job_id() == job) {
+                    drop(self.queued.pop_front());
+                }
+            }
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
+                self.queued.front().map(|s| s.report.clone())
+            }
+
+            fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+                self.queued.front().map(|s| s.seq)
+            }
+
+            fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                if self.queued.iter().any(|s| s.report.job_id() == job) {
+                    WorkerJobOwnership::Owned
+                } else {
+                    WorkerJobOwnership::Unknown
+                }
+            }
+
+            fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+                None
+            }
+
+            fn current_epoch_millis(&self) -> Option<EpochMillis> {
+                None
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                None
+            }
+
+            fn retention_state(&self) -> WorkerRetentionState {
+                retention_state_from_unacknowledged(!self.queued.is_empty())
+            }
+
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                verify_worker_session_binding(
+                    self.session_binding(),
+                    self.retention_state(),
+                    expected,
+                )
+            }
+
+            fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                Ok(())
+            }
+
+            fn session_initial_context(&self) -> Option<&Context<u8>> {
+                None
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                _initial_context: &Context<u8>,
+            ) -> Result<(), WorkerSessionError> {
+                self.verify_session_binding(expected)
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                _initial_context: &Context<u8>,
+            ) -> Result<(), WorkerSessionError> {
+                self.bind_session(binding)
+            }
+
+            fn restore_job_report_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
+                self.restored.push((job, cursor));
+            }
+
+            fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
+        }
+
+        #[test]
+        fn classifies_all_drain_enqueue_outcomes() {
+            let job = JobId::const_new::<1>();
+            let s1 = JobReportSeq::const_new::<1>();
+            let s2 = JobReportSeq::const_new::<2>();
+            assert_eq!(classify_drain_enqueue_outcome(Ok(()), true), DrainSequencedAction::Stop);
+            assert_eq!(
+                classify_drain_enqueue_outcome(Ok(()), false),
+                DrainSequencedAction::AckAndContinue
+            );
+            assert_eq!(
+                classify_drain_enqueue_outcome(
+                    Err(ReportOrderError::StaleReportSeq { job, expected: s2, received: s1 }),
+                    false,
+                ),
+                DrainSequencedAction::AckAndContinue
+            );
+            assert_eq!(
+                classify_drain_enqueue_outcome(
+                    Err(ReportOrderError::DuplicateBufferedSeq { job, seq: s2 }),
+                    false,
+                ),
+                DrainSequencedAction::AckAndContinue
+            );
+            assert_eq!(
+                classify_drain_enqueue_outcome(
+                    Err(ReportOrderError::UndispatchedJob { job }),
+                    false,
+                ),
+                DrainSequencedAction::Stop
+            );
+            assert_eq!(
+                classify_drain_enqueue_outcome(
+                    Err(ReportOrderError::SequenceExhausted { job }),
+                    false,
+                ),
+                DrainSequencedAction::Stop
+            );
+            assert_eq!(
+                classify_drain_enqueue_outcome(
+                    Err(ReportOrderError::BufferLimitExceeded {
+                        job,
+                        max: MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
+                    }),
+                    false,
+                ),
+                DrainSequencedAction::Stop
+            );
+        }
+
+        #[test]
+        fn drains_out_of_order_and_stale_inner_reports_and_forwards_cursor_and_ack() {
+            let job = JobId::const_new::<1>();
+            let dispatched = DispatchedJob {
+                job_id: job,
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                deadline_epoch_ms: None,
+            };
+            let mut port = OrderedWorkerPort::new(SequencedInnerWorker::default());
+            assert_eq!(port.dispatch(dispatched), Ok(()));
+            // Out-of-order seq=2 followed by seq=1: drain buffers seq=2, acks inner, then pulls seq=1.
+            port.inner_mut().queued.push_back(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec![9],
+                    expansion: None,
+                },
+            });
+            port.inner_mut().queued.push_back(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<1>(),
+                report: WorkerReport::Started { job },
+            });
+
+            assert_eq!(port.poll_durable_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(port.unacknowledged_report_seq(), Some(JobReportSeq::const_new::<1>()));
+            port.acknowledge_report(job);
+            assert_eq!(
+                port.poll_sequenced_report(),
+                Some(SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: WorkerReport::Succeeded {
+                        job,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec![9],
+                        expansion: None,
+                    },
+                })
+            );
+            assert!(port.inner().queued.is_empty());
+
+            // Forwarded restore_job_report_cursor reaches inner worker too.
+            let cursor = JobReportCursor::Next(JobReportSeq::const_new::<5>());
+            port.restore_job_report_cursor(job, cursor);
+            assert_eq!(port.inner().restored, vec![(job, cursor)]);
+
+            // Stale report from inner is acknowledged and skipped; valid seq=5 is delivered.
+            port.inner_mut().queued.push_back(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<2>(),
+                report: WorkerReport::InDoubt { job },
+            });
+            port.inner_mut().queued.push_back(SequencedWorkerReport {
+                seq: JobReportSeq::const_new::<5>(),
+                report: WorkerReport::Reconciled { job },
+            });
+            assert_eq!(port.poll_report(), Some(WorkerReport::Reconciled { job }));
+            assert!(port.inner().queued.is_empty());
+        }
+    }
+}
+
+mod job_report_sequencer {
+    use super::*;
+    use crate::JobReportSequencer;
+    use crate::domain::JobReportCursor;
+
+    #[test]
+    fn allocates_monotonic_sequences_prunes_on_terminal_and_restores_cursors() {
+        let mut seq = JobReportSequencer::new();
+        assert!(seq.is_empty());
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+
+        // Unregistered job starts at INITIAL and advances on non-terminal reports.
+        assert_eq!(seq.next_seq(j1, false), Some(JobReportSeq::INITIAL));
+        assert_eq!(seq.next_expected(j1), Some(JobReportSeq::const_new::<2>()));
+        assert!(!seq.is_empty());
+        // Terminal report emits seq=2 and prunes j1 from tracking map.
+        assert_eq!(seq.next_seq(j1, true), Some(JobReportSeq::const_new::<2>()));
+        assert_eq!(seq.next_expected(j1), None);
+        assert!(seq.is_empty());
+
+        // restore_cursor before register_job preserves the higher floor.
+        seq.restore_cursor(j2, JobReportCursor::Next(JobReportSeq::const_new::<4>()));
+        seq.register_job(j2);
+        assert_eq!(seq.next_expected(j2), Some(JobReportSeq::const_new::<4>()));
+        // Monotonic floor never moves backwards.
+        seq.restore_cursor(j2, JobReportCursor::Next(JobReportSeq::const_new::<2>()));
+        assert_eq!(seq.next_expected(j2), Some(JobReportSeq::const_new::<4>()));
+        // Advances forward when higher cursor arrives.
+        seq.restore_cursor(j2, JobReportCursor::Next(JobReportSeq::const_new::<7>()));
+        assert_eq!(seq.next_expected(j2), Some(JobReportSeq::const_new::<7>()));
+
+        // Exhausted cursor stays exhausted and next_seq returns None.
+        seq.restore_cursor(j3, JobReportCursor::Exhausted);
+        seq.restore_cursor(j3, JobReportCursor::Next(JobReportSeq::const_new::<9>()));
+        assert_eq!(seq.next_expected(j3), None);
+        assert_eq!(seq.next_seq(j3, false), None);
     }
 }

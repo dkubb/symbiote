@@ -55,5 +55,7 @@ pub use crate::transport::{
 };
 pub use crate::worker::{
     ConcurrentGeminiWorkerPort, ConcurrentOpenResponsesWorkerPort, GeminiWorkerPort,
-    OpenResponsesWorkerPort,
+    OpenResponsesWorkerPort, OrderedConcurrentGeminiWorkerPort,
+    OrderedConcurrentOpenResponsesWorkerPort, OrderedGeminiWorkerPort,
+    OrderedOpenResponsesWorkerPort,
 };

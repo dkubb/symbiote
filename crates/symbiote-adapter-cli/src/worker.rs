@@ -11,10 +11,11 @@ use symbiote_kernel::{FailureKind, JobId};
 use symbiote_provider_contract::{PromptText, parse_provider_response};
 use symbiote_runtime::{
     CancelSignal, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, JobReportCursor,
-    JobReportSeq, MonotonicInstant, OsTempIdPort, ProducerProvenance, ProviderName,
-    RecordedProducer, SequencedWorkerReport, SessionBinding, SteeringGuidance, SystemClock,
-    TempIdPort, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
-    WorkerSessionContextSlot, WorkerSessionError, verify_worker_session_binding,
+    JobReportSeq, JobReportSequencer, MonotonicInstant, OrderedWorkerPort, OsTempIdPort,
+    ProducerProvenance, ProviderName, RecordedProducer, SequencedWorkerReport, SessionBinding,
+    SteeringGuidance, SystemClock, TempIdPort, WorkerError, WorkerJobOwnership, WorkerPort,
+    WorkerReport, WorkerRetentionState, WorkerSessionContextSlot, WorkerSessionError,
+    verify_worker_session_binding,
 };
 
 use crate::provider::{
@@ -1242,6 +1243,79 @@ const fn merge_cancel_signal(
     }
 }
 
+/// Type alias for a [`CliWorkerPort`] wrapped in [`OrderedWorkerPort`] to enforce
+/// monotonic per-job report delivery.
+pub type OrderedCliWorkerPort<R, C = SystemClock, T = OsTempIdPort> =
+    OrderedWorkerPort<CliWorkerPort<R, C, T>, String>;
+
+/// Type alias for a [`ConcurrentCliWorkerPort`] wrapped in [`OrderedWorkerPort`]
+/// to enforce monotonic per-job report delivery.
+pub type OrderedConcurrentCliWorkerPort<S, C = SystemClock, T = OsTempIdPort> =
+    OrderedWorkerPort<ConcurrentCliWorkerPort<S, C, T>, String>;
+
+#[derive(Debug)]
+struct CliReportLatch {
+    unacked: Option<(WorkerReport<String>, Option<JobReportSeq>)>,
+    sequencer: JobReportSequencer,
+}
+
+impl CliReportLatch {
+    const fn new() -> Self {
+        Self { unacked: None, sequencer: JobReportSequencer::new() }
+    }
+
+    fn register_job(&mut self, job: JobId) {
+        self.sequencer.register_job(job);
+    }
+
+    fn restore_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
+        self.sequencer.restore_cursor(job, cursor);
+    }
+
+    fn take_unacked(&mut self) -> Option<WorkerReport<String>> {
+        self.unacked.take().map(|(report, _)| report)
+    }
+
+    fn consume_next(&mut self, report: WorkerReport<String>) -> WorkerReport<String> {
+        let _ = self.sequencer.next_seq(report.job_id(), report.is_terminal());
+        report
+    }
+
+    fn peek_unacked(&self) -> Option<WorkerReport<String>> {
+        self.unacked.as_ref().map(|(report, _)| report.clone())
+    }
+
+    fn peek_unacked_seq(&self) -> Option<JobReportSeq> {
+        self.unacked.as_ref().and_then(|(_, seq)| *seq)
+    }
+
+    fn peek_unacked_sequenced(&self) -> Option<SequencedWorkerReport<String>> {
+        self.unacked.as_ref().and_then(|(report, seq)| {
+            seq.map(|s| SequencedWorkerReport { seq: s, report: report.clone() })
+        })
+    }
+
+    fn latch_next(&mut self, report: WorkerReport<String>) -> WorkerReport<String> {
+        let seq = self.sequencer.next_seq(report.job_id(), report.is_terminal());
+        self.unacked = Some((report.clone(), seq));
+        report
+    }
+
+    fn acknowledge(&mut self, job: JobId) {
+        if self.unacked.as_ref().is_some_and(|(report, _)| report.job_id() == job) {
+            self.unacked = None;
+        }
+    }
+
+    fn owns_job(&self, job: JobId) -> bool {
+        self.unacked.as_ref().is_some_and(|(report, _)| report.job_id() == job)
+    }
+
+    const fn is_unacked(&self) -> bool {
+        self.unacked.is_some()
+    }
+}
+
 /// [`WorkerPort`] adapter that executes atomic `Job`s synchronously through a local CLI provider.
 ///
 /// Defers subprocess invocation until [`WorkerPort::poll_report`] drains the
@@ -1260,7 +1334,7 @@ pub struct CliWorkerPort<R, C = SystemClock, T = OsTempIdPort> {
     pending: VecDeque<PendingCliJob>,
     unconfirmed_stops: BTreeMap<JobId, UnconfirmedCliStop>,
     reports: VecDeque<WorkerReport<String>>,
-    unacked_report: Option<WorkerReport<String>>,
+    report_latch: CliReportLatch,
     failure_diagnostics: FailureDiagnosticCache,
     pending_steering: BTreeMap<JobId, Vec<SteeringGuidance>>,
 }
@@ -1315,10 +1389,18 @@ impl<R, C, T> CliWorkerPort<R, C, T> {
             pending: VecDeque::new(),
             unconfirmed_stops: BTreeMap::new(),
             reports: VecDeque::new(),
-            unacked_report: None,
+            report_latch: CliReportLatch::new(),
             failure_diagnostics: FailureDiagnosticCache::new(),
             pending_steering: BTreeMap::new(),
         }
+    }
+
+    /// Wrap this [`CliWorkerPort`] in an [`OrderedWorkerPort`] enforcing monotonic
+    /// per-job report delivery.
+    #[inline]
+    #[must_use]
+    pub const fn into_ordered(self) -> OrderedCliWorkerPort<R, C, T> {
+        OrderedWorkerPort::new(self)
     }
 
     /// Borrow the active [`ClockPort`].
@@ -1558,29 +1640,10 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
         self.failure_diagnostics.record(job_id, diag);
         Some(report)
     }
-}
-
-impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWorkerPort<R, C, T> {
-    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
-        let route = resolve_cli_route(&self.task_router, &job);
-        self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        self.pending.push_back(PendingCliJob { job, route, cancel_signal: None });
-        Ok(())
-    }
-
-    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
-        drop(self.pending_steering.remove(&job));
-        for entry in &mut self.pending {
-            if entry.job.job_id == job {
-                entry.cancel_signal = Some(merge_cancel_signal(entry.cancel_signal, signal));
-            }
-        }
-    }
-
-    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-        if let Some(report) = self.unacked_report.take() {
-            return Some(report);
-        }
+    fn poll_next_report_raw(&mut self) -> Option<WorkerReport<String>>
+    where
+        C: ClockPort,
+    {
         if let Some(report) = self.reports.pop_front() {
             return Some(report);
         }
@@ -1611,36 +1674,61 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
 
         self.execute_job(&entry.job, &entry.route)
     }
+}
+
+impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWorkerPort<R, C, T> {
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        let route = resolve_cli_route(&self.task_router, &job);
+        self.report_latch.register_job(job.job_id);
+        self.reports.push_back(WorkerReport::Started { job: job.job_id });
+        self.pending.push_back(PendingCliJob { job, route, cancel_signal: None });
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        drop(self.pending_steering.remove(&job));
+        for entry in &mut self.pending {
+            if entry.job.job_id == job {
+                entry.cancel_signal = Some(merge_cancel_signal(entry.cancel_signal, signal));
+            }
+        }
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        if let Some(report) = self.report_latch.take_unacked() {
+            return Some(report);
+        }
+        let report = self.poll_next_report_raw()?;
+        Some(self.report_latch.consume_next(report))
+    }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
-        if let Some(report) = self.unacked_report.as_ref() {
-            return Some(report.clone());
+        if let Some(report) = self.report_latch.peek_unacked() {
+            return Some(report);
         }
-        let next = self.poll_report()?;
-        self.unacked_report = Some(next.clone());
-        Some(next)
+        let next = self.poll_next_report_raw()?;
+        Some(self.report_latch.latch_next(next))
     }
 
     fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
-        None
+        drop(self.poll_durable_report());
+        self.report_latch.peek_unacked_sequenced()
     }
 
     fn acknowledge_report(&mut self, job: JobId) {
-        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
-            self.unacked_report = None;
-        }
+        self.report_latch.acknowledge(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
-        self.unacked_report.clone()
+        self.report_latch.peek_unacked()
     }
 
     fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
-        None
+        self.report_latch.peek_unacked_seq()
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
-        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
+        if self.report_latch.owns_job(job)
             || self.reports.iter().any(|report| report.job_id() == job)
             || self.pending.iter().any(|entry| entry.job.job_id == job)
             || self.unconfirmed_stops.contains_key(&job)
@@ -1656,7 +1744,7 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.unacked_report.is_some()
+        if self.report_latch.is_unacked()
             || !self.reports.is_empty()
             || !self.pending.is_empty()
             || !self.unconfirmed_stops.is_empty()
@@ -1720,7 +1808,9 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
         Some(self.clock.now_epoch_millis())
     }
 
-    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+    fn restore_job_report_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
+        self.report_latch.restore_cursor(job, cursor);
+    }
 
     fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
         enqueue_pending_steering(&mut self.pending_steering, job, guidance);
@@ -2244,7 +2334,7 @@ pub struct ConcurrentCliWorkerPort<S: ProcessSpawner, C = SystemClock, T = OsTem
     session: WorkerSessionContextSlot<String>,
     in_flight: BTreeMap<JobId, InFlightCliJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
-    unacked_report: Option<WorkerReport<String>>,
+    report_latch: CliReportLatch,
     failure_diagnostics: FailureDiagnosticCache,
     completed_telemetry: CompletedTelemetryCache,
     pending_steering: BTreeMap<JobId, Vec<SteeringGuidance>>,
@@ -2303,11 +2393,19 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
             session: WorkerSessionContextSlot::new(),
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
-            unacked_report: None,
+            report_latch: CliReportLatch::new(),
             failure_diagnostics: FailureDiagnosticCache::new(),
             completed_telemetry: CompletedTelemetryCache::new(),
             pending_steering: BTreeMap::new(),
         }
+    }
+
+    /// Wrap this [`ConcurrentCliWorkerPort`] in an [`OrderedWorkerPort`] enforcing
+    /// monotonic per-job report delivery.
+    #[inline]
+    #[must_use]
+    pub const fn into_ordered(self) -> OrderedConcurrentCliWorkerPort<S, C, T> {
+        OrderedWorkerPort::new(self)
     }
 
     /// Borrow the active [`ClockPort`].
@@ -2464,6 +2562,49 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
             done,
         );
     }
+
+    fn poll_next_report_raw(&mut self) -> Option<WorkerReport<String>>
+    where
+        C: ClockPort,
+    {
+        if let Some(report) = self.reports.pop_front() {
+            return Some(report);
+        }
+
+        let mut completed: Option<(JobId, CompletedCliJob)> = None;
+        for (&job_id, in_flight_job) in &mut self.in_flight {
+            let maybe_done = match in_flight_job {
+                InFlightCliJob::Synthetic(outcome) => Some(CompletedCliJob {
+                    job_id,
+                    report: synthetic_report(job_id, outcome),
+                    follow_up: None,
+                    diagnostic: None,
+                    telemetry: None,
+                }),
+                InFlightCliJob::Process(live) => {
+                    live.poll_step(job_id, self.config.provider, &self.clock)
+                }
+                InFlightCliJob::UnconfirmedInitStop(stop) => {
+                    stop.poll_confirmed(job_id).map(|(report, diag)| CompletedCliJob {
+                        job_id,
+                        report,
+                        follow_up: None,
+                        diagnostic: Some(diag),
+                        telemetry: None,
+                    })
+                }
+            };
+            if let Some(done) = maybe_done {
+                completed = Some((job_id, done));
+                break;
+            }
+        }
+
+        let (job_id, done) = completed?;
+        drop(self.in_flight.remove(&job_id));
+        self.enqueue_completed_job(done);
+        self.reports.pop_front()
+    }
 }
 
 impl<R: ProcessRunner + Clone + Send + 'static>
@@ -2488,6 +2629,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
             )));
         }
 
+        self.report_latch.register_job(job.job_id);
         let steering = self.pending_steering.remove(&job.job_id).unwrap_or_default();
         let in_flight_job = match prepare_cli_job(
             &self.config,
@@ -2647,77 +2789,40 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-        if let Some(report) = self.unacked_report.take() {
+        if let Some(report) = self.report_latch.take_unacked() {
             return Some(report);
         }
-        if let Some(report) = self.reports.pop_front() {
-            return Some(report);
-        }
-
-        let mut completed: Option<(JobId, CompletedCliJob)> = None;
-        for (&job_id, in_flight_job) in &mut self.in_flight {
-            let maybe_done = match in_flight_job {
-                InFlightCliJob::Synthetic(outcome) => Some(CompletedCliJob {
-                    job_id,
-                    report: synthetic_report(job_id, outcome),
-                    follow_up: None,
-                    diagnostic: None,
-                    telemetry: None,
-                }),
-                InFlightCliJob::Process(live) => {
-                    live.poll_step(job_id, self.config.provider, &self.clock)
-                }
-                InFlightCliJob::UnconfirmedInitStop(stop) => {
-                    stop.poll_confirmed(job_id).map(|(report, diag)| CompletedCliJob {
-                        job_id,
-                        report,
-                        follow_up: None,
-                        diagnostic: Some(diag),
-                        telemetry: None,
-                    })
-                }
-            };
-            if let Some(done) = maybe_done {
-                completed = Some((job_id, done));
-                break;
-            }
-        }
-
-        let (job_id, done) = completed?;
-        drop(self.in_flight.remove(&job_id));
-        self.enqueue_completed_job(done);
-        self.reports.pop_front()
+        let report = self.poll_next_report_raw()?;
+        Some(self.report_latch.consume_next(report))
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
-        if let Some(report) = self.unacked_report.as_ref() {
-            return Some(report.clone());
+        if let Some(report) = self.report_latch.peek_unacked() {
+            return Some(report);
         }
-        let next = self.poll_report()?;
-        self.unacked_report = Some(next.clone());
-        Some(next)
+        let next = self.poll_next_report_raw()?;
+        Some(self.report_latch.latch_next(next))
     }
 
     fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
-        None
+        drop(self.poll_durable_report());
+        self.report_latch.peek_unacked_sequenced()
     }
 
     fn acknowledge_report(&mut self, job: JobId) {
-        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
-            self.unacked_report = None;
-        }
+        self.report_latch.acknowledge(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
-        self.unacked_report.clone()
+        self.report_latch.peek_unacked()
     }
 
     fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
-        None
+        self.report_latch.peek_unacked_seq()
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
-        if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
+        if self.report_latch.owns_job(job)
             || self.reports.iter().any(|report| report.job_id() == job)
             || self.in_flight.contains_key(&job)
         {
@@ -2732,7 +2837,8 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.unacked_report.is_some() || !self.reports.is_empty() || !self.in_flight.is_empty() {
+        if self.report_latch.is_unacked() || !self.reports.is_empty() || !self.in_flight.is_empty()
+        {
             WorkerRetentionState::RetainingWork
         } else {
             WorkerRetentionState::Clean
@@ -2792,7 +2898,9 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
         Some(self.clock.now_epoch_millis())
     }
 
-    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+    fn restore_job_report_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
+        self.report_latch.restore_cursor(job, cursor);
+    }
 
     fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
         enqueue_pending_steering(&mut self.pending_steering, job, guidance);

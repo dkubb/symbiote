@@ -76,7 +76,7 @@ pub use crate::soft_limit::{
 };
 pub use crate::temp_id::{ManualTempIdPort, OsTempIdPort, TempIdPort};
 pub use crate::worker::{
-    CancelSignal, DispatchedJob, ExpansionProposal, JobDeadlineTarget,
+    CancelSignal, DispatchedJob, ExpansionProposal, JobDeadlineTarget, JobReportSequencer,
     MAX_OUT_OF_ORDER_REPORTS_PER_JOB, OrderedWorkerPort, PerJobReportOrderer, ReportOrderError,
     ResolvedExpansion, SequencedWorkerReport, WorkerError, WorkerPort, WorkerReport,
     WorkerSessionContextSlot, retention_state_from_unacknowledged, verify_worker_session_binding,

@@ -4045,7 +4045,7 @@ tasks:
                     target,
                     &oversized_bindings,
                     &params,
-                    make_worker(),
+                    make_worker().into_ordered(),
                     &interrupt,
                     &mut std::thread::sleep,
                     &mut |_| {},
@@ -8478,7 +8478,8 @@ mod streaming_telemetry_and_interrupt {
                 spawner,
                 Arc::new(ManualClock::new()),
                 Vec::new(),
-            );
+            )
+            .into_ordered();
             let mut coord = symbiote_runtime::Coordinator::with_context_sink(
                 symbiote_runtime::InMemoryEventLogStore::new(),
                 symbiote_atlas::InMemoryPatternCatalog::new(),

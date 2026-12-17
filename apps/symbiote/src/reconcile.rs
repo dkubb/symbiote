@@ -691,7 +691,7 @@ fn reconcile_session_jobs_with_max_events(
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),
-        ReconcileWorker::default(),
+        symbiote_runtime::OrderedWorkerPort::new(ReconcileWorker::default()),
         DeterministicEnv::new(),
         plan.scheduler_policy(),
         contexts,

@@ -232,6 +232,13 @@ impl<Item> WorkerReport<Item> {
             | Self::LateNotification { job, .. } => *job,
         }
     }
+
+    /// Return `true` when this report carries a terminal job outcome (`Succeeded` or `Failed`).
+    #[inline]
+    #[must_use]
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Succeeded { .. } | Self::Failed { .. })
+    }
 }
 
 /// Non-blocking injectable execution boundary for atomic `Job`s.
@@ -805,12 +812,106 @@ impl<Item> PerJobReportOrderer<Item> {
             || self.per_job.get(&job).is_some_and(|state| !state.buffered.is_empty())
     }
 
+    /// Return `true` when an unacknowledged or contiguous ready report is queued.
+    #[must_use]
+    pub fn has_ready_or_unacknowledged(&self) -> bool {
+        self.unacknowledged.is_some() || !self.ready.is_empty()
+    }
+
     /// Return `true` when any unacknowledged, ready, or out-of-order report is held for any `Job`.
     #[must_use]
     pub fn has_any_pending(&self) -> bool {
         self.unacknowledged.is_some()
             || !self.ready.is_empty()
             || self.per_job.values().any(|state| !state.buffered.is_empty())
+    }
+}
+
+/// Per-job monotonic sequence emitter for adapters feeding [`OrderedWorkerPort`].
+///
+/// Tracks the next [`JobReportSeq`] for each active `Job`, honors durable
+/// [`JobReportCursor`] restoration across crash recovery, and prunes
+/// sequence state once a terminal report is emitted so memory remains
+/// bounded by active jobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobReportSequencer {
+    next_seq: BTreeMap<JobId, Option<JobReportSeq>>,
+}
+
+impl JobReportSequencer {
+    /// Construct an empty [`JobReportSequencer`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { next_seq: BTreeMap::new() }
+    }
+
+    /// Register `job` at [`JobReportSeq::INITIAL`] unless a higher durable cursor
+    /// was already restored via [`Self::restore_cursor`].
+    pub fn register_job(&mut self, job: JobId) {
+        let _ = self.next_seq.entry(job).or_insert(Some(JobReportSeq::INITIAL));
+    }
+
+    /// Monotonically advance `job`'s next sequence floor to at least `cursor`
+    /// (including [`JobReportCursor::Exhausted`]).
+    pub fn restore_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
+        let next = match (self.next_seq.get(&job).copied(), cursor) {
+            (_, JobReportCursor::Exhausted) | (Some(None), JobReportCursor::Next(_)) => None,
+            (Some(Some(current)), JobReportCursor::Next(restored)) => Some(current.max(restored)),
+            (None, JobReportCursor::Next(restored)) => Some(restored),
+        };
+        let _ = self.next_seq.insert(job, next);
+    }
+
+    /// Allocate and advance the next [`JobReportSeq`] for `job`.
+    ///
+    /// When `is_terminal` is `true`, prunes the entry for `job` after emitting
+    /// its final sequence number so completed jobs do not accumulate unbounded
+    /// sequencer state. Returns `None` if `job`'s cursor is exhausted.
+    #[must_use]
+    pub fn next_seq(&mut self, job: JobId, is_terminal: bool) -> Option<JobReportSeq> {
+        let current = self.next_seq.get(&job).copied().unwrap_or(Some(JobReportSeq::INITIAL))?;
+        if is_terminal {
+            let _ = self.next_seq.remove(&job);
+        } else {
+            let _ = self.next_seq.insert(job, current.next());
+        }
+        Some(current)
+    }
+
+    /// Return the next sequence number scheduled for `job`, if tracked and not exhausted.
+    #[must_use]
+    pub fn next_expected(&self, job: JobId) -> Option<JobReportSeq> {
+        self.next_seq.get(&job).copied().flatten()
+    }
+
+    /// Return `true` when no active jobs are tracked in this sequencer.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.next_seq.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainSequencedAction {
+    Stop,
+    AckAndContinue,
+}
+
+const fn classify_drain_enqueue_outcome(
+    result: Result<(), ReportOrderError>,
+    has_ready_or_unacknowledged: bool,
+) -> DrainSequencedAction {
+    match result {
+        Ok(()) if has_ready_or_unacknowledged => DrainSequencedAction::Stop,
+        Ok(())
+        | Err(
+            ReportOrderError::StaleReportSeq { .. } | ReportOrderError::DuplicateBufferedSeq { .. },
+        ) => DrainSequencedAction::AckAndContinue,
+        Err(
+            ReportOrderError::UndispatchedJob { .. }
+            | ReportOrderError::SequenceExhausted { .. }
+            | ReportOrderError::BufferLimitExceeded { .. },
+        ) => DrainSequencedAction::Stop,
     }
 }
 
@@ -1013,6 +1114,26 @@ impl<W, Item> OrderedWorkerPort<W, Item> {
     fn is_orderer_dirty(&self) -> bool {
         self.orderer.has_any_pending() || self.orderer.has_tracked_jobs()
     }
+
+    fn drain_inner_sequenced(&mut self)
+    where
+        W: WorkerPort<Item>,
+    {
+        if self.orderer.has_ready_or_unacknowledged() {
+            return;
+        }
+        for _ in 0..=MAX_OUT_OF_ORDER_REPORTS_PER_JOB {
+            let Some(sequenced) = self.inner.poll_sequenced_report() else {
+                break;
+            };
+            let job = sequenced.report.job_id();
+            let res = self.orderer.enqueue(sequenced);
+            match classify_drain_enqueue_outcome(res, self.orderer.has_ready_or_unacknowledged()) {
+                DrainSequencedAction::Stop => break,
+                DrainSequencedAction::AckAndContinue => self.inner.acknowledge_report(job),
+            }
+        }
+    }
 }
 
 impl<W, Item> WorkerPort<Item> for OrderedWorkerPort<W, Item>
@@ -1032,22 +1153,29 @@ where
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<Item>> {
+        self.drain_inner_sequenced();
         let report = self.orderer.poll_durable()?;
         let job = report.job_id();
         self.orderer.acknowledge(job);
+        self.inner.acknowledge_report(job);
         Some(report)
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<Item>> {
+        self.drain_inner_sequenced();
         self.orderer.poll_durable()
     }
 
     fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<Item>> {
-        self.orderer.poll_sequenced()
+        self.drain_inner_sequenced();
+        let sequenced = self.orderer.poll_sequenced()?;
+        self.inner.acknowledge_report(sequenced.report.job_id());
+        Some(sequenced)
     }
 
     fn acknowledge_report(&mut self, job: JobId) {
         self.orderer.acknowledge(job);
+        self.inner.acknowledge_report(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<Item>> {
@@ -1166,6 +1294,7 @@ where
 
     fn restore_job_report_cursor(&mut self, job: JobId, cursor: JobReportCursor) {
         self.orderer.restore_job_cursor(job, cursor);
+        self.inner.restore_job_report_cursor(job, cursor);
     }
 
     fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {

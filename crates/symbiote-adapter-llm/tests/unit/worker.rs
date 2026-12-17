@@ -959,14 +959,14 @@ mod concurrent_open_responses_worker_port {
     use super::*;
 
     #[derive(Debug)]
-    struct ScriptedHttpHandle {
+    pub(super) struct ScriptedHttpHandle {
         ready: Option<Result<HttpResponse, TransportError>>,
         cancelled: Arc<AtomicBool>,
         cancel_results: VecDeque<Result<(), TransportError>>,
     }
 
     impl ScriptedHttpHandle {
-        fn new(
+        pub(super) fn new(
             ready: Option<Result<HttpResponse, TransportError>>,
             cancelled: Arc<AtomicBool>,
         ) -> Self {
@@ -995,8 +995,8 @@ mod concurrent_open_responses_worker_port {
     }
 
     #[derive(Debug, Default)]
-    struct ScriptedHttpSpawner {
-        next: VecDeque<Result<ScriptedHttpHandle, TransportError>>,
+    pub(super) struct ScriptedHttpSpawner {
+        pub(super) next: VecDeque<Result<ScriptedHttpHandle, TransportError>>,
     }
 
     impl HttpTransportSpawner for ScriptedHttpSpawner {
@@ -4243,6 +4243,113 @@ mod concurrent_gemini_worker_port {
 
                 worker.send_cancel(j1.job_id, CancelSignal::FenceRetired);
                 Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn ordered_llm_workers_stream_monotonic_sequenced_reports_and_honor_fence_retired() {
+        use super::concurrent_open_responses_worker_port::{
+            ScriptedHttpHandle, ScriptedHttpSpawner,
+        };
+        use symbiote_runtime::{JobReportCursor, JobReportSeq};
+
+        let checked = sample_config(false)
+            .zip(try_body(completed_envelope(r#"{"outcome":1,"context_delta":["llm-ok"]}"#)))
+            .map(|(cfg, ok_body)| {
+                let mut transport = FakeHttpTransport::new();
+                transport.push_json_ok(ok_body.clone());
+                let mut ordered_sync =
+                    OpenResponsesWorkerPort::new(cfg.clone(), transport, Vec::new()).into_ordered();
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                assert_eq!(
+                    ordered_sync.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(
+                    ordered_sync.poll_durable_report(),
+                    Some(WorkerReport::Started { job: j1 })
+                );
+                assert_eq!(
+                    ordered_sync.unacknowledged_report_seq(),
+                    Some(JobReportSeq::const_new::<1>())
+                );
+                ordered_sync.acknowledge_report(j1);
+                assert!(matches!(
+                    ordered_sync.poll_durable_report(),
+                    Some(WorkerReport::Succeeded { job, .. }) if job == j1
+                ));
+                assert_eq!(
+                    ordered_sync.unacknowledged_report_seq(),
+                    Some(JobReportSeq::const_new::<2>())
+                );
+                ordered_sync.acknowledge_report(j1);
+
+                // FenceRetired suppresses CancelAcknowledged and emits only Failed(Cancelled).
+                assert_eq!(
+                    ordered_sync.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                ordered_sync.send_cancel(j2, CancelSignal::FenceRetired);
+                assert_eq!(ordered_sync.poll_report(), Some(WorkerReport::Started { job: j2 }));
+                assert_eq!(
+                    ordered_sync.poll_report(),
+                    Some(WorkerReport::Failed { job: j2, reason: FailureKind::Cancelled })
+                );
+                assert_eq!(ordered_sync.poll_report(), None);
+
+                // ConcurrentOpenResponsesWorkerPort::into_ordered() streams monotonic seqs + cursor restore.
+                let mut spawner = ScriptedHttpSpawner::default();
+                spawner.next.push_back(Ok(ScriptedHttpHandle::new(
+                    Some(Ok(HttpResponse { status_code: HttpStatusCode::OK, body: ok_body })),
+                    Arc::new(AtomicBool::new(false)),
+                )));
+                spawner
+                    .next
+                    .push_back(Ok(ScriptedHttpHandle::new(None, Arc::new(AtomicBool::new(false)))));
+                let mut ordered_conc =
+                    ConcurrentOpenResponsesWorkerPort::new(cfg, spawner, Vec::new()).into_ordered();
+                let j3 = JobId::const_new::<3>();
+                let j4 = JobId::const_new::<4>();
+                ordered_conc.restore_job_report_cursor(
+                    j3,
+                    JobReportCursor::Next(JobReportSeq::const_new::<4>()),
+                );
+                assert_eq!(
+                    ordered_conc.dispatch(make_job(j3, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                assert_eq!(
+                    ordered_conc.poll_durable_report(),
+                    Some(WorkerReport::Started { job: j3 })
+                );
+                assert_eq!(
+                    ordered_conc.unacknowledged_report_seq(),
+                    Some(JobReportSeq::const_new::<4>())
+                );
+                ordered_conc.acknowledge_report(j3);
+                assert!(matches!(
+                    ordered_conc.poll_durable_report(),
+                    Some(WorkerReport::Succeeded { job, .. }) if job == j3
+                ));
+                assert_eq!(
+                    ordered_conc.unacknowledged_report_seq(),
+                    Some(JobReportSeq::const_new::<5>())
+                );
+                ordered_conc.acknowledge_report(j3);
+
+                assert_eq!(
+                    ordered_conc.dispatch(make_job(j4, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                ordered_conc.send_cancel(j4, CancelSignal::FenceRetired);
+                assert_eq!(ordered_conc.poll_report(), Some(WorkerReport::Started { job: j4 }));
+                assert_eq!(
+                    ordered_conc.poll_report(),
+                    Some(WorkerReport::Failed { job: j4, reason: FailureKind::Cancelled })
+                );
+                assert_eq!(ordered_conc.poll_report(), None);
             });
         assert_eq!(checked, Some(()));
     }

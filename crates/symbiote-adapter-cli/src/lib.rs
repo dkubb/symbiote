@@ -61,5 +61,6 @@ pub use crate::runner::{
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
     CliFailureSummaryError, CliWorkerPort, ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,
-    SingleLineSummary, SingleLineSummaryError, WorkerProgressTelemetry,
+    OrderedCliWorkerPort, OrderedConcurrentCliWorkerPort, SingleLineSummary,
+    SingleLineSummaryError, WorkerProgressTelemetry,
 };

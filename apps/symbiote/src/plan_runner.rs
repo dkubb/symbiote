@@ -15,7 +15,8 @@ use std::fs;
 use std::path::Path;
 
 use symbiote_adapter_cli::{
-    CliExecutionMode, ConcurrentCliWorkerPort, ProcessSpawner, UnroutedJobPolicy,
+    CliExecutionMode, ConcurrentCliWorkerPort, OrderedConcurrentCliWorkerPort, ProcessSpawner,
+    UnroutedJobPolicy,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::SessionId;
@@ -420,7 +421,7 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
     state_dir: &StateDirPath,
     bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
-    worker: ConcurrentCliWorkerPort<S, Clk>,
+    worker: OrderedConcurrentCliWorkerPort<S, Clk>,
     interrupt: &AtomicBool,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
@@ -482,7 +483,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
     steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
-    worker: ConcurrentCliWorkerPort<S, Clk>,
+    worker: OrderedConcurrentCliWorkerPort<S, Clk>,
     interrupt: &AtomicBool,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
@@ -694,7 +695,8 @@ where
         clock,
         catalog_ids_for_mode(options.catalog),
     )
-    .with_task_router(router);
+    .with_task_router(router)
+    .into_ordered();
     let params = PlanLoopParams {
         options,
         compiled: &compiled,

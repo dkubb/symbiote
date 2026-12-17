@@ -226,7 +226,7 @@ fn execute_command_dyn(
                         opts.worker_mode,
                         &opts.env_passthrough,
                     );
-                    let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids);
+                    let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids).into_ordered();
                     execute_session_with_worker(
                         ProviderChoice::Agy,
                         &opts.goal,
@@ -241,7 +241,7 @@ fn execute_command_dyn(
                         opts.worker_mode,
                         &opts.env_passthrough,
                     );
-                    let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids);
+                    let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids).into_ordered();
                     execute_session_with_worker(
                         ProviderChoice::Codex,
                         &opts.goal,
@@ -252,7 +252,8 @@ fn execute_command_dyn(
                 ProviderChoice::OpenResponses => {
                     let cfg = resolve_openresponses_config(opts, env_get)?;
                     let transport = CurlHttpTransport::new(dyn_runner);
-                    let worker = OpenResponsesWorkerPort::new(cfg, transport, catalog_ids);
+                    let worker =
+                        OpenResponsesWorkerPort::new(cfg, transport, catalog_ids).into_ordered();
                     execute_session_with_worker(
                         ProviderChoice::OpenResponses,
                         &opts.goal,
