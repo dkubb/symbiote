@@ -7,18 +7,21 @@ use symbiote_adapter_cli::{
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_plan::PlanFilter;
 use symbiote_scheduler::Capacity;
+#[cfg(feature = "sim")]
 use symbiote_sim::SimSeed;
 use verin::ClosedSet;
 
 use super::{
     AppCommand, CatalogMode, CliCommand, CliEnvPassthrough, CliParseError, CliProviderChoice,
     DEFAULT_DST_SEEDS, DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS, DEFAULT_PLAN_CAPACITY,
-    DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED, DemoMode, DemoOptions,
-    DstOptions, ExecutionMode, GoalText, MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks,
-    OutputFormat, PlanCapacity, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice,
-    ReconcileEvidence, ReconcileOptions, ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions,
-    SeedCount, StateDirPath, StatusOptions, parse_cli_args, parse_cli_args_os, usage_text,
+    DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DemoMode, ExecutionMode, GoalText,
+    MAX_BLOCKED_POLLS, MaxBlockedPolls, MaxTicks, OutputFormat, PlanCapacity, PlanFilterMode,
+    PlanPath, PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileOptions, ReconcileTarget,
+    ResumeMode, RunOptions, RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args,
+    parse_cli_args_os, usage_text,
 };
+#[cfg(feature = "sim")]
+use super::{DEFAULT_SEED, DemoOptions, DstOptions};
 
 mod output_format_and_demo_mode {
     use super::*;
@@ -50,11 +53,23 @@ mod app_command {
 
     #[test]
     fn round_trips_closed_set_wire_values() {
+        #[cfg(feature = "sim")]
         assert_eq!(
             AppCommand::members(),
             &[
                 AppCommand::Demo,
                 AppCommand::Dst,
+                AppCommand::Schema,
+                AppCommand::Run,
+                AppCommand::RunPlan,
+                AppCommand::Status,
+                AppCommand::Reconcile,
+            ]
+        );
+        #[cfg(not(feature = "sim"))]
+        assert_eq!(
+            AppCommand::members(),
+            &[
                 AppCommand::Schema,
                 AppCommand::Run,
                 AppCommand::RunPlan,
@@ -71,7 +86,7 @@ mod app_command {
             assert_eq!(AppCommand::from_str(cmd.as_str()), Ok(cmd));
             assert_eq!(cmd.to_string(), cmd.as_str());
         }
-        assert_eq!(AppCommand::verus_from_index(7), None);
+        assert_eq!(AppCommand::verus_from_index(AppCommand::members().len()), None);
         assert_eq!(AppCommand::verus_parse_bytes(b"unknown"), None);
         assert!(AppCommand::parse("unknown").is_err());
         assert!(AppCommand::from_str("unknown").is_err());
@@ -205,8 +220,16 @@ mod usage_text {
     fn mentions_all_subcommands() {
         let text = usage_text();
         assert!(text.starts_with("Usage: sym "));
-        assert!(text.contains("demo"));
-        assert!(text.contains("dst"));
+        #[cfg(feature = "sim")]
+        {
+            assert!(text.contains("demo"));
+            assert!(text.contains("dst"));
+        }
+        #[cfg(not(feature = "sim"))]
+        {
+            assert!(!text.contains("demo"));
+            assert!(!text.contains("dst"));
+        }
         assert!(text.contains("schema"));
         assert!(text.contains("run"));
         assert!(text.contains("run-plan"));
@@ -341,39 +364,53 @@ mod parse_cli_args {
 
     #[test]
     fn parses_demo_dst_schema_and_run_with_defaults_and_overrides() {
-        assert_eq!(
-            parse_cli_args(["demo"]),
-            Ok(CliCommand::Demo(DemoOptions {
-                seed: SimSeed::new(DEFAULT_SEED),
-                mode: DemoMode::Clean,
-                format: OutputFormat::Text,
-            }))
-        );
-        assert_eq!(
-            parse_cli_args(["demo", "--seed", "42", "--chaos", "--json"]),
-            Ok(CliCommand::Demo(DemoOptions {
-                seed: SimSeed::new(42),
-                mode: DemoMode::Chaos,
-                format: OutputFormat::Json,
-            }))
-        );
+        #[cfg(feature = "sim")]
+        {
+            assert_eq!(
+                parse_cli_args(["demo"]),
+                Ok(CliCommand::Demo(DemoOptions {
+                    seed: SimSeed::new(DEFAULT_SEED),
+                    mode: DemoMode::Clean,
+                    format: OutputFormat::Text,
+                }))
+            );
+            assert_eq!(
+                parse_cli_args(["demo", "--seed", "42", "--chaos", "--json"]),
+                Ok(CliCommand::Demo(DemoOptions {
+                    seed: SimSeed::new(42),
+                    mode: DemoMode::Chaos,
+                    format: OutputFormat::Json,
+                }))
+            );
 
-        assert_eq!(
-            parse_cli_args(["dst"]),
-            Ok(CliCommand::Dst(DstOptions {
-                start_seed: SimSeed::new(DEFAULT_SEED),
-                seeds: SeedCount::const_new::<DEFAULT_DST_SEEDS>(),
-                format: OutputFormat::Text,
-            }))
-        );
-        assert_eq!(
-            parse_cli_args(["dst", "--start-seed", "10", "--seeds", "5", "--json"]),
-            Ok(CliCommand::Dst(DstOptions {
-                start_seed: SimSeed::new(10),
-                seeds: SeedCount::const_new::<5>(),
-                format: OutputFormat::Json,
-            }))
-        );
+            assert_eq!(
+                parse_cli_args(["dst"]),
+                Ok(CliCommand::Dst(DstOptions {
+                    start_seed: SimSeed::new(DEFAULT_SEED),
+                    seeds: SeedCount::const_new::<DEFAULT_DST_SEEDS>(),
+                    format: OutputFormat::Text,
+                }))
+            );
+            assert_eq!(
+                parse_cli_args(["dst", "--start-seed", "10", "--seeds", "5", "--json"]),
+                Ok(CliCommand::Dst(DstOptions {
+                    start_seed: SimSeed::new(10),
+                    seeds: SeedCount::const_new::<5>(),
+                    format: OutputFormat::Json,
+                }))
+            );
+        }
+        #[cfg(not(feature = "sim"))]
+        {
+            assert_eq!(
+                parse_cli_args(["demo"]),
+                Err(CliParseError::UnknownSubcommand("demo".to_owned()))
+            );
+            assert_eq!(
+                parse_cli_args(["dst"]),
+                Err(CliParseError::UnknownSubcommand("dst".to_owned()))
+            );
+        }
 
         assert_eq!(parse_cli_args(["schema"]), Ok(CliCommand::Schema));
 
@@ -489,46 +526,49 @@ mod parse_cli_args {
             parse_cli_args(["unknown"]),
             Err(CliParseError::UnknownSubcommand("unknown".to_owned()))
         );
-        assert_eq!(
-            parse_cli_args(["demo", "--bogus"]),
-            Err(CliParseError::UnknownFlag("--bogus".to_owned()))
-        );
-        assert_eq!(
-            parse_cli_args(["demo", "positional"]),
-            Err(CliParseError::UnexpectedArgument("positional".to_owned()))
-        );
-        assert_eq!(
-            parse_cli_args(["demo", "--seed"]),
-            Err(CliParseError::MissingFlagValue("--seed"))
-        );
-        assert!(matches!(
-            parse_cli_args(["demo", "--seed", "not-a-num"]),
-            Err(CliParseError::InvalidFlagValue { flag: "--seed", .. })
-        ));
-        assert_eq!(
-            parse_cli_args(["dst", "--start-seed"]),
-            Err(CliParseError::MissingFlagValue("--start-seed"))
-        );
-        assert!(matches!(
-            parse_cli_args(["dst", "--start-seed", "bad"]),
-            Err(CliParseError::InvalidFlagValue { flag: "--start-seed", .. })
-        ));
-        assert_eq!(
-            parse_cli_args(["dst", "--seeds"]),
-            Err(CliParseError::MissingFlagValue("--seeds"))
-        );
-        assert!(matches!(
-            parse_cli_args(["dst", "--seeds", "bad"]),
-            Err(CliParseError::InvalidFlagValue { flag: "--seeds", .. })
-        ));
-        assert!(matches!(
-            parse_cli_args(["dst", "--seeds", "0"]),
-            Err(CliParseError::InvalidFlagValue { flag: "--seeds", .. })
-        ));
-        assert_eq!(
-            parse_cli_args(["dst", "--bad"]),
-            Err(CliParseError::UnknownFlag("--bad".to_owned()))
-        );
+        #[cfg(feature = "sim")]
+        {
+            assert_eq!(
+                parse_cli_args(["demo", "--bogus"]),
+                Err(CliParseError::UnknownFlag("--bogus".to_owned()))
+            );
+            assert_eq!(
+                parse_cli_args(["demo", "positional"]),
+                Err(CliParseError::UnexpectedArgument("positional".to_owned()))
+            );
+            assert_eq!(
+                parse_cli_args(["demo", "--seed"]),
+                Err(CliParseError::MissingFlagValue("--seed"))
+            );
+            assert!(matches!(
+                parse_cli_args(["demo", "--seed", "not-a-num"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--seed", .. })
+            ));
+            assert_eq!(
+                parse_cli_args(["dst", "--start-seed"]),
+                Err(CliParseError::MissingFlagValue("--start-seed"))
+            );
+            assert!(matches!(
+                parse_cli_args(["dst", "--start-seed", "bad"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--start-seed", .. })
+            ));
+            assert_eq!(
+                parse_cli_args(["dst", "--seeds"]),
+                Err(CliParseError::MissingFlagValue("--seeds"))
+            );
+            assert!(matches!(
+                parse_cli_args(["dst", "--seeds", "bad"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--seeds", .. })
+            ));
+            assert!(matches!(
+                parse_cli_args(["dst", "--seeds", "0"]),
+                Err(CliParseError::InvalidFlagValue { flag: "--seeds", .. })
+            ));
+            assert_eq!(
+                parse_cli_args(["dst", "--bad"]),
+                Err(CliParseError::UnknownFlag("--bad".to_owned()))
+            );
+        }
         assert_eq!(
             parse_cli_args(["schema", "--json"]),
             Err(CliParseError::UnknownFlag("--json".to_owned()))
@@ -886,15 +926,18 @@ mod parse_cli_args {
                 Err(CliParseError::MissingFlagValue(flag))
             );
         }
-        assert_eq!(
-            parse_cli_args(["demo", "--seed", "--json"]),
-            Err(CliParseError::MissingFlagValue("--seed"))
-        );
-        for flag in ["--start-seed", "--seeds"] {
+        #[cfg(feature = "sim")]
+        {
             assert_eq!(
-                parse_cli_args(["dst", flag, "--json"]),
-                Err(CliParseError::MissingFlagValue(flag))
+                parse_cli_args(["demo", "--seed", "--json"]),
+                Err(CliParseError::MissingFlagValue("--seed"))
             );
+            for flag in ["--start-seed", "--seeds"] {
+                assert_eq!(
+                    parse_cli_args(["dst", flag, "--json"]),
+                    Err(CliParseError::MissingFlagValue(flag))
+                );
+            }
         }
         for flag in
             ["--provider", "--goal", "--model", "--base-url", "--worker-mode", "--max-ticks"]
@@ -954,6 +997,7 @@ mod parse_cli_args {
             vec!["--help"],
             vec!["-h"],
             vec!["help"],
+            #[cfg(feature = "sim")]
             vec!["demo", "--help"],
             vec!["run-plan", "-h"],
         ] {
@@ -968,6 +1012,7 @@ mod parse_cli_args {
         }
 
         // Repeated single-value flags fail closed.
+        #[cfg(feature = "sim")]
         assert_eq!(
             parse_cli_args(["demo", "--seed", "1", "--seed", "2"]),
             Err(CliParseError::DuplicateFlag("--seed"))
@@ -1133,22 +1178,25 @@ mod parse_cli_args {
             assert!(serde_json::from_str::<T>("123").is_err());
         }
 
-        assert_eq!(
-            DemoOptions::default(),
-            DemoOptions {
-                seed: SimSeed::new(DEFAULT_SEED),
-                mode: DemoMode::Clean,
-                format: OutputFormat::Text,
-            }
-        );
-        assert_eq!(
-            DstOptions::default(),
-            DstOptions {
-                start_seed: SimSeed::new(DEFAULT_SEED),
-                seeds: SeedCount::const_new::<DEFAULT_DST_SEEDS>(),
-                format: OutputFormat::Text,
-            }
-        );
+        #[cfg(feature = "sim")]
+        {
+            assert_eq!(
+                DemoOptions::default(),
+                DemoOptions {
+                    seed: SimSeed::new(DEFAULT_SEED),
+                    mode: DemoMode::Clean,
+                    format: OutputFormat::Text,
+                }
+            );
+            assert_eq!(
+                DstOptions::default(),
+                DstOptions {
+                    start_seed: SimSeed::new(DEFAULT_SEED),
+                    seeds: SeedCount::const_new::<DEFAULT_DST_SEEDS>(),
+                    format: OutputFormat::Text,
+                }
+            );
+        }
 
         assert_closed_set_serde(AppCommand::members());
         assert_closed_set_serde(ProviderChoice::members());
@@ -1206,26 +1254,29 @@ mod parse_cli_args {
 
     #[test]
     fn covers_missing_values_duplicate_flags_and_scanner_helpers() {
-        assert_eq!(
-            parse_cli_args(["demo", "--seed", "--help"]),
-            Err(CliParseError::MissingFlagValue("--seed"))
-        );
-        assert_eq!(
-            parse_cli_args(["demo", "--seed", "--version"]),
-            Err(CliParseError::MissingFlagValue("--seed"))
-        );
-        assert_eq!(
-            parse_cli_args(["demo", "--seed", "-xz"]),
-            Err(CliParseError::MissingFlagValue("--seed"))
-        );
-        assert_eq!(
-            parse_cli_args(["dst", "--start-seed", "--bogus"]),
-            Err(CliParseError::MissingFlagValue("--start-seed"))
-        );
-        assert_eq!(
-            parse_cli_args(["dst", "--seeds", "--bogus"]),
-            Err(CliParseError::MissingFlagValue("--seeds"))
-        );
+        #[cfg(feature = "sim")]
+        {
+            assert_eq!(
+                parse_cli_args(["demo", "--seed", "--help"]),
+                Err(CliParseError::MissingFlagValue("--seed"))
+            );
+            assert_eq!(
+                parse_cli_args(["demo", "--seed", "--version"]),
+                Err(CliParseError::MissingFlagValue("--seed"))
+            );
+            assert_eq!(
+                parse_cli_args(["demo", "--seed", "-xz"]),
+                Err(CliParseError::MissingFlagValue("--seed"))
+            );
+            assert_eq!(
+                parse_cli_args(["dst", "--start-seed", "--bogus"]),
+                Err(CliParseError::MissingFlagValue("--start-seed"))
+            );
+            assert_eq!(
+                parse_cli_args(["dst", "--seeds", "--bogus"]),
+                Err(CliParseError::MissingFlagValue("--seeds"))
+            );
+        }
         assert_eq!(
             parse_cli_args(["run", "--provider", "agy", "--goal", "--bogus"]),
             Err(CliParseError::MissingFlagValue("--goal"))
@@ -1251,14 +1302,17 @@ mod parse_cli_args {
             Err(CliParseError::MissingFlagValue("--evidence"))
         );
 
-        assert_eq!(
-            parse_cli_args(["demo", "--chaos", "--chaos"]),
-            Err(CliParseError::DuplicateFlag("--chaos"))
-        );
-        assert_eq!(
-            parse_cli_args(["demo", "--json", "--json"]),
-            Err(CliParseError::DuplicateFlag("--json"))
-        );
+        #[cfg(feature = "sim")]
+        {
+            assert_eq!(
+                parse_cli_args(["demo", "--chaos", "--chaos"]),
+                Err(CliParseError::DuplicateFlag("--chaos"))
+            );
+            assert_eq!(
+                parse_cli_args(["demo", "--json", "--json"]),
+                Err(CliParseError::DuplicateFlag("--json"))
+            );
+        }
         assert_eq!(
             parse_cli_args(["run-plan", "p.yaml", "--resume", "--resume", "--state-dir", "d"]),
             Err(CliParseError::DuplicateFlag("--resume"))
@@ -1306,17 +1360,25 @@ mod parse_cli_args {
             Err(CliParseError::UnexpectedArgument(_))
         ));
 
-        let argv_dd = vec!["sym".to_owned(), "--".to_owned(), "--seed".to_owned(), "-x".to_owned()];
+        let argv_dd =
+            vec!["sym".to_owned(), "--".to_owned(), "--max-ticks".to_owned(), "-x".to_owned()];
         assert_eq!(super::super::preceding_value_flag(&argv_dd, "-x"), None);
         assert_eq!(super::super::value_flag_missing_before_flag_token(&argv_dd), None);
-        let argv_non_cluster =
-            vec!["sym".to_owned(), "--seed".to_owned(), "plain".to_owned(), "--other".to_owned()];
+        let argv_non_cluster = vec![
+            "sym".to_owned(),
+            "--max-ticks".to_owned(),
+            "plain".to_owned(),
+            "--other".to_owned(),
+        ];
         assert_eq!(super::super::preceding_value_flag(&argv_non_cluster, "-x"), None);
-        assert_eq!(super::super::preceding_value_flag(&argv_non_cluster, "plain"), Some("--seed"));
+        assert_eq!(
+            super::super::preceding_value_flag(&argv_non_cluster, "plain"),
+            Some("--max-ticks")
+        );
         assert_eq!(super::super::preceding_value_flag(&argv_non_cluster, "-xyz"), None);
-        let argv_long = vec!["sym".to_owned(), "--seed".to_owned(), "--other".to_owned()];
+        let argv_long = vec!["sym".to_owned(), "--max-ticks".to_owned(), "--other".to_owned()];
         assert_eq!(super::super::preceding_value_flag(&argv_long, "-x"), None);
-        let argv_short_miss = vec!["sym".to_owned(), "--seed".to_owned(), "-yz".to_owned()];
+        let argv_short_miss = vec!["sym".to_owned(), "--max-ticks".to_owned(), "-yz".to_owned()];
         assert_eq!(super::super::preceding_value_flag(&argv_short_miss, "-x"), None);
     }
 
@@ -1340,32 +1402,33 @@ mod parse_cli_args {
             Err(CliParseError::UnexpectedArgument("extra".to_owned()))
         );
         let mut too_many_arg = clap::Error::new(ErrorKind::TooManyValues);
-        too_many_arg.insert(ContextKind::InvalidArg, ContextValue::String("--seed".to_owned()));
+        too_many_arg
+            .insert(ContextKind::InvalidArg, ContextValue::String("--max-ticks".to_owned()));
         assert_eq!(
             super::super::map_clap_error(&too_many_arg, &[]),
-            Err(CliParseError::UnexpectedArgument("--seed".to_owned()))
+            Err(CliParseError::UnexpectedArgument("--max-ticks".to_owned()))
         );
 
         let mut inv_none = clap::Error::new(ErrorKind::InvalidValue);
-        inv_none.insert(ContextKind::InvalidArg, ContextValue::String("--seed".to_owned()));
+        inv_none.insert(ContextKind::InvalidArg, ContextValue::String("--max-ticks".to_owned()));
         assert_eq!(
             super::super::map_clap_error(&inv_none, &[]),
-            Err(CliParseError::MissingFlagValue("--seed"))
+            Err(CliParseError::MissingFlagValue("--max-ticks"))
         );
         let mut inv_some = clap::Error::new(ErrorKind::InvalidValue);
-        inv_some.insert(ContextKind::InvalidArg, ContextValue::String("--seed".to_owned()));
+        inv_some.insert(ContextKind::InvalidArg, ContextValue::String("--max-ticks".to_owned()));
         inv_some.insert(ContextKind::InvalidValue, ContextValue::String("nope".to_owned()));
         assert!(matches!(
             super::super::map_clap_error(&inv_some, &[]),
-            Err(CliParseError::InvalidFlagValue { flag: "--seed", value, .. }) if value == "nope"
+            Err(CliParseError::InvalidFlagValue { flag: "--max-ticks", value, .. }) if value == "nope"
         ));
 
         let mut val_no_src = clap::Error::new(ErrorKind::ValueValidation);
-        val_no_src.insert(ContextKind::InvalidArg, ContextValue::String("--seed".to_owned()));
+        val_no_src.insert(ContextKind::InvalidArg, ContextValue::String("--max-ticks".to_owned()));
         val_no_src.insert(ContextKind::InvalidValue, ContextValue::String("bad".to_owned()));
         assert!(matches!(
             super::super::map_clap_error(&val_no_src, &[]),
-            Err(CliParseError::InvalidFlagValue { flag: "--seed", value, .. }) if value == "bad"
+            Err(CliParseError::InvalidFlagValue { flag: "--max-ticks", value, .. }) if value == "bad"
         ));
 
         let mut missing_str = clap::Error::new(ErrorKind::MissingRequiredArgument);
@@ -1387,17 +1450,26 @@ mod parse_cli_args {
         ));
 
         let argv_help =
-            vec!["sym".to_owned(), "demo".to_owned(), "--seed".to_owned(), "--help".to_owned()];
+            vec!["sym".to_owned(), "run".to_owned(), "--max-ticks".to_owned(), "--help".to_owned()];
         assert_eq!(
             super::super::map_clap_error(&clap::Error::new(ErrorKind::DisplayHelp), &argv_help),
-            Err(CliParseError::MissingFlagValue("--seed"))
+            Err(CliParseError::MissingFlagValue("--max-ticks"))
         );
-        let argv_ver =
-            vec!["sym".to_owned(), "demo".to_owned(), "--seed".to_owned(), "--version".to_owned()];
+        let argv_ver = vec![
+            "sym".to_owned(),
+            "run".to_owned(),
+            "--max-ticks".to_owned(),
+            "--version".to_owned(),
+        ];
         assert_eq!(
             super::super::map_clap_error(&clap::Error::new(ErrorKind::DisplayVersion), &argv_ver),
-            Err(CliParseError::MissingFlagValue("--seed"))
+            Err(CliParseError::MissingFlagValue("--max-ticks"))
         );
+    }
+
+    #[test]
+    fn redacts_direct_map_clap_error_values_for_pass_env_flags() {
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
 
         let mut inv_redacted = clap::Error::new(ErrorKind::InvalidValue);
         inv_redacted

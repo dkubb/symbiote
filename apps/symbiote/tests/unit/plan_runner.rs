@@ -1264,6 +1264,7 @@ mod execute_plan_with_spawner_and_clock {
         assert_eq!(checked, Some(()));
     }
 
+    #[cfg(feature = "sim")]
     #[test]
     fn manual_clock_expires_hanging_job_deterministically_without_real_sleep() {
         use symbiote_adapter_cli::{CliTimeoutSecs, StdProcessRunner};
@@ -1312,6 +1313,7 @@ mod execute_plan_with_spawner_and_clock {
         assert_eq!(checked, Some(()));
     }
 
+    #[cfg(feature = "sim")]
     #[test]
     fn manual_clock_enforces_durable_deadline_across_resume_without_real_sleep() {
         use symbiote_adapter_cli::{CliTimeoutSecs, StdProcessRunner};

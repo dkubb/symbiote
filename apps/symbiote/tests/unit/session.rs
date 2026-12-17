@@ -17,6 +17,7 @@ use symbiote_runtime::{
     DispatchedJob, ExpansionProposal, RuntimeError, StoreError, WorkerError, WorkerPort,
     WorkerReport,
 };
+#[cfg(feature = "sim")]
 use symbiote_sim::SimError;
 use verin::ClosedSet;
 
@@ -122,6 +123,7 @@ mod app_error {
     fn displays_and_converts_all_variants() {
         let variants = [
             AppError::from(CliParseError::MissingSubcommand),
+            #[cfg(feature = "sim")]
             AppError::from(SimError::TickBudgetExceeded { limit: 4 }),
             AppError::from(RuntimeError::Kernel(KernelError::SessionNotStarted)),
             AppError::MissingConfig("OPENRESPONSES_MODEL"),
@@ -215,6 +217,7 @@ mod app_error {
             .err()?;
             let pairs = [
                 (AppError::from(CliParseError::MissingSubcommand), CliErrorKind::Parse),
+                #[cfg(feature = "sim")]
                 (AppError::from(SimError::TickBudgetExceeded { limit: 1 }), CliErrorKind::Sim),
                 (
                     AppError::from(RuntimeError::Kernel(KernelError::SessionNotStarted)),
@@ -260,7 +263,10 @@ mod app_error {
                 ),
                 (AppError::Io { operation: "read", detail: "eof".to_owned() }, CliErrorKind::Io),
             ];
+            #[cfg(feature = "sim")]
             assert_eq!(pairs.len(), CliErrorKind::members().len());
+            #[cfg(not(feature = "sim"))]
+            assert_eq!(pairs.len() + 1, CliErrorKind::members().len());
             for (err, expected) in pairs {
                 assert_eq!(err.cli_error_kind(), expected);
             }
@@ -321,6 +327,7 @@ mod app_error {
                     CliExitCode::InDoubt,
                     EXIT_CODE_IN_DOUBT,
                 ),
+                #[cfg(feature = "sim")]
                 (
                     AppError::from(SimError::TickBudgetExceeded { limit: 4 }),
                     CliExitCode::Failure,

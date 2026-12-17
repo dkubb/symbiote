@@ -56,32 +56,35 @@ mod execute_command_with {
 
     #[test]
     fn dispatches_demo_dst_schema_and_all_three_providers_with_fakes() {
-        let demo_cmd = parse_cli_args(["demo", "--seed", "1", "--chaos", "--json"]);
-        assert!(demo_cmd.is_ok());
-        if let Ok(cmd) = demo_cmd {
-            let output = execute_command_with(&cmd, FakeProcessRunner::new(), |_| None);
-            assert!(output.is_ok());
-            if let Ok(raw) = output {
-                let val = serde_json::from_str::<Value>(&raw);
-                assert!(val.is_ok());
-                if let Ok(v) = val {
-                    assert_eq!(v["seed"], 1);
-                    assert_eq!(v["splices_admitted"], 2);
+        #[cfg(feature = "sim")]
+        {
+            let demo_cmd = parse_cli_args(["demo", "--seed", "1", "--chaos", "--json"]);
+            assert!(demo_cmd.is_ok());
+            if let Ok(cmd) = demo_cmd {
+                let output = execute_command_with(&cmd, FakeProcessRunner::new(), |_| None);
+                assert!(output.is_ok());
+                if let Ok(raw) = output {
+                    let val = serde_json::from_str::<Value>(&raw);
+                    assert!(val.is_ok());
+                    if let Ok(v) = val {
+                        assert_eq!(v["seed"], 1);
+                        assert_eq!(v["splices_admitted"], 2);
+                    }
                 }
             }
-        }
 
-        let dst_cmd = parse_cli_args(["dst", "--start-seed", "1", "--seeds", "2", "--json"]);
-        assert!(dst_cmd.is_ok());
-        if let Ok(cmd) = dst_cmd {
-            let output = execute_command_with(&cmd, FakeProcessRunner::new(), |_| None);
-            assert!(output.is_ok());
-            if let Ok(raw) = output {
-                let val = serde_json::from_str::<Value>(&raw);
-                assert!(val.is_ok());
-                if let Ok(v) = val {
-                    assert_eq!(v["seeds_executed"], 2);
-                    assert_eq!(v["oracle_failures"], 0);
+            let dst_cmd = parse_cli_args(["dst", "--start-seed", "1", "--seeds", "2", "--json"]);
+            assert!(dst_cmd.is_ok());
+            if let Ok(cmd) = dst_cmd {
+                let output = execute_command_with(&cmd, FakeProcessRunner::new(), |_| None);
+                assert!(output.is_ok());
+                if let Ok(raw) = output {
+                    let val = serde_json::from_str::<Value>(&raw);
+                    assert!(val.is_ok());
+                    if let Ok(v) = val {
+                        assert_eq!(v["seeds_executed"], 2);
+                        assert_eq!(v["oracle_failures"], 0);
+                    }
                 }
             }
         }
@@ -862,17 +865,20 @@ mod run_cli {
 
     #[test]
     fn runs_demo_dst_schema_and_rejects_invalid_args() {
-        let demo_out = run_cli(["demo"]);
-        assert!(demo_out.is_ok());
-        if let Ok(text) = demo_out {
-            assert!(text.contains("splices_admitted: 2"));
-        }
+        #[cfg(feature = "sim")]
+        {
+            let demo_out = run_cli(["demo"]);
+            assert!(demo_out.is_ok());
+            if let Ok(text) = demo_out {
+                assert!(text.contains("splices_admitted: 2"));
+            }
 
-        let dst_out = run_cli(["dst", "--seeds", "2"]);
-        assert!(dst_out.is_ok());
-        if let Ok(text) = dst_out {
-            assert!(text.contains("seeds_executed: 2"));
-            assert!(text.contains("oracle_failures: 0"));
+            let dst_out = run_cli(["dst", "--seeds", "2"]);
+            assert!(dst_out.is_ok());
+            if let Ok(text) = dst_out {
+                assert!(text.contains("seeds_executed: 2"));
+                assert!(text.contains("oracle_failures: 0"));
+            }
         }
 
         let schema_out = run_cli(["schema"]);

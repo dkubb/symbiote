@@ -1,11 +1,14 @@
 use proptest::prelude::*;
 use symbiote_adapter_cli::{CliProviderKind, OperationalEnvVarName, SecretEnvVarName};
 use symbiote_scheduler::Capacity;
+#[cfg(feature = "sim")]
 use symbiote_sim::SimSeed;
 
+#[cfg(feature = "sim")]
+use super::DemoMode;
 use super::{
-    CliCommand, CliEnvPassthrough, CliParseError, DEFAULT_PLAN_CAPACITY, DemoMode,
-    MAX_PLAN_CAPACITY, OutputFormat, PlanCapacity, ProviderChoice, parse_cli_args,
+    CliCommand, CliEnvPassthrough, CliParseError, DEFAULT_PLAN_CAPACITY, MAX_PLAN_CAPACITY,
+    OutputFormat, PlanCapacity, ProviderChoice, parse_cli_args,
 };
 
 mod plan_capacity {
@@ -62,6 +65,7 @@ mod parse_cli_args {
     use super::*;
 
     proptest! {
+        #[cfg(feature = "sim")]
         #[test]
         fn parses_any_valid_demo_and_dst_flag_combinations(
             seed in any::<u64>(),

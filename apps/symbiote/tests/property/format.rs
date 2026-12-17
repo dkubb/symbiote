@@ -13,13 +13,15 @@ use symbiote_kernel::{
 use symbiote_petri::TransitionId;
 use symbiote_plan::{BoundTask, PlanTask, TaskId, TaskStatus, TaskTitle};
 use symbiote_scheduler::Capacity;
+#[cfg(feature = "sim")]
 use symbiote_sim::{FaultProfile, SimSeed, run_hierarchical_splice_demo, run_seed_sweep};
 
 use super::{
-    CliOutputFormatVersion, format_demo_report, format_dst_reports, format_plan_dry_run,
-    format_plan_run_summary, format_reconcile_summary, format_session_status,
-    format_session_summary,
+    CliOutputFormatVersion, format_plan_dry_run, format_plan_run_summary, format_reconcile_summary,
+    format_session_status, format_session_summary,
 };
+#[cfg(feature = "sim")]
+use super::{format_demo_report, format_dst_reports};
 use crate::cli::{
     CliProviderChoice, MaxTicks, OutputFormat, PlanFilterMode, PlanPath, ProviderChoice,
     ReconcileEvidence, ResumeMode, StateDirPath,
@@ -79,6 +81,7 @@ mod cli_output_format_version {
     }
 }
 
+#[cfg(feature = "sim")]
 mod format_demo_report {
     use super::*;
 
@@ -103,6 +106,7 @@ mod format_demo_report {
     }
 }
 
+#[cfg(feature = "sim")]
 mod format_dst_reports {
     use super::*;
 

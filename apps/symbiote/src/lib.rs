@@ -28,6 +28,7 @@ use symbiote_adapter_cli::{
 };
 use symbiote_adapter_llm::{CurlHttpTransport, OpenResponsesWorkerPort};
 use symbiote_runtime::{ClockPort, SystemClock};
+#[cfg(feature = "sim")]
 use symbiote_sim::{FaultProfile, run_hierarchical_splice_demo, run_seed_sweep};
 
 struct DynProcessRunner<'a>(&'a mut dyn ProcessRunner);
@@ -194,6 +195,7 @@ fn execute_command_dyn(
         CliCommand::Help(text) | CliCommand::Version(text) => {
             Ok(text.as_str().trim_end_matches('\n').to_owned())
         }
+        #[cfg(feature = "sim")]
         CliCommand::Demo(opts) => {
             let profile = match opts.mode {
                 DemoMode::Chaos => FaultProfile::chaos(),
@@ -202,6 +204,7 @@ fn execute_command_dyn(
             let report = run_hierarchical_splice_demo(opts.seed.as_u64(), profile)?;
             Ok(format_demo_report(&report, opts.format))
         }
+        #[cfg(feature = "sim")]
         CliCommand::Dst(opts) => {
             let reports = run_seed_sweep(
                 opts.start_seed.as_u64(),
@@ -315,18 +318,21 @@ pub use crate::cli::{
     AppCommand, CatalogMode, CliCommand, CliEnvPassthrough, CliInfoText, CliParseError,
     CliProviderChoice, DEFAULT_DST_SEEDS, DEFAULT_MAX_BLOCKED_POLLS, DEFAULT_MAX_TICKS,
     DEFAULT_PLAN_CAPACITY, DEFAULT_PLAN_MAX_TICKS, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SEED,
-    DemoMode, DemoOptions, DstOptions, ExecutionMode, GoalText, MAX_BLOCKED_POLLS,
-    MAX_PLAN_CAPACITY, MaxBlockedPolls, MaxTicks, OutputFormat, PlanCapacity, PlanFilterMode,
-    PlanPath, PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileOptions, ReconcileTarget,
-    ResumeMode, RunOptions, RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args,
-    parse_cli_args_os, requested_output_format_os, usage_text,
+    DemoMode, ExecutionMode, GoalText, MAX_BLOCKED_POLLS, MAX_PLAN_CAPACITY, MaxBlockedPolls,
+    MaxTicks, OutputFormat, PlanCapacity, PlanFilterMode, PlanPath, PollIntervalMs, ProviderChoice,
+    ReconcileEvidence, ReconcileOptions, ReconcileTarget, ResumeMode, RunOptions, RunPlanOptions,
+    SeedCount, StateDirPath, StatusOptions, parse_cli_args, parse_cli_args_os,
+    requested_output_format_os, usage_text,
 };
+#[cfg(feature = "sim")]
+pub use crate::cli::{DemoOptions, DstOptions};
 pub use crate::format::{
-    CliOutputFormatVersion, format_cli_error, format_demo_report, format_dst_reports,
-    format_plan_dry_run, format_plan_execution_output, format_plan_run_summary,
-    format_provider_schema, format_reconcile_summary, format_session_status,
-    format_session_summary,
+    CliOutputFormatVersion, format_cli_error, format_plan_dry_run, format_plan_execution_output,
+    format_plan_run_summary, format_provider_schema, format_reconcile_summary,
+    format_session_status, format_session_summary,
 };
+#[cfg(feature = "sim")]
+pub use crate::format::{format_demo_report, format_dst_reports};
 pub use crate::plan_runner::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
     InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,

@@ -1,4 +1,5 @@
 use proptest::prelude::*;
+#[cfg(feature = "sim")]
 use serde_json::Value;
 use symbiote_adapter_cli::FakeProcessRunner;
 
@@ -10,6 +11,7 @@ mod execute_command_with {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(8))]
 
+        #[cfg(feature = "sim")]
         #[test]
         fn demo_json_command_is_deterministic_for_any_seed(seed in any::<u64>()) {
             let seed_arg = seed.to_string();

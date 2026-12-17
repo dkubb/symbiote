@@ -21,6 +21,7 @@ use symbiote_runtime::{
     RuntimeError, StoreError, TickOutcome, UnsupportedFormatVersion, WorkerPort,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+#[cfg(feature = "sim")]
 use symbiote_sim::SimError;
 
 use crate::cli::{
@@ -225,6 +226,7 @@ pub enum AppError {
     /// Command-line argument parsing or validation failed.
     Parse(CliParseError),
     /// Deterministic simulation execution or oracle verification failed.
+    #[cfg(feature = "sim")]
     Sim(SimError),
     /// `Runtime` `Coordinator` failed to start or step a `Session`.
     Runtime(RuntimeError),
@@ -453,8 +455,9 @@ impl AppError {
                 budget_stop_exit_code(*resumability)
             }
             Self::JobsInDoubt(_) => CliExitCode::InDoubt,
-            Self::Sim(_)
-            | Self::Runtime(_)
+            #[cfg(feature = "sim")]
+            Self::Sim(_) => CliExitCode::Failure,
+            Self::Runtime(_)
             | Self::MissingConfig(_)
             | Self::InvalidConfig { .. }
             | Self::SessionHalted(_)
@@ -480,6 +483,7 @@ impl AppError {
     pub const fn cli_error_kind(&self) -> CliErrorKind {
         match self {
             Self::Parse(_) => CliErrorKind::Parse,
+            #[cfg(feature = "sim")]
             Self::Sim(_) => CliErrorKind::Sim,
             Self::Runtime(_) => CliErrorKind::Runtime,
             Self::MissingConfig(_) => CliErrorKind::MissingConfig,
@@ -500,6 +504,7 @@ impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parse(err) => write!(f, "{err}"),
+            #[cfg(feature = "sim")]
             Self::Sim(err) => write!(f, "{err}"),
             Self::Runtime(err) => write!(f, "runtime error: {err}"),
             Self::MissingConfig(name) => write!(f, "missing required configuration: {name}"),
@@ -570,6 +575,7 @@ impl From<CliParseError> for AppError {
     }
 }
 
+#[cfg(feature = "sim")]
 impl From<SimError> for AppError {
     #[inline]
     fn from(err: SimError) -> Self {

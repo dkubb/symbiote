@@ -19,10 +19,11 @@ use symbiote::{
     PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileResolution, ReconcileSummary,
     ReconciledJobEntry, ReconciledJobList, ResumeMode, RunPlanOptions, ScopeRollupList,
     SessionSummary, StateDirPath, StatusDisposition, execute_plan_with_spawner_and_clock,
-    format_demo_report, format_dst_reports, format_plan_dry_run, format_plan_run_summary,
-    format_provider_schema, format_reconcile_summary, format_session_status,
-    format_session_summary, inspect_session_status,
+    format_plan_dry_run, format_plan_run_summary, format_provider_schema, format_reconcile_summary,
+    format_session_status, format_session_summary, inspect_session_status,
 };
+#[cfg(feature = "sim")]
+use symbiote::{format_demo_report, format_dst_reports};
 use symbiote_adapter_cli::{CliExecutionMode, FakeProcessRunner, ThreadedProcessSpawner};
 use symbiote_atlas::ModelName;
 use symbiote_context::Context;
@@ -30,6 +31,7 @@ use symbiote_event_log::EventId;
 use symbiote_kernel::{JobId, SessionId};
 use symbiote_runtime::{FormatVersion, ManualClock};
 use symbiote_scheduler::Capacity;
+#[cfg(feature = "sim")]
 use symbiote_sim::{FaultProfile, SimSeed, run_hierarchical_splice_demo, run_seed_sweep};
 
 fn sorted_object_keys(value: &Value) -> Vec<String> {
@@ -172,55 +174,58 @@ fn plan_bindings_persisted_shape_snapshot() {
 }
 
 fn assert_demo_dst_run_json_shapes(expected_version: &Value) -> Option<()> {
-    let demo_rep = run_hierarchical_splice_demo(1, FaultProfile::clean()).ok()?;
-    let demo_val: Value =
-        serde_json::from_str(&format_demo_report(&demo_rep, OutputFormat::Json)).ok()?;
-    assert_eq!(&demo_val["format_version"], expected_version);
-    assert_eq!(
-        sorted_object_keys(&demo_val),
-        vec![
-            "accepted_events",
-            "cancel_races_tested",
-            "confluence_trials_passed",
-            "crashes_recovered",
-            "final_context",
-            "format_version",
-            "rejected_events",
-            "retries_executed",
-            "scope_rollup",
-            "seed",
-            "splices_admitted",
-            "splices_rejected",
-            "store_faults_recovered",
-            "ticks",
-        ]
-    );
+    #[cfg(feature = "sim")]
+    {
+        let demo_rep = run_hierarchical_splice_demo(1, FaultProfile::clean()).ok()?;
+        let demo_val: Value =
+            serde_json::from_str(&format_demo_report(&demo_rep, OutputFormat::Json)).ok()?;
+        assert_eq!(&demo_val["format_version"], expected_version);
+        assert_eq!(
+            sorted_object_keys(&demo_val),
+            vec![
+                "accepted_events",
+                "cancel_races_tested",
+                "confluence_trials_passed",
+                "crashes_recovered",
+                "final_context",
+                "format_version",
+                "rejected_events",
+                "retries_executed",
+                "scope_rollup",
+                "seed",
+                "splices_admitted",
+                "splices_rejected",
+                "store_faults_recovered",
+                "ticks",
+            ]
+        );
 
-    let sweep = run_seed_sweep(1, 2, FaultProfile::clean()).ok()?;
-    let dst_val: Value =
-        serde_json::from_str(&format_dst_reports(SimSeed::new(1), &sweep, OutputFormat::Json))
-            .ok()?;
-    assert_eq!(&dst_val["format_version"], expected_version);
-    assert_eq!(
-        sorted_object_keys(&dst_val),
-        vec![
-            "format_version",
-            "oracle_failures",
-            "reports",
-            "seeds_executed",
-            "start_seed",
-            "total_accepted_events",
-            "total_cancel_races_tested",
-            "total_confluence_trials_passed",
-            "total_crashes_recovered",
-            "total_rejected_events",
-            "total_retries_executed",
-            "total_splices_admitted",
-            "total_splices_rejected",
-            "total_store_faults_recovered",
-            "total_ticks",
-        ]
-    );
+        let sweep = run_seed_sweep(1, 2, FaultProfile::clean()).ok()?;
+        let dst_val: Value =
+            serde_json::from_str(&format_dst_reports(SimSeed::new(1), &sweep, OutputFormat::Json))
+                .ok()?;
+        assert_eq!(&dst_val["format_version"], expected_version);
+        assert_eq!(
+            sorted_object_keys(&dst_val),
+            vec![
+                "format_version",
+                "oracle_failures",
+                "reports",
+                "seeds_executed",
+                "start_seed",
+                "total_accepted_events",
+                "total_cancel_races_tested",
+                "total_confluence_trials_passed",
+                "total_crashes_recovered",
+                "total_rejected_events",
+                "total_retries_executed",
+                "total_splices_admitted",
+                "total_splices_rejected",
+                "total_store_faults_recovered",
+                "total_ticks",
+            ]
+        );
+    }
 
     let run_summary = SessionSummary {
         provider: ProviderChoice::Agy,
@@ -432,6 +437,7 @@ fn cli_output_json_shape_snapshot() {
     assert_eq!(checked, Some(()));
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn sim_v1_golden_fixtures_match_canonical_formatter_outputs() {
     let checked = (|| -> Option<()> {

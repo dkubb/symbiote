@@ -3,11 +3,12 @@ use symbiote_context::Context;
 use symbiote_kernel::{
     ROOT_SCOPE_ID, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, ScopeRollup,
 };
+#[cfg(feature = "sim")]
 use symbiote_sim::{FaultProfile, SimSeed, run_hierarchical_splice_demo, run_seed_sweep};
 
-use super::{
-    format_demo_report, format_dst_reports, format_provider_schema, format_session_summary,
-};
+#[cfg(feature = "sim")]
+use super::{format_demo_report, format_dst_reports};
+use super::{format_provider_schema, format_session_summary};
 use crate::cli::{MaxTicks, OutputFormat, ProviderChoice};
 use crate::session::{EventCount, ScopeRollupList, SessionSummary};
 
@@ -53,6 +54,7 @@ mod cli_output_format_version {
     }
 }
 
+#[cfg(feature = "sim")]
 mod format_demo_report {
     use super::*;
 
@@ -90,6 +92,7 @@ mod format_demo_report {
     }
 }
 
+#[cfg(feature = "sim")]
 mod format_dst_reports {
     use super::*;
 

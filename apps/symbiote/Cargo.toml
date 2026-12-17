@@ -16,6 +16,8 @@ tier = 5
 verify = true
 
 [features]
+default = ["sim"]
+sim = ["dep:symbiote-sim"]
 verus = [
     "verin/verus",
     "symbiote-adapter-cli/verus",
@@ -28,7 +30,7 @@ verus = [
     "symbiote-plan/verus",
     "symbiote-runtime/verus",
     "symbiote-scheduler/verus",
-    "symbiote-sim/verus",
+    "symbiote-sim?/verus",
     "dep:vstd",
 ]
 
@@ -66,7 +68,7 @@ symbiote-petri       = { path = "../../crates/symbiote-petri" }
 symbiote-plan        = { path = "../../crates/symbiote-plan" }
 symbiote-runtime     = { path = "../../crates/symbiote-runtime" }
 symbiote-scheduler   = { path = "../../crates/symbiote-scheduler" }
-symbiote-sim         = { path = "../../crates/symbiote-sim" }
+symbiote-sim         = { path = "../../crates/symbiote-sim", optional = true }
 verin                = { workspace = true }
 vstd                 = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 

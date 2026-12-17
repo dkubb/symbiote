@@ -3,9 +3,12 @@
 use core::fmt::Write as _;
 use core::num::NonZeroU8;
 
-use serde_json::{Map, Value, json};
+#[cfg(feature = "sim")]
+use serde_json::Map;
+use serde_json::{Value, json};
 use symbiote_adapter_cli::provider_response_json_schema;
 use symbiote_kernel::ScopeRollup;
+#[cfg(feature = "sim")]
 use symbiote_sim::{SimReport, SimSeed};
 
 use crate::cli::OutputFormat;
@@ -75,6 +78,7 @@ fn scope_rollup_json(rollup: &[ScopeRollup]) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "sim")]
 fn demo_report_json_value(report: &SimReport) -> Map<String, Value> {
     Map::from_iter([
         ("seed".to_owned(), Value::from(report.seed.as_u64())),
@@ -112,6 +116,7 @@ fn append_scope_rollup_lines(out: &mut String, rollup: &[ScopeRollup]) {
 }
 
 /// Format a single `demo` [`SimReport`] according to [`OutputFormat`].
+#[cfg(feature = "sim")]
 #[must_use]
 pub fn format_demo_report(report: &SimReport, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
@@ -142,6 +147,7 @@ pub fn format_demo_report(report: &SimReport, format: OutputFormat) -> String {
 }
 
 /// Format a completed multi-seed `dst` sweep according to [`OutputFormat`].
+#[cfg(feature = "sim")]
 #[must_use]
 pub fn format_dst_reports(
     start_seed: SimSeed,

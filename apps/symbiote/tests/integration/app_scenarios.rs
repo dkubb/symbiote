@@ -21,29 +21,35 @@ use symbiote::{
     execute_session_with_worker, inspect_session_status, parse_cli_args,
     resolve_openresponses_config, run_cli, starter_catalog_ids,
 };
+#[cfg(feature = "sim")]
+use symbiote_adapter_cli::{ChildEnvPolicy, CliTimeoutSecs, StdProcessRunner};
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliTimeoutSecs, CommandSpec, FakeProcessRunner, ProcessError, ProcessExit,
-    ProcessOutput, ProcessRunner, SharedProcessRunner, StdProcessRunner, ThreadedProcessSpawner,
+    CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessRunner,
+    SharedProcessRunner, ThreadedProcessSpawner,
 };
 use symbiote_adapter_llm::{FakeHttpTransport, OpenResponsesWorkerPort};
-use symbiote_kernel::{
-    CapabilityId, EpochMillis, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId,
-};
+#[cfg(feature = "sim")]
+use symbiote_kernel::EpochMillis;
+use symbiote_kernel::{CapabilityId, FailureKind, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId};
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
+#[cfg(feature = "sim")]
+use symbiote_runtime::{ClockPort, MonotonicInstant};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, ExpansionProposal, ManualClock, MonotonicInstant, WorkerError,
-    WorkerPort, WorkerReport,
+    DispatchedJob, ExpansionProposal, ManualClock, WorkerError, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::Capacity;
+#[cfg(feature = "sim")]
 use symbiote_sim::{EXPECTED_DEMO_CONTEXT, SimChildScript, SimClock, SimProcessControlPort};
 
+#[cfg(feature = "sim")]
 fn canonical_context() -> Vec<String> {
     EXPECTED_DEMO_CONTEXT.iter().map(|s| (*s).to_owned()).collect()
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-01`).
+#[cfg(feature = "sim")]
 #[test]
 fn app_01_clean_demo_emits_human_readable_metrics_scope_rollup_and_canonical_context() {
     let result = run_cli(["demo"]);
@@ -62,6 +68,7 @@ fn app_01_clean_demo_emits_human_readable_metrics_scope_rollup_and_canonical_con
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-02`).
+#[cfg(feature = "sim")]
 #[test]
 fn app_02_chaos_json_demo_emits_structured_metrics_scope_rollup_and_canonical_context() {
     let result = run_cli(["demo", "--seed", "7", "--chaos", "--json"]);
@@ -101,6 +108,7 @@ fn app_02_chaos_json_demo_emits_structured_metrics_scope_rollup_and_canonical_co
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-03`).
+#[cfg(feature = "sim")]
 #[test]
 fn app_03_dst_multi_seed_chaos_sweep_reports_zero_oracle_failures_in_text_and_json() {
     let text_res = run_cli(["dst", "--start-seed", "1", "--seeds", "5"]);
@@ -361,14 +369,28 @@ fn app_07_invalid_flags_domain_violations_and_secret_cli_flags_fail_closed() {
         parse_cli_args(["bogus"]),
         Err(CliParseError::UnknownSubcommand("bogus".to_owned()))
     );
-    assert_eq!(
-        parse_cli_args(["demo", "--unknown"]),
-        Err(CliParseError::UnknownFlag("--unknown".to_owned()))
-    );
-    assert!(matches!(
-        parse_cli_args(["dst", "--seeds", "0"]),
-        Err(CliParseError::InvalidFlagValue { flag: "--seeds", .. })
-    ));
+    #[cfg(feature = "sim")]
+    {
+        assert_eq!(
+            parse_cli_args(["demo", "--unknown"]),
+            Err(CliParseError::UnknownFlag("--unknown".to_owned()))
+        );
+        assert!(matches!(
+            parse_cli_args(["dst", "--seeds", "0"]),
+            Err(CliParseError::InvalidFlagValue { flag: "--seeds", .. })
+        ));
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        assert_eq!(
+            parse_cli_args(["demo"]),
+            Err(CliParseError::UnknownSubcommand("demo".to_owned()))
+        );
+        assert_eq!(
+            parse_cli_args(["dst"]),
+            Err(CliParseError::UnknownSubcommand("dst".to_owned()))
+        );
+    }
     assert_eq!(
         parse_cli_args(["run", "--provider", "openresponses", "--goal", "g", "--api-key", "sk-x"]),
         Err(CliParseError::SecretFlagForbidden("--api-key"))
@@ -403,11 +425,8 @@ fn app_07_invalid_flags_domain_violations_and_secret_cli_flags_fail_closed() {
     );
 }
 
-/// Bound to `spec/features/app.feature` (`@APP-08`).
-#[test]
-fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flags() {
-    let bin = env!("CARGO_BIN_EXE_sym");
-
+#[cfg(feature = "sim")]
+fn assert_app_08_sim_subcommands(bin: &str) {
     let demo = Command::new(bin).arg("demo").output();
     assert!(demo.is_ok());
     if let Ok(out) = demo {
@@ -438,6 +457,15 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
         assert!(stdout.contains("seeds_executed: 3"));
         assert!(stdout.contains("oracle_failures: 0"));
     }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-08`).
+#[test]
+fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flags() {
+    let bin = env!("CARGO_BIN_EXE_sym");
+
+    #[cfg(feature = "sim")]
+    assert_app_08_sim_subcommands(bin);
 
     let schema = Command::new(bin).arg("schema").output();
     assert!(schema.is_ok());
@@ -447,7 +475,7 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
         assert!(serde_json::from_str::<Value>(&stdout).is_ok());
     }
 
-    let bad = Command::new(bin).args(["demo", "--not-a-flag"]).output();
+    let bad = Command::new(bin).args(["schema", "--not-a-flag"]).output();
     assert!(bad.is_ok());
     if let Ok(out) = bad {
         assert_eq!(out.status.code(), Some(2));
@@ -465,7 +493,14 @@ fn app_08_live_symbiote_binary_executes_demo_dst_schema_and_rejects_invalid_flag
         assert!(!stderr.contains("sk-binary-secret-marker-42"));
     }
 
-    for help_args in [vec!["--help"], vec!["-h"], vec!["help"], vec!["demo", "--help"]] {
+    for help_args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["help"],
+        #[cfg(feature = "sim")]
+        vec!["demo", "--help"],
+        vec!["schema", "--help"],
+    ] {
         let help = Command::new(bin).args(&help_args).output();
         assert!(help.is_ok());
         if let Ok(out) = help {
@@ -2248,7 +2283,7 @@ fn app_18_symbiote_binary_alias_matches_sym_cli_behavior() {
         }
     }
 
-    let unknown = Command::new(alias_bin).args(["demo", "--not-a-flag"]).output();
+    let unknown = Command::new(alias_bin).args(["schema", "--not-a-flag"]).output();
     assert!(unknown.is_ok());
     if let Ok(out) = unknown {
         assert_eq!(out.status.code(), Some(2));
@@ -2761,6 +2796,7 @@ tasks:
     assert_eq!(checked, Some(()));
 }
 
+#[cfg(feature = "sim")]
 fn app_22_plan_options(
     plan_path: PlanPath,
     state_dir: Option<StateDirPath>,
@@ -2787,6 +2823,7 @@ fn app_22_plan_options(
     }
 }
 
+#[cfg(feature = "sim")]
 fn app_22_verify_virtual_timeout(plan_path: PlanPath, ok_a: Vec<u8>) {
     let sim_clock = Arc::new(SimClock::with_origin(
         MonotonicInstant::ZERO,
@@ -2829,6 +2866,7 @@ fn app_22_verify_virtual_timeout(plan_path: PlanPath, ok_a: Vec<u8>) {
     );
 }
 
+#[cfg(feature = "sim")]
 fn app_22_assert_tb_durable_deadline(
     state_dir_path: &Path,
     first_job: JobId,
@@ -2864,6 +2902,7 @@ fn app_22_assert_tb_durable_deadline(
     Some(())
 }
 
+#[cfg(feature = "sim")]
 fn app_22_verify_durable_deadline_recovery(
     state_dir_path: &Path,
     plan_path: PlanPath,
@@ -2968,6 +3007,7 @@ fn app_22_verify_durable_deadline_recovery(
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-22`).
+#[cfg(feature = "sim")]
 #[test]
 fn app_22_plan_runner_injects_virtual_clock_for_timeouts_and_durable_deadline_recovery() {
     let checked = (|| -> Option<()> {
@@ -2995,6 +3035,7 @@ fn app_22_plan_runner_injects_virtual_clock_for_timeouts_and_durable_deadline_re
     assert_eq!(checked, Some(()));
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn run_command_forwards_scoped_child_env_policies_through_dyn_process_runner_to_std_process_runner()
 {
@@ -3098,6 +3139,7 @@ fn run_command_forwards_scoped_child_env_policies_through_dyn_process_runner_to_
     }
 }
 
+#[cfg(feature = "sim")]
 #[test]
 fn run_plan_forwards_scoped_child_env_policies_through_sync_and_pinned_spawners() {
     let checked = (|| -> Option<()> {
@@ -3198,6 +3240,7 @@ fn run_plan_forwards_scoped_child_env_policies_through_sync_and_pinned_spawners(
     assert_eq!(checked, Some(()));
 }
 
+#[cfg(feature = "sim")]
 fn verify_plan_bindings_rejects_future_and_invalid_versions(
     resume_opts: &RunPlanOptions,
     state_dir: &StateDirPath,
@@ -3290,6 +3333,7 @@ fn verify_plan_bindings_rejects_future_and_invalid_versions(
     Some(())
 }
 
+#[cfg(feature = "sim")]
 fn verify_v0_and_v1_plan_bindings_resume_and_status(
     resume_opts: &RunPlanOptions,
     state_dir: &StateDirPath,
@@ -3348,6 +3392,7 @@ fn verify_v0_and_v1_plan_bindings_resume_and_status(
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-23`).
+#[cfg(feature = "sim")]
 #[test]
 fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_future_versions() {
     let checked = (|| -> Option<()> {
@@ -3930,12 +3975,15 @@ fn verify_app_26_other_cli_json_subcommands(
     state_dir: StateDirPath,
     expected_version: u64,
 ) -> Option<()> {
-    let demo_json: Value = serde_json::from_str(&run_cli(["demo", "--json"]).ok()?).ok()?;
-    assert_eq!(demo_json["format_version"].as_u64(), Some(expected_version));
+    #[cfg(feature = "sim")]
+    {
+        let demo_json: Value = serde_json::from_str(&run_cli(["demo", "--json"]).ok()?).ok()?;
+        assert_eq!(demo_json["format_version"].as_u64(), Some(expected_version));
 
-    let dst_json: Value =
-        serde_json::from_str(&run_cli(["dst", "--seeds", "1", "--json"]).ok()?).ok()?;
-    assert_eq!(dst_json["format_version"].as_u64(), Some(expected_version));
+        let dst_json: Value =
+            serde_json::from_str(&run_cli(["dst", "--seeds", "1", "--json"]).ok()?).ok()?;
+        assert_eq!(dst_json["format_version"].as_u64(), Some(expected_version));
+    }
 
     let dry_json: Value = serde_json::from_str(
         &run_cli(["run-plan", plan_path.as_str(), "--dry-run", "--json"]).ok()?,
@@ -5273,7 +5321,9 @@ fn app_34_cli_help_output_omits_internal_rust_symbol_names() {
         ];
         let invocations: &[&[&str]] = &[
             &["--help"],
+            #[cfg(feature = "sim")]
             &["demo", "--help"],
+            #[cfg(feature = "sim")]
             &["dst", "--help"],
             &["schema", "--help"],
             &["run", "--help"],

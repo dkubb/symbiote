@@ -20,6 +20,7 @@ use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_kernel::JobId;
 use symbiote_plan::PlanFilter;
 use symbiote_scheduler::Capacity;
+#[cfg(feature = "sim")]
 use symbiote_sim::SimSeed;
 
 verin::verus! {
@@ -71,6 +72,7 @@ verin::verus! {
 }
 
 /// Closed set of supported `symbiote` CLI subcommands.
+#[cfg(feature = "sim")]
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AppCommand {
@@ -80,6 +82,28 @@ pub enum AppCommand {
     /// Execute a multi-seed chaos Deterministic Simulation Testing sweep.
     #[verin(wire = "dst")]
     Dst,
+    /// Emit the structured provider response JSON Schema.
+    #[verin(wire = "schema")]
+    Schema,
+    /// Execute a live provider `Session` wired through `Coordinator`.
+    #[verin(wire = "run")]
+    Run,
+    /// Compile and execute a `dag-chart` `plan.yaml` through concurrent CLI workers.
+    #[verin(wire = "run-plan")]
+    RunPlan,
+    /// Inspect a durable `Session` state directory read-only.
+    #[verin(wire = "status")]
+    Status,
+    /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
+    #[verin(wire = "reconcile")]
+    Reconcile,
+}
+
+/// Closed set of supported `symbiote` CLI subcommands (simulator feature disabled).
+#[cfg(not(feature = "sim"))]
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AppCommand {
     /// Emit the structured provider response JSON Schema.
     #[verin(wire = "schema")]
     Schema,
@@ -384,6 +408,7 @@ pub enum DemoMode {
 }
 
 /// Validated options for the `demo` subcommand.
+#[cfg(feature = "sim")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DemoOptions {
     /// Explicit seed passed to `symbiote_sim::run_hierarchical_splice_demo`.
@@ -394,6 +419,7 @@ pub struct DemoOptions {
     pub format: OutputFormat,
 }
 
+#[cfg(feature = "sim")]
 impl Default for DemoOptions {
     #[inline]
     fn default() -> Self {
@@ -402,6 +428,7 @@ impl Default for DemoOptions {
 }
 
 /// Validated options for the `dst` subcommand.
+#[cfg(feature = "sim")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DstOptions {
     /// Starting seed for `symbiote_sim::run_seed_sweep`.
@@ -412,6 +439,7 @@ pub struct DstOptions {
     pub format: OutputFormat,
 }
 
+#[cfg(feature = "sim")]
 impl Default for DstOptions {
     #[inline]
     fn default() -> Self {
@@ -663,8 +691,10 @@ pub enum CliCommand {
     /// Emit rendered CLI version text and exit with status `0`.
     Version(CliInfoText),
     /// Execute the hierarchical `WorkflowNet` dynamic `Splice` demo.
+    #[cfg(feature = "sim")]
     Demo(DemoOptions),
     /// Execute a multi-seed chaos Deterministic Simulation Testing sweep.
+    #[cfg(feature = "sim")]
     Dst(DstOptions),
     /// Emit the structured provider response JSON Schema.
     Schema,
@@ -774,17 +804,32 @@ impl core::error::Error for CliParseError {}
 #[inline]
 #[must_use]
 pub const fn usage_text() -> &'static str {
-    concat!(
-        "Usage: sym <command> [options]\n",
-        "Commands:\n",
-        "  demo     [--seed <u64>] [--chaos] [--json]\n",
-        "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
-        "  schema\n",
-        "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
-        "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
-        "  status    <state-dir> [--json]\n",
-        "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
-    )
+    #[cfg(feature = "sim")]
+    {
+        concat!(
+            "Usage: sym <command> [options]\n",
+            "Commands:\n",
+            "  demo     [--seed <u64>] [--chaos] [--json]\n",
+            "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
+            "  schema\n",
+            "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
+            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
+            "  status    <state-dir> [--json]\n",
+            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
+        )
+    }
+    #[cfg(not(feature = "sim"))]
+    {
+        concat!(
+            "Usage: sym <command> [options]\n",
+            "Commands:\n",
+            "  schema\n",
+            "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
+            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--json]\n",
+            "  status    <state-dir> [--json]\n",
+            "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
+        )
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -803,8 +848,10 @@ struct ClapCli {
 #[derive(Subcommand, Debug)]
 enum ClapCommand {
     /// Run the hierarchical dynamic-splice workflow simulation demo.
+    #[cfg(feature = "sim")]
     Demo(ClapDemoArgs),
     /// Run a multi-seed chaos deterministic simulation sweep.
+    #[cfg(feature = "sim")]
     Dst(ClapDstArgs),
     /// Emit the structured provider response JSON Schema.
     Schema,
@@ -819,6 +866,7 @@ enum ClapCommand {
     Reconcile(ClapReconcileArgs),
 }
 
+#[cfg(feature = "sim")]
 #[derive(Args, Debug)]
 struct ClapDemoArgs {
     /// Explicit seed for the hierarchical workflow simulation demo.
@@ -832,6 +880,7 @@ struct ClapDemoArgs {
     json: bool,
 }
 
+#[cfg(feature = "sim")]
 #[derive(Args, Debug)]
 struct ClapDstArgs {
     /// Starting seed for the multi-seed deterministic simulation sweep.
@@ -980,10 +1029,12 @@ struct ClapReconcileArgs {
     json: bool,
 }
 
+#[cfg(feature = "sim")]
 fn parse_sim_seed_value(raw: &str) -> Result<SimSeed, String> {
     raw.parse::<u64>().map(SimSeed::new).map_err(|err| err.to_string())
 }
 
+#[cfg(feature = "sim")]
 fn parse_seed_count_value(raw: &str) -> Result<SeedCount, String> {
     SeedCount::from_str(raw).map_err(|err| err.to_string())
 }
@@ -1094,10 +1145,14 @@ fn matched_secret_flag_bytes(arg: &[u8]) -> Option<&'static str> {
 fn canonical_flag_name(raw: &str) -> &'static str {
     let head = raw.split_whitespace().next().unwrap_or(raw);
     match head {
+        #[cfg(feature = "sim")]
         "--seed" => "--seed",
+        #[cfg(feature = "sim")]
         "--chaos" => "--chaos",
         "--json" => "--json",
+        #[cfg(feature = "sim")]
         "--start-seed" => "--start-seed",
+        #[cfg(feature = "sim")]
         "--seeds" => "--seeds",
         "--provider" => "--provider",
         "--goal" => "--goal",
@@ -1142,8 +1197,11 @@ fn bound_cli_info_text(raw: String) -> Result<CliInfoText, CliParseError> {
 
 fn value_taking_flag_name(token: &str) -> Option<&'static str> {
     match token {
+        #[cfg(feature = "sim")]
         "--seed" => Some("--seed"),
+        #[cfg(feature = "sim")]
         "--start-seed" => Some("--start-seed"),
+        #[cfg(feature = "sim")]
         "--seeds" => Some("--seeds"),
         "--provider" => Some("--provider"),
         "--goal" => Some("--goal"),
@@ -1362,11 +1420,13 @@ fn parse_cli_args_os_vec(raw_args: Vec<OsString>) -> Result<CliCommand, CliParse
     };
 
     match parsed.command {
+        #[cfg(feature = "sim")]
         ClapCommand::Demo(args) => Ok(CliCommand::Demo(DemoOptions {
             seed: args.seed.unwrap_or(SimSeed::new(DEFAULT_SEED)),
             mode: if args.chaos { DemoMode::Chaos } else { DemoMode::Clean },
             format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
         })),
+        #[cfg(feature = "sim")]
         ClapCommand::Dst(args) => Ok(CliCommand::Dst(DstOptions {
             start_seed: args.start_seed.unwrap_or(SimSeed::new(DEFAULT_SEED)),
             seeds: args.seeds.unwrap_or(SeedCount::const_new::<DEFAULT_DST_SEEDS>()),
