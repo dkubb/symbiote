@@ -5893,6 +5893,231 @@ mod durable_persistence_scenarios {
         assert_eq!(checked, Some(()));
     }
 
+    struct DigestlessStore<S> {
+        inner: S,
+    }
+
+    impl<S: symbiote_runtime::EventLogStore> symbiote_runtime::EventLogStore for DigestlessStore<S> {
+        fn load_snapshot(
+            &self,
+        ) -> Result<symbiote_runtime::EventLogSnapshot, symbiote_runtime::StoreError> {
+            self.inner.load_snapshot()
+        }
+
+        fn persist_accepted(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+        ) -> Result<(), symbiote_runtime::StoreError> {
+            self.inner.persist_accepted(event)
+        }
+
+        fn persist_accepted_with_metadata(
+            &mut self,
+            event: &symbiote_event_log::Accepted<Fact>,
+            _metadata: &symbiote_runtime::AcceptedReportMetadata,
+        ) -> Result<(), symbiote_runtime::StoreError> {
+            self.inner.persist_accepted(event)
+        }
+
+        fn accepted_report_metadata(
+            &self,
+            _event_id: symbiote_event_log::EventId,
+        ) -> Option<symbiote_runtime::AcceptedReportMetadata> {
+            None
+        }
+
+        fn persist_rejected(
+            &mut self,
+            id: symbiote_event_log::EventId,
+            reason: &str,
+        ) -> Result<(), symbiote_runtime::StoreError> {
+            self.inner.persist_rejected(id, reason)
+        }
+
+        fn persist_rejected_with_cursor(
+            &mut self,
+            id: symbiote_event_log::EventId,
+            reason: &str,
+            _cursor: Option<(JobId, symbiote_runtime::JobReportCursor)>,
+        ) -> Result<(), symbiote_runtime::StoreError> {
+            self.inner.persist_rejected(id, reason)
+        }
+
+        fn persist_job_report_cursor(
+            &mut self,
+            _job: JobId,
+            _next_expected: symbiote_runtime::JobReportCursor,
+        ) -> Result<(), symbiote_runtime::StoreError> {
+            Ok(())
+        }
+
+        fn job_report_cursors(
+            &self,
+        ) -> std::collections::BTreeMap<JobId, symbiote_runtime::JobReportCursor> {
+            std::collections::BTreeMap::new()
+        }
+    }
+
+    #[test]
+    fn digestless_validation_rejected_recovery_requires_durable_original_evidence() {
+        use super::DurableAckWorker;
+        use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+        use symbiote_runtime::{TickKind, WorkerPort};
+
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+
+            let dir = TempSessionDir::new("rt21-digestless-val-rej").ok()?;
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let (ctx_log, ctx_store) = persistence.open_context_log::<String>().ok()?;
+            let mut live = Coordinator::with_context_sink(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                DurableAckWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctx_store,
+                ctx_log,
+            );
+            drop(
+                live.start_session(
+                    SessionId::const_new::<374>(),
+                    wf,
+                    Context::try_new(vec!["a".to_owned()]).ok()?,
+                    tag,
+                )
+                .ok()?,
+            );
+            for _ in 0..2 {
+                assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            }
+            live.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let oversized = WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES)],
+                expansion: None,
+            };
+            live.worker_mut().reports.push_back(oversized.clone());
+            let mut unseq_before_ack = live.worker().clone();
+            assert_eq!(unseq_before_ack.poll_durable_report(), Some(oversized));
+            assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+            // Even on the live Coordinator, replacing the worker with a DIFFERENT
+            // byte-overflowing Succeeded report MUST NOT auto-ack via ValidationRejected.
+            let mut forged_worker = live.worker().clone();
+            let forged_oversized = WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["y".repeat(MAX_CONTEXT_TOTAL_BYTES)],
+                expansion: None,
+            };
+            forged_worker.reports.push_back(forged_oversized.clone());
+            assert_eq!(forged_worker.poll_durable_report(), Some(forged_oversized));
+            *live.worker_mut() = forged_worker;
+            assert!(live.worker().unacknowledged_report().is_some());
+            assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+            drop(live);
+
+            // Fresh digestless reopen (accepted_report_metadata == None) fails closed.
+            let reopened = SessionPersistence::open(dir.path()).ok()?;
+            let (reopened_log, reopened_store) = reopened.open_context_log::<String>().ok()?;
+            let digestless = DigestlessStore { inner: reopened.open_event_log().ok()? };
+            let mut recovered = Coordinator::recover_with_context_sink(
+                digestless,
+                InMemoryPatternCatalog::new(),
+                unseq_before_ack,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                reopened_store,
+                reopened_log,
+            )
+            .ok()?;
+            assert!(recovered.worker().unacknowledged_report().is_some());
+            assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn digestless_succeeded_recovery_exercises_extend_checked_bytes_on_overflow() {
+        use super::DurableAckWorker;
+        use symbiote_context::MAX_CONTEXT_TOTAL_BYTES;
+        use symbiote_runtime::{TickKind, WorkerPort};
+
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let oversized = WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES)],
+                expansion: None,
+            };
+
+            let dir = TempSessionDir::new("rt21-digestless-succeeded-overflow").ok()?;
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let (ctx_log, ctx_store) = persistence.open_context_log::<String>().ok()?;
+            let mut live = Coordinator::with_context_sink(
+                persistence.open_event_log().ok()?,
+                InMemoryPatternCatalog::new(),
+                DurableAckWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ctx_store,
+                ctx_log,
+            );
+            drop(
+                live.start_session(
+                    SessionId::const_new::<375>(),
+                    wf,
+                    Context::try_new(vec!["a".to_owned()]).ok()?,
+                    tag,
+                )
+                .ok()?,
+            );
+            for _ in 0..2 {
+                assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            }
+            live.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            live.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["small".to_owned()],
+                expansion: None,
+            });
+            assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let mut overflow_worker = live.worker().clone();
+            drop(live);
+            overflow_worker.reports.push_back(oversized.clone());
+            assert_eq!(overflow_worker.poll_durable_report(), Some(oversized));
+
+            let reopened = SessionPersistence::open(dir.path()).ok()?;
+            let (reopened_log, reopened_store) = reopened.open_context_log::<String>().ok()?;
+            let digestless = DigestlessStore { inner: reopened.open_event_log().ok()? };
+            let mut recovered = Coordinator::recover_with_context_sink(
+                digestless,
+                InMemoryPatternCatalog::new(),
+                overflow_worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                reopened_store,
+                reopened_log,
+            )
+            .ok()?;
+            assert!(recovered.worker().unacknowledged_report().is_some());
+            assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     #[test]
     fn file_backed_job_report_seq_max_persists_exhausted_cursor_across_reopen() {
         use super::DurableAckWorker;
