@@ -256,13 +256,13 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And premature late notifications for non-terminal, Succeeded, or unknown Jobs still refuse cleanly with report-refused
       And the healthy main branch completes the Session with replay parity
 
-  Rule: Non-persistent and durable ContextStores enforce the identical Context byte limit early
+  Rule: Non-persistent and durable ContextStores enforce the identical Context byte limit by construction and observe 1x soft-limit crossings
 
     @RT-25
     Scenario: Coordinator handles oversized Contexts identically across non-persistent and durable stores
       Given both a non-persistent Coordinator and a durable Coordinator configured with the maximum Context byte limit
-      When Session start receives an initial Context exceeding the maximum Context byte limit
-      Then both Coordinators fail early with a Context byte-limit-exceeded error without writing partial durable state
+      When a caller attempts to construct an initial Context exceeding the maximum Context byte limit
+      Then construction fails closed with a Context byte-limit-exceeded error before either Coordinator can write state
       And when a success report or a fan-in atomic Job exceeds the maximum Context byte limit, both Coordinators retire the Job durably with validation rejection without stranding pending reports, blocking cancellation or sibling Jobs, writing oversized Contexts, or dispatching oversized inputs
       And when a Terminal side-branch Composite Transition join exceeds the maximum Context byte limit, both Coordinators emit a record-too-large CompositeEntryRejectionReason once and complete the healthy main path
 

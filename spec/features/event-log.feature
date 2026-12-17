@@ -95,6 +95,12 @@ Feature: Causal EventLog admission
     Then the snapshot exposes accepted [1:1, 2:1] and rejected {3:1}
     And restoring into a fresh EventLog reproduces an identical identifier snapshot
 
+  # Bounds Policy (1x expected worst case -> 2x hard ceiling):
+  # - Accepted events and rejected EventId capacity share one positive domain (1..=65,536):
+  #   expected worst case 32,768 -> hard ceiling 65,536.
+  # - Downstream ContextStore entries, report cursors, status jobs, and scope rollups derive
+  #   their hard ceilings from this single event-capacity domain.
+
   @EL-13
   Scenario: Bound rejected EventId set growth after rejected capacity is reached
     Given an EventLog configured with maximum capacity 2 containing accepted EventIds 1:1 and 1:2

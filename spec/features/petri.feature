@@ -102,6 +102,10 @@ Feature: Constrained Colored PetriNet and Hierarchical WorkflowNet
       When Splice runs on each invalid case
       Then Splice returns the matching typed Splice rejection
 
+    # Bounds Policy (1x expected worst case -> 2x hard ceiling):
+    # - Transition output places are held in a bounded collection:
+    #   expected worst case 32 output places -> hard ceiling 64 output places.
+
     @PETRI-13
     Scenario: Isolated continuation splice preserves parent and continuation WorkflowNet invariants across repeated and Terminal-target splices
       Given a validated parent WorkflowNet with target Transition T outputting to an output Place or a Terminal Place and two child WorkflowNets C1 and C2

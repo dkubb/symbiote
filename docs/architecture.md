@@ -148,19 +148,25 @@ exceptions:
 ### Tier 0 — Pure Foundations
 
 - **`symbiote-petri`:** Generic constrained Colored Petri Net (`PlaceId`,
-    `TransitionId`, `PortKind::Dependency | Control`, `InputPort`, `Transition`,
-    `PetriNet` with `ConflictsResolved`, non-FIFO receipt `Marking`, `fire`) and
-    Hierarchical `WorkflowNet` (`entry`, `exit`, `Terminal`, `Atomic` vs.
-    `Composite` transition bodies, and safe `splice`).
+    `TransitionId`, `PortKind::Dependency | Control`, `InputPort`, bounded
+    `TransitionOutputs` enforcing `<= 64` output places (`2x` expected worst
+    case `32`), `Transition`, `PetriNet` with `ConflictsResolved`, non-FIFO
+    receipt `Marking`, `fire`) and Hierarchical `WorkflowNet` (`entry`, `exit`,
+    `Terminal`, `Atomic` vs. `Composite` transition bodies, and safe `splice`).
 - **`symbiote-event-log`:** Timestamp-free causal `EventLog` (`ProducerId`,
-    `LocalSeq`, `EventId`, `CausalRecord`, `Proposal`, sealed `Accepted<E>`,
-    permanent rejected-ID consumption up to `max_rejected` with non-persisted
+    `LocalSeq`, `EventId`, `EventCapacity` `1..=65_536` (`2x` expected worst
+    case `32_768`), bounded `RejectedIdSet` returning typed `RejectedIdSetFull`,
+    `CausalRecord`, `Proposal`, sealed `Accepted<E>`, permanent rejected-ID
+    consumption up to `EventCapacity` with non-persisted
     `Refusal::CapacityExceeded` once rejected capacity is exhausted, causal
     closure, same-producer causal monotonicity, and view-independent
     `causal_depth`).
-- **`symbiote-context`:** Bounded immutable `Context<Item>`, `ContextId`,
-    longest-common-prefix `join` in declared input-port order, and
-    content-addressed `EffectiveInput` keys excluding runtime `JobId` or timing.
+- **`symbiote-context`:** Bounded immutable `Context<Item>` (enforcing both
+    `<= 256` items (`2x` expected worst case `128`) and `<= 2 MiB` total raw
+    payload bytes (`2x` expected worst case `1 MiB`) by construction via
+    `ContextItemBytes`), `BoundedStaticStr`, `ContextId`, longest-common-prefix
+    `join` in declared input-port order, and content-addressed `EffectiveInput`
+    keys excluding runtime `JobId` or timing.
 
 ### Tier 1 — Pure Execution and Pattern Core
 
@@ -197,10 +203,11 @@ exceptions:
     `tick`), bounded `ProducerDescriptor` provenance records (`ProviderName`,
     canonical `ModelName`, `instruction_digest`, optional `ProducerPatternRef`),
     optional `serde`-gated durable on-disk stores (`FileEventLogStore`,
-    `FileContextLog`, `FileArtifactStore`, `SessionPersistence`), and seven
+    `FileContextLog`, `FileArtifactStore`, `SessionPersistence`), and eight
     injectable effect ports (`EventLogStore`, `ContextStoreSink`, `WorkerPort`,
-    `RuntimeEnv`, `ClockPort`, `TempIdPort`, and `ArtifactStore`, plus re-exported
-    `PatternCatalog` from `symbiote-atlas`). `Coordinator` persists canonical
+    `RuntimeEnv`, `ClockPort`, `TempIdPort`, `ArtifactStore`, and
+    `SoftLimitObserver`, plus re-exported `PatternCatalog` from
+    `symbiote-atlas`). `Coordinator` persists canonical
     `ProducerDescriptor` payloads through `ArtifactStore` before admitting
     `Fact::JobSubmitted` with `producer_descriptor_id`, and `apps/symbiote`
     persists and audits them via `SessionPersistence`.
@@ -281,6 +288,7 @@ against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
 | `symbiote-runtime` | `ContextStoreSink` | `Port` | Append-only durable sink persisting newly derived `Context` values. |
 | `symbiote-runtime` | `EventLogStore` | `Port` | Durable persistence boundary for `Accepted` facts, rejected `EventId`s, and snapshots. |
 | `symbiote-runtime` | `RuntimeEnv` | `Port` | Injectable ID/salt allocator and diagnostic environment boundary for `Coordinator`. |
+| `symbiote-runtime` | `SoftLimitObserver` | `Port` | Injectable telemetry observer recording `1x` expected worst-case crossings ahead of `2x` bounded Tier 0 ceilings. |
 | `symbiote-runtime` | `TempIdPort` | `Port` | Injectable temporary directory, owner ID, sequence, and nonce allocator for deterministic temp naming. |
 | `symbiote-runtime` | `WorkerPort` | `Port` | Provider dispatch, cancellation, ownership-query, and report-polling boundary. |
 | `symbiote-scheduler` | `Ranker` | `Port` | Injectable read-only priority ranker over `Created` `Job` candidates. |

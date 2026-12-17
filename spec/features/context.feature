@@ -119,10 +119,14 @@ Feature: Bounded Context values, join, and EffectiveInput keys
     And interning one additional distinct Context fails with a store-capacity-exceeded error
     And restoring more than the maximum distinct Context entries fails with a store-capacity-exceeded error
 
+  # Bounds Policy (1x expected worst case -> 2x hard ceiling):
+  # - Context item count: expected worst case 128 items -> hard ceiling 256 items.
+  # - Context payload bytes: expected worst case 1 MiB -> hard ceiling 2 MiB (enforced by construction).
+  # - ContextStore distinct entries: expected worst case 32,769 entries -> hard ceiling 65,537 entries (derived from maximum event capacity + 1).
+
   @CTX-019
-  Scenario: ContextStore rejects Context values whose payload exceeds the byte limit
+  Scenario: Context enforces the maximum Context payload byte limit by construction across creation, extend, join, and storage
     Given an empty ContextStore
-    When the caller interns a Context at the maximum Context byte limit and then a Context one byte over the limit
-    Then the Context at the maximum byte limit interns cleanly
-    And the Context exceeding the maximum byte limit fails with a byte-limit-exceeded error without persisting or advancing the next ContextId
-    And restoring an entry exceeding the maximum byte limit fails with a byte-limit-exceeded error
+    When the caller constructs and interns a Context at the maximum Context byte limit and attempts to construct, extend, or join Contexts exceeding the limit
+    Then the Context at the maximum byte limit constructs and interns cleanly
+    And constructing, extending, or joining any Context exceeding the maximum byte limit fails immediately with a byte-limit-exceeded error without mutating or advancing the ContextStore
