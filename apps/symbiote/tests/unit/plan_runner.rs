@@ -7060,7 +7060,11 @@ tasks:
             let action = super::super::execution::apply_tick_outcome(
                 symbiote_runtime::TickOutcome::ReportRefused {
                     id: EventId::try_new(1, 9).ok()?,
-                    reason: "stale report".to_owned(),
+                    reason: symbiote_runtime::ReportRefusalReason::DomainRejected(
+                        symbiote_kernel::KernelError::UnknownJob(
+                            symbiote_kernel::JobId::const_new::<1>(),
+                        ),
+                    ),
                 },
                 coord.view(),
                 &params,

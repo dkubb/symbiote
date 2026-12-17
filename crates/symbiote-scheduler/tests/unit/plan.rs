@@ -673,3 +673,46 @@ mod verify_ranked_prefix {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod plan_diagnosis {
+    use crate::{DiagnosisDisposition, plan_diagnosis};
+
+    use super::*;
+
+    #[test]
+    fn matches_selected_blocked_stuck_and_waiting_without_fallbacks() {
+        let checked = build_parallel_state(3, 0).zip(build_parallel_state(3, 2)).map(
+            |(zero_admitted, two_admitted)| {
+                let cap2 =
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CapabilityPriorityRanker);
+                let sel_view = zero_admitted.view();
+                if let SessionDisposition::Selected(batch) = plan_submissions(&sel_view, &cap2) {
+                    assert_eq!(batch.first(), JobId::const_new::<4>());
+                }
+                assert!(matches!(
+                    plan_diagnosis(&sel_view, &cap2),
+                    DiagnosisDisposition::Selected(counts)
+                        if counts.admitted().as_usize() == 0 && counts.queued().as_usize() == 3
+                ));
+                let full_view = two_admitted.view();
+                assert!(matches!(
+                    plan_diagnosis(&full_view, &cap2),
+                    DiagnosisDisposition::Blocked(counts)
+                        if counts.admitted().as_usize() == 2 && counts.queued().as_usize() == 1
+                ));
+                let empty_state = symbiote_kernel::ExecutionState::new();
+                assert_eq!(
+                    plan_diagnosis(&empty_state.view(), &cap2),
+                    DiagnosisDisposition::Waiting
+                );
+                if let Some(stuck_state) = build_ready_work_state(1) {
+                    assert!(matches!(
+                        plan_diagnosis(&stuck_state.view(), &cap2),
+                        DiagnosisDisposition::Stuck(tokens) if tokens.len() == 1
+                    ));
+                }
+            },
+        );
+        assert_eq!(checked, Some(()));
+    }
+}

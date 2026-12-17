@@ -4,10 +4,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{int, nat};
 
-#[cfg(verus_keep_ghost)]
-use crate::domain::BlockedCounts;
 use crate::domain::{
-    AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
+    AdmissionCount, AvailableCapacity, BlockedCounts, Capacity, CreatedJobCount, CreatedQueueState,
     DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
 };
 
@@ -405,15 +403,16 @@ verin::verus! {
     /// Verified payload-carrying disposition action returned by [`plan_disposition_action`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub enum PlannedDisposition {
-        /// Select `1..=1024` ranked `Created` `Job`s bounded by remaining capacity and queue length.
-        Selected(usize),
-        /// Block with Verus-proven non-empty `(admitted, queued)` counts (`admitted > 0 || queued > 0`).
-        Blocked {
-            /// Count of admitted in-flight `Job`s.
-            admitted: AdmissionCount,
-            /// Count of queued `Created` `Job`s.
-            queued: CreatedJobCount,
+        /// Select `1..=1024` ranked `Created` `Job`s bounded by remaining capacity and queue length,
+        /// paired with the Verus-proven non-empty [`BlockedCounts`] for drain-only diagnosis.
+        Selected {
+            /// Verified non-empty batch size (`1..=1024`, `<= created`).
+            batch_len: usize,
+            /// Verified non-empty `(admitted, queued)` counts for non-mutating diagnosis.
+            counts: BlockedCounts,
         },
+        /// Block with Verus-proven non-empty [`BlockedCounts`] (`admitted > 0 || queued > 0`).
+        Blocked(BlockedCounts),
         /// Report `Stuck` on unmatched guarded `Token`s with zero open jobs and zero ready work.
         Stuck,
         /// Report `Waiting` for ready transitions, pending expansions, or external continuation.
@@ -422,9 +421,9 @@ verin::verus! {
 
     /// Plan the verified four-state [`PlannedDisposition`] directly through [`classify_disposition`].
     ///
-    /// Connects production `plan_submissions` directly to the Verus-verified disposition priority
-    /// law (`Selected` > `Blocked` > `Stuck` > `Waiting`) and proven non-empty batch/count
-    /// invariants without unreachable fallback branches.
+    /// Connects production `plan_submissions` and `plan_diagnosis` directly to the Verus-verified
+    /// disposition priority law (`Selected` > `Blocked` > `Stuck` > `Waiting`) and proven non-empty
+    /// batch/count invariants without unreachable fallback branches.
     #[inline]
     #[must_use]
     pub fn plan_disposition_action(
@@ -450,7 +449,7 @@ verin::verus! {
                     ready_work,
                 );
                 match out {
-                    PlannedDisposition::Selected(batch_len) => (
+                    PlannedDisposition::Selected { batch_len, counts } => (
                         kind == DispositionKind::Selected
                         && batch_len == spec_selected_count(
                             capacity@ as int,
@@ -459,12 +458,15 @@ verin::verus! {
                         )
                         && 1 <= batch_len && batch_len <= 1024
                         && batch_len <= created@
+                        && counts.spec_admitted() == admitted
+                        && counts.spec_queued() == created
+                        && BlockedCounts::spec_non_empty(admitted, created)
                     ),
-                    PlannedDisposition::Blocked { admitted: out_admitted, queued: out_queued } => (
+                    PlannedDisposition::Blocked(counts) => (
                         kind == DispositionKind::Blocked
-                        && out_admitted == admitted
-                        && out_queued == created
-                        && BlockedCounts::spec_non_empty(out_admitted, out_queued)
+                        && counts.spec_admitted() == admitted
+                        && counts.spec_queued() == created
+                        && BlockedCounts::spec_non_empty(admitted, created)
                     ),
                     PlannedDisposition::Stuck => (
                         kind == DispositionKind::Stuck
@@ -488,11 +490,12 @@ verin::verus! {
         };
         let avail = available_capacity(capacity, admitted);
         match classify_disposition(created_queue, avail, admitted, unmatched_tokens, ready_work) {
-            DispositionKind::Selected => {
-                PlannedDisposition::Selected(selected_count(capacity, admitted, created))
-            }
+            DispositionKind::Selected => PlannedDisposition::Selected {
+                batch_len: selected_count(capacity, admitted, created),
+                counts: BlockedCounts::from_proven_non_empty(admitted, created),
+            },
             DispositionKind::Blocked => {
-                PlannedDisposition::Blocked { admitted, queued: created }
+                PlannedDisposition::Blocked(BlockedCounts::from_proven_non_empty(admitted, created))
             }
             DispositionKind::Stuck => PlannedDisposition::Stuck,
             DispositionKind::Waiting => PlannedDisposition::Waiting,

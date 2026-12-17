@@ -270,33 +270,43 @@ mod available_capacity {
 mod plan_disposition_action {
     use super::super::{PlannedDisposition, plan_disposition_action};
     use super::*;
+    use crate::BlockedCounts;
 
     #[test]
     fn dispatches_all_four_dispositions_with_exact_payloads() {
         let cap = Capacity::const_new::<4>();
-        assert_eq!(
-            plan_disposition_action(
-                cap,
-                AdmissionCount::const_new::<1>(),
-                CreatedJobCount::const_new::<5>(),
-                UnmatchedTokenState::Present,
-                ReadyWorkState::None,
-            ),
-            PlannedDisposition::Selected(3)
+        let selected_counts = BlockedCounts::try_new(
+            AdmissionCount::const_new::<1>(),
+            CreatedJobCount::const_new::<5>(),
         );
-        assert_eq!(
-            plan_disposition_action(
-                cap,
-                AdmissionCount::const_new::<4>(),
-                CreatedJobCount::const_new::<2>(),
-                UnmatchedTokenState::Present,
-                ReadyWorkState::None,
-            ),
-            PlannedDisposition::Blocked {
-                admitted: AdmissionCount::const_new::<4>(),
-                queued: CreatedJobCount::const_new::<2>(),
-            }
+        let blocked_counts = BlockedCounts::try_new(
+            AdmissionCount::const_new::<4>(),
+            CreatedJobCount::const_new::<2>(),
         );
+        assert!(selected_counts.is_ok());
+        assert!(blocked_counts.is_ok());
+        if let (Ok(selected_counts), Ok(blocked_counts)) = (selected_counts, blocked_counts) {
+            assert_eq!(
+                plan_disposition_action(
+                    cap,
+                    AdmissionCount::const_new::<1>(),
+                    CreatedJobCount::const_new::<5>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::None,
+                ),
+                PlannedDisposition::Selected { batch_len: 3, counts: selected_counts }
+            );
+            assert_eq!(
+                plan_disposition_action(
+                    cap,
+                    AdmissionCount::const_new::<4>(),
+                    CreatedJobCount::const_new::<2>(),
+                    UnmatchedTokenState::Present,
+                    ReadyWorkState::None,
+                ),
+                PlannedDisposition::Blocked(blocked_counts)
+            );
+        }
         assert_eq!(
             plan_disposition_action(
                 cap,

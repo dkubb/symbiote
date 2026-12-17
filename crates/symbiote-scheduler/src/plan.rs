@@ -90,6 +90,13 @@ impl SelectedBatch {
         Self { items }
     }
 
+    /// Return the highest-ranked [`JobId`] in this guaranteed non-empty batch.
+    #[inline]
+    #[must_use]
+    pub fn first(&self) -> JobId {
+        self.items[0]
+    }
+
     /// Borrow the validated non-empty [`JobId`] slice in ranked order.
     #[inline]
     #[must_use]
@@ -350,11 +357,29 @@ pub fn rank_created_jobs<R: Ranker>(jobs: &[CreatedJobSummary], ranker: &R) -> V
     keyed.into_iter().map(|(_, job)| job.job_id).collect()
 }
 
-fn plan_submissions_inner(
+/// Four-state read-only `Scheduler` diagnosis output for non-mutating tick classification.
+///
+/// Both `Selected` and `Blocked` carry Verus-proven non-empty [`BlockedCounts`] so
+/// drain-only and paused-admission diagnosis maps totally to `TickOutcome` without
+/// recomputing counts or falling back to `Idle`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DiagnosisDisposition {
+    /// `Created` `Job`s could be submitted within capacity; carries Verus-proven non-empty counts.
+    Selected(BlockedCounts),
+    /// New submissions are blocked by exhausted capacity or active admitted `Job`s.
+    Blocked(BlockedCounts),
+    /// Unmatched guarded `Token`s exist with zero `Created` `Job`s, zero admitted `Job`s,
+    /// zero ready transitions, and zero pending expansions.
+    Stuck(UnmatchedTokenBatch),
+    /// Quiescent `Session` awaiting transition materialization, expansion admission,
+    /// or continuation after root exit.
+    Waiting,
+}
+
+fn compute_planned_disposition(
     view: ExecutionView<'_>,
     capacity: Capacity,
-    rank_jobs: &dyn Fn(&[CreatedJobSummary]) -> Vec<JobId>,
-) -> SessionDisposition {
+) -> (PlannedDisposition, Vec<CreatedJobSummary>, Vec<UnmatchedDataToken>) {
     let created = view.created_jobs();
     let admitted = AdmissionCount::try_from_usize(view.admission_count())
         .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
@@ -375,23 +400,52 @@ fn plan_submissions_inner(
     };
     let unmatched_state =
         if unmatched.is_empty() { UnmatchedTokenState::None } else { UnmatchedTokenState::Present };
+    let planned =
+        plan_disposition_action(capacity, admitted, created_count, unmatched_state, ready_work);
+    (planned, created, unmatched)
+}
 
-    match plan_disposition_action(capacity, admitted, created_count, unmatched_state, ready_work) {
-        PlannedDisposition::Selected(batch_limit) => {
+fn plan_submissions_inner(
+    view: ExecutionView<'_>,
+    capacity: Capacity,
+    rank_jobs: &dyn Fn(&[CreatedJobSummary]) -> Vec<JobId>,
+) -> SessionDisposition {
+    let (planned, created, unmatched) = compute_planned_disposition(view, capacity);
+    match planned {
+        PlannedDisposition::Selected { batch_len, .. } => {
             let mut ranked = rank_jobs(&created);
-            ranked.truncate(batch_limit);
+            ranked.truncate(batch_len);
             SessionDisposition::Selected(SelectedBatch::from_proven_non_empty_unique(ranked))
         }
-        PlannedDisposition::Blocked { admitted, queued } => {
-            BlockedCounts::try_new(admitted, queued)
-                .ok()
-                .map_or(SessionDisposition::Waiting, SessionDisposition::Blocked)
-        }
+        PlannedDisposition::Blocked(counts) => SessionDisposition::Blocked(counts),
         PlannedDisposition::Stuck => {
             SessionDisposition::Stuck(UnmatchedTokenBatch::from_proven_non_empty_unique(unmatched))
         }
         PlannedDisposition::Waiting => SessionDisposition::Waiting,
     }
+}
+
+fn plan_diagnosis_inner(view: ExecutionView<'_>, capacity: Capacity) -> DiagnosisDisposition {
+    let (planned, _created, unmatched) = compute_planned_disposition(view, capacity);
+    match planned {
+        PlannedDisposition::Selected { counts, .. } => DiagnosisDisposition::Selected(counts),
+        PlannedDisposition::Blocked(counts) => DiagnosisDisposition::Blocked(counts),
+        PlannedDisposition::Stuck => DiagnosisDisposition::Stuck(
+            UnmatchedTokenBatch::from_proven_non_empty_unique(unmatched),
+        ),
+        PlannedDisposition::Waiting => DiagnosisDisposition::Waiting,
+    }
+}
+
+/// Compute the four-state read-only [`DiagnosisDisposition`] over `view` and `policy`
+/// without ranking jobs or mutating kernel state.
+#[inline]
+#[must_use]
+pub fn plan_diagnosis<R: Ranker>(
+    view: &ExecutionView<'_>,
+    policy: &SchedulerPolicy<R>,
+) -> DiagnosisDisposition {
+    plan_diagnosis_inner(*view, policy.capacity())
 }
 
 /// Compute the four-state [`SessionDisposition`] over a read-only [`ExecutionView`].

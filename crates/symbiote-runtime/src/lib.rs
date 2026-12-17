@@ -39,14 +39,16 @@ pub use crate::coordinator::{
     COORDINATOR_PRODUCER, CanonicalDigestEncoder, Coordinator, CoordinatorSteeringState,
     MAX_CANCEL_TERMINAL_WAIT_MILLIS, MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK,
     MAX_LATE_NOTIFICATION_DETAIL_BYTES, MAX_PENDING_STEERING_GUIDANCE, MAX_STEERING_GUIDANCE_BYTES,
-    RuntimeError, SteeringError, SteeringGuidance, TickOutcome, WORKER_PRODUCER,
+    ReportRefusalReason, RuntimeError, SteeringError, SteeringGuidance, TickOutcome,
+    WORKER_PRODUCER,
 };
 pub use crate::domain::{
-    ArtifactDigest, ArtifactDigestError, ArtifactStatus, FormatVersion, FormatVersionError,
-    JobReportCursor, JobReportSeq, LogTailHealth, PersistedArtifactKind, ReportSeqDisposition,
-    SessionBinding, SessionOriginDigest, SessionRunSalt, SessionRunSaltError, TickKind, TickMode,
-    UnsupportedFormatVersion, WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState,
-    WorkerSessionError, WorkerSessionSlot, check_report_seq, fnv1a_128_hex,
+    ArtifactDigest, ArtifactDigestError, ArtifactStatus, DiagnosedTickOutcome, FormatVersion,
+    FormatVersionError, JobReportCursor, JobReportSeq, LogTailHealth, PersistedArtifactKind,
+    ReportRefusalKind, ReportSeqDisposition, SessionBinding, SessionOriginDigest, SessionRunSalt,
+    SessionRunSaltError, TickDiagnosisInput, TickKind, TickMode, UnsupportedFormatVersion,
+    WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState, WorkerSessionError,
+    WorkerSessionSlot, check_report_seq, diagnose_tick_outcome, fnv1a_128_hex,
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{

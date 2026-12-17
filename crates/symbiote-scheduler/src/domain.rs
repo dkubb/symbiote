@@ -333,6 +333,27 @@ verin::verus! {
         {
             admitted.as_usize() > 0 || queued.as_usize() > 0
         }
+
+        /// Construct a [`BlockedCounts`] directly from Verus-proven non-empty counts
+        /// (`admitted@ > 0 || queued@ > 0`) without fallback branches.
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::unwrap_used,
+            reason = "Verus proves BlockedCounts::spec_non_empty(admitted, queued) so try_new is guaranteed Ok"
+        )]
+        pub(crate) fn from_proven_non_empty(
+            admitted: AdmissionCount,
+            queued: CreatedJobCount,
+        ) -> (out: Self)
+            requires
+                Self::spec_non_empty(admitted, queued),
+            ensures
+                out.spec_admitted() == admitted,
+                out.spec_queued() == queued,
+        {
+            Self::try_new(admitted, queued).unwrap()
+        }
     }
 }
 

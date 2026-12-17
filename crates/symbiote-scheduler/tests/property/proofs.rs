@@ -192,14 +192,16 @@ mod plan_disposition_action {
                     classify_disposition(created_queue, avail, admitted, unmatched, ready);
                 let planned = plan_disposition_action(cap, admitted, created, unmatched, ready);
                 match planned {
-                    PlannedDisposition::Selected(n) => {
+                    PlannedDisposition::Selected { batch_len, counts } => {
                         prop_assert_eq!(expected_kind, DispositionKind::Selected);
-                        prop_assert_eq!(n, selected_count(cap, admitted, created));
+                        prop_assert_eq!(batch_len, selected_count(cap, admitted, created));
+                        prop_assert_eq!(*counts.admitted(), admitted);
+                        prop_assert_eq!(*counts.queued(), created);
                     }
-                    PlannedDisposition::Blocked { admitted: a, queued: q } => {
+                    PlannedDisposition::Blocked(counts) => {
                         prop_assert_eq!(expected_kind, DispositionKind::Blocked);
-                        prop_assert_eq!(a, admitted);
-                        prop_assert_eq!(q, created);
+                        prop_assert_eq!(*counts.admitted(), admitted);
+                        prop_assert_eq!(*counts.queued(), created);
                     }
                     PlannedDisposition::Stuck => {
                         prop_assert_eq!(expected_kind, DispositionKind::Stuck);

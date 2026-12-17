@@ -1152,3 +1152,133 @@ mod unsupported_format_version {
         }
     }
 }
+
+mod report_refusal_kind {
+    use crate::ReportRefusalKind;
+
+    mod is_domain {
+        use super::*;
+
+        #[test]
+        fn partitions_domain_and_causal_refusals_across_all_members() {
+            for &kind in ReportRefusalKind::members() {
+                assert_eq!(kind.is_domain(), kind == ReportRefusalKind::DomainRejected);
+                assert_eq!(kind.is_causal(), !kind.is_domain());
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_and_wrong_type_values() {
+        for &kind in ReportRefusalKind::members() {
+            let encoded = serde_json::to_string(&kind);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<ReportRefusalKind>(&json).ok(), Some(kind));
+            }
+        }
+        assert!(serde_json::from_str::<ReportRefusalKind>("\"capacity_exceeded\"").is_err());
+        assert!(serde_json::from_str::<ReportRefusalKind>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<ReportRefusalKind>("42").is_err());
+        assert!(serde_json::from_str::<ReportRefusalKind>("null").is_err());
+    }
+}
+
+mod report_refusal_reason {
+    use symbiote_event_log::{EventId, Refusal};
+    use symbiote_kernel::{JobId, KernelError};
+
+    use crate::{ReportRefusalKind, ReportRefusalReason};
+
+    mod try_from_refusal {
+        use super::*;
+
+        #[test]
+        fn maps_every_non_capacity_refusal_with_identical_display_and_kind() {
+            let e1 = EventId::try_new(1, 1);
+            let e2 = EventId::try_new(1, 2);
+            assert!(e1.is_ok() && e2.is_ok());
+            if let (Ok(e1), Ok(e2)) = (e1, e2) {
+                let cases = [
+                    (Refusal::RepeatedAcceptedId(e1), ReportRefusalKind::RepeatedAcceptedId),
+                    (Refusal::RepeatedRejectedId(e1), ReportRefusalKind::RepeatedRejectedId),
+                    (Refusal::MissingCause(e1), ReportRefusalKind::MissingCause),
+                    (
+                        Refusal::NonMonotonicProducerCause { proposed: e1, cause: e2 },
+                        ReportRefusalKind::NonMonotonicProducerCause,
+                    ),
+                    (
+                        Refusal::DomainRejected(KernelError::UnknownJob(JobId::const_new::<7>())),
+                        ReportRefusalKind::DomainRejected,
+                    ),
+                ];
+                for (refusal, expected_kind) in cases {
+                    let expected_text = refusal.to_string();
+                    let converted = ReportRefusalReason::try_from_refusal(refusal);
+                    assert!(converted.is_some());
+                    if let Some(reason) = converted {
+                        assert_eq!(reason.kind(), expected_kind);
+                        assert_eq!(reason.to_string(), expected_text);
+                    }
+                }
+            }
+            assert_eq!(
+                ReportRefusalReason::try_from_refusal(Refusal::<KernelError>::CapacityExceeded),
+                None
+            );
+        }
+    }
+}
+
+mod diagnose_tick_outcome {
+    use symbiote_kernel::UnmatchedDataToken;
+    use symbiote_scheduler::{AdmissionCount, BlockedCounts, CreatedJobCount};
+
+    use crate::{DiagnosedTickOutcome, TickDiagnosisInput, TickKind, diagnose_tick_outcome};
+
+    #[test]
+    fn maps_every_disposition_and_completion_flag_without_fallback() {
+        let counts = BlockedCounts::try_new(
+            AdmissionCount::const_new::<1>(),
+            CreatedJobCount::const_new::<2>(),
+        );
+        assert!(counts.is_ok());
+        if let Ok(counts) = counts {
+            let selected = diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(
+                TickDiagnosisInput::Selected(counts),
+            );
+            assert_eq!(selected, DiagnosedTickOutcome::Blocked(counts));
+            assert_eq!(selected.kind(), TickKind::Blocked);
+
+            let blocked = diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(
+                TickDiagnosisInput::Blocked(counts),
+            );
+            assert_eq!(blocked, DiagnosedTickOutcome::Blocked(counts));
+            assert_eq!(blocked.kind(), TickKind::Blocked);
+        }
+
+        let stuck =
+            diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(TickDiagnosisInput::Stuck(Vec::new()));
+        assert_eq!(stuck, DiagnosedTickOutcome::Stuck(Vec::new()));
+        assert_eq!(stuck.kind(), TickKind::Stuck);
+
+        let completed =
+            diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(TickDiagnosisInput::Waiting {
+                root_exited: true,
+                scopes_drained: true,
+            });
+        assert_eq!(completed, DiagnosedTickOutcome::Completed);
+        assert_eq!(completed.kind(), TickKind::Completed);
+
+        for (root_exited, scopes_drained) in [(true, false), (false, true), (false, false)] {
+            let idle =
+                diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(TickDiagnosisInput::Waiting {
+                    root_exited,
+                    scopes_drained,
+                });
+            assert_eq!(idle, DiagnosedTickOutcome::Idle);
+            assert_eq!(idle.kind(), TickKind::Idle);
+        }
+    }
+}

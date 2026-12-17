@@ -1035,3 +1035,49 @@ mod unsupported_format_version {
         }
     }
 }
+
+mod diagnose_tick_outcome {
+    use symbiote_kernel::UnmatchedDataToken;
+    use symbiote_scheduler::{AdmissionCount, BlockedCounts, CreatedJobCount};
+
+    use crate::{DiagnosedTickOutcome, TickDiagnosisInput, TickKind, diagnose_tick_outcome};
+
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn selected_and_blocked_never_collapse_to_idle_and_waiting_completes_iff_exited_and_drained(
+            admitted_raw in 0u32..=16,
+            queued_raw in 0u32..=16,
+            root_exited in any::<bool>(),
+            scopes_drained in any::<bool>(),
+        ) {
+            if let (Ok(admitted), Ok(queued)) = (
+                AdmissionCount::try_new(admitted_raw),
+                CreatedJobCount::try_new(queued_raw),
+            ) && let Ok(counts) = BlockedCounts::try_new(admitted, queued)
+            {
+                let from_selected = diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(
+                    TickDiagnosisInput::Selected(counts),
+                );
+                prop_assert_ne!(from_selected.kind(), TickKind::Idle);
+                prop_assert_eq!(from_selected, DiagnosedTickOutcome::Blocked(counts));
+
+                let from_blocked = diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(
+                    TickDiagnosisInput::Blocked(counts),
+                );
+                prop_assert_ne!(from_blocked.kind(), TickKind::Idle);
+                prop_assert_eq!(from_blocked, DiagnosedTickOutcome::Blocked(counts));
+            }
+            let waiting = diagnose_tick_outcome::<Vec<UnmatchedDataToken>>(
+                TickDiagnosisInput::Waiting { root_exited, scopes_drained },
+            );
+            let expected = if root_exited && scopes_drained {
+                DiagnosedTickOutcome::Completed
+            } else {
+                DiagnosedTickOutcome::Idle
+            };
+            prop_assert_eq!(waiting, expected);
+        }
+    }
+}

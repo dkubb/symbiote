@@ -18,7 +18,10 @@ use symbiote_scheduler::{
     AdmissionCount, BlockedCounts, Capacity, CausalFifoRanker, CreatedJobCount, SchedulerPolicy,
 };
 
-use super::{COORDINATOR_PRODUCER, Coordinator, RuntimeError, TickOutcome, WORKER_PRODUCER};
+use super::{
+    COORDINATOR_PRODUCER, Coordinator, ReportRefusalReason, RuntimeError, TickOutcome,
+    WORKER_PRODUCER,
+};
 use crate::domain::{
     SessionBinding, SessionOriginDigest, TickKind, TickMode, WorkerJobOwnership,
     WorkerSessionError, WorkerSessionSlot,
@@ -331,7 +334,10 @@ mod tick_outcome {
                 }),
                 Ok(TickKind::Progressed)
             );
-            let refused = TickOutcome::ReportRefused { id: eid, reason: "bad".to_owned() };
+            let refused = TickOutcome::ReportRefused {
+                id: eid,
+                reason: ReportRefusalReason::DomainRejected(KernelError::SessionNotStarted),
+            };
             assert_eq!(refused.clone(), refused);
             assert_eq!(refused.kind(), TickKind::ReportRefused);
             let completed = TickOutcome::Completed(Vec::new());
@@ -3956,7 +3962,7 @@ pub(in crate::coordinator) mod coordinator {
                 // Flushing first preserves the CancelNotRequested refusal, then allows
                 // request_cancel and a racing Succeeded report to complete cleanly.
                 let expected_refusal =
-                    Refusal::DomainRejected(KernelError::CancelNotRequested(j1)).to_string();
+                    ReportRefusalReason::DomainRejected(KernelError::CancelNotRequested(j1));
                 assert!(matches!(
                     coord.tick(),
                     Ok(TickOutcome::ReportRefused { ref reason, .. })

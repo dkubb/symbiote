@@ -8,6 +8,7 @@ pub use symbiote_kernel::{
     ArtifactDigest, ArtifactDigestError, SessionRunSalt, SessionRunSaltError, fnv1a_128,
     fnv1a_128_hex,
 };
+use symbiote_scheduler::BlockedCounts;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{SpecBitOr, SpecBitXor, SpecShl, SpecShr, View, int, nat, old};
 
@@ -54,6 +55,32 @@ pub enum TickKind {
     /// Quiescent `Session` awaiting work or `StartSession`.
     #[verin(wire = "idle")]
     Idle,
+}
+
+/// Closed five-state classification of a refused worker report returned in
+/// [`crate::TickOutcome::ReportRefused`].
+///
+/// Mirrors `Refusal<KernelError>` with capacity exhaustion excluded by
+/// construction because `EventLog` capacity exhaustion surfaces as
+/// [`crate::RuntimeError::EventLogCapacityExceeded`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReportRefusalKind {
+    /// Proposed `EventId` already exists in the accepted history.
+    #[verin(wire = "repeated_accepted_id")]
+    RepeatedAcceptedId,
+    /// Proposed `EventId` was permanently consumed by an earlier refusal.
+    #[verin(wire = "repeated_rejected_id")]
+    RepeatedRejectedId,
+    /// Declared causal ancestor does not exist in the accepted history.
+    #[verin(wire = "missing_cause")]
+    MissingCause,
+    /// Ancestor from the same producer has a sequence greater than or equal to the proposal.
+    #[verin(wire = "non_monotonic_producer_cause")]
+    NonMonotonicProducerCause,
+    /// Kernel domain check rejected the translated worker report `Command`.
+    #[verin(wire = "domain_rejected")]
+    DomainRejected,
 }
 
 /// Closed two-state stepping mode for [`crate::Coordinator`].
@@ -1237,6 +1264,151 @@ verin::verus! {
                 }),
             }
         }
+    }
+
+    /// Closed four-state input to the Verus-verified total [`diagnose_tick_outcome`] function.
+    ///
+    /// Both `Selected` and `Blocked` carry Verus-proven non-empty [`BlockedCounts`],
+    /// so [`diagnose_tick_outcome`] is unconditionally total with zero fallback arms.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub enum TickDiagnosisInput<T> {
+        /// Scheduler selected `Created` `Job`s while diagnosing without submitting;
+        /// carries the Verus-proven non-empty [`BlockedCounts`].
+        Selected(BlockedCounts),
+        /// Scheduler reported `Blocked` with Verus-proven non-empty [`BlockedCounts`].
+        Blocked(BlockedCounts),
+        /// Scheduler reported `Stuck` with non-empty unmatched guarded `Token`s.
+        Stuck(T),
+        /// Scheduler reported `Waiting`; completion depends on root exit and drained scopes.
+        Waiting {
+            /// Whether the root `WorkflowNet` `exit` place holds at least one `Token`.
+            root_exited: bool,
+            /// Whether every `ScopeInstance` has zero active work.
+            scopes_drained: bool,
+        },
+    }
+
+    /// Closed four-state Verus-verified classification returned by [`diagnose_tick_outcome`].
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub enum DiagnosedTickOutcome<T> {
+        /// Root `WorkflowNet` returned exit output and every `ScopeInstance` drained.
+        Completed,
+        /// Admitted or queued `Created` `Job`s prevent further progress without mutation.
+        Blocked(BlockedCounts),
+        /// Unmatched guarded `Token`s exist with zero ready work or open `Job`s.
+        Stuck(T),
+        /// Quiescent `Session` awaiting external input or `StartSession`.
+        Idle,
+    }
+
+    impl<T> DiagnosedTickOutcome<T> {
+        /// Return the closed [`TickKind`] corresponding to this diagnosed outcome.
+        #[inline]
+        #[must_use]
+        pub const fn kind(&self) -> (out: TickKind)
+            ensures
+                self is Completed <==> out == TickKind::Completed,
+                self is Blocked <==> out == TickKind::Blocked,
+                self is Stuck <==> out == TickKind::Stuck,
+                self is Idle <==> out == TickKind::Idle,
+        {
+            match self {
+                Self::Completed => TickKind::Completed,
+                Self::Blocked(_) => TickKind::Blocked,
+                Self::Stuck(_) => TickKind::Stuck,
+                Self::Idle => TickKind::Idle,
+            }
+        }
+    }
+
+    /// Total Verus-verified mapping from scheduler disposition and completion flags
+    /// to a non-mutating [`DiagnosedTickOutcome`].
+    ///
+    /// Unconditionally total with zero fallback arms:
+    /// - `Selected(counts)` and `Blocked(counts)` always map to `Blocked(counts)`
+    ///   and never collapse to `Idle`.
+    /// - `Stuck(tokens)` always maps to `Stuck(tokens)`.
+    /// - `Waiting { root_exited, scopes_drained }` maps to `Completed` if and only
+    ///   if `root_exited && scopes_drained`, otherwise `Idle`.
+    #[inline]
+    #[must_use]
+    pub fn diagnose_tick_outcome<T>(
+        input: TickDiagnosisInput<T>,
+    ) -> (out: DiagnosedTickOutcome<T>)
+        ensures
+            match input {
+                TickDiagnosisInput::Selected(counts)
+                | TickDiagnosisInput::Blocked(counts) => {
+                    out == DiagnosedTickOutcome::Blocked(counts)
+                }
+                TickDiagnosisInput::Stuck(tokens) => out == DiagnosedTickOutcome::Stuck(tokens),
+                TickDiagnosisInput::Waiting { root_exited, scopes_drained } => {
+                    if root_exited && scopes_drained {
+                        out == DiagnosedTickOutcome::Completed
+                    } else {
+                        out == DiagnosedTickOutcome::Idle
+                    }
+                }
+            },
+            (input is Selected || input is Blocked) ==> !(out is Idle),
+            out is Completed <==> (
+                input matches TickDiagnosisInput::Waiting { root_exited: true, scopes_drained: true }
+            ),
+    {
+        match input {
+            TickDiagnosisInput::Selected(counts) | TickDiagnosisInput::Blocked(counts) => {
+                DiagnosedTickOutcome::Blocked(counts)
+            }
+            TickDiagnosisInput::Stuck(tokens) => DiagnosedTickOutcome::Stuck(tokens),
+            TickDiagnosisInput::Waiting { root_exited, scopes_drained } => {
+                if root_exited && scopes_drained {
+                    DiagnosedTickOutcome::Completed
+                } else {
+                    DiagnosedTickOutcome::Idle
+                }
+            }
+        }
+    }
+
+    /// Prove that [`ReportRefusalKind`] partitions into causal vs domain refusal classes.
+    impl ReportRefusalKind {
+        /// Spec predicate returning `true` when this refusal came from a kernel domain check.
+        pub open spec fn spec_is_domain(self) -> bool {
+            self == ReportRefusalKind::DomainRejected
+        }
+
+        /// Return `true` when this refusal came from a kernel domain check rather than causal log rules.
+        #[inline]
+        #[must_use]
+        pub const fn is_domain(self) -> (out: bool)
+            ensures
+                out == self.spec_is_domain(),
+        {
+            matches!(self, Self::DomainRejected)
+        }
+
+        /// Return `true` when this refusal came from causal `EventLog` rules.
+        #[inline]
+        #[must_use]
+        pub const fn is_causal(self) -> (out: bool)
+            ensures
+                out == !self.spec_is_domain(),
+        {
+            !self.is_domain()
+        }
+    }
+
+    /// Formal proof that [`ReportRefusalKind::is_causal`] and [`ReportRefusalKind::is_domain`]
+    /// cleanly partition all five closed refusal kinds.
+    pub proof fn lemma_report_refusal_kind_partition(kind: ReportRefusalKind)
+        ensures
+            kind.spec_is_domain() != (!kind.spec_is_domain()),
+            ReportRefusalKind::DomainRejected.spec_is_domain(),
+            !ReportRefusalKind::RepeatedAcceptedId.spec_is_domain(),
+            !ReportRefusalKind::RepeatedRejectedId.spec_is_domain(),
+            !ReportRefusalKind::MissingCause.spec_is_domain(),
+            !ReportRefusalKind::NonMonotonicProducerCause.spec_is_domain(),
+    {
     }
 
     /// Prove every [`FormatVersion`] is in `{0, 1, 2}` and `spec_decode_format_version`

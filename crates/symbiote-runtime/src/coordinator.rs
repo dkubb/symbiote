@@ -14,14 +14,15 @@ use symbiote_kernel::{
 };
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 use symbiote_scheduler::{
-    AdmissionCount, BlockedCounts, CausalFifoRanker, CreatedJobCount, Ranker, SchedulerPolicy,
-    SessionDisposition, plan_submissions,
+    BlockedCounts, CausalFifoRanker, DiagnosisDisposition, Ranker, SchedulerPolicy,
+    SessionDisposition, plan_diagnosis, plan_submissions,
 };
 
 use crate::artifact_store::{ArtifactStore, ArtifactStoreError, InMemoryArtifactStore};
 use crate::domain::{
-    JobReportCursor, JobReportSeq, SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind,
-    TickMode, WorkerReportDigest, WorkerSessionError,
+    DiagnosedTickOutcome, JobReportCursor, JobReportSeq, ReportRefusalKind, SessionBinding,
+    SessionOriginDigest, SessionRunSalt, TickDiagnosisInput, TickKind, TickMode,
+    WorkerReportDigest, WorkerSessionError, diagnose_tick_outcome,
 };
 use crate::env::{EnvError, RuntimeEnv};
 use crate::event_store::{
@@ -592,6 +593,80 @@ impl fmt::Display for RuntimeError {
 
 impl core::error::Error for RuntimeError {}
 
+/// Closed typed refusal reason carried by [`TickOutcome::ReportRefused`].
+///
+/// Mirrors [`Refusal<KernelError>`] with [`Refusal::CapacityExceeded`] excluded
+/// by construction because capacity exhaustion surfaces as
+/// [`RuntimeError::EventLogCapacityExceeded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportRefusalReason {
+    /// Proposed [`EventId`] already exists in the accepted history.
+    RepeatedAcceptedId(EventId),
+    /// Proposed [`EventId`] was permanently consumed by an earlier refusal.
+    RepeatedRejectedId(EventId),
+    /// Declared causal ancestor does not exist in the accepted history.
+    MissingCause(EventId),
+    /// Direct or transitive ancestor from the same producer has a sequence
+    /// greater than or equal to the proposed [`EventId`].
+    NonMonotonicProducerCause {
+        /// Proposed event identifier that violated producer monotonicity.
+        proposed: EventId,
+        /// Existing ancestor identifier from the same producer.
+        cause: EventId,
+    },
+    /// Domain check rejected the translated worker report `Command`.
+    DomainRejected(KernelError),
+}
+
+impl ReportRefusalReason {
+    /// Convert a kernel [`Refusal<KernelError>`] into [`ReportRefusalReason`],
+    /// returning `None` only for [`Refusal::CapacityExceeded`].
+    #[inline]
+    #[must_use]
+    pub fn try_from_refusal(refusal: Refusal<KernelError>) -> Option<Self> {
+        match refusal {
+            Refusal::RepeatedAcceptedId(id) => Some(Self::RepeatedAcceptedId(id)),
+            Refusal::RepeatedRejectedId(id) => Some(Self::RepeatedRejectedId(id)),
+            Refusal::MissingCause(id) => Some(Self::MissingCause(id)),
+            Refusal::NonMonotonicProducerCause { proposed, cause } => {
+                Some(Self::NonMonotonicProducerCause { proposed, cause })
+            }
+            Refusal::DomainRejected(err) => Some(Self::DomainRejected(err)),
+            Refusal::CapacityExceeded => None,
+        }
+    }
+
+    /// Return the closed [`ReportRefusalKind`] classification of this refusal reason.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> ReportRefusalKind {
+        match self {
+            Self::RepeatedAcceptedId(_) => ReportRefusalKind::RepeatedAcceptedId,
+            Self::RepeatedRejectedId(_) => ReportRefusalKind::RepeatedRejectedId,
+            Self::MissingCause(_) => ReportRefusalKind::MissingCause,
+            Self::NonMonotonicProducerCause { .. } => ReportRefusalKind::NonMonotonicProducerCause,
+            Self::DomainRejected(_) => ReportRefusalKind::DomainRejected,
+        }
+    }
+}
+
+impl fmt::Display for ReportRefusalReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RepeatedAcceptedId(id) => write!(f, "event id {id} is already accepted"),
+            Self::RepeatedRejectedId(id) => write!(f, "event id {id} is permanently rejected"),
+            Self::MissingCause(cause) => write!(f, "causal ancestor {cause} is missing"),
+            Self::NonMonotonicProducerCause { proposed, cause } => {
+                write!(
+                    f,
+                    "proposed event {proposed} does not strictly follow same-producer cause {cause}"
+                )
+            }
+            Self::DomainRejected(err) => write!(f, "domain check rejected proposal: {err}"),
+        }
+    }
+}
+
 /// Exact observable outcome of one deterministic [`Coordinator::tick`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TickOutcome {
@@ -601,8 +676,8 @@ pub enum TickOutcome {
     ReportRefused {
         /// Permanently consumed [`EventId`] of the refused worker report.
         id: EventId,
-        /// Human-readable refusal reason recorded in [`EventLogStore`].
-        reason: String,
+        /// Closed typed refusal reason recorded in [`EventLogStore`].
+        reason: ReportRefusalReason,
     },
     /// Root `WorkflowNet` returned exit output and zero open `Job`s, ready work, or unmatched `Token`s remain.
     Completed(Vec<KernelToken>),
@@ -2072,12 +2147,16 @@ where
                     }
                     Ok(TickOutcome::Progressed(accepted))
                 }
-                PersistedOutcome::Refused { refusal: Refusal::CapacityExceeded, .. } => {
-                    Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
-                }
                 PersistedOutcome::Refused { id, refusal } => {
-                    self.acknowledge_pending_report(pending);
-                    Ok(TickOutcome::ReportRefused { id, reason: refusal.to_string() })
+                    match ReportRefusalReason::try_from_refusal(refusal) {
+                        Some(reason) => {
+                            self.acknowledge_pending_report(pending);
+                            Ok(TickOutcome::ReportRefused { id, reason })
+                        }
+                        None => {
+                            Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
+                        }
+                    }
                 }
             })
     }
@@ -2200,41 +2279,46 @@ where
             || !view.ready_atomic_transitions().is_empty()
     }
 
-    fn waiting_tick_outcome(view: ExecutionView<'_>) -> TickOutcome {
-        if view.is_root_exited() && view.is_all_scopes_drained() {
-            TickOutcome::Completed(view.root_exit_tokens())
-        } else {
-            TickOutcome::Idle
+    fn materialize_diagnosed_tick(
+        view: ExecutionView<'_>,
+        diagnosed: DiagnosedTickOutcome<Vec<UnmatchedDataToken>>,
+    ) -> TickOutcome {
+        match diagnosed {
+            DiagnosedTickOutcome::Completed => TickOutcome::Completed(view.root_exit_tokens()),
+            DiagnosedTickOutcome::Blocked(counts) => TickOutcome::Blocked(counts),
+            DiagnosedTickOutcome::Stuck(tokens) => TickOutcome::Stuck(tokens),
+            DiagnosedTickOutcome::Idle => TickOutcome::Idle,
         }
     }
 
     fn diagnose_without_mutation(&self) -> TickOutcome {
         let view = self.persisted.view();
-        match plan_submissions(&view, &self.policy) {
-            SessionDisposition::Blocked(counts) => TickOutcome::Blocked(counts),
-            SessionDisposition::Selected(_) => {
-                let admitted = AdmissionCount::try_from_usize(view.admission_count())
-                    .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
-                let queued = CreatedJobCount::try_from_usize(view.created_jobs().len())
-                    .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
-                BlockedCounts::try_new(admitted, queued)
-                    .map_or(TickOutcome::Idle, TickOutcome::Blocked)
-            }
-            SessionDisposition::Stuck(tokens) => TickOutcome::Stuck(tokens.into_vec()),
-            SessionDisposition::Waiting => Self::waiting_tick_outcome(view),
-        }
+        let input = match plan_diagnosis(&view, &self.policy) {
+            DiagnosisDisposition::Selected(counts) => TickDiagnosisInput::Selected(counts),
+            DiagnosisDisposition::Blocked(counts) => TickDiagnosisInput::Blocked(counts),
+            DiagnosisDisposition::Stuck(tokens) => TickDiagnosisInput::Stuck(tokens.into_vec()),
+            DiagnosisDisposition::Waiting => TickDiagnosisInput::Waiting {
+                root_exited: view.is_root_exited(),
+                scopes_drained: view.is_all_scopes_drained(),
+            },
+        };
+        Self::materialize_diagnosed_tick(view, diagnose_tick_outcome(input))
     }
 
     fn schedule_or_diagnose(&mut self) -> Result<TickOutcome, RuntimeError> {
-        match plan_submissions(&self.persisted.view(), &self.policy) {
-            SessionDisposition::Selected(batch) => batch
-                .into_iter()
-                .next()
-                .map_or(Ok(TickOutcome::Idle), |job_id| self.submit_and_dispatch(job_id)),
-            SessionDisposition::Blocked(counts) => Ok(TickOutcome::Blocked(counts)),
-            SessionDisposition::Stuck(tokens) => Ok(TickOutcome::Stuck(tokens.into_vec())),
-            SessionDisposition::Waiting => Ok(Self::waiting_tick_outcome(self.persisted.view())),
-        }
+        let view = self.persisted.view();
+        let input = match plan_submissions(&view, &self.policy) {
+            SessionDisposition::Selected(batch) => {
+                return self.submit_and_dispatch(batch.first());
+            }
+            SessionDisposition::Blocked(counts) => TickDiagnosisInput::Blocked(counts),
+            SessionDisposition::Stuck(tokens) => TickDiagnosisInput::Stuck(tokens.into_vec()),
+            SessionDisposition::Waiting => TickDiagnosisInput::Waiting {
+                root_exited: view.is_root_exited(),
+                scopes_drained: view.is_all_scopes_drained(),
+            },
+        };
+        Ok(Self::materialize_diagnosed_tick(view, diagnose_tick_outcome(input)))
     }
 
     fn submit_and_dispatch(&mut self, job_id: JobId) -> Result<TickOutcome, RuntimeError> {

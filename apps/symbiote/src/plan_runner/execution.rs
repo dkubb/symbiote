@@ -801,7 +801,7 @@ pub(super) fn apply_tick_outcome(
         TickOutcome::ReportRefused { id, reason } => {
             counts.ticks += 1;
             *consecutive_blocked = 0;
-            progress(&format_report_refused_ndjson(id, &reason));
+            progress(&format_report_refused_ndjson(id, &reason.to_string()));
             Ok(None)
         }
         TickOutcome::Blocked(_) => {
