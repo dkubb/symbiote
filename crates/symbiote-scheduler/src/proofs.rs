@@ -2,8 +2,10 @@
 //! for `symbiote-scheduler`.
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::int;
+use vstd::prelude::{int, nat};
 
+#[cfg(verus_keep_ghost)]
+use crate::domain::BlockedCounts;
 use crate::domain::{
     AdmissionCount, AvailableCapacity, Capacity, CreatedJobCount, CreatedQueueState,
     DispositionKind, ReadyWorkState, TieBreakKey, UnmatchedTokenState,
@@ -377,6 +379,183 @@ verin::verus! {
             !spec_tie_break_eq(lhs, rhs),
         ensures
             spec_tie_break_lt(lhs, rhs) || spec_tie_break_lt(rhs, lhs),
+    {
+    }
+
+    /// Compute the verified [`AvailableCapacity`] (`0..=1024`) from `capacity` and `admitted`.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Verus proves remaining_capacity <= 1024 before narrowing usize to u16"
+    )]
+    pub fn available_capacity(
+        capacity: Capacity,
+        admitted: AdmissionCount,
+    ) -> (out: AvailableCapacity)
+        ensures
+            out@ == spec_remaining_capacity(capacity@ as int, admitted@ as int),
+            out@ <= capacity@,
+            out@ <= 1024,
+    {
+        let raw = remaining_capacity(capacity, admitted) as u16;
+        AvailableCapacity::from_proven_u16(raw)
+    }
+
+    /// Verified payload-carrying disposition action returned by [`plan_disposition_action`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum PlannedDisposition {
+        /// Select `1..=1024` ranked `Created` `Job`s bounded by remaining capacity and queue length.
+        Selected(usize),
+        /// Block with Verus-proven non-empty `(admitted, queued)` counts (`admitted > 0 || queued > 0`).
+        Blocked {
+            /// Count of admitted in-flight `Job`s.
+            admitted: AdmissionCount,
+            /// Count of queued `Created` `Job`s.
+            queued: CreatedJobCount,
+        },
+        /// Report `Stuck` on unmatched guarded `Token`s with zero open jobs and zero ready work.
+        Stuck,
+        /// Report `Waiting` for ready transitions, pending expansions, or external continuation.
+        Waiting,
+    }
+
+    /// Plan the verified four-state [`PlannedDisposition`] directly through [`classify_disposition`].
+    ///
+    /// Connects production `plan_submissions` directly to the Verus-verified disposition priority
+    /// law (`Selected` > `Blocked` > `Stuck` > `Waiting`) and proven non-empty batch/count
+    /// invariants without unreachable fallback branches.
+    #[inline]
+    #[must_use]
+    pub fn plan_disposition_action(
+        capacity: Capacity,
+        admitted: AdmissionCount,
+        created: CreatedJobCount,
+        unmatched_tokens: UnmatchedTokenState,
+        ready_work: ReadyWorkState,
+    ) -> (out: PlannedDisposition)
+        ensures
+            ({
+                let created_queue = if created@ > 0 {
+                    CreatedQueueState::NonEmpty
+                } else {
+                    CreatedQueueState::Empty
+                };
+                let avail = spec_remaining_capacity(capacity@ as int, admitted@ as int);
+                let kind = spec_classify_disposition(
+                    created_queue,
+                    avail,
+                    admitted@ as int,
+                    unmatched_tokens,
+                    ready_work,
+                );
+                match out {
+                    PlannedDisposition::Selected(batch_len) => (
+                        kind == DispositionKind::Selected
+                        && batch_len == spec_selected_count(
+                            capacity@ as int,
+                            admitted@ as int,
+                            created@ as int,
+                        )
+                        && 1 <= batch_len && batch_len <= 1024
+                        && batch_len <= created@
+                    ),
+                    PlannedDisposition::Blocked { admitted: out_admitted, queued: out_queued } => (
+                        kind == DispositionKind::Blocked
+                        && out_admitted == admitted
+                        && out_queued == created
+                        && BlockedCounts::spec_non_empty(out_admitted, out_queued)
+                    ),
+                    PlannedDisposition::Stuck => (
+                        kind == DispositionKind::Stuck
+                        && created@ == 0
+                        && admitted@ == 0
+                        && unmatched_tokens == UnmatchedTokenState::Present
+                        && ready_work == ReadyWorkState::None
+                    ),
+                    PlannedDisposition::Waiting => (
+                        kind == DispositionKind::Waiting
+                        && created@ == 0
+                        && admitted@ == 0
+                    ),
+                }
+            }),
+    {
+        let created_queue = if created.as_usize() > 0 {
+            CreatedQueueState::NonEmpty
+        } else {
+            CreatedQueueState::Empty
+        };
+        let avail = available_capacity(capacity, admitted);
+        match classify_disposition(created_queue, avail, admitted, unmatched_tokens, ready_work) {
+            DispositionKind::Selected => {
+                PlannedDisposition::Selected(selected_count(capacity, admitted, created))
+            }
+            DispositionKind::Blocked => {
+                PlannedDisposition::Blocked { admitted, queued: created }
+            }
+            DispositionKind::Stuck => PlannedDisposition::Stuck,
+            DispositionKind::Waiting => PlannedDisposition::Waiting,
+        }
+    }
+
+    /// Compare two [`TieBreakKey`] values into a total [`core::cmp::Ordering`] via
+    /// [`compare_tie_break`], linking production job sorting to the verified strict
+    /// lexicographic order `(rank_key, causal_depth, job_id)`.
+    #[inline]
+    #[must_use]
+    pub fn compare_tie_break_ordering(
+        lhs: TieBreakKey,
+        rhs: TieBreakKey,
+    ) -> (out: core::cmp::Ordering)
+        ensures
+            (out == core::cmp::Ordering::Less) <==> spec_tie_break_lt(lhs, rhs),
+            (out == core::cmp::Ordering::Greater) <==> spec_tie_break_lt(rhs, lhs),
+            (out == core::cmp::Ordering::Equal) <==> spec_tie_break_eq(lhs, rhs),
+    {
+        if compare_tie_break(lhs, rhs) {
+            core::cmp::Ordering::Less
+        } else if compare_tie_break(rhs, lhs) {
+            core::cmp::Ordering::Greater
+        } else {
+            core::cmp::Ordering::Equal
+        }
+    }
+
+    /// Prove that `DispositionKind::Waiting` with `ReadyWorkState::None` implies zero active
+    /// work across every active-work source (`Created` jobs, admitted jobs, ready atomic/composite
+    /// transitions, ready composite exits, pending expansions, and unmatched guarded tokens),
+    /// so every scope in the session is drained (`PROOF-CANDIDATE-014`).
+    pub proof fn waiting_without_ready_work_implies_drained_scopes(
+        created_jobs: nat,
+        admitted_jobs: nat,
+        ready_atomic: nat,
+        ready_composite_entries: nat,
+        ready_composite_exits: nat,
+        pending_expansions: nat,
+        unmatched_tokens: nat,
+        available_capacity: int,
+    )
+        requires
+            0 <= available_capacity,
+            ready_atomic + ready_composite_entries + ready_composite_exits + pending_expansions == 0,
+            spec_classify_disposition(
+                if created_jobs > 0 { CreatedQueueState::NonEmpty } else { CreatedQueueState::Empty },
+                available_capacity,
+                admitted_jobs as int,
+                if unmatched_tokens > 0 {
+                    UnmatchedTokenState::Present
+                } else {
+                    UnmatchedTokenState::None
+                },
+                ReadyWorkState::None,
+            ) == DispositionKind::Waiting,
+        ensures
+            created_jobs == 0,
+            admitted_jobs == 0,
+            unmatched_tokens == 0,
+            created_jobs + admitted_jobs + ready_atomic + ready_composite_entries
+                + ready_composite_exits + pending_expansions + unmatched_tokens == 0,
     {
     }
 }

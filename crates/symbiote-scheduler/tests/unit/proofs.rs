@@ -252,3 +252,87 @@ mod compare_tie_break {
         }
     }
 }
+
+mod available_capacity {
+    use super::super::available_capacity;
+    use super::*;
+
+    #[test]
+    fn returns_exact_bounded_available_capacity() {
+        let cap = Capacity::const_new::<4>();
+        assert_eq!(available_capacity(cap, AdmissionCount::const_new::<0>()).as_u16(), 4);
+        assert_eq!(available_capacity(cap, AdmissionCount::const_new::<3>()).as_u16(), 1);
+        assert_eq!(available_capacity(cap, AdmissionCount::const_new::<4>()).as_u16(), 0);
+        assert_eq!(available_capacity(cap, AdmissionCount::const_new::<9>()).as_u16(), 0);
+    }
+}
+
+mod plan_disposition_action {
+    use super::super::{PlannedDisposition, plan_disposition_action};
+    use super::*;
+
+    #[test]
+    fn dispatches_all_four_dispositions_with_exact_payloads() {
+        let cap = Capacity::const_new::<4>();
+        assert_eq!(
+            plan_disposition_action(
+                cap,
+                AdmissionCount::const_new::<1>(),
+                CreatedJobCount::const_new::<5>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::None,
+            ),
+            PlannedDisposition::Selected(3)
+        );
+        assert_eq!(
+            plan_disposition_action(
+                cap,
+                AdmissionCount::const_new::<4>(),
+                CreatedJobCount::const_new::<2>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::None,
+            ),
+            PlannedDisposition::Blocked {
+                admitted: AdmissionCount::const_new::<4>(),
+                queued: CreatedJobCount::const_new::<2>(),
+            }
+        );
+        assert_eq!(
+            plan_disposition_action(
+                cap,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<0>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::None,
+            ),
+            PlannedDisposition::Stuck
+        );
+        assert_eq!(
+            plan_disposition_action(
+                cap,
+                AdmissionCount::const_new::<0>(),
+                CreatedJobCount::const_new::<0>(),
+                UnmatchedTokenState::Present,
+                ReadyWorkState::Available,
+            ),
+            PlannedDisposition::Waiting
+        );
+    }
+}
+
+mod compare_tie_break_ordering {
+    use core::cmp::Ordering;
+
+    use super::super::compare_tie_break_ordering;
+    use super::*;
+
+    #[test]
+    fn maps_strict_lexicographic_order_to_less_greater_and_equal() {
+        if let (Ok(low), Ok(high)) = (TieBreakKey::try_new(0, 1, 2), TieBreakKey::try_new(0, 1, 3))
+        {
+            assert_eq!(compare_tie_break_ordering(low, high), Ordering::Less);
+            assert_eq!(compare_tie_break_ordering(high, low), Ordering::Greater);
+            assert_eq!(compare_tie_break_ordering(low, low), Ordering::Equal);
+        }
+    }
+}

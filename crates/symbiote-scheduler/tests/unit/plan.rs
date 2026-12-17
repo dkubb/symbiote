@@ -350,6 +350,100 @@ mod plan_submissions {
     }
 
     #[test]
+    fn classifies_multiple_unmatched_guarded_tokens_as_stuck_preserving_all_tokens() {
+        use symbiote_petri::{InputPort, PetriNet, Transition, WorkflowNet};
+        // Fork emits 2 tokens onto p2 and p3 whose outgoing transitions only accept guard 99,
+        // leaving 2 distinct unmatched guarded tokens across p2 and p3 with zero ready work.
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let p3 = PlaceId::const_new::<3>();
+        let p4 = PlaceId::const_new::<4>();
+        let p5 = PlaceId::const_new::<5>();
+        let p6 = PlaceId::const_new::<6>();
+        let wf = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, None)],
+            vec![p2, p3],
+            CapabilityId::const_new::<1>(),
+        )
+        .ok()
+        .zip(
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, Some(GuardTag::const_new::<99>()))],
+                vec![p4],
+                CapabilityId::const_new::<2>(),
+            )
+            .ok(),
+        )
+        .zip(
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p3, Some(GuardTag::const_new::<99>()))],
+                vec![p5],
+                CapabilityId::const_new::<3>(),
+            )
+            .ok()
+            .zip(
+                Transition::try_atomic(
+                    TransitionId::const_new::<4>(),
+                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                    vec![p6],
+                    CapabilityId::const_new::<4>(),
+                )
+                .ok(),
+            ),
+        )
+        .and_then(|((t1, t2), (t3, t4))| {
+            PetriNet::try_new(vec![p1, p2, p3, p4, p5, p6], vec![t1, t2, t3, t4]).ok()
+        })
+        .and_then(|net| WorkflowNet::try_new(net, p1, p6, Vec::new()).ok());
+
+        let state = wf.and_then(|workflow| {
+            let ctx = ContextId::const_new::<1>();
+            let tag = GuardTag::const_new::<1>();
+            apply_all(vec![
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow,
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                    run_salt: None,
+                },
+                Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: JobId::const_new::<1>(),
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                },
+                Command::SubmitJob {
+                    job: JobId::const_new::<1>(),
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
+                Command::MarkRunning { job: JobId::const_new::<1>() },
+                Command::ReportSuccess {
+                    job: JobId::const_new::<1>(),
+                    outcome: tag,
+                    output_context_id: ctx,
+                    proposed_expansion: None,
+                },
+            ])
+        });
+        assert!(state.is_some());
+        if let Some(stuck_state) = state {
+            let policy = SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker);
+            let disp = plan_submissions(&stuck_state.view(), &policy);
+            assert_eq!(disp.kind(), DispositionKind::Stuck);
+            if let SessionDisposition::Stuck(tokens) = disp {
+                assert_eq!(tokens.len(), 2);
+                assert_eq!(tokens[0].place, p2);
+                assert_eq!(tokens[1].place, p3);
+            }
+        }
+    }
+
+    #[test]
     fn suppresses_stuck_when_atomic_transition_or_expansion_is_ready() {
         let ctx = ContextId::const_new::<1>();
         let tag = GuardTag::const_new::<1>();

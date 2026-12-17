@@ -161,3 +161,74 @@ mod compare_tie_break {
         }
     }
 }
+
+mod plan_disposition_action {
+    use super::super::{PlannedDisposition, available_capacity, plan_disposition_action};
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn agrees_with_classify_disposition_and_selected_count(
+            cap_raw in 1usize..=16,
+            admitted_raw in 0usize..=20,
+            created_raw in 0usize..=20,
+            unmatched_idx in 0usize..2,
+            ready_idx in 0usize..2,
+        ) {
+            if let (Some(cap), Some(admitted), Some(created)) = (
+                Capacity::try_from_usize(cap_raw),
+                AdmissionCount::try_from_usize(admitted_raw),
+                CreatedJobCount::try_from_usize(created_raw),
+            ) {
+                let unmatched = UnmatchedTokenState::members()[unmatched_idx];
+                let ready = ReadyWorkState::members()[ready_idx];
+                let avail = available_capacity(cap, admitted);
+                let created_queue = if created_raw > 0 {
+                    CreatedQueueState::NonEmpty
+                } else {
+                    CreatedQueueState::Empty
+                };
+                let expected_kind =
+                    classify_disposition(created_queue, avail, admitted, unmatched, ready);
+                let planned = plan_disposition_action(cap, admitted, created, unmatched, ready);
+                match planned {
+                    PlannedDisposition::Selected(n) => {
+                        prop_assert_eq!(expected_kind, DispositionKind::Selected);
+                        prop_assert_eq!(n, selected_count(cap, admitted, created));
+                    }
+                    PlannedDisposition::Blocked { admitted: a, queued: q } => {
+                        prop_assert_eq!(expected_kind, DispositionKind::Blocked);
+                        prop_assert_eq!(a, admitted);
+                        prop_assert_eq!(q, created);
+                    }
+                    PlannedDisposition::Stuck => {
+                        prop_assert_eq!(expected_kind, DispositionKind::Stuck);
+                    }
+                    PlannedDisposition::Waiting => {
+                        prop_assert_eq!(expected_kind, DispositionKind::Waiting);
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod compare_tie_break_ordering {
+    use super::super::compare_tie_break_ordering;
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn matches_tuple_ord_for_all_tie_break_keys(
+            a_raw in (0u64..=4, 0u32..=4, 1u64..=4),
+            b_raw in (0u64..=4, 0u32..=4, 1u64..=4),
+        ) {
+            if let (Ok(a), Ok(b)) = (
+                TieBreakKey::try_new(a_raw.0, a_raw.1, a_raw.2),
+                TieBreakKey::try_new(b_raw.0, b_raw.1, b_raw.2),
+            ) {
+                prop_assert_eq!(compare_tie_break_ordering(a, b), a_raw.cmp(&b_raw));
+            }
+        }
+    }
+}

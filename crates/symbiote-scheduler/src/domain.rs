@@ -305,6 +305,18 @@ verin::verus! {
             }
             Self::try_new(raw as u16).ok()
         }
+
+        /// Construct an [`AvailableCapacity`] directly from a Verus-proven `raw <= 1024` value.
+        #[inline]
+        #[must_use]
+        pub fn from_proven_u16(raw: u16) -> (out: Self)
+            requires
+                raw <= 1024,
+            ensures
+                out@ == raw,
+        {
+            Self::try_new(raw).unwrap_or(Self::const_new::<0>())
+        }
     }
 
     impl BlockedCounts {
