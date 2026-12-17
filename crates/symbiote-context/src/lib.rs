@@ -13,7 +13,9 @@ use core::error::Error;
 use core::hash::{Hash, Hasher};
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
-use vstd::prelude::{Seq, View, int, nat};
+use vstd::pervasive::FnWithRequiresEnsures;
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+use vstd::prelude::{Seq, View, int, nat, old};
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 #[allow(
@@ -483,6 +485,75 @@ verin::verus! {
         }
     }
 
+    /// Verified streaming payload-byte accumulator bounded by [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub(crate) struct PayloadByteAccumulator {
+        total: usize,
+    }
+
+    impl PayloadByteAccumulator {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.total <= MAX_CONTEXT_TOTAL_BYTES
+        }
+
+        /// Specification accessor for the accumulated raw byte count.
+        pub closed spec fn spec_total(self) -> nat {
+            self.total as nat
+        }
+
+        /// Creates a zero-byte accumulator.
+        #[inline]
+        pub(crate) const fn new() -> (out: Self)
+            ensures
+                out.spec_total() == 0,
+        {
+            Self { total: 0 }
+        }
+
+        /// Streams one item's payload byte size into the accumulator without
+        /// overflowing `usize` or exceeding [`MAX_CONTEXT_TOTAL_BYTES`].
+        #[inline]
+        pub(crate) fn add_item_bytes(
+            &mut self,
+            item_bytes: usize,
+        ) -> (out: Result<(), ContextError>)
+            ensures
+                out matches Ok(()) ==> (
+                    final(self).spec_total() == old(self).spec_total() + item_bytes as nat
+                    && final(self).spec_total() <= MAX_CONTEXT_TOTAL_BYTES
+                ),
+                out matches Err(err) ==> (
+                    err == ContextError::ByteLimitExceeded
+                    && old(self).spec_total() + item_bytes as nat > MAX_CONTEXT_TOTAL_BYTES
+                    && final(self).spec_total() == old(self).spec_total()
+                ),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&*self);
+            }
+            match checked_add_payload_bytes(self.total, item_bytes) {
+                Ok(next) => {
+                    self.total = next;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        /// Returns the verified accumulated payload byte count.
+        #[inline]
+        pub(crate) const fn total(&self) -> (out: usize)
+            ensures
+                out as nat == self.spec_total(),
+                out <= MAX_CONTEXT_TOTAL_BYTES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.total
+        }
+    }
+
     /// Accumulates all item payload byte sizes against [`MAX_CONTEXT_TOTAL_BYTES`]
     /// without overflowing `usize`, accepting iff the exact sum does not exceed
     /// [`MAX_CONTEXT_TOTAL_BYTES`].
@@ -499,25 +570,22 @@ verin::verus! {
                 && spec_sum_bytes(sizes@, sizes@.len()) > MAX_CONTEXT_TOTAL_BYTES
             ),
     {
-        let mut total: usize = 0;
+        let mut acc = PayloadByteAccumulator::new();
         let mut i: usize = 0;
         while i < sizes.len()
             invariant
                 i <= sizes@.len(),
-                total <= MAX_CONTEXT_TOTAL_BYTES,
-                total as nat == spec_sum_bytes(sizes@, i as nat),
+                acc.spec_total() == spec_sum_bytes(sizes@, i as nat),
             decreases sizes@.len() - i,
         {
             let item_bytes = sizes[i];
-            match checked_add_payload_bytes(total, item_bytes) {
-                Ok(next) => {
-                    total = next;
-                }
+            match acc.add_item_bytes(item_bytes) {
+                Ok(()) => {}
                 Err(err) => {
                     proof {
                         assert(
                             spec_sum_bytes(sizes@, (i + 1) as nat)
-                                == total as nat + item_bytes as nat
+                                == acc.spec_total() + item_bytes as nat
                         );
                         lemma_sum_bytes_monotone(sizes@, (i + 1) as nat, sizes@.len());
                     }
@@ -526,12 +594,54 @@ verin::verus! {
             }
             i += 1;
         }
-        Ok(total)
+        Ok(acc.total())
+    }
+
+    /// Streams raw payload byte counts across borrowed `slices` directly into
+    /// [`PayloadByteAccumulator`] without allocating an intermediate `Vec`,
+    /// exiting immediately on the first item that overflows [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub(crate) fn checked_slices_byte_limit_streaming<Item, F: Fn(&Item) -> usize>(
+        slices: &[&[Item]],
+        size_of: F,
+    ) -> (out: Result<usize, ContextError>)
+        requires
+            forall|x: &Item| #[trigger] size_of.requires((x,)),
+        ensures
+            out matches Ok(total) ==> total <= MAX_CONTEXT_TOTAL_BYTES,
+            out matches Err(err) ==> err == ContextError::ByteLimitExceeded,
+    {
+        let mut acc = PayloadByteAccumulator::new();
+        let mut s: usize = 0;
+        while s < slices.len()
+            invariant
+                s <= slices@.len(),
+                forall|x: &Item| #[trigger] size_of.requires((x,)),
+            decreases slices@.len() - s,
+        {
+            let slice = slices[s];
+            let mut i: usize = 0;
+            while i < slice.len()
+                invariant
+                    i <= slice@.len(),
+                    forall|x: &Item| #[trigger] size_of.requires((x,)),
+                decreases slice@.len() - i,
+            {
+                let item_bytes = size_of(&slice[i]);
+                match acc.add_item_bytes(item_bytes) {
+                    Ok(()) => {}
+                    Err(err) => return Err(err),
+                }
+                i += 1;
+            }
+            s += 1;
+        }
+        Ok(acc.total())
     }
 }
 
 /// Validate that total raw item payload bytes across borrowed `slices` do not
-/// exceed [`MAX_CONTEXT_TOTAL_BYTES`] without cloning any item.
+/// exceed [`MAX_CONTEXT_TOTAL_BYTES`] by streaming item sizes without allocating
+/// or cloning any item.
 ///
 /// # Errors
 ///
@@ -540,11 +650,7 @@ verin::verus! {
 pub fn check_slices_byte_limit<Item: ContextItemBytes>(
     slices: &[&[Item]],
 ) -> Result<usize, ContextError> {
-    let sizes: Vec<usize> = slices
-        .iter()
-        .flat_map(|slice| slice.iter().map(ContextItemBytes::context_item_bytes))
-        .collect();
-    checked_total_payload_bytes(&sizes)
+    checked_slices_byte_limit_streaming(slices, ContextItemBytes::context_item_bytes)
 }
 
 impl<Item: ContextItemBytes> Context<Item> {

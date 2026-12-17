@@ -482,6 +482,60 @@ mod check_slices_byte_limit {
         );
         assert_eq!(clones.load(Ordering::Relaxed), 0);
     }
+
+    #[test]
+    fn streams_without_precollecting_sizes_and_short_circuits_on_overflow() {
+        struct CountingBytesItem {
+            bytes: usize,
+            reads: alloc::sync::Arc<AtomicUsize>,
+        }
+
+        impl ContextItemBytes for CountingBytesItem {
+            fn context_item_bytes(&self) -> usize {
+                let _ = self.reads.fetch_add(1, Ordering::Relaxed);
+                self.bytes
+            }
+
+            fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+                self.bytes.feed_canonical_bytes(sink);
+            }
+        }
+
+        let first_reads = alloc::sync::Arc::new(AtomicUsize::new(0));
+        let trailing_reads = alloc::sync::Arc::new(AtomicUsize::new(0));
+        let first = [
+            CountingBytesItem {
+                bytes: MAX_CONTEXT_TOTAL_BYTES,
+                reads: alloc::sync::Arc::clone(&first_reads),
+            },
+            CountingBytesItem { bytes: 1, reads: alloc::sync::Arc::clone(&first_reads) },
+            CountingBytesItem { bytes: 1, reads: alloc::sync::Arc::clone(&trailing_reads) },
+        ];
+        let second =
+            [CountingBytesItem { bytes: 1, reads: alloc::sync::Arc::clone(&trailing_reads) }];
+
+        assert_eq!(
+            check_slices_byte_limit(&[&first[..], &second[..]]),
+            Err(ContextError::ByteLimitExceeded)
+        );
+        // Streaming exits immediately on item index 1 without visiting later items or slices.
+        assert_eq!(first_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(trailing_reads.load(Ordering::Relaxed), 0);
+
+        // Also exercise checked_total_payload_bytes directly across ok and overflow bounds.
+        assert_eq!(crate::checked_total_payload_bytes(&[]), Ok(0));
+        assert_eq!(
+            crate::checked_total_payload_bytes(&[
+                MAX_CONTEXT_TOTAL_BYTES / 2,
+                MAX_CONTEXT_TOTAL_BYTES / 2
+            ]),
+            Ok(MAX_CONTEXT_TOTAL_BYTES)
+        );
+        assert_eq!(
+            crate::checked_total_payload_bytes(&[MAX_CONTEXT_TOTAL_BYTES, 1]),
+            Err(ContextError::ByteLimitExceeded)
+        );
+    }
 }
 
 mod context {
