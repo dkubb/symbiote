@@ -818,22 +818,58 @@ mod context_store {
         fn allocates_deduplicates_and_rejects_byte_and_id_overflows() {
             let checked = (|| -> Option<()> {
                 let mut store = ContextStore::<alloc::string::String>::new();
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<1>()));
                 let c1 = Context::try_new(vec!["alpha".into()]).ok()?;
                 let id1 = store.intern(c1.clone()).ok()?;
                 assert_eq!(id1, ContextId::const_new::<1>());
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
                 assert_eq!(store.intern(c1), Ok(id1));
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
 
                 let oversized =
                     Context::try_new(vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".into()]).ok()?;
                 assert_eq!(store.intern(oversized), Err(ContextError::ByteLimitExceeded));
+                assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
 
                 let max_id = ContextId::const_new::<9_223_372_036_854_775_807>();
                 let mut at_max = ContextStore::<u8>::with_start_id(max_id);
+                assert_eq!(at_max.next_id(), Some(max_id));
                 assert_eq!(at_max.intern(Context::try_new(vec![1]).ok()?), Ok(max_id));
+                assert_eq!(at_max.next_id(), None);
                 assert_eq!(
                     at_max.intern(Context::try_new(vec![2]).ok()?),
                     Err(ContextError::LimitExceeded)
                 );
+                assert_eq!(at_max.next_id(), None);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn enforces_store_capacity_and_resolves_hash_collisions() {
+            let checked = (|| -> Option<()> {
+                // Capacity limit fails closed without advancing next_id.
+                let entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
+                let mut full_store = ContextStore::from_entries(entries).ok()?;
+                let next_before = full_store.next_id();
+                let extra =
+                    Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }]).ok()?;
+                assert_eq!(full_store.intern(extra), Err(ContextError::StoreCapacityExceeded));
+                assert_eq!(full_store.next_id(), next_before);
+
+                // Distinct values sharing an identical hash get distinct IDs; duplicate reuses ID.
+                let mut col = ContextStore::<CollidingByte>::new();
+                let a = Context::try_new(vec![CollidingByte(1)]).ok()?;
+                let b = Context::try_new(vec![CollidingByte(2)]).ok()?;
+                let id_a = col.intern(a.clone()).ok()?;
+                let id_b = col.intern(b.clone()).ok()?;
+                assert_eq!(id_a, ContextId::const_new::<1>());
+                assert_eq!(id_b, ContextId::const_new::<2>());
+                assert_eq!(col.next_id(), Some(ContextId::const_new::<3>()));
+                assert_eq!(col.intern(a), Ok(id_a));
+                assert_eq!(col.intern(b), Ok(id_b));
+                assert_eq!(col.next_id(), Some(ContextId::const_new::<3>()));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -1186,6 +1222,25 @@ mod context_store {
                 assert_ne!(populated, ContextStore::new());
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CollidingByte(u8);
+
+impl core::hash::Hash for CollidingByte {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u8(0xAA);
+    }
+}
+
+impl ContextItemBytes for CollidingByte {
+    fn context_item_bytes(&self) -> usize {
+        1
+    }
+
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        self.0.feed_canonical_bytes(sink);
     }
 }
 

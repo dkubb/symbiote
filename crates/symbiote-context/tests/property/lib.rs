@@ -8,6 +8,25 @@ use super::{
     MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit, common_prefix_len,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PropCollidingByte(u8);
+
+impl core::hash::Hash for PropCollidingByte {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u8(0xAA);
+    }
+}
+
+impl ContextItemBytes for PropCollidingByte {
+    fn context_item_bytes(&self) -> usize {
+        1
+    }
+
+    fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+        self.0.feed_canonical_bytes(sink);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PropSyntheticBytes(usize);
 
@@ -310,6 +329,33 @@ mod context_store {
                             prop_assert_eq!(store.find_id(&ctx), None);
                         }
                     }
+                }
+            }
+
+            #[test]
+            fn distinguishes_hash_colliding_values_and_advances_next_id(
+                values in prop::collection::vec(0_u8..16, 0..=24),
+            ) {
+                let mut store = ContextStore::<PropCollidingByte>::new();
+                let mut expected = alloc::collections::BTreeMap::new();
+                let mut next_raw = 1_u64;
+                for v in values {
+                    let Ok(ctx) = Context::try_new(vec![PropCollidingByte(v)]) else {
+                        return Err(TestCaseError::fail("failed to build colliding context"));
+                    };
+                    let res = store.intern(ctx.clone());
+                    if let Some(&existing) = expected.get(&v) {
+                        prop_assert_eq!(res, Ok(existing));
+                    } else {
+                        let Ok(expected_id) = ContextId::try_new(next_raw) else {
+                            return Err(TestCaseError::fail("invalid next_raw"));
+                        };
+                        prop_assert_eq!(res, Ok(expected_id));
+                        let _ = expected.insert(v, expected_id);
+                        next_raw += 1;
+                    }
+                    prop_assert_eq!(store.next_id().map(ContextId::into_inner), Some(next_raw));
+                    prop_assert_eq!(store.find_id(&ctx), expected.get(&v).copied());
                 }
             }
         }
