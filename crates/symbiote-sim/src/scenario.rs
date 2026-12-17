@@ -741,7 +741,7 @@ fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, Gua
             let chunk_len = remaining.min(PAD_FANOUT);
             let chunk_places: Option<Vec<PlaceId>> = (0..chunk_len)
                 .map(|offset| {
-                    PlaceId::try_new(next_place_raw + u16::try_from(offset).unwrap_or(0)).ok()
+                    PlaceId::try_from_u16(next_place_raw + u16::try_from(offset).unwrap_or(0))
                 })
                 .collect();
             next_place_raw += u16::try_from(chunk_len).unwrap_or(0);
@@ -749,7 +749,7 @@ fn build_half_capacity_inline_workflow() -> Option<WorkflowNet<CapabilityId, Gua
             let tr = chunk_places.zip(idx_u16).and_then(|(outs, idx)| {
                 places.extend_from_slice(&outs);
                 terminals.extend_from_slice(&outs);
-                TransitionId::try_new(3 + idx).ok().zip(GuardTag::try_new(2 + idx).ok()).and_then(
+                TransitionId::try_from_u16(3 + idx).zip(GuardTag::try_from_u16(2 + idx)).and_then(
                     |(tr_id, guard)| {
                         Transition::try_atomic(
                             tr_id,

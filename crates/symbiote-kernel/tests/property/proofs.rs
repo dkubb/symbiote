@@ -148,8 +148,8 @@ proptest! {
         tags in proptest::collection::vec(1u16..=1024, 0..=4),
         default_raw in 1u16..=1024,
     ) {
-        if let Ok(default_outcome) = GuardTag::try_new(default_raw) {
-            let first_tag = tags.first().and_then(|&raw| GuardTag::try_new(raw).ok());
+        if let Some(default_outcome) = GuardTag::try_from_u16(default_raw) {
+            let first_tag = tags.first().and_then(|&raw| GuardTag::try_from_u16(raw));
             let derived = check_composite_entry_outcome(first_tag, default_outcome);
             prop_assert_eq!(derived, first_tag.unwrap_or(default_outcome));
         }

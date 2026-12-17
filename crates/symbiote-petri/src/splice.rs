@@ -347,10 +347,10 @@ fn collect_existing_place_raws<A, G>(
 ) -> Vec<u16> {
     let mut set = BTreeSet::new();
     for place in parent.net().places() {
-        let _ = set.insert(*place.as_inner());
+        let _ = set.insert(place.as_u16());
     }
     for place in reservation.reserved_places() {
-        let _ = set.insert(*place.as_inner());
+        let _ = set.insert(place.as_u16());
     }
     set.into_iter().collect()
 }
@@ -361,10 +361,10 @@ fn collect_existing_transition_raws<A, G>(
 ) -> Vec<u16> {
     let mut set = BTreeSet::new();
     for tr in parent.net().transitions() {
-        let _ = set.insert(*tr.id().as_inner());
+        let _ = set.insert(tr.id().as_u16());
     }
     for tr_id in reservation.reserved_transitions() {
-        let _ = set.insert(*tr_id.as_inner());
+        let _ = set.insert(tr_id.as_u16());
     }
     set.into_iter().collect()
 }
@@ -404,10 +404,9 @@ fn validate_splice_bounds_and_terminals<A, G>(
         .net()
         .transitions()
         .iter()
-        .flat_map(|tr| tr.outputs().iter().map(|p| *p.as_inner()))
+        .flat_map(|tr| tr.outputs().iter().map(|p| p.as_u16()))
         .collect();
-    let child_exit_in_degree =
-        count_place_occurrences(&child_outputs_raw, *child.exit().as_inner());
+    let child_exit_in_degree = count_place_occurrences(&child_outputs_raw, child.exit().as_u16());
 
     let mut terminal_target_counts: BTreeMap<PlaceId, usize> = BTreeMap::new();
     for &out_place in target_outputs {

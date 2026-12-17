@@ -35,11 +35,11 @@ fn repeat_composite_prop(
     child: &WorkflowNet<WorkflowAction>,
     count: u16,
 ) -> Option<WorkflowNet<WorkflowAction>> {
-    let places: Option<Vec<PlaceId>> = (1..=count + 1).map(|i| PlaceId::try_new(i).ok()).collect();
+    let places: Option<Vec<PlaceId>> = (1..=count + 1).map(PlaceId::try_from_u16).collect();
     places.and_then(|places| {
         let transitions: Option<Vec<Transition<WorkflowAction>>> = (1..=count)
             .map(|i| {
-                TransitionId::try_new(i).ok().and_then(|tid| {
+                TransitionId::try_from_u16(i).and_then(|tid| {
                     let input = InputPort::dependency(places[usize::from(i - 1)], None);
                     let output = places[usize::from(i)];
                     Transition::try_composite(tid, vec![input], vec![output], child.clone()).ok()
@@ -237,11 +237,7 @@ mod routing_policy {
                     let combined = nested_child.zip(sibling_wf).and_then(|(nested, sibling)| {
                         let place_count = prefix.len() + 3;
                         let places = (1..=place_count)
-                            .map(|idx| {
-                                u16::try_from(idx)
-                                    .ok()
-                                    .and_then(|n| PlaceId::try_new(n).ok())
-                            })
+                            .map(|idx| u16::try_from(idx).ok().and_then(PlaceId::try_from_u16))
                             .collect::<Option<Vec<_>>>();
                         places.and_then(|places| {
                             let atomic_trs = prefix
@@ -250,7 +246,7 @@ mod routing_policy {
                                 .map(|(idx, action)| {
                                     u16::try_from(idx + 1)
                                         .ok()
-                                        .and_then(|n| TransitionId::try_new(n).ok())
+                                        .and_then(TransitionId::try_from_u16)
                                         .and_then(|tid| {
                                             Transition::try_atomic(
                                                 tid,
@@ -264,7 +260,7 @@ mod routing_policy {
                                 .collect::<Option<Vec<_>>>();
                             let nested_tr = u16::try_from(prefix.len() + 1)
                                 .ok()
-                                .and_then(|n| TransitionId::try_new(n).ok())
+                                .and_then(TransitionId::try_from_u16)
                                 .and_then(|tid| {
                                     Transition::try_composite(
                                         tid,
@@ -276,7 +272,7 @@ mod routing_policy {
                                 });
                             let sibling_tr = u16::try_from(prefix.len() + 2)
                                 .ok()
-                                .and_then(|n| TransitionId::try_new(n).ok())
+                                .and_then(TransitionId::try_from_u16)
                                 .and_then(|tid| {
                                     Transition::try_composite(
                                         tid,

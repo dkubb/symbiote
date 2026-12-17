@@ -679,7 +679,7 @@ verin::verus! {
         if idx == raws.len() {
             return;
         }
-        if let Ok(id) = PlaceId::try_new(raws[idx]) {
+        if let Some(id) = PlaceId::try_from_u16(raws[idx]) {
             out.push(id);
         }
         collect_place_ids_from_raw(raws, idx + 1, out);
@@ -700,7 +700,7 @@ verin::verus! {
         if idx == raws.len() {
             return;
         }
-        if let Ok(id) = TransitionId::try_new(raws[idx]) {
+        if let Some(id) = TransitionId::try_from_u16(raws[idx]) {
             out.push(id);
         }
         collect_transition_ids_from_raw(raws, idx + 1, out);

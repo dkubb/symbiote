@@ -53,11 +53,11 @@ fn repeat_composite(
     child: &WorkflowNet<WorkflowAction>,
     count: u16,
 ) -> Option<WorkflowNet<WorkflowAction>> {
-    let places: Option<Vec<PlaceId>> = (1..=count + 1).map(|i| PlaceId::try_new(i).ok()).collect();
+    let places: Option<Vec<PlaceId>> = (1..=count + 1).map(PlaceId::try_from_u16).collect();
     places.and_then(|places| {
         let transitions: Option<Vec<Transition<WorkflowAction>>> = (1..=count)
             .map(|i| {
-                TransitionId::try_new(i).ok().and_then(|tid| {
+                TransitionId::try_from_u16(i).and_then(|tid| {
                     let input = InputPort::dependency(places[usize::from(i - 1)], None);
                     let output = places[usize::from(i)];
                     Transition::try_composite(tid, vec![input], vec![output], child.clone()).ok()

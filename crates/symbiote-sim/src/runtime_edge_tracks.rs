@@ -928,7 +928,7 @@ pub fn run_provider_json_edge_track(seed: u64) -> Result<ProviderJsonEdgeReport,
     let raw_valid = format!(r#"{{"outcome":{tag},"context_delta":["delta-{seed}"]}}"#);
     let fenced_valid = format!("Here is the result:\n```json\n{raw_valid}\n```\n");
     let bare_fenced_valid = format!("```\n{raw_valid}\n```");
-    let expected_tag = GuardTag::try_new(tag).unwrap_or(GuardTag::const_new::<1>());
+    let expected_tag = GuardTag::try_from_u16(tag).unwrap_or(GuardTag::const_new::<1>());
     let expected_delta = format!("delta-{seed}");
 
     let mut failure = None;

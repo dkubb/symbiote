@@ -13,8 +13,8 @@ use crate::rng::SimSeed;
 fn dispatched(job: u64, cap: u16, tr: u16) -> DispatchedJob<String> {
     let job_res = JobId::try_new(job);
     assert!(job_res.is_ok(), "invalid test JobId({job}): {job_res:?}");
-    let tr_res = TransitionId::try_new(tr);
-    assert!(tr_res.is_ok(), "invalid test TransitionId({tr}): {tr_res:?}");
+    let tr_res = TransitionId::try_from_u16(tr);
+    assert!(tr_res.is_some(), "invalid test TransitionId({tr})");
     let cap_res = CapabilityId::try_new(cap);
     assert!(cap_res.is_ok(), "invalid test CapabilityId({cap}): {cap_res:?}");
     DispatchedJob {
@@ -23,10 +23,7 @@ fn dispatched(job: u64, cap: u16, tr: u16) -> DispatchedJob<String> {
             Err(_) => JobId::const_new::<1>(),
         },
         scope: ROOT_SCOPE_ID,
-        transition: match tr_res {
-            Ok(id) => id,
-            Err(_) => TransitionId::const_new::<1>(),
-        },
+        transition: tr_res.unwrap_or(TransitionId::const_new::<1>()),
         input: EffectiveInput::new(
             match cap_res {
                 Ok(id) => id,

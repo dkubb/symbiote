@@ -126,7 +126,9 @@ mod capability_task_router {
 
         let mut oversized = BTreeMap::new();
         for raw in 1u16..=1025 {
-            if let (Ok(tr), Ok(cap)) = (TransitionId::try_new(raw), CapabilityId::try_new(raw)) {
+            if let (Some(tr), Ok(cap)) =
+                (TransitionId::try_from_u16(raw), CapabilityId::try_new(raw))
+            {
                 let key = TaskRouteKey::root(tr, cap);
                 if usize::from(raw) <= MAX_TASK_ROUTES {
                     assert_eq!(router.insert(key, syn_one.clone()), Ok(None));

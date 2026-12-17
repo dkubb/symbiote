@@ -557,7 +557,7 @@ fn validate_conflicts_resolved<A, G: Eq>(
                     pos
                 }
             });
-            raw_arcs.push((t_idx, *port.place().as_inner(), guard_idx));
+            raw_arcs.push((t_idx, port.place().as_u16(), guard_idx));
             arc_meta.push((transition.id(), port.place()));
         }
     }

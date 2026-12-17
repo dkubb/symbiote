@@ -4353,11 +4353,11 @@ mod durable_persistence_scenarios {
             // Build Astra's High #4 witness: 208 sequential composites x 220 steps (> 4 MiB event line).
             let child = sequence(vec![CapabilityId::const_new::<2>(); 220]).ok()?;
             let n = 208u16;
-            let ps: Vec<PlaceId> = (1..=n + 1).filter_map(|i| PlaceId::try_new(i).ok()).collect();
+            let ps: Vec<PlaceId> = (1..=n + 1).filter_map(PlaceId::try_from_u16).collect();
             let steps: Vec<Transition<CapabilityId, GuardTag>> = (1..=n)
                 .filter_map(|i| {
                     Transition::try_composite(
-                        TransitionId::try_new(i).ok()?,
+                        TransitionId::try_from_u16(i)?,
                         vec![InputPort::dependency(ps[usize::from(i - 1)], None)],
                         vec![ps[usize::from(i)]],
                         child.clone(),

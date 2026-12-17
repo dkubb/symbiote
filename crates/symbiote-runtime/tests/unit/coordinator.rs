@@ -5148,13 +5148,13 @@ pub(in crate::coordinator) mod coordinator {
             let mut next_place = 1u16;
             let mut next_tr = 1u16;
             let mut alloc_place = || -> Option<PlaceId> {
-                let p = PlaceId::try_new(next_place).ok()?;
+                let p = PlaceId::try_from_u16(next_place)?;
                 next_place = next_place.checked_add(1)?;
                 places.push(p);
                 Some(p)
             };
             let mut alloc_tr = || -> Option<TransitionId> {
-                let t = TransitionId::try_new(next_tr).ok()?;
+                let t = TransitionId::try_from_u16(next_tr)?;
                 next_tr = next_tr.checked_add(1)?;
                 Some(t)
             };

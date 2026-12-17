@@ -1,4 +1,4 @@
-use core::num::NonZeroU8;
+use core::num::{NonZeroU8, NonZeroU16};
 use core::str::FromStr;
 
 use proptest::prelude::*;
@@ -10,48 +10,63 @@ use super::{ExitOutputFanout, GuardTag, PlaceId, PortKind, TransitionId, Workflo
 fn place_id_accepts_bounds_and_rejects_outside() {
     let min = PlaceId::const_new::<1>();
     let max = PlaceId::const_new::<4096>();
-    assert_eq!(*min.as_inner(), 1);
-    assert_eq!(PlaceId::try_new(1), Ok(min));
-    assert_eq!(PlaceId::try_new(4096), Ok(max));
-    assert_eq!(PlaceId::try_from(1u16), Ok(min));
+    assert_eq!(min.as_inner().get(), 1);
+    assert_eq!(min.as_u16(), 1);
+    assert_eq!(NonZeroU16::new(1).map(PlaceId::try_new), Some(Ok(min)));
+    assert_eq!(NonZeroU16::new(4096).map(PlaceId::try_new), Some(Ok(max)));
+    assert_eq!(NonZeroU16::new(1).map(PlaceId::try_from), Some(Ok(min)));
+    assert_eq!(PlaceId::try_from_u16(1), Some(min));
+    assert_eq!(PlaceId::try_from_u16(4096), Some(max));
+    assert_eq!(PlaceId::try_from_u16(0), None);
+    assert_eq!(PlaceId::try_from_u16(4097), None);
     assert_eq!(PlaceId::from_str("1"), Ok(min));
     assert!(PlaceId::from_str("0").is_err());
     assert!(PlaceId::from_str("bad").is_err());
-    assert_eq!(max.into_inner(), 4096);
-    assert!(PlaceId::try_new(0).is_err());
-    assert!(PlaceId::try_new(4097).is_err());
+    assert_eq!(max.into_inner().get(), 4096);
+    assert_eq!(max.as_u16(), 4096);
+    assert!(NonZeroU16::new(4097).is_some_and(|nz| PlaceId::try_new(nz).is_err()));
 }
 
 #[test]
 fn transition_id_accepts_bounds_and_rejects_outside() {
     let min = TransitionId::const_new::<1>();
     let max = TransitionId::const_new::<4096>();
-    assert_eq!(*min.as_inner(), 1);
-    assert_eq!(TransitionId::try_new(1), Ok(min));
-    assert_eq!(TransitionId::try_new(4096), Ok(max));
-    assert_eq!(TransitionId::try_from(1u16), Ok(min));
+    assert_eq!(min.as_inner().get(), 1);
+    assert_eq!(min.as_u16(), 1);
+    assert_eq!(NonZeroU16::new(1).map(TransitionId::try_new), Some(Ok(min)));
+    assert_eq!(NonZeroU16::new(4096).map(TransitionId::try_new), Some(Ok(max)));
+    assert_eq!(NonZeroU16::new(1).map(TransitionId::try_from), Some(Ok(min)));
+    assert_eq!(TransitionId::try_from_u16(1), Some(min));
+    assert_eq!(TransitionId::try_from_u16(4096), Some(max));
+    assert_eq!(TransitionId::try_from_u16(0), None);
+    assert_eq!(TransitionId::try_from_u16(4097), None);
     assert_eq!(TransitionId::from_str("1"), Ok(min));
     assert!(TransitionId::from_str("0").is_err());
     assert!(TransitionId::from_str("bad").is_err());
-    assert_eq!(max.into_inner(), 4096);
-    assert!(TransitionId::try_new(0).is_err());
-    assert!(TransitionId::try_new(4097).is_err());
+    assert_eq!(max.into_inner().get(), 4096);
+    assert_eq!(max.as_u16(), 4096);
+    assert!(NonZeroU16::new(4097).is_some_and(|nz| TransitionId::try_new(nz).is_err()));
 }
 
 #[test]
 fn guard_tag_accepts_bounds_and_rejects_outside() {
     let min = GuardTag::const_new::<1>();
     let max = GuardTag::const_new::<1024>();
-    assert_eq!(*min.as_inner(), 1);
-    assert_eq!(GuardTag::try_new(1), Ok(min));
-    assert_eq!(GuardTag::try_new(1024), Ok(max));
-    assert_eq!(GuardTag::try_from(1u16), Ok(min));
+    assert_eq!(min.as_inner().get(), 1);
+    assert_eq!(min.as_u16(), 1);
+    assert_eq!(NonZeroU16::new(1).map(GuardTag::try_new), Some(Ok(min)));
+    assert_eq!(NonZeroU16::new(1024).map(GuardTag::try_new), Some(Ok(max)));
+    assert_eq!(NonZeroU16::new(1).map(GuardTag::try_from), Some(Ok(min)));
+    assert_eq!(GuardTag::try_from_u16(1), Some(min));
+    assert_eq!(GuardTag::try_from_u16(1024), Some(max));
+    assert_eq!(GuardTag::try_from_u16(0), None);
+    assert_eq!(GuardTag::try_from_u16(1025), None);
     assert_eq!(GuardTag::from_str("1"), Ok(min));
     assert!(GuardTag::from_str("0").is_err());
     assert!(GuardTag::from_str("bad").is_err());
-    assert_eq!(max.into_inner(), 1024);
-    assert!(GuardTag::try_new(0).is_err());
-    assert!(GuardTag::try_new(1025).is_err());
+    assert_eq!(max.into_inner().get(), 1024);
+    assert_eq!(max.as_u16(), 1024);
+    assert!(NonZeroU16::new(1025).is_some_and(|nz| GuardTag::try_new(nz).is_err()));
 }
 
 #[test]
@@ -99,19 +114,19 @@ proptest! {
     #[test]
     fn place_id_matches_range(raw in any::<u16>()) {
         let expected_ok = (1..=4096).contains(&raw);
-        assert_eq!(PlaceId::try_new(raw).is_ok(), expected_ok);
+        assert_eq!(PlaceId::try_from_u16(raw).is_some(), expected_ok);
     }
 
     #[test]
     fn transition_id_matches_range(raw in any::<u16>()) {
         let expected_ok = (1..=4096).contains(&raw);
-        assert_eq!(TransitionId::try_new(raw).is_ok(), expected_ok);
+        assert_eq!(TransitionId::try_from_u16(raw).is_some(), expected_ok);
     }
 
     #[test]
     fn guard_tag_matches_range(raw in any::<u16>()) {
         let expected_ok = (1..=1024).contains(&raw);
-        assert_eq!(GuardTag::try_new(raw).is_ok(), expected_ok);
+        assert_eq!(GuardTag::try_from_u16(raw).is_some(), expected_ok);
     }
 }
 

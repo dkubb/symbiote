@@ -57,9 +57,8 @@ pub(super) fn parallel_workflow(
     for idx in 0..branch_count {
         let pin_raw = u16::try_from(idx * 2 + 3).ok();
         let pout_raw = u16::try_from(idx * 2 + 4).ok();
-        let pair = pin_raw
-            .and_then(|v| PlaceId::try_new(v).ok())
-            .zip(pout_raw.and_then(|v| PlaceId::try_new(v).ok()));
+        let pair =
+            pin_raw.and_then(PlaceId::try_from_u16).zip(pout_raw.and_then(PlaceId::try_from_u16));
         let (pin, pout) = pair.unwrap_or((entry, exit));
         places.push(pin);
         places.push(pout);
@@ -81,7 +80,7 @@ pub(super) fn parallel_workflow(
         .map(|(idx, (&pin, &pout))| {
             u16::try_from(idx + 2)
                 .ok()
-                .and_then(|v| TransitionId::try_new(v).ok())
+                .and_then(TransitionId::try_from_u16)
                 .zip(
                     u16::try_from(branch_count + 1 - idx)
                         .ok()
@@ -98,10 +97,8 @@ pub(super) fn parallel_workflow(
                 })
         })
         .collect();
-    let join = u16::try_from(branch_count + 2)
-        .ok()
-        .and_then(|v| TransitionId::try_new(v).ok())
-        .and_then(|tid| {
+    let join =
+        u16::try_from(branch_count + 2).ok().and_then(TransitionId::try_from_u16).and_then(|tid| {
             let inputs = branch_out.into_iter().map(|p| InputPort::dependency(p, None)).collect();
             Transition::try_atomic(tid, inputs, vec![exit], CapabilityId::const_new::<2>()).ok()
         });
@@ -151,8 +148,7 @@ pub(super) fn build_parallel_state(branches: usize, submit_count: usize) -> Opti
         ];
         for idx in 0..branches {
             let job = JobId::try_new((idx as u64) + 2).ok()?;
-            let transition =
-                u16::try_from(idx + 2).ok().and_then(|v| TransitionId::try_new(v).ok())?;
+            let transition = u16::try_from(idx + 2).ok().and_then(TransitionId::try_from_u16)?;
             cmds.push(Command::CreateJob {
                 scope: ROOT_SCOPE_ID,
                 job,

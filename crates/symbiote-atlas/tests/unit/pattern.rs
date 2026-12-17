@@ -194,11 +194,11 @@ mod pattern {
             // Astra's 96-composite x 100-atomic witness must stay under 1 MiB and round-trip.
             let child_wf = crate::sequence(vec![1001u16; 100]).ok()?;
             let n = 96u16;
-            let ps: Vec<PlaceId> = (1..=n + 1).filter_map(|i| PlaceId::try_new(i).ok()).collect();
+            let ps: Vec<PlaceId> = (1..=n + 1).filter_map(PlaceId::try_from_u16).collect();
             let steps: Vec<Transition<u16>> = (1..=n)
                 .filter_map(|i| {
                     Transition::try_composite(
-                        TransitionId::try_new(i).ok()?,
+                        TransitionId::try_from_u16(i)?,
                         vec![InputPort::dependency(ps[usize::from(i - 1)], None)],
                         vec![ps[usize::from(i)]],
                         child_wf.clone(),

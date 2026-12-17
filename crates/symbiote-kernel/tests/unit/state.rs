@@ -2637,7 +2637,7 @@ pub(super) mod execution_state {
                     );
                     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed), (2, 2, left), (3, 3, right)] {
                         let job = JobId::try_new(job_raw).ok()?;
-                        let tid = TransitionId::try_new(tid_raw).ok()?;
+                        let tid = TransitionId::try_from_u16(tid_raw)?;
                         for cmd in [
                             Command::CreateJob {
                                 scope: ROOT_SCOPE_ID,
@@ -4561,15 +4561,15 @@ pub(super) mod execution_view {
             let mut join_ins = Vec::with_capacity(branches);
             let mut transitions = Vec::new();
             for i in 0..branches {
-                let p_in = PlaceId::try_new(u16::try_from(10 + i).ok()?).ok()?;
-                let p_out = PlaceId::try_new(u16::try_from(100 + i).ok()?).ok()?;
+                let p_in = PlaceId::try_from_u16(u16::try_from(10 + i).ok()?)?;
+                let p_out = PlaceId::try_from_u16(u16::try_from(100 + i).ok()?)?;
                 places.push(p_in);
                 places.push(p_out);
                 fork_outs.push(p_in);
                 join_ins.push(InputPort::dependency(p_out, None));
                 transitions.push(
                     Transition::try_atomic(
-                        TransitionId::try_new(u16::try_from(10 + i).ok()?).ok()?,
+                        TransitionId::try_from_u16(u16::try_from(10 + i).ok()?)?,
                         vec![InputPort::dependency(p_in, None)],
                         vec![p_out],
                         CapabilityId::try_new(u16::try_from(10 + i).ok()?).ok()?,
@@ -4709,7 +4709,7 @@ pub(super) mod execution_view {
             }
             for i in 0..branches {
                 let job = JobId::try_new(u64::try_from(10 + i).ok()?).ok()?;
-                let tr = TransitionId::try_new(u16::try_from(10 + i).ok()?).ok()?;
+                let tr = TransitionId::try_from_u16(u16::try_from(10 + i).ok()?)?;
                 for cmd in [
                     Command::CreateJob {
                         scope: ROOT_SCOPE_ID,
@@ -5636,11 +5636,11 @@ pub(super) mod execution_view {
         ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
             let mut places = Vec::with_capacity(steps + 1);
             for idx in 1..=(steps + 1) {
-                places.push(PlaceId::try_new(u16::try_from(idx).ok()?).ok()?);
+                places.push(PlaceId::try_from_u16(u16::try_from(idx).ok()?)?);
             }
             let mut transitions = Vec::with_capacity(steps);
             for idx in 0..steps {
-                let tid = TransitionId::try_new(u16::try_from(idx + 1).ok()?).ok()?;
+                let tid = TransitionId::try_from_u16(u16::try_from(idx + 1).ok()?)?;
                 transitions.push(
                     Transition::try_atomic(
                         tid,

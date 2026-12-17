@@ -478,11 +478,11 @@ impl WorldGenState {
 }
 
 fn place_id(raw: usize) -> Option<PlaceId> {
-    u16::try_from(raw).ok().and_then(|v| PlaceId::try_new(v).ok())
+    u16::try_from(raw).ok().and_then(PlaceId::try_from_u16)
 }
 
 fn transition_id(raw: usize) -> Option<TransitionId> {
-    u16::try_from(raw).ok().and_then(|v| TransitionId::try_new(v).ok())
+    u16::try_from(raw).ok().and_then(TransitionId::try_from_u16)
 }
 
 /// Serially compose one or more valid [`WorkflowNet`] fragments into one combined

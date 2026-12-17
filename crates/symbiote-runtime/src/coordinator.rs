@@ -2913,7 +2913,7 @@ fn compute_worker_report_digest<Item: ContextItemBytes>(
         WorkerReport::Succeeded { job, outcome, context_delta, expansion } => {
             encoder.write_u8(6);
             encoder.write_u64(job.as_u64());
-            encoder.write_u16(*outcome.as_inner());
+            encoder.write_u16(outcome.as_u16());
             encoder.write_len(context_delta.len());
             for (idx, item) in context_delta.iter().enumerate() {
                 encoder.write_len(idx);
@@ -2957,22 +2957,22 @@ fn encode_workflow_net(
     encoder: &mut CanonicalDigestEncoder,
     workflow: &WorkflowNet<CapabilityId, GuardTag>,
 ) {
-    encoder.write_u16(*workflow.entry().as_inner());
-    encoder.write_u16(*workflow.exit().as_inner());
+    encoder.write_u16(workflow.entry().as_u16());
+    encoder.write_u16(workflow.exit().as_u16());
     encoder.write_len(workflow.terminals().len());
     for place in workflow.terminals() {
-        encoder.write_u16(*place.as_inner());
+        encoder.write_u16(place.as_u16());
     }
     encoder.write_len(workflow.net().places().len());
     for place in workflow.net().places() {
-        encoder.write_u16(*place.as_inner());
+        encoder.write_u16(place.as_u16());
     }
     encoder.write_len(workflow.net().transitions().len());
     for transition in workflow.net().transitions() {
-        encoder.write_u16(*transition.id().as_inner());
+        encoder.write_u16(transition.id().as_u16());
         encoder.write_len(transition.inputs().len());
         for port in transition.inputs() {
-            encoder.write_u16(*port.place().as_inner());
+            encoder.write_u16(port.place().as_u16());
             let kind_tag = match port.kind() {
                 PortKind::Dependency => 0u8,
                 PortKind::Control => 1u8,
@@ -2982,13 +2982,13 @@ fn encode_workflow_net(
                 None => encoder.write_u8(0),
                 Some(tag) => {
                     encoder.write_u8(1);
-                    encoder.write_u16(*tag.as_inner());
+                    encoder.write_u16(tag.as_u16());
                 }
             }
         }
         encoder.write_len(transition.outputs().len());
         for place in transition.outputs() {
-            encoder.write_u16(*place.as_inner());
+            encoder.write_u16(place.as_u16());
         }
         match transition.body() {
             TransitionBody::Atomic(cap) => {
@@ -3023,7 +3023,7 @@ fn derive_session_identity<'a, Item: ContextItemBytes>(
             encoder.write_u16(*accepted.id().producer());
             encoder.write_u64(*accepted.id().seq());
             encoder.write_u64(session.as_u64());
-            encoder.write_u16(*entry_outcome.as_inner());
+            encoder.write_u16(entry_outcome.as_u16());
             encoder.write_u64(*initial_context_id.as_inner());
             encoder.write_len(initial_context.items().len());
             for (idx, item) in initial_context.items().iter().enumerate() {

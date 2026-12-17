@@ -655,7 +655,7 @@ pub fn parse_provider_response(raw_text: &str) -> Result<ParsedProviderOutput, P
         .map_err(|err| ParseError::InvalidJson(serde_json_error_summary(&err)))?;
 
     let outcome =
-        GuardTag::try_new(dto.outcome).map_err(|_| ParseError::InvalidOutcome(dto.outcome))?;
+        GuardTag::try_from_u16(dto.outcome).ok_or(ParseError::InvalidOutcome(dto.outcome))?;
 
     let actual_len = dto.context_delta.len();
     let context_delta = Context::try_new(dto.context_delta).map_err(|_| {

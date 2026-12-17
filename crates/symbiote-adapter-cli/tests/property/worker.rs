@@ -308,7 +308,7 @@ mod cli_worker_port {
                 let matched = matches!(
                     second,
                     Some(WorkerReport::Succeeded { outcome, .. })
-                        if outcome.into_inner() == raw_outcome
+                        if outcome.as_u16() == raw_outcome
                 );
                 prop_assert!(matched);
             } else {
@@ -432,9 +432,9 @@ mod cli_worker_port {
             tr_raw in 1u16..=6,
             use_concurrent in any::<bool>(),
         ) {
-            if let (Ok(scope), Ok(transition), Ok(worktree_dir)) = (
+            if let (Ok(scope), Some(transition), Ok(worktree_dir)) = (
                 ScopeInstanceId::try_new(scope_raw),
-                TransitionId::try_new(tr_raw),
+                TransitionId::try_from_u16(tr_raw),
                 WorkingDir::try_new("/workspace/root-wt".to_owned()),
             ) {
                 let cap_syn = CapabilityId::const_new::<1>();

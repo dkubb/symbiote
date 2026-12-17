@@ -767,16 +767,13 @@ impl CompiledPlan {
 }
 
 fn place_id(raw: usize) -> PlaceId {
-    u16::try_from(raw)
-        .ok()
-        .and_then(|value| PlaceId::try_new(value).ok())
-        .unwrap_or(PlaceId::const_new::<1>())
+    u16::try_from(raw).ok().and_then(PlaceId::try_from_u16).unwrap_or(PlaceId::const_new::<1>())
 }
 
 fn transition_id(raw: usize) -> TransitionId {
     u16::try_from(raw)
         .ok()
-        .and_then(|value| TransitionId::try_new(value).ok())
+        .and_then(TransitionId::try_from_u16)
         .unwrap_or(TransitionId::const_new::<1>())
 }
 

@@ -309,8 +309,8 @@ mod in_memory_event_log_store {
                     cursor_raw in prop::option::of(1u64..=100),
                 ) {
                     let j1 = JobId::const_new::<1>();
-                    if let (Ok(outcome), Some(cursor)) = (
-                        GuardTag::try_new(outcome_raw),
+                    if let (Some(outcome), Some(cursor)) = (
+                        GuardTag::try_from_u16(outcome_raw),
                         match cursor_raw {
                             Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
                             None => Some(JobReportCursor::Exhausted),

@@ -64,7 +64,7 @@ mod open_responses_worker_port {
                     let matched = matches!(
                         second,
                         Some(WorkerReport::Succeeded { outcome, .. })
-                            if outcome.into_inner() == raw_outcome
+                            if outcome.as_u16() == raw_outcome
                     );
                     prop_assert!(matched);
                 } else {

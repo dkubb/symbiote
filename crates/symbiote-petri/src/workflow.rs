@@ -195,11 +195,8 @@ impl<A, G> WorkflowNet<A, G> {
             return Err(WorkflowNetError::ExitHasOutgoingArc { transition: reader.id() });
         }
 
-        let all_outputs: Vec<u16> = net
-            .transitions()
-            .iter()
-            .flat_map(|t| t.outputs().iter().map(|p| *p.as_inner()))
-            .collect();
+        let all_outputs: Vec<u16> =
+            net.transitions().iter().flat_map(|t| t.outputs().iter().map(|p| p.as_u16())).collect();
 
         let mut terminal_set = BTreeSet::new();
         for &term in &terminals {
@@ -218,7 +215,7 @@ impl<A, G> WorkflowNet<A, G> {
                     transition: reader.id(),
                 });
             }
-            let in_degree = count_place_occurrences(&all_outputs, *term.as_inner());
+            let in_degree = count_place_occurrences(&all_outputs, term.as_u16());
             if in_degree != 1 {
                 return Err(WorkflowNetError::TerminalInvalidInDegree { place: term, in_degree });
             }

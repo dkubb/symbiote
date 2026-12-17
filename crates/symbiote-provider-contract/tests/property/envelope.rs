@@ -212,7 +212,7 @@ mod parse_provider_response {
                 let parsed = parse_provider_response(&input);
                 prop_assert!(parsed.is_ok());
                 if let Ok(out) = parsed {
-                    prop_assert_eq!(out.outcome.into_inner(), raw_outcome);
+                    prop_assert_eq!(out.outcome.as_u16(), raw_outcome);
                     prop_assert_eq!(out.context_delta.items(), delta.as_slice());
                     match (raw_pattern, out.expansion) {
                         (None, None) => {}

@@ -120,10 +120,10 @@ mod file_event_log_store {
                         Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
                         None => Some(JobReportCursor::Exhausted),
                     };
-                    if let (Ok(dir), Ok(pid), Ok(outcome), Some(cursor)) = (
+                    if let (Ok(dir), Ok(pid), Some(outcome), Some(cursor)) = (
                         PropTempDir::new(),
                         PatternId::try_new(format!("pat/{suffix}")),
-                        GuardTag::try_new(outcome_raw),
+                        GuardTag::try_from_u16(outcome_raw),
                         cursor,
                     )
                         && let Some(ev) = sample_worker_succeeded(1, j1, outcome, true)

@@ -96,11 +96,13 @@ fn atlas_04_pattern_json_round_trip() -> TestResult {
     // 96-composite x 100-atomic pattern round-trips cleanly within PatternJson's 1 MiB cap.
     let child = sequence(vec![1001u16; 100])?;
     let n = 96u16;
-    let ps: Vec<PlaceId> = (1..=n + 1).map(PlaceId::try_new).collect::<Result<Vec<_>, _>>()?;
+    let ps: Vec<PlaceId> = (1..=n + 1)
+        .map(|i| PlaceId::try_from_u16(i).ok_or("invalid PlaceId"))
+        .collect::<Result<Vec<_>, _>>()?;
     let steps: Vec<Transition<u16>> = (1..=n)
         .map(|i| {
             Transition::try_composite(
-                TransitionId::try_new(i)?,
+                TransitionId::try_from_u16(i).ok_or("invalid TransitionId")?,
                 vec![InputPort::dependency(ps[usize::from(i - 1)], None)],
                 vec![ps[usize::from(i)]],
                 child.clone(),

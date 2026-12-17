@@ -2506,11 +2506,12 @@ fn linear_chain_workflow(
 ) -> Result<WorkflowNet<CapabilityId, GuardTag>, Box<dyn core::error::Error>> {
     let mut places = Vec::with_capacity(steps + 1);
     for idx in 1..=(steps + 1) {
-        places.push(PlaceId::try_new(u16::try_from(idx)?)?);
+        places.push(PlaceId::try_from_u16(u16::try_from(idx)?).ok_or("invalid PlaceId")?);
     }
     let mut transitions = Vec::with_capacity(steps);
     for idx in 0..steps {
-        let tid = TransitionId::try_new(u16::try_from(idx + 1)?)?;
+        let tid =
+            TransitionId::try_from_u16(u16::try_from(idx + 1)?).ok_or("invalid TransitionId")?;
         transitions.push(Transition::try_atomic(
             tid,
             vec![InputPort::dependency(places[idx], None)],
@@ -3434,7 +3435,7 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
             Command::CreateJob {
                 scope: child_scope,
                 job,
-                transition: TransitionId::try_new(tid_raw)?,
+                transition: TransitionId::try_from_u16(tid_raw).ok_or("invalid TransitionId")?,
                 selected_indices: vec![0],
             },
         )?;
@@ -3888,7 +3889,7 @@ fn prepare_two_branch_state<
     })?;
     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed_ctx), (2, 2, left_ctx), (3, 3, right_ctx)] {
         let job = JobId::try_new(job_raw)?;
-        let tid = TransitionId::try_new(tid_raw)?;
+        let tid = TransitionId::try_from_u16(tid_raw).ok_or("invalid TransitionId")?;
         for cmd in [
             Command::CreateJob {
                 scope: ROOT_SCOPE_ID,
@@ -4100,7 +4101,7 @@ fn prepare_two_branch_atomic_join_state(
     })?;
     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed), (2, 2, left), (3, 3, right)] {
         let job = JobId::try_new(job_raw)?;
-        let tid = TransitionId::try_new(tid_raw)?;
+        let tid = TransitionId::try_from_u16(tid_raw).ok_or("invalid TransitionId")?;
         apply(Command::CreateJob {
             scope: ROOT_SCOPE_ID,
             job,
@@ -4319,7 +4320,7 @@ fn assert_overlapping_diamond_dedup() -> TestResult {
             &mut store,
             &mut seq,
             JobId::try_new(jid)?,
-            TransitionId::try_new(tid)?,
+            TransitionId::try_from_u16(tid).ok_or("invalid TransitionId")?,
             picks.to_vec(),
             delta,
         )?;

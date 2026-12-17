@@ -1589,7 +1589,7 @@ fn assert_child_scope_in_doubt_resume(label: &str, child_tr_raw: u16) -> Option<
     let plan_file = tmp.0.join("diamond.yaml");
     fs::write(&plan_file, DIAMOND_SCENARIO_YAML).ok()?;
 
-    let child_tr = TransitionId::try_new(child_tr_raw).ok()?;
+    let child_tr = TransitionId::try_from_u16(child_tr_raw)?;
     let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
     let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
 

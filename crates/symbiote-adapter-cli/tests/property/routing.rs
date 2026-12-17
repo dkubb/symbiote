@@ -22,9 +22,9 @@ mod task_route_key {
             tr_raw in 1u16..=100,
             cap_raw in 1u16..=100,
         ) {
-            if let (Ok(scope), Ok(transition), Ok(capability)) = (
+            if let (Ok(scope), Some(transition), Ok(capability)) = (
                 ScopeInstanceId::try_new(scope_raw),
-                TransitionId::try_new(tr_raw),
+                TransitionId::try_from_u16(tr_raw),
                 CapabilityId::try_new(cap_raw),
             ) {
                 let key = TaskRouteKey::new(scope, transition, capability);
@@ -60,11 +60,11 @@ mod capability_task_router {
             job_tr in 1u16..=8,
             job_cap in 1u16..=8,
         ) {
-            if let (Ok(r_tr), Ok(r_cap), Ok(j_scope), Ok(j_tr), Ok(j_cap)) = (
-                TransitionId::try_new(route_tr),
+            if let (Some(r_tr), Ok(r_cap), Ok(j_scope), Some(j_tr), Ok(j_cap)) = (
+                TransitionId::try_from_u16(route_tr),
                 CapabilityId::try_new(route_cap),
                 ScopeInstanceId::try_new(job_scope),
-                TransitionId::try_new(job_tr),
+                TransitionId::try_from_u16(job_tr),
                 CapabilityId::try_new(job_cap),
             ) {
                 let mut router = CapabilityTaskRouter::new();

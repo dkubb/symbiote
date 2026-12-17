@@ -22,7 +22,7 @@ fn check_replay_round_trip(session_raw: u64, job_raw: u64, ctx_raw: u64, tag_raw
         .ok()
         .zip(JobId::try_new(job_raw).ok())
         .zip(ContextId::try_new(ctx_raw).ok())
-        .zip(GuardTag::try_new(tag_raw).ok());
+        .zip(GuardTag::try_from_u16(tag_raw));
     let events = EventId::try_new(1, 1)
         .ok()
         .zip(EventId::try_new(1, 2).ok())
@@ -285,8 +285,8 @@ pub(super) mod execution_state {
                         for (job_raw, tid_raw, out_ctx) in
                             [(1u64, 1u16, seed), (2, 2, left), (3, 3, right)]
                         {
-                            if let (Ok(job), Ok(tid)) =
-                                (JobId::try_new(job_raw), TransitionId::try_new(tid_raw))
+                            if let (Ok(job), Some(tid)) =
+                                (JobId::try_new(job_raw), TransitionId::try_from_u16(tid_raw))
                             {
                                 for cmd in [
                                     Command::CreateJob {
@@ -989,7 +989,7 @@ mod execution_view {
         let first_cap = CapabilityId::try_new(first_cap_raw).ok()?;
         let second_cap = CapabilityId::try_new(second_cap_raw).ok()?;
         let ctx_b = ContextId::try_new(ctx_b_raw).ok()?;
-        let tag_b = GuardTag::try_new(tag_b_raw).ok()?;
+        let tag_b = GuardTag::try_from_u16(tag_b_raw)?;
         let (state, second_res) =
             crate::state::tests::execution_view::seed_sibling_continuation_state(
                 first_cap, second_cap, ctx_b, tag_b,
@@ -1309,9 +1309,9 @@ mod execution_view {
                 let ctx = ContextId::const_new::<1>();
                 let mut marking = Marking::empty();
                 for (idx, (raw_place, raw_tag)) in raw_tokens.into_iter().enumerate() {
-                    if let (Ok(place), Ok(tag), Ok(eid)) = (
-                        PlaceId::try_new(raw_place),
-                        GuardTag::try_new(raw_tag),
+                    if let (Some(place), Some(tag), Ok(eid)) = (
+                        PlaceId::try_from_u16(raw_place),
+                        GuardTag::try_from_u16(raw_tag),
                         EventId::try_new(1, (idx + 1) as u64),
                     ) {
                         marking.push(place, KernelToken::new(eid, ctx, tag));
@@ -1320,8 +1320,8 @@ mod execution_view {
 
                 let mut inputs = Vec::with_capacity(raw_ports.len());
                 for (raw_place, raw_guard, is_dep) in raw_ports {
-                    if let Ok(place) = PlaceId::try_new(raw_place) {
-                        let guard = raw_guard.and_then(|g| GuardTag::try_new(g).ok());
+                    if let Some(place) = PlaceId::try_from_u16(raw_place) {
+                        let guard = raw_guard.and_then(GuardTag::try_from_u16);
                         let port = if is_dep {
                             InputPort::dependency(place, guard)
                         } else {

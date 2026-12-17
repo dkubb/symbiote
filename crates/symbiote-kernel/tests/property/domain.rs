@@ -316,11 +316,11 @@ mod splice_rejection_reason {
                 id_raw in 1u16..=4096u16,
                 count in 2usize..=512usize,
             ) {
-                let place = PlaceId::try_new(id_raw);
-                let tr = TransitionId::try_new(id_raw);
-                prop_assert!(place.is_ok());
-                prop_assert!(tr.is_ok());
-                if let (Ok(place), Ok(tr)) = (place, tr) {
+                let place = PlaceId::try_from_u16(id_raw);
+                let tr = TransitionId::try_from_u16(id_raw);
+                prop_assert!(place.is_some());
+                prop_assert!(tr.is_some());
+                if let (Some(place), Some(tr)) = (place, tr) {
                     let (err, expected) = match variant {
                         0 => (
                             SpliceError::UnknownTargetTransition(tr),

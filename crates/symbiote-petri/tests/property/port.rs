@@ -18,9 +18,9 @@ proptest! {
             any::<u8>().prop_map(|v| Some(Some(v))),
         ],
     ) {
-        let place = PlaceId::try_new(place_raw);
-        prop_assert!(place.is_ok());
-        if let Ok(place) = place {
+        let place = PlaceId::try_from_u16(place_raw);
+        prop_assert!(place.is_some());
+        if let Some(place) = place {
             let kind = if is_control { PortKind::Control } else { PortKind::Dependency };
             let port = InputPort::new(place, kind, guard);
             let encoded = serde_json::to_string(&port);

@@ -440,8 +440,7 @@ impl BoundaryLoopAndRetryChaosScenario {
         // Places:
         // 1: entry, 2: loop_head, 3: decide, 4: side_cancel, 5: term_cancel,
         // 6..=21: deep causal chain (16 sequential steps to exit=21).
-        let places: Vec<PlaceId> =
-            (1u16..=21).map(|raw| PlaceId::try_new(raw).ok()).collect::<Option<_>>()?;
+        let places: Vec<PlaceId> = (1u16..=21).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
         let p_entry = PlaceId::const_new::<1>();
         let p_loop = PlaceId::const_new::<2>();
         let p_decide = PlaceId::const_new::<3>();
@@ -488,10 +487,9 @@ impl BoundaryLoopAndRetryChaosScenario {
             .ok(),
         ];
         transitions.extend((0u16..15).map(|step| {
-            PlaceId::try_new(6 + step)
-                .ok()
-                .zip(PlaceId::try_new(7 + step).ok())
-                .zip(TransitionId::try_new(6 + step).ok())
+            PlaceId::try_from_u16(6 + step)
+                .zip(PlaceId::try_from_u16(7 + step))
+                .zip(TransitionId::try_from_u16(6 + step))
                 .and_then(|((pin, pout), tid)| {
                     Transition::try_atomic(
                         tid,
@@ -1718,8 +1716,7 @@ fn crash_and_recover_coord<W: WorkerPort<String> + Clone>(
 
 fn build_overflow_l1_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
     let rejected_child = sequence(vec![CAP_BND_OVF_REJECTED_CHILD]).ok()?;
-    let places: Vec<PlaceId> =
-        (1u16..=14).map(|raw| PlaceId::try_new(raw).ok()).collect::<Option<_>>()?;
+    let places: Vec<PlaceId> = (1u16..=14).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
     let p1 = PlaceId::const_new::<1>();
     let p2 = PlaceId::const_new::<2>();
     let p3 = PlaceId::const_new::<3>();
@@ -2034,9 +2031,9 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
         .zip(u16::try_from(LIVE_SPLICE_PLACES + 1).ok())
         .zip(u16::try_from(hub_count).ok())?;
     let places: Vec<PlaceId> =
-        (1u16..=total_places).map(|raw| PlaceId::try_new(raw).ok()).collect::<Option<_>>()?;
+        (1u16..=total_places).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
     let hub_places: Vec<PlaceId> = (0u16..hub_count_u16)
-        .map(|offset| PlaceId::try_new(hub_start + offset).ok())
+        .map(|offset| PlaceId::try_from_u16(hub_start + offset))
         .collect::<Option<_>>()?;
 
     let mut transitions = build_live_splice_transitions();
@@ -2060,14 +2057,13 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
     for (idx, &hub) in hub_places.iter().enumerate() {
         let count = base_per_hub + usize::from(idx < extra_hubs);
         let term_range_end = next_term_raw + u16::try_from(count).ok()?;
-        let outs: Vec<PlaceId> = (next_term_raw..term_range_end)
-            .map(|raw| PlaceId::try_new(raw).ok())
-            .collect::<Option<_>>()?;
+        let outs: Vec<PlaceId> =
+            (next_term_raw..term_range_end).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
         next_term_raw = term_range_end;
         terminals.extend_from_slice(&outs);
         let transition = u16::try_from(idx)
             .ok()
-            .and_then(|offset| TransitionId::try_new(8 + offset).ok())
+            .and_then(|offset| TransitionId::try_from_u16(8 + offset))
             .and_then(|tid| {
                 Transition::try_atomic(
                     tid,
@@ -2101,7 +2097,7 @@ fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, Guard
     let places = vec![p_entry, p_a, p_b, p_c0, p_c1, p_c2, p_exit, p_term_a, p_term_b];
     let mut transitions = build_live_splice_transitions();
     transitions.extend((0u16..padding_count).map(|idx| {
-        TransitionId::try_new(7 + idx).ok().zip(GuardTag::try_new(2 + idx).ok()).and_then(
+        TransitionId::try_from_u16(7 + idx).zip(GuardTag::try_from_u16(2 + idx)).and_then(
             |(tid, guard)| {
                 Transition::try_atomic(
                     tid,

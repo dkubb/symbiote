@@ -172,9 +172,7 @@ mod guarded_branch {
         ) {
             let branches: Vec<(GuardTag, usize)> = (1..=len)
                 .filter_map(|n| {
-                    u16::try_from(((n - 1) % 1024) + 1)
-                        .ok()
-                        .and_then(|v| GuardTag::try_new(v).ok())
+                    u16::try_from(((n - 1) % 1024) + 1).ok().and_then(GuardTag::try_from_u16)
                 })
                 .enumerate()
                 .map(|(idx, tag)| (tag, idx))
@@ -200,7 +198,7 @@ mod guarded_branch {
             raw_tag in 1u16..=1024,
             has_joiner in any::<bool>(),
         ) {
-            if let Ok(tag) = GuardTag::try_new(raw_tag) {
+            if let Some(tag) = GuardTag::try_from_u16(raw_tag) {
                 let joiner = has_joiner.then_some(usize::MAX);
                 let result = guarded_branch(0usize, alloc::vec![(tag, 1usize), (tag, 2usize)], joiner);
                 prop_assert_eq!(result, Err(CombinatorError::DuplicateGuard(tag)));

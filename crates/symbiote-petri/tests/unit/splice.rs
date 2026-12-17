@@ -10,15 +10,15 @@ use crate::port::InputPort;
 use crate::workflow::WorkflowNet;
 
 pub(super) fn p(raw: u16) -> Option<PlaceId> {
-    PlaceId::try_new(raw).ok()
+    PlaceId::try_from_u16(raw)
 }
 
 pub(super) fn t(raw: u16) -> Option<TransitionId> {
-    TransitionId::try_new(raw).ok()
+    TransitionId::try_from_u16(raw)
 }
 
 pub(super) fn g(raw: u16) -> Option<GuardTag> {
-    GuardTag::try_new(raw).ok()
+    GuardTag::try_from_u16(raw)
 }
 
 pub(super) fn simple_wf(

@@ -129,10 +129,10 @@ tasks:
   - T-B
 ";
             prop_assert!(fs::write(&file_path, yaml).is_ok());
-            let (Some(raw), Ok(scope), Ok(tr)) = (
+            let (Some(raw), Ok(scope), Some(tr)) = (
                 file_path.to_str(),
                 symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
-                symbiote_petri::TransitionId::try_new(tr_raw),
+                symbiote_petri::TransitionId::try_from_u16(tr_raw),
             ) else {
                 return Err(TestCaseError::fail("failed to construct path/scope/transition"));
             };
@@ -183,13 +183,13 @@ tasks:
                 prop_assert!(fs::write(&file_path, yaml).is_ok());
                 let raw = file_path.to_str();
                 let scope = symbiote_kernel::ScopeInstanceId::try_new(scope_raw);
-                let tr = symbiote_petri::TransitionId::try_new(tr_raw);
+                let tr = symbiote_petri::TransitionId::try_from_u16(tr_raw);
                 let e1 = symbiote_event_log::EventId::try_new(1, 1);
                 prop_assert!(raw.is_some());
                 prop_assert!(scope.is_ok());
-                prop_assert!(tr.is_ok());
+                prop_assert!(tr.is_some());
                 prop_assert!(e1.is_ok());
-                if let (Some(raw), Ok(scope), Ok(tr), Ok(e1)) = (raw, scope, tr, e1) {
+                if let (Some(raw), Ok(scope), Some(tr), Ok(e1)) = (raw, scope, tr, e1) {
                     let plan_path = PlanPath::try_new(raw.to_owned());
                     prop_assert!(plan_path.is_ok());
                     if let Ok(plan_path) = plan_path {

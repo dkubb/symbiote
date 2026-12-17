@@ -353,7 +353,7 @@ mod guarded_branch {
         );
 
         let too_many_no_join: Vec<(GuardTag, usize)> = (1..=MAX_TRANSITIONS)
-            .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
+            .filter_map(|n| u16::try_from(n).ok().and_then(GuardTag::try_from_u16))
             .enumerate()
             .map(|(idx, tag)| (tag, idx))
             .collect();
@@ -366,7 +366,7 @@ mod guarded_branch {
         );
 
         let too_many_with_join: Vec<(GuardTag, usize)> = (1..MAX_TRANSITIONS)
-            .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
+            .filter_map(|n| u16::try_from(n).ok().and_then(GuardTag::try_from_u16))
             .enumerate()
             .map(|(idx, tag)| (tag, idx))
             .collect();
@@ -383,7 +383,7 @@ mod guarded_branch {
     fn accepts_max_minus_three_and_max_minus_two_branches_with_joiner_and_rejects_overflow() {
         let make_branches = |count: usize| -> Vec<(GuardTag, usize)> {
             (1..=count)
-                .filter_map(|n| u16::try_from(n).ok().and_then(|v| GuardTag::try_new(v).ok()))
+                .filter_map(|n| u16::try_from(n).ok().and_then(GuardTag::try_from_u16))
                 .enumerate()
                 .map(|(idx, tag)| (tag, idx))
                 .collect()
@@ -401,7 +401,7 @@ mod guarded_branch {
             wf_at_max.as_ref().map(|wf| (
                 wf.net().places().len(),
                 wf.net().transitions().len(),
-                wf.net().transitions().last().map(|t| *t.id().as_inner()),
+                wf.net().transitions().last().map(|t| t.id().as_u16()),
             )),
             Ok((4, MAX_TRANSITIONS, u16::try_from(MAX_TRANSITIONS).ok()))
         );

@@ -15,30 +15,21 @@ use symbiote_petri::{
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn p(raw: u16) -> PlaceId {
-    let res = PlaceId::try_new(raw);
-    assert!(res.is_ok(), "invalid test PlaceId({raw}): {res:?}");
-    match res {
-        Ok(id) => id,
-        Err(_) => PlaceId::const_new::<1>(),
-    }
+    let res = PlaceId::try_from_u16(raw);
+    assert!(res.is_some(), "invalid test PlaceId({raw})");
+    res.unwrap_or(PlaceId::const_new::<1>())
 }
 
 fn t(raw: u16) -> TransitionId {
-    let res = TransitionId::try_new(raw);
-    assert!(res.is_ok(), "invalid test TransitionId({raw}): {res:?}");
-    match res {
-        Ok(id) => id,
-        Err(_) => TransitionId::const_new::<1>(),
-    }
+    let res = TransitionId::try_from_u16(raw);
+    assert!(res.is_some(), "invalid test TransitionId({raw})");
+    res.unwrap_or(TransitionId::const_new::<1>())
 }
 
 fn g(raw: u16) -> GuardTag {
-    let res = GuardTag::try_new(raw);
-    assert!(res.is_ok(), "invalid test GuardTag({raw}): {res:?}");
-    match res {
-        Ok(tag) => tag,
-        Err(_) => GuardTag::const_new::<1>(),
-    }
+    let res = GuardTag::try_from_u16(raw);
+    assert!(res.is_some(), "invalid test GuardTag({raw})");
+    res.unwrap_or(GuardTag::const_new::<1>())
 }
 
 fn dep_un(place: PlaceId) -> InputPort<GuardTag> {

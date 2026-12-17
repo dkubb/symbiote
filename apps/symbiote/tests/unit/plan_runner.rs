@@ -505,7 +505,7 @@ mod format_fact_progress_ndjson {
                             scope: symbiote_kernel::ScopeInstanceId::try_new(scope_raw).ok()?,
                             revision: symbiote_kernel::INITIAL_REVISION_ID,
                             job: symbiote_kernel::JobId::try_new(seq).ok()?,
-                            transition: symbiote_petri::TransitionId::try_new(tr_raw).ok()?,
+                            transition: symbiote_petri::TransitionId::try_from_u16(tr_raw)?,
                             input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
                             causes: vec![],
                         },
@@ -1237,7 +1237,7 @@ mod execute_plan_with_spawner_and_clock {
             let route = TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
             let mut overflowed = false;
             for idx in 1..=2000_u16 {
-                let Some(tid) = TransitionId::try_new(idx).ok() else {
+                let Some(tid) = TransitionId::try_from_u16(idx) else {
                     break;
                 };
                 let key = TaskRouteKey::root(tid, CapabilityId::const_new::<1>());

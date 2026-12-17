@@ -796,7 +796,7 @@ impl WorkerPort<String> for SimWorker {
             let mut prompt_bytes = Vec::with_capacity(64 + items.len() * 16);
             prompt_bytes.extend_from_slice(b"sim-prompt-v1\0");
             prompt_bytes.extend_from_slice(&job.scope.into_inner().to_be_bytes());
-            prompt_bytes.extend_from_slice(&job.transition.into_inner().to_be_bytes());
+            prompt_bytes.extend_from_slice(&job.transition.as_u16().to_be_bytes());
             prompt_bytes.extend_from_slice(&cap.into_inner().to_be_bytes());
             let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
             prompt_bytes.extend_from_slice(&item_count.to_be_bytes());

@@ -22,9 +22,9 @@ mod sim_worker {
                 tag_a_raw in 2u16..=500,
                 tag_b_raw in 501u16..=1000,
             ) {
-                if let (Ok(tag_a), Ok(tag_b)) = (
-                    GuardTag::try_new(tag_a_raw),
-                    GuardTag::try_new(tag_b_raw),
+                if let (Some(tag_a), Some(tag_b)) = (
+                    GuardTag::try_from_u16(tag_a_raw),
+                    GuardTag::try_from_u16(tag_b_raw),
                 ) {
                     let cap = CapabilityId::const_new::<7>();
                     let mut worker = SimWorker::new(SimSeed(9), FaultProfile::clean());

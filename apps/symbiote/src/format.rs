@@ -484,7 +484,7 @@ fn jobs_status_json(jobs: &[JobStatusSummary]) -> Vec<Value> {
             let mut obj = Map::from_iter([
                 ("job_id".to_owned(), Value::from(job.job_id.as_u64())),
                 ("scope".to_owned(), Value::from(job.scope.as_u64())),
-                ("transition".to_owned(), Value::from(*job.transition.as_inner())),
+                ("transition".to_owned(), Value::from(job.transition.as_u16())),
                 ("capability".to_owned(), Value::from(*job.capability.as_inner())),
                 ("phase".to_owned(), Value::from(job.phase.as_str())),
                 ("cancel_requested".to_owned(), Value::from(job.cancel_state.is_requested())),

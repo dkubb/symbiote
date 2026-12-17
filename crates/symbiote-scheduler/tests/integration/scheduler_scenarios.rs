@@ -158,7 +158,7 @@ fn create_three_parallel_jobs() -> TestResult<Driver> {
         let _ = drv.ok(Command::CreateJob {
             scope: ROOT_SCOPE_ID,
             job: JobId::try_new(job_raw)?,
-            transition: TransitionId::try_new(tr_raw)?,
+            transition: TransitionId::try_from_u16(tr_raw).ok_or("invalid TransitionId")?,
             selected_indices: vec![0],
         })?;
     }
