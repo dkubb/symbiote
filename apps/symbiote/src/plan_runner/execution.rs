@@ -43,7 +43,8 @@ use super::ndjson::{
 };
 use super::routing::compiled_binding_for_job;
 use super::types::{
-    BlockedPollCount, CompiledStepSummary, InDoubtJobList, InDoubtJobSummary, PlanRunSummary,
+    BlockedPollCount, CompiledStepSummary, InDoubtJobList, InDoubtJobSummary,
+    MAX_TOTAL_BLOCKED_POLLS, PlanRunSummary,
 };
 
 pub(super) struct PlanLoopParams<'a> {
@@ -518,7 +519,7 @@ pub(super) fn has_drain_work(
 #[derive(Clone, Copy, Default)]
 pub(super) struct LoopProgress {
     ticks: usize,
-    blocked_polls: u64,
+    pub(super) blocked_polls: BlockedPollCount,
 }
 
 pub(super) type PlanCoordinator<S, C, SP, Clk, A = InMemoryArtifactStore> = Coordinator<
@@ -808,7 +809,14 @@ pub(super) fn apply_tick_outcome(
                 check_normal_in_doubt_halt(view, params.compiled, progress)?;
             }
             *consecutive_blocked += 1;
-            counts.blocked_polls = counts.blocked_polls.saturating_add(1);
+            counts.blocked_polls = counts.blocked_polls.checked_increment().ok_or_else(|| {
+                AppError::InvalidConfig {
+                    field: "blocked_polls",
+                    detail: format!(
+                        "total blocked poll count exceeds maximum {MAX_TOTAL_BLOCKED_POLLS}"
+                    ),
+                }
+            })?;
             if *consecutive_blocked >= blocked_limit {
                 let trigger = match mode {
                     LoopMode::Normal => BudgetTrigger::BlockedPoll(params.max_blocked_polls),
@@ -961,7 +969,7 @@ fn build_plan_run_summary(
     contexts: &ContextStore<String>,
     snapshot: &symbiote_runtime::EventLogSnapshot,
     progress_ticks: usize,
-    total_blocked_polls: u64,
+    blocked_polls: BlockedPollCount,
     exit_tokens: &[symbiote_kernel::KernelToken],
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
@@ -975,7 +983,6 @@ fn build_plan_run_summary(
     let final_context = derive_final_context(contexts, exit_tokens)?;
     let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
     let ticks = checked_event_count("ticks", progress_ticks)?;
-    let blocked_polls = BlockedPollCount::saturating_new(total_blocked_polls);
     let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
     let rejected_events = checked_event_count("rejected_events", snapshot.rejected.len())?;
     let splices_admitted = checked_event_count("splices_admitted", splices_admitted)?;
@@ -1022,7 +1029,7 @@ pub(super) fn finalize_plan_summary<S, C, W, A>(
         A,
     >,
     progress_ticks: usize,
-    total_blocked_polls: u64,
+    blocked_polls: BlockedPollCount,
     exit_tokens: &[symbiote_kernel::KernelToken],
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError>
@@ -1037,7 +1044,7 @@ where
         coord.contexts(),
         &snapshot,
         progress_ticks,
-        total_blocked_polls,
+        blocked_polls,
         exit_tokens,
         progress,
     )

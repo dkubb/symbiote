@@ -243,25 +243,103 @@ impl ProcessSpawner for HangingSpawner {
 mod blocked_poll_count {
     use super::*;
 
-    mod saturating_new {
+    mod checked_increment {
         use super::*;
 
         #[test]
-        fn preserves_counts_above_event_count_max_and_saturates_at_domain_cap() {
-            assert_eq!(BlockedPollCount::saturating_new(0).into_inner(), 0);
-            assert_eq!(BlockedPollCount::saturating_new(1_000_002).into_inner(), 1_000_002);
+        fn advances_within_domain_and_fails_closed_at_domain_cap() {
+            assert_eq!(BlockedPollCount::default(), BlockedPollCount::ZERO);
             assert_eq!(
-                BlockedPollCount::saturating_new(MAX_TOTAL_BLOCKED_POLLS).into_inner(),
-                MAX_TOTAL_BLOCKED_POLLS
+                BlockedPollCount::ZERO.checked_increment().map(BlockedPollCount::as_u64),
+                Some(1)
             );
             assert_eq!(
-                BlockedPollCount::saturating_new(MAX_TOTAL_BLOCKED_POLLS + 1).into_inner(),
-                MAX_TOTAL_BLOCKED_POLLS
+                BlockedPollCount::const_new::<1_000_002>()
+                    .checked_increment()
+                    .map(BlockedPollCount::as_u64),
+                Some(1_000_003)
             );
             assert_eq!(
-                BlockedPollCount::saturating_new(u64::MAX).into_inner(),
-                MAX_TOTAL_BLOCKED_POLLS
+                BlockedPollCount::const_new::<{ MAX_TOTAL_BLOCKED_POLLS - 1 }>()
+                    .checked_increment()
+                    .map(BlockedPollCount::as_u64),
+                Some(MAX_TOTAL_BLOCKED_POLLS)
             );
+            assert_eq!(
+                BlockedPollCount::const_new::<MAX_TOTAL_BLOCKED_POLLS>().checked_increment(),
+                None
+            );
+        }
+
+        #[test]
+        fn fails_closed_in_apply_tick_outcome_when_blocked_poll_count_overflows() {
+            let checked = (|| -> Option<()> {
+                let tmp = TempPlanDir::new("blocked-poll-overflow").ok()?;
+                let plan_path = tmp.write_plan(
+                    "single.yaml",
+                    "tasks:\n- id: T-CAP\n  title: Capped\n  status: pending\n",
+                )?;
+                let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+                let opts = base_options(plan_path);
+                let cfg = crate::session::build_cli_provider_config(
+                    opts.provider.to_cli_provider_kind(),
+                    None,
+                    symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                    &crate::cli::CliEnvPassthrough::empty(),
+                );
+                let worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
+                    cfg,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    symbiote_runtime::ManualClock::new(),
+                    Vec::new(),
+                );
+                let coord = symbiote_runtime::Coordinator::with_context_sink(
+                    symbiote_runtime::InMemoryEventLogStore::new(),
+                    symbiote_atlas::InMemoryPatternCatalog::<
+                        symbiote_kernel::CapabilityId,
+                        symbiote_petri::GuardTag,
+                    >::new(),
+                    worker,
+                    symbiote_runtime::DeterministicEnv::new(),
+                    symbiote_scheduler::SchedulerPolicy::new(
+                        opts.capacity.resolve_fresh(),
+                        symbiote_scheduler::CausalFifoRanker,
+                    ),
+                    symbiote_context::ContextStore::<String>::new(),
+                    symbiote_runtime::NoopContextSink,
+                );
+                let params = PlanLoopParams {
+                    options: &opts,
+                    compiled: &compiled,
+                    steps: &[],
+                    effective_capacity: opts.capacity.resolve_fresh(),
+                    max_ticks: opts.max_ticks,
+                    poll_ms: opts.poll_ms,
+                    max_blocked_polls: opts.max_blocked_polls,
+                };
+                let mut counts = crate::plan_runner::execution::LoopProgress::default();
+                counts.blocked_polls = BlockedPollCount::const_new::<MAX_TOTAL_BLOCKED_POLLS>();
+                let mut consecutive = 0;
+                let blocked_counts = symbiote_runtime::BlockedCounts::try_new(
+                    symbiote_scheduler::AdmissionCount::const_new::<1>(),
+                    symbiote_scheduler::CreatedJobCount::const_new::<0>(),
+                )
+                .ok()?;
+                let err = crate::plan_runner::execution::apply_tick_outcome(
+                    symbiote_runtime::TickOutcome::Blocked(blocked_counts),
+                    coord.view(),
+                    &params,
+                    crate::plan_runner::execution::LoopMode::Normal,
+                    &mut counts,
+                    &mut consecutive,
+                    &mut |_, _| {},
+                    &mut |_| {},
+                    &mut |_| {},
+                );
+                assert!(matches!(err, Err(AppError::InvalidConfig { field: "blocked_polls", .. })));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
         }
     }
 }
@@ -1890,7 +1968,7 @@ tasks:
                 symbiote_kernel::SessionId::const_new::<1>(),
                 &coord,
                 8,
-                1_000_002,
+                BlockedPollCount::const_new::<1_000_002>(),
                 &[],
                 &mut |line| {
                     events.push(line.to_owned());

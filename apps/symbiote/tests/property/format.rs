@@ -269,9 +269,10 @@ mod format_plan_run_summary {
             blocked_polls in 0u64..200,
             accepted in 1usize..200,
         ) {
-            if let (Ok(plan_path), Some(ticks_dom), Some(accepted_dom), Ok(final_context)) = (
+            if let (Ok(plan_path), Some(ticks_dom), Ok(blocked_dom), Some(accepted_dom), Ok(final_context)) = (
                 PlanPath::from_str("plan.yaml"),
                 EventCount::try_from_usize(ticks),
+                BlockedPollCount::try_new(blocked_polls),
                 EventCount::try_from_usize(accepted),
                 Context::try_new(vec!["done".to_owned()]),
             ) {
@@ -285,7 +286,7 @@ mod format_plan_run_summary {
                     state_dir: None,
                     session_id: SessionId::const_new::<1>(),
                     ticks: ticks_dom,
-                    blocked_polls: BlockedPollCount::saturating_new(blocked_polls),
+                    blocked_polls: blocked_dom,
                     accepted_events: accepted_dom,
                     rejected_events: EventCount::const_new::<0>(),
                     splices_admitted: EventCount::const_new::<0>(),

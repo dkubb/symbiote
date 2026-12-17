@@ -79,14 +79,20 @@ impl Drop for PropPlanDir {
 mod blocked_poll_count {
     use super::*;
 
-    mod saturating_new {
+    mod checked_increment {
         use super::*;
 
         proptest! {
             #[test]
-            fn matches_min_with_domain_cap(raw in any::<u64>()) {
-                let count = BlockedPollCount::saturating_new(raw);
-                prop_assert_eq!(count.as_u64(), raw.min(MAX_TOTAL_BLOCKED_POLLS));
+            fn advances_below_cap_and_returns_none_at_cap(raw in 0u64..=MAX_TOTAL_BLOCKED_POLLS) {
+                let Ok(count) = BlockedPollCount::try_new(raw) else {
+                    return Err(TestCaseError::fail("raw within 0..=MAX_TOTAL_BLOCKED_POLLS must construct"));
+                };
+                if raw < MAX_TOTAL_BLOCKED_POLLS {
+                    prop_assert_eq!(count.checked_increment().map(BlockedPollCount::as_u64), Some(raw + 1));
+                } else {
+                    prop_assert_eq!(count.checked_increment(), None);
+                }
             }
         }
     }

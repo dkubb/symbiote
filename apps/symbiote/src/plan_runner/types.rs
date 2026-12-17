@@ -7,7 +7,7 @@ use std::io::Read as _;
 use std::path::Path;
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, View};
+use vstd::prelude::{Seq, View, int};
 
 use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
 use symbiote_context::Context;
@@ -39,7 +39,9 @@ verin::verus! {
     pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
 
     /// Formal proof that the worst-case product of `(MAX_SESSION_TICKS + 1)` and
-    /// `MAX_BLOCKED_POLLS` fits inside [`MAX_TOTAL_BLOCKED_POLLS`] (`PROOF-CANDIDATE-004`).
+    /// `MAX_BLOCKED_POLLS` fits inside [`MAX_TOTAL_BLOCKED_POLLS`] (`PROOF-CANDIDATE-004`),
+    /// so every single blocked-poll increment within budget succeeds via
+    /// [`BlockedPollCount::checked_increment`] without saturation.
     proof fn lemma_max_blocked_polls_product_fits()
         ensures
             ((crate::cli::MAX_SESSION_TICKS as u64) + 1) * (crate::cli::MAX_BLOCKED_POLLS as u64)
@@ -90,6 +92,18 @@ const _: () = assert!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockedPollCount(u64);
 
+impl BlockedPollCount {
+    /// Zero blocked polls (`0`).
+    pub const ZERO: Self = Self::const_new::<0>();
+}
+
+impl Default for BlockedPollCount {
+    #[inline]
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
 verin::verus! {
     impl BlockedPollCount {
         /// Return the underlying bounded total blocked-poll count (`0..=10_000_000_000`).
@@ -103,20 +117,47 @@ verin::verus! {
             *self.as_inner()
         }
 
-        /// Construct a [`BlockedPollCount`], saturating at [`MAX_TOTAL_BLOCKED_POLLS`].
+        /// Advance this [`BlockedPollCount`] by one poll without silent saturation,
+        /// returning `None` if the counter is already at [`MAX_TOTAL_BLOCKED_POLLS`].
         #[inline]
         #[must_use]
-        pub const fn saturating_new(raw: u64) -> (out: Self)
+        pub const fn checked_increment(self) -> (out: Option<Self>)
             ensures
-                out@ <= MAX_TOTAL_BLOCKED_POLLS,
-                raw <= MAX_TOTAL_BLOCKED_POLLS ==> out@ == raw,
-                raw > MAX_TOTAL_BLOCKED_POLLS ==> out@ == MAX_TOTAL_BLOCKED_POLLS,
+                (self@ < MAX_TOTAL_BLOCKED_POLLS) <==> out is Some,
+                out matches Some(next) ==> next@ == self@ + 1,
         {
-            match Self::try_new(raw) {
-                Ok(val) => val,
-                Err(_) => Self::const_new::<MAX_TOTAL_BLOCKED_POLLS>(),
+            match Self::try_new(*self.as_inner() + 1) {
+                Ok(next) => Some(next),
+                Err(_) => None,
             }
         }
+    }
+
+    /// Prove that incrementing a [`BlockedPollCount`] strictly below any valid
+    /// `(max_ticks + 1) * max_blocked_polls` budget bound always stays strictly
+    /// below [`MAX_TOTAL_BLOCKED_POLLS`] so [`BlockedPollCount::checked_increment`]
+    /// succeeds without silent saturation.
+    pub proof fn lemma_checked_increment_within_budget(
+        current: BlockedPollCount,
+        max_ticks: int,
+        max_blocked_polls: int,
+    )
+        requires
+            1 <= max_ticks <= crate::cli::MAX_SESSION_TICKS,
+            1 <= max_blocked_polls <= crate::cli::MAX_BLOCKED_POLLS,
+            (current@ as int) < (max_ticks + 1) * max_blocked_polls,
+        ensures
+            current@ < MAX_TOTAL_BLOCKED_POLLS,
+    {
+        lemma_max_blocked_polls_product_fits();
+        assert(
+            (max_ticks + 1) * max_blocked_polls
+                <= ((crate::cli::MAX_SESSION_TICKS as int) + 1)
+                    * (crate::cli::MAX_BLOCKED_POLLS as int)
+        ) by (nonlinear_arith)
+            requires
+                1 <= max_ticks <= crate::cli::MAX_SESSION_TICKS,
+                1 <= max_blocked_polls <= crate::cli::MAX_BLOCKED_POLLS;
     }
 }
 
