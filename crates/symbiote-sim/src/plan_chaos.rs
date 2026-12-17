@@ -187,8 +187,21 @@ fn is_yaml_null_token(raw: &str) -> bool {
     matches!(raw, "" | "~" | "null" | "Null" | "NULL")
 }
 
-fn contains_unicode_line_separator(raw: &str) -> bool {
-    raw.chars().any(|ch| matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}'))
+fn is_forbidden_yaml_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{0008}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000E}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+fn contains_forbidden_yaml_control(raw: &str) -> bool {
+    raw.chars().any(is_forbidden_yaml_control)
 }
 
 fn escape_single_quoted(raw: &str) -> String {
@@ -204,9 +217,9 @@ fn escape_double_quoted(raw: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\u{0085}' => out.push_str("\\u0085"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
+            other if is_forbidden_yaml_control(other) => {
+                let _ = write!(out, "\\u{:04X}", u32::from(other));
+            }
             other => out.push(other),
         }
     }
@@ -227,7 +240,7 @@ fn is_safe_plain_scalar(raw: &str) -> bool {
         !raw.contains("\t#"),
         !raw.ends_with(':'),
         !raw.contains(['\n', '\r']),
-        !contains_unicode_line_separator(raw),
+        !contains_forbidden_yaml_control(raw),
     ])
 }
 
@@ -243,7 +256,7 @@ fn render_task_title(out: &mut String, title: &str, idx: usize, rng: &mut SimRng
     let choice = (idx + rng.next_usize_below(4)) % 4;
     if choice == 0 && is_safe_plain_scalar(title) {
         let _ = writeln!(out, "    title: {title}");
-    } else if choice == 1 {
+    } else if choice == 1 && !contains_forbidden_yaml_control(title) {
         let _ = writeln!(out, "    title: '{}' # single quoted", escape_single_quoted(title));
     } else if choice == 2 {
         let _ = writeln!(out, "    title: \"{}\" # double quoted", escape_double_quoted(title));
@@ -254,10 +267,11 @@ fn render_task_title(out: &mut String, title: &str, idx: usize, rng: &mut SimRng
 }
 
 fn render_task_description(out: &mut String, desc: &str, idx: usize, rng: &mut SimRng) {
-    // Double-quote descriptions containing carriage returns or Unicode line
-    // separators (`U+0085`, `U+2028`, `U+2029`) so raw separators are escaped
-    // cleanly and round-trip equality (`parsed == original`) holds exactly.
-    if desc.contains('\r') || contains_unicode_line_separator(desc) {
+    // Double-quote descriptions containing carriage returns or forbidden YAML
+    // 1.2 control characters / Unicode line separators so raw controls are
+    // escaped cleanly and round-trip equality (`parsed == original`) holds
+    // exactly.
+    if desc.contains('\r') || contains_forbidden_yaml_control(desc) {
         let _ = writeln!(out, "    description: \"{}\"", escape_double_quoted(desc));
         return;
     }

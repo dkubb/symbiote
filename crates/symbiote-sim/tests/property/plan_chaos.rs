@@ -66,3 +66,51 @@ mod run_plan_to_petri_chaos {
         }
     }
 }
+
+mod render_task_graph_yaml {
+    use core::str::FromStr as _;
+
+    use symbiote_plan::{PlanTask, TaskDescription, TaskGraph, TaskId, TaskStatus, TaskTitle};
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn round_trips_descriptions_containing_any_forbidden_yaml_control(
+            ctrl_code in prop_oneof![
+                0x00u32..=0x08,
+                Just(0x0Bu32),
+                Just(0x0Cu32),
+                0x0Eu32..=0x1F,
+                0x7Fu32..=0x9F,
+                Just(0x2028u32),
+                Just(0x2029u32),
+            ],
+            seed in any::<u64>(),
+        ) {
+            let Some(ch) = char::from_u32(ctrl_code) else {
+                return Err(TestCaseError::fail("invalid control scalar"));
+            };
+            let Ok(id) = TaskId::from_str("T-CTRL") else {
+                return Err(TestCaseError::fail("failed to build TaskId"));
+            };
+            let Ok(title) = TaskTitle::from_str("Control test") else {
+                return Err(TestCaseError::fail("failed to build TaskTitle"));
+            };
+            let raw_desc = format!("head{ch}tail");
+            let Ok(desc) = TaskDescription::from_str(&raw_desc) else {
+                return Err(TestCaseError::fail("failed to build TaskDescription"));
+            };
+            let Ok(original) =
+                TaskGraph::try_new(vec![PlanTask::new(id, title, TaskStatus::Pending).with_description(desc)])
+            else {
+                return Err(TestCaseError::fail("failed to build TaskGraph"));
+            };
+            let yaml = render_task_graph_yaml(&original, seed);
+            let parsed: Result<TaskGraph, _> = yaml.parse();
+            prop_assert_eq!(parsed.as_ref().ok(), Some(&original));
+        }
+    }
+}

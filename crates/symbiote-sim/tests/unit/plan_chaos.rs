@@ -701,3 +701,72 @@ tasks:
         }
     }
 }
+
+mod render_task_graph_yaml {
+    use core::str::FromStr as _;
+
+    use symbiote_plan::{
+        PlanTask, TaskAssignee, TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus,
+        TaskTitle, TaskWorktreePath,
+    };
+
+    #[test]
+    fn escapes_all_forbidden_yaml_control_characters_for_exact_round_trip() {
+        let built = (|| -> Option<TaskGraph> {
+            let id = TaskId::from_str("T-CTRL").ok()?;
+            let title = TaskTitle::from_str("Control title").ok()?;
+            // Description exercising every forbidden YAML 1.2 control range:
+            // C0 (0x00..=0x08, 0x0B, 0x0C, 0x0E..=0x1F), DEL (0x7F),
+            // C1 (U+0080..=U+009F including U+0085), and U+2028/U+2029.
+            let desc = TaskDescription::from_str(
+                "a\x00b\x08c\x0bd\x0ce\x0ef\x1fg\x7fh\u{0080}i\u{0085}j\u{009f}k\u{2028}l\u{2029}m",
+            )
+            .ok()?;
+            let branch = TaskBranch::from_str("feat/ctrl").ok()?;
+            let wt = TaskWorktreePath::from_str("wt/ctrl").ok()?;
+            let assignee = TaskAssignee::from_str("user").ok()?;
+            let task = PlanTask::new(id, title, TaskStatus::Pending)
+                .with_description(desc)
+                .with_git_branch(branch)
+                .with_git_worktree_path(wt)
+                .with_assignee(assignee);
+            TaskGraph::try_new(vec![task]).ok()
+        })();
+
+        assert!(built.is_some(), "failed to construct control-char TaskGraph fixture");
+        let Some(original) = built else {
+            return;
+        };
+        for seed in 0u64..32 {
+            let yaml = super::super::render_task_graph_yaml(&original, seed);
+            assert!(yaml.contains("\\u0000"), "seed {seed} missing \\u0000 escape:\n{yaml}");
+            assert!(yaml.contains("\\u000B"), "seed {seed} missing \\u000B escape:\n{yaml}");
+            assert!(yaml.contains("\\u000C"), "seed {seed} missing \\u000C escape:\n{yaml}");
+            assert!(yaml.contains("\\u001F"), "seed {seed} missing \\u001F escape:\n{yaml}");
+            assert!(yaml.contains("\\u007F"), "seed {seed} missing \\u007F escape:\n{yaml}");
+            assert!(yaml.contains("\\u0080"), "seed {seed} missing \\u0080 escape:\n{yaml}");
+            assert!(yaml.contains("\\u0085"), "seed {seed} missing \\u0085 escape:\n{yaml}");
+            assert!(yaml.contains("\\u009F"), "seed {seed} missing \\u009F escape:\n{yaml}");
+            assert!(yaml.contains("\\u2028"), "seed {seed} missing \\u2028 escape:\n{yaml}");
+            assert!(yaml.contains("\\u2029"), "seed {seed} missing \\u2029 escape:\n{yaml}");
+            let parsed: Result<TaskGraph, _> = yaml.parse();
+            assert_eq!(
+                parsed.as_ref().ok(),
+                Some(&original),
+                "round-trip failed for seed {seed}: {parsed:?}\n{yaml}"
+            );
+        }
+
+        // Also exercise title & plain-scalar defensive guards directly for control chars.
+        assert!(!super::super::is_safe_plain_scalar("raw\x0cctrl"));
+        let mut rng = crate::rng::SimRng::from_u64(0);
+        for idx in 0..8 {
+            let mut rendered = String::new();
+            super::super::render_task_title(&mut rendered, "raw\x0cctrl", idx, &mut rng);
+            assert!(
+                rendered.contains("\\u000C"),
+                "title renderer must escape control char for idx {idx}: {rendered}"
+            );
+        }
+    }
+}
