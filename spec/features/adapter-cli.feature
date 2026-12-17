@@ -212,3 +212,14 @@ Feature: Local CLI provider adapter for agy and codex
       When the child forks a setsid descendant during the spawn-to-attach window before post-spawn attachment completes
       Then delegated cgroup.kill terminates attached members and cleans up the leaf directory
       And ConfirmedTermination reports ProcessGroupOnly and never claims FullContainment or Contained SessionEscapeStatus
+
+  Rule: Concurrent CLI workers enforce liveness inactivity timeouts and closed shared Rust build-cache injection
+
+    @ACLI-24
+    Scenario: Active workers continue up to the hard timeout while stalled workers fail with liveness_timed_out and shared build cache injects only closed non-secret variables
+      Given a ConcurrentCliWorkerPort configured with a hard CliTimeoutSecs, a shorter LivenessTimeoutSecs, and a SharedBuildCacheMode
+      When a worker makes periodic output or heartbeat progress past the liveness threshold without exceeding the hard timeout
+      Then the active worker completes cleanly and records non-zero observed telemetry
+      When a second worker remains silent past the liveness threshold before the hard timeout
+      Then the stalled worker is terminated cleanly and reports Failed with TimedOut and CliFailureClass LivenessTimedOut
+      And child commands constructed with SharedTargetDir or Sccache inject only CARGO_TARGET_DIR or RUSTC_WRAPPER without weakening secret isolation

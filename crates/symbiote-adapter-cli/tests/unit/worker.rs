@@ -35,7 +35,7 @@ mod cli_failure_class {
 
     #[test]
     fn round_trips_closed_set_failure_kind_and_default_summaries() {
-        assert_eq!(CliFailureClass::members().len(), 12);
+        assert_eq!(CliFailureClass::members().len(), 13);
         for (idx, &class) in CliFailureClass::members().iter().enumerate() {
             assert_eq!(class.index(), idx);
             assert_eq!(*class.refined_index().as_inner(), idx);
@@ -68,7 +68,8 @@ mod cli_failure_class {
         );
         assert_eq!(CliFailureClass::Cancelled.failure_kind(), FailureKind::Cancelled);
         assert_eq!(CliFailureClass::TimedOut.failure_kind(), FailureKind::TimedOut);
-        assert_eq!(CliFailureClass::verus_from_index(12), None);
+        assert_eq!(CliFailureClass::LivenessTimedOut.failure_kind(), FailureKind::TimedOut);
+        assert_eq!(CliFailureClass::verus_from_index(13), None);
         assert!(CliFailureClass::parse("unknown").is_err());
         assert!(serde_json::from_str::<CliFailureClass>("123").is_err());
     }
@@ -1593,6 +1594,7 @@ mod cli_worker_port {
                 &[],
                 &ResolvedCliRoute::Cli(None),
                 &job,
+                &[],
                 &mut || Err(io::Error::other("disk-full")),
             );
             assert_eq!(result.err().map(|diag| diag.class()), Some(CliFailureClass::PollFailed));
@@ -6305,5 +6307,175 @@ mod concurrent_cli_worker_port {
             port.poll_report(),
             Some(WorkerReport::Failed { job: j_late_out, reason: FailureKind::TimedOut })
         );
+    }
+
+    struct FlakyLivenessKillHandle {
+        kills: std::collections::VecDeque<Result<(), ProcessError>>,
+        stops: std::collections::VecDeque<crate::runner::ProcessStopStatus>,
+    }
+
+    impl SpawnedProcess for FlakyLivenessKillHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            self.kills.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+            self.stops.pop_front().unwrap_or(crate::runner::ProcessStopStatus::StillRunning)
+        }
+    }
+
+    struct FlakyLivenessSpawner(std::collections::VecDeque<FlakyLivenessKillHandle>);
+
+    impl ProcessSpawner for FlakyLivenessSpawner {
+        type Handle = FlakyLivenessKillHandle;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            self.0.pop_front().ok_or(ProcessError::NoScriptedResponse)
+        }
+    }
+
+    #[test]
+    fn covers_sync_steering_and_completed_telemetry_cache() {
+        use symbiote_runtime::{SteeringGuidance, WorkerPort as _};
+
+        use crate::worker::{
+            CliFailureClass, CliFailureDiagnostic, CompletedTelemetryCache,
+            MAX_RETAINED_FAILURE_DIAGNOSTICS, WorkerProgressTelemetry,
+        };
+
+        let mut runner = FakeProcessRunner::new();
+        runner.push_output(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"ok\"],\"expansion\":null}"}"#,
+            "",
+        ));
+        let mut sync_port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+        let j1 = JobId::const_new::<1>();
+        if let Ok(h) = SteeringGuidance::try_new("focus on liveness".to_owned()) {
+            sync_port.deliver_steering_guidance(j1, &[h]);
+            sync_port.deliver_steering_guidance(j1, &[]);
+        }
+        assert_eq!(
+            sync_port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+        assert!(
+            matches!(sync_port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j1)
+        );
+        assert!(
+            sync_port.runner().recorded()[0].args.iter().any(|a| a.contains("focus on liveness"))
+        );
+
+        let mut cache = CompletedTelemetryCache::new();
+        for id in 1..=(MAX_RETAINED_FAILURE_DIAGNOSTICS as u64 + 2) {
+            if let Ok(job_id) = JobId::try_new(id) {
+                cache.record(WorkerProgressTelemetry {
+                    job_id,
+                    elapsed_ms: id,
+                    bytes_observed: id * 10,
+                    idle_ms: 0,
+                });
+            }
+        }
+        cache.record(WorkerProgressTelemetry {
+            job_id: JobId::const_new::<10>(),
+            elapsed_ms: 999,
+            bytes_observed: 42,
+            idle_ms: 1,
+        });
+        assert_eq!(cache.get(JobId::const_new::<10>()).map(|t| t.elapsed_ms), Some(999));
+
+        assert_eq!(CliFailureClass::LivenessTimedOut.failure_kind(), FailureKind::TimedOut);
+        assert!(CliFailureClass::LivenessTimedOut.default_summary().contains("liveness"));
+        assert!(
+            CliFailureDiagnostic::try_new(CliFailureClass::LivenessTimedOut, None, None).is_ok()
+        );
+        assert!(
+            CliFailureDiagnostic::try_new(
+                CliFailureClass::LivenessTimedOut,
+                Some(ProcessExit::SUCCESS),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn covers_liveness_stopping_retry_and_heartbeat_edges() {
+        use std::collections::VecDeque;
+        use symbiote_runtime::{ManualClock, WorkerPort as _};
+
+        use crate::runner::{LivenessTimeoutSecs, ProcessStopStatus};
+        use crate::worker::{CliFailureClass, CliFailureDiagnostic};
+
+        let handle = FlakyLivenessKillHandle {
+            kills: VecDeque::from([
+                Err(ProcessError::IoFailed("busy-1".to_owned())),
+                Err(ProcessError::IoFailed("busy-2".to_owned())),
+                Ok(()),
+            ]),
+            stops: VecDeque::from([ProcessStopStatus::StillRunning]),
+        };
+        let cfg = CliProviderConfig::agy()
+            .with_timeout_secs(CliTimeoutSecs::const_new::<20>())
+            .with_liveness_timeout_secs(Some(LivenessTimeoutSecs::const_new::<2>()));
+        let mut conc = ConcurrentCliWorkerPort::with_clock(
+            cfg,
+            FlakyLivenessSpawner(VecDeque::from([handle])),
+            ManualClock::new(),
+            Vec::new(),
+        );
+        let j2 = JobId::const_new::<2>();
+        assert!(!conc.record_job_heartbeat(j2));
+        conc.deliver_steering_guidance(j2, &[]);
+        if let Ok(guidance) = symbiote_runtime::SteeringGuidance::try_new("keep brief".to_owned()) {
+            conc.deliver_steering_guidance(j2, &[guidance]);
+        }
+        assert_eq!(conc.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(conc.poll_report(), Some(WorkerReport::Started { job: j2 }));
+        assert!(conc.record_job_heartbeat(j2));
+        let _ = conc.clock().advance_millis(2_000);
+        assert_eq!(conc.poll_report(), None);
+        assert!(!conc.record_job_heartbeat(j2));
+        conc.send_cancel(j2);
+        assert_eq!(conc.poll_report(), None);
+        assert_eq!(
+            conc.poll_report(),
+            Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(
+            conc.failure_diagnostic(j2).map(CliFailureDiagnostic::class),
+            Some(CliFailureClass::LivenessTimedOut)
+        );
+        assert!(conc.completed_job_telemetry(j2).is_some());
+
+        // Synthetic in-flight jobs are excluded from active process telemetry snapshots.
+        let j3 = JobId::const_new::<3>();
+        let synth_job = make_job(j3, CapabilityId::const_new::<9>(), vec![]);
+        let mut router = crate::routing::CapabilityTaskRouter::new();
+        assert!(
+            router
+                .insert(
+                    crate::routing::TaskRouteKey::for_job(&synth_job),
+                    crate::routing::TaskRoute::Synthetic(crate::routing::SyntheticOutcome::empty(
+                        GuardTag::const_new::<1>(),
+                    )),
+                )
+                .is_ok()
+        );
+        let mut synth_worker = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy(),
+            FlakyLivenessSpawner(VecDeque::new()),
+            ManualClock::new(),
+            Vec::new(),
+        )
+        .with_task_router(router);
+        assert_eq!(synth_worker.dispatch(synth_job), Ok(()));
+        assert_eq!(synth_worker.active_job_telemetry(), Vec::new());
     }
 }

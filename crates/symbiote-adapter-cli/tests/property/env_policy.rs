@@ -1071,3 +1071,29 @@ mod env_var_name {
         }
     }
 }
+
+mod shared_build_cache_mode {
+    use super::super::{ChildEnvPolicy, SharedBuildCacheMode};
+    use super::*;
+    use crate::runner::WorkingDir;
+
+    proptest! {
+        #[test]
+        fn round_trips_target_dir_and_preserves_secret_isolation(
+            seg in "[a-zA-Z0-9_-]{1,24}",
+        ) {
+            let path = format!("/tmp/cache-{seg}");
+            let Ok(dir) = WorkingDir::try_new(path.clone()) else {
+                return Err(TestCaseError::fail("valid path rejected"));
+            };
+            let mode = SharedBuildCacheMode::SharedTargetDir(dir);
+            let formatted = mode.to_string();
+            prop_assert_eq!(SharedBuildCacheMode::from_str(&formatted), Ok(mode.clone()));
+            prop_assert_eq!(mode.injected_env_var(), Some(("CARGO_TARGET_DIR", path.as_str())));
+
+            let policy = ChildEnvPolicy::minimal().with_build_cache(mode);
+            prop_assert!(!policy.allows_any_secret());
+            prop_assert!(!policy.allows_raw_name("OPENAI_API_KEY"));
+        }
+    }
+}

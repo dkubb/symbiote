@@ -95,6 +95,252 @@ impl Default for CliTimeoutSecs {
     }
 }
 
+/// Default per-job liveness inactivity timeout in seconds (`120`).
+pub const DEFAULT_LIVENESS_TIMEOUT_SECS: u16 = 120;
+
+/// Maximum permitted per-job liveness inactivity timeout in seconds (`3_600`).
+pub const MAX_LIVENESS_TIMEOUT_SECS: u16 = MAX_CLI_TIMEOUT_SECS;
+
+/// Bounded per-job liveness inactivity timeout in seconds (`1..=3_600`).
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<LivenessTimeoutSecs>` carries zero size overhead.
+#[verin::domain(1..=3_600)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LivenessTimeoutSecs(NonZeroU16);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<LivenessTimeoutSecs>>() == core::mem::size_of::<u16>());
+
+impl LivenessTimeoutSecs {
+    /// Default bounded liveness inactivity timeout (`120s`).
+    pub const DEFAULT: Self = Self::const_new::<DEFAULT_LIVENESS_TIMEOUT_SECS>();
+
+    /// Maximum bounded liveness inactivity timeout (`3_600s`).
+    pub const MAX: Self = Self::const_new::<MAX_LIVENESS_TIMEOUT_SECS>();
+
+    /// Return the liveness timeout as a [`Duration`].
+    #[inline]
+    #[must_use]
+    pub const fn as_duration(self) -> Duration {
+        Duration::from_secs(self.as_u16() as u64)
+    }
+}
+
+impl Default for LivenessTimeoutSecs {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Closed three-state evaluation of a running worker against a [`LivenessPolicy`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LivenessState {
+    /// Worker is within both hard wall-clock and liveness inactivity bounds.
+    #[verin(wire = "active")]
+    Active,
+    /// Worker emitted zero activity beyond its liveness bound before the hard timeout.
+    #[verin(wire = "stalled")]
+    Stalled,
+    /// Worker reached its hard wall-clock timeout bound.
+    #[verin(wire = "hard_timed_out")]
+    HardTimedOut,
+}
+
+verin::verus! {
+    impl LivenessTimeoutSecs {
+        /// Return the underlying liveness timeout duration in seconds (`1..=3_600`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                1 <= out && out <= 3_600,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the liveness timeout duration in milliseconds (`1_000..=3_600_000`).
+        #[inline]
+        #[must_use]
+        pub const fn as_millis(self) -> (out: u64)
+            ensures
+                1 <= self@ && self@ <= 3_600,
+                out == (self@ as u64) * 1_000,
+                1_000 <= out && out <= 3_600_000,
+        {
+            (self.as_u16() as u64) * 1_000
+        }
+    }
+
+    /// Combined hard wall-clock and optional liveness-inactivity timeout policy.
+    ///
+    /// Allows workers making active progress to run up to `hard_timeout` while
+    /// terminating silent or stalled workers once inactivity reaches
+    /// `liveness_timeout`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct LivenessPolicy {
+        hard_timeout: CliTimeoutSecs,
+        liveness_timeout: Option<LivenessTimeoutSecs>,
+    }
+
+    impl LivenessPolicy {
+        /// Spec projection of this [`LivenessPolicy`]'s hard wall-clock timeout.
+        pub closed spec fn spec_hard_timeout(self) -> CliTimeoutSecs {
+            self.hard_timeout
+        }
+
+        /// Spec projection of this [`LivenessPolicy`]'s optional liveness timeout.
+        pub closed spec fn spec_liveness_timeout(self) -> Option<LivenessTimeoutSecs> {
+            self.liveness_timeout
+        }
+
+        /// Spec classification of `(total_elapsed_ms, idle_elapsed_ms)` under this policy.
+        pub open spec fn spec_evaluate_elapsed_ms(
+            self,
+            total_elapsed_ms: u64,
+            idle_elapsed_ms: u64,
+        ) -> LivenessState {
+            if total_elapsed_ms >= (self.spec_hard_timeout()@ as u64) * 1_000 {
+                LivenessState::HardTimedOut
+            } else {
+                match self.spec_liveness_timeout() {
+                    Some(live) if idle_elapsed_ms >= (live@ as u64) * 1_000 => LivenessState::Stalled,
+                    _ => LivenessState::Active,
+                }
+            }
+        }
+
+        /// Construct a [`LivenessPolicy`] combining a hard wall-clock cap with an
+        /// optional liveness inactivity bound.
+        #[inline]
+        #[must_use]
+        pub const fn new(
+            hard_timeout: CliTimeoutSecs,
+            liveness_timeout: Option<LivenessTimeoutSecs>,
+        ) -> (out: Self)
+            ensures
+                out.spec_hard_timeout() == hard_timeout,
+                out.spec_liveness_timeout() == liveness_timeout,
+        {
+            Self { hard_timeout, liveness_timeout }
+        }
+
+        /// Return the configured hard wall-clock [`CliTimeoutSecs`].
+        #[inline]
+        #[must_use]
+        pub const fn hard_timeout(self) -> (out: CliTimeoutSecs)
+            ensures
+                out == self.spec_hard_timeout(),
+        {
+            self.hard_timeout
+        }
+
+        /// Return the configured optional [`LivenessTimeoutSecs`].
+        #[inline]
+        #[must_use]
+        pub const fn liveness_timeout(self) -> (out: Option<LivenessTimeoutSecs>)
+            ensures
+                out == self.spec_liveness_timeout(),
+        {
+            self.liveness_timeout
+        }
+
+        /// Return the effective liveness inactivity threshold in milliseconds,
+        /// clamped to `hard_timeout.as_millis()`.
+        #[inline]
+        #[must_use]
+        pub const fn effective_liveness_ms(self) -> (out: Option<u64>)
+            ensures
+                match (self.spec_liveness_timeout(), out) {
+                    (None, None) => true,
+                    (Some(live), Some(ms)) => {
+                        let hard_ms = (self.spec_hard_timeout()@ as u64) * 1_000;
+                        let live_ms = (live@ as u64) * 1_000;
+                        ms == if live_ms <= hard_ms { live_ms } else { hard_ms }
+                            && ms <= hard_ms
+                    }
+                    _ => false,
+                },
+        {
+            match self.liveness_timeout {
+                None => None,
+                Some(live) => {
+                    let hard_ms = self.hard_timeout.as_millis();
+                    let live_ms = live.as_millis();
+                    if live_ms <= hard_ms {
+                        Some(live_ms)
+                    } else {
+                        Some(hard_ms)
+                    }
+                }
+            }
+        }
+
+        /// Evaluate total elapsed milliseconds and idle inactivity milliseconds
+        /// against this [`LivenessPolicy`].
+        #[inline]
+        #[must_use]
+        pub const fn evaluate_elapsed_ms(
+            self,
+            total_elapsed_ms: u64,
+            idle_elapsed_ms: u64,
+        ) -> (out: LivenessState)
+            ensures
+                out == self.spec_evaluate_elapsed_ms(total_elapsed_ms, idle_elapsed_ms),
+                total_elapsed_ms >= (self.spec_hard_timeout()@ as u64) * 1_000
+                    ==> out == LivenessState::HardTimedOut,
+                self.spec_liveness_timeout().is_none() ==> out != LivenessState::Stalled,
+        {
+            if total_elapsed_ms >= self.hard_timeout.as_millis() {
+                return LivenessState::HardTimedOut;
+            }
+            match self.liveness_timeout {
+                Some(live) => {
+                    if idle_elapsed_ms >= live.as_millis() {
+                        LivenessState::Stalled
+                    } else {
+                        LivenessState::Active
+                    }
+                }
+                None => LivenessState::Active,
+            }
+        }
+    }
+
+    /// Formal proof that hard wall-clock expiry dominates liveness evaluation,
+    /// active workers stay [`LivenessState::Active`], and disabled liveness
+    /// never classifies a worker as [`LivenessState::Stalled`].
+    pub proof fn lemma_liveness_policy_precedence(
+        tracked policy: LivenessPolicy,
+        total_elapsed_ms: u64,
+        idle_elapsed_ms: u64,
+    )
+        ensures
+            total_elapsed_ms >= (policy.spec_hard_timeout()@ as u64) * 1_000
+                ==> policy.spec_evaluate_elapsed_ms(total_elapsed_ms, idle_elapsed_ms)
+                    == LivenessState::HardTimedOut,
+            policy.spec_liveness_timeout().is_none()
+                ==> policy.spec_evaluate_elapsed_ms(total_elapsed_ms, idle_elapsed_ms)
+                    != LivenessState::Stalled,
+            match policy.spec_liveness_timeout() {
+                Some(live) => {
+                    (live@ as u64) * 1_000 >= 1_000 && (live@ as u64) * 1_000 <= 3_600_000
+                }
+                None => true,
+            },
+    {
+        match policy.liveness_timeout {
+            Some(live) => {
+                vstd::prelude::use_type_invariant(&live);
+            }
+            None => {}
+        }
+    }
+}
+
 /// Maximum number of command-line arguments permitted in [`CommandArgs`].
 pub const MAX_COMMAND_ARGS: usize = 128;
 

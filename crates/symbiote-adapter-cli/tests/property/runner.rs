@@ -4055,3 +4055,39 @@ mod managed_child_port {
         }
     }
 }
+
+mod liveness_policy {
+    use super::super::{CliTimeoutSecs, LivenessPolicy, LivenessState, LivenessTimeoutSecs};
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn hard_timeout_always_dominates_and_disabled_never_stalls(
+            hard_raw in 1u16..=3_600u16,
+            live_raw in prop::option::of(1u16..=3_600u16),
+            total_ms in 0u64..=4_000_000u64,
+            idle_ms in 0u64..=4_000_000u64,
+        ) {
+            let Ok(hard) = core::num::NonZeroU16::new(hard_raw).ok_or(()).and_then(|nz| CliTimeoutSecs::try_new(nz).map_err(|_| ())) else {
+                return Err(TestCaseError::fail("valid hard timeout rejected"));
+            };
+            let live = live_raw.and_then(|raw| core::num::NonZeroU16::new(raw).and_then(|nz| LivenessTimeoutSecs::try_new(nz).ok()));
+            let policy = LivenessPolicy::new(hard, live);
+            let state = policy.evaluate_elapsed_ms(total_ms, idle_ms);
+            if total_ms >= hard.as_millis() {
+                prop_assert_eq!(state, LivenessState::HardTimedOut);
+            } else if let Some(l) = live {
+                if idle_ms >= l.as_millis() {
+                    prop_assert_eq!(state, LivenessState::Stalled);
+                } else {
+                    prop_assert_eq!(state, LivenessState::Active);
+                }
+            } else {
+                prop_assert_eq!(state, LivenessState::Active);
+            }
+            if let Some(eff_ms) = policy.effective_liveness_ms() {
+                prop_assert!(eff_ms <= hard.as_millis());
+            }
+        }
+    }
+}

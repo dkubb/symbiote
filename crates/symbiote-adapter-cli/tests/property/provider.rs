@@ -493,6 +493,34 @@ mod cli_provider_config {
                     let err = serde_json::from_str::<CliProviderConfig>(&bad_json);
                     prop_assert!(err.as_ref().is_err_and(|e| e.to_string().contains("unknown field")));
                 }
+
+                #[test]
+                fn liveness_timeout_and_build_cache_round_trip(
+                    liveness_raw in prop::option::of(1u16..=3_600u16),
+                    use_sccache in any::<bool>(),
+                ) {
+                    let liveness = liveness_raw.and_then(|raw| {
+                        core::num::NonZeroU16::new(raw)
+                            .and_then(|nz| crate::runner::LivenessTimeoutSecs::try_new(nz).ok())
+                    });
+                    let cache = if use_sccache {
+                        crate::env_policy::SharedBuildCacheMode::Sccache
+                    } else {
+                        crate::env_policy::SharedBuildCacheMode::Disabled
+                    };
+                    let cfg = CliProviderConfig::agy()
+                        .with_liveness_timeout_secs(liveness)
+                        .with_build_cache(cache.clone());
+                    prop_assert_eq!(cfg.liveness_policy().liveness_timeout(), liveness);
+                    prop_assert_eq!(cfg.build_cache(), &cache);
+                    let encoded = serde_json::to_string(&cfg).ok();
+                    prop_assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|j| serde_json::from_str::<CliProviderConfig>(j).ok()),
+                        Some(cfg)
+                    );
+                }
             }
         }
     }

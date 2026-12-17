@@ -28,11 +28,11 @@ pub use crate::cgroup::{
 };
 
 pub use crate::env_policy::{
-    BASE_ALLOWED_CHILD_ENV_EXACT, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS, ChildEnvPolicy,
-    ChildEnvPolicyError, EnvVarName, EnvVarNameError, MAX_ENV_VAR_NAME_BYTES,
+    BASE_ALLOWED_CHILD_ENV_EXACT, BuildCacheConfig, CA_BUNDLE_ENV_VARS, CODEX_CONFIG_ENV_VARS,
+    ChildEnvPolicy, ChildEnvPolicyError, EnvVarName, EnvVarNameError, MAX_ENV_VAR_NAME_BYTES,
     MAX_OPERATIONAL_ENV_PROFILES, MAX_OPERATIONAL_ENV_VARS, MAX_SECRET_ENV_VARS,
     NETWORK_PROXY_ENV_VARS, OperationalEnvProfile, OperationalEnvVarName,
-    OperationalEnvVarNameError, SecretEnvVarName,
+    OperationalEnvVarNameError, SecretEnvVarName, SharedBuildCacheMode, SharedBuildCacheModeError,
 };
 pub use crate::provider::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
@@ -47,18 +47,19 @@ pub use crate::routing::{
 pub use crate::runner::{
     BoxedSpawnedProcess, ChildOutputSender, ChildOutputStream, ChildStdinStream, CliTimeoutSecs,
     CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError,
-    ConfirmedTermination, ContainmentTier, DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit,
-    FakeProcessRunner, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus, MAX_CLI_TIMEOUT_SECS,
-    MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_POSIX_PID, MAX_PROCESS_OUTPUT_BYTES,
-    ManagedChildPort, NonZeroExitCode, OsManagedChild, OsProcessControl, PosixPid, PosixPidError,
-    ProcessControlPort, ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner,
-    ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError, SessionEscapeStatus,
-    SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess, StdinDeliveryState,
-    TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner, WorkingDir,
-    ZeroExitCodeError,
+    ConfirmedTermination, ContainmentTier, DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_LIVENESS_TIMEOUT_SECS,
+    ExitCode, FailedProcessExit, FakeProcessRunner, GroupKillOutcome, GroupProbeStatus,
+    LeaderPollStatus, LivenessPolicy, LivenessState, LivenessTimeoutSecs, MAX_CLI_TIMEOUT_SECS,
+    MAX_COMMAND_ARGS, MAX_COMMAND_STDIN_BYTES, MAX_LIVENESS_TIMEOUT_SECS, MAX_POSIX_PID,
+    MAX_PROCESS_OUTPUT_BYTES, ManagedChildPort, NonZeroExitCode, OsManagedChild, OsProcessControl,
+    PosixPid, PosixPidError, ProcessControlPort, ProcessError, ProcessExit, ProcessFailure,
+    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, ProgramNameError,
+    SessionEscapeStatus, SharedProcessRunner, SpawnedProcess, StdProcessRunner, StdSpawnedProcess,
+    StdinDeliveryState, TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner,
+    WorkingDir, ZeroExitCodeError,
 };
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
     CliFailureSummaryError, CliWorkerPort, ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,
-    SingleLineSummary, SingleLineSummaryError,
+    SingleLineSummary, SingleLineSummaryError, WorkerProgressTelemetry,
 };

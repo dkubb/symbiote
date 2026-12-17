@@ -1022,4 +1022,28 @@ mod extract_cli_assistant_text {
             Err(CliGatewayError::MissingAssistantText)
         );
     }
+
+    #[test]
+    fn configures_liveness_policy_and_shared_build_cache() {
+        use crate::env_policy::SharedBuildCacheMode;
+        use crate::runner::{CliTimeoutSecs, LivenessTimeoutSecs, WorkingDir};
+
+        let dir = WorkingDir::try_new("/tmp/warm-target".to_owned()).ok();
+        let mode = dir.map_or(SharedBuildCacheMode::Sccache, SharedBuildCacheMode::SharedTargetDir);
+        let cfg = CliProviderConfig::codex()
+            .with_timeout_secs(CliTimeoutSecs::const_new::<60>())
+            .with_liveness_timeout_secs(Some(LivenessTimeoutSecs::const_new::<15>()))
+            .with_build_cache(mode.clone());
+        assert_eq!(cfg.liveness_policy().hard_timeout(), CliTimeoutSecs::const_new::<60>());
+        assert_eq!(
+            cfg.liveness_policy().liveness_timeout(),
+            Some(LivenessTimeoutSecs::const_new::<15>())
+        );
+        assert_eq!(cfg.build_cache(), &mode);
+        let encoded = serde_json::to_string(&cfg).ok();
+        assert_eq!(
+            encoded.as_deref().and_then(|j| serde_json::from_str::<CliProviderConfig>(j).ok()),
+            Some(cfg)
+        );
+    }
 }

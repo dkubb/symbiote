@@ -10,6 +10,8 @@ use core::str::FromStr;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, SpecBitAnd, SpecBitOr, SpecNeg, View, int, old, seq};
 
+use crate::runner::WorkingDir;
+
 /// Maximum ASCII byte length permitted in [`EnvVarName`] (`128`).
 pub const MAX_ENV_VAR_NAME_BYTES: usize = 128;
 
@@ -85,6 +87,147 @@ impl OperationalEnvProfile {
             Self::CaBundle => CA_BUNDLE_ENV_VARS,
             Self::CodexConfig => CODEX_CONFIG_ENV_VARS,
         }
+    }
+}
+
+/// Typed error returned when parsing a [`SharedBuildCacheMode`] fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedBuildCacheModeError {
+    /// Mode token was outside `disabled`, `sccache`, or `target-dir:<DIR>`.
+    UnknownMode(String),
+    /// Path supplied after `target-dir:` failed [`WorkingDir`] validation.
+    InvalidTargetDir(String),
+}
+
+impl fmt::Display for SharedBuildCacheModeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownMode(raw) => write!(
+                f,
+                "unsupported build cache mode `{raw}` (expected `disabled`, `sccache`, or `target-dir:<DIR>`)"
+            ),
+            Self::InvalidTargetDir(detail) => {
+                write!(f, "invalid shared target directory path: {detail}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for SharedBuildCacheModeError {}
+
+verin::verus! {
+    /// Closed configuration for shared Rust build caching across isolated worktrees.
+    ///
+    /// Injects at most one fixed non-secret build-cache environment variable
+    /// (`CARGO_TARGET_DIR` or `RUSTC_WRAPPER=sccache`) into managed child processes
+    /// without weakening [`ChildEnvPolicy`] secret isolation or allowing arbitrary
+    /// `KEY=VALUE` injection.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum SharedBuildCacheMode {
+        /// Disable shared Rust build cache environment injection (default).
+        Disabled,
+        /// Inject `CARGO_TARGET_DIR=<dir>` so isolated worktrees share a warm Cargo target directory.
+        SharedTargetDir(WorkingDir),
+        /// Inject `RUSTC_WRAPPER=sccache` so isolated worktrees share compiled Rust artifacts via `sccache`.
+        Sccache,
+    }
+}
+
+impl Default for SharedBuildCacheMode {
+    #[inline]
+    fn default() -> Self {
+        Self::Disabled
+    }
+}
+
+/// Alias naming the typed shared Rust build cache configuration.
+pub type BuildCacheConfig = SharedBuildCacheMode;
+
+impl SharedBuildCacheMode {
+    /// Return `true` when build-cache injection is disabled.
+    #[inline]
+    #[must_use]
+    pub const fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    /// Return `true` when a shared Rust build cache mode is active.
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !self.is_disabled()
+    }
+
+    /// Return the static mode identifier (`"disabled"`, `"target-dir"`, or `"sccache"`).
+    #[inline]
+    #[must_use]
+    pub const fn mode_name(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::SharedTargetDir(_) => "target-dir",
+            Self::Sccache => "sccache",
+        }
+    }
+
+    /// Return the single fixed non-secret `(NAME, VALUE)` pair injected into a
+    /// managed child process, or `None` when [`Self::Disabled`].
+    #[inline]
+    #[must_use]
+    pub fn injected_env_var(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Disabled => None,
+            Self::SharedTargetDir(dir) => Some(("CARGO_TARGET_DIR", dir.as_str())),
+            Self::Sccache => Some(("RUSTC_WRAPPER", "sccache")),
+        }
+    }
+}
+
+impl fmt::Display for SharedBuildCacheMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("disabled"),
+            Self::SharedTargetDir(dir) => write!(f, "target-dir:{}", dir.as_str()),
+            Self::Sccache => f.write_str("sccache"),
+        }
+    }
+}
+
+impl FromStr for SharedBuildCacheMode {
+    type Err = SharedBuildCacheModeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim_ascii();
+        if trimmed == "disabled" {
+            return Ok(Self::Disabled);
+        }
+        if trimmed == "sccache" {
+            return Ok(Self::Sccache);
+        }
+        if let Some(dir_raw) = trimmed.strip_prefix("target-dir:") {
+            let dir = WorkingDir::try_new(dir_raw.to_owned())
+                .map_err(|err| SharedBuildCacheModeError::InvalidTargetDir(err.to_string()))?;
+            return Ok(Self::SharedTargetDir(dir));
+        }
+        Err(SharedBuildCacheModeError::UnknownMode(trimmed.to_owned()))
+    }
+}
+
+impl serde::Serialize for SharedBuildCacheMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SharedBuildCacheMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -531,6 +674,45 @@ verin::verus! {
                 )) by (compute_only);
             }
         }
+    }
+
+    /// Specification predicate matching the two fixed shared Rust build-cache
+    /// environment variable names (`CARGO_TARGET_DIR`, `RUSTC_WRAPPER`).
+    pub open spec fn spec_is_build_cache_env_name(bytes: Seq<u8>) -> bool {
+        bytes =~= seq![
+            b'C', b'A', b'R', b'G', b'O', b'_', b'T', b'A', b'R', b'G', b'E', b'T', b'_', b'D',
+            b'I', b'R',
+        ]
+            || bytes =~= seq![
+                b'R', b'U', b'S', b'T', b'C', b'_', b'W', b'R', b'A', b'P', b'P', b'E', b'R',
+            ]
+    }
+
+    /// Proof that neither fixed shared Rust build-cache environment variable
+    /// (`CARGO_TARGET_DIR`, `RUSTC_WRAPPER`) is secret-like and both satisfy
+    /// POSIX environment variable naming rules.
+    pub proof fn lemma_build_cache_env_never_secret_like(bytes: Seq<u8>)
+        requires
+            spec_is_build_cache_env_name(bytes),
+        ensures
+            spec_is_valid_posix_env_name(bytes),
+            !spec_is_secret_like_bytes(bytes),
+    {
+        lemma_check_secret_like_equiv(bytes);
+        assert(!spec_check_secret_like_bytes(seq![
+            b'C', b'A', b'R', b'G', b'O', b'_', b'T', b'A', b'R', b'G', b'E', b'T', b'_', b'D',
+            b'I', b'R',
+        ])) by (compute_only);
+        assert(!spec_check_secret_like_bytes(seq![
+            b'R', b'U', b'S', b'T', b'C', b'_', b'W', b'R', b'A', b'P', b'P', b'E', b'R',
+        ])) by (compute_only);
+        assert(spec_is_valid_posix_env_name(seq![
+            b'C', b'A', b'R', b'G', b'O', b'_', b'T', b'A', b'R', b'G', b'E', b'T', b'_', b'D',
+            b'I', b'R',
+        ]));
+        assert(spec_is_valid_posix_env_name(seq![
+            b'R', b'U', b'S', b'T', b'C', b'_', b'W', b'R', b'A', b'P', b'P', b'E', b'R',
+        ]));
     }
 
     #[inline]
@@ -1851,6 +2033,7 @@ verin::verus! {
         profile_mask: u8,
         operational_vars: Vec<OperationalEnvVarName>,
         secret_vars: Vec<SecretEnvVarName>,
+        build_cache: SharedBuildCacheMode,
     }
 
     #[cfg(verus_keep_ghost)]
@@ -2021,6 +2204,7 @@ verin::verus! {
                 profile_mask: 0,
                 operational_vars: Vec::new(),
                 secret_vars: Vec::new(),
+                build_cache: SharedBuildCacheMode::Disabled,
             }
         }
 
@@ -2037,6 +2221,7 @@ verin::verus! {
                 profile_mask: PROFILE_MASK_NETWORK_PROXY_AND_CA,
                 operational_vars: Vec::new(),
                 secret_vars: Vec::new(),
+                build_cache: SharedBuildCacheMode::Disabled,
             }
         }
 
@@ -2053,6 +2238,7 @@ verin::verus! {
                 profile_mask: PROFILE_MASK_ALL,
                 operational_vars: Vec::new(),
                 secret_vars: Vec::new(),
+                build_cache: SharedBuildCacheMode::Disabled,
             }
         }
 
@@ -2090,7 +2276,33 @@ verin::verus! {
                 profile_mask: mask,
                 operational_vars: self.operational_vars,
                 secret_vars: self.secret_vars,
+                build_cache: self.build_cache,
             }
+        }
+
+        /// Configure the closed [`SharedBuildCacheMode`] injected into child
+        /// processes without weakening secret isolation.
+        #[must_use]
+        pub fn with_build_cache(self, build_cache: SharedBuildCacheMode) -> (out: Self)
+            ensures
+                out@ == self@,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            Self {
+                profile_mask: self.profile_mask,
+                operational_vars: self.operational_vars,
+                secret_vars: self.secret_vars,
+                build_cache,
+            }
+        }
+
+        /// Borrow the configured [`SharedBuildCacheMode`].
+        #[inline]
+        #[must_use]
+        pub const fn build_cache(&self) -> &SharedBuildCacheMode {
+            &self.build_cache
         }
 
         /// Return `true` when `profile` is enabled on this policy.
@@ -2437,6 +2649,7 @@ verin::verus! {
                 profile_mask: mask,
                 operational_vars: op_out,
                 secret_vars: sec_out,
+                build_cache: SharedBuildCacheMode::Disabled,
             }
         }
 
@@ -2541,7 +2754,7 @@ verin::verus! {
                 vstd::prelude::use_type_invariant(&self);
                 vstd::prelude::use_type_invariant(&var);
             }
-            let Self { profile_mask, operational_vars: mut list, secret_vars } = self;
+            let Self { profile_mask, operational_vars: mut list, secret_vars, build_cache } = self;
             let mut idx: usize = 0;
             while idx < list.len()
                 invariant
@@ -2579,6 +2792,7 @@ verin::verus! {
                         profile_mask,
                         operational_vars: list,
                         secret_vars,
+                        build_cache,
                     });
                 }
                 if ord > 0 {
@@ -2610,7 +2824,7 @@ verin::verus! {
                 });
             }
             insert_at_sorted_operational(&mut list, idx, var);
-            Ok(Self { profile_mask, operational_vars: list, secret_vars })
+            Ok(Self { profile_mask, operational_vars: list, secret_vars, build_cache })
         }
 
         fn try_with_secret_var_verified(
@@ -2648,7 +2862,7 @@ verin::verus! {
                 vstd::prelude::use_type_invariant(&self);
                 vstd::prelude::use_type_invariant(&var);
             }
-            let Self { profile_mask, operational_vars, secret_vars: mut list } = self;
+            let Self { profile_mask, operational_vars, secret_vars: mut list, build_cache } = self;
             let mut idx: usize = 0;
             while idx < list.len()
                 invariant
@@ -2689,6 +2903,7 @@ verin::verus! {
                         profile_mask,
                         operational_vars,
                         secret_vars: list,
+                        build_cache,
                     });
                 }
                 if ord > 0 {
@@ -2720,7 +2935,7 @@ verin::verus! {
                 });
             }
             insert_at_sorted_secret(&mut list, idx, var);
-            Ok(Self { profile_mask, operational_vars, secret_vars: list })
+            Ok(Self { profile_mask, operational_vars, secret_vars: list, build_cache })
         }
 
         fn contains_operational_bytes(&self, target: &[u8]) -> (out: bool)
@@ -3078,6 +3293,7 @@ impl Clone for ChildEnvPolicy {
             profile_mask: self.profile_mask,
             operational_vars: self.operational_vars.clone(),
             secret_vars: self.secret_vars.clone(),
+            build_cache: self.build_cache.clone(),
         }
     }
 }
@@ -3160,6 +3376,8 @@ struct ChildEnvPolicyWireRef<'a> {
     profiles: Vec<OperationalEnvProfile>,
     operational_vars: &'a [OperationalEnvVarName],
     secret_vars: &'a [SecretEnvVarName],
+    #[serde(skip_serializing_if = "SharedBuildCacheMode::is_disabled")]
+    build_cache: &'a SharedBuildCacheMode,
 }
 
 fn deserialize_bounded_seq<'de, D, T>(
@@ -3284,6 +3502,8 @@ struct ChildEnvPolicyWire {
     operational_vars: Vec<OperationalEnvVarName>,
     #[serde(default, deserialize_with = "deserialize_bounded_secret_vars")]
     secret_vars: Vec<SecretEnvVarName>,
+    #[serde(default)]
+    build_cache: SharedBuildCacheMode,
 }
 
 impl serde::Serialize for ChildEnvPolicy {
@@ -3295,6 +3515,7 @@ impl serde::Serialize for ChildEnvPolicy {
             profiles: self.profiles(),
             operational_vars: self.operational_vars(),
             secret_vars: self.secret_vars(),
+            build_cache: self.build_cache(),
         }
         .serialize(serializer)
     }
@@ -3310,7 +3531,8 @@ impl<'de> serde::Deserialize<'de> for ChildEnvPolicy {
             wire.profiles,
             wire.operational_vars,
             wire.secret_vars,
-        ))
+        )
+        .with_build_cache(wire.build_cache))
     }
 }
 

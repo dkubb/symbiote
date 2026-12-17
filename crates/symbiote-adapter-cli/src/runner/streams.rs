@@ -155,6 +155,10 @@ impl OutputStreamSlot {
         self.rx = None;
         core::mem::take(&mut self.bytes)
     }
+
+    pub(super) const fn observed_bytes(&self) -> usize {
+        self.bytes.len()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +247,12 @@ impl StreamSlots {
         let stdout = self.stdout.take().map_or_else(Vec::new, |mut slot| slot.take_bytes());
         let stderr = self.stderr.take().map_or_else(Vec::new, |mut slot| slot.take_bytes());
         (stdout, stderr)
+    }
+
+    pub(super) fn observed_output_bytes(&self) -> u64 {
+        let stdout_bytes = self.stdout.as_ref().map_or(0, OutputStreamSlot::observed_bytes);
+        let stderr_bytes = self.stderr.as_ref().map_or(0, OutputStreamSlot::observed_bytes);
+        u64::try_from(stdout_bytes.saturating_add(stderr_bytes)).unwrap_or(u64::MAX)
     }
 }
 

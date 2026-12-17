@@ -204,6 +204,10 @@ impl<C, Clk> ManagedProcess<C, Clk> {
     pub(super) const fn is_active(&self) -> bool {
         self.lifecycle.is_active()
     }
+
+    pub(super) fn observed_output_bytes(&self) -> u64 {
+        self.streams.observed_output_bytes()
+    }
 }
 
 fn poll_active_stop_status<C: ManagedChildPort>(

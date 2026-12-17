@@ -434,6 +434,15 @@ pub trait SpawnedProcess: Send {
     fn adopt_orphan_on_drop(&self) -> bool {
         true
     }
+
+    /// Return the cumulative number of `stdout` and `stderr` bytes observed from
+    /// this child process so far for liveness tracking and live telemetry.
+    ///
+    /// Defaults to `0` for handles that do not expose live stream byte counts.
+    #[must_use]
+    fn observed_output_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Owned dynamic [`SpawnedProcess`] wrapper with a concrete nominal type for
@@ -481,6 +490,10 @@ impl SpawnedProcess for BoxedSpawnedProcess {
 
     fn adopt_orphan_on_drop(&self) -> bool {
         self.0.adopt_orphan_on_drop()
+    }
+
+    fn observed_output_bytes(&self) -> u64 {
+        self.0.observed_output_bytes()
     }
 }
 
@@ -630,6 +643,9 @@ where
         if is_allowed_child_env_key(&key, policy) {
             let _ = command.env(key, value);
         }
+    }
+    if let Some((key, value)) = policy.build_cache().injected_env_var() {
+        let _ = command.env(key, value);
     }
     if let Some(dir) = &spec.working_dir {
         let _ = command.current_dir(dir.as_str());

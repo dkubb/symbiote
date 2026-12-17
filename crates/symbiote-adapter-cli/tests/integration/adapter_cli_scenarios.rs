@@ -3655,3 +3655,192 @@ fn acli_23_post_spawn_cgroup_attachment_never_claims_full_containment() {
         );
     }
 }
+
+#[derive(Clone)]
+struct Acli24LiveBytesHandle {
+    observed_bytes: std::sync::Arc<std::sync::Mutex<u64>>,
+    ready_output: std::sync::Arc<std::sync::Mutex<Option<ProcessOutput>>>,
+    killed: std::sync::Arc<std::sync::Mutex<bool>>,
+}
+
+impl SpawnedProcess for Acli24LiveBytesHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        Ok(self.ready_output.lock().ok().and_then(|mut g| g.take()))
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        if let Ok(mut guard) = self.killed.lock() {
+            *guard = true;
+        }
+        Ok(())
+    }
+
+    fn observed_output_bytes(&self) -> u64 {
+        self.observed_bytes.lock().map_or(0, |g| *g)
+    }
+}
+
+struct Acli24ScriptedLiveSpawner {
+    handles: std::collections::VecDeque<Acli24LiveBytesHandle>,
+    seen_specs: Vec<CommandSpec>,
+    seen_policies: Vec<symbiote_adapter_cli::ChildEnvPolicy>,
+}
+
+impl ProcessSpawner for Acli24ScriptedLiveSpawner {
+    type Handle = Acli24LiveBytesHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        self.seen_specs.push(spec.clone());
+        self.handles.pop_front().ok_or(ProcessError::NoScriptedResponse)
+    }
+
+    fn spawn_with_env_policy(
+        &mut self,
+        spec: &CommandSpec,
+        env_policy: &symbiote_adapter_cli::ChildEnvPolicy,
+        _timeout: Option<CliTimeoutSecs>,
+        _budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
+        self.seen_policies.push(env_policy.clone());
+        self.spawn(spec).map_err(symbiote_adapter_cli::ProcessFailure::from_error)
+    }
+}
+
+#[cfg(unix)]
+fn assert_acli_24_os_build_cache_env(shared_dir: &symbiote_adapter_cli::WorkingDir) -> Option<()> {
+    use symbiote_adapter_cli::{
+        ChildEnvPolicy, CommandArgs, CommandSpec, CommandStdin, ProcessRunner as _, ProgramName,
+        SharedBuildCacheMode, StdProcessRunner,
+    };
+
+    let mut os_runner = StdProcessRunner::new();
+    let env_spec = CommandSpec {
+        program: ProgramName::try_new("/usr/bin/env").ok()?,
+        args: CommandArgs::empty(),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+    let sccache_policy = ChildEnvPolicy::minimal().with_build_cache(SharedBuildCacheMode::Sccache);
+    let out =
+        os_runner.run_with_env_policy(&env_spec, &sccache_policy, None, None, None).ok()??;
+    assert!(out.stdout.lines().any(|line| line == "RUSTC_WRAPPER=sccache"));
+    assert!(!out.stdout.lines().any(|line| line.starts_with("OPENAI_API_KEY=")));
+
+    let target_policy = ChildEnvPolicy::minimal()
+        .with_build_cache(SharedBuildCacheMode::SharedTargetDir(shared_dir.clone()));
+    let out2 =
+        os_runner.run_with_env_policy(&env_spec, &target_policy, None, None, None).ok()??;
+    let expected = format!("CARGO_TARGET_DIR={}", shared_dir.as_str());
+    assert!(out2.stdout.lines().any(|line| line == expected));
+    Some(())
+}
+
+fn acli_24_dispatch_job(job_id: JobId) -> DispatchedJob<String> {
+    DispatchedJob {
+        job_id,
+        scope: ROOT_SCOPE_ID,
+        transition: TransitionId::const_new::<1>(),
+        input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+        deadline_epoch_ms: None,
+    }
+}
+
+// @ACLI-24
+#[test]
+fn acli_24_liveness_timeout_and_shared_build_cache() {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use symbiote_adapter_cli::{
+        CliFailureClass, CliProviderConfig, CliTimeoutSecs, ConcurrentCliWorkerPort,
+        LivenessTimeoutSecs, ProcessExit, ProcessOutput, SharedBuildCacheMode, WorkingDir,
+    };
+    use symbiote_runtime::{ManualClock, SteeringGuidance, WorkerPort as _, WorkerReport};
+
+    let checked = (|| -> Option<()> {
+        let active_bytes = Arc::new(Mutex::new(0u64));
+        let active_out = Arc::new(Mutex::new(None));
+        let active_killed = Arc::new(Mutex::new(false));
+        let stalled_killed = Arc::new(Mutex::new(false));
+        let spawner = Acli24ScriptedLiveSpawner {
+            handles: VecDeque::from([
+                Acli24LiveBytesHandle {
+                    observed_bytes: Arc::clone(&active_bytes),
+                    ready_output: Arc::clone(&active_out),
+                    killed: Arc::clone(&active_killed),
+                },
+                Acli24LiveBytesHandle {
+                    observed_bytes: Arc::new(Mutex::new(0u64)),
+                    ready_output: Arc::new(Mutex::new(None)),
+                    killed: Arc::clone(&stalled_killed),
+                },
+            ]),
+            seen_specs: Vec::new(),
+            seen_policies: Vec::new(),
+        };
+
+        let shared_dir = WorkingDir::try_new("/tmp/symbiote-shared-target".to_owned()).ok()?;
+        let config = CliProviderConfig::agy()
+            .with_timeout_secs(CliTimeoutSecs::const_new::<10>())
+            .with_liveness_timeout_secs(Some(LivenessTimeoutSecs::const_new::<2>()))
+            .with_build_cache(SharedBuildCacheMode::SharedTargetDir(shared_dir.clone()));
+        let mut worker =
+            ConcurrentCliWorkerPort::with_clock(config, spawner, ManualClock::new(), Vec::new());
+
+        let j1 = JobId::const_new::<1>();
+        let hint = SteeringGuidance::try_new("keep builds cached".to_owned()).ok()?;
+        worker.deliver_steering_guidance(j1, &[hint]);
+        worker.dispatch(acli_24_dispatch_job(j1)).ok()?;
+        assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: j1 }));
+        assert!(
+            worker.spawner().seen_specs[0].args.iter().any(|a| a.contains("keep builds cached"))
+        );
+        assert_eq!(
+            worker.spawner().seen_policies[0].build_cache().injected_env_var(),
+            Some(("CARGO_TARGET_DIR", shared_dir.as_str()))
+        );
+
+        let _ = worker.clock().advance_millis(1_500);
+        if let Ok(mut g) = active_bytes.lock() {
+            *g = 128;
+        }
+        assert_eq!(worker.poll_report(), None);
+        let _ = worker.clock().advance_millis(1_500);
+        assert!(worker.record_job_heartbeat(j1));
+        assert_eq!(worker.poll_report(), None);
+        let _ = worker.clock().advance_millis(1_500);
+        let active_telem = worker.active_job_telemetry();
+        assert_eq!(active_telem.len(), 1);
+        assert_eq!(
+            (active_telem[0].elapsed_ms, active_telem[0].bytes_observed, active_telem[0].idle_ms),
+            (4_500, 128, 1_500)
+        );
+
+        let ok_json = r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"active-ok\"],\"expansion\":null}"}"#;
+        if let Ok(mut g) = active_out.lock() {
+            *g = Some(ProcessOutput::new(ProcessExit::SUCCESS, ok_json, ""));
+        }
+        assert!(
+            matches!(worker.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j1)
+        );
+        assert_eq!(active_killed.lock().ok().map(|g| *g), Some(false));
+        assert!(worker.completed_job_telemetry(j1).is_some_and(|t| t.bytes_observed >= 128));
+
+        let j2 = JobId::const_new::<2>();
+        worker.dispatch(acli_24_dispatch_job(j2)).ok()?;
+        assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: j2 }));
+        let _ = worker.clock().advance_millis(2_000);
+        assert_eq!(
+            worker.poll_report(),
+            Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+        );
+        assert_eq!(stalled_killed.lock().ok().map(|g| *g), Some(true));
+        let diag = worker.failure_diagnostic(j2)?;
+        assert_eq!(diag.class(), CliFailureClass::LivenessTimedOut);
+        assert!(diag.summary().contains("2s"));
+
+        #[cfg(unix)]
+        assert_acli_24_os_build_cache_env(&shared_dir)?;
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

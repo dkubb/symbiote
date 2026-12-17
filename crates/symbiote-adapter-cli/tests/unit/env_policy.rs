@@ -1155,3 +1155,80 @@ mod env_var_name {
         }
     }
 }
+
+mod shared_build_cache_mode {
+    use super::super::{
+        ChildEnvPolicy, OperationalEnvVarName, SecretEnvVarName, SharedBuildCacheMode,
+        SharedBuildCacheModeError,
+    };
+    use super::*;
+    use crate::runner::WorkingDir;
+
+    #[test]
+    fn covers_modes_env_injection_parsing_display_and_serde() {
+        let disabled = SharedBuildCacheMode::default();
+        assert!(disabled.is_disabled());
+        assert!(!disabled.is_enabled());
+        assert_eq!(disabled.mode_name(), "disabled");
+        assert_eq!(disabled.injected_env_var(), None);
+        assert_eq!(disabled.to_string(), "disabled");
+        assert_eq!(
+            SharedBuildCacheMode::from_str(" disabled "),
+            Ok(SharedBuildCacheMode::Disabled)
+        );
+
+        let sccache = SharedBuildCacheMode::Sccache;
+        assert!(!sccache.is_disabled());
+        assert!(sccache.is_enabled());
+        assert_eq!(sccache.mode_name(), "sccache");
+        assert_eq!(sccache.injected_env_var(), Some(("RUSTC_WRAPPER", "sccache")));
+        assert_eq!(sccache.to_string(), "sccache");
+        assert_eq!(SharedBuildCacheMode::from_str("sccache"), Ok(sccache.clone()));
+
+        let dir = WorkingDir::try_new("/tmp/shared-target".to_owned()).ok();
+        let target = dir.clone().map(SharedBuildCacheMode::SharedTargetDir);
+        assert_eq!(target.as_ref().map(SharedBuildCacheMode::mode_name), Some("target-dir"));
+        assert_eq!(target.as_ref().map(SharedBuildCacheMode::is_enabled), Some(true));
+        assert_eq!(
+            target.as_ref().and_then(SharedBuildCacheMode::injected_env_var),
+            Some(("CARGO_TARGET_DIR", "/tmp/shared-target"))
+        );
+        assert_eq!(
+            target.as_ref().map(ToString::to_string).as_deref(),
+            Some("target-dir:/tmp/shared-target")
+        );
+        assert_eq!(SharedBuildCacheMode::from_str("target-dir:/tmp/shared-target").ok(), target);
+
+        let err_unknown = SharedBuildCacheMode::from_str("bogus");
+        assert!(matches!(err_unknown, Err(SharedBuildCacheModeError::UnknownMode(_))));
+        assert!(err_unknown.err().is_some_and(|e| e.to_string().contains("bogus")));
+
+        let err_dir = SharedBuildCacheMode::from_str("target-dir:");
+        assert!(matches!(err_dir, Err(SharedBuildCacheModeError::InvalidTargetDir(_))));
+        assert!(err_dir.err().is_some_and(|e| e.to_string().contains("invalid shared target")));
+
+        // Policy round-trip with build_cache enabled and omitted when disabled.
+        let base_json = serde_json::to_string(&ChildEnvPolicy::minimal()).ok();
+        assert!(base_json.as_ref().is_some_and(|j| !j.contains("build_cache")));
+        let with_cache = ChildEnvPolicy::minimal().with_build_cache(sccache.clone());
+        assert_eq!(with_cache.build_cache(), &sccache);
+        let cache_json = serde_json::to_string(&with_cache).ok();
+        assert_eq!(
+            cache_json.as_deref().and_then(|j| serde_json::from_str::<ChildEnvPolicy>(j).ok()),
+            Some(with_cache.clone())
+        );
+        assert!(serde_json::from_str::<SharedBuildCacheMode>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<SharedBuildCacheMode>("123").is_err());
+
+        // Preserved across operational and secret additions (including duplicate idempotency).
+        let op = OperationalEnvVarName::try_new("RUST_LOG").ok();
+        let sec = SecretEnvVarName::try_new("MY_API_KEY").ok();
+        if let (Some(op), Some(sec)) = (op, sec) {
+            let p1 = with_cache.clone().try_with_operational_var(op.clone()).ok();
+            let p2 = p1.and_then(|p| p.try_with_operational_var(op).ok());
+            let p3 = p2.and_then(|p| p.try_with_secret_var(sec.clone()).ok());
+            let p4 = p3.and_then(|p| p.try_with_secret_var(sec).ok());
+            assert_eq!(p4.as_ref().map(ChildEnvPolicy::build_cache), Some(&sccache));
+        }
+    }
+}

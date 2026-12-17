@@ -15,9 +15,11 @@ use symbiote_provider_contract::{
 
 use crate::env_policy::{
     ChildEnvPolicy, ChildEnvPolicyError, OperationalEnvVarName, SecretEnvVarName,
+    SharedBuildCacheMode,
 };
 use crate::runner::{
-    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProgramName, WorkingDir,
+    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, LivenessPolicy, LivenessTimeoutSecs,
+    ProgramName, WorkingDir,
 };
 
 /// Maximum number of additional provider-specific CLI arguments permitted in [`ExtraCliArgs`].
@@ -223,6 +225,9 @@ pub struct CliProviderConfig {
     pub working_dir: Option<WorkingDir>,
     /// Bounded per-job wall-clock timeout in seconds (`1..=3_600`, default `300`).
     pub timeout_secs: CliTimeoutSecs,
+    /// Optional bounded per-job liveness inactivity timeout in seconds (`1..=3_600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness_timeout_secs: Option<LivenessTimeoutSecs>,
     /// Scoped child-process environment passthrough policy (`0` secrets by default).
     pub env_policy: ChildEnvPolicy,
 }
@@ -243,6 +248,8 @@ struct CliProviderConfigWire {
     #[serde(default)]
     timeout_secs: CliTimeoutSecs,
     #[serde(default)]
+    liveness_timeout_secs: Option<LivenessTimeoutSecs>,
+    #[serde(default)]
     env_policy: Option<ChildEnvPolicy>,
 }
 
@@ -261,6 +268,7 @@ impl<'de> serde::Deserialize<'de> for CliProviderConfig {
             model: wire.model,
             working_dir: wire.working_dir,
             timeout_secs: wire.timeout_secs,
+            liveness_timeout_secs: wire.liveness_timeout_secs,
             env_policy,
         })
     }
@@ -280,6 +288,7 @@ impl CliProviderConfig {
             model: None,
             working_dir: None,
             timeout_secs: CliTimeoutSecs::DEFAULT,
+            liveness_timeout_secs: None,
             env_policy: provider.default_env_policy(),
         }
     }
@@ -310,6 +319,41 @@ impl CliProviderConfig {
     pub fn with_timeout_secs(mut self, timeout_secs: CliTimeoutSecs) -> Self {
         self.timeout_secs = timeout_secs;
         self
+    }
+
+    /// Override the optional bounded per-job liveness inactivity timeout for this
+    /// provider configuration.
+    #[inline]
+    #[must_use]
+    pub fn with_liveness_timeout_secs(
+        mut self,
+        liveness_timeout_secs: Option<LivenessTimeoutSecs>,
+    ) -> Self {
+        self.liveness_timeout_secs = liveness_timeout_secs;
+        self
+    }
+
+    /// Return the combined [`LivenessPolicy`] derived from `timeout_secs` and
+    /// `liveness_timeout_secs`.
+    #[inline]
+    #[must_use]
+    pub const fn liveness_policy(&self) -> LivenessPolicy {
+        LivenessPolicy::new(self.timeout_secs, self.liveness_timeout_secs)
+    }
+
+    /// Override the shared Rust build-cache mode injected via [`Self::env_policy`].
+    #[inline]
+    #[must_use]
+    pub fn with_build_cache(mut self, build_cache: SharedBuildCacheMode) -> Self {
+        self.env_policy = self.env_policy.with_build_cache(build_cache);
+        self
+    }
+
+    /// Borrow the active [`SharedBuildCacheMode`] configured on [`Self::env_policy`].
+    #[inline]
+    #[must_use]
+    pub const fn build_cache(&self) -> &SharedBuildCacheMode {
+        self.env_policy.build_cache()
     }
 
     /// Override the scoped [`ChildEnvPolicy`] enforced for this provider's

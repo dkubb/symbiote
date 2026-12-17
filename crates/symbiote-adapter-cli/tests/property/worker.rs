@@ -873,5 +873,30 @@ mod producer_provenance_preflight {
             prop_assert_eq!(sync_port.producer_provenance(&job), ProducerProvenance::Synthetic);
             prop_assert_eq!(conc_port.producer_provenance(&job), ProducerProvenance::Synthetic);
         }
+
+        #[test]
+        fn append_steering_guidance_is_identity_when_empty_and_preserves_order(
+            base in "[a-zA-Z0-9 ]{1,32}",
+            hints in prop::collection::vec("[a-zA-Z0-9]{1,16}", 0..4),
+        ) {
+            let parsed: Vec<symbiote_runtime::SteeringGuidance> = hints
+                .iter()
+                .filter_map(|h| symbiote_runtime::SteeringGuidance::try_new(h.clone()).ok())
+                .collect();
+            let rendered = crate::worker::append_steering_guidance(base.clone(), &parsed);
+            if parsed.is_empty() {
+                prop_assert_eq!(rendered, base);
+            } else {
+                prop_assert!(rendered.starts_with(&base));
+                let mut cursor = base.len();
+                for h in &parsed {
+                    let found = rendered[cursor..].find(h.as_str());
+                    prop_assert!(found.is_some());
+                    if let Some(offset) = found {
+                        cursor += offset + h.as_str().len();
+                    }
+                }
+            }
+        }
     }
 }

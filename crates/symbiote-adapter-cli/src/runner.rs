@@ -43,9 +43,10 @@ pub use self::process_group::{
 pub use self::streams::{ChildOutputSender, ChildOutputStream, ChildStdinStream};
 pub use self::types::{
     CliTimeoutSecs, CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError,
-    DEFAULT_CLI_TIMEOUT_SECS, ExitCode, FailedProcessExit, MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS,
-    MAX_COMMAND_STDIN_BYTES, MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode, ProcessExit, ProgramName,
-    ProgramNameError, WorkingDir, ZeroExitCodeError,
+    DEFAULT_CLI_TIMEOUT_SECS, DEFAULT_LIVENESS_TIMEOUT_SECS, ExitCode, FailedProcessExit,
+    LivenessPolicy, LivenessState, LivenessTimeoutSecs, MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_ARGS,
+    MAX_COMMAND_STDIN_BYTES, MAX_LIVENESS_TIMEOUT_SECS, MAX_PROCESS_OUTPUT_BYTES, NonZeroExitCode,
+    ProcessExit, ProgramName, ProgramNameError, WorkingDir, ZeroExitCodeError,
 };
 pub use self::wrappers::{FakeProcessRunner, SharedProcessRunner};
 
@@ -821,6 +822,10 @@ impl<C: ClockPort + Send, M: ManagedChildPort + Send + 'static> SpawnedProcess
 
     fn adopt_orphan_on_drop(&self) -> bool {
         self.inner.lifecycle.as_active().is_some_and(|active| active.child().adopt_orphan_on_drop())
+    }
+
+    fn observed_output_bytes(&self) -> u64 {
+        self.inner.observed_output_bytes()
     }
 }
 
