@@ -372,10 +372,13 @@ tasks:
 - id: T-MODEL-WORKTREE-COMMIT-AND-RECONCILE-PROVENANCE
   title: Record worktree start/end commits on job outcomes and durably persist reconciliation rationale
   description: 'Maturity: publishable. Closes two execution-audit provenance gaps: (1) record the git worktree start and end commit OIDs in durable job outcome metadata/artifacts during sym run-plan execution and surface them in sym status (text and JSON) so operators can trace which job execution produced which repository state; (2) durably persist operator-supplied reconciliation rationale text (for example via ArtifactStore referenced from reconciliation metadata) alongside the 63-bit witness ID in apps/symbiote/src/reconcile.rs so reconciliation reasoning survives CLI exit and appears in sym status. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-BUG-READONLY-FIFO-NONBLOCKING-GUARD
+  evidence: e39b73051dc054633abe92595b72b1e9c038f0ad
+  git_base_revision: 1f312d92a33444701efc3036ac626ad109ca6cea
+  git_head_revision: e39b73051dc054633abe92595b72b1e9c038f0ad
 - id: T-REFACTOR-FEATURE-GATE-SIM-IN-APP
   title: Feature-gate sym demo and sym dst simulator integration in apps/symbiote
   description: 'Maturity: publishable. Decouples the production CLI binary from the 17K-line deterministic simulator harness: place symbiote-sim dependency and the demo/dst subcommands behind a Cargo feature flag (sim, default-enabled to preserve existing CLI workflows unless disabled with --no-default-features) in apps/symbiote/Cargo.toml, verify both default and --no-default-features builds/tests/clippy pass cleanly, and tighten composition-root allowlist scoping for simulator harnesses when sim is disabled. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
@@ -1432,10 +1435,13 @@ tasks:
 - id: T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT
   title: Remove remaining direct OS clock/sleep calls in adapters and resolve temp-name/ID port contract
   description: 'Maturity: publishable. Undelivered clause (1) from completed task T-BUG-ADAPTER-BOUNDS-AND-CLOCK: (1) six production adapter sites outside SystemClock still call std::time::Instant::now() or thread::sleep() directly instead of using injected ClockPort: crates/symbiote-adapter-cli/src/runner/wrappers.rs:190,201 (SharedProcessRunner::start_anchor), crates/symbiote-adapter-llm/src/transport.rs:625 (adopt_orphan_http_stop_handle), 1080,1091 (SharedHttpTransport::start_anchor), 1467 (prepare_curl_dispatch), and 1885 (ThreadedHttpTransportSpawner::spawn_inner); (2) the temp-name/ID port clause was never implemented (PUBLIC_TRAIT_MANIFEST has no temp-name/ID port; crates/symbiote-adapter-cli/src/worker.rs:515,548,738,742, crates/symbiote-runtime/src/file_store/snapshot.rs:22,123, crates/symbiote-runtime/src/file_store/artifact.rs:145, apps/symbiote/src/plan_runner/bindings.rs:28,494, and crates/symbiote-adapter-cli/src/cgroup.rs:951,960 read std::process::id()/AtomicU64/std::env::temp_dir() directly). Fix: thread ClockPort through SharedProcessRunner, SharedHttpTransport, CurlHttpTransport::prepare_curl_dispatch, ThreadedHttpTransportSpawner, and orphan HTTP cleanup (eliminating #[cfg(test)] test_clock workarounds and direct Instant::now()/thread::sleep() in production adapter code); either introduce a minimal injectable TempIdPort (classified in PUBLIC_TRAIT_MANIFEST with a symbiote-sim impl) for deterministic temp naming or record Dan''s explicit waiver in spec/PREFERENCES.md if OS PID+AtomicU64+exclusive create_new is preferred; add an xtask verify check banning Instant::now/SystemTime::now/thread::sleep in production library code outside crates/symbiote-runtime/src/clock.rs. Pass cargo xtask ci, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-ADAPTER-PASS65
+  evidence: 3b12cc4c1c541f3a9d93b3eccf1721373845752b
+  git_base_revision: 1f312d92a33444701efc3036ac626ad109ca6cea
+  git_head_revision: 3b12cc4c1c541f3a9d93b3eccf1721373845752b
 - id: T-TEST-PERSISTED-WIRE-SCHEMA-MANIFEST
   title: Lock recursive persisted wire schemas and nested closed-set strings to FormatVersion::CURRENT
   description: 'Maturity: publishable. Today crates/symbiote-runtime/tests/integration/persisted_shape_snapshot.rs checks top-level field keys only, allowing silent renames of nested persisted #[verin(wire = ...)] closed-set values (such as SpliceRejectionReason and CompositeEntryRejectionReason variants serialized inside Fact records) without any test failure even though strict decoding would reject historical logs. Fix: generate and check in a recursive persisted wire-schema manifest (e.g., format_v2.schema.json covering all persisted record fields and nested closed-set wire strings recursively) bound directly to FormatVersion::CURRENT, fail tests whenever the live schema diverges from the checked-in manifest for FormatVersion::CURRENT, and expand checked-in v2 event-log fixtures to include at least one line per Fact variant. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage --floor, cargo xtask verify, and diff-scoped cargo xtask rti.'
