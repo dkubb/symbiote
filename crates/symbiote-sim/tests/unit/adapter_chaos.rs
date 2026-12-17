@@ -692,10 +692,46 @@ mod run_llm_adapter_chaos {
             CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
         let mut shared = SharedWorker::new(inner);
         assert_eq!(shared.poll_report(), None);
+        assert_eq!(shared.poll_sequenced_report(), None);
+        assert_eq!(shared.unacknowledged_report_seq(), None);
+        let binding = symbiote_runtime::SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<1>(),
+            symbiote_runtime::SessionOriginDigest::from_bytes(b"shared-worker"),
+        );
+        let ctx = symbiote_context::Context::default();
+        assert_eq!(shared.session_initial_context(), None);
+        assert_eq!(shared.verify_session_binding(binding), Ok(()));
+        assert_eq!(shared.verify_session_binding_with_context(binding, &ctx), Ok(()));
+        assert_eq!(shared.bind_session_with_context(binding, &ctx), Ok(()));
+        shared.restore_job_report_cursor(
+            JobId::const_new::<1>(),
+            symbiote_runtime::JobReportCursor::Next(
+                symbiote_runtime::JobReportSeq::const_new::<1>(),
+            ),
+        );
+        shared.deliver_steering_guidance(JobId::const_new::<1>(), &[]);
 
         let mut delayed = DelayedSharedWorker::new(shared.clone(), 7, false);
         delayed.acknowledge_report(JobId::const_new::<99>());
+        assert_eq!(delayed.poll_sequenced_report(), None);
+        assert_eq!(delayed.unacknowledged_report_seq(), None);
+        assert_eq!(delayed.session_initial_context(), None);
+        assert_eq!(delayed.verify_session_binding(binding), Ok(()));
+        assert_eq!(delayed.verify_session_binding_with_context(binding, &ctx), Ok(()));
+        assert_eq!(delayed.bind_session_with_context(binding, &ctx), Ok(()));
+        delayed.restore_job_report_cursor(
+            JobId::const_new::<1>(),
+            symbiote_runtime::JobReportCursor::Next(
+                symbiote_runtime::JobReportSeq::const_new::<1>(),
+            ),
+        );
+        delayed.deliver_steering_guidance(JobId::const_new::<1>(), &[]);
 
+        let fresh_shared = SharedWorker::new(CliWorkerPort::new(
+            CliProviderConfig::agy(),
+            FakeProcessRunner::new(),
+            Vec::new(),
+        ));
         if let Some(wf) = build_adapter_chaos_workflow() {
             let res = drive_adapter_loop(
                 AdapterLoopConfig {
@@ -705,7 +741,7 @@ mod run_llm_adapter_chaos {
                     max_ticks: 1,
                 },
                 wf,
-                &shared,
+                &fresh_shared,
                 |_, _, _, _| {},
                 || 0,
             );

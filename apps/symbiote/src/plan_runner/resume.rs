@@ -29,13 +29,12 @@ pub(super) fn verify_resumed_plan(
     expected_bindings: &PersistedPlanBindings,
     requested_capacity: PlanCapacity,
 ) -> Result<(SessionId, SessionRunConfig), AppError> {
-    let Some((session_id, started_workflow)) = view.event_log().accepted().iter().find_map(|ev| {
-        if let Fact::SessionStarted { session, workflow, .. } = ev.payload() {
-            Some((*session, workflow))
-        } else {
-            None
-        }
-    }) else {
+    let Some((session_id, started_workflow)) =
+        view.event_log().accepted().first().and_then(|ev| match ev.payload() {
+            Fact::SessionStarted { session, workflow, .. } => Some((*session, workflow)),
+            _ => None,
+        })
+    else {
         return Err(AppError::InvalidConfig {
             field: "state_dir",
             detail: "resumed event log contains no SessionStarted fact".to_owned(),

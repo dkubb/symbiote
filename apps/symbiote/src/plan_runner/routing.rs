@@ -523,13 +523,12 @@ fn collect_task_ancestors(
     visit_state[idx] = 1;
     let words = ancestors[idx].len();
     let mut bits = vec![0u64; words];
-    for dep in tasks[idx].0.depends_on() {
-        if let Some(&dep_idx) = index_by_id.get(dep.as_str()) {
-            collect_task_ancestors(dep_idx, tasks, index_by_id, visit_state, ancestors);
-            bits[dep_idx / 64] |= 1u64 << (dep_idx % 64);
-            for (dst, &src) in bits.iter_mut().zip(ancestors[dep_idx].iter()) {
-                *dst |= src;
-            }
+    for &dep_idx in tasks[idx].0.depends_on().iter().filter_map(|dep| index_by_id.get(dep.as_str()))
+    {
+        collect_task_ancestors(dep_idx, tasks, index_by_id, visit_state, ancestors);
+        bits[dep_idx / 64] |= 1u64 << (dep_idx % 64);
+        for (dst, &src) in bits.iter_mut().zip(ancestors[dep_idx].iter()) {
+            *dst |= src;
         }
     }
     ancestors[idx] = bits;

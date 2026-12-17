@@ -6692,4 +6692,69 @@ mod concurrent_cli_worker_port {
         );
         assert_eq!(ordered_conc.poll_report(), None);
     }
+
+    #[test]
+    fn cli_workers_verify_session_binding_and_preserve_requested_cancel_over_fence_retired() {
+        let binding = symbiote_runtime::SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<1>(),
+            symbiote_runtime::SessionOriginDigest::from_bytes(b"cli-verify-binding"),
+        );
+        let cancel_ev = symbiote_runtime::EventId::try_new(1, 7);
+        assert!(cancel_ev.is_ok());
+        let Ok(cancel_ev) = cancel_ev else {
+            return;
+        };
+
+        let mut sync_worker =
+            CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+        assert_eq!(sync_worker.verify_session_binding(binding), Ok(()));
+        assert_eq!(sync_worker.bind_session(binding), Ok(()));
+        assert_eq!(sync_worker.verify_session_binding(binding), Ok(()));
+        let j_sync = JobId::const_new::<9>();
+        assert_eq!(
+            sync_worker.dispatch(make_job(j_sync, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        sync_worker.send_cancel(j_sync, CancelSignal::Requested(cancel_ev));
+        // Follow-up FenceRetired while queued must preserve the held Requested(cancel_ev).
+        sync_worker.send_cancel(j_sync, CancelSignal::FenceRetired);
+        assert_eq!(sync_worker.poll_report(), Some(WorkerReport::Started { job: j_sync }));
+        assert_eq!(
+            sync_worker.poll_report(),
+            Some(WorkerReport::CancelAcknowledged { job: j_sync, cancel_event: cancel_ev })
+        );
+        assert_eq!(
+            sync_worker.poll_report(),
+            Some(WorkerReport::Failed { job: j_sync, reason: FailureKind::Cancelled })
+        );
+
+        let mut spawner = ScriptedSpawner::default();
+        spawner.next.push_back(Ok(ScriptedHandle::new(
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )));
+        let mut conc_worker =
+            ConcurrentCliWorkerPort::new(CliProviderConfig::agy(), spawner, Vec::new());
+        assert_eq!(conc_worker.verify_session_binding(binding), Ok(()));
+        assert_eq!(conc_worker.bind_session(binding), Ok(()));
+        assert_eq!(conc_worker.verify_session_binding(binding), Ok(()));
+
+        let j1 = JobId::const_new::<1>();
+        assert_eq!(
+            conc_worker.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        conc_worker.send_cancel(j1, CancelSignal::Requested(cancel_ev));
+        // A follow-up FenceRetired must preserve the held Requested(cancel_ev) correlation.
+        conc_worker.send_cancel(j1, CancelSignal::FenceRetired);
+        assert_eq!(conc_worker.poll_report(), Some(WorkerReport::Started { job: j1 }));
+        assert_eq!(
+            conc_worker.poll_report(),
+            Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event: cancel_ev })
+        );
+        assert_eq!(
+            conc_worker.poll_report(),
+            Some(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled })
+        );
+    }
 }

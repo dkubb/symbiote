@@ -442,7 +442,11 @@ impl SimWorker {
             InFlightPhase::CancelRace { ack_first: false } => {
                 self.success_won_cancel_races += 1;
                 let winning_success = self.build_success_report(&entry.job, false);
-                Some(vec![winning_success, self.cancel_ack_report(job_id)?])
+                let mut batch = vec![winning_success];
+                if let Some(ack) = self.cancel_ack_report(job_id) {
+                    batch.push(ack);
+                }
+                Some(batch)
             }
         }
     }
@@ -480,7 +484,6 @@ impl SimWorker {
         self.cancel_tokens
             .get(&job)
             .copied()
-            .or_else(hostile_probe_event_id)
             .map(|cancel_event| WorkerReport::CancelAcknowledged { job, cancel_event })
     }
 

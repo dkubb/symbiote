@@ -1104,6 +1104,53 @@ mod sim_worker {
                 assert_eq!(cancel_worker.dispatched_count(), 0);
                 assert!(!cancel_worker.has_pending_work());
                 assert_eq!(cancel_worker.retention_state(), WorkerRetentionState::RetainingWork);
+
+                // Exercise explicit WorkerPort contract methods on SimWorker.
+                let mut clean_worker = SimWorker::new(SimSeed(33), FaultProfile::clean())
+                    .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+                let j1 = JobId::const_new::<1>();
+                assert_eq!(clean_worker.poll_sequenced_report(), None);
+                assert_eq!(clean_worker.unacknowledged_report_seq(), None);
+                let binding = symbiote_runtime::SessionBinding::new(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    symbiote_runtime::SessionOriginDigest::from_bytes(b"sim-bind"),
+                );
+                assert_eq!(clean_worker.verify_session_binding(binding), Ok(()));
+                clean_worker.restore_job_report_cursor(
+                    j1,
+                    symbiote_runtime::JobReportCursor::Next(
+                        symbiote_runtime::JobReportSeq::INITIAL,
+                    ),
+                );
+                clean_worker.deliver_steering_guidance(j1, &[]);
+                // FenceRetired on a Running job suppresses CancelAcknowledged and emits Failed.
+                assert_eq!(clean_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+                assert_eq!(clean_worker.step_delivery(), 1);
+                assert_eq!(clean_worker.poll_report(), Some(WorkerReport::Started { job: j1 }));
+                clean_worker.send_cancel(j1, CancelSignal::FenceRetired);
+                assert!(clean_worker.step_delivery() >= 1);
+                let mut saw_failed = false;
+                while let Some(rep) = clean_worker.poll_report() {
+                    assert!(!matches!(rep, WorkerReport::CancelAcknowledged { .. }));
+                    if matches!(rep, WorkerReport::Failed { job, .. } if job == j1) {
+                        saw_failed = true;
+                    }
+                }
+                assert!(saw_failed);
+
+                // FenceRetired under AlwaysSuccessFirst also omits CancelAcknowledged.
+                let mut success_first = SimWorker::new(SimSeed(34), FaultProfile::clean())
+                    .with_cancel_race_mode(CancelRaceMode::AlwaysSuccessFirst);
+                assert_eq!(success_first.dispatch(dispatched(1, 1, 1)), Ok(()));
+                assert_eq!(success_first.step_delivery(), 1);
+                assert_eq!(success_first.poll_report(), Some(WorkerReport::Started { job: j1 }));
+                success_first.send_cancel(j1, CancelSignal::FenceRetired);
+                assert_eq!(success_first.step_delivery(), 1);
+                assert!(matches!(
+                    success_first.poll_report(),
+                    Some(WorkerReport::Succeeded { job, .. }) if job == j1
+                ));
+                assert_eq!(success_first.poll_report(), None);
             }
         }
     }

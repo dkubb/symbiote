@@ -381,6 +381,41 @@ mod boundary_loop_and_retry_chaos_scenario {
     }
 
     #[test]
+    fn adversarial_loop_worker_explicit_worker_port_contract_methods() {
+        let mut worker = AdversarialLoopWorker::new(SimSeed(9), FaultProfile::clean());
+        let j1 = JobId::const_new::<1>();
+        let binding = symbiote_runtime::SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<1>(),
+            symbiote_runtime::SessionOriginDigest::from_bytes(b"loop-worker"),
+        );
+        let ctx = Context::default();
+        let target = symbiote_runtime::JobDeadlineTarget {
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            capability: symbiote_kernel::CapabilityId::const_new::<1>(),
+        };
+        assert_eq!(worker.poll_sequenced_report(), None);
+        assert_eq!(worker.unacknowledged_report_seq(), None);
+        assert_eq!(worker.next_job_deadline(target), None);
+        assert_eq!(worker.current_epoch_millis(), None);
+        assert_eq!(worker.session_binding(), None);
+        assert_eq!(worker.verify_session_binding(binding), Ok(()));
+        assert_eq!(worker.bind_session(binding), Ok(()));
+        assert_eq!(worker.session_initial_context(), None);
+        assert_eq!(worker.verify_session_binding_with_context(binding, &ctx), Ok(()));
+        assert_eq!(worker.bind_session_with_context(binding, &ctx), Ok(()));
+        worker.restore_job_report_cursor(
+            j1,
+            symbiote_runtime::JobReportCursor::Next(
+                symbiote_runtime::JobReportSeq::const_new::<1>(),
+            ),
+        );
+        worker.deliver_steering_guidance(j1, &[]);
+        worker.send_cancel(j1, symbiote_runtime::CancelSignal::FenceRetired);
+        assert_eq!(worker.poll_report(), None);
+    }
+
+    #[test]
     fn assert_cancel_refused_reports_unexpected_acceptance_for_active_job() {
         let mut coord = Coordinator::new(
             FaultyEventLogStore::new(SimSeed(1), Percent::ZERO),

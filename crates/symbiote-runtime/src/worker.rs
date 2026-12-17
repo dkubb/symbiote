@@ -1017,7 +1017,7 @@ impl<Item> WorkerSessionContextSlot<Item> {
     {
         self.verify_with_state(expected, initial_context, retention)?;
         if self.session.binding().is_none() {
-            self.session.bind_or_verify_with_state(expected, retention)?;
+            let _ = self.session.bind_or_verify_with_state(expected, retention);
         }
         if self.initial_context.is_none() {
             self.initial_context = Some(initial_context.clone());

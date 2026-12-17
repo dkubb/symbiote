@@ -1557,4 +1557,104 @@ mod reconcile_rationale_provenance {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn reconcile_worker_implements_all_required_worker_port_methods_cleanly() {
+        use symbiote_context::{Context, EffectiveInput};
+        use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID, SessionId};
+        use symbiote_petri::TransitionId;
+        use symbiote_runtime::{
+            CancelSignal, DispatchedJob, JobDeadlineTarget, JobReportCursor, JobReportSeq,
+            ProducerProvenance, SessionBinding, SessionOriginDigest, WorkerJobOwnership,
+            WorkerPort, WorkerRetentionState,
+        };
+
+        let mut worker = super::super::ReconcileWorker::default();
+        let job_id = JobId::const_new::<1>();
+        let job = DispatchedJob {
+            job_id,
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+            deadline_epoch_ms: None,
+        };
+        assert_eq!(worker.producer_provenance(&job), ProducerProvenance::Synthetic);
+        assert!(worker.dispatch(job).is_err());
+        worker.send_cancel(job_id, CancelSignal::FenceRetired);
+        assert_eq!(worker.poll_report(), None);
+        assert_eq!(worker.poll_durable_report(), None);
+        assert_eq!(worker.poll_sequenced_report(), None);
+        worker.acknowledge_report(job_id);
+        assert_eq!(worker.unacknowledged_report(), None);
+        assert_eq!(worker.unacknowledged_report_seq(), None);
+        assert_eq!(worker.job_ownership(job_id), WorkerJobOwnership::Unknown);
+        assert_eq!(
+            worker.next_job_deadline(JobDeadlineTarget {
+                scope: ROOT_SCOPE_ID,
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1>(),
+            }),
+            None
+        );
+        assert_eq!(worker.current_epoch_millis(), None);
+        assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+        assert_eq!(worker.session_binding(), None);
+        assert_eq!(worker.session_initial_context(), None);
+
+        let binding =
+            SessionBinding::new(SessionId::const_new::<1>(), SessionOriginDigest::from_bytes(b"r"));
+        let ctx = Context::empty();
+        assert_eq!(worker.verify_session_binding(binding), Ok(()));
+        assert_eq!(worker.verify_session_binding_with_context(binding, &ctx), Ok(()));
+        assert_eq!(worker.bind_session(binding), Ok(()));
+        assert_eq!(worker.bind_session_with_context(binding, &ctx), Ok(()));
+        assert_eq!(worker.session_binding(), Some(binding));
+        assert_eq!(worker.session_initial_context(), Some(&ctx));
+        worker.restore_job_report_cursor(job_id, JobReportCursor::Next(JobReportSeq::INITIAL));
+        worker.deliver_steering_guidance(job_id, &[]);
+    }
+
+    #[test]
+    fn reconcile_error_paths_cover_non_in_doubt_lookup_and_unhealthy_artifact_dir() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("reconcile-error-paths").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j1 = JobId::const_new::<1>();
+            let session_id = SessionId::const_new::<1>();
+            let ev = ReconcileEvidence::from_str("operator check").ok()?;
+            let witness = derive_retry_witness_id(session_id, j1, &ev);
+            let expected_safety = symbiote_kernel::RetrySafetyEvidence::explicit_policy(witness);
+
+            // find_matching_evidence_for_current_in_doubt returns None for a non-InDoubt job (j1 is Succeeded).
+            let persistence = SessionPersistence::open_readonly(state_dir.as_str()).ok()?;
+            let snapshot = persistence.load_readonly_event_log_snapshot().ok()?;
+            let state = symbiote_kernel::ExecutionState::replay(&snapshot.accepted).ok()?;
+            assert_eq!(
+                super::super::find_matching_evidence_for_current_in_doubt(
+                    state.view(),
+                    j1,
+                    expected_safety,
+                ),
+                None
+            );
+
+            // Corrupt artifacts path into a regular file: validate_reconcile_readonly fails closed.
+            let artifacts_path = Path::new(state_dir.as_str()).join("artifacts");
+            drop(std::fs::remove_dir_all(&artifacts_path));
+            std::fs::write(&artifacts_path, b"not-a-directory").ok()?;
+            let res = reconcile_session_jobs(&ReconcileOptions {
+                state_dir,
+                target: ReconcileTarget::All,
+                evidence: ev,
+                format: OutputFormat::Json,
+            });
+            assert!(matches!(
+                res,
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

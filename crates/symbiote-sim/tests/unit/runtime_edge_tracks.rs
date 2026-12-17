@@ -27,10 +27,41 @@ mod run_ordered_reports_and_cancel_token_track {
 
         // Exercise fallback WorkerPort methods on CancelTokenInnerWorker for full coverage.
         let mut inner = CancelTokenInnerWorker::new();
-        inner.send_cancel(JobId::const_new::<1>(), symbiote_runtime::CancelSignal::FenceRetired);
+        let j1 = JobId::const_new::<1>();
+        let binding = symbiote_runtime::SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<1>(),
+            symbiote_runtime::SessionOriginDigest::from_bytes(b"cancel-token-inner"),
+        );
+        let ctx = symbiote_context::Context::default();
+        inner.send_cancel(j1, symbiote_runtime::CancelSignal::FenceRetired);
         assert_eq!(inner.poll_report(), None);
+        assert_eq!(inner.poll_durable_report(), None);
+        assert_eq!(inner.poll_sequenced_report(), None);
+        inner.acknowledge_report(j1);
+        assert_eq!(inner.unacknowledged_report(), None);
+        assert_eq!(inner.unacknowledged_report_seq(), None);
+        let target = symbiote_runtime::JobDeadlineTarget {
+            scope: symbiote_kernel::ROOT_SCOPE_ID,
+            transition: symbiote_petri::TransitionId::const_new::<1>(),
+            capability: symbiote_kernel::CapabilityId::const_new::<1>(),
+        };
+        assert_eq!(inner.job_ownership(j1), symbiote_runtime::WorkerJobOwnership::Unknown);
+        assert_eq!(inner.next_job_deadline(target), None);
+        assert_eq!(inner.current_epoch_millis(), None);
+        assert_eq!(inner.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
         assert_eq!(inner.session_binding(), None);
+        assert_eq!(inner.verify_session_binding(binding), Ok(()));
+        assert_eq!(inner.bind_session(binding), Ok(()));
         assert_eq!(inner.session_initial_context(), None);
+        assert_eq!(inner.verify_session_binding_with_context(binding, &ctx), Ok(()));
+        assert_eq!(inner.bind_session_with_context(binding, &ctx), Ok(()));
+        inner.restore_job_report_cursor(
+            j1,
+            symbiote_runtime::JobReportCursor::Next(
+                symbiote_runtime::JobReportSeq::const_new::<1>(),
+            ),
+        );
+        inner.deliver_steering_guidance(j1, &[]);
     }
 }
 

@@ -254,10 +254,7 @@ pub(super) fn classify_admitted_jobs(
     let mut in_flight_jobs = Vec::new();
     let mut in_flight_cancel_requested = BTreeSet::new();
 
-    for job_id in job_ids {
-        let Some(record) = view.job(job_id) else {
-            continue;
-        };
+    for (job_id, record) in job_ids.into_iter().filter_map(|id| view.job(id).map(|rec| (id, rec))) {
         if !record.phase().is_admitted() {
             continue;
         }
@@ -272,9 +269,8 @@ pub(super) fn classify_admitted_jobs(
                 matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
             });
             if is_synthetic && !record.is_cancel_requested() {
-                if synthetic_in_doubt.is_none() {
-                    synthetic_in_doubt = Some((job_id, evidence_by_job.get(&job_id).copied()));
-                }
+                synthetic_in_doubt =
+                    synthetic_in_doubt.or(Some((job_id, evidence_by_job.get(&job_id).copied())));
             } else {
                 external_in_doubt.push(InDoubtJobSummary {
                     job_id,
@@ -315,10 +311,7 @@ pub(super) fn unrecoverable_in_doubt_at_budget(
         return None;
     }
     let admitted = classify_admitted_jobs(view, compiled);
-    if admitted.synthetic_in_doubt.is_some()
-        || !admitted.in_flight_jobs.is_empty()
-        || admitted.external_in_doubt.is_empty()
-    {
+    if admitted.synthetic_in_doubt.is_some() || !admitted.in_flight_jobs.is_empty() {
         return None;
     }
     Some(InDoubtJobList::from_proven_bounded(admitted.external_in_doubt))

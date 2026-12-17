@@ -89,8 +89,28 @@ mod run_process_control_chaos {
             StagingMode::StandardFaults,
         );
         assert_eq!(staging.poll_report(), None);
+        assert_eq!(staging.poll_sequenced_report(), None);
+        assert_eq!(staging.unacknowledged_report_seq(), None);
         assert_eq!(staging.job_ownership(JobId::const_new::<1>()), WorkerJobOwnership::Unknown);
         assert!(staging.current_epoch_millis().is_some());
+        let binding = symbiote_runtime::SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<1>(),
+            symbiote_runtime::SessionOriginDigest::from_bytes(b"staging-port"),
+        );
+        let ctx = symbiote_context::Context::default();
+        assert_eq!(staging.session_binding(), None);
+        assert_eq!(staging.session_initial_context(), None);
+        assert_eq!(staging.verify_session_binding(binding), Ok(()));
+        assert_eq!(staging.verify_session_binding_with_context(binding, &ctx), Ok(()));
+        assert_eq!(staging.bind_session(binding), Ok(()));
+        assert_eq!(staging.bind_session_with_context(binding, &ctx), Ok(()));
+        staging.restore_job_report_cursor(
+            JobId::const_new::<1>(),
+            symbiote_runtime::JobReportCursor::Next(
+                symbiote_runtime::JobReportSeq::const_new::<1>(),
+            ),
+        );
+        staging.deliver_steering_guidance(JobId::const_new::<1>(), &[]);
 
         let state_ref = Rc::clone(&staging.0);
         let capacity = Capacity::const_new::<2>();

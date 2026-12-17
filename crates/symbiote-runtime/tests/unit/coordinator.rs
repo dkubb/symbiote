@@ -13438,6 +13438,31 @@ pub(in crate::coordinator) mod coordinator {
                 );
                 assert_eq!(coord.view().admission_count(), 1);
 
+                // Recover with a FailingStore at deadline: tick propagates the store error
+                // without dropping CancelObserved state, then succeeds once store recovers.
+                let mut flaky_store = FailingStore::new(false, true, false);
+                flaky_store.inner = coord.store().clone();
+                let mut flaky_worker = ClockedWorker {
+                    now: Some(deadline),
+                    deadline: Some(deadline),
+                    ..ClockedWorker::default()
+                };
+                flaky_worker.owned.insert(j1);
+                let mut flaky_coord = Coordinator::recover(
+                    flaky_store,
+                    InMemoryPatternCatalog::new(),
+                    flaky_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                assert!(matches!(flaky_coord.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(
+                    flaky_coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::CancelObserved)
+                );
+
                 // At bounding_deadline: Coordinator terminates CancelObserved as Failed(TimedOut),
                 // releases admission capacity, and fences the worker.
                 coord.worker_mut().now = Some(deadline);

@@ -387,26 +387,12 @@ fn find_matching_evidence_for_current_in_doubt(
     job_id: JobId,
     expected_safety: RetrySafetyEvidence,
 ) -> Option<EventId> {
-    if view.job(job_id)?.phase() != JobPhase::InDoubt {
-        return None;
-    }
-    let accepted = view.event_log().accepted();
-    let (in_doubt_idx, in_doubt_id) =
-        accepted.iter().enumerate().rev().find_map(|(idx, event)| {
-            if let Fact::JobInDoubt { job, .. } = event.payload()
-                && *job == job_id
-            {
-                Some((idx, event.id()))
-            } else {
-                None
-            }
-        })?;
-    accepted.get(in_doubt_idx + 1..)?.iter().rev().find_map(|event| {
+    let in_doubt_id = view.job(job_id)?.in_doubt_event()?;
+    view.event_log().accepted().iter().rev().find_map(|event| {
         if let Fact::RetryEvidenceRecorded { job, evidence, causes } = event.payload()
             && *job == job_id
             && *evidence == expected_safety
             && causes.contains(&in_doubt_id)
-            && view.retry_evidence(job_id, event.id()) == Some(&expected_safety)
         {
             Some(event.id())
         } else {

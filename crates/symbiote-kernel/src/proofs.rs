@@ -122,7 +122,7 @@ verin::verus! {
         a.spec_producer() == b.spec_producer() && a.spec_seq() == b.spec_seq()
     }
 
-    /// Exec equality check on two [`EventId`] values verified against [`spec_event_ids_match`].
+    /// Exec equality check on two [`EventId`] values verified against `spec_event_ids_match`.
     #[inline]
     #[must_use]
     pub const fn event_ids_match(a: EventId, b: EventId) -> (out: bool)

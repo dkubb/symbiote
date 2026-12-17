@@ -45,6 +45,35 @@ mod run_concurrent_cli_adapter_chaos {
     }
 
     #[test]
+    fn shared_port_wrapper_forwards_explicit_worker_port_methods() {
+        use symbiote_adapter_cli::{CliProviderConfig, CliWorkerPort, FakeProcessRunner};
+        use symbiote_runtime::{SessionBinding, SessionOriginDigest, WorkerPort};
+
+        let b_a = SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<41>(),
+            SessionOriginDigest::from_bytes(b"shared-port-explicit"),
+        );
+        let ctx = symbiote_context::Context::default();
+        let inner =
+            CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
+        let mut port = super::super::SharedPort::new(inner);
+        assert_eq!(port.poll_sequenced_report(), None);
+        assert_eq!(port.unacknowledged_report_seq(), None);
+        assert_eq!(port.session_initial_context(), None);
+        assert_eq!(port.verify_session_binding(b_a), Ok(()));
+        assert_eq!(port.verify_session_binding_with_context(b_a, &ctx), Ok(()));
+        assert_eq!(port.bind_session_with_context(b_a, &ctx), Ok(()));
+        assert_eq!(port.verify_session_binding(b_a), Ok(()));
+        port.restore_job_report_cursor(
+            symbiote_kernel::JobId::const_new::<1>(),
+            symbiote_runtime::JobReportCursor::Next(
+                symbiote_runtime::JobReportSeq::const_new::<1>(),
+            ),
+        );
+        port.deliver_steering_guidance(symbiote_kernel::JobId::const_new::<1>(), &[]);
+    }
+
+    #[test]
     fn shared_port_wrapper_forwards_session_binding() {
         use symbiote_adapter_cli::{CliProviderConfig, CliWorkerPort, FakeProcessRunner};
         use symbiote_runtime::{SessionBinding, SessionOriginDigest, WorkerPort};

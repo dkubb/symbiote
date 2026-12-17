@@ -4353,4 +4353,84 @@ mod concurrent_gemini_worker_port {
             });
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn llm_workers_verify_session_binding_steering_and_requested_cancel_precedence() {
+        use super::concurrent_open_responses_worker_port::ScriptedHttpSpawner;
+        use symbiote_runtime::{JobReportCursor, JobReportSeq};
+
+        let binding = symbiote_runtime::SessionBinding::new(
+            symbiote_kernel::SessionId::const_new::<1>(),
+            symbiote_runtime::SessionOriginDigest::from_bytes(b"llm-bind"),
+        );
+        let j1 = JobId::const_new::<1>();
+        let j5 = JobId::const_new::<5>();
+        let checked = sample_config(false).map(|cfg| {
+            let mut ordered_sync =
+                OpenResponsesWorkerPort::new(cfg.clone(), FakeHttpTransport::new(), Vec::new())
+                    .into_ordered();
+            assert_eq!(ordered_sync.inner().verify_session_binding(binding), Ok(()));
+            ordered_sync.deliver_steering_guidance(j1, &[]);
+            with_cancel_event(|ev| {
+                assert_eq!(
+                    ordered_sync.dispatch(make_job(j5, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                ordered_sync.send_cancel(j5, CancelSignal::Requested(ev));
+                ordered_sync.send_cancel(j5, CancelSignal::FenceRetired);
+                assert_eq!(ordered_sync.poll_report(), Some(WorkerReport::Started { job: j5 }));
+                assert_eq!(
+                    ordered_sync.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: j5, cancel_event: ev })
+                );
+                assert_eq!(
+                    ordered_sync.poll_report(),
+                    Some(WorkerReport::Failed { job: j5, reason: FailureKind::Cancelled })
+                );
+            });
+
+            let mut ordered_conc = ConcurrentOpenResponsesWorkerPort::new(
+                cfg,
+                ScriptedHttpSpawner::default(),
+                Vec::new(),
+            )
+            .into_ordered();
+            assert_eq!(ordered_conc.inner().verify_session_binding(binding), Ok(()));
+            ordered_conc.deliver_steering_guidance(j1, &[]);
+        });
+        assert_eq!(checked, Some(()));
+
+        if let (Ok(ep), Ok(model)) = (
+            EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta"),
+            ModelName::from_str("gemini-2.5-flash"),
+        ) {
+            let gcfg = crate::GeminiConfig::new(ep, model);
+            let mut g_sync =
+                crate::GeminiWorkerPort::new(gcfg.clone(), FakeHttpTransport::new(), Vec::new())
+                    .into_ordered();
+            assert_eq!(g_sync.inner().verify_session_binding(binding), Ok(()));
+            g_sync.restore_job_report_cursor(
+                j1,
+                JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+            );
+            g_sync.deliver_steering_guidance(j1, &[]);
+            assert_eq!(g_sync.inner_mut().poll_sequenced_report(), None);
+            assert_eq!(g_sync.inner().unacknowledged_report_seq(), None);
+
+            let mut g_conc = crate::ConcurrentGeminiWorkerPort::new(
+                gcfg,
+                ScriptedHttpSpawner::default(),
+                Vec::new(),
+            )
+            .into_ordered();
+            assert_eq!(g_conc.inner().verify_session_binding(binding), Ok(()));
+            g_conc.restore_job_report_cursor(
+                j1,
+                JobReportCursor::Next(JobReportSeq::const_new::<2>()),
+            );
+            g_conc.deliver_steering_guidance(j1, &[]);
+            assert_eq!(g_conc.inner_mut().poll_sequenced_report(), None);
+            assert_eq!(g_conc.inner().unacknowledged_report_seq(), None);
+        }
+    }
 }
