@@ -79,3 +79,21 @@ mod run_file_store_chaos {
         }
     }
 }
+
+mod run_durable_artifact_and_hostile_fs_track {
+    use proptest::prelude::*;
+
+    use super::super::run_durable_artifact_and_hostile_fs_track;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn reproduces_identical_report_for_any_seed(seed in any::<u64>()) {
+            let a = run_durable_artifact_and_hostile_fs_track(seed);
+            let b = run_durable_artifact_and_hostile_fs_track(seed);
+            prop_assert_eq!(&a, &b);
+            prop_assert!(a.is_ok());
+        }
+    }
+}

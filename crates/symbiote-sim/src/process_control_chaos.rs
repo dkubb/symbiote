@@ -17,32 +17,37 @@ use std::sync::Arc;
 
 use serde_json::json;
 use symbiote_adapter_cli::{
-    CgroupLeafName, CgroupProcsState, CgroupV2Leaf, CgroupV2Root, CliProviderConfig,
-    CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ConcurrentCliWorkerPort,
-    ConfirmedTermination, ContainmentTier, GroupKillOutcome, GroupProbeStatus, LeaderPollStatus,
-    ProcessError, ProcessExit, ProcessFailure, ProcessRunner, ProcessSpawner, ProcessStopStatus,
-    ProgramName, SessionEscapeStatus, SpawnedProcess, StdProcessRunner, TerminationProofBasis,
+    CapabilityTaskRouter, CgroupLeafName, CgroupProcsState, CgroupV2Leaf, CgroupV2Root,
+    CliProviderConfig, CliTaskRoute, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin,
+    ConcurrentCliWorkerPort, ConfirmedTermination, ContainmentTier, GroupKillOutcome,
+    GroupProbeStatus, LeaderPollStatus, ProcessError, ProcessExit, ProcessFailure, ProcessRunner,
+    ProcessSpawner, ProcessStopStatus, ProgramName, PromptText, SessionEscapeStatus,
+    SpawnedProcess, StdProcessRunner, SyntheticOutcome, TaskRoute, TaskRouteKey,
+    TerminationProofBasis, WorkingDir,
 };
 use symbiote_atlas::InMemoryPatternCatalog;
 use symbiote_context::{Context, ContextStore};
-use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
+use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, TickKind, TickOutcome, WorkerError,
-    WorkerJobOwnership, WorkerPort, WorkerReport,
+    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickKind, TickOutcome,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::verify_replay_confluence_with_contexts;
+use crate::oracle::{
+    OracleError, check_no_secret_echo, check_no_stranded_jobs, check_worker_clean_on_completion,
+    check_working_dir_contract, verify_replay_confluence_with_contexts,
+};
 use crate::ports::{
     SimCgroupV2Fs, SimChildScript, SimClock, SimOutputPlan, SimProcessControlPort, SimStdinPlan,
 };
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, all_true, load_snapshot_for_sim, retry_coord_write_with_contexts,
-    start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, all_true, ensure_oracle, load_snapshot_for_sim,
+    retry_coord_write_with_contexts, start_session_with_retries, step_tick_with_store_parity,
 };
 
 /// Capability identifier for the process-control chaos fork `Transition`.
@@ -958,6 +963,292 @@ pub fn run_setsid_containment_chaos(
         &mut store_faults_recovered,
     )?;
     finalize_setsid_containment_run(SimSeed(seed), tier, ticks, &coord, &exit_tokens, &state_ref)
+}
+
+const CAP_DEADLINE_FORK: CapabilityId = CapabilityId::const_new::<621>();
+const CAP_DEADLINE_MAIN: CapabilityId = CapabilityId::const_new::<622>();
+const CAP_DEADLINE_HANG: CapabilityId = CapabilityId::const_new::<623>();
+
+/// Verification summary returned by [`run_clock_deadline_and_stop_contract_track`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockDeadlineContractReport {
+    /// Seed controlling retry count and stop-confirmation timing.
+    pub seed: SimSeed,
+    /// Total `Coordinator::tick` calls executed.
+    pub ticks: usize,
+    /// Verified that the hanging job did not time out 1ms before its deadline.
+    pub no_early_timeout_verified: bool,
+    /// Verified that worker ownership stayed `Owned` while stop confirmation remained pending.
+    pub ownership_held_until_stop_verified: bool,
+    /// Verified that the hanging job terminated strictly as `FailureKind::TimedOut`.
+    pub timed_out_count: usize,
+    /// Verified that routed `CommandSpec::working_dir` satisfied `check_working_dir_contract`.
+    pub working_dir_contracts_verified: usize,
+}
+
+fn build_clock_deadline_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+    let p_entry = PlaceId::const_new::<1>();
+    let p_main_in = PlaceId::const_new::<2>();
+    let p_hang_in = PlaceId::const_new::<3>();
+    let p_exit = PlaceId::const_new::<4>();
+    let p_hang_term = PlaceId::const_new::<5>();
+    build_workflow_net(
+        vec![p_entry, p_main_in, p_hang_in, p_exit, p_hang_term],
+        vec![
+            Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p_entry, None)],
+                vec![p_main_in, p_hang_in],
+                CAP_DEADLINE_FORK,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p_main_in, None)],
+                vec![p_exit],
+                CAP_DEADLINE_MAIN,
+            )
+            .ok(),
+            Transition::try_atomic(
+                TransitionId::const_new::<3>(),
+                vec![InputPort::dependency(p_hang_in, None)],
+                vec![p_hang_term],
+                CAP_DEADLINE_HANG,
+            )
+            .ok(),
+        ],
+        p_entry,
+        p_exit,
+        vec![p_hang_term],
+    )
+}
+
+fn build_clock_deadline_router(routed_wd: &WorkingDir) -> Result<CapabilityTaskRouter, SimError> {
+    let mut router = CapabilityTaskRouter::new();
+    drop(router.insert(
+        TaskRouteKey::root(TransitionId::const_new::<1>(), CAP_DEADLINE_FORK),
+        TaskRoute::Synthetic(SyntheticOutcome::new(
+            GuardTag::const_new::<1>(),
+            Context::singleton("fork".to_owned()),
+        )),
+    ));
+    let instr = PromptText::try_new("Execute main branch inside routed working dir.".to_owned())
+        .ok()
+        .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "deadline_instr" }))?;
+    drop(router.insert(
+        TaskRouteKey::root(TransitionId::const_new::<2>(), CAP_DEADLINE_MAIN),
+        TaskRoute::Cli(CliTaskRoute::new(Some(instr), Some(routed_wd.clone()))),
+    ));
+    Ok(router)
+}
+
+type DeadlineCoordinator = Coordinator<
+    String,
+    InMemoryEventLogStore,
+    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    ConcurrentCliWorkerPort<StdProcessRunner<Arc<SimClock>, SimProcessControlPort>, Arc<SimClock>>,
+    DeterministicEnv,
+    CausalFifoRanker,
+>;
+
+struct DeadlineRunObs {
+    seed: u64,
+    ticks: usize,
+    hang_job: Option<JobId>,
+    pre_deadline_checked: bool,
+    ownership_held_during_stop: bool,
+    timed_out_count: usize,
+}
+
+fn finalize_clock_deadline_run(
+    coord: &DeadlineCoordinator,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    routed_wd: &WorkingDir,
+    secret_sentinel: &str,
+    obs: &DeadlineRunObs,
+) -> Result<ClockDeadlineContractReport, SimError> {
+    check_no_stranded_jobs(coord.view()).map_err(SimError::Oracle)?;
+    check_worker_clean_on_completion(coord.worker(), coord.view()).map_err(SimError::Oracle)?;
+    let specs = coord.worker().spawner().control().recorded_specs();
+    ensure_oracle(!specs.is_empty(), "deadline_specs_empty")?;
+    let observed_wd = specs[0].working_dir.as_ref().map(WorkingDir::as_str);
+    check_working_dir_contract(observed_wd, Some(routed_wd.as_str())).map_err(SimError::Oracle)?;
+    let items = exit_tokens
+        .first()
+        .and_then(|t| coord.contexts().get(*t.data()))
+        .map_or_default(|c| c.items().to_vec());
+    let joined = items.join(" ");
+    check_no_secret_echo(&[joined.as_str()], &[secret_sentinel]).map_err(SimError::Oracle)?;
+    if let Some(hj) = obs.hang_job
+        && let Some(diag) = coord.worker().failure_diagnostic(hj)
+    {
+        check_no_secret_echo(&[diag.summary()], &[secret_sentinel]).map_err(SimError::Oracle)?;
+    }
+    ensure_oracle(
+        all_true(&[
+            obs.pre_deadline_checked,
+            obs.ownership_held_during_stop,
+            obs.timed_out_count == 1,
+            items == vec!["goal".to_owned(), "fork".to_owned(), "main-ok".to_owned()],
+        ]),
+        "clock_deadline_contract_summary",
+    )?;
+    Ok(ClockDeadlineContractReport {
+        seed: SimSeed(obs.seed),
+        ticks: obs.ticks,
+        no_early_timeout_verified: obs.pre_deadline_checked,
+        ownership_held_until_stop_verified: obs.ownership_held_during_stop,
+        timed_out_count: obs.timed_out_count,
+        working_dir_contracts_verified: 1,
+    })
+}
+
+fn build_clock_deadline_coordinator(
+    seed: u64,
+    routed_wd: &WorkingDir,
+) -> Result<(DeadlineCoordinator, Arc<SimClock>), SimError> {
+    let mut rng = SimRng::from_u64(seed ^ 0x434c_4b5f_4445_4144);
+    let wf =
+        build_clock_deadline_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    let router = build_clock_deadline_router(routed_wd)?;
+    let clock = Arc::new(SimClock::new());
+    let mut control = SimProcessControlPort::new();
+    let main_json = json!({ "outcome": 1, "context_delta": ["main-ok"] }).to_string();
+    let main_script =
+        SimChildScript::completed(ProcessExit::SUCCESS, main_json.into_bytes(), vec![]);
+    let kill_retries = 1 + rng.next_usize_below(2);
+    let mut hang_script = SimChildScript::running();
+    hang_script.group_kill_outcomes =
+        (0..kill_retries).map(|_| Err("transient kill retry".to_owned())).collect();
+    hang_script.group_kill_outcomes.push_back(Ok(GroupKillOutcome::Signaled));
+    hang_script.group_probe_outcomes = VecDeque::from([Ok(GroupProbeStatus::NoLiveMembers)]);
+    hang_script.try_wait_outcomes =
+        VecDeque::from([Ok(None), Ok(None), Ok(None), Ok(Some(ProcessExit::Signaled))]);
+    control.push_child(main_script);
+    control.push_child(hang_script);
+
+    let timeout = CliTimeoutSecs::const_new::<2>();
+    let runner =
+        StdProcessRunner::with_clock_control_and_timeout(Arc::clone(&clock), control, timeout);
+    let worker = ConcurrentCliWorkerPort::with_clock(
+        CliProviderConfig::codex().with_timeout_secs(timeout),
+        runner,
+        Arc::clone(&clock),
+        Vec::new(),
+    )
+    .with_task_router(router);
+
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    drop(
+        coord
+            .start_session(
+                SessionId::const_new::<621>(),
+                wf,
+                Context::singleton("goal".to_owned()),
+                GuardTag::const_new::<1>(),
+            )
+            .map_err(SimError::Runtime)?,
+    );
+    Ok((coord, clock))
+}
+
+/// Exercise `SimClock` deadline enforcement, stop-confirmation ownership
+/// retention, `WorkingDir` routing contract, and secret-echo scanning against
+/// real [`ConcurrentCliWorkerPort`] + [`StdProcessRunner`] + [`SimProcessControlPort`].
+///
+/// # Errors
+///
+/// Returns [`SimError`] if premature timeout, post-timeout success, premature
+/// ownership release, working-dir mismatch, or secret-echo violation occurs.
+pub fn run_clock_deadline_and_stop_contract_track(
+    seed: u64,
+) -> Result<ClockDeadlineContractReport, SimError> {
+    let secret_sentinel = format!("sk-symbiote-secret-{seed:016x}");
+    let routed_wd = WorkingDir::try_new("worktrees/deadline-main".to_owned())
+        .ok()
+        .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "deadline_wd" }))?;
+    let (mut coord, clock) = build_clock_deadline_coordinator(seed, &routed_wd)?;
+    let mut obs = DeadlineRunObs {
+        seed,
+        ticks: 0,
+        hang_job: None,
+        pre_deadline_checked: false,
+        ownership_held_during_stop: false,
+        timed_out_count: 0,
+    };
+    let mut clock_phase = 0u8;
+
+    while obs.ticks < 256 {
+        let outcome = coord.tick().map_err(SimError::Runtime)?;
+        obs.ticks += 1;
+        match outcome {
+            TickOutcome::Completed(exit_tokens) => {
+                return finalize_clock_deadline_run(
+                    &coord,
+                    &exit_tokens,
+                    &routed_wd,
+                    &secret_sentinel,
+                    &obs,
+                );
+            }
+            TickOutcome::Progressed(accepted) => {
+                if let Fact::JobSubmitted { job, .. } = accepted.payload()
+                    && coord
+                        .view()
+                        .job(*job)
+                        .is_some_and(|r| r.transition == TransitionId::const_new::<3>())
+                {
+                    obs.hang_job = Some(*job);
+                } else if let Fact::JobFailed { job, reason, .. } = accepted.payload()
+                    && Some(*job) == obs.hang_job
+                {
+                    ensure_oracle(*reason == FailureKind::TimedOut, "hang_must_time_out")?;
+                    obs.timed_out_count += 1;
+                } else if let Fact::JobSucceeded { job, .. } = accepted.payload()
+                    && Some(*job) == obs.hang_job
+                {
+                    return Err(SimError::Oracle(OracleError::StateMismatch {
+                        field: "hang_succeeded_after_timeout",
+                    }));
+                }
+            }
+            TickOutcome::Blocked { .. } => {
+                if let Some(hj) = obs.hang_job {
+                    if clock_phase == 0 {
+                        let _ = clock.advance(Duration::from_millis(1999));
+                        clock_phase = 1;
+                    } else if clock_phase == 1 {
+                        ensure_oracle(
+                            coord.worker().job_ownership(hj) == WorkerJobOwnership::Owned
+                                && obs.timed_out_count == 0,
+                            "no_early_timeout",
+                        )?;
+                        obs.pre_deadline_checked = true;
+                        let _ = clock.advance(Duration::from_millis(2));
+                        clock_phase = 2;
+                    } else {
+                        if coord.worker().job_ownership(hj) == WorkerJobOwnership::Owned {
+                            obs.ownership_held_during_stop = true;
+                        }
+                        let _ = clock.advance(Duration::from_millis(50));
+                    }
+                }
+            }
+            TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::Stuck(_) | TickOutcome::Idle => {
+                return Err(SimError::SessionDidNotComplete(outcome.kind()));
+            }
+        }
+    }
+
+    Err(SimError::TickBudgetExceeded { limit: 256 })
 }
 
 #[cfg(test)]

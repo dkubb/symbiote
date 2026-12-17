@@ -1513,3 +1513,37 @@ fn sim_26_plan_grammar_exact_dag_context_and_atlas_routing_tracks_pass() {
         assert!(atlas.is_ok(), "atlas routing seed {seed} failed: {atlas:?}");
     }
 }
+
+/// Bound to `spec/features/sim.feature` (`@SIM-27`).
+#[cfg(feature = "file-store")]
+#[test]
+fn sim_27_durable_artifact_parity_torn_tail_and_hostile_fs_tracks_pass() {
+    use symbiote_sim::run_durable_artifact_and_hostile_fs_track;
+
+    for seed in 1u64..=3 {
+        let report = run_durable_artifact_and_hostile_fs_track(seed);
+        assert!(report.is_ok(), "durable artifact hostile-fs seed {seed} failed: {report:?}");
+    }
+}
+
+/// Bound to `spec/features/sim.feature` (`@SIM-28`).
+#[test]
+fn sim_28_clock_deadline_ordered_reports_provider_json_and_misuse_tracks_pass() {
+    use symbiote_sim::{
+        run_coordinator_misuse_and_runtime_faults_track, run_ordered_reports_and_cancel_token_track,
+    };
+
+    for seed in 1u64..=8 {
+        let ordered = run_ordered_reports_and_cancel_token_track(seed);
+        assert!(ordered.is_ok(), "ordered cancel-token seed {seed} failed: {ordered:?}");
+        let misuse = run_coordinator_misuse_and_runtime_faults_track(seed);
+        assert!(misuse.is_ok(), "coordinator misuse seed {seed} failed: {misuse:?}");
+        #[cfg(feature = "adapters")]
+        {
+            let clock = symbiote_sim::run_clock_deadline_and_stop_contract_track(seed);
+            assert!(clock.is_ok(), "clock deadline seed {seed} failed: {clock:?}");
+            let provider = symbiote_sim::run_provider_json_edge_track(seed);
+            assert!(provider.is_ok(), "provider json seed {seed} failed: {provider:?}");
+        }
+    }
+}

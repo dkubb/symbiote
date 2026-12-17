@@ -187,3 +187,21 @@ mod run_setsid_containment_chaos {
         )));
     }
 }
+
+mod run_clock_deadline_and_stop_contract_track {
+    use super::super::run_clock_deadline_and_stop_contract_track;
+
+    #[test]
+    fn enforces_sim_clock_deadline_stop_ownership_working_dir_and_secret_echo() {
+        for seed in 1u64..=6 {
+            let rep = run_clock_deadline_and_stop_contract_track(seed);
+            assert!(rep.is_ok(), "clock deadline seed {seed} failed: {rep:?}");
+            if let Ok(r) = rep {
+                assert!(r.no_early_timeout_verified);
+                assert!(r.ownership_held_until_stop_verified);
+                assert_eq!(r.timed_out_count, 1);
+                assert_eq!(r.working_dir_contracts_verified, 1);
+            }
+        }
+    }
+}

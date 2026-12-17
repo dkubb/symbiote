@@ -29,6 +29,7 @@ mod ports;
 #[cfg(feature = "adapters")]
 mod process_control_chaos;
 mod rng;
+mod runtime_edge_tracks;
 mod scenario;
 mod scheduler_stress;
 mod store;
@@ -85,7 +86,10 @@ pub use crate::fault::{FaultProfile, Percent, PercentError};
 #[cfg(any(test, feature = "proptest"))]
 pub use crate::fault::{arb_fault_profile_bimodal, arb_percent_bimodal};
 #[cfg(feature = "file-store")]
-pub use crate::file_store_chaos::{FileStoreChaosReport, run_file_store_chaos};
+pub use crate::file_store_chaos::{
+    DurableArtifactHostileFsReport, FileStoreChaosReport,
+    run_durable_artifact_and_hostile_fs_track, run_file_store_chaos,
+};
 pub use crate::generator::{
     GEN_CAPACITIES, GEN_DIRECT_EXIT_PATTERN, GEN_TERMINAL_SPLICE_PATTERN, GeneratedChaosReport,
     GeneratedWorld, compose_serial, generate_world, generate_world_with_seeds,
@@ -138,11 +142,18 @@ pub use crate::ports::{
 #[cfg(feature = "adapters")]
 pub use crate::process_control_chaos::{
     CAP_PCTRL_FORK, CAP_PCTRL_JOIN, CAP_PCTRL_MAIN_A, CAP_PCTRL_MAIN_B, CAP_PCTRL_SIDE_INIT,
-    CAP_PCTRL_SIDE_KILL, CAP_PCTRL_SIDE_PROBE, CAP_PCTRL_SIDE_TIMEOUT,
+    CAP_PCTRL_SIDE_KILL, CAP_PCTRL_SIDE_PROBE, CAP_PCTRL_SIDE_TIMEOUT, ClockDeadlineContractReport,
     EXPECTED_PROCESS_CONTROL_CONTEXT, ProcessControlChaosReport, SetsidContainmentReport,
-    build_process_control_workflow, run_process_control_chaos, run_setsid_containment_chaos,
+    build_process_control_workflow, run_clock_deadline_and_stop_contract_track,
+    run_process_control_chaos, run_setsid_containment_chaos,
 };
 pub use crate::rng::{SeedDimension, SimRng, SimSeed, SimulationSeedTriple};
+pub use crate::runtime_edge_tracks::{
+    CoordinatorMisuseReport, OrderedReportsCancelTokenReport,
+    run_coordinator_misuse_and_runtime_faults_track, run_ordered_reports_and_cancel_token_track,
+};
+#[cfg(feature = "adapters")]
+pub use crate::runtime_edge_tracks::{ProviderJsonEdgeReport, run_provider_json_edge_track};
 pub use crate::scenario::{
     CAP_AUDIT, CAP_CODE, CAP_DRAFT, CAP_INLINE_CHECK, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,
     CAP_SHIP, CAP_TELEMETRY, CAP_TESTS, CAP_VERIFY, DemoScenario, EXPECTED_DEMO_CONTEXT,

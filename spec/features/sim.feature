@@ -256,3 +256,19 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then every grammar-rendered plan YAML round-trips identically while hostile YAML fails closed with deterministic diagnostics
       And every compiled TaskGraph topology preserves permutation invariance, filter parity, and exact independent lineage Context equality under clean and chaos runs
       And Atlas combinators, multi-version catalogs, RoutingPolicy resolution, WorkflowCostSummary identities, and built-in SDLC patterns satisfy every algebraic law
+
+    @SIM-27 @DST
+    Scenario: Durable file-store multi-crash recovery, torn trailing log lines, and artifact-store parity fail closed
+      Given a durable on-disk SessionPersistence directory with an EventLog, ContextStore log, and content-addressed artifact store
+      When multi-crash disk reopen sessions, torn trailing JSONL probes, artifact parity writes, and hostile filesystem damage probes execute across bounded seed windows
+      Then every multi-crash session recovers cleanly with replay confluence and zero stranded jobs
+      And torn trailing JSONL lines are detected and healed with exact log parity while tampered artifact digests, directory blockers, oversized blobs, and unsupported future format versions fail closed
+      And every valid artifact payload reads identically across the writable file store, memory reference store, and read-only reopened store
+
+    @SIM-28 @DST
+    Scenario: Simulated-clock deadlines, ordered per-job reports, cancel tokens, provider JSON edge cases, and Coordinator misuse boundaries hold
+      Given simulated-clock worker deadlines, an ordered per-job report decorator with cancel-token enforcement, provider wire parsers, and Coordinator recovery misuse probes
+      When the clock-deadline, ordered-report cancel-token, provider JSON edge, and Coordinator misuse tracks execute across bounded seed windows
+      Then deadlines never time out early, never succeed after timeout, hold worker ownership until stop confirmation, honor routed working directories, and avoid echoing secrets
+      And out-of-order reports buffer up to capacity and deliver in strict ascending order while wrong cancel tokens and Coordinator misuse calls fail without mutating accepted state
+      And valid provider JSON envelopes parse identically while hostile JSON payloads reject deterministically without leaking secrets

@@ -153,3 +153,21 @@ mod run_file_store_chaos {
         }
     }
 }
+
+mod run_durable_artifact_and_hostile_fs_track {
+    use super::super::run_durable_artifact_and_hostile_fs_track;
+
+    #[test]
+    fn verifies_multi_crash_torn_tail_artifact_parity_and_hostile_fs_probes() {
+        for seed in 1u64..=2 {
+            let rep = run_durable_artifact_and_hostile_fs_track(seed);
+            assert!(rep.is_ok(), "durable artifact seed {seed} failed: {rep:?}");
+            if let Ok(r) = rep {
+                assert_eq!(r.artifact_payloads_verified, 8);
+                assert_eq!(r.torn_tail_probes_rejected, 2);
+                assert_eq!(r.hostile_artifact_probes_rejected, 5);
+                assert_eq!(r.confluence_trials_passed, 4);
+            }
+        }
+    }
+}

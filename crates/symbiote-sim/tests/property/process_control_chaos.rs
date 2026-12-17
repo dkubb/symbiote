@@ -87,3 +87,21 @@ mod run_setsid_containment_chaos {
         }
     }
 }
+
+mod run_clock_deadline_and_stop_contract_track {
+    use proptest::prelude::*;
+
+    use super::super::run_clock_deadline_and_stop_contract_track;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn deterministic_and_valid_for_any_seed(seed in any::<u64>()) {
+            let a = run_clock_deadline_and_stop_contract_track(seed);
+            let b = run_clock_deadline_and_stop_contract_track(seed);
+            prop_assert_eq!(&a, &b);
+            prop_assert!(a.is_ok());
+        }
+    }
+}
