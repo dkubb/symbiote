@@ -332,7 +332,7 @@ pub(super) fn conjoin_attrs_cfg_strict(
     combined.is_definitely_satisfiable().then_some(combined)
 }
 
-fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+pub(super) fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
     conjoin_attrs_cfg(&CfgExpr::True, attrs).is_none()
 }
 

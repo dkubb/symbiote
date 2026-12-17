@@ -201,35 +201,47 @@ or Verus gates over time. Every ratified entry carries structured provenance
     - `Revisit when:` deterministic simulation runs inside a deterministic OS
       hypervisor that removes the need for injectable port traits.
 - **Composition-root isolation for concrete ports:** Maintain a canonical closed
-    manifest of all 16 injectable port traits (`CgroupV2Fs`,
+    manifest of all 17 injectable port traits (`CgroupV2Fs`,
     `ManagedChildPort`, `ProcessControlPort`, `ProcessRunner`,
     `ProcessSpawner`, `SpawnedProcess`, `HttpTransport`,
     `HttpTransportSpawner`, `SpawnedHttpRequest`, `ArtifactStore`,
     `ClockPort`, `ContextStoreSink`, `EventLogStore`, `RuntimeEnv`,
-    `WorkerPort`, `Ranker`, and any future ports) with simulator
+    `TempIdPort`, `WorkerPort`, `Ranker`, and any future ports) with simulator
     implementations in `crates/symbiote-sim`. Confine direct
-    construction of concrete real-world implementations (`SystemClock`, OS
-    process runners and spawners, HTTP transports, and file-backed stores) to an
-    explicit allowlist of composition roots. Non-root library and application
-    code must accept injected port traits, enforced mechanically by
-    `cargo xtask verify`. Intra-crate internal ports (`OsCgroupV2Fs` confined to
-    `pub(crate)` with a private unit field and private constructor in
-    `crates/symbiote-adapter-cli/src/cgroup.rs`, plus the five spawned-handle
-    concrete ports with private fields and zero public constructors) are
-    enforced directly by `rustc`; cross-crate concrete ports constructed by
-    `apps/symbiote` and `crates/symbiote-sim` cannot be isolated solely via
-    module visibility or sealed tokens because Rust lacks cross-crate friend
-    visibility and Cargo unifies feature flags across workspace members, so
-    `syn`-based scanning in `xtask/src/verify_checks/composition_root/` remains
-    required.
+    construction of concrete real-world implementations (`SystemClock`,
+    `OsTempIdPort`, OS process runners and spawners, HTTP transports, and
+    file-backed stores) to an explicit allowlist of composition roots. Non-root
+    library and application code must accept injected port traits, enforced
+    mechanically by `cargo xtask verify`. Intra-crate internal ports
+    (`OsCgroupV2Fs` confined to `pub(crate)` with a private unit field and
+    private constructor in `crates/symbiote-adapter-cli/src/cgroup.rs`, plus
+    the five spawned-handle concrete ports with private fields and zero public
+    constructors) are enforced directly by `rustc`; cross-crate concrete ports
+    constructed by `apps/symbiote` and `crates/symbiote-sim` cannot be isolated
+    solely via module visibility or sealed tokens because Rust lacks
+    cross-crate friend visibility and Cargo unifies feature flags across
+    workspace members, so `syn`-based scanning in
+    `xtask/src/verify_checks/composition_root/` remains required.
     - `origin_task`: `T-VERIFY-PORT-PARITY` (ratified in `0e6ece44`; visibility
       and sealed-token trial settled in
-      `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`).
+      `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`; `TempIdPort` and
+      `OsTempIdPort` added in `T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT`).
     - `enforcement_owner`: `type` (intra-crate visibility on `OsCgroupV2Fs` and
       private handle constructors) and `xtask verify` (`check_port_parity`,
       `check_composition_root_isolation`) (`active`).
     - `Revisit when:` Rust adds cross-crate visibility scoping (friend crates)
       or composition roots absorb all concrete real-world port implementations.
+- **No direct OS clock or sleep calls in library crates:** Production code under
+    `crates/*/src/**` outside `crates/symbiote-runtime/src/clock.rs` must never
+    call or reference `std::time::Instant::now`, `std::time::SystemTime::now`,
+    or `std::thread::sleep` directly; inject `ClockPort` instead so adapters
+    and simulation harnesses remain deterministic without `#[cfg(test)]`
+    clock workarounds.
+    - `origin_task`: `T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT`.
+    - `enforcement_owner`: `xtask verify` (`check_no_direct_os_clock_or_sleep`)
+      (`active`).
+    - `Revisit when:` a workspace-wide Clippy disallowed-methods rule replaces
+      the `syn` AST check across `crates/`.
 
 ## 3. Code Quality and Tooling
 

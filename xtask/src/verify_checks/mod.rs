@@ -8,6 +8,7 @@ mod gherkin;
 mod glossary;
 mod import_resolver;
 mod json_schema;
+mod os_clock;
 mod plan_provenance;
 mod port_parity;
 mod provenance;
@@ -58,6 +59,9 @@ use import_resolver::{ImportTarget, push_unique_resolved_bounded, push_unique_ta
 pub(crate) use json_schema::check_generic_json_schema_id;
 #[cfg(test)]
 use json_schema::find_generic_json_schema_impl_missing_schema_id;
+pub(crate) use os_clock::check_no_direct_os_clock_or_sleep;
+#[cfg(test)]
+use os_clock::find_direct_os_clock_or_sleep;
 pub(crate) use plan_provenance::check_plan_yaml_provenance;
 pub(crate) use port_parity::check_port_parity;
 #[cfg(test)]
@@ -258,6 +262,12 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         enforcement_owner: "xtask verify (xtask/src/verify_checks/doc_refs.rs::check_doc_repo_path_references) (active)",
         revisit_when: "documentation path citations are generated mechanically or validated by a workspace-wide link and symbol checker",
     },
+    VerifyCheckDescriptor {
+        name: "check_no_direct_os_clock_or_sleep",
+        origin_task: "T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/os_clock.rs::check_no_direct_os_clock_or_sleep) (active)",
+        revisit_when: "a workspace-wide Clippy disallowed-methods rule replaces the AST scan for Instant::now, SystemTime::now, and thread::sleep across crates/",
+    },
 ];
 
 /// Structured provenance manifest covering every allowlist and exemption
@@ -332,6 +342,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_plan_yaml_provenance(repo_root)?;
     check_constraint_provenance(repo_root)?;
     check_doc_repo_path_references(repo_root)?;
+    check_no_direct_os_clock_or_sleep(repo_root)?;
     Ok(())
 }
 

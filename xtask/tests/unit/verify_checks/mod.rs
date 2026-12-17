@@ -12,6 +12,7 @@ mod gherkin;
 mod glossary;
 mod import_resolver;
 mod json_schema;
+mod os_clock;
 mod plan_provenance;
 mod port_parity;
 mod provenance;
