@@ -2,7 +2,7 @@ use core::fmt::Write as _;
 
 use proptest::prelude::*;
 
-use super::{sha256, sha256_hex};
+use super::{constant_time_eq_bytes, sha256, sha256_hex};
 
 mod sha256 {
     use super::*;
@@ -44,5 +44,16 @@ mod sha256_hex {
             prop_assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
             prop_assert_eq!(hex, sha256_hex(&bytes));
         }
+    }
+}
+
+proptest! {
+    #[test]
+    fn constant_time_eq_matches_slice_equality(
+        lhs in prop::collection::vec(any::<u8>(), 0..=64),
+        rhs in prop::collection::vec(any::<u8>(), 0..=64),
+    ) {
+        prop_assert_eq!(constant_time_eq_bytes(&lhs, &rhs), lhs == rhs);
+        prop_assert!(constant_time_eq_bytes(&lhs, &lhs));
     }
 }

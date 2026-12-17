@@ -33,7 +33,6 @@ mod artifact_digest {
         assert_eq!(ArtifactDigest::from_str(valid).ok(), parsed.clone().ok());
         assert_eq!(ArtifactDigest::try_from(valid).ok(), parsed.clone().ok());
         assert_eq!(parsed.map(ArtifactDigest::into_inner), Ok(valid.to_owned()));
-        let _schema = ArtifactDigest::schema();
 
         assert!(ArtifactDigest::try_new("0".repeat(31)).is_err());
         assert!(ArtifactDigest::try_new("0".repeat(33)).is_err());

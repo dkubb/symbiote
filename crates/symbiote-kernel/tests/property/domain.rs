@@ -407,10 +407,34 @@ mod fnv1a_128_hex {
     }
 }
 
+mod digest_algorithm {
+    use proptest::prelude::*;
+
+    use super::super::DigestAlgorithm;
+
+    proptest! {
+        #[test]
+        fn index_and_wire_metadata_match_closed_set(idx in 0usize..=4) {
+            let parsed = DigestAlgorithm::verus_from_index(idx);
+            prop_assert_eq!(parsed.is_some(), idx < 2);
+            if let Some(alg) = parsed {
+                prop_assert_eq!(alg.is_cryptographic(), alg == DigestAlgorithm::Sha256);
+                prop_assert_eq!(alg.labeled_len(), alg.prefix_len() + alg.hex_len());
+                prop_assert_eq!(alg.prefix().len(), alg.prefix_len());
+                prop_assert_eq!(
+                    DigestAlgorithm::verus_parse_bytes(alg.as_str().as_bytes()),
+                    Some(alg)
+                );
+            }
+        }
+    }
+}
+
 mod artifact_digest {
     use proptest::prelude::*;
 
-    use super::super::{ArtifactDigest, fnv1a_128_hex};
+    use super::super::{ArtifactDigest, DigestAlgorithm, fnv1a_128_hex};
+    use crate::sha256::sha256_hex;
 
     proptest! {
         #[test]
@@ -421,7 +445,21 @@ mod artifact_digest {
             prop_assert_eq!(parsed.is_ok(), expected_ok);
             if let Ok(digest) = parsed {
                 prop_assert_eq!(digest.as_str(), raw.as_str());
+                prop_assert_eq!(digest.algorithm(), DigestAlgorithm::Fnv1a128);
+                prop_assert!(!digest.is_labeled());
             }
+        }
+
+        #[test]
+        fn try_new_rejects_unknown_algorithm_prefixes(
+            prefix in "(md5|sha1|sha512|blake2|blake3|SHA256|FNV1A128|xxhash64)",
+            hex in "[0-9a-f]{32}|[0-9a-f]{64}",
+        ) {
+            let raw = format!("{prefix}:{hex}");
+            prop_assert_eq!(
+                ArtifactDigest::try_new(raw),
+                Err(super::super::ArtifactDigestError::UnknownAlgorithm)
+            );
         }
     }
 
@@ -438,6 +476,81 @@ mod artifact_digest {
                 if let Ok(d) = digest {
                     let expected = fnv1a_128_hex(&bytes);
                     prop_assert_eq!(d.as_str(), expected.as_str());
+                    prop_assert_eq!(d.hex_str(), expected.as_str());
+                    prop_assert_eq!(d.algorithm(), DigestAlgorithm::Fnv1a128);
+                    prop_assert!(!d.is_labeled());
+                    prop_assert!(d.verify_bytes(&bytes));
+                }
+            }
+        }
+    }
+
+    mod fnv1a128_from_bytes {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn produces_labeled_fnv1a128_digest_that_verifies_payload(
+                bytes in prop::collection::vec(any::<u8>(), 0..=256)
+            ) {
+                let digest = ArtifactDigest::fnv1a128_from_bytes(&bytes);
+                prop_assert!(digest.is_ok());
+                if let Ok(d) = digest {
+                    let expected_hex = fnv1a_128_hex(&bytes);
+                    prop_assert_eq!(d.as_str(), format!("fnv1a128:{expected_hex}"));
+                    prop_assert_eq!(d.hex_str(), expected_hex.as_str());
+                    prop_assert_eq!(d.algorithm(), DigestAlgorithm::Fnv1a128);
+                    prop_assert!(d.is_labeled());
+                    prop_assert!(!d.is_cryptographic());
+                    prop_assert!(d.verify_bytes(&bytes));
+                }
+            }
+        }
+    }
+
+    mod sha256_from_bytes {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn produces_labeled_sha256_digest_that_verifies_payload(
+                bytes in prop::collection::vec(any::<u8>(), 0..=256)
+            ) {
+                let digest = ArtifactDigest::sha256_from_bytes(&bytes);
+                prop_assert!(digest.is_ok());
+                if let Ok(d) = digest {
+                    let expected_hex = sha256_hex(&bytes);
+                    prop_assert_eq!(d.as_str(), format!("sha256:{expected_hex}"));
+                    prop_assert_eq!(d.hex_str(), expected_hex.as_str());
+                    prop_assert_eq!(d.algorithm(), DigestAlgorithm::Sha256);
+                    prop_assert!(d.is_labeled());
+                    prop_assert!(d.is_cryptographic());
+                    prop_assert!(d.verify_bytes(&bytes));
+                }
+            }
+        }
+    }
+
+    mod storage_file_name {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_through_from_storage_file_name_for_all_forms(
+                bytes in prop::collection::vec(any::<u8>(), 0..=128)
+            ) {
+                for digest in [
+                    ArtifactDigest::from_bytes(&bytes),
+                    ArtifactDigest::fnv1a128_from_bytes(&bytes),
+                    ArtifactDigest::sha256_from_bytes(&bytes),
+                ] {
+                    prop_assert!(digest.is_ok());
+                    if let Ok(d) = digest {
+                        let name = d.storage_file_name();
+                        prop_assert!(!name.contains(':'));
+                        prop_assert!(!name.contains('-'));
+                        prop_assert_eq!(ArtifactDigest::from_storage_file_name(&name), Ok(d));
+                    }
                 }
             }
         }
@@ -448,10 +561,18 @@ mod artifact_digest {
 
         proptest! {
             #[test]
-            fn equals_leading_byte_of_digest_str(raw in "[0-9a-f]{32}") {
-                let expected = raw.as_bytes()[0];
-                let digest = ArtifactDigest::try_new(raw);
-                prop_assert_eq!(digest.as_ref().map(ArtifactDigest::first_hex_byte), Ok(expected));
+            fn equals_leading_byte_of_hex_payload_across_all_forms(
+                raw32 in "[0-9a-f]{32}",
+                raw64 in "[0-9a-f]{64}",
+            ) {
+                let expected32 = raw32.as_bytes()[0];
+                let expected64 = raw64.as_bytes()[0];
+                let legacy = ArtifactDigest::try_new(raw32.clone());
+                let labeled_fnv = ArtifactDigest::try_new(format!("fnv1a128:{raw32}"));
+                let labeled_sha = ArtifactDigest::try_new(format!("sha256:{raw64}"));
+                prop_assert_eq!(legacy.as_ref().map(ArtifactDigest::first_hex_byte), Ok(expected32));
+                prop_assert_eq!(labeled_fnv.as_ref().map(ArtifactDigest::first_hex_byte), Ok(expected32));
+                prop_assert_eq!(labeled_sha.as_ref().map(ArtifactDigest::first_hex_byte), Ok(expected64));
             }
         }
     }

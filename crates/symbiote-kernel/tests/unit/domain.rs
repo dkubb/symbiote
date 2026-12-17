@@ -861,29 +861,264 @@ mod fnv1a_128_hex {
     }
 }
 
+mod artifact_digest_error {
+    use core::str::FromStr;
+
+    use verin::ClosedSet;
+
+    use super::super::ArtifactDigestError;
+
+    #[test]
+    fn enforces_three_state_closed_set_round_trip() {
+        assert_eq!(
+            ArtifactDigestError::members(),
+            &[
+                ArtifactDigestError::UnknownAlgorithm,
+                ArtifactDigestError::InvalidLength,
+                ArtifactDigestError::InvalidHex,
+            ]
+        );
+        for (idx, &err) in ArtifactDigestError::members().iter().enumerate() {
+            assert_eq!(err.index(), idx);
+            assert_eq!(*err.refined_index().as_inner(), idx);
+            assert_eq!(ArtifactDigestError::verus_from_index(idx), Some(err));
+            assert_eq!(ArtifactDigestError::parse(err.as_str()), Ok(err));
+            assert_eq!(ArtifactDigestError::from_str(err.as_str()), Ok(err));
+            assert_eq!(ArtifactDigestError::verus_parse_bytes(err.as_str().as_bytes()), Some(err));
+            assert_eq!(err.to_string(), err.as_str());
+        }
+        assert_eq!(ArtifactDigestError::verus_from_index(3), None);
+        assert_eq!(ArtifactDigestError::verus_parse_bytes(b"other"), None);
+        assert!(ArtifactDigestError::parse("other").is_err());
+        assert!(ArtifactDigestError::from_str("other").is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::ArtifactDigestError;
+
+            #[test]
+            fn round_trips_valid_and_rejects_non_string_wire_values() {
+                assert_eq!(
+                    serde_json::from_str::<ArtifactDigestError>("\"unknown_algorithm\"").ok(),
+                    Some(ArtifactDigestError::UnknownAlgorithm)
+                );
+                assert!(serde_json::from_str::<ArtifactDigestError>("123").is_err());
+            }
+        }
+    }
+}
+
+mod digest_algorithm {
+    use core::str::FromStr;
+
+    use verin::ClosedSet;
+
+    use super::super::DigestAlgorithm;
+
+    #[test]
+    fn enforces_two_state_closed_set_round_trip() {
+        assert_eq!(
+            DigestAlgorithm::members(),
+            &[DigestAlgorithm::Fnv1a128, DigestAlgorithm::Sha256]
+        );
+        for (idx, &alg) in DigestAlgorithm::members().iter().enumerate() {
+            assert_eq!(alg.index(), idx);
+            assert_eq!(*alg.refined_index().as_inner(), idx);
+            assert_eq!(DigestAlgorithm::verus_from_index(idx), Some(alg));
+            assert_eq!(DigestAlgorithm::parse(alg.as_str()), Ok(alg));
+            assert_eq!(DigestAlgorithm::from_str(alg.as_str()), Ok(alg));
+            assert_eq!(DigestAlgorithm::verus_parse_bytes(alg.as_str().as_bytes()), Some(alg));
+            assert_eq!(alg.to_string(), alg.as_str());
+        }
+        assert_eq!(DigestAlgorithm::verus_from_index(2), None);
+        assert_eq!(DigestAlgorithm::verus_parse_bytes(b"md5"), None);
+        assert!(DigestAlgorithm::parse("blake3").is_err());
+        assert!(DigestAlgorithm::from_str("sha1").is_err());
+    }
+
+    mod prefix {
+        use super::DigestAlgorithm;
+
+        #[test]
+        fn returns_wire_prefix_with_trailing_colon() {
+            assert_eq!(DigestAlgorithm::Fnv1a128.prefix(), "fnv1a128:");
+            assert_eq!(DigestAlgorithm::Sha256.prefix(), "sha256:");
+        }
+    }
+
+    mod is_cryptographic {
+        use super::DigestAlgorithm;
+
+        #[test]
+        fn distinguishes_sha256_from_legacy_fnv1a128() {
+            assert!(!DigestAlgorithm::Fnv1a128.is_cryptographic());
+            assert!(DigestAlgorithm::Sha256.is_cryptographic());
+        }
+    }
+
+    mod hex_len {
+        use super::DigestAlgorithm;
+
+        #[test]
+        fn returns_exact_hex_length_per_algorithm() {
+            assert_eq!(DigestAlgorithm::Fnv1a128.hex_len(), 32);
+            assert_eq!(DigestAlgorithm::Sha256.hex_len(), 64);
+        }
+    }
+
+    mod prefix_len {
+        use super::DigestAlgorithm;
+
+        #[test]
+        fn returns_exact_prefix_length_per_algorithm() {
+            assert_eq!(DigestAlgorithm::Fnv1a128.prefix_len(), 9);
+            assert_eq!(DigestAlgorithm::Sha256.prefix_len(), 7);
+        }
+    }
+
+    mod labeled_len {
+        use super::DigestAlgorithm;
+
+        #[test]
+        fn returns_prefix_plus_hex_length_per_algorithm() {
+            assert_eq!(DigestAlgorithm::Fnv1a128.labeled_len(), 41);
+            assert_eq!(DigestAlgorithm::Sha256.labeled_len(), 71);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use super::super::DigestAlgorithm;
+
+            #[test]
+            fn round_trips_valid_and_rejects_unknown_or_non_string_wire_values() {
+                assert_eq!(
+                    serde_json::from_str::<DigestAlgorithm>("\"fnv1a128\"").ok(),
+                    Some(DigestAlgorithm::Fnv1a128)
+                );
+                assert_eq!(
+                    serde_json::from_str::<DigestAlgorithm>("\"sha256\"").ok(),
+                    Some(DigestAlgorithm::Sha256)
+                );
+                assert!(serde_json::from_str::<DigestAlgorithm>("\"md5\"").is_err());
+                assert!(serde_json::from_str::<DigestAlgorithm>("123").is_err());
+            }
+        }
+    }
+}
+
 mod artifact_digest {
     use core::str::FromStr;
 
-    use verin::DomainType;
-
-    use super::super::ArtifactDigest;
+    use super::super::{ArtifactDigest, ArtifactDigestError, DigestAlgorithm};
 
     #[test]
-    fn accepts_valid_hex_and_rejects_invalid_length_or_chars() {
-        let valid = "0123456789abcdef0123456789abcdef";
-        let parsed = ArtifactDigest::try_new(valid.to_owned());
-        assert_eq!(parsed.as_ref().map(ArtifactDigest::as_str), Ok(valid));
-        assert_eq!(parsed.as_ref().map(|d| d.as_inner().as_str()), Ok(valid));
-        assert_eq!(parsed.as_ref().map(ToString::to_string).as_deref(), Ok(valid));
-        assert_eq!(ArtifactDigest::from_str(valid).ok(), parsed.clone().ok());
-        assert_eq!(ArtifactDigest::try_from(valid).ok(), parsed.clone().ok());
-        assert_eq!(parsed.map(ArtifactDigest::into_inner), Ok(valid.to_owned()));
-        let _schema = ArtifactDigest::schema();
+    fn accepts_legacy_fnv1a128_labeled_fnv1a128_and_sha256_and_rejects_invalid() {
+        let legacy = "0123456789abcdef0123456789abcdef";
+        let labeled_fnv = format!("fnv1a128:{legacy}");
+        let sha_hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let labeled_sha = format!("sha256:{sha_hex}");
 
-        assert!(ArtifactDigest::try_new("0".repeat(31)).is_err());
-        assert!(ArtifactDigest::try_new("0".repeat(33)).is_err());
-        assert!(ArtifactDigest::try_new("A".repeat(32)).is_err());
-        assert!(ArtifactDigest::try_new("g".repeat(32)).is_err());
+        let parsed_legacy = ArtifactDigest::try_new(legacy.to_owned());
+        assert_eq!(parsed_legacy.as_ref().map(ArtifactDigest::as_str), Ok(legacy));
+        assert_eq!(parsed_legacy.as_ref().map(|d| d.as_inner().as_str()), Ok(legacy));
+        assert_eq!(parsed_legacy.as_ref().map(ToString::to_string).as_deref(), Ok(legacy));
+        assert_eq!(ArtifactDigest::from_str(legacy).ok(), parsed_legacy.clone().ok());
+        assert_eq!(ArtifactDigest::try_from(legacy).ok(), parsed_legacy.clone().ok());
+        assert_eq!(ArtifactDigest::try_from(legacy.to_owned()).ok(), parsed_legacy.clone().ok());
+        assert_eq!(parsed_legacy.clone().map(ArtifactDigest::into_inner), Ok(legacy.to_owned()));
+
+        let parsed_fnv = ArtifactDigest::try_new(labeled_fnv.clone());
+        assert_eq!(parsed_fnv.as_ref().map(ArtifactDigest::as_str), Ok(labeled_fnv.as_str()));
+        assert_eq!(parsed_fnv.as_ref().map(ArtifactDigest::hex_str), Ok(legacy));
+
+        let parsed_sha = ArtifactDigest::try_new(labeled_sha.clone());
+        assert_eq!(parsed_sha.as_ref().map(ArtifactDigest::as_str), Ok(labeled_sha.as_str()));
+        assert_eq!(parsed_sha.as_ref().map(ArtifactDigest::hex_str), Ok(sha_hex));
+
+        // Total ordering compares canonical wire strings.
+        assert!(parsed_legacy < parsed_fnv);
+        assert!(parsed_fnv < parsed_sha);
+
+        // Wrong lengths fail closed.
+        assert_eq!(
+            ArtifactDigest::try_new("0".repeat(31)),
+            Err(ArtifactDigestError::InvalidLength)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new("0".repeat(33)),
+            Err(ArtifactDigestError::InvalidLength)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new("0".repeat(64)),
+            Err(ArtifactDigestError::InvalidLength)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("sha256:{}", "0".repeat(32))),
+            Err(ArtifactDigestError::InvalidLength)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("sha256:{}", "0".repeat(63))),
+            Err(ArtifactDigestError::InvalidLength)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("fnv1a128:{}", "0".repeat(64))),
+            Err(ArtifactDigestError::InvalidLength)
+        );
+
+        // Invalid hex bytes across every ASCII bucket fail closed.
+        assert_eq!(ArtifactDigest::try_new(" ".repeat(32)), Err(ArtifactDigestError::InvalidHex));
+        assert_eq!(ArtifactDigest::try_new("A".repeat(32)), Err(ArtifactDigestError::InvalidHex));
+        assert_eq!(ArtifactDigest::try_new("g".repeat(32)), Err(ArtifactDigestError::InvalidHex));
+        assert_eq!(
+            ArtifactDigest::try_new(format!("sha256:{}", "A".repeat(64))),
+            Err(ArtifactDigestError::InvalidHex)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("fnv1a128:{}", "g".repeat(32))),
+            Err(ArtifactDigestError::InvalidHex)
+        );
+
+        // Unknown algorithm prefixes fail closed (including same-length 6-char and 8-char prefixes).
+        assert_eq!(
+            ArtifactDigest::try_new(format!("md5:{legacy}")),
+            Err(ArtifactDigestError::UnknownAlgorithm)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("sha1:{}", "0".repeat(40))),
+            Err(ArtifactDigestError::UnknownAlgorithm)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("blake2:{sha_hex}")),
+            Err(ArtifactDigestError::UnknownAlgorithm)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("blake3:{sha_hex}")),
+            Err(ArtifactDigestError::UnknownAlgorithm)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("SHA256:{sha_hex}")),
+            Err(ArtifactDigestError::UnknownAlgorithm)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!("xxhash64:{legacy}")),
+            Err(ArtifactDigestError::UnknownAlgorithm)
+        );
+        assert_eq!(
+            ArtifactDigest::try_new(format!(":{legacy}")),
+            Err(ArtifactDigestError::UnknownAlgorithm)
+        );
         assert!(ArtifactDigest::from_str("bad").is_err());
     }
 
@@ -891,12 +1126,18 @@ mod artifact_digest {
         use super::*;
 
         #[test]
-        fn hashes_payload_deterministically_into_valid_digest() {
+        fn hashes_payload_deterministically_into_legacy_unlabeled_digest() {
             let empty = ArtifactDigest::from_bytes(b"");
             assert_eq!(
                 empty.as_ref().map(ArtifactDigest::as_str),
                 Ok("6c62272e07bb014262b821756295c58d")
             );
+            assert_eq!(
+                empty.as_ref().map(ArtifactDigest::algorithm),
+                Ok(DigestAlgorithm::Fnv1a128)
+            );
+            assert_eq!(empty.as_ref().map(ArtifactDigest::is_labeled), Ok(false));
+            assert_eq!(empty.as_ref().map(ArtifactDigest::is_cryptographic), Ok(false));
             let first = ArtifactDigest::from_bytes(b"symbiote");
             let second = ArtifactDigest::from_bytes(b"symbiote");
             let other = ArtifactDigest::from_bytes(b"symbiote!");
@@ -905,31 +1146,180 @@ mod artifact_digest {
         }
     }
 
+    mod fnv1a128_from_bytes {
+        use super::*;
+
+        #[test]
+        fn hashes_payload_into_labeled_fnv1a128_digest() {
+            let empty = ArtifactDigest::fnv1a128_from_bytes(b"");
+            assert_eq!(
+                empty.as_ref().map(ArtifactDigest::as_str),
+                Ok("fnv1a128:6c62272e07bb014262b821756295c58d")
+            );
+            assert_eq!(
+                empty.as_ref().map(ArtifactDigest::algorithm),
+                Ok(DigestAlgorithm::Fnv1a128)
+            );
+            assert_eq!(empty.as_ref().map(ArtifactDigest::is_labeled), Ok(true));
+            assert_eq!(empty.as_ref().map(ArtifactDigest::is_cryptographic), Ok(false));
+        }
+    }
+
+    mod sha256_from_bytes {
+        use super::*;
+
+        #[test]
+        fn hashes_payload_into_labeled_sha256_digest() {
+            let empty = ArtifactDigest::sha256_from_bytes(b"");
+            assert_eq!(
+                empty.as_ref().map(ArtifactDigest::as_str),
+                Ok("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            );
+            assert_eq!(empty.as_ref().map(ArtifactDigest::algorithm), Ok(DigestAlgorithm::Sha256));
+            assert_eq!(empty.as_ref().map(ArtifactDigest::is_labeled), Ok(true));
+            assert_eq!(empty.as_ref().map(ArtifactDigest::is_cryptographic), Ok(true));
+        }
+    }
+
+    mod from_bytes_with_algorithm {
+        use super::*;
+
+        #[test]
+        fn dispatches_to_labeled_digest_for_each_algorithm() {
+            assert_eq!(
+                ArtifactDigest::from_bytes_with_algorithm(DigestAlgorithm::Fnv1a128, b"abc"),
+                ArtifactDigest::fnv1a128_from_bytes(b"abc")
+            );
+            assert_eq!(
+                ArtifactDigest::from_bytes_with_algorithm(DigestAlgorithm::Sha256, b"abc"),
+                ArtifactDigest::sha256_from_bytes(b"abc")
+            );
+        }
+    }
+
+    mod verify_bytes {
+        use super::*;
+
+        #[test]
+        fn verifies_exact_payload_and_rejects_tampering_across_all_digest_forms() {
+            let payload = b"untrusted-plan-and-provider-output";
+            let tampered = b"untrusted-plan-and-provider-outpuT";
+
+            let legacy = ArtifactDigest::from_bytes(payload);
+            let labeled_fnv = ArtifactDigest::fnv1a128_from_bytes(payload);
+            let labeled_sha = ArtifactDigest::sha256_from_bytes(payload);
+
+            assert_eq!(legacy.as_ref().map(|d| d.verify_bytes(payload)), Ok(true));
+            assert_eq!(legacy.as_ref().map(|d| d.verify_bytes(tampered)), Ok(false));
+            assert_eq!(labeled_fnv.as_ref().map(|d| d.verify_bytes(payload)), Ok(true));
+            assert_eq!(labeled_fnv.as_ref().map(|d| d.verify_bytes(tampered)), Ok(false));
+            assert_eq!(labeled_sha.as_ref().map(|d| d.verify_bytes(payload)), Ok(true));
+            assert_eq!(labeled_sha.as_ref().map(|d| d.verify_bytes(tampered)), Ok(false));
+        }
+    }
+
+    mod storage_file_name {
+        use super::*;
+
+        #[test]
+        fn encodes_portable_filenames_without_colons_for_labeled_digests() {
+            let legacy = ArtifactDigest::from_bytes(b"");
+            let labeled_fnv = ArtifactDigest::fnv1a128_from_bytes(b"");
+            let labeled_sha = ArtifactDigest::sha256_from_bytes(b"");
+
+            assert_eq!(
+                legacy.as_ref().map(ArtifactDigest::storage_file_name).as_deref(),
+                Ok("6c62272e07bb014262b821756295c58d")
+            );
+            assert_eq!(
+                labeled_fnv.as_ref().map(ArtifactDigest::storage_file_name).as_deref(),
+                Ok("fnv1a128_6c62272e07bb014262b821756295c58d")
+            );
+            assert_eq!(
+                labeled_sha.as_ref().map(ArtifactDigest::storage_file_name).as_deref(),
+                Ok("sha256_e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            );
+        }
+    }
+
+    mod from_storage_file_name {
+        use super::*;
+
+        #[test]
+        fn round_trips_portable_filenames_and_rejects_colons_or_unknown_prefixes() {
+            for digest in [
+                ArtifactDigest::from_bytes(b"roundtrip"),
+                ArtifactDigest::fnv1a128_from_bytes(b"roundtrip"),
+                ArtifactDigest::sha256_from_bytes(b"roundtrip"),
+            ] {
+                assert!(digest.is_ok());
+                if let Ok(d) = digest {
+                    let name = d.storage_file_name();
+                    assert!(!name.contains(':'));
+                    assert!(!name.contains('-'));
+                    assert_eq!(ArtifactDigest::from_storage_file_name(&name), Ok(d));
+                }
+            }
+
+            assert_eq!(
+                ArtifactDigest::from_storage_file_name(
+                    "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                ),
+                Err(ArtifactDigestError::UnknownAlgorithm)
+            );
+            assert_eq!(
+                ArtifactDigest::from_storage_file_name("md5_0123456789abcdef0123456789abcdef"),
+                Err(ArtifactDigestError::UnknownAlgorithm)
+            );
+            assert_eq!(
+                ArtifactDigest::from_storage_file_name("sha256_short"),
+                Err(ArtifactDigestError::InvalidLength)
+            );
+            assert_eq!(
+                ArtifactDigest::from_storage_file_name("short"),
+                Err(ArtifactDigestError::InvalidLength)
+            );
+        }
+    }
+
     mod first_hex_byte {
         use super::*;
 
         #[test]
-        fn returns_leading_ascii_hex_byte() {
+        fn returns_leading_ascii_hex_byte_for_legacy_and_labeled_digests() {
             let d0 = ArtifactDigest::try_new("0".repeat(32));
             assert_eq!(d0.as_ref().map(ArtifactDigest::first_hex_byte), Ok(b'0'));
             let df = ArtifactDigest::try_new("f".repeat(32));
             assert_eq!(df.as_ref().map(ArtifactDigest::first_hex_byte), Ok(b'f'));
+            let labeled_fnv = ArtifactDigest::try_new(format!("fnv1a128:{}", "a".repeat(32)));
+            assert_eq!(labeled_fnv.as_ref().map(ArtifactDigest::first_hex_byte), Ok(b'a'));
+            let labeled_sha = ArtifactDigest::try_new(format!("sha256:{}", "9".repeat(64)));
+            assert_eq!(labeled_sha.as_ref().map(ArtifactDigest::first_hex_byte), Ok(b'9'));
         }
     }
 
     #[cfg(feature = "serde")]
     #[test]
     fn round_trips_json_and_rejects_invalid_wire_values() {
-        let digest = ArtifactDigest::from_bytes(b"payload");
-        assert!(digest.is_ok());
-        if let Ok(d) = digest {
-            let encoded = serde_json::to_string(&d);
-            assert!(encoded.is_ok());
-            if let Ok(json) = encoded {
-                assert_eq!(serde_json::from_str::<ArtifactDigest>(&json).ok(), Some(d));
+        for digest in [
+            ArtifactDigest::from_bytes(b"payload"),
+            ArtifactDigest::fnv1a128_from_bytes(b"payload"),
+            ArtifactDigest::sha256_from_bytes(b"payload"),
+        ] {
+            assert!(digest.is_ok());
+            if let Ok(d) = digest {
+                let encoded = serde_json::to_string(&d);
+                assert!(encoded.is_ok());
+                if let Ok(json) = encoded {
+                    assert_eq!(serde_json::from_str::<ArtifactDigest>(&json).ok(), Some(d));
+                }
             }
         }
         assert!(serde_json::from_str::<ArtifactDigest>("\"short\"").is_err());
+        assert!(
+            serde_json::from_str::<ArtifactDigest>("\"md5:0123456789abcdef0123456789abcdef\"")
+                .is_err()
+        );
         assert!(serde_json::from_str::<ArtifactDigest>("123").is_err());
     }
 }

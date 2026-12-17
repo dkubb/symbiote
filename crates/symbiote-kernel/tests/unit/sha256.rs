@@ -1,4 +1,4 @@
-use super::{sha256, sha256_hex};
+use super::{constant_time_eq_bytes, sha256, sha256_hex};
 
 mod sha256 {
     use super::sha256;
@@ -85,4 +85,12 @@ mod sha256_hex {
             "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
         );
     }
+}
+
+#[test]
+fn constant_time_eq_compares_lengths_and_bytes_accurately() {
+    assert!(constant_time_eq_bytes(b"", b""));
+    assert!(constant_time_eq_bytes(b"sha256", b"sha256"));
+    assert!(!constant_time_eq_bytes(b"sha256", b"sha257"));
+    assert!(!constant_time_eq_bytes(b"sha256", b"sha25"));
 }

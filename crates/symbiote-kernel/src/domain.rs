@@ -8,19 +8,60 @@ use symbiote_context::ContextId;
 use symbiote_event_log::EventId;
 use symbiote_petri::{ColoredToken, GuardTag, SpliceError};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{View, int};
+use vstd::prelude::{Seq, View, int};
 
 /// Bounded identifier for a top-level `Session` in `1..=9223372036854775807`.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(u64);
 
-/// Content-addressed 128-bit lowercase hexadecimal digest for an artifact payload.
+/// Closed set of supported content-addressed artifact digest algorithms.
 ///
-/// Valid values contain exactly 32 lowercase ASCII hexadecimal bytes (`0-9`, `a-f`).
-#[verin::domain(bytes(32), each_char(ascii_hexdigit_lower))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ArtifactDigest(String);
+/// - [`DigestAlgorithm::Fnv1a128`]: legacy non-cryptographic 128-bit FNV-1a
+///   retained for backward-compatible reads of historical `FormatVersion`
+///   v0/v1/v2 artifacts and non-adversarial internal deduplication.
+/// - [`DigestAlgorithm::Sha256`]: cryptographic FIPS 180-4 256-bit SHA-256
+///   providing collision resistance for untrusted plan text and external
+///   provider outputs.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DigestAlgorithm {
+    /// Legacy non-cryptographic 128-bit FNV-1a (`fnv1a128:<32-hex>` or bare `<32-hex>`).
+    #[verin(wire = "fnv1a128")]
+    Fnv1a128,
+    /// Cryptographic FIPS 180-4 256-bit SHA-256 (`sha256:<64-hex>`).
+    #[verin(wire = "sha256")]
+    Sha256,
+}
+
+impl DigestAlgorithm {
+    /// Return the canonical wire prefix including trailing `:` for this algorithm.
+    #[inline]
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Fnv1a128 => "fnv1a128:",
+            Self::Sha256 => "sha256:",
+        }
+    }
+}
+
+/// Closed error classification when validating an [`ArtifactDigest`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ArtifactDigestError {
+    /// Digest used an unknown or unsupported algorithm prefix before `:`.
+    #[verin(wire = "unknown_algorithm")]
+    UnknownAlgorithm,
+    /// Digest hexadecimal payload had an invalid byte length for its algorithm.
+    #[verin(wire = "invalid_length")]
+    InvalidLength,
+    /// Digest hexadecimal payload contained a non-lowercase-hexadecimal byte.
+    #[verin(wire = "invalid_hex")]
+    InvalidHex,
+}
+
+impl core::error::Error for ArtifactDigestError {}
 
 /// Compute the 128-bit FNV-1a hash value for `bytes`.
 #[inline]
@@ -52,7 +93,11 @@ pub fn fnv1a_128_hex(bytes: &[u8]) -> String {
 }
 
 impl ArtifactDigest {
-    /// Compute the deterministic 128-bit content-addressed [`ArtifactDigest`] of `bytes`.
+    /// Compute the legacy unlabeled 128-bit FNV-1a [`ArtifactDigest`] of `bytes`.
+    ///
+    /// Retained for backward compatibility with existing `FormatVersion` v0/v1/v2
+    /// fixtures and non-adversarial callers. For untrusted plan text or external
+    /// provider outputs, prefer [`Self::sha256_from_bytes`].
     ///
     /// # Errors
     ///
@@ -60,6 +105,186 @@ impl ArtifactDigest {
     /// violates digest domain invariants.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ArtifactDigestError> {
         Self::try_new(fnv1a_128_hex(bytes))
+    }
+
+    /// Compute an explicitly algorithm-labeled legacy 128-bit FNV-1a
+    /// [`ArtifactDigest`] (`fnv1a128:<32-hex>`) of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if the computed hexadecimal string
+    /// violates digest domain invariants.
+    pub fn fnv1a128_from_bytes(bytes: &[u8]) -> Result<Self, ArtifactDigestError> {
+        let mut labeled = String::with_capacity(41);
+        labeled.push_str(DigestAlgorithm::Fnv1a128.prefix());
+        labeled.push_str(&fnv1a_128_hex(bytes));
+        Self::try_new(labeled)
+    }
+
+    /// Compute an explicitly algorithm-labeled cryptographic FIPS 180-4 SHA-256
+    /// [`ArtifactDigest`] (`sha256:<64-hex>`) of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if the computed hexadecimal string
+    /// violates digest domain invariants.
+    pub fn sha256_from_bytes(bytes: &[u8]) -> Result<Self, ArtifactDigestError> {
+        let mut labeled = String::with_capacity(71);
+        labeled.push_str(DigestAlgorithm::Sha256.prefix());
+        labeled.push_str(&crate::sha256::sha256_hex(bytes));
+        Self::try_new(labeled)
+    }
+
+    /// Compute an explicitly algorithm-labeled [`ArtifactDigest`] of `bytes`
+    /// using the selected [`DigestAlgorithm`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if the computed hexadecimal string
+    /// violates digest domain invariants.
+    pub fn from_bytes_with_algorithm(
+        algorithm: DigestAlgorithm,
+        bytes: &[u8],
+    ) -> Result<Self, ArtifactDigestError> {
+        match algorithm {
+            DigestAlgorithm::Fnv1a128 => Self::fnv1a128_from_bytes(bytes),
+            DigestAlgorithm::Sha256 => Self::sha256_from_bytes(bytes),
+        }
+    }
+
+    /// Borrow the lowercase hexadecimal payload portion of this [`ArtifactDigest`],
+    /// excluding any leading `<algorithm>:` prefix.
+    #[inline]
+    #[must_use]
+    pub fn hex_str(&self) -> &str {
+        match self.raw.len() {
+            32 => self.raw.as_str(),
+            41 => &self.raw[9..],
+            _ => &self.raw[7..],
+        }
+    }
+
+    /// Verify that `bytes` matches this content-addressed [`ArtifactDigest`]
+    /// under its declared [`DigestAlgorithm`].
+    ///
+    /// Uses FIPS 180-4 SHA-256 with constant-time byte comparison for
+    /// [`DigestAlgorithm::Sha256`] and 128-bit FNV-1a for
+    /// [`DigestAlgorithm::Fnv1a128`].
+    #[must_use]
+    pub fn verify_bytes(&self, bytes: &[u8]) -> bool {
+        match self.algorithm() {
+            DigestAlgorithm::Sha256 => {
+                let computed = crate::sha256::sha256_hex(bytes);
+                crate::sha256::constant_time_eq_bytes(
+                    self.hex_str().as_bytes(),
+                    computed.as_bytes(),
+                )
+            }
+            DigestAlgorithm::Fnv1a128 => self.hex_str() == fnv1a_128_hex(bytes),
+        }
+    }
+
+    /// Return the cross-platform portable on-disk filename for this [`ArtifactDigest`].
+    ///
+    /// Preserves legacy unlabeled digests verbatim (`<32-hex>`) and encodes
+    /// algorithm-labeled digests with `_` instead of `:` (`fnv1a128_<32-hex>`,
+    /// `sha256_<64-hex>`) so filenames remain valid across POSIX, macOS, and
+    /// Windows filesystems and never collide with `-` temporary-file delimiters.
+    #[must_use]
+    pub fn storage_file_name(&self) -> String {
+        if self.is_labeled() {
+            format!("{}_{}", self.algorithm().as_str(), self.hex_str())
+        } else {
+            self.raw.clone()
+        }
+    }
+
+    /// Parse a portable on-disk filename produced by [`Self::storage_file_name`]
+    /// back into its canonical [`ArtifactDigest`].
+    ///
+    /// Fails closed on raw `:` separators, unknown algorithm prefixes, wrong
+    /// hex lengths, and non-lowercase-hex bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if `name` is not a valid portable digest
+    /// filename.
+    pub fn from_storage_file_name(name: &str) -> Result<Self, ArtifactDigestError> {
+        if name.as_bytes().contains(&b':') {
+            return Err(ArtifactDigestError::UnknownAlgorithm);
+        }
+        match name.split_once('_') {
+            Some((prefix, hex)) => Self::try_new(format!("{prefix}:{hex}")),
+            None => Self::try_new(name.to_owned()),
+        }
+    }
+}
+
+impl Clone for ArtifactDigest {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { raw: self.raw.clone() }
+    }
+}
+
+impl PartialOrd for ArtifactDigest {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ArtifactDigest {
+    #[inline]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.raw.cmp(&other.raw)
+    }
+}
+
+impl fmt::Display for ArtifactDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+impl FromStr for ArtifactDigest {
+    type Err = ArtifactDigestError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::try_new(raw.to_owned())
+    }
+}
+
+impl TryFrom<String> for ArtifactDigest {
+    type Error = ArtifactDigestError;
+
+    #[inline]
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_new(raw)
+    }
+}
+
+impl TryFrom<&str> for ArtifactDigest {
+    type Error = ArtifactDigestError;
+
+    #[inline]
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        Self::try_new(raw.to_owned())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for ArtifactDigest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for ArtifactDigest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -538,8 +763,456 @@ impl fmt::Display for RetrySafetyEvidence {
 }
 
 verin::verus! {
+    impl DigestAlgorithm {
+        /// Specification predicate: `true` when this algorithm provides
+        /// cryptographic collision resistance.
+        pub open spec fn spec_is_cryptographic(self) -> bool {
+            matches!(self, DigestAlgorithm::Sha256)
+        }
+
+        /// Return `true` when this [`DigestAlgorithm`] is cryptographic (`Sha256`).
+        #[inline]
+        #[must_use]
+        pub const fn is_cryptographic(self) -> (out: bool)
+            ensures
+                out == self.spec_is_cryptographic(),
+        {
+            matches!(self, Self::Sha256)
+        }
+
+        /// Specification hexadecimal payload byte length (`32` or `64`).
+        pub open spec fn spec_hex_len(self) -> usize {
+            match self {
+                DigestAlgorithm::Fnv1a128 => 32usize,
+                DigestAlgorithm::Sha256 => 64usize,
+            }
+        }
+
+        /// Return the lowercase hexadecimal payload byte length (`32` for
+        /// `Fnv1a128`, `64` for `Sha256`).
+        #[inline]
+        #[must_use]
+        pub const fn hex_len(self) -> (out: usize)
+            ensures
+                out == self.spec_hex_len(),
+                out == 32 || out == 64,
+        {
+            match self {
+                Self::Fnv1a128 => 32,
+                Self::Sha256 => 64,
+            }
+        }
+
+        /// Specification prefix byte length including trailing `:` (`9` or `7`).
+        pub open spec fn spec_prefix_len(self) -> usize {
+            match self {
+                DigestAlgorithm::Fnv1a128 => 9usize,
+                DigestAlgorithm::Sha256 => 7usize,
+            }
+        }
+
+        /// Return the algorithm prefix byte length including trailing `:` (`9`
+        /// for `fnv1a128:`, `7` for `sha256:`).
+        #[inline]
+        #[must_use]
+        pub const fn prefix_len(self) -> (out: usize)
+            ensures
+                out == self.spec_prefix_len(),
+                out == 7 || out == 9,
+        {
+            match self {
+                Self::Fnv1a128 => 9,
+                Self::Sha256 => 7,
+            }
+        }
+
+        /// Return the exact total byte length of an algorithm-labeled digest
+        /// (`41` for `fnv1a128:<32-hex>`, `71` for `sha256:<64-hex>`).
+        #[inline]
+        #[must_use]
+        pub const fn labeled_len(self) -> (out: usize)
+            ensures
+                out == self.spec_prefix_len() + self.spec_hex_len(),
+                out == 41 || out == 71,
+        {
+            self.prefix_len() + self.hex_len()
+        }
+    }
+
+    /// Spec predicate: `true` iff `b` is a lowercase ASCII hexadecimal byte (`0-9`, `a-f`).
+    pub open spec fn spec_is_lower_hex_byte(b: u8) -> bool {
+        (b'0' <= b && b <= b'9') || (b'a' <= b && b <= b'f')
+    }
+
+    /// Spec predicate: `true` iff every byte in `bytes[start..end]` is lowercase ASCII hex.
+    pub open spec fn spec_slice_is_lower_hex(bytes: Seq<u8>, start: int, end: int) -> bool {
+        0 <= start
+            && start <= end
+            && end <= bytes.len()
+            && forall|i: int| start <= i < end ==> spec_is_lower_hex_byte(#[trigger] bytes[i])
+    }
+
+    /// Spec predicate: `true` iff `bytes` begins with `"sha256:"`.
+    pub open spec fn spec_starts_with_sha256_prefix(bytes: Seq<u8>) -> bool {
+        bytes.len() >= 7
+            && bytes[0] == b's'
+            && bytes[1] == b'h'
+            && bytes[2] == b'a'
+            && bytes[3] == b'2'
+            && bytes[4] == b'5'
+            && bytes[5] == b'6'
+            && bytes[6] == b':'
+    }
+
+    /// Spec predicate: `true` iff `bytes` begins with `"fnv1a128:"`.
+    pub open spec fn spec_starts_with_fnv1a128_prefix(bytes: Seq<u8>) -> bool {
+        bytes.len() >= 9
+            && bytes[0] == b'f'
+            && bytes[1] == b'n'
+            && bytes[2] == b'v'
+            && bytes[3] == b'1'
+            && bytes[4] == b'a'
+            && bytes[5] == b'1'
+            && bytes[6] == b'2'
+            && bytes[7] == b'8'
+            && bytes[8] == b':'
+    }
+
+    /// Spec predicate: `true` iff `bytes` is a legacy unlabeled 32-byte hex FNV-1a-128 digest.
+    pub open spec fn spec_is_legacy_fnv1a128_digest(bytes: Seq<u8>) -> bool {
+        bytes.len() == 32 && spec_slice_is_lower_hex(bytes, 0, 32)
+    }
+
+    /// Spec predicate: `true` iff `bytes` is a labeled `"fnv1a128:"` + 32-byte hex digest.
+    pub open spec fn spec_is_labeled_fnv1a128_digest(bytes: Seq<u8>) -> bool {
+        bytes.len() == 41
+            && spec_starts_with_fnv1a128_prefix(bytes)
+            && spec_slice_is_lower_hex(bytes, 9, 41)
+    }
+
+    /// Spec predicate: `true` iff `bytes` is a labeled `"sha256:"` + 64-byte hex digest.
+    pub open spec fn spec_is_labeled_sha256_digest(bytes: Seq<u8>) -> bool {
+        bytes.len() == 71
+            && spec_starts_with_sha256_prefix(bytes)
+            && spec_slice_is_lower_hex(bytes, 7, 71)
+    }
+
+    /// Spec predicate: `true` iff `bytes` matches any accepted [`ArtifactDigest`] grammar.
+    pub open spec fn spec_valid_artifact_digest_bytes(bytes: Seq<u8>) -> bool {
+        spec_is_legacy_fnv1a128_digest(bytes)
+            || spec_is_labeled_fnv1a128_digest(bytes)
+            || spec_is_labeled_sha256_digest(bytes)
+    }
+
+    fn find_colon(bytes: &[u8]) -> (out: Option<usize>)
+        ensures
+            match out {
+                Some(idx) => {
+                    idx < bytes@.len()
+                        && bytes@[idx as int] == b':'
+                        && forall|j: int| 0 <= j < idx ==> #[trigger] bytes@[j] != b':'
+                }
+                None => forall|j: int| 0 <= j < bytes@.len() ==> #[trigger] bytes@[j] != b':',
+            },
+    {
+        let mut idx: usize = 0;
+        while idx < bytes.len()
+            invariant
+                0 <= idx <= bytes@.len(),
+                forall|j: int| 0 <= j < idx ==> #[trigger] bytes@[j] != b':',
+            decreases bytes@.len() - idx,
+        {
+            if bytes[idx] == b':' {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn match_prefix_bytes(bytes: &[u8], expected: &[u8]) -> (out: bool)
+        requires
+            bytes@.len() >= expected@.len(),
+        ensures
+            out <==> forall|k: int|
+                0 <= k < expected@.len() ==> #[trigger] bytes@[k] == expected@[k],
+    {
+        let mut k: usize = 0;
+        while k < expected.len()
+            invariant
+                0 <= k <= expected@.len(),
+                expected@.len() <= bytes@.len(),
+                forall|j: int| 0 <= j < k ==> #[trigger] bytes@[j] == expected@[j],
+            decreases expected@.len() - k,
+        {
+            if bytes[k] != expected[k] {
+                return false;
+            }
+            k += 1;
+        }
+        true
+    }
+
+    fn check_lower_hex_range(bytes: &[u8], start: usize, end: usize) -> (out: bool)
+        requires
+            start <= end,
+            end <= bytes@.len(),
+        ensures
+            out <==> spec_slice_is_lower_hex(bytes@, start as int, end as int),
+    {
+        let mut idx: usize = start;
+        while idx < end
+            invariant
+                start <= idx <= end,
+                end <= bytes@.len(),
+                forall|j: int|
+                    start <= j < idx ==> spec_is_lower_hex_byte(#[trigger] bytes@[j]),
+            decreases end - idx,
+        {
+            let b = bytes[idx];
+            #[expect(
+                clippy::manual_range_contains,
+                reason = "Verus exec proof verifies explicit ASCII byte bounds directly"
+            )]
+            let is_hex = (b'0' <= b && b <= b'9') || (b'a' <= b && b <= b'f');
+            if !is_hex {
+                return false;
+            }
+            idx += 1;
+        }
+        true
+    }
+
+    fn validate_artifact_digest_bytes(
+        bytes: &[u8],
+    ) -> (out: Result<DigestAlgorithm, ArtifactDigestError>)
+        ensures
+            out == Ok(DigestAlgorithm::Sha256) <==> spec_is_labeled_sha256_digest(bytes@),
+            out == Ok(DigestAlgorithm::Fnv1a128)
+                <==> (spec_is_legacy_fnv1a128_digest(bytes@)
+                    || spec_is_labeled_fnv1a128_digest(bytes@)),
+            out is Ok <==> spec_valid_artifact_digest_bytes(bytes@),
+    {
+        match find_colon(bytes) {
+            None => {
+                if bytes.len() != 32 {
+                    return Err(ArtifactDigestError::InvalidLength);
+                }
+                if !check_lower_hex_range(bytes, 0, 32) {
+                    return Err(ArtifactDigestError::InvalidHex);
+                }
+                Ok(DigestAlgorithm::Fnv1a128)
+            }
+            Some(colon) => {
+                #[expect(
+                    clippy::byte_char_slices,
+                    reason = "explicit byte array exposes per-index byte constants to Verus"
+                )]
+                let sha256_prefix: [u8; 7] = [b's', b'h', b'a', b'2', b'5', b'6', b':'];
+                #[expect(
+                    clippy::byte_char_slices,
+                    reason = "explicit byte array exposes per-index byte constants to Verus"
+                )]
+                let fnv_prefix: [u8; 9] =
+                    [b'f', b'n', b'v', b'1', b'a', b'1', b'2', b'8', b':'];
+                if colon == 6 && match_prefix_bytes(bytes, &sha256_prefix) {
+                    if bytes.len() != 71 {
+                        return Err(ArtifactDigestError::InvalidLength);
+                    }
+                    if !check_lower_hex_range(bytes, 7, 71) {
+                        return Err(ArtifactDigestError::InvalidHex);
+                    }
+                    Ok(DigestAlgorithm::Sha256)
+                } else if colon == 8 && match_prefix_bytes(bytes, &fnv_prefix) {
+                    if bytes.len() != 41 {
+                        return Err(ArtifactDigestError::InvalidLength);
+                    }
+                    if !check_lower_hex_range(bytes, 9, 41) {
+                        return Err(ArtifactDigestError::InvalidHex);
+                    }
+                    Ok(DigestAlgorithm::Fnv1a128)
+                } else {
+                    proof {
+                        if spec_is_labeled_sha256_digest(bytes@) {
+                            assert(bytes@[6] == b':');
+                            assert(colon == 6);
+                            assert(forall|k: int|
+                                0 <= k < sha256_prefix@.len()
+                                    ==> #[trigger] bytes@[k] == sha256_prefix@[k]);
+                        }
+                        if spec_is_labeled_fnv1a128_digest(bytes@) {
+                            assert(bytes@[8] == b':');
+                            assert(colon == 8);
+                            assert(forall|k: int|
+                                0 <= k < fnv_prefix@.len()
+                                    ==> #[trigger] bytes@[k] == fnv_prefix@[k]);
+                        }
+                    }
+                    Err(ArtifactDigestError::UnknownAlgorithm)
+                }
+            }
+        }
+    }
+
+    /// Content-addressed artifact digest supporting algorithm-labeled
+    /// cryptographic SHA-256 (`sha256:<64-hex>`), algorithm-labeled legacy
+    /// FNV-1a-128 (`fnv1a128:<32-hex>`), and legacy bare FNV-1a-128 (`<32-hex>`).
+    ///
+    /// Unknown algorithm prefixes, unlabeled 64-byte digests, wrong hex lengths,
+    /// and non-lowercase-hexadecimal bytes fail closed at construction.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct ArtifactDigest {
+        raw: String,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    impl View for ArtifactDigest {
+        type V = Seq<u8>;
+
+        closed spec fn view(&self) -> Seq<u8> {
+            vstd::utf8::encode_utf8(self.raw@)
+        }
+    }
+
     impl ArtifactDigest {
-        /// Return the leading ASCII hexadecimal byte of this validated [`ArtifactDigest`].
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_valid_artifact_digest_bytes(vstd::utf8::encode_utf8(self.raw@))
+        }
+
+        /// Ghost character sequence underlying this [`ArtifactDigest`].
+        pub closed spec fn spec_chars(&self) -> Seq<char> {
+            self.raw@
+        }
+
+        /// Validate `raw` and construct a bounded [`ArtifactDigest`].
+        ///
+        /// Accepts:
+        /// - `<32-lowercase-hex>` (legacy unlabeled FNV-1a-128)
+        /// - `fnv1a128:<32-lowercase-hex>` (algorithm-labeled FNV-1a-128)
+        /// - `sha256:<64-lowercase-hex>` (algorithm-labeled cryptographic SHA-256)
+        ///
+        /// # Errors
+        ///
+        /// Returns [`ArtifactDigestError::UnknownAlgorithm`] for unrecognized
+        /// prefixes, [`ArtifactDigestError::InvalidLength`] for wrong payload
+        /// byte length, or [`ArtifactDigestError::InvalidHex`] for uppercase or
+        /// non-hexadecimal bytes.
+        pub fn try_new(raw: String) -> (out: Result<Self, ArtifactDigestError>)
+            ensures
+                match out {
+                    Ok(valid) => {
+                        spec_valid_artifact_digest_bytes(vstd::utf8::encode_utf8(raw@))
+                            && valid@ == vstd::utf8::encode_utf8(raw@)
+                            && valid.spec_chars() == raw@
+                    }
+                    Err(_) => !spec_valid_artifact_digest_bytes(vstd::utf8::encode_utf8(raw@)),
+                },
+        {
+            #[expect(
+                clippy::redundant_as_str,
+                reason = "Verus vstd specifies str::as_bytes rather than String::as_bytes"
+            )]
+            let bytes = raw.as_str().as_bytes();
+            match validate_artifact_digest_bytes(bytes) {
+                Ok(_) => Ok(Self { raw }),
+                Err(err) => Err(err),
+            }
+        }
+
+        /// Borrow the validated canonical wire string representation.
+        #[inline]
+        #[must_use]
+        pub fn as_str(&self) -> (out: &str)
+            ensures
+                vstd::utf8::encode_utf8(out@) == self@,
+                out@ == self.spec_chars(),
+                spec_valid_artifact_digest_bytes(vstd::utf8::encode_utf8(out@)),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.raw.as_str()
+        }
+
+        /// Borrow the underlying validated `String`.
+        #[inline]
+        #[must_use]
+        pub fn as_inner(&self) -> (out: &String)
+            ensures
+                out@ == self.spec_chars(),
+                vstd::utf8::encode_utf8(out@) == self@,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            &self.raw
+        }
+
+        /// Consume this [`ArtifactDigest`] and return the underlying validated `String`.
+        #[inline]
+        #[must_use]
+        pub fn into_inner(self) -> (out: String)
+            ensures
+                out@ == self.spec_chars(),
+                vstd::utf8::encode_utf8(out@) == self@,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            self.raw
+        }
+
+        /// Return the closed [`DigestAlgorithm`] of this validated [`ArtifactDigest`].
+        #[inline]
+        #[must_use]
+        pub fn algorithm(&self) -> (out: DigestAlgorithm)
+            ensures
+                out == DigestAlgorithm::Sha256 <==> spec_is_labeled_sha256_digest(self@),
+                out == DigestAlgorithm::Fnv1a128
+                    <==> (spec_is_legacy_fnv1a128_digest(self@)
+                        || spec_is_labeled_fnv1a128_digest(self@)),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            if self.as_str().len() == 71 {
+                DigestAlgorithm::Sha256
+            } else {
+                DigestAlgorithm::Fnv1a128
+            }
+        }
+
+        /// Return `true` when this [`ArtifactDigest`] carries an explicit
+        /// `<algorithm>:` prefix (`fnv1a128:` or `sha256:`), and `false` for
+        /// legacy bare 32-hex FNV-1a-128 digests.
+        #[inline]
+        #[must_use]
+        pub fn is_labeled(&self) -> (out: bool)
+            ensures
+                out <==> (spec_is_labeled_fnv1a128_digest(self@)
+                    || spec_is_labeled_sha256_digest(self@)),
+                !out <==> spec_is_legacy_fnv1a128_digest(self@),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.as_str().len() != 32
+        }
+
+        /// Return `true` when this [`ArtifactDigest`] uses a cryptographic
+        /// [`DigestAlgorithm`] (`Sha256`).
+        #[inline]
+        #[must_use]
+        pub fn is_cryptographic(&self) -> (out: bool)
+            ensures
+                out <==> spec_is_labeled_sha256_digest(self@),
+        {
+            self.algorithm().is_cryptographic()
+        }
+
+        /// Return the leading ASCII hexadecimal byte of this validated [`ArtifactDigest`]'s
+        /// hexadecimal payload (skipping any `<algorithm>:` prefix).
         ///
         /// Verus proves panic-free indexing and lowercase hexadecimal membership
         /// with zero preconditions.
@@ -547,16 +1220,22 @@ verin::verus! {
         #[must_use]
         pub fn first_hex_byte(&self) -> (out: u8)
             ensures
-                out == self@[0],
-                self@.len() == 32,
+                spec_is_legacy_fnv1a128_digest(self@) ==> out == self@[0],
+                spec_is_labeled_fnv1a128_digest(self@) ==> out == self@[9],
+                spec_is_labeled_sha256_digest(self@) ==> out == self@[7],
                 self@ == vstd::utf8::encode_utf8(self.spec_chars()),
-                forall|i: vstd::prelude::int| 0 <= i < self@.len() ==> (
-                    (b'0' <= #[trigger] self@[i] && self@[i] <= b'9')
-                        || (b'a' <= self@[i] && self@[i] <= b'f')
-                ),
-                (b'0' <= out && out <= b'9') || (b'a' <= out && out <= b'f'),
+                spec_is_lower_hex_byte(out),
         {
-            self.as_str().as_bytes()[0]
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            let bytes = self.as_str().as_bytes();
+            let offset: usize = match bytes.len() {
+                32 => 0,
+                41 => 9,
+                _ => 7,
+            };
+            bytes[offset]
         }
     }
 

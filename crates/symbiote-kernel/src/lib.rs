@@ -13,13 +13,14 @@ mod sha256;
 mod state;
 
 pub use crate::domain::{
-    ArtifactDigest, ArtifactDigestError, CapabilityId, CompositeEntryRejectionReason, EpochMillis,
-    ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken,
-    LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION,
-    MAX_RETRY_EVIDENCE_PER_JOB, ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence,
-    RetrySafetyKind, RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount, SessionRunSalt,
-    SessionRunSaltError, SpliceAdmissibility, SpliceRejectionReason, fnv1a_128, fnv1a_128_hex,
+    ArtifactDigest, ArtifactDigestError, CapabilityId, CompositeEntryRejectionReason,
+    DigestAlgorithm, EpochMillis, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId,
+    JobPhase, KernelToken, LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB,
+    MAX_LATE_NOTIFICATIONS_PER_SESSION, MAX_RETRY_EVIDENCE_PER_JOB, ROOT_SCOPE_ID,
+    RetryEvidenceCount, RetrySafetyEvidence, RetrySafetyKind, RetryWitnessId, RetryWitnessIdError,
+    RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    SessionLateNotificationCount, SessionRunSalt, SessionRunSaltError, SpliceAdmissibility,
+    SpliceRejectionReason, fnv1a_128, fnv1a_128_hex,
 };
 pub use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction,
