@@ -5,52 +5,342 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::fmt;
 
+#[cfg(all(feature = "verus", verus_keep_ghost))]
+use vstd::prelude::{FnWithRequiresEnsures, nat};
+
 use crate::id::{GuardTag, PlaceId, TransitionId};
 use crate::port::InputPort;
 use crate::proofs::{RawInputArc, find_conflict_arc_pair};
 use crate::workflow::WorkflowNet;
 
 /// Maximum number of `Place` entries permitted in one `PetriNet`.
+///
+/// Expected worst-case (1x) workflow size is `512` places; this constant sets
+/// the ~2x hard ceiling (`1024`).
 pub const MAX_PLACES: usize = 1024;
 
 /// Maximum number of `Transition` entries permitted in one `PetriNet`.
+///
+/// Expected worst-case (1x) workflow size is `512` transitions; this constant
+/// sets the ~2x hard ceiling (`1024`).
 pub const MAX_TRANSITIONS: usize = 1024;
 
 /// Maximum number of input ports permitted on one `Transition`.
+///
+/// Expected worst-case (1x) fan-in on one transition is `32` input ports; this
+/// constant sets the ~2x hard ceiling (`64`).
 pub const MAX_INPUT_PORTS: usize = 64;
 
-/// Maximum number of output places permitted on one `Transition`.
-pub const MAX_OUTPUT_PLACES: usize = 64;
+/// Expected worst-case (1x) number of output places on one `Transition`.
+///
+/// Real workflow transitions rarely fan out beyond `32` output places;
+/// [`MAX_OUTPUT_PLACES`] sets the `2x` hard ceiling (`64`) so soft-limit
+/// telemetry fires before any transition approaches the hard cap.
+pub const EXPECTED_MAX_OUTPUT_PLACES: usize = 32;
 
 /// Maximum composite `WorkflowNet` nesting depth permitted on one `Transition`.
+///
+/// Expected worst-case (1x) hierarchy depth is `8` levels; this constant sets
+/// the ~2x hard ceiling (`16`).
 pub const MAX_COMPOSITE_DEPTH: usize = 16;
 
-/// Rejection returned when a `Transition` violates its structural bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransitionError {
-    /// The `Transition` declares zero input ports.
-    EmptyInputs,
-    /// The `Transition` declares more than `MAX_INPUT_PORTS` input ports.
-    TooManyInputs {
-        /// Number of supplied input ports.
-        count: usize,
-        /// Maximum permitted input ports.
-        max: usize,
-    },
-    /// The `Transition` declares more than `MAX_OUTPUT_PLACES` output places.
-    TooManyOutputs {
-        /// Number of supplied output places.
-        count: usize,
-        /// Maximum permitted output places.
-        max: usize,
-    },
-    /// Composite `WorkflowNet` nesting depth exceeds `MAX_COMPOSITE_DEPTH`.
-    CompositeDepthExceeded {
-        /// Resulting composite nesting depth.
-        depth: usize,
-        /// Maximum permitted composite nesting depth.
-        max: usize,
-    },
+verin::verus! {
+    /// Maximum number of output places permitted on one `Transition`.
+    ///
+    /// Sets the `2x` hard ceiling (`64`) above [`EXPECTED_MAX_OUTPUT_PLACES`] (`32`).
+    pub const MAX_OUTPUT_PLACES: usize = 64;
+
+    /// Rejection returned when a `Transition` violates its structural bounds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TransitionError {
+        /// The `Transition` declares zero input ports.
+        EmptyInputs,
+        /// The `Transition` declares more than `MAX_INPUT_PORTS` input ports.
+        TooManyInputs {
+            /// Number of supplied input ports.
+            count: usize,
+            /// Maximum permitted input ports.
+            max: usize,
+        },
+        /// The `Transition` declares more than `MAX_OUTPUT_PLACES` output places.
+        TooManyOutputs {
+            /// Number of supplied output places.
+            count: usize,
+            /// Maximum permitted output places.
+            max: usize,
+        },
+        /// Composite `WorkflowNet` nesting depth exceeds `MAX_COMPOSITE_DEPTH`.
+        CompositeDepthExceeded {
+            /// Resulting composite nesting depth.
+            depth: usize,
+            /// Maximum permitted composite nesting depth.
+            max: usize,
+        },
+    }
+
+    /// Bounded ordered collection of output [`PlaceId`]s for a [`Transition`].
+    ///
+    /// Enforces `len() <= MAX_OUTPUT_PLACES` (`64`, `2x` the expected worst case
+    /// [`EXPECTED_MAX_OUTPUT_PLACES`] = `32`) by construction via a Verus type
+    /// invariant.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    pub struct TransitionOutputs {
+        places: Vec<PlaceId>,
+    }
+
+    #[cfg(all(feature = "verus", verus_keep_ghost))]
+    impl vstd::prelude::View for TransitionOutputs {
+        type V = vstd::prelude::Seq<PlaceId>;
+
+        closed spec fn view(&self) -> vstd::prelude::Seq<PlaceId> {
+            self.places@
+        }
+    }
+
+    impl TransitionOutputs {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.places@.len() <= MAX_OUTPUT_PLACES
+        }
+
+        /// Construct an empty [`TransitionOutputs`] collection (`len == 0`).
+        #[inline]
+        #[must_use]
+        pub const fn empty() -> (out: Self)
+            ensures
+                out@.len() == 0,
+        {
+            Self { places: Vec::new() }
+        }
+
+        /// Construct a single-place [`TransitionOutputs`] collection (`len == 1`).
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::vec_init_then_push,
+            reason = "Verus verifies Vec::with_capacity + push postcondition directly"
+        )]
+        pub fn singleton(place: PlaceId) -> (out: Self)
+            ensures
+                out@.len() == 1,
+                out@[0] == place,
+        {
+            let mut places = Vec::with_capacity(1);
+            places.push(place);
+            Self { places }
+        }
+
+        /// Validate `places` against [`MAX_OUTPUT_PLACES`] (`64`) and construct
+        /// a bounded [`TransitionOutputs`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`TransitionError::TooManyOutputs`] when `places.len() > MAX_OUTPUT_PLACES`.
+        pub fn try_new(places: Vec<PlaceId>) -> (out: Result<Self, TransitionError>)
+            ensures
+                places@.len() <= MAX_OUTPUT_PLACES <==> out is Ok,
+                out matches Ok(bounded) ==> bounded@ == places@,
+                out matches Err(err) ==> err == (TransitionError::TooManyOutputs {
+                    count: places@.len() as usize,
+                    max: MAX_OUTPUT_PLACES,
+                }),
+        {
+            if places.len() > MAX_OUTPUT_PLACES {
+                return Err(TransitionError::TooManyOutputs {
+                    count: places.len(),
+                    max: MAX_OUTPUT_PLACES,
+                });
+            }
+            Ok(Self { places })
+        }
+
+        /// Borrow the validated output [`PlaceId`] slice (`len <= MAX_OUTPUT_PLACES`).
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[PlaceId])
+            ensures
+                out@ == self@,
+                out@.len() <= MAX_OUTPUT_PLACES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.places.as_slice()
+        }
+
+        /// Return the number of output places (`0..=MAX_OUTPUT_PLACES`).
+        #[inline]
+        #[must_use]
+        pub fn len(&self) -> (out: usize)
+            ensures
+                out as nat == self@.len(),
+                out <= MAX_OUTPUT_PLACES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.places.len()
+        }
+
+        /// Return `true` when this collection contains zero output places.
+        #[inline]
+        #[must_use]
+        pub fn is_empty(&self) -> (out: bool)
+            ensures
+                out <==> self@.len() == 0,
+        {
+            self.places.is_empty()
+        }
+
+        /// Return a new [`TransitionOutputs`] with `place` appended when
+        /// `self.len() < MAX_OUTPUT_PLACES`.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`TransitionError::TooManyOutputs`] when appending would
+        /// exceed [`MAX_OUTPUT_PLACES`].
+        pub fn try_push(self, place: PlaceId) -> (out: Result<Self, TransitionError>)
+            ensures
+                self@.len() < MAX_OUTPUT_PLACES <==> out is Ok,
+                out matches Ok(next) ==> next@ == self@.push(place),
+                out matches Err(err) ==> err == (TransitionError::TooManyOutputs {
+                    count: (self@.len() + 1) as usize,
+                    max: MAX_OUTPUT_PLACES,
+                }),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            let mut places = self.places;
+            if places.len() == MAX_OUTPUT_PLACES {
+                return Err(TransitionError::TooManyOutputs {
+                    count: MAX_OUTPUT_PLACES + 1,
+                    max: MAX_OUTPUT_PLACES,
+                });
+            }
+            places.push(place);
+            Ok(Self { places })
+        }
+
+        /// Remap each output [`PlaceId`] in place order, preserving the bounded length.
+        pub(crate) fn map_places<F: Fn(PlaceId) -> PlaceId>(&self, f: F) -> (out: Self)
+            requires
+                forall|p: PlaceId| #[trigger] f.requires((p,)),
+            ensures
+                out@.len() == self@.len(),
+                out@.len() <= MAX_OUTPUT_PLACES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            let len = self.places.len();
+            let mut mapped = Vec::with_capacity(len);
+            let mut idx: usize = 0;
+            while idx < len
+                invariant
+                    idx <= len,
+                    len == self.places@.len(),
+                    len <= MAX_OUTPUT_PLACES,
+                    mapped@.len() == idx,
+                    forall|p: PlaceId| #[trigger] f.requires((p,)),
+                decreases len - idx,
+            {
+                let next = f(self.places[idx]);
+                mapped.push(next);
+                idx += 1;
+            }
+            Self { places: mapped }
+        }
+    }
+}
+
+const _: () = {
+    assert!(MAX_OUTPUT_PLACES == EXPECTED_MAX_OUTPUT_PLACES * 2);
+};
+
+impl Clone for TransitionOutputs {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { places: self.places.clone() }
+    }
+}
+
+impl Default for TransitionOutputs {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl core::ops::Deref for TransitionOutputs {
+    type Target = [PlaceId];
+
+    #[inline]
+    fn deref(&self) -> &[PlaceId] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[PlaceId]> for TransitionOutputs {
+    #[inline]
+    fn as_ref(&self) -> &[PlaceId] {
+        self.as_slice()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for TransitionOutputs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for TransitionOutputs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TransitionOutputsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TransitionOutputsVisitor {
+            type Value = TransitionOutputs;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a sequence of at most {MAX_OUTPUT_PLACES} PlaceIds")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = TransitionOutputs::empty();
+                while let Some(place) = seq.next_element::<PlaceId>()? {
+                    out = out.try_push(place).map_err(serde::de::Error::custom)?;
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_seq(TransitionOutputsVisitor)
+    }
+}
+
+#[cfg(feature = "schemars")]
+#[derive(schemars::JsonSchema)]
+#[expect(dead_code, reason = "tuple field exists to derive JsonSchema for TransitionOutputs")]
+struct RawTransitionOutputs(#[schemars(length(max = 64))] Vec<PlaceId>);
+
+#[cfg(feature = "schemars")]
+impl schemars::JsonSchema for TransitionOutputs {
+    fn schema_name() -> alloc::borrow::Cow<'static, str> {
+        alloc::borrow::Cow::Borrowed("TransitionOutputs")
+    }
+
+    fn schema_id() -> alloc::borrow::Cow<'static, str> {
+        alloc::borrow::Cow::Owned(alloc::format!("{}::TransitionOutputs", module_path!()))
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        RawTransitionOutputs::json_schema(generator)
+    }
 }
 
 impl fmt::Display for TransitionError {
@@ -82,12 +372,12 @@ verin::verus! {
         Composite(Box<WorkflowNet<A, G>>),
     }
 
-    /// Validated `Transition` declaring ordered input ports, output places, and a body.
+    /// Validated `Transition` declaring ordered input ports, bounded output places, and a body.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Transition<A, G = GuardTag> {
         id: TransitionId,
         inputs: Vec<InputPort<G>>,
-        outputs: Vec<PlaceId>,
+        outputs: TransitionOutputs,
         body: TransitionBody<A, G>,
     }
 }
@@ -150,7 +440,7 @@ impl<A: serde::Serialize, G: serde::Serialize> serde::Serialize for Transition<A
         TransitionWireRef {
             id: self.id,
             inputs: &self.inputs,
-            outputs: &self.outputs,
+            outputs: self.outputs.as_slice(),
             body: &self.body,
         }
         .serialize(serializer)
@@ -170,6 +460,23 @@ impl<A, G> Transition<A, G> {
         outputs: Vec<PlaceId>,
         body: TransitionBody<A, G>,
     ) -> Result<Self, TransitionError> {
+        let outputs = TransitionOutputs::try_new(outputs)?;
+        Self::try_with_outputs(id, inputs, outputs, body)
+    }
+
+    /// Validate and construct a `Transition` from pre-validated [`TransitionOutputs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransitionError`] when `inputs` is empty or exceeds
+    /// [`MAX_INPUT_PORTS`], or when composite nesting exceeds
+    /// [`MAX_COMPOSITE_DEPTH`].
+    pub fn try_with_outputs(
+        id: TransitionId,
+        inputs: Vec<InputPort<G>>,
+        outputs: TransitionOutputs,
+        body: TransitionBody<A, G>,
+    ) -> Result<Self, TransitionError> {
         if inputs.is_empty() {
             return Err(TransitionError::EmptyInputs);
         }
@@ -177,12 +484,6 @@ impl<A, G> Transition<A, G> {
             return Err(TransitionError::TooManyInputs {
                 count: inputs.len(),
                 max: MAX_INPUT_PORTS,
-            });
-        }
-        if outputs.len() > MAX_OUTPUT_PLACES {
-            return Err(TransitionError::TooManyOutputs {
-                count: outputs.len(),
-                max: MAX_OUTPUT_PLACES,
             });
         }
         if let TransitionBody::Composite(child) = &body {
@@ -240,6 +541,12 @@ impl<A, G> Transition<A, G> {
     /// Return the slice of output `PlaceId`s written when this `Transition` fires.
     #[must_use]
     pub fn outputs(&self) -> &[PlaceId] {
+        self.outputs.as_slice()
+    }
+
+    /// Return the bounded [`TransitionOutputs`] collection written when this `Transition` fires.
+    #[must_use]
+    pub const fn output_places(&self) -> &TransitionOutputs {
         &self.outputs
     }
 
@@ -263,7 +570,7 @@ impl<A, G> Transition<A, G> {
     pub(crate) const fn from_spliced_parts(
         id: TransitionId,
         inputs: Vec<InputPort<G>>,
-        outputs: Vec<PlaceId>,
+        outputs: TransitionOutputs,
         body: TransitionBody<A, G>,
     ) -> Self {
         Self { id, inputs, outputs, body }
@@ -626,7 +933,7 @@ where
                 const FIELDS: &[&str] = &["id", "inputs", "outputs", "body"];
                 let mut id: Option<TransitionId> = None;
                 let mut inputs: Option<Vec<InputPort<G>>> = None;
-                let mut outputs: Option<Vec<PlaceId>> = None;
+                let mut outputs: Option<TransitionOutputs> = None;
                 let mut body: Option<TransitionBody<A, G>> = None;
 
                 while let Some(key) = map.next_key::<alloc::borrow::Cow<'de, str>>()? {
@@ -663,7 +970,8 @@ where
                 let inputs = inputs.ok_or_else(|| serde::de::Error::missing_field("inputs"))?;
                 let outputs = outputs.ok_or_else(|| serde::de::Error::missing_field("outputs"))?;
                 let body = body.ok_or_else(|| serde::de::Error::missing_field("body"))?;
-                Transition::try_new(id, inputs, outputs, body).map_err(serde::de::Error::custom)
+                Transition::try_with_outputs(id, inputs, outputs, body)
+                    .map_err(serde::de::Error::custom)
             }
         }
 

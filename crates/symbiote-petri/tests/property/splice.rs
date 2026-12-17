@@ -709,7 +709,7 @@ mod workflow_net {
                 } else {
                     let mut expected = vec![mapped_mid; non_exit_reps];
                     expected.extend(core::iter::repeat_n(p_exit, exit_reps * target_reps));
-                    prop_assert_eq!(res, Ok(expected));
+                    prop_assert_eq!(res.map(|outputs| outputs.as_slice().to_vec()), Ok(expected));
                 }
             }
 

@@ -26,8 +26,9 @@ pub use crate::id::{
 };
 pub use crate::marking::Marking;
 pub use crate::net::{
-    MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
-    PetriNetError, Transition, TransitionBody, TransitionError,
+    EXPECTED_MAX_OUTPUT_PLACES, MAX_COMPOSITE_DEPTH, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES,
+    MAX_PLACES, MAX_TRANSITIONS, PetriNet, PetriNetError, Transition, TransitionBody,
+    TransitionError, TransitionOutputs,
 };
 pub use crate::port::InputPort;
 pub use crate::splice::{

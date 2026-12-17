@@ -488,3 +488,126 @@ mod petri_net {
         }
     }
 }
+
+mod transition_outputs {
+    use alloc::vec;
+
+    use crate::id::{GuardTag, PlaceId, TransitionId};
+    use crate::net::{
+        EXPECTED_MAX_OUTPUT_PLACES, MAX_OUTPUT_PLACES, Transition, TransitionBody, TransitionError,
+        TransitionOutputs,
+    };
+    use crate::port::InputPort;
+
+    #[test]
+    fn enforces_bound_supports_constructors_accessors_and_remap() {
+        assert_eq!(EXPECTED_MAX_OUTPUT_PLACES * 2, MAX_OUTPUT_PLACES);
+
+        let empty = TransitionOutputs::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.as_slice(), &[]);
+        assert_eq!(&*empty, &[]);
+        assert_eq!(empty.as_ref(), &[]);
+
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let single = TransitionOutputs::singleton(p1);
+        assert!(!single.is_empty());
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.as_slice(), &[p1]);
+        assert_eq!(single.clone(), single);
+
+        let remapped = single.map_places(|_| p2);
+        assert_eq!(remapped.as_slice(), &[p2]);
+
+        let at_cap = TransitionOutputs::try_new(vec![p1; MAX_OUTPUT_PLACES]);
+        assert!(at_cap.is_ok());
+        if let Ok(at_cap) = at_cap {
+            assert_eq!(at_cap.len(), MAX_OUTPUT_PLACES);
+            assert_eq!(
+                at_cap.try_push(p2),
+                Err(TransitionError::TooManyOutputs {
+                    count: MAX_OUTPUT_PLACES + 1,
+                    max: MAX_OUTPUT_PLACES,
+                })
+            );
+        }
+
+        assert_eq!(
+            TransitionOutputs::try_new(vec![p1; MAX_OUTPUT_PLACES + 1]),
+            Err(TransitionError::TooManyOutputs {
+                count: MAX_OUTPUT_PLACES + 1,
+                max: MAX_OUTPUT_PLACES,
+            })
+        );
+
+        let pushed = TransitionOutputs::empty().try_push(p1).and_then(|o| o.try_push(p2));
+        assert!(pushed.is_ok());
+        if let Ok(outputs) = pushed {
+            assert_eq!(outputs.as_slice(), &[p1, p2]);
+            let tr = Transition::try_with_outputs(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None::<GuardTag>)],
+                outputs.clone(),
+                TransitionBody::Atomic(1u8),
+            );
+            assert!(tr.is_ok());
+            if let Ok(tr) = tr {
+                assert_eq!(tr.output_places(), &outputs);
+                assert_eq!(tr.outputs(), &[p1, p2]);
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod deserialize {
+        #[expect(
+            clippy::module_inception,
+            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
+        )]
+        mod deserialize {
+            use alloc::vec;
+
+            use crate::id::PlaceId;
+            use crate::net::{MAX_OUTPUT_PLACES, TransitionOutputs};
+
+            #[test]
+            fn round_trips_and_rejects_oversized_or_wrong_type_wire_values() {
+                let p1 = PlaceId::const_new::<1>();
+                let valid = TransitionOutputs::try_new(vec![p1; MAX_OUTPUT_PLACES]);
+                assert!(valid.is_ok());
+                if let Ok(valid) = valid {
+                    let encoded = serde_json::to_string(&valid);
+                    assert!(encoded.is_ok());
+                    if let Ok(encoded) = encoded {
+                        let decoded = serde_json::from_str::<TransitionOutputs>(&encoded);
+                        assert_eq!(decoded.ok(), Some(valid));
+                    }
+                }
+
+                let oversized =
+                    serde_json::to_string(&vec![1u16; MAX_OUTPUT_PLACES + 1]).unwrap_or_default();
+                assert!(serde_json::from_str::<TransitionOutputs>(&oversized).is_err());
+                assert!(serde_json::from_str::<TransitionOutputs>("123").is_err());
+                assert!(serde_json::from_str::<TransitionOutputs>("[0]").is_err());
+            }
+        }
+    }
+
+    #[cfg(feature = "schemars")]
+    mod json_schema {
+        use schemars::JsonSchema;
+
+        use crate::net::TransitionOutputs;
+
+        #[test]
+        fn exports_bounded_array_schema_with_stable_name_and_id() {
+            assert_eq!(TransitionOutputs::schema_name(), "TransitionOutputs");
+            assert!(TransitionOutputs::schema_id().ends_with("::TransitionOutputs"));
+            let schema = schemars::schema_for!(TransitionOutputs);
+            let serialized = serde_json::to_string(&schema).unwrap_or_default();
+            assert!(serialized.contains("\"maxItems\":64"));
+        }
+    }
+}

@@ -1,12 +1,13 @@
 //! Safe immutable `Splice` rewriting a target `Transition`'s outgoing continuation.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId, WorkflowEndpoints};
-use crate::net::{MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition};
+use crate::net::{
+    MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition, TransitionOutputs,
+};
 use crate::port::InputPort;
 use crate::proofs::{
     allocate_fresh_place_ids, allocate_fresh_transition_ids, count_place_occurrences,
@@ -486,7 +487,7 @@ fn rewrite_child_outputs(
     target_outputs: &[PlaceId],
     place_map: &PlaceMap,
     child_tr_id: TransitionId,
-) -> Result<Vec<PlaceId>, SpliceError> {
+) -> Result<TransitionOutputs, SpliceError> {
     let mut mapped_outputs = Vec::new();
     for &out_place in child_outputs {
         if out_place == child_exit {
@@ -495,14 +496,19 @@ fn rewrite_child_outputs(
             mapped_outputs.push(place_map[&out_place]);
         }
     }
-    if mapped_outputs.len() > MAX_OUTPUT_PLACES {
-        return Err(SpliceError::OutputPortLimitExceeded {
-            transition: child_tr_id,
-            count: mapped_outputs.len(),
-            max: MAX_OUTPUT_PLACES,
-        });
-    }
-    Ok(mapped_outputs)
+    let count = mapped_outputs.len();
+    TransitionOutputs::try_new(mapped_outputs).map_err(|_| SpliceError::OutputPortLimitExceeded {
+        transition: child_tr_id,
+        count,
+        max: MAX_OUTPUT_PLACES,
+    })
+}
+
+fn remap_transition_outputs(
+    outputs: &TransitionOutputs,
+    place_map: &PlaceMap,
+) -> TransitionOutputs {
+    outputs.map_places(|out_place| place_map[&out_place])
 }
 
 fn validate_splice_preconditions<'a, A, G>(
@@ -541,7 +547,7 @@ fn assemble_spliced_workflow<A: Clone, G: Clone>(
             new_transitions.push(Transition::from_spliced_parts(
                 parent_tr.id(),
                 parent_tr.inputs().to_vec(),
-                vec![spliced_entry],
+                TransitionOutputs::singleton(spliced_entry),
                 parent_tr.body().clone(),
             ));
         } else {
@@ -604,8 +610,7 @@ fn assemble_isolated_splice<A: Clone, G: Clone>(
                 InputPort::new(mapped_place, port.kind(), port.guard().cloned())
             })
             .collect();
-        let mapped_outputs: Vec<PlaceId> =
-            child_tr.outputs().iter().map(|out_place| place_map[out_place]).collect();
+        let mapped_outputs = remap_transition_outputs(child_tr.output_places(), &place_map);
         remapped_transitions.push(Transition::from_spliced_parts(
             mapped_id,
             mapped_inputs,
