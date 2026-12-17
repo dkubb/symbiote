@@ -70,8 +70,9 @@ use self::execution::{
     BudgetStopDisposition, check_normal_in_doubt_halt, classify_budget_stop, finalize_plan_summary,
 };
 use self::execution::{
-    PlanLoopParams, catalog_for_mode, catalog_ids_for_mode, drive_plan_coordinator,
-    execute_fresh_in_memory, initial_plan_context,
+    PlanLoopParams, WorktreeProvenanceTracker, catalog_for_mode, catalog_ids_for_mode,
+    drive_plan_coordinator, execute_fresh_in_memory, initial_plan_context,
+    load_active_worktree_starts,
 };
 use self::ndjson::format_session_recovered_ndjson;
 #[cfg(test)]
@@ -288,6 +289,7 @@ fn validate_resume_state_readonly(
         requested_capacity,
     )?);
     validated.require_verified_contexts()?;
+    drop(crate::provenance::load_provenance_index_readonly(dir)?);
     Ok(validated)
 }
 
@@ -430,9 +432,11 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
         |_| Ok(()),
         |_| Ok(()),
     )?;
-    let artifact_store = SessionPersistence::open(store.dir())
-        .and_then(|persistence| persistence.open_artifact_store())
-        .map_err(RuntimeError::Store)?;
+    let canonical_dir = store.dir().to_path_buf();
+    let persistence = SessionPersistence::open(&canonical_dir).map_err(RuntimeError::Store)?;
+    let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
+    let mut provenance_artifacts =
+        persistence.open_artifact_store().map_err(RuntimeError::Store)?;
     let mut coord = Coordinator::with_context_sink(
         store,
         catalog_for_mode(bindings.run_config.catalog),
@@ -451,7 +455,13 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
         GuardTag::const_new::<1>(),
     )?;
     progress(&format_fact_progress_ndjson(&started, params.compiled));
-    drive_plan_coordinator(&mut coord, session_id, params, sleep, progress)
+    let mut tracker = WorktreeProvenanceTracker::new(
+        &canonical_dir,
+        &mut provenance_artifacts,
+        params.steps,
+        std::collections::BTreeMap::new(),
+    );
+    drive_plan_coordinator(&mut coord, session_id, params, Some(&mut tracker), sleep, progress)
 }
 
 fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
@@ -495,6 +505,9 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         .map_err(|err| err.0)?;
     let canonical_dir = store.dir().to_path_buf();
     let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
+    let mut provenance_artifacts =
+        persistence.open_artifact_store().map_err(RuntimeError::Store)?;
+    let active_starts = load_active_worktree_starts(&canonical_dir, &provenance_artifacts)?;
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         catalog_for_mode(resolved_config.catalog),
@@ -517,7 +530,20 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         PlanLoopParams { effective_capacity: effective_config.capacity, ..*params };
     let recovered_count = coord.view().event_log().accepted().len();
     progress(&format_session_recovered_ndjson(recovered_session, recovered_count));
-    drive_plan_coordinator(&mut coord, recovered_session, &resumed_params, sleep, progress)
+    let mut tracker = WorktreeProvenanceTracker::new(
+        &canonical_dir,
+        &mut provenance_artifacts,
+        steps,
+        active_starts,
+    );
+    drive_plan_coordinator(
+        &mut coord,
+        recovered_session,
+        &resumed_params,
+        Some(&mut tracker),
+        sleep,
+        progress,
+    )
 }
 
 #[expect(
@@ -649,6 +675,7 @@ where
     let params = PlanLoopParams {
         options,
         compiled: &compiled,
+        steps: steps.as_slice(),
         effective_capacity: fresh_capacity,
         max_ticks: options.max_ticks,
         poll_ms: options.poll_ms,

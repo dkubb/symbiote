@@ -2,23 +2,31 @@
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use symbiote_adapter_cli::{ConcurrentCliWorkerPort, ProcessSpawner};
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
-    CapabilityId, Fact, JobId, JobPhase, RetrySafetyEvidence, RetryWitnessId, SessionId,
+    CapabilityId, ExecutionView, Fact, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence,
+    RetryWitnessId, SessionId,
 };
-use symbiote_petri::GuardTag;
+use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
 use symbiote_runtime::{
     ArtifactStore, ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore,
     InMemoryArtifactStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, TickMode,
     TickOutcome,
 };
-use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+use symbiote_scheduler::{
+    Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
+};
 
 use crate::cli::{CatalogMode, MaxBlockedPolls, MaxTicks, PollIntervalMs, RunPlanOptions};
+use crate::provenance::{
+    GitCommitOid, WorktreeCommitProvenance, WorktreeCommitSpan, load_provenance_index_readonly,
+    load_worktree_commit_span, probe_git_head_oid, record_worktree_commit_provenance,
+};
 use crate::session::{
     AppError, BudgetStopResumability, HaltKind, ScopeRollupList, build_starter_catalog,
     checked_context, checked_event_count, derive_final_context, starter_catalog_ids,
@@ -30,15 +38,135 @@ use super::ndjson::{
     format_in_doubt_halted_ndjson, format_report_refused_ndjson,
 };
 use super::routing::compiled_binding_for_job;
-use super::types::{BlockedPollCount, InDoubtJobList, InDoubtJobSummary, PlanRunSummary};
+use super::types::{
+    BlockedPollCount, CompiledStepSummary, InDoubtJobList, InDoubtJobSummary, PlanRunSummary,
+};
 
 pub(super) struct PlanLoopParams<'a> {
     pub(super) options: &'a RunPlanOptions,
     pub(super) compiled: &'a CompiledPlan,
+    pub(super) steps: &'a [CompiledStepSummary],
     pub(super) effective_capacity: Capacity,
     pub(super) max_ticks: MaxTicks,
     pub(super) poll_ms: PollIntervalMs,
     pub(super) max_blocked_polls: MaxBlockedPolls,
+}
+
+pub(super) struct WorktreeProvenanceTracker<'a> {
+    state_dir: &'a Path,
+    artifacts: &'a mut dyn ArtifactStore,
+    workdirs_by_transition: BTreeMap<TransitionId, &'a Path>,
+    active_starts: BTreeMap<JobId, GitCommitOid>,
+    pending_start: Option<(JobId, GitCommitOid)>,
+}
+
+impl<'a> WorktreeProvenanceTracker<'a> {
+    pub(super) fn new(
+        state_dir: &'a Path,
+        artifacts: &'a mut dyn ArtifactStore,
+        steps: &'a [CompiledStepSummary],
+        active_starts: BTreeMap<JobId, GitCommitOid>,
+    ) -> Self {
+        let mut workdirs_by_transition = BTreeMap::new();
+        for step in steps {
+            if let CompiledStepSummary::Task { transition_id, working_dir, .. } = step {
+                let _ =
+                    workdirs_by_transition.insert(*transition_id, Path::new(working_dir.as_str()));
+            }
+        }
+        Self { state_dir, artifacts, workdirs_by_transition, active_starts, pending_start: None }
+    }
+
+    fn workdir_for_job(&self, view: ExecutionView<'_>, job_id: JobId) -> Option<&'a Path> {
+        let record = view.job(job_id)?;
+        if record.scope != ROOT_SCOPE_ID {
+            return None;
+        }
+        self.workdirs_by_transition.get(&record.transition).copied()
+    }
+
+    pub(super) fn prepare_for_tick(
+        &mut self,
+        view: ExecutionView<'_>,
+        policy: SchedulerPolicy<CausalFifoRanker>,
+        tick_mode: TickMode,
+    ) {
+        self.pending_start = None;
+        if tick_mode != TickMode::Normal {
+            return;
+        }
+        if let SessionDisposition::Selected(batch) = plan_submissions(&view, &policy) {
+            let next_job = batch.as_slice()[0];
+            if let Some(dir) = self.workdir_for_job(view, next_job)
+                && let Some(oid) = probe_git_head_oid(dir)
+            {
+                self.pending_start = Some((next_job, oid));
+            }
+        }
+    }
+
+    pub(super) fn on_progressed_fact(
+        &mut self,
+        view: ExecutionView<'_>,
+        fact: &Fact,
+    ) -> Result<(), AppError> {
+        match fact {
+            Fact::JobSubmitted { job, .. } => {
+                let start = self
+                    .pending_start
+                    .take()
+                    .filter(|(pending_job, _)| *pending_job == *job)
+                    .map(|(_, oid)| oid)
+                    .or_else(|| self.workdir_for_job(view, *job).and_then(probe_git_head_oid));
+                if let Some(start_commit) = start {
+                    let span = WorktreeCommitSpan::started(start_commit.clone());
+                    drop(record_worktree_commit_provenance(
+                        self.state_dir,
+                        self.artifacts,
+                        *job,
+                        &span,
+                    )?);
+                    drop(self.active_starts.insert(*job, start_commit));
+                }
+            }
+            Fact::JobSucceeded { job, .. }
+            | Fact::JobFailed { job, .. }
+            | Fact::JobCancelled { job, .. } => {
+                if let Some((start_commit, end_commit)) = self
+                    .active_starts
+                    .remove(job)
+                    .zip(self.workdir_for_job(view, *job).and_then(probe_git_head_oid))
+                {
+                    let span = WorktreeCommitSpan::completed(start_commit, end_commit);
+                    drop(record_worktree_commit_provenance(
+                        self.state_dir,
+                        self.artifacts,
+                        *job,
+                        &span,
+                    )?);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn load_active_worktree_starts(
+    state_dir: &Path,
+    artifacts: &dyn ArtifactStore,
+) -> Result<BTreeMap<JobId, GitCommitOid>, AppError> {
+    let index = load_provenance_index_readonly(state_dir)?;
+    let mut starts = BTreeMap::new();
+    for (&job_id, digest) in index.worktree_commits() {
+        if let WorktreeCommitProvenance::Resolved { span, .. } =
+            load_worktree_commit_span(artifacts, digest)
+            && !span.is_complete()
+        {
+            drop(starts.insert(job_id, span.start_commit));
+        }
+    }
+    Ok(starts)
 }
 
 pub(super) enum TerminalViewOutcome {
@@ -530,6 +658,7 @@ pub(super) fn drive_plan_coordinator<S, C, SP, Clk, A>(
     coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
     session_id: SessionId,
     params: &PlanLoopParams<'_>,
+    mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError>
@@ -575,7 +704,15 @@ where
 
         let tick_mode =
             if matches!(mode, LoopMode::Normal) { TickMode::Normal } else { TickMode::DrainOnly };
+        if let Some(tracker) = worktree_tracker.as_deref_mut() {
+            tracker.prepare_for_tick(coord.view(), *coord.policy(), tick_mode);
+        }
         let outcome = coord.tick_with_mode(tick_mode)?;
+        if let TickOutcome::Progressed(ref accepted) = outcome
+            && let Some(tracker) = worktree_tracker.as_deref_mut()
+        {
+            tracker.on_progressed_fact(coord.view(), accepted.payload())?;
+        }
         match apply_tick_outcome(
             outcome,
             coord.view(),
@@ -748,5 +885,5 @@ pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::
         GuardTag::const_new::<1>(),
     )?;
     progress(&format_fact_progress_ndjson(&started, params.compiled));
-    drive_plan_coordinator(&mut coord, session_id, params, sleep, progress)
+    drive_plan_coordinator(&mut coord, session_id, params, None, sleep, progress)
 }

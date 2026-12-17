@@ -690,3 +690,257 @@ mod provenance_index {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod provenance_writers {
+    use super::super::{
+        ProvenanceAppendOps, append_provenance_bytes_with, encode_json_bytes,
+        record_reconcile_rationale_provenance, record_worktree_commit_provenance,
+        store_reconcile_rationale_artifact, store_worktree_commit_span,
+    };
+    use super::*;
+
+    struct FailingSerialize;
+
+    impl serde::Serialize for FailingSerialize {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("injected serialize failure"))
+        }
+    }
+
+    #[test]
+    fn stores_and_records_worktree_and_reconcile_provenance_and_handles_errors() {
+        let checked = (|| -> Option<()> {
+            assert!(matches!(
+                encode_json_bytes(&FailingSerialize, "provenance"),
+                Err(AppError::InvalidConfig { field: "provenance", .. })
+            ));
+
+            let tmp = TempProvDir::new("writers").ok()?;
+            let mut store = InMemoryArtifactStore::new();
+            let c1 = sha1_oid('a')?;
+            let c2 = sha1_oid('b')?;
+            let job = JobId::const_new::<1>();
+            let sid = SessionId::const_new::<1>();
+
+            let d1 = record_worktree_commit_provenance(
+                tmp.path(),
+                &mut store,
+                job,
+                &WorktreeCommitSpan::started(c1.clone()),
+            )
+            .ok()?;
+            let d2 = record_worktree_commit_provenance(
+                tmp.path(),
+                &mut store,
+                job,
+                &WorktreeCommitSpan::completed(c1.clone(), c2.clone()),
+            )
+            .ok()?;
+            assert_ne!(d1, d2);
+
+            let evidence = ReconcileEvidence::from_str("operator confirmed exit").ok()?;
+            let witness = derive_retry_witness_id(sid, job, &evidence);
+            let rec_digest = store_reconcile_rationale_artifact(&mut store, &evidence).ok()?;
+            record_reconcile_rationale_provenance(tmp.path(), job, Some(witness), &rec_digest)
+                .ok()?;
+            record_reconcile_rationale_provenance(tmp.path(), job, None, &rec_digest).ok()?;
+
+            let index = load_provenance_index_readonly(tmp.path()).ok()?;
+            assert_eq!(index.worktree_commits().get(&job), Some(&d2));
+            assert_eq!(
+                load_worktree_commit_span(&store, &d2),
+                WorktreeCommitProvenance::Resolved {
+                    artifact_digest: d2,
+                    span: WorktreeCommitSpan::completed(c1.clone(), c2),
+                }
+            );
+            assert_eq!(
+                index.reconcile_entries(job),
+                &[(Some(witness), rec_digest.clone()), (None, rec_digest.clone())]
+            );
+            assert_eq!(
+                load_reconcile_rationale_artifact(
+                    &store,
+                    Some(sid),
+                    job,
+                    Some(witness),
+                    &rec_digest
+                ),
+                ReconcileRationaleProvenance::Resolved {
+                    witness_id: Some(witness),
+                    artifact_digest: rec_digest,
+                    rationale: evidence.clone(),
+                }
+            );
+
+            // ArtifactStore::put capacity errors propagate as Runtime(Artifact(_)).
+            let mut tiny_store = InMemoryArtifactStore::with_max_bytes(1);
+            assert!(matches!(
+                store_worktree_commit_span(&mut tiny_store, &WorktreeCommitSpan::started(c1)),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Artifact(_)))
+            ));
+            assert!(matches!(
+                store_reconcile_rationale_artifact(&mut tiny_store, &evidence),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Artifact(_)))
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn sync_provenance_dir_with_fails_closed_on_open_and_sync_errors() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempProvDir::new("dir-sync").ok()?;
+            #[cfg(unix)]
+            {
+                assert!(matches!(
+                    super::super::sync_provenance_dir_with(
+                        tmp.path(),
+                        &mut |_| Err(io::Error::other("open fail")),
+                        &mut fs::File::sync_all,
+                    ),
+                    Err(AppError::Io { operation: "open provenance state directory", .. })
+                ));
+                assert!(matches!(
+                    super::super::sync_provenance_dir_with(
+                        tmp.path(),
+                        &mut |p| fs::File::open(p),
+                        &mut |_| Err(io::Error::other("sync fail")),
+                    ),
+                    Err(AppError::Io { operation: "sync provenance state directory", .. })
+                ));
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn append_provenance_bytes_with_fails_closed_on_open_and_metadata_errors() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempProvDir::new("io-hooks-open").ok()?;
+            let log_path = tmp.path().join(PROVENANCE_LOG_FILE_NAME);
+            fs::write(&log_path, b"").ok()?;
+
+            let open_ok = |p: &Path| fs::OpenOptions::new().create(true).append(true).open(p);
+            let dir_meta = fs::metadata(tmp.path()).ok()?;
+
+            assert!(matches!(
+                append_provenance_bytes_with(
+                    tmp.path(),
+                    &log_path,
+                    b"{}\n",
+                    true,
+                    &mut ProvenanceAppendOps {
+                        open: &mut |_| Err(io::Error::other("open fail")),
+                        meta: &mut fs::File::metadata,
+                        write: &mut |_, _| Ok(()),
+                        sync_file: &mut |_| Ok(()),
+                        sync_dir: &mut |_| Ok(()),
+                    },
+                ),
+                Err(AppError::Io { operation: "open provenance log for append", .. })
+            ));
+            assert!(matches!(
+                append_provenance_bytes_with(
+                    tmp.path(),
+                    &log_path,
+                    b"{}\n",
+                    true,
+                    &mut ProvenanceAppendOps {
+                        open: &mut |p| open_ok(p),
+                        meta: &mut |_| Err(io::Error::other("meta fail")),
+                        write: &mut |_, _| Ok(()),
+                        sync_file: &mut |_| Ok(()),
+                        sync_dir: &mut |_| Ok(()),
+                    },
+                ),
+                Err(AppError::Io { operation: "inspect provenance log", .. })
+            ));
+            assert!(matches!(
+                append_provenance_bytes_with(
+                    tmp.path(),
+                    &log_path,
+                    b"{}\n",
+                    true,
+                    &mut ProvenanceAppendOps {
+                        open: &mut |p| open_ok(p),
+                        meta: &mut |_| Ok(dir_meta.clone()),
+                        write: &mut |_, _| Ok(()),
+                        sync_file: &mut |_| Ok(()),
+                        sync_dir: &mut |_| Ok(()),
+                    },
+                ),
+                Err(AppError::Io { operation: "open provenance log for append", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn append_provenance_bytes_with_fails_closed_on_write_and_sync_errors() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempProvDir::new("io-hooks-write").ok()?;
+            let log_path = tmp.path().join(PROVENANCE_LOG_FILE_NAME);
+            fs::write(&log_path, b"").ok()?;
+
+            let open_ok = |p: &Path| fs::OpenOptions::new().create(true).append(true).open(p);
+
+            assert!(matches!(
+                append_provenance_bytes_with(
+                    tmp.path(),
+                    &log_path,
+                    b"{}\n",
+                    true,
+                    &mut ProvenanceAppendOps {
+                        open: &mut |p| open_ok(p),
+                        meta: &mut fs::File::metadata,
+                        write: &mut |_, _| Err(io::Error::other("write fail")),
+                        sync_file: &mut |_| Ok(()),
+                        sync_dir: &mut |_| Ok(()),
+                    },
+                ),
+                Err(AppError::Io { operation: "append provenance log", .. })
+            ));
+            assert!(matches!(
+                append_provenance_bytes_with(
+                    tmp.path(),
+                    &log_path,
+                    b"{}\n",
+                    true,
+                    &mut ProvenanceAppendOps {
+                        open: &mut |p| open_ok(p),
+                        meta: &mut fs::File::metadata,
+                        write: &mut |_, _| Ok(()),
+                        sync_file: &mut |_| Err(io::Error::other("sync_data fail")),
+                        sync_dir: &mut |_| Ok(()),
+                    },
+                ),
+                Err(AppError::Io { operation: "sync provenance log", .. })
+            ));
+            assert!(matches!(
+                append_provenance_bytes_with(
+                    tmp.path(),
+                    &log_path,
+                    b"{}\n",
+                    false,
+                    &mut ProvenanceAppendOps {
+                        open: &mut |p| open_ok(p),
+                        meta: &mut fs::File::metadata,
+                        write: &mut |_, _| Ok(()),
+                        sync_file: &mut |_| Ok(()),
+                        sync_dir: &mut |_| Err(AppError::Io {
+                            operation: "sync provenance state directory",
+                            detail: "injected".to_owned(),
+                        }),
+                    },
+                ),
+                Err(AppError::Io { operation: "sync provenance state directory", .. })
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

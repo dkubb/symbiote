@@ -57,14 +57,28 @@ impl Drop for TempReconcileDir {
     }
 }
 
-fn snapshot_dir(dir: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
+fn snapshot_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Option<()> {
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let bytes = fs::read(entry.path()).ok()?;
-        out.insert(name, bytes);
+        let path = entry.path();
+        if path.is_dir() {
+            snapshot_dir_recursive(root, &path, out)?;
+        } else {
+            let rel = path.strip_prefix(root).ok()?.to_string_lossy().into_owned();
+            let bytes = fs::read(&path).ok()?;
+            drop(out.insert(rel, bytes));
+        }
     }
+    Some(())
+}
+
+fn snapshot_dir(dir: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    snapshot_dir_recursive(dir, dir, &mut out)?;
     Some(out)
 }
 
@@ -1258,5 +1272,110 @@ mod reconciled_job_list {
                 assert_eq!(checked, Some(()));
             }
         }
+    }
+}
+
+mod reconcile_rationale_provenance {
+    use super::*;
+
+    #[test]
+    fn persists_rationale_for_retried_and_cancelled_jobs_and_refuses_corrupt_provenance_readonly() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("rationale-prov").ok()?;
+            let state_dir = tmp.state_dir()?;
+            let session_id = SessionId::const_new::<1>();
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            let ev_retry = ReconcileEvidence::from_str("operator confirmed worker exited").ok()?;
+            let summary_retry = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(j2),
+                evidence: ev_retry.clone(),
+                format: OutputFormat::Text,
+            })
+            .ok()?;
+            assert_eq!(summary_retry.reconciled_jobs.len(), 1);
+
+            let status = crate::status::inspect_session_status(&state_dir).ok()?;
+            let job2_status = status.jobs.iter().find(|j| j.job_id == j2)?;
+            let expected_witness = derive_retry_witness_id(session_id, j2, &ev_retry);
+            assert_eq!(job2_status.reconciliations.len(), 1);
+            assert!(matches!(
+                &job2_status.reconciliations[0],
+                crate::provenance::ReconcileRationaleProvenance::Resolved {
+                    witness_id: Some(w),
+                    rationale,
+                    ..
+                } if *w == expected_witness && rationale == &ev_retry
+            ));
+
+            // Corrupt provenance.jsonl refuses reconcile read-only without mutating state_dir.
+            let prov_path = tmp.path.join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
+            let backup = fs::read(&prov_path).ok()?;
+            fs::write(&prov_path, b"corrupt-json\n").ok()?;
+            let before = snapshot_dir(&tmp.path)?;
+            let refused = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::Job(j3),
+                evidence: ev_retry,
+                format: OutputFormat::Text,
+            });
+            assert!(matches!(refused, Err(AppError::InvalidConfig { field: "provenance", .. })));
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
+            fs::write(&prov_path, backup).ok()?;
+
+            // Cancel-requested job persists rationale with witness_id: None.
+            let cancel_tmp = TempReconcileDir::new("rationale-cancel").ok()?;
+            let cancel_dir = cancel_tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&cancel_dir)?;
+            let persistence = SessionPersistence::open(cancel_dir.as_str()).ok()?;
+            let (ev_store, ctx_log, ctxs) = persistence.open_session_logs::<String>().ok()?;
+            let mut coord = Coordinator::recover_with_context_sink(
+                ev_store,
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                ScriptedWorker::default(),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            )
+            .ok()?;
+            coord
+                .worker_mut()
+                .reports
+                .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j2 });
+            drop(coord.tick().ok()?);
+            drop(coord.request_cancel(j2).ok()?);
+            drop(coord.mark_in_doubt(j2).ok()?);
+            drop(coord);
+
+            let ev_cancel =
+                ReconcileEvidence::from_str("operator confirmed cancelled worker stopped").ok()?;
+            let cancel_summary = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: cancel_dir.clone(),
+                target: ReconcileTarget::Job(j2),
+                evidence: ev_cancel.clone(),
+                format: OutputFormat::Text,
+            })
+            .ok()?;
+            assert!(matches!(
+                cancel_summary.reconciled_jobs[0].resolution,
+                ReconcileResolution::Cancelled { .. }
+            ));
+            let cancel_status = crate::status::inspect_session_status(&cancel_dir).ok()?;
+            let jc_status = cancel_status.jobs.iter().find(|j| j.job_id == j2)?;
+            assert_eq!(jc_status.reconciliations.len(), 1);
+            assert!(matches!(
+                &jc_status.reconciliations[0],
+                crate::provenance::ReconcileRationaleProvenance::Resolved {
+                    witness_id: None,
+                    rationale,
+                    ..
+                } if rationale == &ev_cancel
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

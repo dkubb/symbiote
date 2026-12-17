@@ -29,6 +29,10 @@ use symbiote_runtime::{
 
 use crate::cli::{ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath};
 use crate::plan_runner::BoundedListError;
+use crate::provenance::{
+    load_provenance_index_readonly, record_reconcile_rationale_provenance,
+    store_reconcile_rationale_artifact,
+};
 use crate::session::{AppError, EventCount, checked_event_count};
 use crate::status::{MAX_STATUS_JOBS, StatusDisposition, classify_offline_status_disposition};
 
@@ -474,7 +478,9 @@ fn validate_reconcile_contexts_and_targets(
         ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
             .map_err(RuntimeError::Kernel)?,
     );
-    drop(crate::plan_runner::load_persisted_status_plan(Path::new(options.state_dir.as_str()))?);
+    let state_dir_path = Path::new(options.state_dir.as_str());
+    drop(crate::plan_runner::load_persisted_status_plan(state_dir_path)?);
+    drop(load_provenance_index_readonly(state_dir_path)?);
     let targets = select_target_jobs(state.view(), options.target)?;
     validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
@@ -519,7 +525,13 @@ fn validate_reconcile_readonly(
     let view = validated.state().view();
     let session_id = require_reconcile_session_id(view)?;
     validated.require_verified_contexts()?;
+    validated
+        .persistence()
+        .open_readonly_artifact_store()
+        .check_directory_health()
+        .map_err(RuntimeError::Store)?;
     drop(crate::plan_runner::load_persisted_status_plan(dir)?);
+    drop(load_provenance_index_readonly(dir)?);
     let targets = select_target_jobs(view, options.target)?;
     validate_retry_evidence_headroom(view, session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(view, session_id, &targets, &options.evidence, max_events)?;
@@ -616,6 +628,10 @@ fn reconcile_session_jobs_with_max_events(
     let targets = select_target_jobs(coord.view(), options.target)?;
     validate_retry_evidence_headroom(coord.view(), session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(coord.view(), session_id, &targets, &options.evidence, max_events)?;
+    let canonical_dir = coord.store().dir().to_path_buf();
+    let mut artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
+    let rationale_digest =
+        store_reconcile_rationale_artifact(&mut artifact_store, &options.evidence)?;
     let mut reconciled = Vec::with_capacity(targets.len());
 
     for job_id in targets {
@@ -629,6 +645,7 @@ fn reconcile_session_jobs_with_max_events(
         }
         let resolution = if cancel_requested {
             let cancelled = coord.resolve_in_doubt_cancelled(job_id)?;
+            record_reconcile_rationale_provenance(&canonical_dir, job_id, None, &rationale_digest)?;
             ReconcileResolution::Cancelled { cancelled_event: cancelled.id() }
         } else {
             let witness = derive_retry_witness_id(session_id, job_id, &options.evidence);
@@ -641,6 +658,12 @@ fn reconcile_session_jobs_with_max_events(
                 coord.record_retry_evidence(job_id, expected_safety)?.id()
             };
             let retried = coord.retry_job(job_id, evidence_event)?;
+            record_reconcile_rationale_provenance(
+                &canonical_dir,
+                job_id,
+                Some(witness),
+                &rationale_digest,
+            )?;
             let replacement_job = extract_replacement_job(job_id, retried.payload())?;
             ReconcileResolution::Retried { replacement_job, evidence_event }
         };

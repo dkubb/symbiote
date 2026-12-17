@@ -8,14 +8,14 @@
 use core::num::NonZeroU8;
 use core::ops::Deref;
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use symbiote_kernel::{
     ArtifactDigest, JobId, MAX_RETRY_EVIDENCE_PER_JOB, RetryWitnessId, SessionId,
 };
-use symbiote_runtime::{ArtifactLookup, ArtifactStatus, ArtifactStore};
+use symbiote_runtime::{ArtifactLookup, ArtifactStatus, ArtifactStore, RuntimeError};
 
 use crate::cli::ReconcileEvidence;
 use crate::plan_runner::{BoundedList, BoundedListError};
@@ -423,7 +423,7 @@ pub fn probe_git_head_oid(dir: &Path) -> Option<GitCommitOid> {
     resolve_ref_target(&git_dir, &common_dir, &head)
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorktreeCommitArtifactWire {
     format_version: u8,
@@ -432,7 +432,7 @@ struct WorktreeCommitArtifactWire {
     end_commit: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReconcileRationaleArtifactWire {
     format_version: u8,
@@ -440,7 +440,7 @@ struct ReconcileRationaleArtifactWire {
     rationale: String,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum ProvenanceIndexLineWire {
     WorktreeCommits {
@@ -454,6 +454,33 @@ enum ProvenanceIndexLineWire {
         witness_id: Option<u64>,
         artifact_digest: String,
     },
+}
+
+fn encode_json_bytes<T: serde::Serialize>(
+    value: &T,
+    field: &'static str,
+) -> Result<Vec<u8>, AppError> {
+    serde_json::to_vec(value)
+        .map_err(|err| AppError::InvalidConfig { field, detail: err.to_string() })
+}
+
+/// Persist a [`WorktreeCommitSpan`] as a content-addressed JSON blob in `artifacts`.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if serialization or `ArtifactStore::put` fails.
+pub(crate) fn store_worktree_commit_span<A: ArtifactStore + ?Sized>(
+    artifacts: &mut A,
+    span: &WorktreeCommitSpan,
+) -> Result<ArtifactDigest, AppError> {
+    let wire = WorktreeCommitArtifactWire {
+        format_version: ProvenanceFormatVersion::CURRENT.as_u8(),
+        kind: WORKTREE_ARTIFACT_KIND.to_owned(),
+        start_commit: span.start_commit.as_str().to_owned(),
+        end_commit: span.end_commit.as_ref().map(|oid| oid.as_str().to_owned()),
+    };
+    let bytes = encode_json_bytes(&wire, "worktree_commits")?;
+    artifacts.put(&bytes).map_err(|err| AppError::Runtime(RuntimeError::Artifact(err)))
 }
 
 fn decode_worktree_commit_span_bytes(
@@ -496,7 +523,7 @@ fn decode_worktree_commit_span_bytes(
 
 /// Resolve and integrity-verify a [`WorktreeCommitSpan`] artifact from `artifacts`.
 #[must_use]
-pub(crate) fn load_worktree_commit_span<A: ArtifactStore>(
+pub(crate) fn load_worktree_commit_span<A: ArtifactStore + ?Sized>(
     artifacts: &A,
     digest: &ArtifactDigest,
 ) -> WorktreeCommitProvenance {
@@ -518,6 +545,24 @@ pub(crate) fn load_worktree_commit_span<A: ArtifactStore>(
             },
         },
     }
+}
+
+/// Persist an operator-supplied [`ReconcileEvidence`] rationale as a content-addressed JSON blob.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if serialization or `ArtifactStore::put` fails.
+pub(crate) fn store_reconcile_rationale_artifact<A: ArtifactStore>(
+    artifacts: &mut A,
+    evidence: &ReconcileEvidence,
+) -> Result<ArtifactDigest, AppError> {
+    let wire = ReconcileRationaleArtifactWire {
+        format_version: ProvenanceFormatVersion::CURRENT.as_u8(),
+        kind: RECONCILE_ARTIFACT_KIND.to_owned(),
+        rationale: evidence.as_str().to_owned(),
+    };
+    let bytes = encode_json_bytes(&wire, "reconcile_rationale")?;
+    artifacts.put(&bytes).map_err(|err| AppError::Runtime(RuntimeError::Artifact(err)))
 }
 
 fn decode_reconcile_rationale_bytes(
@@ -614,6 +659,13 @@ impl ProvenanceIndex {
     #[must_use]
     pub(crate) fn worktree_digest(&self, job_id: JobId) -> Option<&ArtifactDigest> {
         self.worktree_commits.get(&job_id)
+    }
+
+    /// Borrow all worktree commit digests keyed by `JobId`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn worktree_commits(&self) -> &BTreeMap<JobId, ArtifactDigest> {
+        &self.worktree_commits
     }
 
     /// Borrow recorded `(Option<RetryWitnessId>, ArtifactDigest)` reconciliation entries for `job_id`.
@@ -809,6 +861,139 @@ pub(crate) fn load_provenance_index_readonly(
         MAX_PROVENANCE_LOG_BYTES,
         MAX_PROVENANCE_LOG_LINES,
     )
+}
+
+#[cfg(unix)]
+fn sync_provenance_dir_with(
+    state_dir: &Path,
+    open_fn: &mut dyn FnMut(&Path) -> std::io::Result<File>,
+    sync_fn: &mut dyn FnMut(&File) -> std::io::Result<()>,
+) -> Result<(), AppError> {
+    let dir_file = open_fn(state_dir).map_err(|err| AppError::Io {
+        operation: "open provenance state directory",
+        detail: format!("`{}`: {err}", state_dir.display()),
+    })?;
+    sync_fn(&dir_file).map_err(|err| AppError::Io {
+        operation: "sync provenance state directory",
+        detail: format!("`{}`: {err}", state_dir.display()),
+    })
+}
+
+#[cfg(unix)]
+fn sync_provenance_dir(state_dir: &Path) -> Result<(), AppError> {
+    sync_provenance_dir_with(state_dir, &mut |p| File::open(p), &mut File::sync_all)
+}
+
+#[cfg(not(unix))]
+const fn sync_provenance_dir(_state_dir: &Path) -> Result<(), AppError> {
+    Ok(())
+}
+
+struct ProvenanceAppendOps<'a> {
+    open: &'a mut dyn FnMut(&Path) -> std::io::Result<File>,
+    meta: &'a mut dyn FnMut(&File) -> std::io::Result<fs::Metadata>,
+    write: &'a mut dyn FnMut(&mut File, &[u8]) -> std::io::Result<()>,
+    sync_file: &'a mut dyn FnMut(&File) -> std::io::Result<()>,
+    sync_dir: &'a mut dyn FnMut(&Path) -> Result<(), AppError>,
+}
+
+fn append_provenance_bytes_with(
+    state_dir: &Path,
+    path: &Path,
+    encoded: &[u8],
+    existed: bool,
+    ops: &mut ProvenanceAppendOps<'_>,
+) -> Result<(), AppError> {
+    let mut file = (ops.open)(path).map_err(|err| AppError::Io {
+        operation: "open provenance log for append",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    let meta = (ops.meta)(&file).map_err(|err| AppError::Io {
+        operation: "inspect provenance log",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    if !meta.is_file() {
+        return Err(AppError::Io {
+            operation: "open provenance log for append",
+            detail: format!("`{}`: path is not a regular file", path.display()),
+        });
+    }
+    (ops.write)(&mut file, encoded).map_err(|err| AppError::Io {
+        operation: "append provenance log",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    (ops.sync_file)(&file).map_err(|err| AppError::Io {
+        operation: "sync provenance log",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
+    if !existed {
+        (ops.sync_dir)(state_dir)?;
+    }
+    Ok(())
+}
+
+fn append_provenance_line(
+    state_dir: &Path,
+    line: &ProvenanceIndexLineWire,
+) -> Result<(), AppError> {
+    let path = state_dir.join(PROVENANCE_LOG_FILE_NAME);
+    let existed = fs::symlink_metadata(&path).is_ok();
+    let mut encoded = encode_json_bytes(line, "provenance")?;
+    encoded.push(b'\n');
+    let mut open = |p: &Path| OpenOptions::new().create(true).append(true).open(p);
+    let mut meta = File::metadata;
+    let mut write = |f: &mut File, data: &[u8]| f.write_all(data);
+    let mut sync_file = File::sync_data;
+    let mut sync_dir = sync_provenance_dir;
+    let mut ops = ProvenanceAppendOps {
+        open: &mut open,
+        meta: &mut meta,
+        write: &mut write,
+        sync_file: &mut sync_file,
+        sync_dir: &mut sync_dir,
+    };
+    append_provenance_bytes_with(state_dir, &path, &encoded, existed, &mut ops)
+}
+
+/// Durably store `span` in `artifacts` and append a `worktree_commits` entry to `<state_dir>/provenance.jsonl`.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if storing the artifact blob or appending and syncing `provenance.jsonl` fails.
+pub(crate) fn record_worktree_commit_provenance<A: ArtifactStore + ?Sized>(
+    state_dir: &Path,
+    artifacts: &mut A,
+    job_id: JobId,
+    span: &WorktreeCommitSpan,
+) -> Result<ArtifactDigest, AppError> {
+    let digest = store_worktree_commit_span(artifacts, span)?;
+    let line = ProvenanceIndexLineWire::WorktreeCommits {
+        format_version: ProvenanceFormatVersion::CURRENT.as_u8(),
+        job_id: job_id.as_u64(),
+        artifact_digest: digest.as_str().to_owned(),
+    };
+    append_provenance_line(state_dir, &line)?;
+    Ok(digest)
+}
+
+/// Append a `reconcile_rationale` entry referencing an already-persisted rationale artifact to `<state_dir>/provenance.jsonl`.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if appending or syncing `provenance.jsonl` fails.
+pub(crate) fn record_reconcile_rationale_provenance(
+    state_dir: &Path,
+    job_id: JobId,
+    witness_id: Option<RetryWitnessId>,
+    artifact_digest: &ArtifactDigest,
+) -> Result<(), AppError> {
+    let line = ProvenanceIndexLineWire::ReconcileRationale {
+        format_version: ProvenanceFormatVersion::CURRENT.as_u8(),
+        job_id: job_id.as_u64(),
+        witness_id: witness_id.map(RetryWitnessId::as_u64),
+        artifact_digest: artifact_digest.as_str().to_owned(),
+    };
+    append_provenance_line(state_dir, &line)
 }
 
 #[cfg(test)]

@@ -1879,6 +1879,7 @@ tasks:
             let params = PlanLoopParams {
                 options: &opts,
                 compiled: &compiled,
+                steps: &[],
                 effective_capacity: opts.capacity.resolve_fresh(),
                 max_ticks: opts.max_ticks,
                 poll_ms: opts.poll_ms,
@@ -4053,6 +4054,7 @@ tasks:
             let params = super::super::PlanLoopParams {
                 options: &oversized_opts,
                 compiled: &compiled,
+                steps: &[],
                 effective_capacity: oversized_opts.capacity.resolve_fresh(),
                 max_ticks: oversized_opts.max_ticks,
                 poll_ms: oversized_opts.poll_ms,
@@ -6892,6 +6894,7 @@ tasks:
             let params = PlanLoopParams {
                 options: &opts,
                 compiled: &compiled,
+                steps: &[],
                 effective_capacity: opts.capacity.resolve_fresh(),
                 max_ticks: opts.max_ticks,
                 poll_ms: opts.poll_ms,
@@ -7654,6 +7657,380 @@ mod validate_concurrent_write_workdirs {
                 )
                 .is_ok()
             );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod worktree_provenance {
+    use std::collections::BTreeMap;
+
+    use symbiote_kernel::{Fact, FailureKind, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{InMemoryArtifactStore, TickMode};
+
+    use super::*;
+
+    fn write_synthetic_git_head(dir: &Path, oid: &str) -> Option<()> {
+        let git_dir = dir.join(".git");
+        fs::create_dir_all(git_dir.join("refs/heads")).ok()?;
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").ok()?;
+        fs::write(git_dir.join("refs/heads/main"), format!("{oid}\n")).ok()?;
+        Some(())
+    }
+
+    type TestTrackerCoordinator = symbiote_runtime::Coordinator<
+        String,
+        symbiote_runtime::InMemoryEventLogStore,
+        symbiote_atlas::InMemoryPatternCatalog<
+            symbiote_kernel::CapabilityId,
+            symbiote_petri::GuardTag,
+        >,
+        symbiote_adapter_cli::ConcurrentCliWorkerPort<
+            ThreadedProcessSpawner<FakeProcessRunner>,
+            Arc<symbiote_runtime::ManualClock>,
+        >,
+        symbiote_runtime::DeterministicEnv,
+        symbiote_scheduler::CausalFifoRanker,
+        symbiote_runtime::NoopContextSink,
+        InMemoryArtifactStore,
+    >;
+
+    fn build_workflow_coordinator(
+        workflow: symbiote_petri::WorkflowNet<
+            symbiote_kernel::CapabilityId,
+            symbiote_petri::GuardTag,
+        >,
+        ticks: usize,
+    ) -> Option<TestTrackerCoordinator> {
+        let mut coord = symbiote_runtime::Coordinator::new(
+            symbiote_runtime::InMemoryEventLogStore::new(),
+            symbiote_atlas::InMemoryPatternCatalog::new(),
+            symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
+                crate::session::build_cli_provider_config(
+                    symbiote_adapter_cli::CliProviderKind::Codex,
+                    None,
+                    CliExecutionMode::ReadOnly,
+                    &crate::cli::CliEnvPassthrough::empty(),
+                ),
+                ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                Arc::new(symbiote_runtime::ManualClock::new()),
+                Vec::new(),
+            ),
+            symbiote_runtime::DeterministicEnv::new(),
+            symbiote_scheduler::SchedulerPolicy::new(
+                Capacity::const_new::<1>(),
+                symbiote_scheduler::CausalFifoRanker,
+            ),
+            symbiote_context::ContextStore::new(),
+        );
+        drop(
+            coord
+                .start_session(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    workflow,
+                    symbiote_context::Context::try_new(vec!["goal".to_owned()]).ok()?,
+                    symbiote_petri::GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+        for _ in 0..ticks {
+            drop(coord.tick().ok()?);
+        }
+        Some(coord)
+    }
+
+    #[test]
+    fn tracker_records_started_and_completed_spans_and_loads_active_starts_on_resume() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("wt-tracker").ok()?;
+            let wt_dir = tmp.path.join("wt");
+            let state_dir = tmp.path.join("state");
+            fs::create_dir_all(&wt_dir).ok()?;
+            fs::create_dir_all(&state_dir).ok()?;
+            let c1 = "1".repeat(40);
+            let c2 = "2".repeat(40);
+            write_synthetic_git_head(&wt_dir, &c1)?;
+
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                "tasks:\n- id: T-1\n  title: Git task\n  status: pending\n  git_worktree_path: wt\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let (_, steps) =
+                build_plan_router(&plan_path, &compiled, ExecutionMode::Execute).ok()?;
+            let coord = build_workflow_coordinator(compiled.workflow().clone(), 1)?;
+
+            let mut artifacts = InMemoryArtifactStore::new();
+            let j1 = JobId::const_new::<1>();
+            let submit = Fact::JobSubmitted {
+                job: j1,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+                causes: vec![],
+            };
+            let mut tracker = super::super::execution::WorktreeProvenanceTracker::new(
+                &state_dir,
+                &mut artifacts,
+                steps.as_slice(),
+                BTreeMap::new(),
+            );
+            tracker.prepare_for_tick(coord.view(), *coord.policy(), TickMode::DrainOnly);
+            tracker.prepare_for_tick(coord.view(), *coord.policy(), TickMode::Normal);
+            tracker.on_progressed_fact(coord.view(), &submit).ok()?;
+            tracker
+                .on_progressed_fact(coord.view(), &Fact::JobRunning { job: j1, causes: vec![] })
+                .ok()?;
+            drop(tracker);
+
+            let restored =
+                super::super::execution::load_active_worktree_starts(&state_dir, &artifacts)
+                    .ok()?;
+            assert_eq!(
+                restored.get(&j1).map(crate::provenance::GitCommitOid::as_str),
+                Some(c1.as_str())
+            );
+
+            write_synthetic_git_head(&wt_dir, &c2)?;
+            let mut resumed = super::super::execution::WorktreeProvenanceTracker::new(
+                &state_dir,
+                &mut artifacts,
+                steps.as_slice(),
+                restored,
+            );
+            resumed
+                .on_progressed_fact(
+                    coord.view(),
+                    &Fact::JobFailed {
+                        job: j1,
+                        reason: FailureKind::CapabilityError,
+                        causes: vec![],
+                    },
+                )
+                .ok()?;
+            resumed.on_progressed_fact(coord.view(), &submit).ok()?;
+            resumed
+                .on_progressed_fact(coord.view(), &Fact::JobCancelled { job: j1, causes: vec![] })
+                .ok()?;
+            resumed.on_progressed_fact(coord.view(), &submit).ok()?;
+            fs::remove_dir_all(wt_dir.join(".git")).ok()?;
+            resumed
+                .on_progressed_fact(coord.view(), &Fact::JobCancelled { job: j1, causes: vec![] })
+                .ok()?;
+            drop(resumed);
+
+            let after =
+                super::super::execution::load_active_worktree_starts(&state_dir, &artifacts)
+                    .ok()?;
+            assert_eq!(after.len(), 1);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn tracker_ignores_child_scope_and_unknown_jobs() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("wt-child").ok()?;
+            let state_dir = tmp.path.join("state");
+            fs::create_dir_all(&state_dir).ok()?;
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                "tasks:\n- id: T-1\n  title: Git task\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let (_, steps) =
+                build_plan_router(&plan_path, &compiled, ExecutionMode::Execute).ok()?;
+            let mut artifacts = InMemoryArtifactStore::new();
+
+            let p1 = symbiote_petri::PlaceId::const_new::<1>();
+            let p2 = symbiote_petri::PlaceId::const_new::<2>();
+            let child_tr = symbiote_petri::Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![symbiote_petri::InputPort::dependency(p1, None)],
+                vec![p2],
+                symbiote_kernel::CapabilityId::const_new::<1001>(),
+            )
+            .ok()?;
+            let child_wf = symbiote_petri::WorkflowNet::try_new(
+                symbiote_petri::PetriNet::try_new(vec![p1, p2], vec![child_tr]).ok()?,
+                p1,
+                p2,
+                Vec::new(),
+            )
+            .ok()?;
+            let comp_tr = symbiote_petri::Transition::try_composite(
+                TransitionId::const_new::<1>(),
+                vec![symbiote_petri::InputPort::dependency(p1, None)],
+                vec![p2],
+                child_wf,
+            )
+            .ok()?;
+            let root_wf = symbiote_petri::WorkflowNet::try_new(
+                symbiote_petri::PetriNet::try_new(vec![p1, p2], vec![comp_tr]).ok()?,
+                p1,
+                p2,
+                Vec::new(),
+            )
+            .ok()?;
+            let comp_coord = build_workflow_coordinator(root_wf, 2)?;
+            let child_job = JobId::const_new::<1>();
+            assert_ne!(comp_coord.view().job(child_job)?.scope, ROOT_SCOPE_ID);
+
+            let unknown_job = JobId::const_new::<99>();
+            let mut preloaded = BTreeMap::new();
+            let c1 = crate::provenance::GitCommitOid::try_new("1".repeat(40)).ok()?;
+            drop(preloaded.insert(unknown_job, c1));
+
+            let mut child_tracker = super::super::execution::WorktreeProvenanceTracker::new(
+                &state_dir,
+                &mut artifacts,
+                steps.as_slice(),
+                preloaded,
+            );
+            child_tracker.prepare_for_tick(
+                comp_coord.view(),
+                *comp_coord.policy(),
+                TickMode::Normal,
+            );
+            child_tracker
+                .on_progressed_fact(
+                    comp_coord.view(),
+                    &Fact::JobSubmitted {
+                        job: unknown_job,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                        causes: vec![],
+                    },
+                )
+                .ok()?;
+            child_tracker
+                .on_progressed_fact(
+                    comp_coord.view(),
+                    &Fact::JobCancelled { job: unknown_job, causes: vec![] },
+                )
+                .ok()?;
+            drop(child_tracker);
+            let _ = ScopeInstanceId::const_new::<2>();
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn durable_run_plan_and_resume_record_worktree_commit_spans_for_sym_status() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("wt-run-plan").ok()?;
+            let wt_dir = tmp.path.join("wt");
+            let state_path = tmp.path.join("state");
+            fs::create_dir_all(&wt_dir).ok()?;
+            let c1 = "a".repeat(40);
+            let c2 = "b".repeat(40);
+            write_synthetic_git_head(&wt_dir, &c1)?;
+
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                "tasks:\n- id: T-1\n  title: First\n  status: pending\n  git_worktree_path: wt\n- id: T-2\n  title: Second\n  status: pending\n  depends_on:\n  - T-1\n  git_worktree_path: wt\n",
+            )?;
+            let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
+            let mut opts = base_options(plan_path);
+            opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
+            opts.state_dir = Some(state_dir.clone());
+            opts.max_ticks = MaxTicks::const_new::<3>();
+
+            let mut runner1 = FakeProcessRunner::new();
+            runner1.push_stdout(agy_ok("t1-done"));
+            let res1 = execute_plan_with_spawner_and_clock(
+                &opts,
+                ThreadedProcessSpawner::new(runner1),
+                Arc::new(symbiote_runtime::ManualClock::new()),
+                std::thread::sleep,
+                |_| {},
+            );
+            assert!(matches!(res1, Err(AppError::TickBudgetExceeded { .. })));
+
+            // Advance worktree HEAD before T-2 runs on resume.
+            write_synthetic_git_head(&wt_dir, &c2)?;
+            opts.resume = ResumeMode::Resume;
+            opts.max_ticks = MaxTicks::const_new::<64>();
+            let mut runner2 = FakeProcessRunner::new();
+            runner2.push_stdout(agy_ok("t2-done"));
+            let res2 = execute_plan_with_spawner_and_clock(
+                &opts,
+                ThreadedProcessSpawner::new(runner2),
+                Arc::new(symbiote_runtime::ManualClock::new()),
+                std::thread::sleep,
+                |_| {},
+            )
+            .ok()?;
+            assert!(matches!(res2, PlanExecutionOutput::Executed(_)));
+
+            let status = crate::status::inspect_session_status(&state_dir).ok()?;
+            assert_eq!(status.disposition, crate::status::StatusDisposition::Completed);
+            assert_eq!(status.jobs.len(), 2);
+            assert!(matches!(
+                &status.jobs[0].worktree_commits,
+                crate::provenance::WorktreeCommitProvenance::Resolved { span, .. }
+                    if span.start_commit.as_str() == c1 && span.end_commit.as_ref().map(crate::provenance::GitCommitOid::as_str) == Some(c1.as_str())
+            ));
+            assert!(matches!(
+                &status.jobs[1].worktree_commits,
+                crate::provenance::WorktreeCommitProvenance::Resolved { span, .. }
+                    if span.start_commit.as_str() == c2 && span.end_commit.as_ref().map(crate::provenance::GitCommitOid::as_str) == Some(c2.as_str())
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn load_active_worktree_starts_skips_completed_and_missing_artifacts() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("wt-active-starts-filter").ok()?;
+            let state_dir = tmp.path.join("state");
+            fs::create_dir_all(&state_dir).ok()?;
+            let persistence = symbiote_runtime::SessionPersistence::open(&state_dir).ok()?;
+            let mut artifacts = persistence.open_artifact_store().ok()?;
+            let c1 = crate::provenance::GitCommitOid::try_new("1".repeat(40)).ok()?;
+            let c2 = crate::provenance::GitCommitOid::try_new("2".repeat(40)).ok()?;
+            let c3 = crate::provenance::GitCommitOid::try_new("3".repeat(40)).ok()?;
+
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+            drop(
+                crate::provenance::record_worktree_commit_provenance(
+                    &state_dir,
+                    &mut artifacts,
+                    j1,
+                    &crate::provenance::WorktreeCommitSpan::started(c1.clone()),
+                )
+                .ok()?,
+            );
+            drop(
+                crate::provenance::record_worktree_commit_provenance(
+                    &state_dir,
+                    &mut artifacts,
+                    j2,
+                    &crate::provenance::WorktreeCommitSpan::completed(c1.clone(), c2),
+                )
+                .ok()?,
+            );
+            let missing_digest = crate::provenance::record_worktree_commit_provenance(
+                &state_dir,
+                &mut artifacts,
+                j3,
+                &crate::provenance::WorktreeCommitSpan::started(c3),
+            )
+            .ok()?;
+            fs::remove_file(state_dir.join("artifacts").join(missing_digest.as_str())).ok()?;
+
+            let starts =
+                super::super::execution::load_active_worktree_starts(&state_dir, &artifacts)
+                    .ok()?;
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts.get(&j1), Some(&c1));
             Some(())
         })();
         assert_eq!(checked, Some(()));
