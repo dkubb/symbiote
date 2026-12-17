@@ -1293,3 +1293,55 @@ fn v2_all_facts_event_log_fixture_covers_all_18_variants_and_round_trips() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+const PRODUCER_DESCRIPTOR_V0_FIXTURE: &str =
+    include_str!("../fixtures/producer_descriptor_v0.json");
+const PRODUCER_DESCRIPTOR_V1_FIXTURE: &str =
+    include_str!("../fixtures/producer_descriptor_v1.json");
+const PRODUCER_DESCRIPTOR_V2_FIXTURE: &str =
+    include_str!("../fixtures/producer_descriptor_v2.json");
+const PRODUCER_DESCRIPTOR_V2_SHA256_FIXTURE: &str =
+    include_str!("../fixtures/producer_descriptor_v2_sha256.json");
+
+#[test]
+fn producer_descriptor_fixtures_preserve_v0_v1_v2_compatibility_and_support_sha256_fail_closed() {
+    let checked = (|| -> Option<()> {
+        let v0 = ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V0_FIXTURE.as_bytes()).ok()?;
+        let v1 = ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V1_FIXTURE.as_bytes()).ok()?;
+        let v2 = ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V2_FIXTURE.as_bytes()).ok()?;
+        let v2_sha =
+            ProducerDescriptor::decode_json(PRODUCER_DESCRIPTOR_V2_SHA256_FIXTURE.as_bytes())
+                .ok()?;
+
+        assert_eq!(v0.format_version(), FormatVersion::LEGACY_V0);
+        assert_eq!(v1.format_version(), FormatVersion::V1);
+        assert_eq!(v2.format_version(), FormatVersion::CURRENT);
+        assert_eq!(v2_sha.format_version(), FormatVersion::CURRENT);
+        assert!(!v0.instruction_digest()?.is_labeled());
+        assert!(!v1.instruction_digest()?.is_labeled());
+        assert!(!v2.prompt_digest()?.is_labeled());
+        assert!(v2_sha.instruction_digest()?.is_cryptographic());
+        assert!(v2_sha.prompt_digest()?.is_cryptographic());
+        assert!(v2_sha.instruction_digest()?.verify_bytes(b"standing-policy-v2"));
+        assert!(v2_sha.prompt_digest()?.verify_bytes(b"rendered-prompt-v2"));
+        assert_eq!(
+            ProducerDescriptor::decode_canonical_json(
+                PRODUCER_DESCRIPTOR_V2_SHA256_FIXTURE.as_bytes()
+            )
+            .ok(),
+            Some(v2_sha)
+        );
+
+        // Unknown prefixes fail closed.
+        for unknown in [
+            r#"{"format_version":2,"provider":"codex","prompt_digest":"md5:0123456789abcdef0123456789abcdef"}"#,
+            r#"{"format_version":2,"provider":"codex","prompt_digest":"sha1:0123456789abcdef0123456789abcdef01234567"}"#,
+            r#"{"format_version":2,"provider":"codex","prompt_digest":"blake2:14a49c0f5709b07fec5f64b88a2d176f892f583e87f632d9b2f79950b9f08e34"}"#,
+        ] {
+            assert!(ProducerDescriptor::decode_json(unknown.as_bytes()).is_err());
+            assert!(ProducerDescriptor::decode_canonical_json(unknown.as_bytes()).is_err());
+        }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

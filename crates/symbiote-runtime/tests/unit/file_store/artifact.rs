@@ -502,6 +502,9 @@ mod file_artifact_store {
             let digest = ArtifactDigest::from_bytes(b"temp-target").ok()?;
             let hex = digest.as_str();
 
+            let sha_digest = ArtifactDigest::sha256_from_bytes(b"temp-target").ok()?;
+            let sha_file = sha_digest.storage_file_name();
+            assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{sha_file}-42-7")), Some(42));
             assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-42-7")), Some(42));
             assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-0-0")), None);
             assert_eq!(parse_artifact_temp_file_name(&format!(".tmp-{hex}-42-7-extra")), None);
@@ -866,5 +869,68 @@ mod file_artifact_store {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    mod put_with_algorithm {
+        use symbiote_kernel::DigestAlgorithm;
+
+        use super::*;
+
+        #[test]
+        fn persists_portable_filenames_and_verifies_both_algorithms() {
+            let dir = TempDir::new("put-with-algorithm");
+            let checked = (|| -> Option<()> {
+                let mut store = FileArtifactStore::open(&dir.path).ok()?;
+                let payload = b"untrusted-plan-and-provider-payload";
+
+                let fnv = store.put_with_algorithm(DigestAlgorithm::Fnv1a128, payload).ok()?;
+                let sha = store.put_with_algorithm(DigestAlgorithm::Sha256, payload).ok()?;
+                assert_eq!(fnv.algorithm(), DigestAlgorithm::Fnv1a128);
+                assert_eq!(sha.algorithm(), DigestAlgorithm::Sha256);
+                assert!(fnv.is_labeled());
+                assert!(sha.is_labeled());
+
+                let fnv_path = store.artifact_path(&fnv);
+                let sha_path = store.artifact_path(&sha);
+                assert!(fnv_path.is_file());
+                assert!(sha_path.is_file());
+                assert!(fnv_path.file_name()?.to_str()?.starts_with("fnv1a128_"));
+                assert!(sha_path.file_name()?.to_str()?.starts_with("sha256_"));
+                assert!(!sha_path.file_name()?.to_str()?.contains(':'));
+
+                assert_eq!(store.get(&fnv), ArtifactLookup::Available(payload.to_vec()));
+                assert_eq!(store.get(&sha), ArtifactLookup::Available(payload.to_vec()));
+
+                // Tampering with a SHA-256 artifact fails closed with Invalid.
+                fs::write(&sha_path, b"tampered-sha256-payload").ok()?;
+                assert_eq!(store.get(&sha), ArtifactLookup::Unavailable(ArtifactStatus::Invalid));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod put_sha256 {
+        use super::*;
+
+        #[test]
+        fn stores_deduplicates_and_verifies_sha256_blobs_on_disk() {
+            let dir = TempDir::new("put-sha256");
+            let checked = (|| -> Option<()> {
+                let mut store = FileArtifactStore::open(&dir.path).ok()?;
+                let payload = b"cryptographic-prompt-artifact";
+                let first = store.put_sha256(payload).ok()?;
+                let second = store.put_sha256(payload).ok()?;
+                assert_eq!(first, second);
+                assert_eq!(Some(first.clone()), ArtifactDigest::sha256_from_bytes(payload).ok());
+                assert_eq!(store.stored_artifacts(), 1);
+                assert_eq!(store.get(&first), ArtifactLookup::Available(payload.to_vec()));
+
+                let ro = FileArtifactStore::open_readonly(&dir.path);
+                assert_eq!(ro.get(&first), ArtifactLookup::Available(payload.to_vec()));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }

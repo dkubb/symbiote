@@ -195,6 +195,89 @@ mod producer_descriptor {
             }
         }
     }
+
+    mod format_version_allows_digest {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_version_discrimination_for_all_digest_forms(
+                ver_raw in 0u8..=2u8,
+                payload in prop::collection::vec(any::<u8>(), 0..=64),
+            ) {
+                if let Ok(ver) = FormatVersion::try_new(ver_raw) {
+                    if let Ok(legacy) = ArtifactDigest::from_bytes(&payload) {
+                        prop_assert!(ProducerDescriptor::format_version_allows_digest(ver, &legacy));
+                    }
+                    if let Ok(labeled_fnv) = ArtifactDigest::fnv1a128_from_bytes(&payload) {
+                        prop_assert_eq!(
+                            ProducerDescriptor::format_version_allows_digest(ver, &labeled_fnv),
+                            ver == FormatVersion::CURRENT
+                        );
+                    }
+                    if let Ok(labeled_sha) = ArtifactDigest::sha256_from_bytes(&payload) {
+                        prop_assert_eq!(
+                            ProducerDescriptor::format_version_allows_digest(ver, &labeled_sha),
+                            ver == FormatVersion::CURRENT
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    mod content_digest_with_algorithm {
+        use symbiote_kernel::DigestAlgorithm;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_direct_algorithm_hash_of_canonical_json(
+                provider_raw in "[a-z0-9_-]{1,24}",
+                prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
+            ) {
+                if let (Ok(provider), Ok(prompt_digest)) = (
+                    ProviderName::try_new(provider_raw),
+                    ArtifactDigest::sha256_from_bytes(&prompt_bytes),
+                ) {
+                    let desc = ProducerDescriptor::new(provider, None, None, Some(prompt_digest));
+                    let canonical = desc.encode_canonical_json();
+                    for alg in [DigestAlgorithm::Fnv1a128, DigestAlgorithm::Sha256] {
+                        prop_assert_eq!(
+                            desc.content_digest_with_algorithm(alg).ok(),
+                            ArtifactDigest::from_bytes_with_algorithm(alg, &canonical).ok()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    mod content_digest_sha256 {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn verifies_canonical_json_bytes_under_sha256(
+                provider_raw in "[a-z0-9_-]{1,24}",
+                prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
+            ) {
+                if let (Ok(provider), Ok(prompt_digest)) = (
+                    ProviderName::try_new(provider_raw),
+                    ArtifactDigest::sha256_from_bytes(&prompt_bytes),
+                ) {
+                    let desc = ProducerDescriptor::new(provider, None, None, Some(prompt_digest));
+                    let digest = desc.content_digest_sha256();
+                    prop_assert!(digest.is_ok());
+                    if let Ok(d) = digest {
+                        prop_assert!(d.is_cryptographic());
+                        prop_assert!(d.verify_bytes(&desc.encode_canonical_json()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 mod recorded_producer {
@@ -292,6 +375,66 @@ mod recorded_producer {
                             ProducerDescriptor::load_from(&store, &digest),
                             ProducerDescriptorLookup::Available(expected_desc)
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    mod to_descriptor_with_algorithm {
+        use symbiote_kernel::DigestAlgorithm;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn derives_exact_labeled_digests_for_both_algorithms(
+                provider_raw in "[a-z0-9_-]{1,24}",
+                instr_bytes in prop::option::of(prop::collection::vec(any::<u8>(), 0..=64)),
+                prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
+            ) {
+                if let Ok(provider) = ProviderName::try_new(provider_raw) {
+                    let recorded = RecordedProducer::new(provider, None, instr_bytes.clone(), prompt_bytes.clone());
+                    for alg in [DigestAlgorithm::Fnv1a128, DigestAlgorithm::Sha256] {
+                        let desc = recorded.to_descriptor_with_algorithm(alg);
+                        prop_assert!(desc.is_ok());
+                        if let Ok(d) = desc {
+                            prop_assert_eq!(
+                                d.prompt_digest().map(ArtifactDigest::algorithm),
+                                Some(alg)
+                            );
+                            prop_assert!(d.prompt_digest().is_some_and(|pd| pd.verify_bytes(&prompt_bytes)));
+                            if let Some(instr) = &instr_bytes {
+                                let instr_ok = d.instruction_digest().is_some_and(|id| {
+                                    id.algorithm() == alg && id.verify_bytes(instr)
+                                });
+                                prop_assert!(instr_ok);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod to_sha256_descriptor {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn derives_cryptographic_sha256_descriptor_that_round_trips_canonically(
+                provider_raw in "[a-z0-9_-]{1,24}",
+                prompt_bytes in prop::collection::vec(any::<u8>(), 0..=64),
+            ) {
+                if let Ok(provider) = ProviderName::try_new(provider_raw) {
+                    let recorded = RecordedProducer::new(provider, None, None, prompt_bytes.clone());
+                    let desc = recorded.to_sha256_descriptor();
+                    prop_assert!(desc.is_ok());
+                    if let Ok(d) = desc {
+                        prop_assert!(d.prompt_digest().is_some_and(ArtifactDigest::is_cryptographic));
+                        prop_assert!(d.prompt_digest().is_some_and(|pd| pd.verify_bytes(&prompt_bytes)));
+                        let canonical = d.encode_canonical_json();
+                        prop_assert_eq!(ProducerDescriptor::decode_canonical_json(&canonical).ok(), Some(d));
                     }
                 }
             }

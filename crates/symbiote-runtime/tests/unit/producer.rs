@@ -634,6 +634,134 @@ mod producer_descriptor {
                 let bad_lookup = ProducerDescriptor::load_from(&store, &bad_digest);
                 assert!(matches!(bad_lookup, ProducerDescriptorLookup::InvalidPayload(_)));
                 assert_eq!(bad_lookup.status(), ArtifactStatus::Invalid);
+
+                // SHA-256 content-addressed descriptor loads and verifies through load_from/load_canonical_from.
+                let sha_desc = sample_recorded(FLAGS_FULL)?.to_sha256_descriptor().ok()?;
+                let sha_bytes = sha_desc.encode_canonical_json();
+                let sha_digest = store.put_sha256(&sha_bytes).ok()?;
+                assert_eq!(Some(sha_digest.clone()), sha_desc.content_digest_sha256().ok());
+                assert_eq!(
+                    ProducerDescriptor::load_from(&store, &sha_digest),
+                    ProducerDescriptorLookup::Available(sha_desc.clone())
+                );
+                assert_eq!(
+                    ProducerDescriptor::load_canonical_from(&store, &sha_digest),
+                    ProducerDescriptorLookup::Available(sha_desc)
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod format_version_allows_digest {
+        use super::*;
+
+        #[test]
+        fn allows_unlabeled_across_v0_v1_v2_and_restricts_labeled_digests_to_v2() {
+            let checked = (|| -> Option<()> {
+                let legacy = ArtifactDigest::from_bytes(b"payload").ok()?;
+                let labeled_fnv = ArtifactDigest::fnv1a128_from_bytes(b"payload").ok()?;
+                let labeled_sha = ArtifactDigest::sha256_from_bytes(b"payload").ok()?;
+
+                for ver in [FormatVersion::LEGACY_V0, FormatVersion::V1, FormatVersion::CURRENT] {
+                    assert!(ProducerDescriptor::format_version_allows_digest(ver, &legacy));
+                }
+                for ver in [FormatVersion::LEGACY_V0, FormatVersion::V1] {
+                    assert!(!ProducerDescriptor::format_version_allows_digest(ver, &labeled_fnv));
+                    assert!(!ProducerDescriptor::format_version_allows_digest(ver, &labeled_sha));
+                }
+                assert!(ProducerDescriptor::format_version_allows_digest(
+                    FormatVersion::CURRENT,
+                    &labeled_fnv
+                ));
+                assert!(ProducerDescriptor::format_version_allows_digest(
+                    FormatVersion::CURRENT,
+                    &labeled_sha
+                ));
+
+                // Legacy v0 and v1 payloads with labeled instruction or prompt digests fail closed.
+                let sha_str = labeled_sha.as_str();
+                for bad_json in [
+                    format!(r#"{{"provider":"codex","instruction_digest":"{sha_str}"}}"#),
+                    format!(
+                        r#"{{"format_version":1,"provider":"codex","instruction_digest":"{sha_str}"}}"#
+                    ),
+                    format!(r#"{{"provider":"codex","prompt_digest":"{sha_str}"}}"#),
+                    format!(
+                        r#"{{"format_version":1,"provider":"codex","prompt_digest":"{sha_str}"}}"#
+                    ),
+                ] {
+                    assert!(matches!(
+                        ProducerDescriptor::decode_canonical_json(bad_json.as_bytes()),
+                        Err(ProducerDescriptorDecodeError::InvalidPayload(_))
+                    ));
+                    #[cfg(feature = "serde")]
+                    assert!(matches!(
+                        ProducerDescriptor::decode_json(bad_json.as_bytes()),
+                        Err(ProducerDescriptorDecodeError::InvalidPayload(_))
+                    ));
+                }
+
+                // Unknown prefixes (md5, sha1, blake2) fail closed even under format_version 2.
+                for bad_prefix in [
+                    "md5:0123456789abcdef0123456789abcdef",
+                    "sha1:0123456789abcdef0123456789abcdef01234567",
+                    "blake2:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                ] {
+                    let json = format!(
+                        r#"{{"format_version":2,"provider":"codex","prompt_digest":"{bad_prefix}"}}"#
+                    );
+                    assert!(matches!(
+                        ProducerDescriptor::decode_canonical_json(json.as_bytes()),
+                        Err(ProducerDescriptorDecodeError::InvalidPayload(_))
+                    ));
+                    #[cfg(feature = "serde")]
+                    assert!(matches!(
+                        ProducerDescriptor::decode_json(json.as_bytes()),
+                        Err(ProducerDescriptorDecodeError::InvalidPayload(_))
+                    ));
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod content_digest_with_algorithm {
+        use symbiote_kernel::DigestAlgorithm;
+
+        use super::*;
+
+        #[test]
+        fn computes_labeled_fnv1a128_and_sha256_digests_of_canonical_json() {
+            let checked = (|| -> Option<()> {
+                let desc = sample_descriptor(FLAGS_FULL)?;
+                let canonical = desc.encode_canonical_json();
+                assert_eq!(
+                    desc.content_digest_with_algorithm(DigestAlgorithm::Fnv1a128),
+                    ArtifactDigest::fnv1a128_from_bytes(&canonical)
+                );
+                assert_eq!(
+                    desc.content_digest_with_algorithm(DigestAlgorithm::Sha256),
+                    ArtifactDigest::sha256_from_bytes(&canonical)
+                );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod content_digest_sha256 {
+        use super::*;
+
+        #[test]
+        fn computes_cryptographic_sha256_digest_of_canonical_json() {
+            let checked = (|| -> Option<()> {
+                let desc = sample_descriptor(FLAGS_FULL)?;
+                let digest = desc.content_digest_sha256().ok()?;
+                assert!(digest.is_cryptographic());
+                assert!(digest.verify_bytes(&desc.encode_canonical_json()));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -686,6 +814,20 @@ mod recorded_producer {
                     let expected = sample_descriptor(flags | FLAG_PROMPT)?;
                     assert_eq!(recorded.to_descriptor(), Ok(expected));
                 }
+                let full = sample_recorded(FLAGS_FULL)?;
+                assert_eq!(
+                    full.to_descriptor_with(|_| Err(
+                        symbiote_kernel::ArtifactDigestError::InvalidHex
+                    )),
+                    Err(symbiote_kernel::ArtifactDigestError::InvalidHex)
+                );
+                let minimal = sample_recorded(FLAGS_MINIMAL)?;
+                assert_eq!(
+                    minimal.to_descriptor_with(|_| Err(
+                        symbiote_kernel::ArtifactDigestError::InvalidLength
+                    )),
+                    Err(symbiote_kernel::ArtifactDigestError::InvalidLength)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -744,6 +886,50 @@ mod recorded_producer {
                     prompt_only.store_in(&mut tiny_for_prompt),
                     Err(ArtifactStoreError::PayloadTooLarge { max_bytes: 16, .. })
                 ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod to_descriptor_with_algorithm {
+        use symbiote_kernel::DigestAlgorithm;
+
+        use super::*;
+
+        #[test]
+        fn derives_algorithm_labeled_digests_across_optional_fields() {
+            let checked = (|| -> Option<()> {
+                for alg in [DigestAlgorithm::Fnv1a128, DigestAlgorithm::Sha256] {
+                    for flags in [FLAGS_MINIMAL, FLAGS_FULL] {
+                        let recorded = sample_recorded(flags)?;
+                        let desc = recorded.to_descriptor_with_algorithm(alg).ok()?;
+                        assert_eq!(
+                            desc.instruction_digest().map(ArtifactDigest::algorithm),
+                            recorded.instructions().map(|_| alg)
+                        );
+                        assert_eq!(desc.prompt_digest().map(ArtifactDigest::algorithm), Some(alg));
+                        assert!(desc.prompt_digest()?.verify_bytes(recorded.prompt()));
+                    }
+                }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod to_sha256_descriptor {
+        use super::*;
+
+        #[test]
+        fn derives_cryptographic_sha256_instruction_and_prompt_digests() {
+            let checked = (|| -> Option<()> {
+                let recorded = sample_recorded(FLAGS_FULL)?;
+                let desc = recorded.to_sha256_descriptor().ok()?;
+                assert!(desc.instruction_digest()?.is_cryptographic());
+                assert!(desc.prompt_digest()?.is_cryptographic());
+                assert!(desc.instruction_digest()?.verify_bytes(recorded.instructions()?));
+                assert!(desc.prompt_digest()?.verify_bytes(recorded.prompt()));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

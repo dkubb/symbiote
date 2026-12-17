@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use symbiote_event_log::DEFAULT_MAX_EVENTS;
-use symbiote_kernel::ArtifactDigest;
+use symbiote_kernel::{ArtifactDigest, ArtifactDigestError, DigestAlgorithm};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::int;
 
@@ -430,12 +430,14 @@ impl<T> FileArtifactStore<T> {
 
     /// Return the exact on-disk path for the artifact identified by `digest`.
     ///
-    /// Because [`ArtifactDigest`] is `verin`-bounded to 32 lowercase ASCII hex
-    /// bytes, `digest.as_str()` is always a single safe filename component.
+    /// Maps validated [`ArtifactDigest`] values to cross-platform portable
+    /// filenames via [`ArtifactDigest::storage_file_name`] (`<32-hex>`,
+    /// `fnv1a128_<32-hex>`, or `sha256_<64-hex>`), avoiding `:` path
+    /// portability hazards across filesystems.
     #[inline]
     #[must_use]
     pub fn artifact_path(&self, digest: &ArtifactDigest) -> PathBuf {
-        self.dir.join(digest.as_str())
+        self.dir.join(digest.storage_file_name())
     }
 
     /// Return the configured maximum payload byte length.
@@ -521,12 +523,58 @@ impl<T: TempIdPort> FileArtifactStore<T> {
     fn allocate_temp_path(&self, digest: &ArtifactDigest) -> PathBuf {
         let pid = self.temp_id.owner_id().get();
         let seq = self.temp_id.next_seq();
-        self.dir.join(format!(".tmp-{}-{pid}-{seq}", digest.as_str()))
+        self.dir.join(format!(".tmp-{}-{pid}-{seq}", digest.storage_file_name()))
+    }
+
+    /// Store `bytes` durably under an explicitly algorithm-labeled
+    /// [`ArtifactDigest`] using `algorithm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactStoreError`] when the store is read-only, `bytes`
+    /// exceeds configured limits, or durable filesystem publication fails.
+    pub fn put_with_algorithm(
+        &mut self,
+        algorithm: DigestAlgorithm,
+        bytes: &[u8],
+    ) -> Result<ArtifactDigest, ArtifactStoreError> {
+        match algorithm {
+            DigestAlgorithm::Fnv1a128 => self.put_with_digest_and_sync_dir(
+                bytes,
+                ArtifactDigest::fnv1a128_from_bytes,
+                &mut sync_dir,
+            ),
+            DigestAlgorithm::Sha256 => self.put_with_digest_and_sync_dir(
+                bytes,
+                ArtifactDigest::sha256_from_bytes,
+                &mut sync_dir,
+            ),
+        }
+    }
+
+    /// Store `bytes` durably under an explicitly algorithm-labeled cryptographic
+    /// SHA-256 [`ArtifactDigest`] (`sha256:<64-hex>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactStoreError`] when the store is read-only, `bytes`
+    /// exceeds configured limits, or durable filesystem publication fails.
+    pub fn put_sha256(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+        self.put_with_algorithm(DigestAlgorithm::Sha256, bytes)
     }
 
     fn put_with_sync_dir(
         &mut self,
         bytes: &[u8],
+        sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
+    ) -> Result<ArtifactDigest, ArtifactStoreError> {
+        self.put_with_digest_and_sync_dir(bytes, ArtifactDigest::from_bytes, sync_dir_fn)
+    }
+
+    fn put_with_digest_and_sync_dir(
+        &mut self,
+        bytes: &[u8],
+        compute_digest: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
         sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
     ) -> Result<ArtifactDigest, ArtifactStoreError> {
         if self.is_read_only() {
@@ -541,8 +589,7 @@ impl<T: TempIdPort> FileArtifactStore<T> {
                 max_bytes: self.max_bytes,
             });
         }
-        let digest =
-            ArtifactDigest::from_bytes(bytes).map_err(ArtifactStoreError::InvalidDigest)?;
+        let digest = compute_digest(bytes).map_err(ArtifactStoreError::InvalidDigest)?;
         ensure_session_dir(&self.dir)
             .map_err(|err| ArtifactStoreError::Backend(err.to_string()))?;
         let target = self.artifact_path(&digest);
@@ -617,7 +664,7 @@ enum PidLiveness {
 fn parse_artifact_temp_file_name(file_name: &str) -> Option<u32> {
     let rest = file_name.strip_prefix(".tmp-")?;
     let (digest_part, after_digest) = rest.split_once('-')?;
-    if ArtifactDigest::try_new(digest_part.to_owned()).is_err() {
+    if ArtifactDigest::from_storage_file_name(digest_part).is_err() {
         return None;
     }
     let (pid_part, seq_part) = after_digest.split_once('-')?;
@@ -820,7 +867,7 @@ impl<T: TempIdPort> ArtifactStore for FileArtifactStore<T> {
             Ok(bytes) => bytes,
             Err(status) => return ArtifactLookup::Unavailable(status),
         };
-        if ArtifactDigest::from_bytes(&bytes).ok().as_ref() == Some(digest) {
+        if digest.verify_bytes(&bytes) {
             ArtifactLookup::Available(bytes)
         } else {
             ArtifactLookup::Unavailable(ArtifactStatus::Invalid)

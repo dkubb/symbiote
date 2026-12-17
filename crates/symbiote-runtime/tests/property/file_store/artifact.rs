@@ -169,4 +169,81 @@ mod file_artifact_store {
             }
         }
     }
+
+    mod put_sha256 {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn persists_verifies_and_detects_tampering_for_any_sha256_payload(
+                payload in prop::collection::vec(any::<u8>(), 0..=128),
+                tamper_byte in any::<u8>(),
+            ) {
+                let dir = PropTempDir::new();
+                let opened = FileArtifactStore::open(&dir.path);
+                prop_assert!(opened.is_ok());
+                if let Ok(mut store) = opened {
+                    let stored = store.put_sha256(&payload);
+                    prop_assert!(stored.is_ok());
+                    if let Ok(digest) = stored {
+                        prop_assert_eq!(
+                            Some(digest.clone()),
+                            ArtifactDigest::sha256_from_bytes(&payload).ok()
+                        );
+                        prop_assert_eq!(
+                            store.get(&digest),
+                            ArtifactLookup::Available(payload.clone())
+                        );
+                        let mut bad = payload;
+                        if let Some(first) = bad.first_mut() {
+                            *first ^= tamper_byte.max(1);
+                        } else {
+                            bad.push(tamper_byte);
+                        }
+                        if fs::write(store.artifact_path(&digest), &bad).is_ok() {
+                            prop_assert_eq!(
+                                store.get(&digest),
+                                ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod put_with_algorithm {
+        use symbiote_kernel::DigestAlgorithm;
+
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn round_trips_both_algorithms_with_portable_paths(
+                payload in prop::collection::vec(any::<u8>(), 0..=128),
+            ) {
+                let dir = PropTempDir::new();
+                let opened = FileArtifactStore::open(&dir.path);
+                prop_assert!(opened.is_ok());
+                if let Ok(mut store) = opened {
+                    for alg in [DigestAlgorithm::Fnv1a128, DigestAlgorithm::Sha256] {
+                        let stored = store.put_with_algorithm(alg, &payload);
+                        prop_assert!(stored.is_ok());
+                        if let Ok(digest) = stored {
+                            prop_assert_eq!(digest.algorithm(), alg);
+                            prop_assert!(digest.is_labeled());
+                            prop_assert_eq!(
+                                store.get(&digest),
+                                ArtifactLookup::Available(payload.clone())
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

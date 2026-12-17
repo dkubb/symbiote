@@ -4,7 +4,7 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use symbiote_atlas::{ModelName, PatternId, PatternVersion};
-use symbiote_kernel::{ArtifactDigest, ArtifactDigestError};
+use symbiote_kernel::{ArtifactDigest, ArtifactDigestError, DigestAlgorithm};
 
 use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
 use crate::domain::{
@@ -52,6 +52,27 @@ verin::verus! {
         {
             self.as_str().as_bytes()[0]
         }
+    }
+
+    /// Return `true` when persisted `format_version` permits an [`ArtifactDigest`]
+    /// with the given `is_labeled` flag.
+    ///
+    /// Legacy `FormatVersion::LEGACY_V0` (`0`) and `FormatVersion::V1` (`1`)
+    /// predate algorithm-labeled digests and accept only unlabeled legacy
+    /// 128-bit FNV-1a digests (`!is_labeled`). `FormatVersion::CURRENT` (`2`)
+    /// accepts both unlabeled legacy digests and explicitly algorithm-labeled
+    /// (`fnv1a128:` / `sha256:`) digests.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn format_version_allows_labeled_digest(
+        format_version: FormatVersion,
+        is_labeled: bool,
+    ) -> (out: bool)
+        ensures
+            !is_labeled ==> out,
+            is_labeled ==> (out <==> format_version@ == 2),
+    {
+        !is_labeled || format_version.as_u8() == 2
     }
 }
 
@@ -235,14 +256,73 @@ impl ProducerDescriptor {
         self.encode_canonical_json_for_version(self.format_version)
     }
 
-    /// Compute the deterministic content-addressed [`ArtifactDigest`] of this
-    /// [`ProducerDescriptor`]'s canonical JSON bytes.
+    /// Compute the deterministic legacy unlabeled FNV-1a-128 [`ArtifactDigest`]
+    /// of this [`ProducerDescriptor`]'s canonical JSON bytes.
     ///
     /// # Errors
     ///
     /// Returns [`ArtifactDigestError`] if digest construction fails.
     pub fn content_digest(&self) -> Result<ArtifactDigest, ArtifactDigestError> {
         ArtifactDigest::from_bytes(&self.encode_canonical_json())
+    }
+
+    /// Compute an explicitly algorithm-labeled [`ArtifactDigest`] of this
+    /// [`ProducerDescriptor`]'s canonical JSON bytes using `algorithm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if digest construction fails.
+    pub fn content_digest_with_algorithm(
+        &self,
+        algorithm: DigestAlgorithm,
+    ) -> Result<ArtifactDigest, ArtifactDigestError> {
+        ArtifactDigest::from_bytes_with_algorithm(algorithm, &self.encode_canonical_json())
+    }
+
+    /// Compute the cryptographic SHA-256 [`ArtifactDigest`] (`sha256:<64-hex>`)
+    /// of this [`ProducerDescriptor`]'s canonical JSON bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if digest construction fails.
+    pub fn content_digest_sha256(&self) -> Result<ArtifactDigest, ArtifactDigestError> {
+        self.content_digest_with_algorithm(DigestAlgorithm::Sha256)
+    }
+
+    /// Return `true` when `digest` is permitted inside a persisted
+    /// [`ProducerDescriptor`] of the given [`FormatVersion`].
+    ///
+    /// Legacy `FormatVersion::LEGACY_V0` (`0`) and `FormatVersion::V1` (`1`)
+    /// accept only unlabeled legacy 128-bit FNV-1a digests;
+    /// `FormatVersion::CURRENT` (`2`) accepts both unlabeled legacy digests
+    /// and algorithm-labeled (`fnv1a128:` / `sha256:`) digests.
+    #[inline]
+    #[must_use]
+    pub fn format_version_allows_digest(
+        format_version: FormatVersion,
+        digest: &ArtifactDigest,
+    ) -> bool {
+        format_version_allows_labeled_digest(format_version, digest.is_labeled())
+    }
+
+    fn validate_digests_for_format_version(&self) -> Result<(), ProducerDescriptorDecodeError> {
+        if let Some(digest) = &self.instruction_digest
+            && !Self::format_version_allows_digest(self.format_version, digest)
+        {
+            return Err(ProducerDescriptorDecodeError::InvalidPayload(format!(
+                "instruction_digest `{digest}` requires format_version 2 (found {})",
+                self.format_version.as_u8()
+            )));
+        }
+        if let Some(digest) = &self.prompt_digest
+            && !Self::format_version_allows_digest(self.format_version, digest)
+        {
+            return Err(ProducerDescriptorDecodeError::InvalidPayload(format!(
+                "prompt_digest `{digest}` requires format_version 2 (found {})",
+                self.format_version.as_u8()
+            )));
+        }
+        Ok(())
     }
 
     /// Persist this [`ProducerDescriptor`]'s canonical JSON bytes into `artifacts`
@@ -335,18 +415,15 @@ impl RecordedProducer {
         self.pattern.as_ref()
     }
 
-    /// Derive the deterministic [`ProducerDescriptor`] corresponding to these
-    /// provenance inputs without mutating any [`ArtifactStore`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ArtifactDigestError`] if digest construction fails.
-    pub fn to_descriptor(&self) -> Result<ProducerDescriptor, ArtifactDigestError> {
+    fn to_descriptor_with(
+        &self,
+        compute: impl Fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
+    ) -> Result<ProducerDescriptor, ArtifactDigestError> {
         let instruction_digest = match &self.instructions {
-            Some(bytes) => Some(ArtifactDigest::from_bytes(bytes)?),
+            Some(bytes) => Some(compute(bytes)?),
             None => None,
         };
-        let prompt_digest = Some(ArtifactDigest::from_bytes(&self.prompt)?);
+        let prompt_digest = Some(compute(&self.prompt)?);
         let mut descriptor = ProducerDescriptor::new(
             self.provider.clone(),
             self.model.clone(),
@@ -357,6 +434,40 @@ impl RecordedProducer {
             descriptor = descriptor.with_pattern(pattern.clone());
         }
         Ok(descriptor)
+    }
+
+    /// Derive the deterministic [`ProducerDescriptor`] corresponding to these
+    /// provenance inputs without mutating any [`ArtifactStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if digest construction fails.
+    pub fn to_descriptor(&self) -> Result<ProducerDescriptor, ArtifactDigestError> {
+        self.to_descriptor_with(ArtifactDigest::from_bytes)
+    }
+
+    /// Derive a [`ProducerDescriptor`] whose instruction and prompt digests are
+    /// explicitly algorithm-labeled with `algorithm` without mutating any
+    /// [`ArtifactStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if digest construction fails.
+    pub fn to_descriptor_with_algorithm(
+        &self,
+        algorithm: DigestAlgorithm,
+    ) -> Result<ProducerDescriptor, ArtifactDigestError> {
+        self.to_descriptor_with(|bytes| ArtifactDigest::from_bytes_with_algorithm(algorithm, bytes))
+    }
+
+    /// Derive a [`ProducerDescriptor`] whose instruction and prompt digests use
+    /// cryptographic FIPS 180-4 SHA-256 (`sha256:<64-hex>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactDigestError`] if digest construction fails.
+    pub fn to_sha256_descriptor(&self) -> Result<ProducerDescriptor, ArtifactDigestError> {
+        self.to_descriptor_with_algorithm(DigestAlgorithm::Sha256)
     }
 
     /// Persist optional standing instruction bytes, required rendered outbound
@@ -665,6 +776,7 @@ impl ProducerDescriptor {
         }
         let descriptor =
             Self { format_version, provider, model, instruction_digest, prompt_digest, pattern };
+        descriptor.validate_digests_for_format_version()?;
         if descriptor.encode_canonical_json() != bytes {
             return Err(ProducerDescriptorDecodeError::InvalidPayload(
                 "producer descriptor payload is not canonical JSON".to_owned(),
@@ -694,7 +806,7 @@ impl ProducerDescriptor {
                 return ProducerDescriptorLookup::Unavailable(status);
             }
         };
-        if ArtifactDigest::from_bytes(&bytes).ok().as_ref() != Some(digest) {
+        if !digest.verify_bytes(&bytes) {
             return ProducerDescriptorLookup::Unavailable(ArtifactStatus::Invalid);
         }
         match decode(&bytes) {
@@ -733,9 +845,11 @@ impl ProducerDescriptor {
                     }
                 },
             )?;
-        serde_json::from_slice::<ProducerDescriptorWire>(bytes)
+        let descriptor = serde_json::from_slice::<ProducerDescriptorWire>(bytes)
             .map(ProducerDescriptorWire::into_descriptor)
-            .map_err(|err| ProducerDescriptorDecodeError::InvalidPayload(err.to_string()))
+            .map_err(|err| ProducerDescriptorDecodeError::InvalidPayload(err.to_string()))?;
+        descriptor.validate_digests_for_format_version()?;
+        Ok(descriptor)
     }
 
     /// Resolve, integrity-verify, and decode the [`ProducerDescriptor`] addressed by `digest`

@@ -3,6 +3,8 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
+use symbiote_kernel::DigestAlgorithm;
+
 use crate::domain::{ArtifactDigest, ArtifactDigestError, ArtifactStatus};
 
 /// Default maximum payload byte length accepted by [`InMemoryArtifactStore`] (16 MiB).
@@ -132,21 +134,60 @@ impl InMemoryArtifactStore {
     pub fn clear_status_override(&mut self, digest: &ArtifactDigest) {
         let _ = self.overrides.remove(digest);
     }
-}
 
-impl ArtifactStore for InMemoryArtifactStore {
-    fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+    fn put_with_computed_digest(
+        &mut self,
+        bytes: &[u8],
+        compute: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
+    ) -> Result<ArtifactDigest, ArtifactStoreError> {
         if bytes.len() > self.max_bytes {
             return Err(ArtifactStoreError::PayloadTooLarge {
                 size: bytes.len(),
                 max_bytes: self.max_bytes,
             });
         }
-        ArtifactDigest::from_bytes(bytes).map_err(ArtifactStoreError::InvalidDigest).inspect(
-            |digest| {
-                let _ = self.blobs.entry(digest.clone()).or_insert_with(|| bytes.to_vec());
-            },
-        )
+        compute(bytes).map_err(ArtifactStoreError::InvalidDigest).inspect(|digest| {
+            let _ = self.blobs.entry(digest.clone()).or_insert_with(|| bytes.to_vec());
+        })
+    }
+
+    /// Store `bytes` under an explicitly algorithm-labeled [`ArtifactDigest`]
+    /// using `algorithm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactStoreError`] when `bytes` exceeds `max_bytes` or
+    /// digest construction fails.
+    pub fn put_with_algorithm(
+        &mut self,
+        algorithm: DigestAlgorithm,
+        bytes: &[u8],
+    ) -> Result<ArtifactDigest, ArtifactStoreError> {
+        match algorithm {
+            DigestAlgorithm::Fnv1a128 => {
+                self.put_with_computed_digest(bytes, ArtifactDigest::fnv1a128_from_bytes)
+            }
+            DigestAlgorithm::Sha256 => {
+                self.put_with_computed_digest(bytes, ArtifactDigest::sha256_from_bytes)
+            }
+        }
+    }
+
+    /// Store `bytes` under an explicitly algorithm-labeled cryptographic
+    /// SHA-256 [`ArtifactDigest`] (`sha256:<64-hex>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArtifactStoreError`] when `bytes` exceeds `max_bytes` or
+    /// digest construction fails.
+    pub fn put_sha256(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+        self.put_with_algorithm(DigestAlgorithm::Sha256, bytes)
+    }
+}
+
+impl ArtifactStore for InMemoryArtifactStore {
+    fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+        self.put_with_computed_digest(bytes, ArtifactDigest::from_bytes)
     }
 
     fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {

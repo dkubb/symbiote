@@ -106,4 +106,60 @@ mod in_memory_artifact_store {
         assert!(bounded.put(b"1234").is_ok());
         assert_eq!(bounded.len(), 1);
     }
+
+    mod put_with_algorithm {
+        use symbiote_kernel::DigestAlgorithm;
+
+        use super::*;
+
+        #[test]
+        fn stores_algorithm_labeled_fnv1a128_and_sha256_artifacts_and_enforces_bounds() {
+            let mut store = InMemoryArtifactStore::with_max_bytes(16);
+            let fnv = store.put_with_algorithm(DigestAlgorithm::Fnv1a128, b"hello");
+            let sha = store.put_with_algorithm(DigestAlgorithm::Sha256, b"hello");
+
+            assert_eq!(
+                fnv.as_ref().ok(),
+                ArtifactDigest::fnv1a128_from_bytes(b"hello").ok().as_ref()
+            );
+            assert_eq!(
+                sha.as_ref().ok(),
+                ArtifactDigest::sha256_from_bytes(b"hello").ok().as_ref()
+            );
+            if let (Ok(fnv_d), Ok(sha_d)) = (fnv, sha) {
+                assert_ne!(fnv_d, sha_d);
+                assert_eq!(store.len(), 2);
+                assert_eq!(store.get(&fnv_d), ArtifactLookup::Available(b"hello".to_vec()));
+                assert_eq!(store.get(&sha_d), ArtifactLookup::Available(b"hello".to_vec()));
+            }
+            assert_eq!(
+                store.put_with_algorithm(DigestAlgorithm::Sha256, &[b'z'; 17]),
+                Err(ArtifactStoreError::PayloadTooLarge { size: 17, max_bytes: 16 })
+            );
+        }
+    }
+
+    mod put_sha256 {
+        use super::*;
+
+        #[test]
+        fn stores_and_deduplicates_cryptographic_sha256_artifacts() {
+            let mut store = InMemoryArtifactStore::new();
+            let first = store.put_sha256(b"untrusted-plan-text");
+            let second = store.put_sha256(b"untrusted-plan-text");
+            assert_eq!(first, second);
+            assert_eq!(
+                first.as_ref().ok(),
+                ArtifactDigest::sha256_from_bytes(b"untrusted-plan-text").ok().as_ref()
+            );
+            assert_eq!(store.len(), 1);
+            if let Ok(digest) = first {
+                assert!(digest.is_cryptographic());
+                assert_eq!(
+                    store.get(&digest),
+                    ArtifactLookup::Available(b"untrusted-plan-text".to_vec())
+                );
+            }
+        }
+    }
 }
