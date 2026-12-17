@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-#[cfg(test)]
-use symbiote_runtime::{ClockPort, MonotonicInstant};
+use symbiote_runtime::{ClockPort, SystemClock};
 
 use crate::env_policy::ChildEnvPolicy;
 
@@ -15,7 +14,8 @@ use super::containment::{ProcessError, ProcessFailure, ProcessOutput};
 use super::ports::ProcessRunner;
 use super::types::{CliTimeoutSecs, CommandSpec, ProcessExit};
 use super::{
-    adopt_failure_stop_handle, dispatch_runner_with_optional_env_policy, shortest_cli_limit,
+    adopt_failure_stop_handle, dispatch_runner_with_optional_env_policy, remaining_budget_ms,
+    shortest_cli_limit,
 };
 
 /// Deterministic scripted [`ProcessRunner`] for unit, property, and scenario tests.
@@ -117,62 +117,53 @@ impl ProcessRunner for FakeProcessRunner {
     }
 }
 
-enum SharedBudgetAnchor {
-    Instant(std::time::Instant),
-    #[cfg(test)]
-    Manual {
-        clock: Arc<symbiote_runtime::ManualClock>,
-        started_at: MonotonicInstant,
-    },
-}
-
-impl SharedBudgetAnchor {
-    fn remaining_ms(&self, budget_ms: u64) -> u64 {
-        let elapsed_ms = match self {
-            Self::Instant(started_at) => {
-                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-            }
-            #[cfg(test)]
-            Self::Manual { clock, started_at } => {
-                clock.now().saturating_duration_since(*started_at)
-            }
-        };
-        budget_ms.saturating_sub(elapsed_ms)
-    }
-}
-
 /// Cloneable, mutex-serialized [`ProcessRunner`] wrapper that stores the
 /// configured timeout ceiling outside the execution mutex as an immutable
 /// invariant so deadline queries remain lock-free and cannot drift under
 /// contention.
 #[derive(Debug)]
-pub struct SharedProcessRunner<R> {
+pub struct SharedProcessRunner<R, C = SystemClock> {
     inner: Arc<Mutex<R>>,
     max_timeout: Option<CliTimeoutSecs>,
-    #[cfg(test)]
-    test_clock: Option<Arc<symbiote_runtime::ManualClock>>,
+    clock: C,
     #[cfg(test)]
     after_pre_lock_tx: Arc<Mutex<Option<mpsc::SyncSender<()>>>>,
 }
 
-impl<R: ProcessRunner> SharedProcessRunner<R> {
-    /// Wrap `runner` in shared mutex ownership while recording its configured
-    /// timeout ceiling immutably outside the execution mutex.
+impl<R: ProcessRunner> SharedProcessRunner<R, SystemClock> {
+    /// Wrap `runner` in shared mutex ownership using [`SystemClock`] while
+    /// recording its configured timeout ceiling immutably outside the
+    /// execution mutex.
     #[must_use]
     pub fn new(runner: R) -> Self {
+        Self::with_clock(runner, SystemClock::new())
+    }
+}
+
+impl<R: ProcessRunner, C> SharedProcessRunner<R, C> {
+    /// Wrap `runner` in shared mutex ownership with an explicit [`ClockPort`]
+    /// driving pre-lock deadline budget deduction.
+    #[must_use]
+    pub fn with_clock(runner: R, clock: C) -> Self {
         let max_timeout = runner.max_timeout();
         Self {
             inner: Arc::new(Mutex::new(runner)),
             max_timeout,
-            #[cfg(test)]
-            test_clock: None,
+            clock,
             #[cfg(test)]
             after_pre_lock_tx: Arc::new(Mutex::new(None)),
         }
     }
 }
 
-impl<R> SharedProcessRunner<R> {
+impl<R, C> SharedProcessRunner<R, C> {
+    /// Borrow the injected [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+
     /// Inspect the inner runner under its execution mutex without exposing
     /// mutable access that could alter the wrapper's immutable timeout ceiling.
     ///
@@ -184,29 +175,6 @@ impl<R> SharedProcessRunner<R> {
             ProcessError::IoFailed("shared process runner lock poisoned".to_owned())
         })?;
         Ok(f(&guard))
-    }
-
-    #[cfg(test)]
-    fn start_anchor(&self) -> SharedBudgetAnchor {
-        if let Some(clock) = self.test_clock.as_ref() {
-            return SharedBudgetAnchor::Manual {
-                clock: Arc::clone(clock),
-                started_at: clock.now(),
-            };
-        }
-        SharedBudgetAnchor::Instant(std::time::Instant::now())
-    }
-
-    #[cfg(not(test))]
-    fn start_anchor(&self) -> SharedBudgetAnchor {
-        let _ = &self.inner;
-        SharedBudgetAnchor::Instant(std::time::Instant::now())
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_test_clock(mut self, clock: Arc<symbiote_runtime::ManualClock>) -> Self {
-        self.test_clock = Some(clock);
-        self
     }
 
     #[cfg(test)]
@@ -225,7 +193,7 @@ impl<R> SharedProcessRunner<R> {
     }
 }
 
-impl<R: ProcessRunner> SharedProcessRunner<R> {
+impl<R: ProcessRunner, C: ClockPort> SharedProcessRunner<R, C> {
     fn run_locked_stop_handle(
         &self,
         spec: &CommandSpec,
@@ -237,7 +205,7 @@ impl<R: ProcessRunner> SharedProcessRunner<R> {
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
             return Ok(None);
         }
-        let anchor = self.start_anchor();
+        let started_at = self.clock.now();
         #[cfg(test)]
         self.notify_after_pre_lock();
         let mut guard = self.inner.lock().map_err(|_| {
@@ -250,7 +218,7 @@ impl<R: ProcessRunner> SharedProcessRunner<R> {
         }
         match shortest_cli_limit(timeout, self.max_timeout, budget_ms) {
             Some((limit, limit_ms)) => {
-                let remaining_ms = anchor.remaining_ms(limit_ms);
+                let remaining_ms = remaining_budget_ms(started_at, &self.clock, limit_ms);
                 if remaining_ms == 0 {
                     return Err(ProcessFailure::from_error(ProcessError::TimedOut {
                         timeout: limit,
@@ -282,7 +250,7 @@ impl<R: ProcessRunner> SharedProcessRunner<R> {
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<ProcessOutput, ProcessError> {
-        let anchor = self.start_anchor();
+        let started_at = self.clock.now();
         #[cfg(test)]
         self.notify_after_pre_lock();
         let mut guard = self.inner.lock().map_err(|_| {
@@ -290,7 +258,7 @@ impl<R: ProcessRunner> SharedProcessRunner<R> {
         })?;
         match shortest_cli_limit(timeout, self.max_timeout, budget_ms) {
             Some((limit, limit_ms)) => {
-                let remaining_ms = anchor.remaining_ms(limit_ms);
+                let remaining_ms = remaining_budget_ms(started_at, &self.clock, limit_ms);
                 if remaining_ms == 0 {
                     return Err(ProcessError::TimedOut { timeout: limit });
                 }
@@ -301,20 +269,19 @@ impl<R: ProcessRunner> SharedProcessRunner<R> {
     }
 }
 
-impl<R> Clone for SharedProcessRunner<R> {
+impl<R, C: Clone> Clone for SharedProcessRunner<R, C> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
             max_timeout: self.max_timeout,
-            #[cfg(test)]
-            test_clock: self.test_clock.as_ref().map(Arc::clone),
+            clock: self.clock.clone(),
             #[cfg(test)]
             after_pre_lock_tx: Arc::clone(&self.after_pre_lock_tx),
         }
     }
 }
 
-impl<R: ProcessRunner> ProcessRunner for SharedProcessRunner<R> {
+impl<R: ProcessRunner, C: ClockPort> ProcessRunner for SharedProcessRunner<R, C> {
     fn max_timeout(&self) -> Option<CliTimeoutSecs> {
         self.max_timeout
     }

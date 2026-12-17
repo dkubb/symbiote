@@ -3412,14 +3412,16 @@ mod shared_process_runner {
                             .and_then(NonZeroU16::new)
                             .and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
                         let clock = Arc::new(ManualClock::new());
-                        let mut shared = SharedProcessRunner::new(PropRecordingBudgetRunner {
-                            ceiling,
-                            payload: payload.clone(),
-                            recorded_timeout: None,
-                            recorded_budget_ms: None,
-                            calls: 0,
-                        })
-                        .with_test_clock(clock);
+                        let mut shared = SharedProcessRunner::with_clock(
+                            PropRecordingBudgetRunner {
+                                ceiling,
+                                payload: payload.clone(),
+                                recorded_timeout: None,
+                                recorded_budget_ms: None,
+                                calls: 0,
+                            },
+                            clock,
+                        );
                         let expected_limit = ceiling.map_or(limit, |cap| limit.min(cap));
                         let expected_budget = expected_limit.as_millis().min(budget_ms);
                         let out = shared.run_with_budget(&spec, limit, budget_ms);
@@ -3521,14 +3523,16 @@ mod shared_process_runner {
                             .and_then(NonZeroU16::new)
                             .and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
                         let clock = Arc::new(ManualClock::new());
-                        let mut shared = SharedProcessRunner::new(PropRecordingBudgetRunner {
-                            ceiling,
-                            payload: payload.clone(),
-                            recorded_timeout: None,
-                            recorded_budget_ms: None,
-                            calls: 0,
-                        })
-                        .with_test_clock(clock);
+                        let mut shared = SharedProcessRunner::with_clock(
+                            PropRecordingBudgetRunner {
+                                ceiling,
+                                payload: payload.clone(),
+                                recorded_timeout: None,
+                                recorded_budget_ms: None,
+                                calls: 0,
+                            },
+                            clock,
+                        );
                         let expected_limit = ceiling.map_or(limit, |cap| limit.min(cap));
                         let expected_budget = expected_limit.as_millis().min(budget_ms);
                         let out = shared.run_cancellable_with_budget(
@@ -3582,14 +3586,16 @@ mod shared_process_runner {
                             .and_then(NonZeroU16::new)
                             .and_then(|nz| CliTimeoutSecs::try_new(nz).ok());
                         let clock = Arc::new(ManualClock::new());
-                        let mut shared = SharedProcessRunner::new(PropRecordingBudgetRunner {
-                            ceiling,
-                            payload: payload.clone(),
-                            recorded_timeout: None,
-                            recorded_budget_ms: None,
-                            calls: 0,
-                        })
-                        .with_test_clock(clock);
+                        let mut shared = SharedProcessRunner::with_clock(
+                            PropRecordingBudgetRunner {
+                                ceiling,
+                                payload: payload.clone(),
+                                recorded_timeout: None,
+                                recorded_budget_ms: None,
+                                calls: 0,
+                            },
+                            clock,
+                        );
                         let expected_limit = ceiling.map_or(limit, |cap| limit.min(cap));
                         let expected_budget = budget_ms
                             .map_or_else(|| expected_limit.as_millis(), |ms| expected_limit.as_millis().min(ms));

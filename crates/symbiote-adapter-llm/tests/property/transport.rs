@@ -596,13 +596,15 @@ mod shared_http_transport {
                             .and_then(NonZeroU16::new)
                             .and_then(|nz| TimeoutSecs::try_new(nz).ok());
                         let clock = Arc::new(ManualClock::new());
-                        let mut shared = SharedHttpTransport::new(PropRecordingBudgetTransport {
-                            ceiling,
-                            body: body.clone(),
-                            recorded_budget_ms: None,
-                            calls: 0,
-                        })
-                        .with_test_clock(clock);
+                        let mut shared = SharedHttpTransport::with_clock(
+                            PropRecordingBudgetTransport {
+                                ceiling,
+                                body: body.clone(),
+                                recorded_budget_ms: None,
+                                calls: 0,
+                            },
+                            clock,
+                        );
                         let req_ms = u64::from(req.timeout_secs.as_u16()) * 1_000;
                         let cap_ms = ceiling.map_or(req_ms, |c| u64::from(c.as_u16()) * 1_000);
                         let expected_budget = req_ms.min(cap_ms).min(budget_ms);
@@ -676,13 +678,15 @@ mod shared_http_transport {
                             .and_then(NonZeroU16::new)
                             .and_then(|nz| TimeoutSecs::try_new(nz).ok());
                         let clock = Arc::new(ManualClock::new());
-                        let mut shared = SharedHttpTransport::new(PropRecordingBudgetTransport {
-                            ceiling,
-                            body: body.clone(),
-                            recorded_budget_ms: None,
-                            calls: 0,
-                        })
-                        .with_test_clock(clock);
+                        let mut shared = SharedHttpTransport::with_clock(
+                            PropRecordingBudgetTransport {
+                                ceiling,
+                                body: body.clone(),
+                                recorded_budget_ms: None,
+                                calls: 0,
+                            },
+                            clock,
+                        );
                         let req_ms = u64::from(req.timeout_secs.as_u16()) * 1_000;
                         let cap_ms = ceiling.map_or(req_ms, |c| u64::from(c.as_u16()) * 1_000);
                         let expected_budget = req_ms.min(cap_ms).min(budget_ms);
@@ -736,13 +740,15 @@ mod shared_http_transport {
                             .and_then(NonZeroU16::new)
                             .and_then(|nz| TimeoutSecs::try_new(nz).ok());
                         let clock = Arc::new(ManualClock::new());
-                        let mut shared = SharedHttpTransport::new(PropRecordingBudgetTransport {
-                            ceiling,
-                            body: body.clone(),
-                            recorded_budget_ms: None,
-                            calls: 0,
-                        })
-                        .with_test_clock(clock);
+                        let mut shared = SharedHttpTransport::with_clock(
+                            PropRecordingBudgetTransport {
+                                ceiling,
+                                body: body.clone(),
+                                recorded_budget_ms: None,
+                                calls: 0,
+                            },
+                            clock,
+                        );
                         let req_ms = u64::from(req.timeout_secs.as_u16()) * 1_000;
                         let cap_ms = ceiling.map_or(req_ms, |c| u64::from(c.as_u16()) * 1_000);
                         let base_ms = req_ms.min(cap_ms);

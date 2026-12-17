@@ -31,8 +31,8 @@ use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickKind, TickOutcome,
-    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    ClockPort as _, Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore,
+    SystemClock, TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -635,7 +635,7 @@ fn drive_simple_coord_to_context<W: WorkerPort<String>>(
                 if step < 32 {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(core::time::Duration::from_millis(1));
+                    SystemClock::new().sleep(core::time::Duration::from_millis(1));
                 }
             }
             TickOutcome::Blocked { .. }
@@ -697,7 +697,7 @@ fn wait_spawned_process(handle: &mut impl SpawnedProcess) -> Result<ProcessOutpu
         if step < 32 {
             std::thread::yield_now();
         } else {
-            std::thread::sleep(core::time::Duration::from_millis(1));
+            SystemClock::new().sleep(core::time::Duration::from_millis(1));
         }
     }
     Err(ProcessError::IoFailed("timed out waiting for spawned child".to_owned()))

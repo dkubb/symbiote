@@ -156,9 +156,9 @@ impl OrphanReaperPool {
         has_pending
     }
 
-    fn run_worker_loop(&self, sleep: fn(Duration)) {
+    fn run_worker_loop<Clk: ClockPort>(&self, clock: &Clk) {
         while self.sweep_pending_nonblocking(false) {
-            sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
+            clock.sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
         }
     }
 
@@ -171,10 +171,10 @@ impl OrphanReaperPool {
 static CLI_ORPHAN_REAPER: LazyLock<Arc<OrphanReaperPool>> =
     LazyLock::new(|| Arc::new(OrphanReaperPool::new()));
 
-fn adopt_orphan_with_spawner(
+fn adopt_orphan_with_spawner<Clk: ClockPort + 'static>(
     pool: &Arc<OrphanReaperPool>,
     handle: Box<dyn OrphanStopHandle>,
-    sleep: fn(Duration),
+    clock: Clk,
     spawn_worker: &mut dyn FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
 ) {
     let should_spawn = {
@@ -192,7 +192,7 @@ fn adopt_orphan_with_spawner(
     }
     let worker_pool = Arc::clone(pool);
     let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-        worker_pool.run_worker_loop(sleep);
+        worker_pool.run_worker_loop(&clock);
     });
     if spawn_worker(task).is_err() {
         // Retain ownership of every still-unconfirmed handle in the shared
@@ -203,9 +203,17 @@ fn adopt_orphan_with_spawner(
 }
 
 fn adopt_orphan_stop_handle<H: OrphanStopHandle + 'static>(handle: H) {
-    adopt_orphan_with_spawner(&CLI_ORPHAN_REAPER, Box::new(handle), thread::sleep, &mut |task| {
-        thread::Builder::new().name("symbiote-cli-orphan-reaper".to_owned()).spawn(task).map(drop)
-    });
+    adopt_orphan_with_spawner(
+        &CLI_ORPHAN_REAPER,
+        Box::new(handle),
+        SystemClock::new(),
+        &mut |task| {
+            thread::Builder::new()
+                .name("symbiote-cli-orphan-reaper".to_owned())
+                .spawn(task)
+                .map(drop)
+        },
+    );
 }
 
 fn adopt_failure_stop_handle(failure: ProcessFailure) -> ProcessError {

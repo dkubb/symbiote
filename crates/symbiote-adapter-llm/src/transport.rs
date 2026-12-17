@@ -24,6 +24,7 @@ use symbiote_adapter_cli::{
     MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessFailure,
     ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
 };
+use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View, int, reveal_strlit};
@@ -1012,9 +1013,9 @@ impl HttpOrphanReaperPool {
         has_pending
     }
 
-    fn run_worker_loop(&self, sleep: fn(core::time::Duration)) {
+    fn run_worker_loop<Clk: ClockPort>(&self, clock: &Clk) {
         while self.sweep_pending_nonblocking(false) {
-            sleep(core::time::Duration::from_millis(ORPHAN_HTTP_REAPER_POLL_MS));
+            clock.sleep(core::time::Duration::from_millis(ORPHAN_HTTP_REAPER_POLL_MS));
         }
     }
 
@@ -1027,10 +1028,10 @@ impl HttpOrphanReaperPool {
 static HTTP_ORPHAN_REAPER: LazyLock<Arc<HttpOrphanReaperPool>> =
     LazyLock::new(|| Arc::new(HttpOrphanReaperPool::new()));
 
-fn adopt_orphan_http_with_spawner(
+fn adopt_orphan_http_with_spawner<Clk: ClockPort + 'static>(
     pool: &Arc<HttpOrphanReaperPool>,
     handle: BoxedSpawnedHttpRequest,
-    sleep: fn(core::time::Duration),
+    clock: Clk,
     spawn_worker: &mut dyn FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
 ) {
     let should_spawn = {
@@ -1048,7 +1049,7 @@ fn adopt_orphan_http_with_spawner(
     }
     let worker_pool = Arc::clone(pool);
     let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-        worker_pool.run_worker_loop(sleep);
+        worker_pool.run_worker_loop(&clock);
     });
     if spawn_worker(task).is_err() {
         // Retain ownership of every still-unconfirmed handle in the shared
@@ -1059,7 +1060,7 @@ fn adopt_orphan_http_with_spawner(
 }
 
 fn adopt_orphan_http_stop_handle(handle: BoxedSpawnedHttpRequest) {
-    adopt_orphan_http_with_spawner(&HTTP_ORPHAN_REAPER, handle, thread::sleep, &mut |task| {
+    adopt_orphan_http_with_spawner(&HTTP_ORPHAN_REAPER, handle, SystemClock::new(), &mut |task| {
         thread::Builder::new().name("symbiote-http-orphan-reaper".to_owned()).spawn(task).map(drop)
     });
 }
@@ -1447,8 +1448,12 @@ impl HttpTransport for FakeHttpTransport {
     }
 }
 
-fn remaining_budget_ms(started_at: std::time::Instant, budget_ms: u64) -> u64 {
-    let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+fn remaining_budget_ms<Clk: ClockPort>(
+    started_at: MonotonicInstant,
+    clock: &Clk,
+    budget_ms: u64,
+) -> u64 {
+    let elapsed_ms = clock.now().saturating_duration_since(started_at);
     budget_ms.saturating_sub(elapsed_ms)
 }
 
@@ -1488,61 +1493,53 @@ verin::verus! {
     }
 }
 
-enum SharedHttpBudgetAnchor {
-    Instant(std::time::Instant),
-    #[cfg(test)]
-    Manual {
-        clock: Arc<symbiote_runtime::ManualClock>,
-        started_at: symbiote_runtime::MonotonicInstant,
-    },
-}
-
-impl SharedHttpBudgetAnchor {
-    fn remaining_ms(&self, budget_ms: u64) -> u64 {
-        let elapsed_ms = match self {
-            Self::Instant(started_at) => {
-                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-            }
-            #[cfg(test)]
-            Self::Manual { clock, started_at } => symbiote_runtime::ClockPort::now(clock.as_ref())
-                .saturating_duration_since(*started_at),
-        };
-        budget_ms.saturating_sub(elapsed_ms)
-    }
-}
-
 /// Cloneable, mutex-serialized [`HttpTransport`] wrapper that stores the
 /// configured timeout ceiling outside the execution mutex as an immutable
 /// invariant so deadline queries remain lock-free and cannot drift under
 /// contention.
 #[derive(Debug)]
-pub struct SharedHttpTransport<T> {
+pub struct SharedHttpTransport<T, C = SystemClock> {
     inner: Arc<Mutex<T>>,
     max_timeout_secs: Option<TimeoutSecs>,
-    #[cfg(test)]
-    test_clock: Option<Arc<symbiote_runtime::ManualClock>>,
+    clock: C,
     #[cfg(test)]
     after_pre_lock_tx: Arc<Mutex<Option<mpsc::SyncSender<()>>>>,
 }
 
-impl<T: HttpTransport> SharedHttpTransport<T> {
-    /// Wrap `transport` in shared mutex ownership while recording its
-    /// configured timeout ceiling immutably outside the execution mutex.
+impl<T: HttpTransport> SharedHttpTransport<T, SystemClock> {
+    /// Wrap `transport` in shared mutex ownership using [`SystemClock`] while
+    /// recording its configured timeout ceiling immutably outside the
+    /// execution mutex.
     #[must_use]
     pub fn new(transport: T) -> Self {
+        Self::with_clock(transport, SystemClock::new())
+    }
+}
+
+impl<T: HttpTransport, C> SharedHttpTransport<T, C> {
+    /// Wrap `transport` in shared mutex ownership with an explicit
+    /// [`ClockPort`] driving pre-lock deadline budget deduction.
+    #[must_use]
+    pub fn with_clock(transport: T, clock: C) -> Self {
         let max_timeout_secs = transport.max_timeout_secs();
         Self {
             inner: Arc::new(Mutex::new(transport)),
             max_timeout_secs,
-            #[cfg(test)]
-            test_clock: None,
+            clock,
             #[cfg(test)]
             after_pre_lock_tx: Arc::new(Mutex::new(None)),
         }
     }
 }
 
-impl<T> SharedHttpTransport<T> {
+impl<T, C> SharedHttpTransport<T, C> {
+    /// Borrow the injected [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+
     /// Inspect the inner transport under its execution mutex without exposing
     /// mutable access that could alter the wrapper's immutable timeout ceiling.
     ///
@@ -1554,29 +1551,6 @@ impl<T> SharedHttpTransport<T> {
             TransportError::IoFailed("shared HTTP transport lock poisoned".to_owned())
         })?;
         Ok(f(&guard))
-    }
-
-    #[cfg(test)]
-    fn start_anchor(&self) -> SharedHttpBudgetAnchor {
-        if let Some(clock) = self.test_clock.as_ref() {
-            return SharedHttpBudgetAnchor::Manual {
-                clock: Arc::clone(clock),
-                started_at: symbiote_runtime::ClockPort::now(clock.as_ref()),
-            };
-        }
-        SharedHttpBudgetAnchor::Instant(std::time::Instant::now())
-    }
-
-    #[cfg(not(test))]
-    fn start_anchor(&self) -> SharedHttpBudgetAnchor {
-        let _ = &self.inner;
-        SharedHttpBudgetAnchor::Instant(std::time::Instant::now())
-    }
-
-    #[cfg(test)]
-    fn with_test_clock(mut self, clock: Arc<symbiote_runtime::ManualClock>) -> Self {
-        self.test_clock = Some(clock);
-        self
     }
 
     #[cfg(test)]
@@ -1594,13 +1568,13 @@ impl<T> SharedHttpTransport<T> {
     }
 }
 
-impl<T: HttpTransport> SharedHttpTransport<T> {
+impl<T: HttpTransport, C: ClockPort> SharedHttpTransport<T, C> {
     fn post_locked_response(
         &self,
         request: &HttpRequest,
         budget_ms: Option<u64>,
     ) -> Result<HttpResponse, TransportError> {
-        let anchor = self.start_anchor();
+        let started_at = self.clock.now();
         #[cfg(test)]
         self.notify_after_pre_lock();
         let mut guard = self.inner.lock().map_err(|_| {
@@ -1608,7 +1582,7 @@ impl<T: HttpTransport> SharedHttpTransport<T> {
         })?;
         let limit_ms =
             shortest_http_budget_ms(request.timeout_secs, self.max_timeout_secs, budget_ms);
-        let remaining_ms = anchor.remaining_ms(limit_ms);
+        let remaining_ms = remaining_budget_ms(started_at, &self.clock, limit_ms);
         if remaining_ms == 0 {
             return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
         }
@@ -1616,20 +1590,19 @@ impl<T: HttpTransport> SharedHttpTransport<T> {
     }
 }
 
-impl<T> Clone for SharedHttpTransport<T> {
+impl<T, C: Clone> Clone for SharedHttpTransport<T, C> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
             max_timeout_secs: self.max_timeout_secs,
-            #[cfg(test)]
-            test_clock: self.test_clock.as_ref().map(Arc::clone),
+            clock: self.clock.clone(),
             #[cfg(test)]
             after_pre_lock_tx: Arc::clone(&self.after_pre_lock_tx),
         }
     }
 }
 
-impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
+impl<T: HttpTransport, C: ClockPort> HttpTransport for SharedHttpTransport<T, C> {
     fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
         self.max_timeout_secs
     }
@@ -1674,7 +1647,7 @@ impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
         if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
             return Ok(None);
         }
-        let anchor = self.start_anchor();
+        let started_at = self.clock.now();
         #[cfg(test)]
         self.notify_after_pre_lock();
         let mut guard = self.inner.lock().map_err(|_| {
@@ -1687,7 +1660,7 @@ impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
         }
         let limit_ms =
             shortest_http_budget_ms(request.timeout_secs, self.max_timeout_secs, budget_ms);
-        let remaining_ms = anchor.remaining_ms(limit_ms);
+        let remaining_ms = remaining_budget_ms(started_at, &self.clock, limit_ms);
         if remaining_ms == 0 {
             return Err(TransportFailure::from_error(TransportError::TimedOut(
                 "request deadline budget exhausted".to_owned(),
@@ -1703,22 +1676,41 @@ impl<T: HttpTransport> HttpTransport for SharedHttpTransport<T> {
 /// and JSON payload strictly through `curl`'s `-K -` standard input config so
 /// credentials never appear in process `argv`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CurlHttpTransport<R> {
+pub struct CurlHttpTransport<R, C = SystemClock> {
     program: ProgramName,
     runner: R,
+    clock: C,
 }
 
-impl<R> CurlHttpTransport<R> {
-    /// Construct a [`CurlHttpTransport`] resolving `curl` from `PATH`.
+impl<R> CurlHttpTransport<R, SystemClock> {
+    /// Construct a [`CurlHttpTransport`] resolving `curl` from `PATH` and
+    /// using [`SystemClock`] for setup-time budget deduction.
     #[must_use]
     pub const fn new(runner: R) -> Self {
         Self::with_program(ProgramName::CURL, runner)
     }
 
-    /// Construct a [`CurlHttpTransport`] using a validated [`ProgramName`].
+    /// Construct a [`CurlHttpTransport`] using a validated [`ProgramName`] and
+    /// [`SystemClock`].
     #[must_use]
     pub const fn with_program(program: ProgramName, runner: R) -> Self {
-        Self { program, runner }
+        Self::with_program_and_clock(program, runner, SystemClock::new())
+    }
+}
+
+impl<R, C> CurlHttpTransport<R, C> {
+    /// Construct a [`CurlHttpTransport`] resolving `curl` from `PATH` with an
+    /// explicit [`ClockPort`] driving setup-time budget deduction.
+    #[must_use]
+    pub const fn with_clock(runner: R, clock: C) -> Self {
+        Self::with_program_and_clock(ProgramName::CURL, runner, clock)
+    }
+
+    /// Construct a [`CurlHttpTransport`] using a validated [`ProgramName`] and
+    /// explicit [`ClockPort`].
+    #[must_use]
+    pub const fn with_program_and_clock(program: ProgramName, runner: R, clock: C) -> Self {
+        Self { program, runner, clock }
     }
 
     /// Return the configured validated [`ProgramName`].
@@ -1740,6 +1732,13 @@ impl<R> CurlHttpTransport<R> {
     #[must_use]
     pub const fn runner_mut(&mut self) -> &mut R {
         &mut self.runner
+    }
+
+    /// Borrow the injected [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
     }
 
     /// Return the fixed non-secret operational [`ChildEnvPolicy`] enforced on
@@ -2016,12 +2015,13 @@ fn curl_process_limit(
     curl_process_limit_with_fallback(remaining_request_ms, runner_cap, CliTimeoutSecs::MAX)
 }
 
-fn prepare_curl_dispatch_with_anchor(
+fn prepare_curl_dispatch_with_clock<Clk: ClockPort>(
     program: &ProgramName,
     request: &HttpRequest,
     runner_cap: Option<CliTimeoutSecs>,
     budget_ms: Option<u64>,
-    anchor: &SharedHttpBudgetAnchor,
+    started_at: MonotonicInstant,
+    clock: &Clk,
     setup_hook: &mut dyn FnMut(),
 ) -> Result<(CommandSpec, CliTimeoutSecs, u64), TransportError> {
     let request_budget_ms = curl_request_budget_ms(request, runner_cap, budget_ms);
@@ -2032,7 +2032,7 @@ fn prepare_curl_dispatch_with_anchor(
     let stdin_raw = build_curl_stdin_config(request);
     let stdin = encode_curl_stdin_with_limit(stdin_raw, MAX_COMMAND_STDIN_BYTES)?;
     setup_hook();
-    let remaining_request_ms = anchor.remaining_ms(request_budget_ms);
+    let remaining_request_ms = remaining_budget_ms(started_at, clock, request_budget_ms);
     if remaining_request_ms == 0 {
         return Err(TransportError::TimedOut("request deadline budget exhausted".to_owned()));
     }
@@ -2045,44 +2045,7 @@ fn prepare_curl_dispatch_with_anchor(
     Ok((spec, timeout, process_budget_ms))
 }
 
-impl<R: ProcessRunner> CurlHttpTransport<R> {
-    fn post_json_with_stop_handle_and_anchor(
-        &mut self,
-        request: &HttpRequest,
-        budget_ms: Option<u64>,
-        cancelled: Option<&AtomicBool>,
-        anchor: &SharedHttpBudgetAnchor,
-    ) -> Result<Option<HttpResponse>, TransportFailure> {
-        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
-            return Ok(None);
-        }
-        let runner_cap = self.runner.max_timeout();
-        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch_with_anchor(
-            &self.program,
-            request,
-            runner_cap,
-            budget_ms,
-            anchor,
-            &mut || {},
-        )
-        .map_err(TransportFailure::from_error)?;
-        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
-        let Some(output) = self
-            .runner
-            .run_with_env_policy(
-                &spec,
-                &env_policy,
-                Some(timeout),
-                Some(process_budget_ms),
-                cancelled,
-            )
-            .map_err(map_process_failure)?
-        else {
-            return Ok(None);
-        };
-        interpret_curl_output(&output).map(Some).map_err(TransportFailure::from_error)
-    }
-
+impl<R: ProcessRunner, C: ClockPort> CurlHttpTransport<R, C> {
     fn run_sync_with_proxy_env(
         &mut self,
         request: &HttpRequest,
@@ -2098,7 +2061,7 @@ impl<R: ProcessRunner> CurlHttpTransport<R> {
     }
 }
 
-impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
+impl<R: ProcessRunner, C: ClockPort> HttpTransport for CurlHttpTransport<R, C> {
     fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
         clamp_cli_timeout_to_http(self.runner.max_timeout())
     }
@@ -2128,7 +2091,7 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
             return fallback;
         };
         let runner = self.runner.prepare_threaded_with(&spec, fallback.runner);
-        Self { program: fallback.program, runner }
+        Self { program: fallback.program, runner, clock: fallback.clock }
     }
 
     fn post_json_cancellable(
@@ -2156,8 +2119,36 @@ impl<R: ProcessRunner> HttpTransport for CurlHttpTransport<R> {
         budget_ms: Option<u64>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Option<HttpResponse>, TransportFailure> {
-        let anchor = SharedHttpBudgetAnchor::Instant(std::time::Instant::now());
-        self.post_json_with_stop_handle_and_anchor(request, budget_ms, cancelled, &anchor)
+        if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+            return Ok(None);
+        }
+        let started_at = self.clock.now();
+        let runner_cap = self.runner.max_timeout();
+        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch_with_clock(
+            &self.program,
+            request,
+            runner_cap,
+            budget_ms,
+            started_at,
+            &self.clock,
+            &mut || {},
+        )
+        .map_err(TransportFailure::from_error)?;
+        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
+        let Some(output) = self
+            .runner
+            .run_with_env_policy(
+                &spec,
+                &env_policy,
+                Some(timeout),
+                Some(process_budget_ms),
+                cancelled,
+            )
+            .map_err(map_process_failure)?
+        else {
+            return Ok(None);
+        };
+        interpret_curl_output(&output).map(Some).map_err(TransportFailure::from_error)
     }
 }
 
@@ -2198,33 +2189,7 @@ impl<H: SpawnedProcess> SpawnedHttpRequest for CurlSpawnedRequest<H> {
     }
 }
 
-impl<S: ProcessSpawner> CurlHttpTransport<S> {
-    fn spawn_post_json_with_stop_handle_and_anchor(
-        &mut self,
-        request: &HttpRequest,
-        budget_ms: Option<u64>,
-        anchor: &SharedHttpBudgetAnchor,
-    ) -> Result<CurlSpawnedRequest<S::Handle>, TransportFailure> {
-        let runner_cap = self.runner.max_timeout();
-        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch_with_anchor(
-            &self.program,
-            request,
-            runner_cap,
-            budget_ms,
-            anchor,
-            &mut || {},
-        )
-        .map_err(TransportFailure::from_error)?;
-        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
-        let handle = self
-            .runner
-            .spawn_with_env_policy(&spec, &env_policy, Some(timeout), Some(process_budget_ms))
-            .map_err(map_process_failure)?;
-        Ok(CurlSpawnedRequest { handle })
-    }
-}
-
-impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
+impl<S: ProcessSpawner, C: ClockPort> HttpTransportSpawner for CurlHttpTransport<S, C> {
     type Handle = CurlSpawnedRequest<S::Handle>;
 
     fn max_timeout_secs(&self) -> Option<TimeoutSecs> {
@@ -2250,8 +2215,24 @@ impl<S: ProcessSpawner> HttpTransportSpawner for CurlHttpTransport<S> {
         request: &HttpRequest,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, TransportFailure> {
-        let anchor = SharedHttpBudgetAnchor::Instant(std::time::Instant::now());
-        self.spawn_post_json_with_stop_handle_and_anchor(request, budget_ms, &anchor)
+        let started_at = self.clock.now();
+        let runner_cap = self.runner.max_timeout();
+        let (spec, timeout, process_budget_ms) = prepare_curl_dispatch_with_clock(
+            &self.program,
+            request,
+            runner_cap,
+            budget_ms,
+            started_at,
+            &self.clock,
+            &mut || {},
+        )
+        .map_err(TransportFailure::from_error)?;
+        let env_policy = ChildEnvPolicy::network_proxy_and_ca();
+        let handle = self
+            .runner
+            .spawn_with_env_policy(&spec, &env_policy, Some(timeout), Some(process_budget_ms))
+            .map_err(map_process_failure)?;
+        Ok(CurlSpawnedRequest { handle })
     }
 }
 
@@ -2472,16 +2453,28 @@ impl Drop for ThreadedHttpHandle {
 /// [`SharedHttpTransport`] (which stores timeout ceilings lock-free outside
 /// the execution mutex) or use interior synchronization.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThreadedHttpTransportSpawner<T> {
+pub struct ThreadedHttpTransportSpawner<T, C = SystemClock> {
     transport: T,
+    clock: C,
 }
 
-impl<T> ThreadedHttpTransportSpawner<T> {
-    /// Wrap a cloneable [`HttpTransport`] for concurrent background execution.
+impl<T> ThreadedHttpTransportSpawner<T, SystemClock> {
+    /// Wrap a cloneable [`HttpTransport`] for concurrent background execution
+    /// using [`SystemClock`] for worker scheduling budget deduction.
     #[inline]
     #[must_use]
     pub const fn new(transport: T) -> Self {
-        Self { transport }
+        Self::with_clock(transport, SystemClock::new())
+    }
+}
+
+impl<T, C> ThreadedHttpTransportSpawner<T, C> {
+    /// Wrap a cloneable [`HttpTransport`] with an explicit [`ClockPort`] for
+    /// deterministic worker scheduling budget deduction.
+    #[inline]
+    #[must_use]
+    pub const fn with_clock(transport: T, clock: C) -> Self {
+        Self { transport, clock }
     }
 
     /// Borrow the underlying [`HttpTransport`].
@@ -2497,10 +2490,17 @@ impl<T> ThreadedHttpTransportSpawner<T> {
     pub const fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
     }
+
+    /// Borrow the injected [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
 }
 
-impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
-    for ThreadedHttpTransportSpawner<T>
+impl<T: HttpTransport + Clone + Send + 'static, C: ClockPort + Clone + Send + 'static>
+    HttpTransportSpawner for ThreadedHttpTransportSpawner<T, C>
 {
     type Handle = ThreadedHttpHandle;
 
@@ -2521,7 +2521,9 @@ impl<T: HttpTransport + Clone + Send + 'static> HttpTransportSpawner
     }
 }
 
-impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> {
+impl<T: HttpTransport + Clone + Send + 'static, C: ClockPort + Clone + Send + 'static>
+    ThreadedHttpTransportSpawner<T, C>
+{
     #[cfg(test)]
     pub(crate) fn spawn_post_json_with_join_signal(
         &mut self,
@@ -2569,7 +2571,8 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
             Box<dyn FnOnce() + Send + 'static>,
         ) -> io::Result<thread::JoinHandle<()>>,
     ) -> Result<ThreadedHttpHandle, TransportError> {
-        let started_at = std::time::Instant::now();
+        let started_at = self.clock.now();
+        let worker_clock = self.clock.clone();
         let limit_ms = shortest_http_budget_ms(
             request.timeout_secs,
             self.transport.max_timeout_secs(),
@@ -2597,7 +2600,7 @@ impl<T: HttpTransport + Clone + Send + 'static> ThreadedHttpTransportSpawner<T> 
             if cancelled_worker.load(AtomicOrdering::Acquire) {
                 return;
             }
-            let remaining_ms = remaining_budget_ms(started_at, limit_ms);
+            let remaining_ms = remaining_budget_ms(started_at, &worker_clock, limit_ms);
             let call_result = if remaining_ms == 0 {
                 Err(TransportFailure::from_error(TransportError::TimedOut(
                     "request deadline budget exhausted".to_owned(),

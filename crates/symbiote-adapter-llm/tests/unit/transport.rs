@@ -1782,29 +1782,37 @@ mod threaded_http_transport_spawner {
             // Case 3: Mutex wait consumes budget deterministically via injected ManualClock.
             let observed_mutex = Arc::new(AtomicU64::new(u64::MAX));
             let clock = Arc::new(symbiote_runtime::ManualClock::new());
-            let shared = super::super::SharedHttpTransport::new(HttpBudgetSpyTransport {
-                prepare_delay_ms: 0,
-                observed_budget_ms: Arc::clone(&observed_mutex),
-            })
-            .with_test_clock(Arc::clone(&clock));
+            let shared = super::super::SharedHttpTransport::with_clock(
+                HttpBudgetSpyTransport {
+                    prepare_delay_ms: 0,
+                    observed_budget_ms: Arc::clone(&observed_mutex),
+                },
+                Arc::clone(&clock),
+            );
+            assert_eq!(
+                symbiote_runtime::ClockPort::now(shared.clock()),
+                symbiote_runtime::MonotonicInstant::ZERO
+            );
             let mut waiter = shared.clone();
-            let hold_until_anchored =
-                |shared_ref: super::super::SharedHttpTransport<HttpBudgetSpyTransport>,
-                 clk: Arc<symbiote_runtime::ManualClock>,
-                 advance_ms: u64| {
-                    let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
-                    let (anchored_tx, anchored_rx) = std::sync::mpsc::sync_channel::<()>(1);
-                    shared_ref.set_after_pre_lock_signal(anchored_tx);
-                    let handle = thread::spawn(move || {
-                        drop(shared_ref.inspect(|_| {
-                            let _ = locked_tx.send(());
-                            assert_eq!(anchored_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                            let _ = clk.advance_millis(advance_ms);
-                        }));
-                    });
-                    assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
-                    handle
-                };
+            let hold_until_anchored = |shared_ref: super::super::SharedHttpTransport<
+                HttpBudgetSpyTransport,
+                Arc<symbiote_runtime::ManualClock>,
+            >,
+                                       clk: Arc<symbiote_runtime::ManualClock>,
+                                       advance_ms: u64| {
+                let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                let (anchored_tx, anchored_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                shared_ref.set_after_pre_lock_signal(anchored_tx);
+                let handle = thread::spawn(move || {
+                    drop(shared_ref.inspect(|_| {
+                        let _ = locked_tx.send(());
+                        assert_eq!(anchored_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                        let _ = clk.advance_millis(advance_ms);
+                    }));
+                });
+                assert_eq!(locked_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                handle
+            };
 
             let holder = hold_until_anchored(shared.clone(), Arc::clone(&clock), 60);
             assert!(matches!(
@@ -1925,14 +1933,16 @@ mod threaded_http_transport_spawner {
                 req.timeout_secs = t2;
                 let seen_mutex = Arc::new(AtomicU64::new(u64::MAX));
                 let clock = Arc::new(symbiote_runtime::ManualClock::new());
-                let mut shared =
-                    super::super::SharedHttpTransport::new(CeilingHttpBudgetSpyTransport {
+                let mut shared = super::super::SharedHttpTransport::with_clock(
+                    CeilingHttpBudgetSpyTransport {
                         ceiling: Some(t1),
                         observed_budget_ms: Arc::clone(&seen_mutex),
-                    })
-                    .with_test_clock(Arc::clone(&clock));
+                    },
+                    Arc::clone(&clock),
+                );
                 let hold_and_advance = |transport: super::super::SharedHttpTransport<
                     CeilingHttpBudgetSpyTransport,
+                    Arc<symbiote_runtime::ManualClock>,
                 >,
                                         clk: Arc<symbiote_runtime::ManualClock>,
                                         advance_ms: u64| {
@@ -2069,16 +2079,14 @@ mod threaded_http_transport_spawner {
             let mut one_sec_req = req.clone();
             one_sec_req.timeout_secs = TimeoutSecs::const_new::<1>();
             let clk1 = Arc::new(symbiote_runtime::ManualClock::new());
-            let anchor1 = super::super::SharedHttpBudgetAnchor::Manual {
-                clock: Arc::clone(&clk1),
-                started_at: symbiote_runtime::ClockPort::now(clk1.as_ref()),
-            };
-            let expired_res = super::super::prepare_curl_dispatch_with_anchor(
+            let started1 = symbiote_runtime::ClockPort::now(clk1.as_ref());
+            let expired_res = super::super::prepare_curl_dispatch_with_clock(
                 &ProgramName::CURL,
                 &one_sec_req,
                 Some(cap30),
                 None,
-                &anchor1,
+                started1,
+                clk1.as_ref(),
                 &mut || {
                     let _ = clk1.advance_millis(1_200);
                 },
@@ -2087,16 +2095,14 @@ mod threaded_http_transport_spawner {
 
             // 2) 1s request + 30s ceiling + 300ms setup -> --max-time 0.700, exact 700ms budget.
             let clk2 = Arc::new(symbiote_runtime::ManualClock::new());
-            let anchor2 = super::super::SharedHttpBudgetAnchor::Manual {
-                clock: Arc::clone(&clk2),
-                started_at: symbiote_runtime::ClockPort::now(clk2.as_ref()),
-            };
-            let partial_res = super::super::prepare_curl_dispatch_with_anchor(
+            let started2 = symbiote_runtime::ClockPort::now(clk2.as_ref());
+            let partial_res = super::super::prepare_curl_dispatch_with_clock(
                 &ProgramName::CURL,
                 &one_sec_req,
                 Some(cap30),
                 None,
-                &anchor2,
+                started2,
+                clk2.as_ref(),
                 &mut || {
                     let _ = clk2.advance_millis(300);
                 },
@@ -2110,16 +2116,14 @@ mod threaded_http_transport_spawner {
 
             // 3) Explicit budget exhausted during setup -> rejected BEFORE delegating to runner!
             let clk3 = Arc::new(symbiote_runtime::ManualClock::new());
-            let anchor3 = super::super::SharedHttpBudgetAnchor::Manual {
-                clock: Arc::clone(&clk3),
-                started_at: symbiote_runtime::ClockPort::now(clk3.as_ref()),
-            };
-            let explicit_exhausted = super::super::prepare_curl_dispatch_with_anchor(
+            let started3 = symbiote_runtime::ClockPort::now(clk3.as_ref());
+            let explicit_exhausted = super::super::prepare_curl_dispatch_with_clock(
                 &ProgramName::CURL,
                 &req,
                 Some(cap),
                 Some(750),
-                &anchor3,
+                started3,
+                clk3.as_ref(),
                 &mut || {
                     let _ = clk3.advance_millis(750);
                 },
@@ -2226,72 +2230,60 @@ mod threaded_http_transport_spawner {
 
                 // Sync: 350ms spent inside max_timeout() deducts to 650ms before launch.
                 let clk_partial = Arc::new(symbiote_runtime::ManualClock::new());
-                let anchor_partial = super::super::SharedHttpBudgetAnchor::Manual {
-                    clock: Arc::clone(&clk_partial),
-                    started_at: symbiote_runtime::ClockPort::now(clk_partial.as_ref()),
-                };
-                let mut sync_curl = CurlHttpTransport::new(SlowMaxTimeoutRunner {
-                    clock: Arc::clone(&clk_partial),
-                    delay_ms: 350,
-                    ceiling: Some(cap30),
-                    calls: 0,
-                    last_budget_ms: None,
-                    last_args: Vec::new(),
-                });
-                assert!(
-                    sync_curl
-                        .post_json_with_stop_handle_and_anchor(&req, None, None, &anchor_partial)
-                        .is_ok()
+                let mut sync_curl = CurlHttpTransport::with_clock(
+                    SlowMaxTimeoutRunner {
+                        clock: Arc::clone(&clk_partial),
+                        delay_ms: 350,
+                        ceiling: Some(cap30),
+                        calls: 0,
+                        last_budget_ms: None,
+                        last_args: Vec::new(),
+                    },
+                    Arc::clone(&clk_partial),
                 );
+                assert_eq!(
+                    symbiote_runtime::ClockPort::now(sync_curl.clock()),
+                    symbiote_runtime::MonotonicInstant::ZERO
+                );
+                assert!(sync_curl.post_json_with_stop_handle(&req, None, None).is_ok());
                 assert_eq!(sync_curl.runner().calls, 1);
                 assert_eq!(sync_curl.runner().last_budget_ms, Some(650));
                 assert!(sync_curl.runner().last_args.contains(&"0.650".to_owned()));
 
                 // Sync: 1_100ms spent inside max_timeout() rejects BEFORE launching runner.
                 let clk_expired = Arc::new(symbiote_runtime::ManualClock::new());
-                let anchor_expired = super::super::SharedHttpBudgetAnchor::Manual {
-                    clock: Arc::clone(&clk_expired),
-                    started_at: symbiote_runtime::ClockPort::now(clk_expired.as_ref()),
-                };
-                let mut sync_expired = CurlHttpTransport::new(SlowMaxTimeoutRunner {
-                    clock: Arc::clone(&clk_expired),
-                    delay_ms: 1_100,
-                    ceiling: Some(cap30),
-                    calls: 0,
-                    last_budget_ms: None,
-                    last_args: Vec::new(),
-                });
+                let mut sync_expired = CurlHttpTransport::with_clock(
+                    SlowMaxTimeoutRunner {
+                        clock: Arc::clone(&clk_expired),
+                        delay_ms: 1_100,
+                        ceiling: Some(cap30),
+                        calls: 0,
+                        last_budget_ms: None,
+                        last_args: Vec::new(),
+                    },
+                    Arc::clone(&clk_expired),
+                );
                 assert!(matches!(
-                    sync_expired.post_json_with_stop_handle_and_anchor(
-                        &req,
-                        None,
-                        None,
-                        &anchor_expired
-                    ),
+                    sync_expired.post_json_with_stop_handle(&req, None, None),
                     Err(super::super::TransportFailure::Terminal(TransportError::TimedOut(_)))
                 ));
                 assert_eq!(sync_expired.runner().calls, 0);
 
                 // Spawn: 1_000ms spent inside max_timeout() rejects BEFORE spawning runner.
                 let clk_spawn = Arc::new(symbiote_runtime::ManualClock::new());
-                let anchor_spawn = super::super::SharedHttpBudgetAnchor::Manual {
-                    clock: Arc::clone(&clk_spawn),
-                    started_at: symbiote_runtime::ClockPort::now(clk_spawn.as_ref()),
-                };
-                let mut spawn_expired = CurlHttpTransport::new(SlowMaxTimeoutRunner {
-                    clock: Arc::clone(&clk_spawn),
-                    delay_ms: 1_000,
-                    ceiling: Some(cap30),
-                    calls: 0,
-                    last_budget_ms: None,
-                    last_args: Vec::new(),
-                });
+                let mut spawn_expired = CurlHttpTransport::with_clock(
+                    SlowMaxTimeoutRunner {
+                        clock: Arc::clone(&clk_spawn),
+                        delay_ms: 1_000,
+                        ceiling: Some(cap30),
+                        calls: 0,
+                        last_budget_ms: None,
+                        last_args: Vec::new(),
+                    },
+                    Arc::clone(&clk_spawn),
+                );
                 assert!(matches!(
-                    spawn_expired.spawn_post_json_with_stop_handle_and_anchor(
-                        &req,
-                        None,
-                        &anchor_spawn
-                    ),
+                    spawn_expired.spawn_post_json_with_stop_handle(&req, None),
                     Err(super::super::TransportFailure::Terminal(TransportError::TimedOut(_)))
                 ));
                 assert_eq!(spawn_expired.runner().calls, 0);
@@ -3241,7 +3233,8 @@ mod threaded_http_transport_spawner {
             dropped: Arc::clone(&first_dropped),
         }));
 
-        adopt_orphan_http_with_spawner(&pool, first, |_| {}, &mut |_task| {
+        let clock = Arc::new(symbiote_runtime::ManualClock::new());
+        adopt_orphan_http_with_spawner(&pool, first, Arc::clone(&clock), &mut |_task| {
             Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN"))
         });
         assert!(!first_dropped.load(AtomicOrdering::Acquire));
@@ -3257,11 +3250,12 @@ mod threaded_http_transport_spawner {
         }));
         let spawned_workers = Arc::new(AtomicUsize::new(0));
         let spawned_counter = Arc::clone(&spawned_workers);
-        adopt_orphan_http_with_spawner(&pool, second, |_| {}, &mut move |task| {
+        adopt_orphan_http_with_spawner(&pool, second, Arc::clone(&clock), &mut move |task| {
             spawned_counter.fetch_add(1, AtomicOrdering::AcqRel);
             task();
             Ok(())
         });
+        assert!(clock.sleep_count() >= 1);
         assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
         assert!(first_dropped.load(AtomicOrdering::Acquire));
         assert!(second_dropped.load(AtomicOrdering::Acquire));
@@ -3325,8 +3319,9 @@ mod threaded_http_transport_spawner {
             dropped: Arc::clone(&secondary_dropped),
         }));
 
+        let clock = Arc::new(symbiote_runtime::ManualClock::new());
         let mut deferred_task: Option<Box<dyn FnOnce() + Send + 'static>> = None;
-        adopt_orphan_http_with_spawner(&pool, primary, |_| {}, &mut |task| {
+        adopt_orphan_http_with_spawner(&pool, primary, Arc::clone(&clock), &mut |task| {
             spawned_workers.fetch_add(1, AtomicOrdering::AcqRel);
             deferred_task = Some(task);
             Ok(())
@@ -3334,7 +3329,7 @@ mod threaded_http_transport_spawner {
         assert_eq!(spawned_workers.load(AtomicOrdering::Acquire), 1);
         assert_eq!(pool.pending_len(), 1);
 
-        adopt_orphan_http_with_spawner(&pool, secondary, |_| {}, &mut |_task| {
+        adopt_orphan_http_with_spawner(&pool, secondary, Arc::clone(&clock), &mut |_task| {
             spawned_workers.fetch_add(1, AtomicOrdering::AcqRel);
             Ok(())
         });
@@ -4086,11 +4081,36 @@ mod shared_http_transport {
                         assert!(shared_instant.post_json(&req).is_ok());
 
                         let mut manual_fake = FakeHttpTransport::new();
-                        manual_fake.push_json_ok(body);
+                        manual_fake.push_json_ok(body.clone());
                         let clk = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
                         let mut shared_manual =
-                            SharedHttpTransport::new(manual_fake).with_test_clock(clk);
+                            SharedHttpTransport::with_clock(manual_fake, Arc::clone(&clk));
                         assert!(shared_manual.post_json(&req).is_ok());
+
+                        let mut threaded_fake = FakeHttpTransport::new();
+                        threaded_fake.push_json_ok(body);
+                        let mut spawner = ThreadedHttpTransportSpawner::with_clock(
+                            threaded_fake,
+                            Arc::clone(&clk),
+                        );
+                        assert_eq!(
+                            symbiote_runtime::ClockPort::now(spawner.clock()),
+                            symbiote_runtime::MonotonicInstant::ZERO
+                        );
+                        let handle = spawner.spawn_post_json(&req);
+                        assert!(handle.is_ok());
+                        if let Ok(mut h) = handle {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            loop {
+                                if let Ok(Some(resp)) = h.try_poll() {
+                                    assert_eq!(resp.status_code, HttpStatusCode::OK);
+                                    break;
+                                }
+                                assert!(std::time::Instant::now() < deadline);
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        }
                     }
                 });
                 assert_eq!(checked, Some(()));

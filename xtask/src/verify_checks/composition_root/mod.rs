@@ -367,15 +367,26 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
         rel_file: "apps/symbiote/src/status.rs",
         allowed_ports: &["SessionPersistence"],
     },
-    // `StdProcessRunner::new` default-clock convenience constructor (`with_clock` is injected).
+    // `StdProcessRunner::new` / `ThreadedProcessSpawner::new` default-clock convenience constructors.
     CompositionRootAllowance {
         rel_file: "crates/symbiote-adapter-cli/src/runner.rs",
+        allowed_ports: &["SystemClock"],
+    },
+    // `SharedProcessRunner::new` default-clock convenience constructor (`with_clock` is injected).
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-adapter-cli/src/runner/wrappers.rs",
         allowed_ports: &["SystemClock"],
     },
     // `CliWorkerPort::new` / `ConcurrentCliWorkerPort::{new,from_runner}` convenience constructors.
     CompositionRootAllowance {
         rel_file: "crates/symbiote-adapter-cli/src/worker.rs",
         allowed_ports: &["SystemClock", "ThreadedProcessSpawner"],
+    },
+    // `SharedHttpTransport::new`, `CurlHttpTransport::new`, `ThreadedHttpTransportSpawner::new`,
+    // and orphan HTTP reaper default-clock convenience constructors.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-adapter-llm/src/transport.rs",
+        allowed_ports: &["SystemClock"],
     },
     // `OpenResponsesWorkerPort::new` / `ConcurrentOpenResponsesWorkerPort::{new,from_transport}`.
     CompositionRootAllowance {
@@ -393,6 +404,7 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
         allowed_ports: &[
             "CurlHttpTransport",
             "StdProcessRunner",
+            "SystemClock",
             "ThreadedHttpTransportSpawner",
             "ThreadedProcessSpawner",
         ],
