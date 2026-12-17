@@ -793,7 +793,8 @@ mod context_store_persistence {
                 let path = dir.path().join(CONTEXTS_FILE_NAME);
                 let mut entries: Vec<(ContextId, Context<String>)> = Vec::new();
                 for (raw_id, items) in pairs {
-                    if let (Ok(id), Ok(ctx)) = (ContextId::try_new(raw_id), Context::try_new(items))
+                    if let (Some(id), Ok(ctx)) =
+                        (ContextId::try_from_u64(raw_id), Context::try_new(items))
                         && !entries.iter().any(|(_, existing)| existing == &ctx)
                     {
                         entries.push((id, ctx));
@@ -807,11 +808,10 @@ mod context_store_persistence {
                     prop_assert!(loaded.is_ok());
                     if let Ok(mut restored) = loaded {
                         prop_assert_eq!(restored.entries(), entries.clone());
-                        let max_id =
-                            entries.iter().map(|(id, _)| id.into_inner()).max().unwrap_or(0);
+                        let max_id = entries.iter().map(|(id, _)| id.as_u64()).max().unwrap_or(0);
                         if let Ok(fresh) = Context::try_new(vec!["fresh-item".to_owned()]) {
                             prop_assert_eq!(
-                                restored.intern(fresh).map(ContextId::into_inner),
+                                restored.intern(fresh).map(ContextId::as_u64),
                                 Ok(max_id + 1)
                             );
                         }

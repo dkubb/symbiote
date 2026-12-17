@@ -14,7 +14,7 @@ verin::verus! {
             2 <= out && out <= 9_223_372_036_854_775_808,
             out == id@ + 1,
     {
-        *id.as_inner() + 1
+        id.as_u64() + 1
     }
 
     /// Proves that extending a bounded [`Context<u64>`] enforces

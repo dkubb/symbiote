@@ -17,9 +17,13 @@ fn context_id_const_new_ordering_and_parsing() {
     let first = ContextId::const_new::<1>();
     let second = ContextId::const_new::<2>();
     assert!(first < second);
+    assert_eq!(first.as_u64(), 1);
+    assert_eq!(second.as_u64(), 2);
     assert_eq!(first.to_string(), "1");
     assert_eq!(second.to_string(), "2");
-    assert_eq!("42".parse::<ContextId>().ok(), ContextId::try_new(42).ok());
+    assert_eq!("42".parse::<ContextId>().ok(), ContextId::try_from_u64(42));
+    assert_eq!(ContextId::try_from_u64(0), None);
+    assert_eq!(ContextId::try_from_u64(9_223_372_036_854_775_808), None);
     assert!("0".parse::<ContextId>().is_err());
     assert!("not-a-number".parse::<ContextId>().is_err());
 }
@@ -1156,9 +1160,9 @@ mod context_store {
                 assert!(ContextStore::from_entries(entries.clone()).is_ok());
                 let extra_ctx =
                     Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }]).ok()?;
-                let extra_id =
-                    ContextId::try_new(u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).ok()?)
-                        .ok()?;
+                let extra_id = ContextId::try_from_u64(
+                    u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).ok()?,
+                )?;
                 entries.push((extra_id, extra_ctx));
                 assert!(matches!(
                     ContextStore::from_entries(entries),
@@ -1295,9 +1299,9 @@ mod context_store {
                 let mut entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
                 let extra_ctx =
                     Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }]).ok()?;
-                let extra_id =
-                    ContextId::try_new(u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).ok()?)
-                        .ok()?;
+                let extra_id = ContextId::try_from_u64(
+                    u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).ok()?,
+                )?;
                 entries.push((extra_id, extra_ctx));
                 assert!(matches!(
                     ContextStore::from_entries_with_next_id(entries, None),
@@ -1444,10 +1448,10 @@ impl ContextItemBytes for MeasuredItem {
 fn measured_entries(count: usize) -> Vec<(ContextId, Context<MeasuredItem>)> {
     let mut entries = Vec::with_capacity(count + 1);
     for i in 0..count {
-        let id = ContextId::try_new(u64::try_from(i + 1).unwrap_or(1));
+        let id = ContextId::try_from_u64(u64::try_from(i + 1).unwrap_or(1));
         let ctx =
             Context::try_new(vec![MeasuredItem { tag: u32::try_from(i).unwrap_or(0), bytes: 1 }]);
-        if let (Ok(id), Ok(ctx)) = (id, ctx) {
+        if let (Some(id), Ok(ctx)) = (id, ctx) {
             entries.push((id, ctx));
         }
     }

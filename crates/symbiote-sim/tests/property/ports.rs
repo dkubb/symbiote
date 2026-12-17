@@ -423,7 +423,7 @@ mod sim_context_store_sink {
                 let mut expected_rng = SimRng::new(SimSeed::new(seed));
                 let mut expected_count = 0usize;
                 for offset in 1u64..=8 {
-                    let Ok(id) = ContextId::try_new(offset) else {
+                    let Some(id) = ContextId::try_from_u64(offset) else {
                         return Err(TestCaseError::fail("valid context id"));
                     };
                     let Ok(ctx) = Context::try_new(vec![format!("init-{offset}")]) else {
@@ -451,7 +451,7 @@ mod sim_context_store_sink {
             ) {
                 let mut sink = SimContextStoreSink::new(SimSeed::new(seed), Percent::ZERO);
                 for idx in 1..=count {
-                    let Ok(id) = ContextId::try_new(idx) else {
+                    let Some(id) = ContextId::try_from_u64(idx) else {
                         return Err(TestCaseError::fail("valid context id"));
                     };
                     let Ok(ctx) = Context::try_new(vec![format!("ctx-{idx}")]) else {
@@ -478,13 +478,13 @@ mod sim_context_store_sink {
                     item in "[a-z0-9]{1,16}",
                     pct_raw in 1u8..=99,
                 ) {
-                    let Ok(id_a) = ContextId::try_new(id_raw) else {
+                    let Some(id_a) = ContextId::try_from_u64(id_raw) else {
                         return Err(TestCaseError::fail("valid context id a"));
                     };
-                    let Ok(id_b) = ContextId::try_new(id_raw + 1) else {
+                    let Some(id_b) = ContextId::try_from_u64(id_raw + 1) else {
                         return Err(TestCaseError::fail("valid context id b"));
                     };
-                    let Ok(id_c) = ContextId::try_new(id_raw + 2) else {
+                    let Some(id_c) = ContextId::try_from_u64(id_raw + 2) else {
                         return Err(TestCaseError::fail("valid context id c"));
                     };
                     let Ok(ctx_a) = Context::try_new(vec![format!("a-{item}")]) else {
@@ -512,7 +512,7 @@ mod sim_context_store_sink {
                     let mut expected_rng = SimRng::new(SimSeed::new(seed));
                     let mut expected_count = 0usize;
                     for offset in 0u64..8 {
-                        let Ok(step_id) = ContextId::try_new(id_raw + 100 + offset) else {
+                        let Some(step_id) = ContextId::try_from_u64(id_raw + 100 + offset) else {
                             return Err(TestCaseError::fail("valid step id"));
                         };
                         let Ok(step_ctx) =
@@ -542,10 +542,10 @@ mod sim_context_store_sink {
                     id_raw in 1u64..=10_000,
                     item in "[a-z0-9]{1,16}",
                 ) {
-                    let Ok(id_a) = ContextId::try_new(id_raw) else {
+                    let Some(id_a) = ContextId::try_from_u64(id_raw) else {
                         return Err(TestCaseError::fail("valid context id a"));
                     };
-                    let Ok(id_b) = ContextId::try_new(id_raw + 1) else {
+                    let Some(id_b) = ContextId::try_from_u64(id_raw + 1) else {
                         return Err(TestCaseError::fail("valid context id b"));
                     };
                     let Ok(ctx_a) = Context::try_new(vec![format!("a-{item}")]) else {

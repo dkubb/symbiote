@@ -347,14 +347,14 @@ mod context_store {
                     if let Some(&existing) = expected.get(&v) {
                         prop_assert_eq!(res, Ok(existing));
                     } else {
-                        let Ok(expected_id) = ContextId::try_new(next_raw) else {
+                        let Some(expected_id) = ContextId::try_from_u64(next_raw) else {
                             return Err(TestCaseError::fail("invalid next_raw"));
                         };
                         prop_assert_eq!(res, Ok(expected_id));
                         let _ = expected.insert(v, expected_id);
                         next_raw += 1;
                     }
-                    prop_assert_eq!(store.next_id().map(ContextId::into_inner), Some(next_raw));
+                    prop_assert_eq!(store.next_id().map(ContextId::as_u64), Some(next_raw));
                     prop_assert_eq!(store.find_id(&ctx), expected.get(&v).copied());
                 }
             }
@@ -445,8 +445,8 @@ mod context_store {
                         prop_assert!(called);
                         prop_assert_eq!(store.len(), len_before + 1);
                         prop_assert_eq!(
-                            store.next_id().map(ContextId::into_inner),
-                            next_before.map(|id| id.into_inner() + 1)
+                            store.next_id().map(ContextId::as_u64),
+                            next_before.map(|id| id.as_u64() + 1)
                         );
                     }
                 }
@@ -470,10 +470,10 @@ mod context_store {
                 let mut dup_id = None;
                 let mut dup_val = false;
                 for i in 0..count {
-                    let id = ContextId::try_new(raw_ids[i]);
+                    let id = ContextId::try_from_u64(raw_ids[i]);
                     let ctx = Context::try_new(vec![raw_vals[i]]);
-                    prop_assert!(id.is_ok() && ctx.is_ok());
-                    if let (Ok(id), Ok(ctx)) = (id, ctx) {
+                    prop_assert!(id.is_some() && ctx.is_ok());
+                    if let (Some(id), Ok(ctx)) = (id, ctx) {
                         if dup_id.is_none() && !dup_val {
                             if !seen_ids.insert(id) {
                                 dup_id = Some(id);
@@ -516,7 +516,7 @@ mod context_store {
                     } else {
                         u64::try_from(idx + 1).unwrap_or(1)
                     };
-                    let Ok(id) = ContextId::try_new(raw_id) else {
+                    let Some(id) = ContextId::try_from_u64(raw_id) else {
                         return Err(TestCaseError::fail("invalid id"));
                     };
                     let Ok(ctx) = Context::try_new(vec![PropCollidingByte(v)]) else {
@@ -540,7 +540,7 @@ mod context_store {
                     } else if use_max_id {
                         None
                     } else {
-                        ContextId::try_new(u64::try_from(entries.len() + 1).unwrap_or(1)).ok()
+                        ContextId::try_from_u64(u64::try_from(entries.len() + 1).unwrap_or(1))
                     };
                     prop_assert_eq!(store.next_id(), expected_next);
                     for (id, ctx) in &entries {
@@ -561,11 +561,11 @@ mod context_store {
                 candidate_raw in 1_u64..=1024,
                 use_none in any::<bool>(),
             ) {
-                let max_id = ContextId::try_new(max_raw);
-                let candidate = ContextId::try_new(candidate_raw);
+                let max_id = ContextId::try_from_u64(max_raw);
+                let candidate = ContextId::try_from_u64(candidate_raw);
                 let ctx = Context::try_new(vec![1u8]);
-                prop_assert!(max_id.is_ok() && candidate.is_ok() && ctx.is_ok());
-                if let (Ok(max_id), Ok(candidate), Ok(ctx)) = (max_id, candidate, ctx) {
+                prop_assert!(max_id.is_some() && candidate.is_some() && ctx.is_ok());
+                if let (Some(max_id), Some(candidate), Ok(ctx)) = (max_id, candidate, ctx) {
                     let watermark = if use_none { None } else { Some(candidate) };
                     let res = ContextStore::from_entries_with_next_id([(max_id, ctx)], watermark);
                     if use_none || candidate > max_id {
@@ -591,10 +591,10 @@ mod context_store {
             ) {
                 let count = raw_ids.len().min(raw_vals.len());
                 let max_id = raw_ids[..count].iter().copied().max().unwrap_or(1);
-                let watermark = ContextId::try_new(max_id + watermark_offset).ok();
+                let watermark = ContextId::try_from_u64(max_id + watermark_offset);
 
                 if oversize_first {
-                    let Ok(id) = ContextId::try_new(raw_ids[0]) else {
+                    let Some(id) = ContextId::try_from_u64(raw_ids[0]) else {
                         return Err(TestCaseError::fail("invalid id"));
                     };
                     let Ok(huge) =
@@ -613,7 +613,7 @@ mod context_store {
                     let mut dup_id = None;
                     let mut dup_val = false;
                     for i in 0..count {
-                        let Ok(id) = ContextId::try_new(raw_ids[i]) else {
+                        let Some(id) = ContextId::try_from_u64(raw_ids[i]) else {
                             return Err(TestCaseError::fail("invalid id"));
                         };
                         let Ok(ctx) = Context::try_new(vec![PropCollidingByte(raw_vals[i])]) else {
@@ -731,14 +731,14 @@ mod context_store {
 proptest! {
     #[test]
     fn prop_context_id_accepts_in_range(raw in 1_u64..=9_223_372_036_854_775_807) {
-        let id = ContextId::try_new(raw);
-        prop_assert!(id.is_ok());
-        prop_assert_eq!(id.map(ContextId::into_inner), Ok(raw));
+        let id = ContextId::try_from_u64(raw);
+        prop_assert!(id.is_some());
+        prop_assert_eq!(id.map(ContextId::as_u64), Some(raw));
     }
 
     #[test]
     fn prop_context_id_rejects_above_max(raw in 9_223_372_036_854_775_808_u64..=u64::MAX) {
-        prop_assert!(ContextId::try_new(raw).is_err());
+        prop_assert_eq!(ContextId::try_from_u64(raw), None);
     }
 
     #[test]
@@ -832,7 +832,7 @@ proptest! {
         let entries: Vec<(ContextId, Context<u8>)> = pairs
             .into_iter()
             .filter_map(|(raw_id, items)| {
-                ContextId::try_new(raw_id).ok().zip(Context::try_new(items).ok())
+                ContextId::try_from_u64(raw_id).zip(Context::try_new(items).ok())
             })
             .collect();
         let mut seen_values = Vec::new();
@@ -852,12 +852,12 @@ proptest! {
             prop_assert!(restored.is_ok());
             if let Ok(mut store) = restored {
                 prop_assert_eq!(store.entries(), entries.clone());
-                let max_id = entries.iter().map(|(id, _)| id.into_inner()).max().unwrap_or(0);
+                let max_id = entries.iter().map(|(id, _)| id.as_u64()).max().unwrap_or(0);
                 let fresh_ctx = Context::try_new(vec![99_u8]);
                 if let Ok(fresh) = fresh_ctx {
                     let allocated = store.intern(fresh);
                     prop_assert_eq!(
-                        allocated.map(ContextId::into_inner),
+                        allocated.map(ContextId::as_u64),
                         Ok(max_id + 1)
                     );
                 }

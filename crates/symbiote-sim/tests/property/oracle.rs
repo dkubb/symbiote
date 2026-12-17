@@ -80,8 +80,8 @@ mod state_fingerprint {
         let child_root = sequence(vec![CapabilityId::const_new::<50>()]).ok()?;
         let child_first = sequence(vec![CapabilityId::try_new(first_cap_raw).ok()?]).ok()?;
         let child_second = sequence(vec![CapabilityId::try_new(second_cap_raw).ok()?]).ok()?;
-        let first_ctx = ContextId::try_new(first_ctx_raw).ok()?;
-        let second_ctx = ContextId::try_new(second_ctx_raw).ok()?;
+        let first_ctx = ContextId::try_from_u64(first_ctx_raw)?;
+        let second_ctx = ContextId::try_from_u64(second_ctx_raw)?;
         let tag = GuardTag::const_new::<1>();
         let ctx1 = ContextId::const_new::<1>();
         let mut st = ExecutionState::new();
@@ -365,7 +365,7 @@ mod check_fingerprint_match {
         }
         let mut scope_continuation_markings = BTreeMap::new();
         if mark_ctx > 0 {
-            let ctx = ContextId::try_new(mark_ctx).ok()?;
+            let ctx = ContextId::try_from_u64(mark_ctx)?;
             let marking = Marking::with_token(
                 PlaceId::const_new::<1>(),
                 KernelToken::new(eid, ctx, GuardTag::const_new::<1>()),
@@ -416,13 +416,13 @@ mod check_fingerprint_match {
         drop(fp.scope_continuations.insert(ROOT_SCOPE_ID, vec![(rev2, wf1), (rev3, wf2)]));
         let m1 = Marking::with_token(
             PlaceId::const_new::<1>(),
-            KernelToken::new(eid1, ContextId::try_new(first_ctx).ok()?, GuardTag::const_new::<1>()),
+            KernelToken::new(eid1, ContextId::try_from_u64(first_ctx)?, GuardTag::const_new::<1>()),
         );
         let m2 = Marking::with_token(
             PlaceId::const_new::<1>(),
             KernelToken::new(
                 eid2,
-                ContextId::try_new(second_ctx).ok()?,
+                ContextId::try_from_u64(second_ctx)?,
                 GuardTag::const_new::<1>(),
             ),
         );

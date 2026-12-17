@@ -333,7 +333,7 @@ mod sim_context_store_sink {
             let mut expected_rng = SimRng::new(SimSeed::new(19));
             let mut expected_count = 0usize;
             for offset in 1u64..=8 {
-                let id = ContextId::try_new(offset).map_err(|err| format!("valid id: {err}"))?;
+                let id = ContextId::try_from_u64(offset).ok_or("valid id")?;
                 let item_ctx = Context::try_new(vec![format!("new-{offset}")])
                     .map_err(|err| format!("valid ctx: {err}"))?;
                 let should_fail = expected_rng.chance_percent(50);
@@ -401,8 +401,7 @@ mod sim_context_store_sink {
                 let mut seeded = SimContextStoreSink::new(SimSeed::new(19), half);
                 let mut rng = SimRng::new(SimSeed::new(19));
                 for offset in 10u64..18 {
-                    let id =
-                        ContextId::try_new(offset).map_err(|err| format!("valid id: {err}"))?;
+                    let id = ContextId::try_from_u64(offset).ok_or("valid id")?;
                     let ctx = Context::try_new(vec![format!("item-{offset}")])
                         .map_err(|err| format!("valid ctx: {err}"))?;
                     assert_eq!(seeded.persist_context(id, &ctx).is_err(), rng.chance_percent(50));

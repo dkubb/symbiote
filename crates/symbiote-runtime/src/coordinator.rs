@@ -3024,7 +3024,7 @@ fn derive_session_identity<'a, Item: ContextItemBytes>(
             encoder.write_u64(*accepted.id().seq());
             encoder.write_u64(session.as_u64());
             encoder.write_u16(entry_outcome.as_u16());
-            encoder.write_u64(*initial_context_id.as_inner());
+            encoder.write_u64(initial_context_id.as_u64());
             encoder.write_len(initial_context.items().len());
             for (idx, item) in initial_context.items().iter().enumerate() {
                 encoder.write_len(idx);

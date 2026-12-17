@@ -11,6 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::error::Error;
 use core::hash::{Hash, Hasher};
+use core::num::NonZeroU64;
 
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 use vstd::pervasive::FnWithRequiresEnsures;
@@ -39,9 +40,41 @@ verin::verus! {
 /// Immutable identifier that references a [`Context`] value.
 ///
 /// Valid identifiers lie in the inclusive range `1..=9_223_372_036_854_775_807`.
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<ContextId>` carries zero size overhead.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ContextId(u64);
+pub struct ContextId(NonZeroU64);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<ContextId>>() == core::mem::size_of::<ContextId>());
+
+verin::verus! {
+    impl ContextId {
+        /// Return the underlying positive `u64` identifier (`1..=9_223_372_036_854_775_807`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 9_223_372_036_854_775_807,
+        {
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=9_223_372_036_854_775_807`) and construct a [`ContextId`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                out matches Some(id) ==> id@ == raw,
+        {
+            let nz = NonZeroU64::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+}
 
 /// Typed error returned when a [`Context`] operation violates a domain bound.
 #[verin::closed_set]
@@ -1226,7 +1259,7 @@ impl<Item> ContextStore<Item> {
             return Ok(Err(ContextError::LimitExceeded));
         };
         persist(id, &context)?;
-        self.next_id = ContextId::try_new(id.into_inner() + 1).ok();
+        self.next_id = ContextId::try_from_u64(id.as_u64() + 1);
         let slot = self.storage.len();
         self.by_hash.insert(hash, slot, &self.storage);
         self.storage.push(StoredContext { id, hash, context });
@@ -1281,7 +1314,7 @@ impl<Item> ContextStore<Item> {
         let (map, storage, by_hash) = collect_unique_entries(entries)?;
         let next_id =
             map.keys().next_back().copied().map_or(Some(ContextId::const_new::<1>()), |max_id| {
-                ContextId::try_new(max_id.into_inner() + 1).ok()
+                ContextId::try_from_u64(max_id.as_u64() + 1)
             });
         Ok(Self { entries: map, storage, by_hash, next_id, lineage: StoreLineageNode::root() })
     }

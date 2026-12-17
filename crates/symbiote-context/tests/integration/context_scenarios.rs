@@ -13,21 +13,25 @@ use symbiote_context::{
 /// Bound to `spec/features/context.feature` (`@CTX-001`).
 #[test]
 fn ctx_001_context_id_accepts_valid_identifiers() {
-    let min = ContextId::try_new(1);
-    assert!(min.is_ok());
-    assert_eq!(min.map(ContextId::into_inner), Ok(1));
+    let min = core::num::NonZeroU64::new(1).map(ContextId::try_new);
+    assert_eq!(min.and_then(Result::ok).map(ContextId::as_u64), Some(1));
 
-    let max = ContextId::try_new(9_223_372_036_854_775_807);
-    assert!(max.is_ok());
-    assert_eq!(max.map(|id| *id.as_inner()), Ok(9_223_372_036_854_775_807));
+    let max = core::num::NonZeroU64::new(9_223_372_036_854_775_807).map(ContextId::try_new);
+    assert_eq!(
+        max.and_then(Result::ok).map(|id| id.as_inner().get()),
+        Some(9_223_372_036_854_775_807)
+    );
 }
 
 /// Bound to `spec/features/context.feature` (`@CTX-002`).
 #[test]
 fn ctx_002_context_id_rejects_out_of_range_identifiers() {
-    assert!(ContextId::try_new(0).is_err());
-    assert!(ContextId::try_new(9_223_372_036_854_775_808).is_err());
-    assert!(ContextId::try_new(u64::MAX).is_err());
+    assert_eq!(ContextId::try_from_u64(0), None);
+    assert!(
+        core::num::NonZeroU64::new(9_223_372_036_854_775_808)
+            .is_some_and(|nz| ContextId::try_new(nz).is_err())
+    );
+    assert!(core::num::NonZeroU64::new(u64::MAX).is_some_and(|nz| ContextId::try_new(nz).is_err()));
 }
 
 /// Bound to `spec/features/context.feature` (`@CTX-003`).
@@ -285,7 +289,7 @@ fn ctx_018_context_store_enforces_entry_cap_and_resolves_hash_collisions() {
         let mut store: ContextStore<usize> = ContextStore::new();
         for i in 0..MAX_CONTEXT_STORE_ENTRIES {
             let ctx = Context::try_new(vec![i]).ok()?;
-            let expected_id = ContextId::try_new((i + 1) as u64).ok()?;
+            let expected_id = ContextId::try_from_u64((i + 1) as u64)?;
             assert_eq!(store.intern(ctx), Ok(expected_id));
         }
         assert_eq!(store.len(), MAX_CONTEXT_STORE_ENTRIES);
@@ -298,7 +302,7 @@ fn ctx_018_context_store_enforces_entry_cap_and_resolves_hash_collisions() {
         );
         // Restoring MAX_CONTEXT_STORE_ENTRIES + 1 entries fails closed with CapacityExceeded.
         let mut oversized = store.entries();
-        let extra_id = ContextId::try_new((MAX_CONTEXT_STORE_ENTRIES + 1) as u64).ok()?;
+        let extra_id = ContextId::try_from_u64((MAX_CONTEXT_STORE_ENTRIES + 1) as u64)?;
         oversized.push((extra_id, Context::try_new(vec![MAX_CONTEXT_STORE_ENTRIES]).ok()?));
         let err = ContextStore::from_entries(oversized);
         assert_eq!(

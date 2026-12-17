@@ -21,7 +21,7 @@ fn check_replay_round_trip(session_raw: u64, job_raw: u64, ctx_raw: u64, tag_raw
     let ids = SessionId::try_new(session_raw)
         .ok()
         .zip(JobId::try_new(job_raw).ok())
-        .zip(ContextId::try_new(ctx_raw).ok())
+        .zip(ContextId::try_from_u64(ctx_raw))
         .zip(GuardTag::try_from_u16(tag_raw));
     let events = EventId::try_new(1, 1)
         .ok()
@@ -988,7 +988,7 @@ mod execution_view {
     ) -> Option<(ExecutionState, EventId, CapabilityId, ContextId, GuardTag)> {
         let first_cap = CapabilityId::try_new(first_cap_raw).ok()?;
         let second_cap = CapabilityId::try_new(second_cap_raw).ok()?;
-        let ctx_b = ContextId::try_new(ctx_b_raw).ok()?;
+        let ctx_b = ContextId::try_from_u64(ctx_b_raw)?;
         let tag_b = GuardTag::try_from_u16(tag_b_raw)?;
         let (state, second_res) =
             crate::state::tests::execution_view::seed_sibling_continuation_state(

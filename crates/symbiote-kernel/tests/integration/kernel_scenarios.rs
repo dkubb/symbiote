@@ -5829,7 +5829,14 @@ fn seed_nested_isolated_grandchild_driver(
         let tr_id = rev3_tr_for_cap(cap_num)?;
         let job = JobId::try_new(next_job)?;
         next_job += 1;
-        d.run_atomic(ROOT_SCOPE_ID, job, tr_id, vec![0], g1, ContextId::try_new(step_ctx)?)?;
+        d.run_atomic(
+            ROOT_SCOPE_ID,
+            job,
+            tr_id,
+            vec![0],
+            g1,
+            ContextId::try_from_u64(step_ctx).ok_or("invalid ContextId")?,
+        )?;
     }
 
     let shared_inner_tr = rev3_tr_for_cap(203)?;

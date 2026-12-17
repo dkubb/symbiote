@@ -817,7 +817,7 @@ fn parse_context_log_reader_with_policy_dyn<
     let store = match watermark {
         Some(explicit_next_id) => {
             let effective_next = match (max_id, explicit_next_id) {
-                (Some(hi), Some(w)) if w <= hi => ContextId::try_new(hi.into_inner() + 1).ok(),
+                (Some(hi), Some(w)) if w <= hi => ContextId::try_from_u64(hi.as_u64() + 1),
                 (_, w) => w,
             };
             ContextStore::from_entries_with_next_id(entries, effective_next)
