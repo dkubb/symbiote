@@ -324,3 +324,12 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then inline NAME=VALUE assignments, secret-shaped --pass-env names, oversized lists, and openresponses invocations fail closed without echoing any secret canary value
       And only the declared operational and secret variable names are enabled on the active provider child environment policy while undeclared secrets stay blocked
       And plan_bindings.json stores only validated variable names, refuses mismatched --resume passthrough flags, and completes with matched flags without leaking secret values in outputs or errors
+
+  Rule: CLI help output uses operator-facing terminology free of internal Rust paths or symbol names
+
+    @APP-34
+    Scenario: Root and subcommand --help outputs contain zero Rust path separators or internal type names
+      Given the compiled sym executable binary
+      When the test process runs --help for the root CLI and every supported subcommand
+      Then every --help invocation exits with code 0
+      And zero help outputs contain Rust double-colon paths or internal implementation symbol names

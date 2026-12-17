@@ -802,26 +802,26 @@ struct ClapCli {
 
 #[derive(Subcommand, Debug)]
 enum ClapCommand {
-    /// Execute the hierarchical `WorkflowNet` dynamic `Splice` simulation demo.
+    /// Run the hierarchical dynamic-splice workflow simulation demo.
     Demo(ClapDemoArgs),
-    /// Execute a multi-seed chaos Deterministic Simulation Testing sweep.
+    /// Run a multi-seed chaos deterministic simulation sweep.
     Dst(ClapDstArgs),
     /// Emit the structured provider response JSON Schema.
     Schema,
-    /// Execute a live provider `Session` wired through `Coordinator`.
+    /// Run a live provider workflow session.
     Run(ClapRunArgs),
-    /// Compile and execute a `dag-chart` `plan.yaml` through concurrent CLI workers.
+    /// Compile and run a plan.yaml workflow through concurrent CLI workers.
     #[command(name = "run-plan")]
     RunPlan(ClapRunPlanArgs),
-    /// Inspect a durable `Session` state directory read-only.
+    /// Inspect a durable session state directory read-only.
     Status(ClapStatusArgs),
-    /// Reconcile stranded `InDoubt` `Job`s with explicit operator retry evidence.
+    /// Reconcile stranded in-doubt jobs with explicit operator retry evidence.
     Reconcile(ClapReconcileArgs),
 }
 
 #[derive(Args, Debug)]
 struct ClapDemoArgs {
-    /// Explicit seed passed to `symbiote_sim::run_hierarchical_splice_demo`.
+    /// Explicit seed for the hierarchical workflow simulation demo.
     #[arg(long, value_parser = parse_sim_seed_value)]
     seed: Option<SimSeed>,
     /// Enable deterministic chaos fault injection.
@@ -834,10 +834,10 @@ struct ClapDemoArgs {
 
 #[derive(Args, Debug)]
 struct ClapDstArgs {
-    /// Starting seed for `symbiote_sim::run_seed_sweep`.
+    /// Starting seed for the multi-seed deterministic simulation sweep.
     #[arg(long = "start-seed", value_parser = parse_sim_seed_value)]
     start_seed: Option<SimSeed>,
-    /// Number of consecutive seeds executed under `FaultProfile::chaos` (`1..=100000`).
+    /// Number of consecutive seeds to run under chaos faults (1..=100000).
     #[arg(long, value_parser = parse_seed_count_value)]
     seeds: Option<SeedCount>,
     /// Emit pretty-printed JSON output.
@@ -847,19 +847,22 @@ struct ClapDstArgs {
 
 #[derive(Args, Debug)]
 struct ClapRunArgs {
-    /// Selected `WorkerPort` provider backend (`agy`, `codex`, `openresponses`).
+    /// Provider backend to execute (agy, codex, openresponses).
     #[arg(long, required = true, value_parser = parse_provider_choice_value)]
     provider: ProviderChoice,
-    /// Initial goal placed in the root `Context`.
+    /// Initial goal text for the workflow session.
     #[arg(long, required = true, value_parser = parse_goal_text_value)]
     goal: GoalText,
-    /// Optional model identifier forwarded to the provider adapter.
+    /// Optional model identifier forwarded to the provider.
     #[arg(long, value_parser = parse_model_name_value)]
     model: Option<ModelName>,
-    /// Optional `OpenResponses` endpoint base URL (`openresponses` provider only).
-    #[arg(long = "base-url", value_parser = parse_endpoint_url_value)]
+    #[arg(
+        long = "base-url",
+        help = "Optional OpenResponses endpoint base URL (openresponses provider only).",
+        value_parser = parse_endpoint_url_value
+    )]
     base_url: Option<EndpointUrl>,
-    /// Sandbox execution mode forwarded to local CLI providers (`read-only`, `workspace-write`).
+    /// Sandbox execution mode for local CLI providers (read-only, workspace-write).
     #[arg(long = "worker-mode", value_parser = parse_worker_mode_value)]
     worker_mode: Option<CliExecutionMode>,
     /// Forward an extra non-secret environment variable name to the provider process (repeatable; name only).
@@ -878,7 +881,7 @@ struct ClapRunArgs {
         value_parser = parse_secret_env_var_name_value
     )]
     pass_secret_env: Vec<SecretEnvVarName>,
-    /// Maximum `Coordinator::tick` budget before halting (`1..=10000`).
+    /// Maximum execution tick budget before halting (1..=10000).
     #[arg(long = "max-ticks", value_parser = parse_max_ticks_clap)]
     max_ticks: Option<MaxTicks>,
     /// Emit pretty-printed JSON output.
@@ -888,13 +891,13 @@ struct ClapRunArgs {
 
 #[derive(Args, Debug)]
 struct ClapRunPlanArgs {
-    /// Path to the `dag-chart` `plan.yaml` file.
+    /// Path to the plan.yaml file.
     #[arg(value_name = "plan.yaml", value_parser = parse_plan_path_value)]
     plan_path: PlanPath,
-    /// Selected local CLI provider backend (`agy`, `codex`).
+    /// Local CLI provider backend (agy, codex).
     #[arg(long, value_parser = parse_cli_provider_choice_value)]
     provider: Option<CliProviderChoice>,
-    /// Sandbox execution mode forwarded to local CLI workers (`read-only`, `workspace-write`).
+    /// Sandbox execution mode for local CLI workers (read-only, workspace-write).
     #[arg(long = "worker-mode", value_parser = parse_worker_mode_value)]
     worker_mode: Option<CliExecutionMode>,
     /// Forward an extra non-secret environment variable name to the provider process (repeatable; name only).
@@ -913,34 +916,34 @@ struct ClapRunPlanArgs {
         value_parser = parse_secret_env_var_name_value
     )]
     pass_secret_env: Vec<SecretEnvVarName>,
-    /// Optional model identifier forwarded to the CLI adapter.
+    /// Optional model identifier forwarded to the CLI provider.
     #[arg(long, value_parser = parse_model_name_value)]
     model: Option<ModelName>,
-    /// Concurrent `Job` admission capacity (`1..=64`).
+    /// Concurrent job admission capacity (1..=64).
     #[arg(long, value_parser = parse_plan_capacity_clap)]
     capacity: Option<Capacity>,
-    /// Subgraph selection filter applied before compilation (`runnable`, `all`, `pending`).
+    /// Task subset filter applied before compilation (runnable, all, pending).
     #[arg(long, value_parser = parse_plan_filter_value)]
     filter: Option<PlanFilterMode>,
-    /// Built-in `PatternCatalog` registered for `PatternRef` dynamic `Splice` expansion (`none`, `starter`).
+    /// Built-in workflow pattern catalog for dynamic expansion (none, starter).
     #[arg(long, value_parser = parse_catalog_mode_value)]
     catalog: Option<CatalogMode>,
-    /// Durable `Session` state directory path.
+    /// Durable session state directory path.
     #[arg(long = "state-dir", value_parser = parse_state_dir_value)]
     state_dir: Option<StateDirPath>,
-    /// Reopen an existing `--state-dir` and recover via `Coordinator::recover_with_context_sink`.
+    /// Reopen an existing --state-dir and recover saved session state.
     #[arg(long, action = ArgAction::SetTrue)]
     resume: bool,
     /// Parse, filter, compile, and validate task bindings without spawning workers or writing files.
     #[arg(long = "dry-run", action = ArgAction::SetTrue)]
     dry_run: bool,
-    /// Maximum kernel-transition tick budget (`1..=10000`).
+    /// Maximum workflow tick budget (1..=10000).
     #[arg(long = "max-ticks", value_parser = parse_max_ticks_clap)]
     max_ticks: Option<MaxTicks>,
-    /// Sleep duration in milliseconds between `TickKind::Blocked` polls (`1..=60000`).
+    /// Sleep duration in milliseconds between waiting polls while jobs are running (1..=60000).
     #[arg(long = "poll-ms", value_parser = parse_poll_ms_clap)]
     poll_ms: Option<PollIntervalMs>,
-    /// Maximum consecutive `TickKind::Blocked` polls before timing out (`1..=172800`).
+    /// Maximum consecutive waiting polls without progress before timing out (1..=172800).
     #[arg(long = "max-blocked-polls", value_parser = parse_max_blocked_polls_clap)]
     max_blocked_polls: Option<MaxBlockedPolls>,
     /// Emit pretty-printed JSON output.
@@ -950,7 +953,7 @@ struct ClapRunPlanArgs {
 
 #[derive(Args, Debug)]
 struct ClapStatusArgs {
-    /// Durable `Session` state directory to inspect read-only.
+    /// Durable session state directory to inspect read-only.
     #[arg(value_name = "state-dir", value_parser = parse_state_dir_value)]
     state_dir: StateDirPath,
     /// Emit pretty-printed JSON output.
@@ -960,13 +963,13 @@ struct ClapStatusArgs {
 
 #[derive(Args, Debug)]
 struct ClapReconcileArgs {
-    /// Durable `Session` state directory to reconcile.
+    /// Durable session state directory to reconcile.
     #[arg(long = "state-dir", required = true, value_parser = parse_state_dir_value)]
     state_dir: StateDirPath,
-    /// Reconcile one specific `JobId` (`1..=u64::MAX`).
+    /// Reconcile one specific job ID (positive integer).
     #[arg(long, value_parser = parse_job_id_value)]
     job: Option<JobId>,
-    /// Reconcile every `InDoubt` or orphaned active `Job` in ascending `JobId` order.
+    /// Reconcile every in-doubt or orphaned active job in ascending job ID order.
     #[arg(long, action = ArgAction::SetTrue)]
     all: bool,
     /// Explicit operator rationale confirming external worker non-ownership.

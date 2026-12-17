@@ -5251,3 +5251,49 @@ fn assert_app_33_resume_parity(fresh_opts: RunPlanOptions, canary: &str) -> Opti
     assert_eq!(shared2.inspect(|r| r.recorded_env_policies().len()).ok(), Some(1));
     Some(())
 }
+
+/// Bound to `spec/features/app.feature` (`@APP-34`).
+#[test]
+fn app_34_cli_help_output_omits_internal_rust_symbol_names() {
+    let checked = (|| -> Option<()> {
+        let bin = env!("CARGO_BIN_EXE_sym");
+        let forbidden_tokens = [
+            "::",
+            "Coordinator",
+            "TickKind",
+            "PatternCatalog",
+            "PatternRef",
+            "WorkerPort",
+            "FaultProfile",
+            "symbiote_sim",
+            "WorkflowNet",
+            "JobId",
+            "InDoubt",
+            "u64",
+        ];
+        let invocations: &[&[&str]] = &[
+            &["--help"],
+            &["demo", "--help"],
+            &["dst", "--help"],
+            &["schema", "--help"],
+            &["run", "--help"],
+            &["run-plan", "--help"],
+            &["status", "--help"],
+            &["reconcile", "--help"],
+        ];
+        for args in invocations {
+            let output = Command::new(bin).args(*args).output().ok()?;
+            assert_eq!(output.status.code(), Some(0), "help failed for {args:?}");
+            let stdout = String::from_utf8(output.stdout).ok()?;
+            assert!(!stdout.trim().is_empty(), "empty help output for {args:?}");
+            for token in forbidden_tokens {
+                assert!(
+                    !stdout.contains(token),
+                    "help output for {args:?} leaked internal symbol `{token}`:\n{stdout}"
+                );
+            }
+        }
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
