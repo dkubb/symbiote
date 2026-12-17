@@ -612,6 +612,8 @@ mod invariant_oracle {
                 seed in any::<u64>(),
                 trials in 1usize..=8,
                 include_context in any::<bool>(),
+                inject_overlap in any::<bool>(),
+                overlap_idx in 0usize..7,
             ) {
                 let Ok(workflow) = fan_out_join(
                     CapabilityId::const_new::<1>(),
@@ -671,9 +673,11 @@ mod invariant_oracle {
                     };
                     prop_assert!(st.apply_with_contexts(Proposal::new(eid, cmd), &store).is_ok());
                 }
+                let accepted = st.view().event_log().accepted().to_vec();
+                let expected_overlap = accepted[overlap_idx].id();
                 let snapshot = EventLogSnapshot {
-                    accepted: st.view().event_log().accepted().to_vec(),
-                    rejected: Vec::new(),
+                    accepted,
+                    rejected: if inject_overlap { vec![expected_overlap] } else { Vec::new() },
                 };
                 let probe_store = if include_context { store } else { ContextStore::new() };
                 let report = InvariantOracle::verify_replay_confluence_with_contexts(
@@ -682,21 +686,23 @@ mod invariant_oracle {
                     seed,
                     trials,
                 );
-                if include_context {
-                    prop_assert!(report.is_ok());
-                    if let Ok(rep) = report {
-                        prop_assert_eq!(rep.seed, SimSeed(seed));
-                        prop_assert_eq!(rep.trials_passed, trials);
-                        prop_assert_eq!(rep.accepted_events, snapshot.accepted.len());
-                        prop_assert!(rep.distinct_linearizations >= 1);
-                    }
+                if inject_overlap {
+                    prop_assert_eq!(report, Err(OracleError::AcceptedRejectedOverlap(expected_overlap)));
+                } else if include_context {
+                    let Ok(rep) = report else {
+                        return Err(TestCaseError::fail(format!(
+                            "expected Ok confluence report, got {report:?}"
+                        )));
+                    };
+                    prop_assert_eq!(rep.seed, SimSeed(seed));
+                    prop_assert_eq!(rep.trials_passed, trials);
+                    prop_assert_eq!(rep.accepted_events, snapshot.accepted.len());
+                    prop_assert!(rep.distinct_linearizations >= 1);
                 } else {
-                    let is_missing = matches!(
+                    prop_assert_eq!(
                         report,
-                        Err(OracleError::ReplayFailed(KernelError::MissingContext(id)))
-                            if id == ctx
+                        Err(OracleError::ReplayFailed(KernelError::MissingContext(ctx)))
                     );
-                    prop_assert!(is_missing);
                 }
             }
         }
@@ -717,6 +723,8 @@ mod verify_replay_confluence_with_contexts {
             seed in any::<u64>(),
             trials in 1usize..=8,
             include_context in any::<bool>(),
+            inject_overlap in any::<bool>(),
+            overlap_idx in 0usize..7,
         ) {
             let Ok(workflow) = fan_out_join(
                 CapabilityId::const_new::<1>(),
@@ -776,28 +784,32 @@ mod verify_replay_confluence_with_contexts {
                 };
                 prop_assert!(st.apply_with_contexts(Proposal::new(eid, cmd), &store).is_ok());
             }
+            let accepted = st.view().event_log().accepted().to_vec();
+            let expected_overlap = accepted[overlap_idx].id();
             let snapshot = EventLogSnapshot {
-                accepted: st.view().event_log().accepted().to_vec(),
-                rejected: Vec::new(),
+                accepted,
+                rejected: if inject_overlap { vec![expected_overlap] } else { Vec::new() },
             };
             let probe_store = if include_context { store } else { ContextStore::new() };
             let report =
                 verify_replay_confluence_with_contexts(&snapshot, &probe_store, seed, trials);
-            if include_context {
-                prop_assert!(report.is_ok());
-                if let Ok(rep) = report {
-                    prop_assert_eq!(rep.seed, SimSeed(seed));
-                    prop_assert_eq!(rep.trials_passed, trials);
-                    prop_assert_eq!(rep.accepted_events, snapshot.accepted.len());
-                    prop_assert!(rep.distinct_linearizations >= 1);
-                }
+            if inject_overlap {
+                prop_assert_eq!(report, Err(OracleError::AcceptedRejectedOverlap(expected_overlap)));
+            } else if include_context {
+                let Ok(rep) = report else {
+                    return Err(TestCaseError::fail(format!(
+                        "expected Ok confluence report, got {report:?}"
+                    )));
+                };
+                prop_assert_eq!(rep.seed, SimSeed(seed));
+                prop_assert_eq!(rep.trials_passed, trials);
+                prop_assert_eq!(rep.accepted_events, snapshot.accepted.len());
+                prop_assert!(rep.distinct_linearizations >= 1);
             } else {
-                let is_missing = matches!(
+                prop_assert_eq!(
                     report,
-                    Err(OracleError::ReplayFailed(KernelError::MissingContext(id)))
-                        if id == ctx
+                    Err(OracleError::ReplayFailed(KernelError::MissingContext(ctx)))
                 );
-                prop_assert!(is_missing);
             }
         }
     }
