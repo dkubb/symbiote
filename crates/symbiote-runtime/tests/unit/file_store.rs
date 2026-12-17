@@ -3211,6 +3211,54 @@ mod session_persistence {
 
         #[cfg(unix)]
         #[test]
+        fn re_verifies_context_identity_after_event_torn_tail_truncation() {
+            use super::super::super::{
+                DirAnchor, PairMaterializeOps, remove_path, truncate_and_sync_file,
+            };
+
+            let checked = (|| -> Option<()> {
+                let torn_ev = b"{\"kind\":\"accepted\",\"torn_ev";
+                let torn_ctx = b"{\"kind\":\"entry\",\"torn_ctx";
+                let rep_ctx = b"{\"kind\":\"replacement-ctx\"}\n";
+
+                let d = TempSessionDir::new("reverify-ctx-after-ev-trunc").ok()?;
+                let bundle = SessionPersistence::open(d.path()).ok()?;
+                fs::write(bundle.event_log_path(), torn_ev).ok()?;
+                fs::write(bundle.context_log_path(), torn_ctx).ok()?;
+                let moved_ctx = d.path().join("contexts.moved");
+                let ctx_path = bundle.context_log_path();
+                let mut truncate_calls = 0usize;
+                let res = bundle.open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
+                    |_, _, _| Ok(()),
+                    PairMaterializeOps {
+                        sync_dir: DirAnchor::sync_all,
+                        truncate: |file: &mut File, len: u64| {
+                            truncate_calls += 1;
+                            truncate_and_sync_file(file, len)?;
+                            if truncate_calls == 1 {
+                                fs::rename(&ctx_path, &moved_ctx)?;
+                                fs::write(&ctx_path, rep_ctx)?;
+                            }
+                            Ok(())
+                        },
+                        remove: remove_path,
+                    },
+                );
+                assert_eq!(truncate_calls, 1);
+                assert!(matches!(
+                    res,
+                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
+                ));
+                // Moved original torn context file was NOT truncated, and replacement stays intact.
+                assert_eq!(fs::read(&moved_ctx).ok().as_deref(), Some(&torn_ctx[..]));
+                assert_eq!(fs::read(bundle.context_log_path()).ok().as_deref(), Some(&rep_ctx[..]));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn guard_only_open_verifies_identities_after_dir_sync() {
             use super::super::super::{
                 DirAnchor, PairMaterializeOps, remove_path, truncate_and_sync_file,

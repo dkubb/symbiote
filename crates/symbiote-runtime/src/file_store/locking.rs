@@ -984,15 +984,21 @@ impl LockedFile {
             );
             return Err(rollback_pair_error(pair, dir_anchor, spec, primary, remove, sync_dir));
         }
-        if let Some(len) = spec.context_truncate_len
-            && let Err(err) = truncate(pair.context_file.as_file_mut(), len)
-        {
-            let primary = io_backend_error(
-                "truncate incomplete trailing context log line",
-                spec.context_path,
-                &err,
-            );
-            return Err(rollback_pair_error(pair, dir_anchor, spec, primary, remove, sync_dir));
+        if let Some(len) = spec.context_truncate_len {
+            if spec.event_truncate_len.is_some()
+                && let Err(err) =
+                    pair.verify_identities(dir_anchor, spec.dir, spec.event_path, spec.context_path)
+            {
+                return Err(rollback_pair_error(pair, dir_anchor, spec, err, remove, sync_dir));
+            }
+            if let Err(err) = truncate(pair.context_file.as_file_mut(), len) {
+                let primary = io_backend_error(
+                    "truncate incomplete trailing context log line",
+                    spec.context_path,
+                    &err,
+                );
+                return Err(rollback_pair_error(pair, dir_anchor, spec, primary, remove, sync_dir));
+            }
         }
         Ok(())
     }
