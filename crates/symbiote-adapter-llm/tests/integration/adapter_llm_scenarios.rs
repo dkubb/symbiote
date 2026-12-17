@@ -336,7 +336,10 @@ fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() 
                 assert!(!coord.view().is_root_exited());
                 assert_eq!(coord.view().pending_expansions().len(), 0);
                 assert_eq!(
-                    coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                    coord
+                        .view()
+                        .job(JobId::const_new::<1>())
+                        .map(symbiote_kernel::JobRecord::phase),
                     Some(JobPhase::Failed)
                 );
 
@@ -392,7 +395,10 @@ fn allm_04_rate_limit_server_transport_and_api_errors_map_to_capability_error() 
                 assert_eq!(terminal, TickOutcome::Idle);
                 assert_eq!(coord.view().admission_count(), 0);
                 assert_eq!(
-                    coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                    coord
+                        .view()
+                        .job(JobId::const_new::<1>())
+                        .map(symbiote_kernel::JobRecord::phase),
                     Some(JobPhase::Failed)
                 );
 
@@ -437,7 +443,10 @@ fn allm_05_http_408_and_transport_timeout_map_to_timed_out() {
                 assert_eq!(terminal, TickOutcome::Idle);
                 assert_eq!(coord.view().admission_count(), 0);
                 assert_eq!(
-                    coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                    coord
+                        .view()
+                        .job(JobId::const_new::<1>())
+                        .map(symbiote_kernel::JobRecord::phase),
                     Some(JobPhase::Failed)
                 );
 
@@ -481,7 +490,7 @@ fn allm_06_pre_execution_cancel_avoids_sending_http_request() {
             drop(coord.tick().ok()?);
             drop(coord.tick().ok()?);
             assert_eq!(
-                coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                coord.view().job(JobId::const_new::<1>()).map(symbiote_kernel::JobRecord::phase),
                 Some(JobPhase::Submitted)
             );
 
@@ -490,7 +499,7 @@ fn allm_06_pre_execution_cancel_avoids_sending_http_request() {
             let terminal = drive_until_quiescent(&mut coord, 16)?;
             assert_eq!(terminal, TickOutcome::Idle);
             assert_eq!(
-                coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                coord.view().job(JobId::const_new::<1>()).map(symbiote_kernel::JobRecord::phase),
                 Some(JobPhase::Cancelled)
             );
             assert_eq!(coord.worker().transport().recorded(), []);
@@ -719,11 +728,11 @@ fn allm_09_concurrent_open_responses_worker_executes_parallel_jobs_without_block
         ));
         assert_eq!(coord.worker().in_flight_count(), 2);
         assert_eq!(
-            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<2>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Running)
         );
         assert_eq!(
-            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<3>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Running)
         );
 
@@ -853,11 +862,11 @@ fn allm_10_concurrent_open_responses_worker_cancels_active_job_while_sibling_suc
                 if counts.admitted().as_usize() == 2 && counts.queued().as_usize() == 0
         ));
         assert_eq!(
-            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<2>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Running)
         );
         assert_eq!(
-            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<3>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Running)
         );
 
@@ -869,11 +878,11 @@ fn allm_10_concurrent_open_responses_worker_cancels_active_job_while_sibling_suc
         let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
         assert_eq!(terminal, TickOutcome::Idle);
         assert_eq!(
-            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<2>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Cancelled)
         );
         assert_eq!(
-            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<3>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Succeeded)
         );
         assert_eq!(coord.view().admission_count(), 0);
@@ -947,7 +956,10 @@ fn failed_cancel_keeps_scheduler_admission_count_occupied_until_termination() {
             ));
             let job_id = JobId::const_new::<1>();
             assert_eq!(coord.view().admission_count(), 1);
-            assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(
+                coord.view().job(job_id).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Running)
+            );
 
             // First cancel and first retry tick fail: capacity stays occupied and Job stays Running.
             drop(coord.request_cancel(job_id).ok()?);
@@ -957,14 +969,20 @@ fn failed_cancel_keeps_scheduler_admission_count_occupied_until_termination() {
                 TickOutcome::Blocked(counts) if counts.admitted().as_usize() == 1
             ));
             assert_eq!(coord.view().admission_count(), 1);
-            assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(
+                coord.view().job(job_id).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Running)
+            );
             assert_eq!(coord.worker().in_flight_count(), 1);
 
             // Subsequent Coordinator::tick() calls retry cancel() automatically until termination succeeds.
             let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
             assert_eq!(terminal, TickOutcome::Idle);
             assert_eq!(coord.view().admission_count(), 0);
-            assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Cancelled));
+            assert_eq!(
+                coord.view().job(job_id).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Cancelled)
+            );
             Some(())
         });
     assert_eq!(checked, Some(()));
@@ -1129,8 +1147,14 @@ fn failed_cancel_and_failed_poll_do_not_admit_another_http_job() {
                         break;
                     }
                 }
-                assert_eq!(coord.view().job(first).map(|j| j.phase), Some(JobPhase::Running));
-                assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
+                assert_eq!(
+                    coord.view().job(first).map(symbiote_kernel::JobRecord::phase),
+                    Some(JobPhase::Running)
+                );
+                assert_eq!(
+                    coord.view().job(second).map(symbiote_kernel::JobRecord::phase),
+                    Some(JobPhase::Created)
+                );
                 assert_eq!(stub.live.load(Ordering::SeqCst), 1);
 
                 assert!(coord.request_cancel(first).is_ok());
@@ -1138,8 +1162,14 @@ fn failed_cancel_and_failed_poll_do_not_admit_another_http_job() {
                     assert!(matches!(coord.tick(), Ok(TickOutcome::Blocked(_))));
                 }
                 assert_eq!(stub.live.load(Ordering::SeqCst), 1, "capacity is one");
-                assert_eq!(coord.view().job(first).map(|j| j.phase), Some(JobPhase::Running));
-                assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
+                assert_eq!(
+                    coord.view().job(first).map(symbiote_kernel::JobRecord::phase),
+                    Some(JobPhase::Running)
+                );
+                assert_eq!(
+                    coord.view().job(second).map(symbiote_kernel::JobRecord::phase),
+                    Some(JobPhase::Created)
+                );
                 assert_eq!(coord.view().admission_count(), 1);
                 assert_eq!(coord.worker().in_flight_count(), 1);
                 assert_eq!(stub.stops.load(Ordering::SeqCst), 17);
@@ -1235,7 +1265,7 @@ fn crash_recovery_records_llm_deadline_and_keeps_unowned_expired_job_in_doubt() 
             )
             .ok()?;
             let outcome = rec_after.tick().ok()?;
-            assert_eq!(rec_after.view().job(job).map(|rec| rec.phase), Some(JobPhase::InDoubt));
+            assert_eq!(rec_after.view().job(job).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::InDoubt));
             assert_eq!(
                 rec_after.view().job(job).and_then(|rec| rec.deadline_epoch_ms),
                 Some(expected_deadline)
@@ -2167,12 +2197,18 @@ fn allm_18_concurrent_gemini_worker_cancels_in_flight_job_while_sibling_succeeds
             drop(coord.request_cancel(held_job).ok()?);
             drop(drive_until_blocked(&mut coord, 16)?);
             assert!(held_cancelled.load(Ordering::Acquire));
-            assert_eq!(coord.view().job(held_job).map(|r| r.phase), Some(JobPhase::Cancelled));
+            assert_eq!(
+                coord.view().job(held_job).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Cancelled)
+            );
 
             sibling_ready.store(true, Ordering::Release);
             let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
             assert_eq!(terminal, TickOutcome::Idle);
-            assert_eq!(coord.view().job(sibling_job).map(|r| r.phase), Some(JobPhase::Succeeded));
+            assert_eq!(
+                coord.view().job(sibling_job).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Succeeded)
+            );
             assert_eq!(
                 coord
                     .worker()

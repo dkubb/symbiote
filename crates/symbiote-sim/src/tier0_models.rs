@@ -1263,7 +1263,7 @@ pub fn run_kernel_targeted_fuzz(seed: u64) -> Result<KernelTargetedReport, SimEr
             .state
             .view()
             .job(JobId::const_new::<1>())
-            .is_some_and(|r| r.phase == JobPhase::Succeeded);
+            .is_some_and(|r| r.phase() == JobPhase::Succeeded);
         record_check(
             &mut drv.failure,
             all_true(&[

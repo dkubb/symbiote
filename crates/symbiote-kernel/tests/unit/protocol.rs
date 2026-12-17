@@ -359,3 +359,51 @@ fn session_started_salt_serde_round_trip() -> Result<(), Box<dyn std::error::Err
     assert_eq!(serde_json::from_str::<Fact>(&salted_json)?, salted_fact);
     Ok(())
 }
+
+mod job_record {
+    use symbiote_event_log::{CausalDepth, EventId};
+    use symbiote_petri::TransitionId;
+
+    use crate::domain::{
+        CapabilityId, EpochMillis, JobId, JobLifecycle, JobPhase, RevisionId, ScopeInstanceId,
+    };
+    use crate::protocol::JobRecord;
+
+    #[test]
+    fn accessors_project_lifecycle_state() {
+        let checked = (|| -> Option<()> {
+            let e1 = EventId::try_new(1, 2).ok()?;
+            let e2 = EventId::try_new(1, 3).ok()?;
+            let e3 = EventId::try_new(2, 4).ok()?;
+            let dl = EpochMillis::from_millis(4_000);
+            let mut rec = JobRecord {
+                job_id: JobId::const_new::<1>(),
+                scope: ScopeInstanceId::const_new::<1>(),
+                revision: RevisionId::const_new::<1>(),
+                transition: TransitionId::const_new::<1>(),
+                capability: CapabilityId::const_new::<1>(),
+                lifecycle: JobLifecycle::InDoubt { in_doubt_event: e1, cancel_request: Some(e2) },
+                input_tokens: Vec::new(),
+                causal_depth: CausalDepth::ZERO,
+                deadline_epoch_ms: Some(dl),
+                producer_descriptor_id: None,
+            };
+            assert_eq!(rec.phase(), JobPhase::InDoubt);
+            assert!(rec.is_cancel_requested());
+            assert_eq!(rec.cancel_requested_event(), Some(e2));
+            assert_eq!(rec.in_doubt_event(), Some(e1));
+            assert_eq!(rec.cancel_observed_deadline(), None);
+
+            rec.lifecycle = JobLifecycle::CancelObserved {
+                cancel_event: e2,
+                ack_event: e3,
+                bounding_deadline: Some(dl),
+            };
+            assert_eq!(rec.phase(), JobPhase::CancelObserved);
+            assert_eq!(rec.cancel_observed_deadline(), Some(dl));
+            assert_eq!(rec.in_doubt_event(), None);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

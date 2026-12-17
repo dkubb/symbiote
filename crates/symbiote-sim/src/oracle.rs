@@ -686,7 +686,9 @@ fn collect_materialized_job_ids(view: ExecutionView<'_>) -> BTreeSet<JobId> {
 /// Returns [`OracleError::StrandedJobDetected`] on the first non-terminal `Job`.
 pub fn check_no_stranded_jobs(view: ExecutionView<'_>) -> Result<(), OracleError> {
     for job in collect_materialized_job_ids(view) {
-        if let Some(phase) = view.job(job).map(|r| r.phase).filter(|&p| !is_terminal_job_phase(p)) {
+        if let Some(phase) =
+            view.job(job).map(JobRecord::phase).filter(|&p| !is_terminal_job_phase(p))
+        {
             return Err(OracleError::StrandedJobDetected { job, phase });
         }
     }
@@ -700,7 +702,7 @@ fn check_worker_ownership_on_completion_dyn(
     for job in collect_materialized_job_ids(view) {
         if view.job(job).is_some_and(|rec| {
             crate::store::all_true(&[
-                is_terminal_job_phase(rec.phase),
+                is_terminal_job_phase(rec.phase()),
                 ownership_of(job) == WorkerJobOwnership::Owned,
             ])
         }) {

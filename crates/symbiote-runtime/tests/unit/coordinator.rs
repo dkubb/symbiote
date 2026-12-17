@@ -7,9 +7,9 @@ use symbiote_atlas::{
 use symbiote_context::{Context, ContextError, ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::{EventId, Refusal};
 use symbiote_kernel::{
-    CapabilityId, CompositeEntryRejectionReason, Fact, FailureKind, JobId, JobPhase, KernelError,
-    KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId, SessionId,
-    UnmatchedDataToken,
+    CapabilityId, CompositeEntryRejectionReason, Fact, FailureKind, JobId, JobPhase, JobRecord,
+    KernelError, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId,
+    SessionId, UnmatchedDataToken,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
@@ -425,7 +425,7 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(
-                c1.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                c1.view().job(JobId::const_new::<1>()).map(JobRecord::phase),
                 Some(JobPhase::Failed)
             );
             assert_eq!(
@@ -457,7 +457,7 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(
-                c2.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                c2.view().job(JobId::const_new::<1>()).map(JobRecord::phase),
                 Some(JobPhase::Failed)
             );
 
@@ -552,7 +552,7 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Cancelled));
+            assert_eq!(coord.view().job(j2).map(JobRecord::phase), Some(JobPhase::Cancelled));
         });
         assert_eq!(checked, Some(()));
     }
@@ -894,14 +894,14 @@ pub(in crate::coordinator) mod coordinator {
                 Err(RuntimeError::Store(StoreError::Backend("accept failed".to_owned())))
             );
             assert_eq!(
-                w_coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                w_coord.view().job(JobId::const_new::<1>()).map(JobRecord::phase),
                 Some(JobPhase::Submitted)
             );
             // Clearing the transient store fault replays the retained Started report.
             w_coord.store_mut().fail_accept = false;
             assert_eq!(w_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(
-                w_coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                w_coord.view().job(JobId::const_new::<1>()).map(JobRecord::phase),
                 Some(JobPhase::Running)
             );
 
@@ -949,11 +949,11 @@ pub(in crate::coordinator) mod coordinator {
             coord.store_mut().fail_accept = false;
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             let job = JobId::const_new::<2>();
-            assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::Created));
+            assert_eq!(coord.view().job(job).map(JobRecord::phase), Some(JobPhase::Created));
 
             coord.store_mut().fail_accept = true;
             assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-            assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::Created));
+            assert_eq!(coord.view().job(job).map(JobRecord::phase), Some(JobPhase::Created));
             assert_eq!(coord.worker().dispatched.len(), 0);
 
             // Recover SubmitJob -> dispatches job; fail request_cancel -> no send_cancel.
@@ -964,7 +964,7 @@ pub(in crate::coordinator) mod coordinator {
             coord.store_mut().fail_accept = true;
             assert!(matches!(coord.request_cancel(job), Err(RuntimeError::Store(_))));
             assert_eq!(coord.worker().cancelled.len(), 0);
-            assert_eq!(coord.view().job(job).map(|r| r.cancel_requested), Some(false));
+            assert_eq!(coord.view().job(job).map(JobRecord::is_cancel_requested), Some(false));
 
             // Move InDoubt + RetryEvidence, fail retry_job -> phase stays InDoubt.
             coord.store_mut().fail_accept = false;
@@ -987,7 +987,10 @@ pub(in crate::coordinator) mod coordinator {
                         coord.retry_job(job, evidence_event),
                         Err(RuntimeError::Store(_))
                     ));
-                    assert_eq!(coord.view().job(job).map(|r| r.phase), Some(JobPhase::InDoubt));
+                    assert_eq!(
+                        coord.view().job(job).map(JobRecord::phase),
+                        Some(JobPhase::InDoubt)
+                    );
 
                     coord.store_mut().fail_accept = false;
                     assert!(coord.retry_job(job, evidence_event).is_ok());
@@ -1267,7 +1270,7 @@ pub(in crate::coordinator) mod coordinator {
             // without submitting, dispatching, leaking capacity, or looping.
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             let j4 = JobId::const_new::<4>();
-            assert_eq!(coord.view().job(j4).map(|r| r.phase), Some(JobPhase::Created));
+            assert_eq!(coord.view().job(j4).map(JobRecord::phase), Some(JobPhase::Created));
             let dispatched_before = coord.worker().dispatched.len();
 
             let fail_tick = coord.tick();
@@ -1283,7 +1286,7 @@ pub(in crate::coordinator) mod coordinator {
                         } if *job == j4
                     )
             ));
-            assert_eq!(coord.view().job(j4).map(|r| r.phase), Some(JobPhase::Failed));
+            assert_eq!(coord.view().job(j4).map(JobRecord::phase), Some(JobPhase::Failed));
             assert_eq!(coord.view().admission_count(), 0);
             assert_eq!(coord.worker().dispatched.len(), dispatched_before);
             assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
@@ -1330,7 +1333,7 @@ pub(in crate::coordinator) mod coordinator {
                     symbiote_context::ContextId::const_new::<1>()
                 )))
             );
-            assert_eq!(orig.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+            assert_eq!(orig.view().job(j1).map(JobRecord::phase), Some(JobPhase::Created));
             assert_eq!(orig.view().admission_count(), 0);
             assert_eq!(orig.worker().dispatched.len(), 0);
         });
@@ -1352,7 +1355,7 @@ pub(in crate::coordinator) mod coordinator {
             // Phase Created: premature Succeeded with invalid expansion, overflowing delta,
             // or valid delta must be refused without failing the job or interning context.
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Created));
             let ctx_count = coord.contexts().len();
             for report in [
                 WorkerReport::Succeeded {
@@ -1379,13 +1382,13 @@ pub(in crate::coordinator) mod coordinator {
             ] {
                 coord.worker_mut().reports.push_back(report);
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Created));
                 assert_eq!(coord.contexts().len(), ctx_count);
             }
 
             // Phase Submitted: premature Succeeded with invalid payload stays Submitted.
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Submitted));
             coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
                 job: j1,
                 outcome: tag,
@@ -1396,12 +1399,12 @@ pub(in crate::coordinator) mod coordinator {
                 }),
             });
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Submitted));
 
             // Phase InDoubt: premature Succeeded with overflowing delta stays InDoubt.
             coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
             coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
                 job: j1,
                 outcome: tag,
@@ -1409,7 +1412,7 @@ pub(in crate::coordinator) mod coordinator {
                 expansion: None,
             });
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
 
             // Job can still reconcile to Running and complete the Session cleanly.
             coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
@@ -1733,7 +1736,7 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
             // MissingContext during Succeeded must fail closed without killing Running job
             // and retain pending_report until context is restored.
@@ -1751,13 +1754,13 @@ pub(in crate::coordinator) mod coordinator {
                     symbiote_context::ContextId::const_new::<1>()
                 )))
             );
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
             assert!(coord.pending_reports.front().is_some());
 
             // Restoring ContextStore replays the retained Succeeded report to completion.
             coord.contexts = saved_contexts;
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Succeeded));
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
 
             // ContextStore ID exhaustion during Succeeded also propagates RuntimeError::Context
@@ -1787,7 +1790,7 @@ pub(in crate::coordinator) mod coordinator {
                 expansion: None,
             });
             assert_eq!(exhausted.tick(), Err(RuntimeError::Context(ContextError::LimitExceeded)));
-            assert_eq!(exhausted.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(exhausted.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
             assert!(exhausted.pending_reports.front().is_some());
         });
         assert_eq!(checked, Some(()));
@@ -1835,7 +1838,7 @@ pub(in crate::coordinator) mod coordinator {
             let j3 = JobId::const_new::<3>();
             assert_eq!(coord.view().event_log().len(), accepted_before + 1);
             assert_eq!(coord.pending_dispatch_failure, Some(j2));
-            assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Submitted));
+            assert_eq!(coord.view().job(j2).map(JobRecord::phase), Some(JobPhase::Submitted));
 
             // Next tick flushes JobFailed(CapabilityError) and releases admission capacity.
             let flush = coord.tick();
@@ -1852,13 +1855,13 @@ pub(in crate::coordinator) mod coordinator {
                     )
             ));
             assert_eq!(coord.pending_dispatch_failure, None);
-            assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Failed));
+            assert_eq!(coord.view().job(j2).map(JobRecord::phase), Some(JobPhase::Failed));
             assert_eq!(coord.view().admission_count(), 0);
 
             // Clearing reject_dispatch allows queued sibling job 3 to submit and complete.
             coord.worker_mut().reject_dispatch = None;
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Submitted));
+            assert_eq!(coord.view().job(j3).map(JobRecord::phase), Some(JobPhase::Submitted));
             coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
             coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
                 job: j3,
@@ -1868,7 +1871,7 @@ pub(in crate::coordinator) mod coordinator {
             });
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Succeeded));
+            assert_eq!(coord.view().job(j3).map(JobRecord::phase), Some(JobPhase::Succeeded));
         });
         assert_eq!(checked, Some(()));
     }
@@ -1965,7 +1968,7 @@ pub(in crate::coordinator) mod coordinator {
             );
             let j1 = JobId::const_new::<1>();
             assert_eq!(coord.pending_dispatch_failure, Some(j1));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Submitted));
 
             // Next tick tries to flush ReportFailure and hits transient store error #4.
             assert_eq!(
@@ -1973,7 +1976,7 @@ pub(in crate::coordinator) mod coordinator {
                 Err(RuntimeError::Store(StoreError::Backend("transient failure write".to_owned())))
             );
             assert_eq!(coord.pending_dispatch_failure, Some(j1));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Submitted));
 
             // Subsequent tick flushes pending_dispatch_failure and releases admission capacity.
             let flush = coord.tick();
@@ -1990,7 +1993,7 @@ pub(in crate::coordinator) mod coordinator {
                     )
             ));
             assert_eq!(coord.pending_dispatch_failure, None);
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Failed));
             assert_eq!(coord.view().admission_count(), 0);
         });
         assert_eq!(checked, Some(()));
@@ -2014,7 +2017,7 @@ pub(in crate::coordinator) mod coordinator {
             let expected_err =
                 RuntimeError::Worker(WorkerError::DispatchRejected("offline".to_owned()));
             assert_eq!(before.tick(), Err(expected_err));
-            assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+            assert_eq!(before.view().job(j1).map(JobRecord::phase), Some(JobPhase::Submitted));
 
             let mut recovered = Coordinator::recover(
                 before.store().clone(),
@@ -2029,7 +2032,7 @@ pub(in crate::coordinator) mod coordinator {
             // Recovered coordinator marks unowned Submitted job InDoubt, retries, and completes.
             let marked = recovered.mark_in_doubt(j1).ok()?;
             assert!(matches!(marked.payload(), Fact::JobInDoubt { job, .. } if *job == j1));
-            assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+            assert_eq!(recovered.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
 
             let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<9>());
             recovered
@@ -2072,12 +2075,12 @@ pub(in crate::coordinator) mod coordinator {
 
             // CreateJob(1) only; job 1 has never been submitted or dispatched to a worker.
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Created));
 
             for reason in [FailureKind::CapabilityError, FailureKind::Cancelled] {
                 coord.worker_mut().reports.push_back(WorkerReport::Failed { job: j1, reason });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Created));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Created));
             }
 
             // Undispatched job can still submit, execute, and complete cleanly.
@@ -2138,7 +2141,7 @@ pub(in crate::coordinator) mod coordinator {
             coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(coord.view().event_log().len(), 4);
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
             // Event #5 hits EventLog capacity before allocating EventId or persisting a rejection:
             // must surface EventLogCapacityExceeded and retain pending_report cleanly.
@@ -2151,7 +2154,7 @@ pub(in crate::coordinator) mod coordinator {
             });
             assert_eq!(coord.tick(), Err(RuntimeError::EventLogCapacityExceeded));
             assert!(coord.pending_reports.front().is_some());
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
             assert_eq!(coord.store().rejected_reasons(), []);
             assert!(coord.view().event_log().rejected().is_empty());
             assert_eq!(coord.contexts().len(), contexts_before);
@@ -2568,7 +2571,7 @@ pub(in crate::coordinator) mod coordinator {
             let flushed = coord.tick().ok()?;
             assert_eq!(flushed.kind(), TickKind::Progressed);
             assert_eq!(coord.pending_dispatch_failure, None);
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+            assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Failed));
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -3009,7 +3012,7 @@ pub(in crate::coordinator) mod coordinator {
             // Fail persist_accepted on JobSucceeded: worker MUST NOT be acknowledged.
             before.store_mut().fail_accept = true;
             assert!(matches!(before.tick(), Err(RuntimeError::Store(_))));
-            assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(before.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
             assert!(before.worker().unacked.is_some());
             assert_eq!(before.worker().acked.len(), 2);
 
@@ -3072,7 +3075,7 @@ pub(in crate::coordinator) mod coordinator {
             )
             .ok()?;
             assert_eq!(owned_after.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
-            assert_eq!(owned_after.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(owned_after.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
             // 2. Recover with fresh empty worker (WorkerJobOwnership::Unknown) and transient
             //    store fault during MarkInDoubt -> retries and transitions Running -> InDoubt.
@@ -3088,7 +3091,7 @@ pub(in crate::coordinator) mod coordinator {
             )
             .ok()?;
             assert!(matches!(orphan_after.tick(), Err(RuntimeError::Store(_))));
-            assert_eq!(orphan_after.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(orphan_after.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
             orphan_after.store_mut().fail_accept = false;
             let marked = orphan_after.tick().ok()?;
@@ -3097,7 +3100,7 @@ pub(in crate::coordinator) mod coordinator {
                 TickOutcome::Progressed(ref acc)
                     if matches!(acc.payload(), Fact::JobInDoubt { job, .. } if *job == j1)
             ));
-            assert_eq!(orphan_after.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+            assert_eq!(orphan_after.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
             assert_eq!(orphan_after.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
             Some(())
         })();
@@ -3127,7 +3130,7 @@ pub(in crate::coordinator) mod coordinator {
             drop(before.request_cancel(j1).ok()?);
             before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
             assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+            assert_eq!(before.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
 
             // 1. Recover with worker still owning j1 -> stays Blocked in CancelObserved until
             //    worker delivers its own terminal failure report (e.g. TimedOut).
@@ -3141,7 +3144,10 @@ pub(in crate::coordinator) mod coordinator {
             )
             .ok()?;
             assert_eq!(owned_after.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
-            assert_eq!(owned_after.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+            assert_eq!(
+                owned_after.view().job(j1).map(JobRecord::phase),
+                Some(JobPhase::CancelObserved)
+            );
             owned_after
                 .worker_mut()
                 .reports
@@ -3173,7 +3179,7 @@ pub(in crate::coordinator) mod coordinator {
             .ok()?;
             assert!(matches!(orphan_after.tick(), Err(RuntimeError::Store(_))));
             assert_eq!(
-                orphan_after.view().job(j1).map(|r| r.phase),
+                orphan_after.view().job(j1).map(JobRecord::phase),
                 Some(JobPhase::CancelObserved)
             );
 
@@ -3184,7 +3190,10 @@ pub(in crate::coordinator) mod coordinator {
                 TickOutcome::Progressed(ref acc)
                     if matches!(acc.payload(), Fact::JobCancelled { job, .. } if *job == j1)
             ));
-            assert_eq!(orphan_after.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+            assert_eq!(
+                orphan_after.view().job(j1).map(JobRecord::phase),
+                Some(JobPhase::Cancelled)
+            );
             assert_eq!(orphan_after.view().admission_count(), 0);
             assert!(
                 !orphan_after
@@ -3249,9 +3258,9 @@ pub(in crate::coordinator) mod coordinator {
 
                 // Must fail closed with PendingWorkerReport so buffered JobSucceeded is preserved.
                 assert_eq!(coord.mark_in_doubt(j1), Err(RuntimeError::PendingWorkerReport(j1)));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Succeeded));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
 
                 // 2. Worker-owned job (DurableMockWorker with unpolled JobSucceeded).
@@ -3289,9 +3298,15 @@ pub(in crate::coordinator) mod coordinator {
                     owned_coord.mark_in_doubt(j1),
                     Err(RuntimeError::WorkerStillOwnsJob(j1))
                 );
-                assert_eq!(owned_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(
+                    owned_coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Running)
+                );
                 assert_eq!(owned_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(owned_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(
+                    owned_coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Succeeded)
+                );
                 assert_eq!(owned_coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 Some(())
             })();
@@ -3344,18 +3359,21 @@ pub(in crate::coordinator) mod coordinator {
                 )
                 .ok()?;
                 assert!(matches!(recovered.mark_in_doubt(j1), Err(RuntimeError::Store(_))));
-                assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+                assert_eq!(
+                    recovered.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Submitted)
+                );
 
                 recovered.store_mut().fail_accept = false;
                 let marked = recovered.mark_in_doubt(j1).ok()?;
                 assert!(matches!(marked.payload(), Fact::JobInDoubt { job, .. } if *job == j1));
-                assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(recovered.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
                 recovered.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(recovered.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 // If mark_in_doubt failed to clear recovered_jobs, this tick would emit JobInDoubt!
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
-                assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(recovered.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3404,12 +3422,12 @@ pub(in crate::coordinator) mod coordinator {
                     coord.retry_job(j1, ev_acc.id()),
                     Err(RuntimeError::PendingWorkerReport(j1))
                 );
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
                 assert_eq!(coord.view().job(JobId::const_new::<2>()), None);
 
                 // Flushing pending_report via tick reconciles j1 back to Running and completes.
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
                     job: j1,
                     outcome: tag,
@@ -3592,9 +3610,15 @@ pub(in crate::coordinator) mod coordinator {
                     pending_coord.record_retry_evidence(j1, evidence),
                     Err(RuntimeError::PendingWorkerReport(j1))
                 );
-                assert_eq!(pending_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(
+                    pending_coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::InDoubt)
+                );
                 assert_eq!(pending_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(pending_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(
+                    pending_coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Running)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3662,7 +3686,7 @@ pub(in crate::coordinator) mod coordinator {
                 // Worker reports InDoubt + RetryEvidence while still retaining ownership of j1.
                 coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
 
                 // Direct record_retry_evidence must fail closed without consuming an EventId.
                 let events_before = coord.view().event_log().accepted().len();
@@ -3687,7 +3711,7 @@ pub(in crate::coordinator) mod coordinator {
                     coord.retry_job(j1, ev_acc.id()),
                     Err(RuntimeError::WorkerStillOwnsJob(j1))
                 );
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
                 assert_eq!(coord.view().job(j2), None);
 
                 // Once worker releases ownership, retry_job succeeds with replacement JobId 2.
@@ -3698,8 +3722,8 @@ pub(in crate::coordinator) mod coordinator {
                     Fact::JobRetried { superseded, replacement, .. }
                         if *superseded == j1 && *replacement == j2
                 ));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Retried));
-                assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Created));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Retried));
+                assert_eq!(coord.view().job(j2).map(JobRecord::phase), Some(JobPhase::Created));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3732,7 +3756,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 // Premature CancelAcknowledged hits transient refusal persistence failure.
                 coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
@@ -3744,7 +3768,7 @@ pub(in crate::coordinator) mod coordinator {
                 // request_cancel must fail closed without notifying worker or mutating state.
                 assert_eq!(coord.request_cancel(j1), Err(RuntimeError::PendingWorkerReport(j1)));
                 assert_eq!(coord.worker().cancelled, Vec::new());
-                assert_eq!(coord.view().job(j1).map(|r| r.cancel_requested), Some(false));
+                assert_eq!(coord.view().job(j1).map(JobRecord::is_cancel_requested), Some(false));
 
                 // Flushing first preserves the CancelNotRequested refusal, then allows
                 // request_cancel and a racing Succeeded report to complete cleanly.
@@ -3765,7 +3789,7 @@ pub(in crate::coordinator) mod coordinator {
                 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Succeeded));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4169,7 +4193,10 @@ pub(in crate::coordinator) mod coordinator {
                 //    queued work; once Succeeded wins a cancel race, send_cancel is skipped.
                 before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
                 assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+                assert_eq!(
+                    before.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::CancelObserved)
+                );
                 let recovered_observed = Coordinator::recover(
                     before.store().clone(),
                     InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
@@ -4186,7 +4213,7 @@ pub(in crate::coordinator) mod coordinator {
                     .reports
                     .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled });
                 assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                assert_eq!(before.view().job(j1).map(JobRecord::phase), Some(JobPhase::Cancelled));
                 let recovered_cancelled = Coordinator::recover(
                     before.store().clone(),
                     InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
@@ -4317,7 +4344,7 @@ pub(in crate::coordinator) mod coordinator {
                     Some(WorkerReport::CancelAcknowledged { job: j1 })
                 );
                 assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(c1.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+                assert_eq!(c1.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
 
                 let mut rec1 = Coordinator::recover(
                     c1.store().clone(),
@@ -4330,7 +4357,7 @@ pub(in crate::coordinator) mod coordinator {
                 .ok()?;
                 assert_eq!(rec1.worker().unacknowledged_report(), None);
                 assert_eq!(rec1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(rec1.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                assert_eq!(rec1.view().job(j1).map(JobRecord::phase), Some(JobPhase::Cancelled));
                 assert_eq!(rec1.store().rejected_reasons(), &[]);
 
                 // 2. Crash window between persisting JobSucceeded and acknowledge_report.
@@ -4427,7 +4454,7 @@ pub(in crate::coordinator) mod coordinator {
                 let mut w5_before_ack = c5.worker().clone();
                 assert_eq!(w5_before_ack.poll_durable_report(), Some(invalid_succ));
                 assert_eq!(c5.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(c5.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+                assert_eq!(c5.view().job(j1).map(JobRecord::phase), Some(JobPhase::Failed));
 
                 // Unsequenced fresh recovery MUST fail closed without exact original-report
                 // evidence (never auto-acknowledge ValidationRejected on digest alone).
@@ -4752,7 +4779,7 @@ pub(in crate::coordinator) mod coordinator {
                 let mut w_before_ack = c2.worker().clone();
                 assert_eq!(w_before_ack.poll_durable_report(), Some(oversized_succ));
                 assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(c2.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+                assert_eq!(c2.view().job(j1).map(JobRecord::phase), Some(JobPhase::Failed));
 
                 // Unsequenced fresh recovery fails closed without exact original-report evidence.
                 let mut rec_perm = Coordinator::recover_with_context_sink(
@@ -6432,7 +6459,7 @@ pub(in crate::coordinator) mod coordinator {
                     expansion: None,
                 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Succeeded));
                 assert_eq!(
                     crate::coordinator::collect_outstanding_cancel_jobs(coord.view()).get(&j1),
                     Some(&cancel_ev)
@@ -7373,7 +7400,7 @@ pub(in crate::coordinator) mod coordinator {
                     Ok(())
                 );
                 assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(c1.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(c1.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 let mut w_dup_seq2 = crate::OrderedWorkerPort::new(DurableMockWorker::default());
                 w_dup_seq2
@@ -7424,7 +7451,7 @@ pub(in crate::coordinator) mod coordinator {
                 let mut w_before_ack = c1.worker().clone();
                 assert_eq!(w_before_ack.poll_durable_report(), Some(missing_succ));
                 assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(c1.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+                assert_eq!(c1.view().job(j1).map(JobRecord::phase), Some(JobPhase::Failed));
 
                 let mut rec_val = Coordinator::try_recover(
                     c1.store().clone(),
@@ -7920,7 +7947,7 @@ pub(in crate::coordinator) mod coordinator {
                 drop(coord.mark_in_doubt(j1).ok()?);
                 let ev = coord.record_retry_evidence(j1, evidence).ok()?;
                 drop(coord.retry_job(j1, ev.id()).ok()?);
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Retried));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Retried));
 
                 let recovered = Coordinator::try_recover_with_context_sink(
                     coord.store().clone(),
@@ -7962,7 +7989,7 @@ pub(in crate::coordinator) mod coordinator {
                     .reports
                     .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Failed));
 
                 let recovered = Coordinator::try_recover_with_context_sink(
                     coord.store().clone(),
@@ -8035,7 +8062,10 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(recovered.mark_in_doubt(j1), Err(RuntimeError::PendingWorkerReport(j1)));
                 // First tick MUST persist the captured Succeeded report instead of marking InDoubt.
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(
+                    recovered.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Succeeded)
+                );
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 Some(())
             })();
@@ -8545,10 +8575,10 @@ pub(in crate::coordinator) mod coordinator {
 
                 // Tick 1 commits W1's Started(1) and advances W2's cursor to 2, releasing seq=2.
                 assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(rec.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 // Tick 2 commits W2's released Succeeded(2); Tick 3 completes.
                 assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(rec.view().job(j1).map(JobRecord::phase), Some(JobPhase::Succeeded));
                 assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 Some(())
             })();
@@ -9137,8 +9167,8 @@ pub(in crate::coordinator) mod coordinator {
                     }))
                 );
                 assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(after.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
-                assert_eq!(after.view().job(j1).map(|r| r.cancel_requested), Some(true));
+                assert_eq!(after.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
+                assert_eq!(after.view().job(j1).map(JobRecord::is_cancel_requested), Some(true));
                 assert_eq!(after.view().admission_count(), 1);
                 assert_eq!(
                     after.resolve_in_doubt_cancelled(JobId::const_new::<99>()),
@@ -9163,7 +9193,7 @@ pub(in crate::coordinator) mod coordinator {
                     cancelled.payload(),
                     Fact::JobCancelled { job, .. } if *job == j1
                 ));
-                assert_eq!(after.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                assert_eq!(after.view().job(j1).map(JobRecord::phase), Some(JobPhase::Cancelled));
                 assert_eq!(after.view().admission_count(), 0);
                 assert_eq!(
                     after.resolve_in_doubt_cancelled(j1),
@@ -9515,7 +9545,7 @@ pub(in crate::coordinator) mod coordinator {
                 ref_coord.tick(),
                 Err(RuntimeError::Store(StoreError::RecordTooLarge { .. }))
             ));
-            assert_eq!(ref_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Submitted));
+            assert_eq!(ref_coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Submitted));
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -9807,7 +9837,7 @@ pub(in crate::coordinator) mod coordinator {
                         "transient io on fallback".to_owned()
                     )))
                 );
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 let fallback = coord.tick().ok()?;
                 assert!(matches!(
                     fallback,
@@ -10053,7 +10083,7 @@ pub(in crate::coordinator) mod coordinator {
                     .reports
                     .push_back(WorkerReport::CancelAcknowledged { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 // 2. Wrong cancel_event token is refused with CancelRequestMismatch.
                 let wrong_ev = EventId::try_new(1, 1).ok()?;
@@ -10061,7 +10091,7 @@ pub(in crate::coordinator) mod coordinator {
                     WorkerReport::CancelAcknowledgedWithToken { job: j1, cancel_event: wrong_ev },
                 );
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 // 3. Matching token transitions Running -> CancelObserved, and recovery
                 //    reconciles an unacknowledged matching token idempotently while
@@ -10072,7 +10102,10 @@ pub(in crate::coordinator) mod coordinator {
                 let mut w_unacked = coord.worker().clone();
                 assert_eq!(w_unacked.poll_durable_report(), Some(matching));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+                assert_eq!(
+                    coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::CancelObserved)
+                );
 
                 w_unacked.cancel_tokens.clear();
                 let rec = Coordinator::recover(
@@ -10338,7 +10371,7 @@ pub(in crate::coordinator) mod coordinator {
                 let second = coord.tick().ok()?;
                 assert_eq!(second.kind(), TickKind::Progressed);
                 assert_eq!(
-                    coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+                    coord.view().job(JobId::const_new::<2>()).map(JobRecord::phase),
                     Some(JobPhase::Submitted)
                 );
                 Some(())
@@ -10400,7 +10433,7 @@ pub(in crate::coordinator) mod coordinator {
                 // the single rejected slot, and processes the healthy Reconciled report cleanly.
                 let acked_before = coord.worker().acked;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 assert_eq!(coord.worker().acked - acked_before, 3);
                 assert_eq!(coord.view().event_log().rejected().len(), 0);
 
@@ -10573,7 +10606,7 @@ pub(in crate::coordinator) mod coordinator {
                 // Fail persistence of CancelAcknowledged once so it stays in pending_report.
                 coord.store_mut().fail_accept = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 // Replace worker with an empty same-session worker, restore store, then tick.
                 let binding = coord.session_binding()?;
@@ -10584,10 +10617,13 @@ pub(in crate::coordinator) mod coordinator {
 
                 // Tick 1 commits buffered CancelAcknowledged -> CancelObserved and registers orphan.
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+                assert_eq!(
+                    coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::CancelObserved)
+                );
                 // Tick 2 (without another worker_mut) reconciles unowned orphan to Cancelled.
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Cancelled));
                 assert_eq!(coord.view().admission_count(), 0);
                 Some(())
             })();
@@ -10617,7 +10653,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
 
                 let mut w1 = coord.worker().clone();
                 w1.unacked = Some(WorkerReport::Reconciled { job: j1 });
@@ -10637,10 +10673,10 @@ pub(in crate::coordinator) mod coordinator {
 
                 // Tick 1 commits buffered Reconciled -> Running and registers j1 as recovered.
                 assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(rec.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 // Tick 2 detects w2 does not own j1 and reconciles Running -> InDoubt.
                 assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(rec.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -10898,9 +10934,12 @@ pub(in crate::coordinator) mod coordinator {
                 .ok()?;
 
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
-                assert_eq!(recovered.view().job(j2).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(recovered.view().job(j2).map(JobRecord::phase), Some(JobPhase::Running));
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(recovered.view().job(j2).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(
+                    recovered.view().job(j2).map(JobRecord::phase),
+                    Some(JobPhase::Succeeded)
+                );
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 Some(())
             })();
@@ -10998,7 +11037,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(before.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 let mut old_snap = FloodDurableWorker::new();
                 old_snap.session = before.worker().session;
@@ -11029,7 +11068,10 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                 assert!(recovered.worker().unacked.is_some());
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(recovered.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(
+                    recovered.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Succeeded)
+                );
                 assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Completed));
 
                 // 2. Non-durable pending_report (Started(1)) refused after swapping in a durable
@@ -11055,7 +11097,10 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                 assert!(recovered2.worker().unacked.is_some());
                 assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(recovered2.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(
+                    recovered2.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Succeeded)
+                );
                 assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 Some(())
             })();
@@ -11134,9 +11179,9 @@ pub(in crate::coordinator) mod coordinator {
                 *coord.worker_mut() = w3;
                 coord.store_mut().fail_accept = false;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j2).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.view().job(j2).map(JobRecord::phase), Some(JobPhase::Succeeded));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j3).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.view().job(j3).map(JobRecord::phase), Some(JobPhase::Succeeded));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 Some(())
             })();
@@ -11154,10 +11199,10 @@ pub(in crate::coordinator) mod coordinator {
                 let mut coord = make_running_durable_session(SessionId::const_new::<97>(), "g")?;
                 coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
                 coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 let prebound_empty = DurableMockWorker {
                     session: coord.worker().session,
@@ -11165,7 +11210,7 @@ pub(in crate::coordinator) mod coordinator {
                 };
                 *coord.worker_mut() = prebound_empty;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
 
                 // 2. Replacement worker brings an unacknowledged CancelAcknowledged while unowned.
                 let mut cancel_coord = Coordinator::new(
@@ -11196,12 +11241,15 @@ pub(in crate::coordinator) mod coordinator {
                 // Tick 1 captures + commits CancelAcknowledged -> CancelObserved and registers orphan.
                 assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(
-                    cancel_coord.view().job(j1).map(|r| r.phase),
+                    cancel_coord.view().job(j1).map(JobRecord::phase),
                     Some(JobPhase::CancelObserved)
                 );
                 // Tick 2 reconciles unowned CancelObserved -> Cancelled.
                 assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(cancel_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+                assert_eq!(
+                    cancel_coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Cancelled)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -11248,7 +11296,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.worker().cancelled, Vec::new());
                 // Tick commits displaced Succeeded and immediately fences j1 on stale_worker.
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Succeeded));
                 assert_eq!(coord.worker().cancelled, vec![j1]);
                 Some(())
             })();
@@ -11337,7 +11385,7 @@ pub(in crate::coordinator) mod coordinator {
                     ConfigurableTokenWorker { session, require_token: false, unacked: None };
                 coord.store_mut().fail_reject = false;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -11430,7 +11478,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 // Request cancellation, then deliver Succeeded before cancel ack and fail persist.
                 coord.request_cancel(j1).ok()?;
@@ -11442,7 +11490,7 @@ pub(in crate::coordinator) mod coordinator {
                 });
                 coord.store_mut().fail_accept = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 assert!(coord.pending_reports.front().is_some());
 
                 // Restore store availability and swap in an empty DurableMockWorker.
@@ -11463,7 +11511,7 @@ pub(in crate::coordinator) mod coordinator {
 
                 // Next tick must persist the buffered Succeeded report and complete the Session.
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Succeeded));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 Some(())
             })();
@@ -12316,7 +12364,7 @@ pub(in crate::coordinator) mod coordinator {
                     Err(RuntimeError::Store(StoreError::DuplicateEvent(_)))
                 ));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -12690,7 +12738,7 @@ pub(in crate::coordinator) mod coordinator {
                 );
                 assert_eq!(coord.worker().dispatched.len(), 1);
                 assert_eq!(
-                    coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+                    coord.view().job(JobId::const_new::<2>()).map(JobRecord::phase),
                     Some(JobPhase::Created)
                 );
 
@@ -12860,7 +12908,10 @@ pub(in crate::coordinator) mod coordinator {
                     make_running_durable_session(SessionId::const_new::<128>(), "fresh-swap-goal")?;
                 *fresh_swap.worker_mut() = DurableMockWorker::default();
                 assert_eq!(fresh_swap.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(fresh_swap.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(
+                    fresh_swap.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::InDoubt)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -13618,7 +13669,7 @@ pub(in crate::coordinator) mod coordinator {
                 c.store_mut().accept_errs.push_back(StoreError::Backend("orphan-err".to_owned()));
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(c.view().job(j3).map(|r| r.phase), Some(JobPhase::InDoubt));
+                assert_eq!(c.view().job(j3).map(JobRecord::phase), Some(JobPhase::InDoubt));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

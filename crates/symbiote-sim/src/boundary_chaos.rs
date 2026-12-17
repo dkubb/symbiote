@@ -8,7 +8,7 @@ use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    CapabilityId, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId, JobPhase,
+    CapabilityId, CompositeEntryRejectionReason, ExecutionView, Fact, FailureKind, JobId,
     KernelError, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, ScopeDrainState,
     ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
 };
@@ -1926,9 +1926,7 @@ fn assert_cancel_refused(
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     for accepted in view.event_log().accepted() {
         if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view
-                .job(*job)
-                .is_some_and(|rec| rec.phase == JobPhase::InDoubt && !rec.cancel_requested)
+            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
         {
             return Some((*job, accepted.id()));
         }

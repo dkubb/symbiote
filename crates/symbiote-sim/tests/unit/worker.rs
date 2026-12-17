@@ -754,7 +754,7 @@ mod sim_worker {
                     Ok(symbiote_runtime::TickKind::Progressed)
                 );
                 assert_eq!(
-                    before.view().job(j1).map(|r| r.phase),
+                    before.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                     Some(symbiote_kernel::JobPhase::Submitted)
                 );
                 let retained_before_cancel = before.worker().clone();
@@ -784,7 +784,7 @@ mod sim_worker {
                     Ok(symbiote_runtime::TickKind::Progressed)
                 );
                 assert_eq!(
-                    recovered.view().job(j1).map(|r| r.phase),
+                    recovered.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                     Some(symbiote_kernel::JobPhase::CancelObserved)
                 );
                 assert_eq!(
@@ -796,7 +796,7 @@ mod sim_worker {
                     Ok(symbiote_runtime::TickKind::Progressed)
                 );
                 assert_eq!(
-                    recovered.view().job(j1).map(|r| r.phase),
+                    recovered.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                     Some(symbiote_kernel::JobPhase::Cancelled)
                 );
                 Some(())
@@ -905,7 +905,10 @@ mod sim_worker {
                 assert!(wave1 >= 2);
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(
+                    coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
+                    Some(JobPhase::Running)
+                );
 
                 // Second wave queues an unsolicited bare CancelAcknowledged, genuine Succeeded,
                 // and a stale report; request_cancel BEFORE polling that wave.
@@ -921,7 +924,9 @@ mod sim_worker {
                     match coord.tick().ok()?.kind() {
                         TickKind::ReportRefused => saw_refusal = true,
                         TickKind::Progressed => {
-                            if coord.view().job(j1).map(|r| r.phase) == Some(JobPhase::Succeeded) {
+                            if coord.view().job(j1).map(symbiote_kernel::JobRecord::phase)
+                                == Some(JobPhase::Succeeded)
+                            {
                                 saw_succeeded = true;
                             }
                         }
@@ -931,7 +936,10 @@ mod sim_worker {
                 }
                 assert!(saw_refusal);
                 assert!(saw_succeeded);
-                assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                assert_eq!(
+                    coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
+                    Some(JobPhase::Succeeded)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));

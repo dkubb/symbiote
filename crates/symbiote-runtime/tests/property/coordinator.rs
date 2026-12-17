@@ -369,7 +369,7 @@ pub(in crate::coordinator) mod coordinator {
                     .push_back(WorkerReport::CancelAcknowledged { job: j1 });
                 prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 prop_assert_eq!(
-                    before.view().job(j1).map(|r| r.phase),
+                    before.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                     Some(JobPhase::CancelObserved)
                 );
 
@@ -398,7 +398,7 @@ pub(in crate::coordinator) mod coordinator {
                     } else {
                         JobPhase::Cancelled
                     };
-                    prop_assert_eq!(after.view().job(j1).map(|r| r.phase), Some(expected_phase));
+                    prop_assert_eq!(after.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(expected_phase));
                     prop_assert_eq!(after.view().admission_count(), 0);
                     let saw_in_doubt = after
                         .view()
@@ -557,11 +557,11 @@ pub(in crate::coordinator) mod coordinator {
                                 if matches!(acc.payload(), Fact::JobInDoubt { job, .. } if *job == j1)
                         );
                         prop_assert!(is_in_doubt);
-                        prop_assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                        prop_assert_eq!(rec.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::InDoubt));
                         rec.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
                         prop_assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                         prop_assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
-                        prop_assert_eq!(rec.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                        prop_assert_eq!(rec.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Running));
                     }
                 }
             }
@@ -618,9 +618,9 @@ pub(in crate::coordinator) mod coordinator {
                             coord.retry_job(j1, ev_acc.id()),
                             Err(RuntimeError::PendingWorkerReport(j1))
                         );
-                        prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+                        prop_assert_eq!(coord.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::InDoubt));
                         prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                        prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                        prop_assert_eq!(coord.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Running));
                     }
                 }
             }
@@ -716,7 +716,7 @@ pub(in crate::coordinator) mod coordinator {
                         Err(RuntimeError::PendingWorkerReport(j1))
                     );
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                    prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+                    prop_assert_eq!(coord.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Running));
                 }
             }
         }
@@ -782,7 +782,7 @@ pub(in crate::coordinator) mod coordinator {
                     });
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
-                    prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                    prop_assert_eq!(coord.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Succeeded));
                 }
             }
         }
@@ -910,7 +910,7 @@ pub(in crate::coordinator) mod coordinator {
                     let first = after.tick();
                     prop_assert_eq!(first.map(|o| o.kind()), Ok(TickKind::Progressed));
                     prop_assert_eq!(
-                        after.view().job(j1).map(|r| r.phase),
+                        after.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::InDoubt)
                     );
                     let evidence = RetrySafetyEvidence::typed_semantics(
@@ -1123,12 +1123,12 @@ pub(in crate::coordinator) mod coordinator {
                             Ok(TickKind::Progressed)
                         );
                         prop_assert_eq!(
-                            coord.view().job(j1).map(|r| r.phase),
+                            coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                             Some(JobPhase::Running)
                         );
                     } else {
                         prop_assert_eq!(
-                            coord.view().job(j1).map(|r| r.phase),
+                            coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                             Some(JobPhase::Submitted)
                         );
                     }
@@ -1395,7 +1395,7 @@ pub(in crate::coordinator) mod coordinator {
                         Ok(TickKind::Progressed)
                     );
                     prop_assert_eq!(
-                        recovered.view().job(j1).map(|r| r.phase),
+                        recovered.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::Succeeded)
                     );
                     prop_assert_eq!(
@@ -1443,7 +1443,7 @@ pub(in crate::coordinator) mod coordinator {
                     coord.worker_mut().unacked = Some(invalid.clone());
                     let before_ack = coord.worker().clone();
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                    prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Failed));
+                    prop_assert_eq!(coord.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Failed));
 
                     let Ok(mut fresh) = Coordinator::try_recover(
                         coord.store().clone(),
@@ -1803,7 +1803,7 @@ pub(in crate::coordinator) mod coordinator {
                         Ok(TickKind::Progressed)
                     );
                     prop_assert_eq!(
-                        recovered.view().job(j1).map(|r| r.phase),
+                        recovered.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::Succeeded)
                     );
                     prop_assert_eq!(
@@ -1861,7 +1861,7 @@ pub(in crate::coordinator) mod coordinator {
                         Ok(TickKind::Progressed)
                     );
                     prop_assert_eq!(
-                        coord.view().job(j1).map(|r| r.phase),
+                        coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::Failed)
                     );
 
@@ -1930,7 +1930,7 @@ pub(in crate::coordinator) mod coordinator {
                     };
                     prop_assert!(empty_rec.retry_job(j1, ev.id()).is_ok());
                     prop_assert_eq!(
-                        empty_rec.view().job(j1).map(|r| r.phase),
+                        empty_rec.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::Retried)
                     );
 
@@ -2620,13 +2620,13 @@ pub(in crate::coordinator) mod coordinator {
                     };
                     prop_assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                     prop_assert_eq!(
-                        after.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
+                        after.view().job(j1).map(|r| (r.phase(), r.is_cancel_requested())),
                         Some((JobPhase::InDoubt, true))
                     );
                     let res = after.resolve_in_doubt_cancelled(j1);
                     prop_assert!(res.is_ok());
                     prop_assert_eq!(
-                        after.view().job(j1).map(|r| r.phase),
+                        after.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::Cancelled)
                     );
                     prop_assert_eq!(after.view().admission_count(), 0);
@@ -2883,7 +2883,7 @@ pub(in crate::coordinator) mod coordinator {
                 for _ in 0..transient_failures {
                     prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
                     prop_assert_eq!(
-                        coord.view().job(j1).map(|r| r.phase),
+                        coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::Running)
                     );
                 }
@@ -3319,7 +3319,7 @@ pub(in crate::coordinator) mod coordinator {
                         Ok(TickKind::Progressed)
                     );
                     prop_assert_eq!(
-                        coord.view().job(j1).map(|r| r.phase),
+                        coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::CancelObserved)
                     );
                     prop_assert_eq!(
@@ -3327,7 +3327,7 @@ pub(in crate::coordinator) mod coordinator {
                         Ok(TickKind::Progressed)
                     );
                     prop_assert_eq!(
-                        coord.view().job(j1).map(|r| r.phase),
+                        coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
                         Some(JobPhase::Cancelled)
                     );
                     prop_assert_eq!(coord.view().admission_count(), 0);
@@ -3386,7 +3386,7 @@ pub(in crate::coordinator) mod coordinator {
                     *coord.worker_mut() = w3;
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                    prop_assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Succeeded));
+                    prop_assert_eq!(coord.view().job(j1).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Succeeded));
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Completed));
                 }
             }

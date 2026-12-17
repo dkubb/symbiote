@@ -1,14 +1,15 @@
 //! Verus-verified lifecycle transition laws and revision ordering proofs for `symbiote-kernel`.
 
 use symbiote_context::MAX_CONTEXT_ITEMS;
-use symbiote_event_log::EventCapacity;
+use symbiote_event_log::{EventCapacity, EventId};
 use symbiote_petri::GuardTag;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, SpecNeg, int, nat, old};
 
 use crate::domain::{
-    ExpansionState, FailureKind, JobPhase, LateNotificationCount, RetryEvidenceCount, RevisionId,
-    ScopeOutputState, SessionLateNotificationCount, SpliceAdmissibility,
+    EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase, LateNotificationCount,
+    RetryEvidenceCount, RevisionId, ScopeOutputState, SessionLateNotificationCount,
+    SpliceAdmissibility,
 };
 
 const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
@@ -26,29 +27,50 @@ verin::verus! {
         Submit,
         /// Mark a `Submitted` `Job` as `Running`.
         MarkRunning,
-        /// Mark a `Submitted` or `Running` `Job` as `InDoubt`.
-        MarkInDoubt,
+        /// Mark a `Submitted` or `Running` `Job` as `InDoubt` with its `Fact::JobInDoubt` `EventId`.
+        MarkInDoubt(EventId),
         /// Reconcile an `InDoubt` `Job` back to `Running`.
         ReconcileRunning,
+        /// Record a cooperative cancellation signal on a `Submitted` or `Running` `Job`.
+        RequestCancel(EventId),
         /// Acknowledge an active cancellation signal on a `Running` `Job`.
-        AcknowledgeCancel,
+        AcknowledgeCancel {
+            /// Correlated `Fact::CancelRequested` `EventId` echoed by the worker.
+            cancel_event: EventId,
+            /// Accepted `Fact::CancelAcknowledged` `EventId`.
+            ack_event: EventId,
+            /// Optional bounding wall-clock deadline carried onto `CancelObserved`.
+            bounding_deadline: Option<EpochMillis>,
+        },
         /// Complete a `Running` `Job` with an output `Token`.
         Succeed,
         /// Terminate an open `Job` without emitting data tokens.
         Fail(FailureKind),
-        /// Supersede an `InDoubt` `Job` after accepted retry safety evidence.
+        /// Supersede an uncancelled `InDoubt` `Job` after accepted retry safety evidence.
         Retry,
     }
 
     /// Verified output of one `Job` lifecycle transition.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct TransitionOutcome {
-        /// Next [`JobPhase`] after the transition fires.
-        pub next_phase: JobPhase,
+        /// Next [`JobLifecycle`] after the transition fires.
+        pub next_lifecycle: JobLifecycle,
         /// `true` only when the transition authorizes emitting data tokens.
         pub emits_data_tokens: bool,
         /// Exact signed change to the active admission count (`-1`, `0`, or `+1`).
         pub admission_delta: i8,
+    }
+
+    impl TransitionOutcome {
+        /// Return the projected coarse [`JobPhase`] of [`Self::next_lifecycle`].
+        #[inline]
+        #[must_use]
+        pub const fn next_phase(self) -> (out: JobPhase)
+            ensures
+                out == self.next_lifecycle.spec_phase(),
+        {
+            self.next_lifecycle.phase()
+        }
     }
 
     /// Closed structural role of a `ScopeInstance` for scope validation checks.
@@ -95,86 +117,131 @@ verin::verus! {
         }
     }
 
+    /// Spec equality predicate on two [`EventId`] values by producer and local sequence.
+    pub open spec fn spec_event_ids_match(a: EventId, b: EventId) -> bool {
+        a.spec_producer() == b.spec_producer() && a.spec_seq() == b.spec_seq()
+    }
+
+    /// Exec equality check on two [`EventId`] values verified against [`spec_event_ids_match`].
+    #[inline]
+    #[must_use]
+    pub const fn event_ids_match(a: EventId, b: EventId) -> (out: bool)
+        ensures
+            out == spec_event_ids_match(a, b),
+    {
+        *a.producer() == *b.producer() && *a.seq() == *b.seq()
+    }
+
     /// Canonical specification of valid lowered `Job` lifecycle transitions.
     pub open spec fn spec_valid_transition(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         has_retry_evidence: bool,
         action: LifecycleAction,
     ) -> Option<TransitionOutcome> {
-        match (phase, action) {
-            (JobPhase::Created, LifecycleAction::Submit) => Some(TransitionOutcome {
-                next_phase: JobPhase::Submitted,
+        match (lifecycle, action) {
+            (JobLifecycle::Created, LifecycleAction::Submit) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Submitted { cancel_request: None },
                 emits_data_tokens: false,
                 admission_delta: 1i8,
             }),
-            (JobPhase::Submitted, LifecycleAction::MarkRunning)
-            | (JobPhase::InDoubt, LifecycleAction::ReconcileRunning) => Some(TransitionOutcome {
-                next_phase: JobPhase::Running,
+            (JobLifecycle::Submitted { cancel_request }, LifecycleAction::MarkRunning)
+            | (JobLifecycle::InDoubt { cancel_request, .. }, LifecycleAction::ReconcileRunning) => {
+                Some(TransitionOutcome {
+                    next_lifecycle: JobLifecycle::Running { cancel_request },
+                    emits_data_tokens: false,
+                    admission_delta: 0i8,
+                })
+            }
+            (
+                JobLifecycle::Submitted { cancel_request }
+                | JobLifecycle::Running { cancel_request },
+                LifecycleAction::MarkInDoubt(in_doubt_event),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::InDoubt { in_doubt_event, cancel_request },
                 emits_data_tokens: false,
                 admission_delta: 0i8,
             }),
-            (JobPhase::Submitted | JobPhase::Running, LifecycleAction::MarkInDoubt) => {
+            (
+                JobLifecycle::Submitted { cancel_request: None },
+                LifecycleAction::RequestCancel(cancel_event),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Submitted { cancel_request: Some(cancel_event) },
+                emits_data_tokens: false,
+                admission_delta: 0i8,
+            }),
+            (
+                JobLifecycle::Running { cancel_request: None },
+                LifecycleAction::RequestCancel(cancel_event),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Running { cancel_request: Some(cancel_event) },
+                emits_data_tokens: false,
+                admission_delta: 0i8,
+            }),
+            (
+                JobLifecycle::Running { cancel_request: Some(expected) },
+                LifecycleAction::AcknowledgeCancel { cancel_event, ack_event, bounding_deadline },
+            ) if spec_event_ids_match(cancel_event, expected) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::CancelObserved {
+                    cancel_event: expected,
+                    ack_event,
+                    bounding_deadline,
+                },
+                emits_data_tokens: false,
+                admission_delta: 0i8,
+            }),
+            (JobLifecycle::Running { cancel_request }, LifecycleAction::Succeed) => {
                 Some(TransitionOutcome {
-                    next_phase: JobPhase::InDoubt,
-                    emits_data_tokens: false,
-                    admission_delta: 0i8,
+                    next_lifecycle: JobLifecycle::Succeeded { cancel_request },
+                    emits_data_tokens: true,
+                    admission_delta: -1i8,
                 })
             }
-            (JobPhase::Running, LifecycleAction::AcknowledgeCancel) if cancel_requested => {
-                Some(TransitionOutcome {
-                    next_phase: JobPhase::CancelObserved,
-                    emits_data_tokens: false,
-                    admission_delta: 0i8,
-                })
-            }
-            (JobPhase::Running, LifecycleAction::Succeed) => Some(TransitionOutcome {
-                next_phase: JobPhase::Succeeded,
-                emits_data_tokens: true,
+            (
+                JobLifecycle::CancelObserved { cancel_event, .. },
+                LifecycleAction::Fail(FailureKind::Cancelled),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Cancelled { cancel_request: Some(cancel_event) },
+                emits_data_tokens: false,
                 admission_delta: -1i8,
             }),
-            (JobPhase::CancelObserved, LifecycleAction::Fail(FailureKind::Cancelled)) => {
-                Some(TransitionOutcome {
-                    next_phase: JobPhase::Cancelled,
-                    emits_data_tokens: false,
-                    admission_delta: -1i8,
-                })
-            }
-            (JobPhase::CancelObserved, LifecycleAction::Fail(FailureKind::TimedOut)) => {
-                Some(TransitionOutcome {
-                    next_phase: JobPhase::Failed,
-                    emits_data_tokens: false,
-                    admission_delta: -1i8,
-                })
-            }
-            (JobPhase::Created, LifecycleAction::Fail(reason)) => Some(TransitionOutcome {
-                next_phase: match reason {
-                    FailureKind::Cancelled => JobPhase::Cancelled,
+            (
+                JobLifecycle::CancelObserved { cancel_event, .. },
+                LifecycleAction::Fail(FailureKind::TimedOut),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Failed { cancel_request: Some(cancel_event) },
+                emits_data_tokens: false,
+                admission_delta: -1i8,
+            }),
+            (JobLifecycle::Created, LifecycleAction::Fail(reason)) => Some(TransitionOutcome {
+                next_lifecycle: match reason {
+                    FailureKind::Cancelled => JobLifecycle::Cancelled { cancel_request: None },
                     FailureKind::CapabilityError
                     | FailureKind::ValidationRejected
-                    | FailureKind::TimedOut => JobPhase::Failed,
+                    | FailureKind::TimedOut => JobLifecycle::Failed { cancel_request: None },
                 },
                 emits_data_tokens: false,
                 admission_delta: 0i8,
             }),
             (
-                JobPhase::Submitted | JobPhase::Running | JobPhase::InDoubt,
+                JobLifecycle::Submitted { cancel_request }
+                | JobLifecycle::Running { cancel_request }
+                | JobLifecycle::InDoubt { cancel_request, .. },
                 LifecycleAction::Fail(reason),
             ) => Some(TransitionOutcome {
-                next_phase: match reason {
-                    FailureKind::Cancelled => JobPhase::Cancelled,
+                next_lifecycle: match reason {
+                    FailureKind::Cancelled => JobLifecycle::Cancelled { cancel_request },
                     FailureKind::CapabilityError
                     | FailureKind::ValidationRejected
-                    | FailureKind::TimedOut => JobPhase::Failed,
+                    | FailureKind::TimedOut => JobLifecycle::Failed { cancel_request },
                 },
                 emits_data_tokens: false,
                 admission_delta: -1i8,
             }),
-            (JobPhase::InDoubt, LifecycleAction::Retry)
-                if has_retry_evidence && !cancel_requested =>
+            (JobLifecycle::InDoubt { cancel_request: None, .. }, LifecycleAction::Retry)
+                if has_retry_evidence =>
             {
                 Some(TransitionOutcome {
-                    next_phase: JobPhase::Retried,
+                    next_lifecycle: JobLifecycle::Retried,
                     emits_data_tokens: false,
                     admission_delta: -1i8,
                 })
@@ -186,105 +253,175 @@ verin::verus! {
     /// Check one lowered `Job` lifecycle transition and return its verified outcome.
     #[must_use]
     pub const fn check_phase_transition(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         has_retry_evidence: bool,
         action: LifecycleAction,
     ) -> (out: Option<TransitionOutcome>)
         ensures
-            out == spec_valid_transition(phase, cancel_requested, has_retry_evidence, action),
+            out == spec_valid_transition(lifecycle, has_retry_evidence, action),
             out matches Some(res) ==> (res.emits_data_tokens ==> action == LifecycleAction::Succeed),
-            (phase == JobPhase::CancelObserved && action == LifecycleAction::Succeed) ==> out is None,
-            (phase == JobPhase::CancelObserved && action == LifecycleAction::MarkInDoubt) ==> out is None,
+            (lifecycle.spec_phase() == JobPhase::CancelObserved && action == LifecycleAction::Succeed)
+                ==> out is None,
+            (lifecycle.spec_phase() == JobPhase::CancelObserved
+                && action matches LifecycleAction::MarkInDoubt(_))
+                ==> out is None,
             (action == LifecycleAction::Retry && !has_retry_evidence) ==> out is None,
-            (action == LifecycleAction::Retry && cancel_requested) ==> out is None,
+            (action == LifecycleAction::Retry && lifecycle.spec_is_cancel_requested()) ==> out is None,
             out matches Some(res) ==> (
-                res.next_phase == JobPhase::Running
-                    ==> (phase == JobPhase::Submitted || phase == JobPhase::InDoubt)
+                res.next_lifecycle.spec_phase() == JobPhase::Running
+                    ==> (lifecycle.spec_phase() == JobPhase::Submitted
+                        || lifecycle.spec_phase() == JobPhase::InDoubt
+                        || (lifecycle.spec_phase() == JobPhase::Running
+                            && action matches LifecycleAction::RequestCancel(_)))
             ),
             out matches Some(res) ==> (
-                spec_admitted_weight(res.next_phase) - spec_admitted_weight(phase)
+                spec_admitted_weight(res.next_lifecycle.spec_phase())
+                    - spec_admitted_weight(lifecycle.spec_phase())
                     == res.admission_delta as int
             ),
     {
-        match (phase, action) {
-            (JobPhase::Created, LifecycleAction::Submit) => Some(TransitionOutcome {
-                next_phase: JobPhase::Submitted,
+        match (lifecycle, action) {
+            (JobLifecycle::Created, LifecycleAction::Submit) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Submitted { cancel_request: None },
                 emits_data_tokens: false,
                 admission_delta: 1i8,
             }),
-            (JobPhase::Submitted, LifecycleAction::MarkRunning)
-            | (JobPhase::InDoubt, LifecycleAction::ReconcileRunning) => Some(TransitionOutcome {
-                next_phase: JobPhase::Running,
+            (JobLifecycle::Submitted { cancel_request }, LifecycleAction::MarkRunning)
+            | (JobLifecycle::InDoubt { cancel_request, .. }, LifecycleAction::ReconcileRunning) => {
+                Some(TransitionOutcome {
+                    next_lifecycle: JobLifecycle::Running { cancel_request },
+                    emits_data_tokens: false,
+                    admission_delta: 0i8,
+                })
+            }
+            (
+                JobLifecycle::Submitted { cancel_request }
+                | JobLifecycle::Running { cancel_request },
+                LifecycleAction::MarkInDoubt(in_doubt_event),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::InDoubt { in_doubt_event, cancel_request },
                 emits_data_tokens: false,
                 admission_delta: 0i8,
             }),
-            (JobPhase::Submitted | JobPhase::Running, LifecycleAction::MarkInDoubt) => {
+            (
+                JobLifecycle::Submitted { cancel_request: None },
+                LifecycleAction::RequestCancel(cancel_event),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Submitted { cancel_request: Some(cancel_event) },
+                emits_data_tokens: false,
+                admission_delta: 0i8,
+            }),
+            (
+                JobLifecycle::Running { cancel_request: None },
+                LifecycleAction::RequestCancel(cancel_event),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Running { cancel_request: Some(cancel_event) },
+                emits_data_tokens: false,
+                admission_delta: 0i8,
+            }),
+            (
+                JobLifecycle::Running { cancel_request: Some(expected) },
+                LifecycleAction::AcknowledgeCancel { cancel_event, ack_event, bounding_deadline },
+            ) if event_ids_match(cancel_event, expected) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::CancelObserved {
+                    cancel_event: expected,
+                    ack_event,
+                    bounding_deadline,
+                },
+                emits_data_tokens: false,
+                admission_delta: 0i8,
+            }),
+            (JobLifecycle::Running { cancel_request }, LifecycleAction::Succeed) => {
                 Some(TransitionOutcome {
-                    next_phase: JobPhase::InDoubt,
-                    emits_data_tokens: false,
-                    admission_delta: 0i8,
+                    next_lifecycle: JobLifecycle::Succeeded { cancel_request },
+                    emits_data_tokens: true,
+                    admission_delta: -1i8,
                 })
             }
-            (JobPhase::Running, LifecycleAction::AcknowledgeCancel) if cancel_requested => {
-                Some(TransitionOutcome {
-                    next_phase: JobPhase::CancelObserved,
-                    emits_data_tokens: false,
-                    admission_delta: 0i8,
-                })
-            }
-            (JobPhase::Running, LifecycleAction::Succeed) => Some(TransitionOutcome {
-                next_phase: JobPhase::Succeeded,
-                emits_data_tokens: true,
+            (
+                JobLifecycle::CancelObserved { cancel_event, .. },
+                LifecycleAction::Fail(FailureKind::Cancelled),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Cancelled { cancel_request: Some(cancel_event) },
+                emits_data_tokens: false,
                 admission_delta: -1i8,
             }),
-            (JobPhase::CancelObserved, LifecycleAction::Fail(FailureKind::Cancelled)) => {
-                Some(TransitionOutcome {
-                    next_phase: JobPhase::Cancelled,
-                    emits_data_tokens: false,
-                    admission_delta: -1i8,
-                })
-            }
-            (JobPhase::CancelObserved, LifecycleAction::Fail(FailureKind::TimedOut)) => {
-                Some(TransitionOutcome {
-                    next_phase: JobPhase::Failed,
-                    emits_data_tokens: false,
-                    admission_delta: -1i8,
-                })
-            }
-            (JobPhase::Created, LifecycleAction::Fail(reason)) => Some(TransitionOutcome {
-                next_phase: match reason {
-                    FailureKind::Cancelled => JobPhase::Cancelled,
+            (
+                JobLifecycle::CancelObserved { cancel_event, .. },
+                LifecycleAction::Fail(FailureKind::TimedOut),
+            ) => Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Failed { cancel_request: Some(cancel_event) },
+                emits_data_tokens: false,
+                admission_delta: -1i8,
+            }),
+            (JobLifecycle::Created, LifecycleAction::Fail(reason)) => Some(TransitionOutcome {
+                next_lifecycle: match reason {
+                    FailureKind::Cancelled => JobLifecycle::Cancelled { cancel_request: None },
                     FailureKind::CapabilityError
                     | FailureKind::ValidationRejected
-                    | FailureKind::TimedOut => JobPhase::Failed,
+                    | FailureKind::TimedOut => JobLifecycle::Failed { cancel_request: None },
                 },
                 emits_data_tokens: false,
                 admission_delta: 0i8,
             }),
             (
-                JobPhase::Submitted | JobPhase::Running | JobPhase::InDoubt,
+                JobLifecycle::Submitted { cancel_request }
+                | JobLifecycle::Running { cancel_request }
+                | JobLifecycle::InDoubt { cancel_request, .. },
                 LifecycleAction::Fail(reason),
             ) => Some(TransitionOutcome {
-                next_phase: match reason {
-                    FailureKind::Cancelled => JobPhase::Cancelled,
+                next_lifecycle: match reason {
+                    FailureKind::Cancelled => JobLifecycle::Cancelled { cancel_request },
                     FailureKind::CapabilityError
                     | FailureKind::ValidationRejected
-                    | FailureKind::TimedOut => JobPhase::Failed,
+                    | FailureKind::TimedOut => JobLifecycle::Failed { cancel_request },
                 },
                 emits_data_tokens: false,
                 admission_delta: -1i8,
             }),
-            (JobPhase::InDoubt, LifecycleAction::Retry)
-                if has_retry_evidence && !cancel_requested =>
+            (JobLifecycle::InDoubt { cancel_request: None, .. }, LifecycleAction::Retry)
+                if has_retry_evidence =>
             {
                 Some(TransitionOutcome {
-                    next_phase: JobPhase::Retried,
+                    next_lifecycle: JobLifecycle::Retried,
                     emits_data_tokens: false,
                     admission_delta: -1i8,
                 })
             }
             _ => None,
+        }
+    }
+
+    /// Spec predicate: `true` iff `lifecycle` is `CancelObserved` with a bounding
+    /// deadline that has been reached or passed by `now`.
+    pub open spec fn spec_cancel_observed_deadline_expired(
+        lifecycle: JobLifecycle,
+        now: EpochMillis,
+    ) -> bool {
+        match lifecycle {
+            JobLifecycle::CancelObserved { bounding_deadline: Some(deadline), .. } => {
+                now.spec_millis() >= deadline.spec_millis()
+            }
+            _ => false,
+        }
+    }
+
+    /// Return `true` iff `lifecycle` is `CancelObserved` with a bounding deadline
+    /// reached or passed by `now`.
+    #[inline]
+    #[must_use]
+    pub const fn check_cancel_observed_deadline_expired(
+        lifecycle: JobLifecycle,
+        now: EpochMillis,
+    ) -> (out: bool)
+        ensures
+            out == spec_cancel_observed_deadline_expired(lifecycle, now),
+    {
+        match lifecycle {
+            JobLifecycle::CancelObserved { bounding_deadline: Some(deadline), .. } => {
+                now.has_reached(deadline)
+            }
+            _ => false,
         }
     }
 
@@ -303,70 +440,120 @@ verin::verus! {
 
     /// Prove that only `LifecycleAction::Succeed` authorizes emitting data tokens.
     pub proof fn only_succeed_emits_data_tokens(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         has_retry_evidence: bool,
         action: LifecycleAction,
     )
         ensures
-            spec_valid_transition(phase, cancel_requested, has_retry_evidence, action)
+            spec_valid_transition(lifecycle, has_retry_evidence, action)
                 matches Some(res) ==> (
                     res.emits_data_tokens
                         ==> (action == LifecycleAction::Succeed
-                            && res.next_phase == JobPhase::Succeeded)
+                            && res.next_lifecycle.spec_phase() == JobPhase::Succeeded)
                 ),
     {
     }
 
-    /// Prove that `JobPhase::CancelObserved` forbids `LifecycleAction::Succeed`.
+    /// Prove that `JobLifecycle::CancelObserved` forbids `LifecycleAction::Succeed`.
     pub proof fn observed_cancel_forbids_success(
-        cancel_requested: bool,
+        cancel_event: EventId,
+        ack_event: EventId,
+        bounding_deadline: Option<EpochMillis>,
         has_retry_evidence: bool,
     )
         ensures
             spec_valid_transition(
-                JobPhase::CancelObserved,
-                cancel_requested,
+                JobLifecycle::CancelObserved { cancel_event, ack_event, bounding_deadline },
                 has_retry_evidence,
                 LifecycleAction::Succeed,
             ) is None,
     {
     }
 
-    /// Prove that `JobPhase::CancelObserved` forbids `LifecycleAction::MarkInDoubt`
+    /// Prove that `JobLifecycle::CancelObserved` forbids `LifecycleAction::MarkInDoubt`
     /// so observed cancellation cannot re-enter `Running` through `InDoubt`.
     pub proof fn observed_cancel_forbids_in_doubt(
-        cancel_requested: bool,
+        cancel_event: EventId,
+        ack_event: EventId,
+        bounding_deadline: Option<EpochMillis>,
+        in_doubt_event: EventId,
         has_retry_evidence: bool,
     )
         ensures
             spec_valid_transition(
-                JobPhase::CancelObserved,
-                cancel_requested,
+                JobLifecycle::CancelObserved { cancel_event, ack_event, bounding_deadline },
                 has_retry_evidence,
-                LifecycleAction::MarkInDoubt,
+                LifecycleAction::MarkInDoubt(in_doubt_event),
             ) is None,
     {
     }
 
     /// Prove that `LifecycleAction::Retry` requires accepted retry safety evidence.
-    pub proof fn retry_requires_accepted_evidence(
-        phase: JobPhase,
-        cancel_requested: bool,
-    )
+    pub proof fn retry_requires_accepted_evidence(lifecycle: JobLifecycle)
         ensures
-            spec_valid_transition(phase, cancel_requested, false, LifecycleAction::Retry) is None,
+            spec_valid_transition(lifecycle, false, LifecycleAction::Retry) is None,
     {
     }
 
     /// Prove that an active `CancelRequested` signal forbids `LifecycleAction::Retry`
     /// so no replacement `Job` can descend from a cancelled `Job` lineage.
     pub proof fn cancel_requested_forbids_retry(
-        phase: JobPhase,
+        lifecycle: JobLifecycle,
+        has_retry_evidence: bool,
+    )
+        requires
+            lifecycle.spec_is_cancel_requested(),
+        ensures
+            spec_valid_transition(lifecycle, has_retry_evidence, LifecycleAction::Retry) is None,
+    {
+    }
+
+    /// Prove that `LifecycleAction::AcknowledgeCancel` requires a matching held
+    /// `Fact::CancelRequested` `EventId` on a `Running` `Job`.
+    pub proof fn cancel_ack_requires_matching_request(
+        lifecycle: JobLifecycle,
+        cancel_event: EventId,
+        ack_event: EventId,
+        bounding_deadline: Option<EpochMillis>,
         has_retry_evidence: bool,
     )
         ensures
-            spec_valid_transition(phase, true, has_retry_evidence, LifecycleAction::Retry) is None,
+            spec_valid_transition(
+                lifecycle,
+                has_retry_evidence,
+                LifecycleAction::AcknowledgeCancel { cancel_event, ack_event, bounding_deadline },
+            ) matches Some(res) ==> (
+                lifecycle matches JobLifecycle::Running { cancel_request: Some(expected) }
+                    && spec_event_ids_match(cancel_event, expected)
+                    && res.next_lifecycle == JobLifecycle::CancelObserved {
+                        cancel_event: expected,
+                        ack_event,
+                        bounding_deadline,
+                    }
+            ),
+    {
+    }
+
+    /// Prove that any `CancelObserved` `Job` whose bounding deadline has been reached
+    /// terminates cleanly via `LifecycleAction::Fail(FailureKind::TimedOut)` and frees
+    /// its admission unit without emitting data tokens.
+    pub proof fn expired_cancel_observed_terminates_as_timed_out(
+        lifecycle: JobLifecycle,
+        now: EpochMillis,
+        has_retry_evidence: bool,
+    )
+        requires
+            spec_cancel_observed_deadline_expired(lifecycle, now),
+        ensures
+            spec_valid_transition(
+                lifecycle,
+                has_retry_evidence,
+                LifecycleAction::Fail(FailureKind::TimedOut),
+            ) matches Some(res)
+                && res.next_lifecycle.spec_phase() == JobPhase::Failed
+                && !res.next_lifecycle.spec_is_open()
+                && !res.emits_data_tokens
+                && res.admission_delta == -1i8,
     {
     }
 
@@ -486,105 +673,103 @@ verin::verus! {
 
     /// Canonical specification of bounded per-job retry-safety evidence admission.
     pub open spec fn spec_valid_retry_evidence(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         recorded_count: RetryEvidenceCount,
     ) -> bool {
-        matches!(phase, JobPhase::InDoubt) && !cancel_requested && recorded_count.spec_can_record()
+        lifecycle.spec_can_retry() && recorded_count.spec_can_record()
     }
 
-    /// Check whether a `Job` in `phase` with `cancel_requested` and `recorded_count`
-    /// evidence records may record one more durable `RetryEvidenceRecorded` fact,
-    /// returning the incremented count when valid.
+    /// Check whether a `Job` in `lifecycle` with `recorded_count` evidence records may
+    /// record one more durable `RetryEvidenceRecorded` fact, returning the incremented
+    /// count when valid.
     #[inline]
     #[must_use]
     pub fn check_retry_evidence_allowed(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         recorded_count: RetryEvidenceCount,
     ) -> (out: Option<RetryEvidenceCount>)
         ensures
-            spec_valid_retry_evidence(phase, cancel_requested, recorded_count) <==> out is Some,
+            spec_valid_retry_evidence(lifecycle, recorded_count) <==> out is Some,
             out matches Some(next) ==> (
-                matches!(phase, JobPhase::InDoubt)
-                    && !cancel_requested
+                lifecycle.spec_can_retry()
                     && next@ == recorded_count@ + 1
                     && next@ <= 16
             ),
-            !matches!(phase, JobPhase::InDoubt) ==> out is None,
-            cancel_requested ==> out is None,
+            !lifecycle.spec_can_retry() ==> out is None,
             !recorded_count.spec_can_record() ==> out is None,
     {
-        if matches!(phase, JobPhase::InDoubt) && !cancel_requested {
+        if lifecycle.can_retry() {
             recorded_count.increment()
         } else {
             None
         }
     }
 
-    /// Prove that non-`InDoubt` phases forbid recording retry-safety evidence.
+    /// Prove that non-`InDoubt` lifecycle states forbid recording retry-safety evidence.
     pub proof fn retry_evidence_requires_in_doubt(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         recorded_count: RetryEvidenceCount,
     )
         requires
-            !matches!(phase, JobPhase::InDoubt),
+            lifecycle.spec_phase() != JobPhase::InDoubt,
         ensures
-            !spec_valid_retry_evidence(phase, cancel_requested, recorded_count),
+            !spec_valid_retry_evidence(lifecycle, recorded_count),
     {
     }
 
     /// Prove that an active `CancelRequested` signal forbids recording retry-safety evidence.
     pub proof fn retry_evidence_forbids_cancel_requested(
-        phase: JobPhase,
+        lifecycle: JobLifecycle,
         recorded_count: RetryEvidenceCount,
     )
+        requires
+            lifecycle.spec_is_cancel_requested(),
         ensures
-            !spec_valid_retry_evidence(phase, true, recorded_count),
+            !spec_valid_retry_evidence(lifecycle, recorded_count),
     {
     }
 
     /// Prove that reaching `RetryEvidenceCount::MAX` (`16`) forbids additional evidence records.
     pub proof fn retry_evidence_respects_per_job_bound(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         recorded_count: RetryEvidenceCount,
     )
         requires
             !recorded_count.spec_can_record(),
         ensures
-            !spec_valid_retry_evidence(phase, cancel_requested, recorded_count),
+            !spec_valid_retry_evidence(lifecycle, recorded_count),
     {
     }
 
-    /// Prove that reaching `JobPhase::Running` requires `Submitted` or `InDoubt`.
+    /// Prove that reaching `JobPhase::Running` from another phase requires `Submitted` or `InDoubt`.
     pub proof fn running_requires_submitted_or_in_doubt(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         has_retry_evidence: bool,
         action: LifecycleAction,
     )
         ensures
-            spec_valid_transition(phase, cancel_requested, has_retry_evidence, action)
+            spec_valid_transition(lifecycle, has_retry_evidence, action)
                 matches Some(res) ==> (
-                    res.next_phase == JobPhase::Running
-                        ==> (phase == JobPhase::Submitted || phase == JobPhase::InDoubt)
+                    res.next_lifecycle.spec_phase() == JobPhase::Running
+                        ==> (lifecycle.spec_phase() == JobPhase::Submitted
+                            || lifecycle.spec_phase() == JobPhase::InDoubt
+                            || (lifecycle.spec_phase() == JobPhase::Running
+                                && action matches LifecycleAction::RequestCancel(_)))
                 ),
     {
     }
 
     /// Prove that every valid transition preserves exact admission count delta.
     pub proof fn admission_delta_exact(
-        phase: JobPhase,
-        cancel_requested: bool,
+        lifecycle: JobLifecycle,
         has_retry_evidence: bool,
         action: LifecycleAction,
     )
         ensures
-            spec_valid_transition(phase, cancel_requested, has_retry_evidence, action)
+            spec_valid_transition(lifecycle, has_retry_evidence, action)
                 matches Some(res)
-                ==> spec_admitted_weight(res.next_phase) - spec_admitted_weight(phase)
+                ==> spec_admitted_weight(res.next_lifecycle.spec_phase())
+                    - spec_admitted_weight(lifecycle.spec_phase())
                     == res.admission_delta as int,
     {
     }

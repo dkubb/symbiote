@@ -214,13 +214,13 @@ fn sim_04_cancel_races_enforce_observed_no_success_and_success_winning_races() {
         // CancelAcknowledged -> stale Succeeded refused -> Failed(Cancelled) -> JobCancelled.
         assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(
-            ack_coord.view().job(JobId::const_new::<1>()).map(|j| j.phase),
+            ack_coord.view().job(JobId::const_new::<1>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::CancelObserved)
         );
         assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
         assert_eq!(ack_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(
-            ack_coord.view().job(JobId::const_new::<1>()).map(|j| j.phase),
+            ack_coord.view().job(JobId::const_new::<1>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Cancelled)
         );
         assert!(!ack_coord.view().is_root_exited());

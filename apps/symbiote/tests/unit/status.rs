@@ -140,9 +140,18 @@ pub(super) fn build_two_in_doubt_one_created_session(state_dir: &StateDirPath) -
     drop(coord.tick().ok()?);
     drop(coord.mark_in_doubt(JobId::const_new::<2>()).ok()?);
     drop(coord.mark_in_doubt(JobId::const_new::<3>()).ok()?);
-    assert_eq!(coord.view().job(JobId::const_new::<2>()).map(|r| r.phase), Some(JobPhase::InDoubt));
-    assert_eq!(coord.view().job(JobId::const_new::<3>()).map(|r| r.phase), Some(JobPhase::InDoubt));
-    assert_eq!(coord.view().job(JobId::const_new::<4>()).map(|r| r.phase), Some(JobPhase::Created));
+    assert_eq!(
+        coord.view().job(JobId::const_new::<2>()).map(symbiote_kernel::JobRecord::phase),
+        Some(JobPhase::InDoubt)
+    );
+    assert_eq!(
+        coord.view().job(JobId::const_new::<3>()).map(symbiote_kernel::JobRecord::phase),
+        Some(JobPhase::InDoubt)
+    );
+    assert_eq!(
+        coord.view().job(JobId::const_new::<4>()).map(symbiote_kernel::JobRecord::phase),
+        Some(JobPhase::Created)
+    );
     drop(coord);
     Some(())
 }
@@ -687,7 +696,10 @@ mod inspect_session_status {
             drop(coord.request_cancel(j1).ok()?);
             coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
             drop(coord.tick().ok()?);
-            assert_eq!(coord.view().job(j1).map(|r| r.phase), Some(JobPhase::CancelObserved));
+            assert_eq!(
+                coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::CancelObserved)
+            );
 
             // Crash/drop immediately after CancelAcknowledged (writer lock released):
             // status must report Active (auto-resumable), NOT InDoubt.
@@ -710,7 +722,10 @@ mod inspect_session_status {
             )
             .ok()?;
             drop(resumed.tick().ok()?);
-            assert_eq!(resumed.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+            assert_eq!(
+                resumed.view().job(j1).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Cancelled)
+            );
             drop(resumed);
 
             let after_resume = inspect_session_status(&state_dir).ok()?;

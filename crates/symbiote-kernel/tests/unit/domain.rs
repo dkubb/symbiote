@@ -1503,3 +1503,156 @@ mod retry_safety_kind {
         }
     }
 }
+
+mod job_lifecycle {
+    use symbiote_event_log::EventId;
+
+    use crate::domain::{EpochMillis, JobLifecycle, JobPhase};
+
+    fn sample_lifecycles() -> Option<[JobLifecycle; 15]> {
+        let e1 = EventId::try_new(1, 1).ok()?;
+        let e2 = EventId::try_new(1, 2).ok()?;
+        let e3 = EventId::try_new(2, 3).ok()?;
+        let dl = EpochMillis::from_millis(9_000);
+        Some([
+            JobLifecycle::Created,
+            JobLifecycle::Submitted { cancel_request: None },
+            JobLifecycle::Submitted { cancel_request: Some(e2) },
+            JobLifecycle::Running { cancel_request: None },
+            JobLifecycle::Running { cancel_request: Some(e2) },
+            JobLifecycle::InDoubt { in_doubt_event: e1, cancel_request: None },
+            JobLifecycle::InDoubt { in_doubt_event: e1, cancel_request: Some(e2) },
+            JobLifecycle::CancelObserved {
+                cancel_event: e2,
+                ack_event: e3,
+                bounding_deadline: None,
+            },
+            JobLifecycle::CancelObserved {
+                cancel_event: e2,
+                ack_event: e3,
+                bounding_deadline: Some(dl),
+            },
+            JobLifecycle::Succeeded { cancel_request: None },
+            JobLifecycle::Succeeded { cancel_request: Some(e2) },
+            JobLifecycle::Failed { cancel_request: None },
+            JobLifecycle::Failed { cancel_request: Some(e2) },
+            JobLifecycle::Cancelled { cancel_request: Some(e2) },
+            JobLifecycle::Retried,
+        ])
+    }
+
+    mod phase {
+        use super::*;
+
+        #[test]
+        fn projects_every_variant_to_matching_wire_phase() {
+            let expected = [
+                JobPhase::Created,
+                JobPhase::Submitted,
+                JobPhase::Submitted,
+                JobPhase::Running,
+                JobPhase::Running,
+                JobPhase::InDoubt,
+                JobPhase::InDoubt,
+                JobPhase::CancelObserved,
+                JobPhase::CancelObserved,
+                JobPhase::Succeeded,
+                JobPhase::Succeeded,
+                JobPhase::Failed,
+                JobPhase::Failed,
+                JobPhase::Cancelled,
+                JobPhase::Retried,
+            ];
+            let checked = sample_lifecycles().map(|samples| {
+                for (lifecycle, phase) in samples.into_iter().zip(expected) {
+                    assert_eq!(lifecycle.phase(), phase);
+                    assert_eq!(lifecycle.is_admitted(), phase.is_admitted());
+                    assert_eq!(lifecycle.is_open(), phase.is_open());
+                    assert_eq!(lifecycle.is_terminal(), phase.is_terminal());
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod cancel_requested_event {
+        use super::*;
+
+        #[test]
+        fn extracts_held_cancel_event_and_witnesses_for_every_variant() {
+            let checked = (|| -> Option<()> {
+                let e1 = EventId::try_new(1, 1).ok()?;
+                let e2 = EventId::try_new(1, 2).ok()?;
+                let e3 = EventId::try_new(2, 3).ok()?;
+                let dl = EpochMillis::from_millis(9_000);
+
+                assert_eq!(JobLifecycle::Created.cancel_requested_event(), None);
+                assert!(!JobLifecycle::Created.is_cancel_requested());
+                assert_eq!(JobLifecycle::Created.in_doubt_event(), None);
+                assert_eq!(JobLifecycle::Created.cancel_acknowledged_event(), None);
+                assert_eq!(JobLifecycle::Created.cancel_observed_deadline(), None);
+                assert!(!JobLifecycle::Created.can_retry());
+
+                let in_doubt_plain =
+                    JobLifecycle::InDoubt { in_doubt_event: e1, cancel_request: None };
+                assert_eq!(in_doubt_plain.in_doubt_event(), Some(e1));
+                assert_eq!(in_doubt_plain.cancel_requested_event(), None);
+                assert!(in_doubt_plain.can_retry());
+
+                let in_doubt_cancel =
+                    JobLifecycle::InDoubt { in_doubt_event: e1, cancel_request: Some(e2) };
+                assert_eq!(in_doubt_cancel.in_doubt_event(), Some(e1));
+                assert_eq!(in_doubt_cancel.cancel_requested_event(), Some(e2));
+                assert!(in_doubt_cancel.is_cancel_requested());
+                assert!(!in_doubt_cancel.can_retry());
+
+                let observed = JobLifecycle::CancelObserved {
+                    cancel_event: e2,
+                    ack_event: e3,
+                    bounding_deadline: Some(dl),
+                };
+                assert_eq!(observed.cancel_requested_event(), Some(e2));
+                assert_eq!(observed.cancel_acknowledged_event(), Some(e3));
+                assert_eq!(observed.cancel_observed_deadline(), Some(dl));
+                assert_eq!(observed.in_doubt_event(), None);
+                assert!(!observed.can_retry());
+
+                assert_eq!(JobLifecycle::Retried.cancel_requested_event(), None);
+                assert!(!JobLifecycle::Retried.is_cancel_requested());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    mod serialize {
+        use super::*;
+
+        #[test]
+        fn round_trips_all_variants_and_rejects_invalid_and_wrong_types() {
+            let checked = sample_lifecycles().map(|samples| {
+                for lifecycle in samples {
+                    let json = serde_json::to_string(&lifecycle);
+                    assert!(json.is_ok());
+                    if let Ok(encoded) = json {
+                        assert_eq!(
+                            serde_json::from_str::<JobLifecycle>(&encoded).ok(),
+                            Some(lifecycle)
+                        );
+                    }
+                }
+            });
+            assert_eq!(checked, Some(()));
+            assert!(serde_json::from_str::<JobLifecycle>(r#"{"phase":"unknown"}"#).is_err());
+            assert!(serde_json::from_str::<JobLifecycle>(r#"{"phase":"in_doubt"}"#).is_err());
+            assert!(
+                serde_json::from_str::<JobLifecycle>(r#"{"phase":"cancel_observed"}"#).is_err()
+            );
+            assert!(
+                serde_json::from_str::<JobLifecycle>(r#"{"phase":"created","extra":1}"#).is_err()
+            );
+            assert!(serde_json::from_str::<JobLifecycle>("42").is_err());
+        }
+    }
+}

@@ -8,7 +8,7 @@ use symbiote_atlas::{
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::EventId;
-use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, JobPhase, ScopeRollup, SessionId};
+use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, ScopeRollup, SessionId};
 use symbiote_petri::{
     GuardTag, InputPort, MAX_PLACES, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
@@ -644,9 +644,7 @@ type SimCoordinator = Coordinator<
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     for accepted in view.event_log().accepted() {
         if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view
-                .job(*job)
-                .is_some_and(|rec| rec.phase == JobPhase::InDoubt && !rec.cancel_requested)
+            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
         {
             return Some((*job, accepted.id()));
         }

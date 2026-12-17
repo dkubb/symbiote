@@ -352,7 +352,7 @@ mod reconcile_session_jobs {
                 .reports
                 .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j3 });
             drop(coord.tick().ok()?);
-            assert_eq!(coord.view().job(j3)?.phase, symbiote_kernel::JobPhase::Running);
+            assert_eq!(coord.view().job(j3)?.phase(), symbiote_kernel::JobPhase::Running);
             drop(coord);
 
             // Reconciling j2 with evidence B must record fresh explicit_policy(witness_b),
@@ -545,8 +545,8 @@ mod reconcile_session_jobs {
             drop(coord.request_cancel(j2).ok()?);
             drop(coord.mark_in_doubt(j2).ok()?);
             drop(coord.request_cancel(j3).ok()?);
-            assert_eq!(coord.view().job(j2)?.phase, symbiote_kernel::JobPhase::InDoubt);
-            assert_eq!(coord.view().job(j3)?.phase, symbiote_kernel::JobPhase::Running);
+            assert_eq!(coord.view().job(j2)?.phase(), symbiote_kernel::JobPhase::InDoubt);
+            assert_eq!(coord.view().job(j3)?.phase(), symbiote_kernel::JobPhase::Running);
             drop(coord);
 
             let ev = ReconcileEvidence::from_str("verified cancelled worker exited").ok()?;

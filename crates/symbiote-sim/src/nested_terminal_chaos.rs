@@ -20,8 +20,8 @@ use symbiote_atlas::{
 use symbiote_context::ContextStore;
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
-    CapabilityId, ExecutionView, Fact, JobId, JobPhase, ROOT_SCOPE_ID, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
+    CapabilityId, ExecutionView, Fact, JobId, ROOT_SCOPE_ID, ScopeDrainState, ScopeInstanceId,
+    ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
 };
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{Coordinator, DeterministicEnv, ExpansionProposal, TickKind, TickOutcome};
@@ -666,9 +666,7 @@ type NtCoordinator = Coordinator<
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     for accepted in view.event_log().accepted() {
         if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view
-                .job(*job)
-                .is_some_and(|rec| rec.phase == JobPhase::InDoubt && !rec.cancel_requested)
+            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
         {
             return Some((*job, accepted.id()));
         }

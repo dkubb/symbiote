@@ -310,7 +310,7 @@ fn acli_03_malformed_outputs_fail_closed_with_validation_rejected() {
             assert!(!coord.view().is_root_exited());
             assert_eq!(coord.view().pending_expansions().len(), 0);
             assert_eq!(
-                coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                coord.view().job(JobId::const_new::<1>()).map(symbiote_kernel::JobRecord::phase),
                 Some(JobPhase::Failed)
             );
 
@@ -364,7 +364,7 @@ fn acli_04_nonzero_exit_spawn_failure_and_provider_error_map_to_capability_error
             assert_eq!(terminal, TickOutcome::Idle);
             assert_eq!(coord.view().admission_count(), 0);
             assert_eq!(
-                coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+                coord.view().job(JobId::const_new::<1>()).map(symbiote_kernel::JobRecord::phase),
                 Some(JobPhase::Failed)
             );
 
@@ -410,7 +410,7 @@ fn acli_05_pre_execution_cancel_avoids_spawning_subprocess() {
         drop(coord.tick().ok()?);
         drop(coord.tick().ok()?);
         assert_eq!(
-            coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<1>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Submitted)
         );
 
@@ -421,7 +421,7 @@ fn acli_05_pre_execution_cancel_avoids_spawning_subprocess() {
         let terminal = drive_until_quiescent(&mut coord, 16)?;
         assert_eq!(terminal, TickOutcome::Idle);
         assert_eq!(
-            coord.view().job(JobId::const_new::<1>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<1>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Cancelled)
         );
         assert_eq!(coord.worker().runner().recorded(), []);
@@ -753,11 +753,11 @@ fn acli_09_concurrent_cli_worker_executes_parallel_jobs_without_blocking_poll() 
         ));
         assert_eq!(coord.worker().in_flight_count(), 2);
         assert_eq!(
-            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<2>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Running)
         );
         assert_eq!(
-            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<3>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Running)
         );
 
@@ -859,11 +859,11 @@ fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
                 if counts.admitted().as_usize() == 2 && counts.queued().as_usize() == 0
         ));
         assert_eq!(
-            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<2>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Running)
         );
         assert_eq!(
-            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<3>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Running)
         );
 
@@ -874,11 +874,11 @@ fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(terminal, TickOutcome::Idle);
         assert_eq!(
-            coord.view().job(JobId::const_new::<2>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<2>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Cancelled)
         );
         assert_eq!(
-            coord.view().job(JobId::const_new::<3>()).map(|r| r.phase),
+            coord.view().job(JobId::const_new::<3>()).map(symbiote_kernel::JobRecord::phase),
             Some(JobPhase::Succeeded)
         );
         assert_eq!(coord.view().admission_count(), 0);
@@ -1077,7 +1077,10 @@ fn failed_kill_keeps_scheduler_admission_count_occupied_until_termination() {
         ));
         let job_id = JobId::const_new::<1>();
         assert_eq!(coord.view().admission_count(), 1);
-        assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(
+            coord.view().job(job_id).map(symbiote_kernel::JobRecord::phase),
+            Some(JobPhase::Running)
+        );
 
         // First cancel and first retry tick fail kill(): capacity stays occupied and Job stays Running.
         drop(coord.request_cancel(job_id).ok()?);
@@ -1087,14 +1090,20 @@ fn failed_kill_keeps_scheduler_admission_count_occupied_until_termination() {
             TickOutcome::Blocked(counts) if counts.admitted().as_usize() == 1
         ));
         assert_eq!(coord.view().admission_count(), 1);
-        assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(
+            coord.view().job(job_id).map(symbiote_kernel::JobRecord::phase),
+            Some(JobPhase::Running)
+        );
         assert_eq!(coord.worker().in_flight_count(), 1);
 
         // Subsequent Coordinator::tick() calls retry kill() automatically until termination succeeds.
         let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
         assert_eq!(terminal, TickOutcome::Idle);
         assert_eq!(coord.view().admission_count(), 0);
-        assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Cancelled));
+        assert_eq!(
+            coord.view().job(job_id).map(symbiote_kernel::JobRecord::phase),
+            Some(JobPhase::Cancelled)
+        );
         Some(())
     });
     assert_eq!(checked, Some(()));
@@ -1461,7 +1470,10 @@ fn recover_redelivers_outstanding_cancel_to_retained_cli_worker_with_zero_runner
                     Ok(symbiote_runtime::TickKind::Progressed)
                 );
             }
-            assert_eq!(coord.view().job(job_id).map(|r| r.phase), Some(JobPhase::Running));
+            assert_eq!(
+                coord.view().job(job_id).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Running)
+            );
             assert_eq!(coord.worker().pending_count(), 1);
             assert_eq!(coord.worker().runner().recorded().len(), 0);
             Some(coord)
@@ -1497,7 +1509,10 @@ fn recover_redelivers_outstanding_cancel_to_retained_cli_worker_with_zero_runner
                 recovered.tick().map(|o| o.kind()),
                 Ok(symbiote_runtime::TickKind::Progressed)
             );
-            assert_eq!(recovered.view().job(job_id).map(|r| r.phase), Some(JobPhase::Cancelled));
+            assert_eq!(
+                recovered.view().job(job_id).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Cancelled)
+            );
             assert_eq!(recovered.worker().runner().recorded().len(), 0);
         }
         Some(())
@@ -1772,8 +1787,14 @@ fn failed_stop_and_failed_wait_do_not_admit_another_physical_job() {
                     break;
                 }
             }
-            assert_eq!(coord.view().job(first).map(|j| j.phase), Some(JobPhase::Running));
-            assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
+            assert_eq!(
+                coord.view().job(first).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Running)
+            );
+            assert_eq!(
+                coord.view().job(second).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Created)
+            );
             assert_eq!(stub.live.load(Ordering::SeqCst), 1);
 
             assert!(coord.request_cancel(first).is_ok());
@@ -1781,8 +1802,14 @@ fn failed_stop_and_failed_wait_do_not_admit_another_physical_job() {
                 assert!(matches!(coord.tick(), Ok(TickOutcome::Blocked(_))));
             }
             assert_eq!(stub.live.load(Ordering::SeqCst), 1, "capacity is one");
-            assert_eq!(coord.view().job(first).map(|j| j.phase), Some(JobPhase::Running));
-            assert_eq!(coord.view().job(second).map(|j| j.phase), Some(JobPhase::Created));
+            assert_eq!(
+                coord.view().job(first).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Running)
+            );
+            assert_eq!(
+                coord.view().job(second).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::Created)
+            );
             assert_eq!(coord.view().admission_count(), 1);
             assert_eq!(coord.worker().in_flight_count(), 1);
             assert_eq!(stub.stops.load(Ordering::SeqCst), 17);
@@ -1947,7 +1974,7 @@ fn crash_recovery_records_cli_deadline_and_keeps_unowned_expired_job_in_doubt() 
             coord.view().job(first).and_then(|rec| rec.deadline_epoch_ms),
             Some(expected_deadline)
         );
-        assert_eq!(coord.view().job(sibling).map(|rec| rec.phase), Some(JobPhase::Created));
+        assert_eq!(coord.view().job(sibling).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Created));
         let store = coord.store().clone();
         let contexts = coord.contexts().clone();
 
@@ -1971,7 +1998,7 @@ fn crash_recovery_records_cli_deadline_and_keeps_unowned_expired_job_in_doubt() 
         )
         .ok()?;
         let outcome = rec_after.tick().ok()?;
-        assert_eq!(rec_after.view().job(first).map(|rec| rec.phase), Some(JobPhase::InDoubt));
+        assert_eq!(rec_after.view().job(first).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::InDoubt));
         assert_eq!(
             rec_after.view().job(first).and_then(|rec| rec.deadline_epoch_ms),
             Some(expected_deadline)
@@ -1983,7 +2010,7 @@ fn crash_recovery_records_cli_deadline_and_keeps_unowned_expired_job_in_doubt() 
         ));
         assert!(matches!(rec_after.tick(), Ok(TickOutcome::Blocked(_))));
         assert_eq!(rec_after.view().admission_count(), 1);
-        assert_eq!(rec_after.view().job(sibling).map(|rec| rec.phase), Some(JobPhase::Created));
+        assert_eq!(rec_after.view().job(sibling).map(symbiote_kernel::JobRecord::phase), Some(JobPhase::Created));
         Some(())
     });
     assert_eq!(checked, Some(()));

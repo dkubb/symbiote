@@ -10,7 +10,7 @@ use symbiote_event_log::{
 };
 use symbiote_kernel::{
     CapabilityId, Command, CompositeEntryRejectionReason, ExecutionState, Fact, FailureKind,
-    INITIAL_REVISION_ID, JobId, JobPhase, KernelError, KernelToken, ROOT_SCOPE_ID,
+    INITIAL_REVISION_ID, JobId, JobPhase, JobRecord, KernelError, KernelToken, ROOT_SCOPE_ID,
     RetrySafetyEvidence, RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId,
     ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
 };
@@ -1369,13 +1369,13 @@ fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {
         proposed_expansion: None,
     })?;
     assert_eq!(succeeded_j1.payload().causes(), &[cancel_req_j1]);
-    assert_eq!(d.state.view().job(j1).map(|j| j.phase), Some(JobPhase::Succeeded));
+    assert_eq!(d.state.view().job(j1).map(JobRecord::phase), Some(JobPhase::Succeeded));
     assert_eq!(d.state.view().admission_count(), 1);
 
     let ack_ev = d.ok(Command::AcknowledgeCancel { job: j2, cancel_event: None })?;
     assert_eq!(ack_ev.payload().causes(), &[cancel_req_j2]);
     let ack_ev = ack_ev.id();
-    assert_eq!(d.state.view().job(j2).map(|j| j.phase), Some(JobPhase::CancelObserved));
+    assert_eq!(d.state.view().job(j2).map(JobRecord::phase), Some(JobPhase::CancelObserved));
     assert_eq!(d.state.view().admission_count(), 1);
 
     assert_eq!(
@@ -1397,7 +1397,7 @@ fn kernel_06_cooperative_cancel_race_and_observed_no_success() -> TestResult {
 
     let cancelled = d.ok(Command::ReportFailure { job: j2, reason: FailureKind::Cancelled })?;
     assert_eq!(cancelled.payload().causes(), &[ack_ev]);
-    assert_eq!(d.state.view().job(j2).map(|j| j.phase), Some(JobPhase::Cancelled));
+    assert_eq!(d.state.view().job(j2).map(JobRecord::phase), Some(JobPhase::Cancelled));
     assert_eq!(d.state.view().admission_count(), 0);
     assert_eq!(
         d.reject(Command::ReportFailure { job: j2, reason: FailureKind::TimedOut })?,
@@ -1559,8 +1559,8 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
         d.ok(Command::RetryJob { superseded: j2, replacement: j3, evidence_event: evidence_ev })?;
     assert!(retried.payload().causes().contains(&evidence_ev));
     assert!(retried.payload().causes().contains(&in_doubt_j2));
-    assert_eq!(d.state.view().job(j2).map(|j| j.phase), Some(JobPhase::Retried));
-    assert_eq!(d.state.view().job(j3).map(|j| j.phase), Some(JobPhase::Created));
+    assert_eq!(d.state.view().job(j2).map(JobRecord::phase), Some(JobPhase::Retried));
+    assert_eq!(d.state.view().job(j3).map(JobRecord::phase), Some(JobPhase::Created));
     assert_eq!(d.state.view().admission_count(), 0);
 
     let before = d.state.view().scope_marking(ROOT_SCOPE_ID).cloned();
@@ -1572,7 +1572,7 @@ fn kernel_07_in_doubt_reconcile_retry_evidence_and_late_notifications() -> TestR
     d.ok(Command::SubmitJob { job: j3, deadline_epoch_ms: None, producer_descriptor_id: None })?;
     d.ok(Command::RequestCancel { job: j3 })?;
     d.ok(Command::ReportFailure { job: j3, reason: FailureKind::Cancelled })?;
-    assert_eq!(d.state.view().job(j3).map(|j| j.phase), Some(JobPhase::Cancelled));
+    assert_eq!(d.state.view().job(j3).map(JobRecord::phase), Some(JobPhase::Cancelled));
     Ok(())
 }
 
@@ -1596,7 +1596,7 @@ fn kernel_07_running_mark_in_doubt_and_cancel_observed_forbids_in_doubt() -> Tes
     let running_ev = d.ok(Command::MarkRunning { job: j1 })?.id();
     let in_doubt_ev = d.ok(Command::MarkInDoubt { job: j1 })?;
     assert_eq!(in_doubt_ev.payload().causes(), &[running_ev]);
-    assert_eq!(d.state.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+    assert_eq!(d.state.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
     assert_eq!(d.state.view().admission_count(), 1);
 
     let reconciled = d.ok(Command::ReconcileRunning { job: j1 })?;
@@ -1725,7 +1725,7 @@ fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
         })
     );
     d.ok(Command::ReportFailure { job: j0, reason: FailureKind::Cancelled })?;
-    assert_eq!(d.state.view().job(j0).map(|j| j.phase), Some(JobPhase::Cancelled));
+    assert_eq!(d.state.view().job(j0).map(JobRecord::phase), Some(JobPhase::Cancelled));
 
     let mut d2 = Driver::new();
     d2.start(2, wf, ctx1, tag)?;
@@ -1736,7 +1736,7 @@ fn kernel_07_unknown_job_and_phase_rejections() -> TestResult {
         selected_indices: vec![0],
     })?;
     d2.ok(Command::ReportFailure { job: j0, reason: FailureKind::ValidationRejected })?;
-    assert_eq!(d2.state.view().job(j0).map(|j| j.phase), Some(JobPhase::Failed));
+    assert_eq!(d2.state.view().job(j0).map(JobRecord::phase), Some(JobPhase::Failed));
     Ok(())
 }
 
@@ -4805,7 +4805,7 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
     );
     assert_eq!(d.state.view().job(j2), None);
     assert_eq!(
-        d.state.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
+        d.state.view().job(j1).map(|r| (r.phase(), r.is_cancel_requested())),
         Some((JobPhase::InDoubt, true))
     );
 
@@ -4818,7 +4818,7 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
     )?;
     let legacy_replayed = ExecutionState::replay(&legacy)?;
     assert_eq!(
-        legacy_replayed.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
+        legacy_replayed.view().job(j1).map(|r| (r.phase(), r.is_cancel_requested())),
         Some((JobPhase::InDoubt, true))
     );
     assert_cancel_forbids_retry_replay(
@@ -4836,12 +4836,12 @@ fn kernel_18_cancel_requested_forbids_retry_and_preserves_reconcile_cancel() -> 
     // ReconcileRunning preserves cancel_requested so AcknowledgeCancel + Cancelled complete cleanly.
     d.ok(Command::ReconcileRunning { job: j1 })?;
     assert_eq!(
-        d.state.view().job(j1).map(|r| (r.phase, r.cancel_requested)),
+        d.state.view().job(j1).map(|r| (r.phase(), r.is_cancel_requested())),
         Some((JobPhase::Running, true))
     );
     d.ok(Command::AcknowledgeCancel { job: j1, cancel_event: None })?;
     d.ok(Command::ReportFailure { job: j1, reason: FailureKind::Cancelled })?;
-    assert_eq!(d.state.view().job(j1).map(|r| r.phase), Some(JobPhase::Cancelled));
+    assert_eq!(d.state.view().job(j1).map(JobRecord::phase), Some(JobPhase::Cancelled));
     assert_eq!(d.state.view().admission_count(), 0);
     let mut replayed = ExecutionState::replay(d.state.event_log().accepted())?;
     for &rej in d.state.event_log().rejected() {

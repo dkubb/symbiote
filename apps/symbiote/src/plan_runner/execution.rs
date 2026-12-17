@@ -256,7 +256,7 @@ pub(super) fn classify_admitted_jobs(
         let Some(record) = view.job(job_id) else {
             continue;
         };
-        if !record.phase.is_admitted() {
+        if !record.phase().is_admitted() {
             continue;
         }
         let binding = compiled_binding_for_job(
@@ -265,11 +265,11 @@ pub(super) fn classify_admitted_jobs(
             record.transition,
             Some(record.capability),
         );
-        if record.phase == JobPhase::InDoubt {
+        if record.phase() == JobPhase::InDoubt {
             let is_synthetic = binding.is_some_and(|b| {
                 matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
             });
-            if is_synthetic && !record.cancel_requested {
+            if is_synthetic && !record.is_cancel_requested() {
                 if synthetic_in_doubt.is_none() {
                     synthetic_in_doubt = Some((job_id, evidence_by_job.get(&job_id).copied()));
                 }
@@ -282,7 +282,7 @@ pub(super) fn classify_admitted_jobs(
                 });
             }
         } else {
-            if record.cancel_requested {
+            if record.is_cancel_requested() {
                 let _ = in_flight_cancel_requested.insert(job_id);
             }
             in_flight_jobs.push(InDoubtJobSummary {

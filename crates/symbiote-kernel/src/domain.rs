@@ -1741,6 +1741,272 @@ verin::verus! {
         }
     }
 
+    /// Data-carrying closed lifecycle state of a materialized `Job`.
+    ///
+    /// Encodes phase, in-doubt provenance, cooperative cancellation correlation,
+    /// and acknowledged cancellation bounding deadline in one algebraic type so
+    /// illegal combinations (such as retrying a cancel-signalled `InDoubt` `Job`
+    /// or acknowledging cancellation without an active `Fact::CancelRequested`)
+    /// are unrepresentable.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum JobLifecycle {
+        /// Materialized `Job` waiting for submission.
+        Created,
+        /// Submitted `Job` awaiting running confirmation, carrying any active
+        /// `Fact::CancelRequested` `EventId`.
+        Submitted {
+            /// Active `Fact::CancelRequested` `EventId`, if cancellation was signalled.
+            cancel_request: Option<EventId>,
+        },
+        /// Actively executing `Job`, carrying any active `Fact::CancelRequested` `EventId`.
+        Running {
+            /// Active `Fact::CancelRequested` `EventId`, if cancellation was signalled.
+            cancel_request: Option<EventId>,
+        },
+        /// Uncertain `Job` carrying its `Fact::JobInDoubt` `EventId` and any active
+        /// `Fact::CancelRequested` `EventId`.
+        ///
+        /// Retry is defined only when `cancel_request` is `None`.
+        InDoubt {
+            /// Accepted `Fact::JobInDoubt` `EventId` that placed this `Job` in doubt.
+            in_doubt_event: EventId,
+            /// Active `Fact::CancelRequested` `EventId`, if cancellation was signalled.
+            cancel_request: Option<EventId>,
+        },
+        /// Running `Job` that acknowledged a matching `Fact::CancelRequested` `EventId`,
+        /// carrying its `Fact::CancelAcknowledged` `EventId` and optional bounding
+        /// wall-clock deadline.
+        CancelObserved {
+            /// Accepted `Fact::CancelRequested` `EventId` that was acknowledged.
+            cancel_event: EventId,
+            /// Accepted `Fact::CancelAcknowledged` `EventId`.
+            ack_event: EventId,
+            /// Optional bounding wall-clock deadline after which an uncompleted
+            /// acknowledged cancellation must terminate.
+            bounding_deadline: Option<EpochMillis>,
+        },
+        /// Terminal state for a `Job` that completed with an output `Token`.
+        Succeeded {
+            /// Prior `Fact::CancelRequested` `EventId` if cancellation raced with completion.
+            cancel_request: Option<EventId>,
+        },
+        /// Terminal state for a `Job` that ended without emitting data tokens.
+        Failed {
+            /// Prior `Fact::CancelRequested` `EventId` if cancellation was signalled before failure.
+            cancel_request: Option<EventId>,
+        },
+        /// Terminal state for a `Job` that ended due to cancellation.
+        Cancelled {
+            /// Prior `Fact::CancelRequested` `EventId`, if cancellation was formally signalled.
+            cancel_request: Option<EventId>,
+        },
+        /// Terminal state for an uncancelled `InDoubt` `Job` replaced by a fresh retry `Job`.
+        Retried,
+    }
+
+    impl JobLifecycle {
+        /// Spec projection from this data-carrying lifecycle state to its coarse [`JobPhase`].
+        pub open spec fn spec_phase(self) -> JobPhase {
+            match self {
+                JobLifecycle::Created => JobPhase::Created,
+                JobLifecycle::Submitted { .. } => JobPhase::Submitted,
+                JobLifecycle::Running { .. } => JobPhase::Running,
+                JobLifecycle::InDoubt { .. } => JobPhase::InDoubt,
+                JobLifecycle::CancelObserved { .. } => JobPhase::CancelObserved,
+                JobLifecycle::Succeeded { .. } => JobPhase::Succeeded,
+                JobLifecycle::Failed { .. } => JobPhase::Failed,
+                JobLifecycle::Cancelled { .. } => JobPhase::Cancelled,
+                JobLifecycle::Retried => JobPhase::Retried,
+            }
+        }
+
+        /// Project this data-carrying lifecycle state to its coarse wire [`JobPhase`].
+        #[inline]
+        #[must_use]
+        pub const fn phase(self) -> (out: JobPhase)
+            ensures
+                out == self.spec_phase(),
+        {
+            match self {
+                Self::Created => JobPhase::Created,
+                Self::Submitted { .. } => JobPhase::Submitted,
+                Self::Running { .. } => JobPhase::Running,
+                Self::InDoubt { .. } => JobPhase::InDoubt,
+                Self::CancelObserved { .. } => JobPhase::CancelObserved,
+                Self::Succeeded { .. } => JobPhase::Succeeded,
+                Self::Failed { .. } => JobPhase::Failed,
+                Self::Cancelled { .. } => JobPhase::Cancelled,
+                Self::Retried => JobPhase::Retried,
+            }
+        }
+
+        /// Spec predicate: `true` when this lifecycle state holds one admission capacity unit.
+        pub open spec fn spec_is_admitted(self) -> bool {
+            self.spec_phase().spec_is_admitted()
+        }
+
+        /// Return `true` when this lifecycle state holds one admission capacity unit.
+        #[inline]
+        #[must_use]
+        pub const fn is_admitted(self) -> (out: bool)
+            ensures
+                out == self.spec_is_admitted(),
+        {
+            self.phase().is_admitted()
+        }
+
+        /// Spec predicate: `true` when this lifecycle state is non-terminal.
+        pub open spec fn spec_is_open(self) -> bool {
+            self.spec_phase().spec_is_open()
+        }
+
+        /// Return `true` when this lifecycle state is non-terminal.
+        #[inline]
+        #[must_use]
+        pub const fn is_open(self) -> (out: bool)
+            ensures
+                out == self.spec_is_open(),
+        {
+            self.phase().is_open()
+        }
+
+        /// Return `true` when this lifecycle state is terminal.
+        #[inline]
+        #[must_use]
+        pub const fn is_terminal(self) -> (out: bool)
+            ensures
+                out == !self.spec_is_open(),
+        {
+            !self.is_open()
+        }
+
+        /// Spec accessor for the held `Fact::CancelRequested` `EventId`, if any.
+        pub open spec fn spec_cancel_requested_event(self) -> Option<EventId> {
+            match self {
+                JobLifecycle::Created | JobLifecycle::Retried => None,
+                JobLifecycle::Submitted { cancel_request }
+                | JobLifecycle::Running { cancel_request }
+                | JobLifecycle::InDoubt { cancel_request, .. }
+                | JobLifecycle::Succeeded { cancel_request }
+                | JobLifecycle::Failed { cancel_request }
+                | JobLifecycle::Cancelled { cancel_request } => cancel_request,
+                JobLifecycle::CancelObserved { cancel_event, .. } => Some(cancel_event),
+            }
+        }
+
+        /// Return the accepted `Fact::CancelRequested` `EventId` held by this state, if any.
+        #[inline]
+        #[must_use]
+        pub const fn cancel_requested_event(self) -> (out: Option<EventId>)
+            ensures
+                out == self.spec_cancel_requested_event(),
+        {
+            match self {
+                Self::Created | Self::Retried => None,
+                Self::Submitted { cancel_request }
+                | Self::Running { cancel_request }
+                | Self::InDoubt { cancel_request, .. }
+                | Self::Succeeded { cancel_request }
+                | Self::Failed { cancel_request }
+                | Self::Cancelled { cancel_request } => cancel_request,
+                Self::CancelObserved { cancel_event, .. } => Some(cancel_event),
+            }
+        }
+
+        /// Spec predicate: `true` when this lifecycle state holds a `Fact::CancelRequested` `EventId`.
+        pub open spec fn spec_is_cancel_requested(self) -> bool {
+            self.spec_cancel_requested_event() is Some
+        }
+
+        /// Return `true` when this lifecycle state holds a `Fact::CancelRequested` `EventId`.
+        #[inline]
+        #[must_use]
+        pub const fn is_cancel_requested(self) -> (out: bool)
+            ensures
+                out == self.spec_is_cancel_requested(),
+        {
+            self.cancel_requested_event().is_some()
+        }
+
+        /// Spec accessor for the `Fact::JobInDoubt` `EventId` when in `InDoubt`.
+        pub open spec fn spec_in_doubt_event(self) -> Option<EventId> {
+            match self {
+                JobLifecycle::InDoubt { in_doubt_event, .. } => Some(in_doubt_event),
+                _ => None,
+            }
+        }
+
+        /// Return the `Fact::JobInDoubt` `EventId` when in `InDoubt`, or `None` otherwise.
+        #[inline]
+        #[must_use]
+        pub const fn in_doubt_event(self) -> (out: Option<EventId>)
+            ensures
+                out == self.spec_in_doubt_event(),
+        {
+            match self {
+                Self::InDoubt { in_doubt_event, .. } => Some(in_doubt_event),
+                _ => None,
+            }
+        }
+
+        /// Spec accessor for the `Fact::CancelAcknowledged` `EventId` when in `CancelObserved`.
+        pub open spec fn spec_cancel_acknowledged_event(self) -> Option<EventId> {
+            match self {
+                JobLifecycle::CancelObserved { ack_event, .. } => Some(ack_event),
+                _ => None,
+            }
+        }
+
+        /// Return the `Fact::CancelAcknowledged` `EventId` when in `CancelObserved`, or `None` otherwise.
+        #[inline]
+        #[must_use]
+        pub const fn cancel_acknowledged_event(self) -> (out: Option<EventId>)
+            ensures
+                out == self.spec_cancel_acknowledged_event(),
+        {
+            match self {
+                Self::CancelObserved { ack_event, .. } => Some(ack_event),
+                _ => None,
+            }
+        }
+
+        /// Spec accessor for the bounding deadline when in `CancelObserved`.
+        pub open spec fn spec_cancel_observed_deadline(self) -> Option<EpochMillis> {
+            match self {
+                JobLifecycle::CancelObserved { bounding_deadline, .. } => bounding_deadline,
+                _ => None,
+            }
+        }
+
+        /// Return the optional bounding deadline when in `CancelObserved`, or `None` otherwise.
+        #[inline]
+        #[must_use]
+        pub const fn cancel_observed_deadline(self) -> (out: Option<EpochMillis>)
+            ensures
+                out == self.spec_cancel_observed_deadline(),
+        {
+            match self {
+                Self::CancelObserved { bounding_deadline, .. } => bounding_deadline,
+                _ => None,
+            }
+        }
+
+        /// Spec predicate: `true` iff this lifecycle state is `InDoubt` without an active cancellation signal.
+        pub open spec fn spec_can_retry(self) -> bool {
+            matches!(self, JobLifecycle::InDoubt { cancel_request: None, .. })
+        }
+
+        /// Return `true` iff this lifecycle state is `InDoubt` without an active cancellation signal.
+        #[inline]
+        #[must_use]
+        pub const fn can_retry(self) -> (out: bool)
+            ensures
+                out == self.spec_can_retry(),
+        {
+            matches!(self, Self::InDoubt { cancel_request: None, .. })
+        }
+    }
+
     /// Wall-clock timestamp expressed in milliseconds since
     /// `1970-01-01T00:00:00Z` for durable cross-restart `Job` deadlines.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1827,6 +2093,107 @@ impl<'de> serde::Deserialize<'de> for EpochMillis {
         D: serde::Deserializer<'de>,
     {
         u64::deserialize(deserializer).map(Self::from_millis)
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+enum JobLifecycleWire {
+    Created {},
+    Submitted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_request: Option<EventId>,
+    },
+    Running {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_request: Option<EventId>,
+    },
+    InDoubt {
+        in_doubt_event: EventId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_request: Option<EventId>,
+    },
+    CancelObserved {
+        cancel_event: EventId,
+        ack_event: EventId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounding_deadline: Option<EpochMillis>,
+    },
+    Succeeded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_request: Option<EventId>,
+    },
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_request: Option<EventId>,
+    },
+    Cancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cancel_request: Option<EventId>,
+    },
+    Retried {},
+}
+
+#[cfg(feature = "serde")]
+impl From<JobLifecycle> for JobLifecycleWire {
+    fn from(value: JobLifecycle) -> Self {
+        match value {
+            JobLifecycle::Created => Self::Created {},
+            JobLifecycle::Submitted { cancel_request } => Self::Submitted { cancel_request },
+            JobLifecycle::Running { cancel_request } => Self::Running { cancel_request },
+            JobLifecycle::InDoubt { in_doubt_event, cancel_request } => {
+                Self::InDoubt { in_doubt_event, cancel_request }
+            }
+            JobLifecycle::CancelObserved { cancel_event, ack_event, bounding_deadline } => {
+                Self::CancelObserved { cancel_event, ack_event, bounding_deadline }
+            }
+            JobLifecycle::Succeeded { cancel_request } => Self::Succeeded { cancel_request },
+            JobLifecycle::Failed { cancel_request } => Self::Failed { cancel_request },
+            JobLifecycle::Cancelled { cancel_request } => Self::Cancelled { cancel_request },
+            JobLifecycle::Retried => Self::Retried {},
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<JobLifecycleWire> for JobLifecycle {
+    fn from(wire: JobLifecycleWire) -> Self {
+        match wire {
+            JobLifecycleWire::Created {} => Self::Created,
+            JobLifecycleWire::Submitted { cancel_request } => Self::Submitted { cancel_request },
+            JobLifecycleWire::Running { cancel_request } => Self::Running { cancel_request },
+            JobLifecycleWire::InDoubt { in_doubt_event, cancel_request } => {
+                Self::InDoubt { in_doubt_event, cancel_request }
+            }
+            JobLifecycleWire::CancelObserved { cancel_event, ack_event, bounding_deadline } => {
+                Self::CancelObserved { cancel_event, ack_event, bounding_deadline }
+            }
+            JobLifecycleWire::Succeeded { cancel_request } => Self::Succeeded { cancel_request },
+            JobLifecycleWire::Failed { cancel_request } => Self::Failed { cancel_request },
+            JobLifecycleWire::Cancelled { cancel_request } => Self::Cancelled { cancel_request },
+            JobLifecycleWire::Retried {} => Self::Retried,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for JobLifecycle {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        JobLifecycleWire::from(*self).serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for JobLifecycle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        JobLifecycleWire::deserialize(deserializer).map(Self::from)
     }
 }
 

@@ -249,13 +249,13 @@ fn select_target_jobs(
                     detail: format!("job {} does not exist in this session", job_id.as_u64()),
                 });
             };
-            if !is_reconcilable_phase(record.phase) {
+            if !is_reconcilable_phase(record.phase()) {
                 return Err(AppError::InvalidConfig {
                     field: "job",
                     detail: format!(
                         "job {} is in phase `{}` and cannot be reconciled (expected in_doubt, submitted, or running)",
                         job_id.as_u64(),
-                        record.phase.as_str()
+                        record.phase().as_str()
                     ),
                 });
             }
@@ -265,7 +265,7 @@ fn select_target_jobs(
             let ids: Vec<JobId> = collect_all_job_ids(view.event_log().accepted())
                 .into_iter()
                 .filter(|&job_id| {
-                    view.job(job_id).is_some_and(|record| is_reconcilable_phase(record.phase))
+                    view.job(job_id).is_some_and(|record| is_reconcilable_phase(record.phase()))
                 })
                 .collect();
             if ids.is_empty() {
@@ -307,7 +307,7 @@ fn find_matching_evidence_for_current_in_doubt(
     job_id: JobId,
     expected_safety: RetrySafetyEvidence,
 ) -> Option<EventId> {
-    if view.job(job_id)?.phase != JobPhase::InDoubt {
+    if view.job(job_id)?.phase() != JobPhase::InDoubt {
         return None;
     }
     let accepted = view.event_log().accepted();
@@ -355,7 +355,7 @@ fn validate_retry_evidence_headroom(
         let Some(record) = view.job(job_id) else {
             continue;
         };
-        if record.cancel_requested {
+        if record.is_cancel_requested() {
             continue;
         }
         let witness = derive_retry_witness_id(session_id, job_id, evidence);
@@ -391,10 +391,10 @@ fn required_reconcile_resources(
         let Some(record) = view.job(job_id) else {
             continue;
         };
-        if matches!(record.phase, JobPhase::Submitted | JobPhase::Running) {
+        if matches!(record.phase(), JobPhase::Submitted | JobPhase::Running) {
             events = events.saturating_add(1);
         }
-        if record.cancel_requested {
+        if record.is_cancel_requested() {
             events = events.saturating_add(1);
         } else {
             let witness = derive_retry_witness_id(session_id, job_id, evidence);
@@ -629,11 +629,12 @@ fn reconcile_session_jobs_with_max_events(
     let mut reconciled = Vec::with_capacity(targets.len());
 
     for job_id in targets {
-        let cancel_requested = coord.view().job(job_id).is_some_and(|rec| rec.cancel_requested);
+        let cancel_requested =
+            coord.view().job(job_id).is_some_and(symbiote_kernel::JobRecord::is_cancel_requested);
         if coord
             .view()
             .job(job_id)
-            .is_some_and(|rec| matches!(rec.phase, JobPhase::Submitted | JobPhase::Running))
+            .is_some_and(|rec| matches!(rec.phase(), JobPhase::Submitted | JobPhase::Running))
         {
             drop(coord.mark_in_doubt(job_id)?);
         }

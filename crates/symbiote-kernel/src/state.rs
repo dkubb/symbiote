@@ -19,11 +19,11 @@ use symbiote_petri::{
 
 use crate::domain::{
     ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState,
-    FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, KernelToken, LateNotificationCount,
-    MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION, MAX_RETRY_EVIDENCE_PER_JOB,
-    ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount, SessionRunSalt,
-    SpliceAdmissibility, SpliceRejectionReason,
+    FailureKind, INITIAL_REVISION_ID, JobId, JobLifecycle, JobPhase, KernelToken,
+    LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION,
+    MAX_RETRY_EVIDENCE_PER_JOB, ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence, RevisionId,
+    ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount,
+    SessionRunSalt, SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
     ContinuationArena, ContinuationSlot, DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction,
@@ -308,9 +308,6 @@ use sorted_event_ids::SortedEventIds;
 struct JobState {
     record: JobRecord,
     latest_event: EventId,
-    in_doubt_event: Option<EventId>,
-    cancel_requested_event: Option<EventId>,
-    cancel_acknowledged_event: Option<EventId>,
     retry_evidence_events: BTreeMap<EventId, RetrySafetyEvidence>,
     retry_evidence_count: RetryEvidenceCount,
     late_notifications: SortedEventIds,
@@ -407,6 +404,7 @@ struct ExitCompositeEffect {
 #[derive(Debug)]
 struct SucceedJobEffect {
     job: JobId,
+    next_lifecycle: JobLifecycle,
     scope: ScopeInstanceId,
     owner: ScopeWorkflowOwner,
     transition: TransitionId,
@@ -428,11 +426,9 @@ struct AdmitSpliceEffect {
 #[derive(Debug)]
 struct UpdatePhaseEffect {
     job: JobId,
-    next_phase: JobPhase,
+    next_lifecycle: JobLifecycle,
     deadline_epoch_ms: Option<EpochMillis>,
     producer_descriptor_id: Option<ArtifactDigest>,
-    mark_in_doubt: bool,
-    mark_cancel_acknowledged: bool,
 }
 
 #[derive(Debug)]
@@ -463,9 +459,6 @@ enum TransitionEffect {
     RetryJob {
         superseded: JobId,
         replacement_record: JobRecord,
-    },
-    RequestCancel {
-        job: JobId,
     },
     SucceedJob(SucceedJobEffect),
     RecordLateNotification {
@@ -951,7 +944,7 @@ impl ExecutionState {
                 self.validate_simple_phase(event_id, job, LifecycleAction::MarkRunning)
             }
             Command::MarkInDoubt { job } => {
-                self.validate_simple_phase(event_id, job, LifecycleAction::MarkInDoubt)
+                self.validate_simple_phase(event_id, job, LifecycleAction::MarkInDoubt(event_id))
             }
             Command::ReconcileRunning { job } => {
                 self.validate_simple_phase(event_id, job, LifecycleAction::ReconcileRunning)
@@ -1263,13 +1256,13 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let Some(outcome) = check_phase_transition(
-            job_state.record.phase,
-            job_state.record.cancel_requested,
-            false,
-            LifecycleAction::Submit,
-        ) else {
-            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        let Some(outcome) =
+            check_phase_transition(job_state.record.lifecycle, false, LifecycleAction::Submit)
+        else {
+            return Err(KernelError::InvalidPhaseTransition {
+                job,
+                phase: job_state.record.phase(),
+            });
         };
         let causes = vec![job_state.latest_event];
         Ok(WitnessedTransition {
@@ -1282,11 +1275,9 @@ impl ExecutionState {
             },
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 job,
-                next_phase: outcome.next_phase,
+                next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms,
                 producer_descriptor_id,
-                mark_in_doubt: false,
-                mark_cancel_acknowledged: false,
             }),
         })
     }
@@ -1300,17 +1291,16 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let Some(outcome) = check_phase_transition(
-            job_state.record.phase,
-            job_state.record.cancel_requested,
-            false,
-            action,
-        ) else {
-            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        let Some(outcome) = check_phase_transition(job_state.record.lifecycle, false, action)
+        else {
+            return Err(KernelError::InvalidPhaseTransition {
+                job,
+                phase: job_state.record.phase(),
+            });
         };
         let causes = vec![job_state.latest_event];
         let fact = match action {
-            LifecycleAction::MarkInDoubt => Fact::JobInDoubt { job, causes },
+            LifecycleAction::MarkInDoubt(_) => Fact::JobInDoubt { job, causes },
             _ => Fact::JobRunning { job, causes },
         };
         Ok(WitnessedTransition {
@@ -1318,11 +1308,9 @@ impl ExecutionState {
             fact,
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 job,
-                next_phase: outcome.next_phase,
+                next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
-                mark_in_doubt: matches!(action, LifecycleAction::MarkInDoubt),
-                mark_cancel_acknowledged: false,
             }),
         })
     }
@@ -1337,20 +1325,20 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
+        let JobLifecycle::InDoubt { in_doubt_event, cancel_request } = job_state.record.lifecycle
+        else {
+            return Err(KernelError::InvalidPhaseTransition {
+                job,
+                phase: job_state.record.phase(),
+            });
+        };
         let next_count = match mode {
             ValidationMode::Live => {
                 let Some(next_count) = check_retry_evidence_allowed(
-                    job_state.record.phase,
-                    job_state.record.cancel_requested,
+                    job_state.record.lifecycle,
                     job_state.retry_evidence_count,
                 ) else {
-                    if job_state.record.phase != JobPhase::InDoubt {
-                        return Err(KernelError::InvalidPhaseTransition {
-                            job,
-                            phase: job_state.record.phase,
-                        });
-                    }
-                    if job_state.record.cancel_requested {
+                    if cancel_request.is_some() {
                         return Err(KernelError::CancelRequestedForbidsRetry(job));
                     }
                     return Err(KernelError::RetryEvidenceLimitExceeded {
@@ -1361,19 +1349,10 @@ impl ExecutionState {
                 next_count
             }
             ValidationMode::Replay => {
-                if job_state.record.phase != JobPhase::InDoubt {
-                    return Err(KernelError::InvalidPhaseTransition {
-                        job,
-                        phase: job_state.record.phase,
-                    });
-                }
                 job_state.retry_evidence_count.increment().unwrap_or(RetryEvidenceCount::MAX)
             }
         };
-        let mut raw_causes = Vec::with_capacity(2);
-        raw_causes.extend(job_state.in_doubt_event);
-        raw_causes.push(job_state.latest_event);
-        let causes = dedup_causes(&raw_causes);
+        let causes = dedup_causes(&[in_doubt_event, job_state.latest_event]);
         let fact = Fact::RetryEvidenceRecorded { job, evidence, causes };
         Ok(WitnessedTransition {
             event_id,
@@ -1395,30 +1374,23 @@ impl ExecutionState {
         if self.jobs.contains_key(&replacement) {
             return Err(KernelError::DuplicateJob(replacement));
         }
+        let JobLifecycle::InDoubt { in_doubt_event, cancel_request } = job_state.record.lifecycle
+        else {
+            return Err(KernelError::InvalidPhaseTransition {
+                job: superseded,
+                phase: job_state.record.phase(),
+            });
+        };
         let has_evidence = job_state.retry_evidence_events.contains_key(&evidence_event);
-        if check_phase_transition(
-            job_state.record.phase,
-            job_state.record.cancel_requested,
-            has_evidence,
-            LifecycleAction::Retry,
-        )
-        .is_none()
+        if check_phase_transition(job_state.record.lifecycle, has_evidence, LifecycleAction::Retry)
+            .is_none()
         {
-            if job_state.record.phase != JobPhase::InDoubt {
-                return Err(KernelError::InvalidPhaseTransition {
-                    job: superseded,
-                    phase: job_state.record.phase,
-                });
-            }
-            if job_state.record.cancel_requested {
+            if cancel_request.is_some() {
                 return Err(KernelError::CancelRequestedForbidsRetry(superseded));
             }
             return Err(KernelError::RetryEvidenceNotFound { job: superseded, evidence_event });
         }
-        let mut raw_causes = vec![evidence_event];
-        raw_causes.extend(job_state.in_doubt_event);
-        raw_causes.push(job_state.latest_event);
-        let causes = dedup_causes(&raw_causes);
+        let causes = dedup_causes(&[evidence_event, in_doubt_event, job_state.latest_event]);
         let fact = Fact::JobRetried { superseded, replacement, evidence_event, causes };
         let replacement_record = JobRecord {
             job_id: replacement,
@@ -1426,8 +1398,7 @@ impl ExecutionState {
             revision: job_state.record.revision,
             transition: job_state.record.transition,
             capability: job_state.record.capability,
-            phase: JobPhase::Created,
-            cancel_requested: false,
+            lifecycle: JobLifecycle::Created,
             input_tokens: job_state.record.input_tokens.clone(),
             causal_depth: CausalDepth::ZERO,
             deadline_epoch_ms: None,
@@ -1448,14 +1419,30 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        if !matches!(job_state.record.phase, JobPhase::Submitted | JobPhase::Running) {
-            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
-        }
-        if job_state.record.cancel_requested {
-            return Err(KernelError::CancelAlreadyRequested(job));
-        }
+        let Some(outcome) = check_phase_transition(
+            job_state.record.lifecycle,
+            false,
+            LifecycleAction::RequestCancel(event_id),
+        ) else {
+            return match job_state.record.lifecycle {
+                JobLifecycle::Submitted { cancel_request: Some(_) }
+                | JobLifecycle::Running { cancel_request: Some(_) } => {
+                    Err(KernelError::CancelAlreadyRequested(job))
+                }
+                other => Err(KernelError::InvalidPhaseTransition { job, phase: other.phase() }),
+            };
+        };
         let fact = Fact::CancelRequested { job, causes: vec![job_state.latest_event] };
-        Ok(WitnessedTransition { event_id, fact, effect: TransitionEffect::RequestCancel { job } })
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
+                job,
+                next_lifecycle: outcome.next_lifecycle,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            }),
+        })
     }
 
     fn validate_acknowledge_cancel(
@@ -1467,41 +1454,37 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let Some(outcome) = check_phase_transition(
-            job_state.record.phase,
-            job_state.record.cancel_requested,
-            false,
-            LifecycleAction::AcknowledgeCancel,
-        ) else {
-            if job_state.record.phase != JobPhase::Running {
-                return Err(KernelError::InvalidPhaseTransition {
-                    job,
-                    phase: job_state.record.phase,
-                });
+        let expected = match job_state.record.lifecycle {
+            JobLifecycle::Running { cancel_request: Some(expected) } => expected,
+            JobLifecycle::Running { cancel_request: None } => {
+                return Err(KernelError::CancelNotRequested(job));
             }
-            return Err(KernelError::CancelNotRequested(job));
+            other => {
+                return Err(KernelError::InvalidPhaseTransition { job, phase: other.phase() });
+            }
         };
-        if let Some(supplied) = cancel_event
-            && let Some(expected) =
-                job_state.cancel_requested_event.filter(|&expected| supplied != expected)
-        {
+        let supplied = cancel_event.unwrap_or(expected);
+        let Some(outcome) = check_phase_transition(
+            job_state.record.lifecycle,
+            false,
+            LifecycleAction::AcknowledgeCancel {
+                cancel_event: supplied,
+                ack_event: event_id,
+                bounding_deadline: job_state.record.deadline_epoch_ms,
+            },
+        ) else {
             return Err(KernelError::CancelRequestMismatch { job, expected, supplied });
-        }
-        let mut raw_causes = Vec::with_capacity(2);
-        raw_causes.extend(job_state.cancel_requested_event);
-        raw_causes.push(job_state.latest_event);
-        let causes = dedup_causes(&raw_causes);
+        };
+        let causes = dedup_causes(&[expected, job_state.latest_event]);
         let fact = Fact::CancelAcknowledged { job, causes };
         Ok(WitnessedTransition {
             event_id,
             fact,
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 job,
-                next_phase: outcome.next_phase,
+                next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
-                mark_in_doubt: false,
-                mark_cancel_acknowledged: true,
             }),
         })
     }
@@ -1517,16 +1500,16 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        if job_state.record.phase == JobPhase::CancelObserved {
+        if matches!(job_state.record.lifecycle, JobLifecycle::CancelObserved { .. }) {
             return Err(KernelError::ObservedCancellationForbidsSuccess(job));
         }
-        let Some(_transition_outcome) = check_phase_transition(
-            job_state.record.phase,
-            job_state.record.cancel_requested,
-            false,
-            LifecycleAction::Succeed,
-        ) else {
-            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+        let Some(transition_outcome) =
+            check_phase_transition(job_state.record.lifecycle, false, LifecycleAction::Succeed)
+        else {
+            return Err(KernelError::InvalidPhaseTransition {
+                job,
+                phase: job_state.record.phase(),
+            });
         };
         let (owner, output_places) = self.scopes.get(&job_state.record.scope).map_or(
             (ScopeWorkflowOwner::Active, Vec::new()),
@@ -1552,6 +1535,7 @@ impl ExecutionState {
             fact,
             effect: TransitionEffect::SucceedJob(SucceedJobEffect {
                 job,
+                next_lifecycle: transition_outcome.next_lifecycle,
                 scope: job_state.record.scope,
                 owner,
                 transition: job_state.record.transition,
@@ -1572,23 +1556,25 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        if job_state.record.phase == JobPhase::CancelObserved
+        if matches!(job_state.record.lifecycle, JobLifecycle::CancelObserved { .. })
             && !matches!(reason, FailureKind::Cancelled | FailureKind::TimedOut)
         {
             return Err(KernelError::InvalidObservedCancelFailure { job, reason });
         }
         let Some(outcome) = check_phase_transition(
-            job_state.record.phase,
-            job_state.record.cancel_requested,
+            job_state.record.lifecycle,
             false,
             LifecycleAction::Fail(reason),
         ) else {
-            return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
+            return Err(KernelError::InvalidPhaseTransition {
+                job,
+                phase: job_state.record.phase(),
+            });
         };
-        let fact = if outcome.next_phase == JobPhase::Cancelled {
-            let causes = if let Some(ack) = job_state.cancel_acknowledged_event {
+        let fact = if outcome.next_phase() == JobPhase::Cancelled {
+            let causes = if let Some(ack) = job_state.record.lifecycle.cancel_acknowledged_event() {
                 vec![ack]
-            } else if let Some(req) = job_state.cancel_requested_event {
+            } else if let Some(req) = job_state.record.cancel_requested_event() {
                 dedup_causes(&[req, job_state.latest_event])
             } else {
                 vec![job_state.latest_event]
@@ -1602,11 +1588,9 @@ impl ExecutionState {
             fact,
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 job,
-                next_phase: outcome.next_phase,
+                next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
-                mark_in_doubt: false,
-                mark_cancel_acknowledged: false,
             }),
         })
     }
@@ -1621,20 +1605,19 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
+        let phase = job_state.record.phase();
         let (next_count, next_session_count) = match mode {
             ValidationMode::Live => {
                 let Some(pair) = check_session_late_notification_allowed(
-                    job_state.record.phase,
+                    phase,
                     job_state.late_notification_count,
                     self.session_late_notification_count,
                 ) else {
-                    if !matches!(
-                        job_state.record.phase,
-                        JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
-                    ) {
+                    if !matches!(phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
+                    {
                         return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
                             job,
-                            phase: job_state.record.phase,
+                            phase,
                         });
                     }
                     if !job_state.late_notification_count.can_record() {
@@ -1650,13 +1633,10 @@ impl ExecutionState {
                 pair
             }
             ValidationMode::Replay => {
-                if !matches!(
-                    job_state.record.phase,
-                    JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled
-                ) {
+                if !matches!(phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled) {
                     return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
                         job,
-                        phase: job_state.record.phase,
+                        phase,
                     });
                 }
                 let Some(next_count) = job_state.late_notification_count.increment() else {
@@ -1792,7 +1772,7 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        if job_state.record.phase == JobPhase::InDoubt {
+        if job_state.record.phase() == JobPhase::InDoubt {
             Ok(Command::ReconcileRunning { job })
         } else {
             Ok(Command::MarkRunning { job })
@@ -2090,18 +2070,11 @@ impl ExecutionState {
             }
             TransitionEffect::RetryJob { superseded, mut replacement_record } => {
                 let _ = self.jobs.entry(superseded).and_modify(|job_state| {
-                    job_state.record.phase = JobPhase::Retried;
+                    job_state.record.lifecycle = JobLifecycle::Retried;
                     job_state.latest_event = event_id;
                 });
                 replacement_record.causal_depth = causal_depth;
                 self.insert_fresh_job(event_id, replacement_record);
-            }
-            TransitionEffect::RequestCancel { job } => {
-                let _ = self.jobs.entry(job).and_modify(|job_state| {
-                    job_state.record.cancel_requested = true;
-                    job_state.cancel_requested_event = Some(event_id);
-                    job_state.latest_event = event_id;
-                });
             }
             TransitionEffect::SucceedJob(eff) => {
                 self.apply_succeed_job(event_id, eff, verified_contributions);
@@ -2150,18 +2123,13 @@ impl ExecutionState {
 
     fn apply_update_phase(&mut self, event_id: EventId, eff: UpdatePhaseEffect) {
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
-            job_state.record.phase = eff.next_phase;
-            if eff.next_phase == JobPhase::Submitted {
+            let was_created = job_state.record.phase() == JobPhase::Created;
+            job_state.record.lifecycle = eff.next_lifecycle;
+            if was_created && eff.next_lifecycle.phase() == JobPhase::Submitted {
                 job_state.record.deadline_epoch_ms = eff.deadline_epoch_ms;
                 job_state.record.producer_descriptor_id = eff.producer_descriptor_id;
             }
             job_state.latest_event = event_id;
-            if eff.mark_in_doubt {
-                job_state.in_doubt_event = Some(event_id);
-            }
-            if eff.mark_cancel_acknowledged {
-                job_state.cancel_acknowledged_event = Some(event_id);
-            }
         });
     }
 
@@ -2209,8 +2177,7 @@ impl ExecutionState {
                 revision: eff.revision,
                 transition: eff.transition,
                 capability: eff.capability,
-                phase: JobPhase::Created,
-                cancel_requested: false,
+                lifecycle: JobLifecycle::Created,
                 input_tokens: eff.input_tokens,
                 causal_depth,
                 deadline_epoch_ms: None,
@@ -2281,9 +2248,6 @@ impl ExecutionState {
             JobState {
                 record,
                 latest_event: event_id,
-                in_doubt_event: None,
-                cancel_requested_event: None,
-                cancel_acknowledged_event: None,
                 retry_evidence_events: BTreeMap::new(),
                 retry_evidence_count: RetryEvidenceCount::ZERO,
                 late_notifications: SortedEventIds::default(),
@@ -2300,7 +2264,7 @@ impl ExecutionState {
     ) {
         let mut dep_origins = Vec::new();
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
-            job_state.record.phase = JobPhase::Succeeded;
+            job_state.record.lifecycle = eff.next_lifecycle;
             job_state.latest_event = event_id;
             dep_origins = job_state
                 .record
@@ -2500,7 +2464,6 @@ impl ExecutionState {
             | TransitionEffect::UpdatePhase { .. }
             | TransitionEffect::RecordRetryEvidence { .. }
             | TransitionEffect::RetryJob { .. }
-            | TransitionEffect::RequestCancel { .. }
             | TransitionEffect::RecordLateNotification { .. }
             | TransitionEffect::AdmitSplice(_)
             | TransitionEffect::RejectSplice { .. } => Ok(None),
@@ -2573,7 +2536,7 @@ impl<'a> ExecutionView<'a> {
     /// Admitted phases are `Submitted`, `Running`, `InDoubt`, and `CancelObserved`.
     #[must_use]
     pub fn admission_count(&self) -> usize {
-        self.state.jobs.values().filter(|j| j.record.phase.is_admitted()).count()
+        self.state.jobs.values().filter(|j| j.record.phase().is_admitted()).count()
     }
 
     /// Return all `Job`s currently in `JobPhase::Created` in ascending `JobId` order.
@@ -2582,7 +2545,7 @@ impl<'a> ExecutionView<'a> {
         self.state
             .jobs
             .values()
-            .filter(|j| j.record.phase == JobPhase::Created)
+            .filter(|j| j.record.phase() == JobPhase::Created)
             .map(|j| CreatedJobSummary {
                 job_id: j.record.job_id,
                 scope: j.record.scope,
@@ -2690,7 +2653,7 @@ impl<'a> ExecutionView<'a> {
                 let mut completed_jobs = 0;
                 for job in self.state.jobs.values() {
                     if job.record.scope == scope_id {
-                        if job.record.phase.is_open() {
+                        if job.record.phase().is_open() {
                             open_jobs += 1;
                         } else {
                             completed_jobs += 1;
@@ -2769,7 +2732,7 @@ impl<'a> ExecutionView<'a> {
     #[inline]
     #[must_use]
     pub fn cancel_requested_event(&self, job: JobId) -> Option<EventId> {
-        self.state.jobs.get(&job).and_then(|j| j.cancel_requested_event)
+        self.state.jobs.get(&job).and_then(|j| j.record.cancel_requested_event())
     }
 
     /// Return the current active `RevisionId` for `scope`, if it exists.
@@ -2913,7 +2876,7 @@ impl<'a> ExecutionView<'a> {
     fn active_work_scopes(self) -> BTreeSet<ScopeInstanceId> {
         let mut active = BTreeSet::new();
         for job in self.state.jobs.values() {
-            if job.record.phase.is_open() {
+            if job.record.phase().is_open() {
                 let _ = active.insert(job.record.scope);
             }
         }

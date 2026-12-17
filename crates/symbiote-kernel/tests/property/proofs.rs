@@ -1,14 +1,16 @@
 use proptest::prelude::*;
+use symbiote_event_log::EventId;
 use symbiote_petri::GuardTag;
 
 use super::{
     ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction, ScopeAction, ScopeRole,
-    check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
-    check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
-    checked_provenance_join_len,
+    check_cancel_observed_deadline_expired, check_composite_entry_outcome,
+    check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
+    check_scope_action, check_splice_admissibility, checked_provenance_join_len, event_ids_match,
 };
 use crate::domain::{
-    ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
+    EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase, RevisionId, ScopeOutputState,
+    SpliceAdmissibility,
 };
 
 const ALL_SCOPE_ROLES: [ScopeRole; 2] = [ScopeRole::Root, ScopeRole::Child];
@@ -23,60 +25,155 @@ const ALL_SCOPE_ACTIONS: [ScopeAction; 6] = [
 const ALL_EXPANSION_ACTIONS: [ExpansionAction; 2] =
     [ExpansionAction::Admit, ExpansionAction::Reject];
 
-const ALL_ACTIONS: [LifecycleAction; 11] = [
-    LifecycleAction::Submit,
-    LifecycleAction::MarkRunning,
-    LifecycleAction::MarkInDoubt,
-    LifecycleAction::ReconcileRunning,
-    LifecycleAction::AcknowledgeCancel,
-    LifecycleAction::Succeed,
-    LifecycleAction::Fail(FailureKind::CapabilityError),
-    LifecycleAction::Fail(FailureKind::ValidationRejected),
-    LifecycleAction::Fail(FailureKind::TimedOut),
-    LifecycleAction::Fail(FailureKind::Cancelled),
-    LifecycleAction::Retry,
-];
+fn arb_lifecycle(
+    phase_idx: usize,
+    cancel_requested: bool,
+    in_doubt_ev: EventId,
+    cancel_ev: EventId,
+    ack_ev: EventId,
+    deadline: Option<EpochMillis>,
+) -> JobLifecycle {
+    let cancel_opt = cancel_requested.then_some(cancel_ev);
+    match JobPhase::members()[phase_idx] {
+        JobPhase::Created => JobLifecycle::Created,
+        JobPhase::Submitted => JobLifecycle::Submitted { cancel_request: cancel_opt },
+        JobPhase::Running => JobLifecycle::Running { cancel_request: cancel_opt },
+        JobPhase::InDoubt => {
+            JobLifecycle::InDoubt { in_doubt_event: in_doubt_ev, cancel_request: cancel_opt }
+        }
+        JobPhase::CancelObserved => JobLifecycle::CancelObserved {
+            cancel_event: cancel_ev,
+            ack_event: ack_ev,
+            bounding_deadline: deadline,
+        },
+        JobPhase::Succeeded => JobLifecycle::Succeeded { cancel_request: cancel_opt },
+        JobPhase::Failed => JobLifecycle::Failed { cancel_request: cancel_opt },
+        JobPhase::Cancelled => JobLifecycle::Cancelled { cancel_request: cancel_opt },
+        JobPhase::Retried => JobLifecycle::Retried,
+    }
+}
+
+fn arb_action(
+    action_idx: usize,
+    in_doubt_ev: EventId,
+    cancel_ev: EventId,
+    ack_ev: EventId,
+    deadline: Option<EpochMillis>,
+) -> LifecycleAction {
+    match action_idx {
+        0 => LifecycleAction::Submit,
+        1 => LifecycleAction::MarkRunning,
+        2 => LifecycleAction::MarkInDoubt(in_doubt_ev),
+        3 => LifecycleAction::ReconcileRunning,
+        4 => LifecycleAction::RequestCancel(cancel_ev),
+        5 => LifecycleAction::AcknowledgeCancel {
+            cancel_event: cancel_ev,
+            ack_event: ack_ev,
+            bounding_deadline: deadline,
+        },
+        6 => LifecycleAction::Succeed,
+        7 => LifecycleAction::Fail(FailureKind::CapabilityError),
+        8 => LifecycleAction::Fail(FailureKind::ValidationRejected),
+        9 => LifecycleAction::Fail(FailureKind::TimedOut),
+        10 => LifecycleAction::Fail(FailureKind::Cancelled),
+        _ => LifecycleAction::Retry,
+    }
+}
 
 proptest! {
     #[test]
     fn phase_transition_always_preserves_admission_delta_and_safety_laws(
         phase_idx in 0usize..9,
-        action_idx in 0usize..11,
+        action_idx in 0usize..12,
         cancel_requested in any::<bool>(),
+        matching_cancel in any::<bool>(),
         has_retry_evidence in any::<bool>(),
+        deadline_ms in prop::option::of(0u64..=100_000),
     ) {
-        let phase = JobPhase::members()[phase_idx];
-        let action = ALL_ACTIONS[action_idx];
+        let Ok(in_doubt_ev) = EventId::try_new(1, 2) else {
+            return Ok(());
+        };
+        let Ok(cancel_ev) = EventId::try_new(1, 3) else {
+            return Ok(());
+        };
+        let Ok(other_cancel_ev) = EventId::try_new(1, 9) else {
+            return Ok(());
+        };
+        let Ok(ack_ev) = EventId::try_new(2, 4) else {
+            return Ok(());
+        };
+        let deadline = deadline_ms.map(EpochMillis::from_millis);
+        let lifecycle =
+            arb_lifecycle(phase_idx, cancel_requested, in_doubt_ev, cancel_ev, ack_ev, deadline);
+        let action_cancel = if matching_cancel { cancel_ev } else { other_cancel_ev };
+        let action = arb_action(action_idx, in_doubt_ev, action_cancel, ack_ev, deadline);
+        let phase = lifecycle.phase();
         if let Some(outcome) = check_phase_transition(
-            phase,
-            cancel_requested,
+            lifecycle,
             has_retry_evidence,
             action,
         ) {
+            let next_phase = outcome.next_phase();
             let pre_weight = i8::from(phase.is_admitted());
-            let post_weight = i8::from(outcome.next_phase.is_admitted());
+            let post_weight = i8::from(next_phase.is_admitted());
             prop_assert_eq!(post_weight - pre_weight, outcome.admission_delta);
             if outcome.emits_data_tokens {
                 prop_assert_eq!(action, LifecycleAction::Succeed);
-                prop_assert_eq!(outcome.next_phase, JobPhase::Succeeded);
+                prop_assert_eq!(next_phase, JobPhase::Succeeded);
             }
-            if outcome.next_phase == JobPhase::Running {
-                prop_assert!(matches!(phase, JobPhase::Submitted | JobPhase::InDoubt));
+            if next_phase == JobPhase::Running {
+                prop_assert!(
+                    matches!(phase, JobPhase::Submitted | JobPhase::InDoubt)
+                        || (phase == JobPhase::Running
+                            && matches!(action, LifecycleAction::RequestCancel(_)))
+                );
             }
             if action == LifecycleAction::Retry {
                 prop_assert!(has_retry_evidence);
-                prop_assert!(!cancel_requested);
+                prop_assert!(!lifecycle.is_cancel_requested());
                 prop_assert_eq!(phase, JobPhase::InDoubt);
             }
-            if action == LifecycleAction::MarkInDoubt {
+            if matches!(action, LifecycleAction::MarkInDoubt(_)) {
                 prop_assert!(matches!(phase, JobPhase::Submitted | JobPhase::Running));
-                prop_assert_eq!(outcome.next_phase, JobPhase::InDoubt);
+                prop_assert_eq!(next_phase, JobPhase::InDoubt);
                 prop_assert_eq!(outcome.admission_delta, 0);
+            }
+            if let LifecycleAction::AcknowledgeCancel { cancel_event, .. } = action {
+                prop_assert_eq!(phase, JobPhase::Running);
+                prop_assert_eq!(lifecycle.cancel_requested_event(), Some(cancel_event));
+                prop_assert!(event_ids_match(cancel_event, cancel_ev));
             }
             prop_assert!(!(phase == JobPhase::CancelObserved && action == LifecycleAction::Succeed));
             prop_assert!(
-                !(phase == JobPhase::CancelObserved && action == LifecycleAction::MarkInDoubt)
+                !(phase == JobPhase::CancelObserved
+                    && matches!(action, LifecycleAction::MarkInDoubt(_)))
             );
+        }
+    }
+
+    #[test]
+    fn cancel_observed_deadline_expiry_agrees_with_timestamp_order(
+        deadline_ms in prop::option::of(0u64..=100_000),
+        now_ms in 0u64..=100_000,
+    ) {
+        let Ok(cancel_ev) = EventId::try_new(1, 3) else {
+            return Ok(());
+        };
+        let Ok(ack_ev) = EventId::try_new(2, 4) else {
+            return Ok(());
+        };
+        let lifecycle = JobLifecycle::CancelObserved {
+            cancel_event: cancel_ev,
+            ack_event: ack_ev,
+            bounding_deadline: deadline_ms.map(EpochMillis::from_millis),
+        };
+        let now = EpochMillis::from_millis(now_ms);
+        let expired = check_cancel_observed_deadline_expired(lifecycle, now);
+        prop_assert_eq!(expired, deadline_ms.is_some_and(|d| now_ms >= d));
+        if expired {
+            let outcome =
+                check_phase_transition(lifecycle, false, LifecycleAction::Fail(FailureKind::TimedOut));
+            prop_assert!(outcome.is_some());
         }
     }
 
@@ -196,8 +293,10 @@ mod checked_provenance_join_len {
 
 mod check_retry_evidence_allowed {
     use proptest::prelude::*;
+    use symbiote_event_log::EventId;
 
     use super::super::check_retry_evidence_allowed;
+    use super::arb_lifecycle;
     use crate::domain::{JobPhase, RetryEvidenceCount};
 
     proptest! {
@@ -207,11 +306,21 @@ mod check_retry_evidence_allowed {
             cancel_requested in any::<bool>(),
             count_raw in 0u8..=16,
         ) {
-            let phase = JobPhase::members()[phase_idx];
+            let Ok(in_doubt_ev) = EventId::try_new(1, 2) else {
+                return Ok(());
+            };
+            let Ok(cancel_ev) = EventId::try_new(1, 3) else {
+                return Ok(());
+            };
+            let Ok(ack_ev) = EventId::try_new(2, 4) else {
+                return Ok(());
+            };
+            let lifecycle =
+                arb_lifecycle(phase_idx, cancel_requested, in_doubt_ev, cancel_ev, ack_ev, None);
             if let Ok(count) = RetryEvidenceCount::try_new(count_raw) {
-                let res = check_retry_evidence_allowed(phase, cancel_requested, count);
+                let res = check_retry_evidence_allowed(lifecycle, count);
                 let expected_ok =
-                    phase == JobPhase::InDoubt && !cancel_requested && count_raw < 16;
+                    lifecycle.phase() == JobPhase::InDoubt && !cancel_requested && count_raw < 16;
                 prop_assert_eq!(res.is_some(), expected_ok);
                 if let Some(next) = res {
                     prop_assert_eq!(next.as_u8(), count_raw + 1);

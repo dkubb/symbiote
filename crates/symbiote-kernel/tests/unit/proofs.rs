@@ -1,230 +1,389 @@
+use symbiote_event_log::EventId;
 use symbiote_petri::GuardTag;
 
 use super::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction,
-    ScopeAction, ScopeRole, TransitionOutcome, check_composite_entry_outcome,
-    check_expansion_resolution, check_phase_transition, check_revision_strictly_increasing,
-    check_scope_action, check_splice_admissibility, checked_provenance_join_len,
+    ScopeAction, ScopeRole, TransitionOutcome, check_cancel_observed_deadline_expired,
+    check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
+    check_revision_strictly_increasing, check_scope_action, check_splice_admissibility,
+    checked_provenance_join_len, event_ids_match,
 };
 use crate::domain::{
-    ExpansionState, FailureKind, JobPhase, RevisionId, ScopeOutputState, SpliceAdmissibility,
+    EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase, RevisionId, ScopeOutputState,
+    SpliceAdmissibility,
 };
 
+fn ev(producer: u16, seq: u64) -> Option<EventId> {
+    EventId::try_new(producer, seq).ok()
+}
+
 #[test]
-fn check_phase_transition_enforces_all_lifecycle_laws() {
-    assert_eq!(
-        check_phase_transition(JobPhase::Created, false, false, LifecycleAction::Submit),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::Submitted,
-            emits_data_tokens: false,
-            admission_delta: 1,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::Submitted, false, false, LifecycleAction::MarkRunning),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::Running,
-            emits_data_tokens: false,
-            admission_delta: 0,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::Submitted, false, false, LifecycleAction::MarkInDoubt),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::InDoubt,
-            emits_data_tokens: false,
-            admission_delta: 0,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::InDoubt, false, false, LifecycleAction::ReconcileRunning),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::Running,
-            emits_data_tokens: false,
-            admission_delta: 0,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::Running, false, false, LifecycleAction::AcknowledgeCancel),
-        None
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::Running, true, false, LifecycleAction::AcknowledgeCancel),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::CancelObserved,
-            emits_data_tokens: false,
-            admission_delta: 0,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::Running, true, false, LifecycleAction::Succeed),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::Succeeded,
-            emits_data_tokens: true,
-            admission_delta: -1,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::CancelObserved, true, false, LifecycleAction::Succeed),
-        None
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::InDoubt, false, false, LifecycleAction::Succeed),
-        None
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::InDoubt, false, false, LifecycleAction::Retry),
-        None
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::InDoubt, false, true, LifecycleAction::Retry),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::Retried,
-            emits_data_tokens: false,
-            admission_delta: -1,
-        })
-    );
+fn check_phase_transition_enforces_core_lifecycle_laws() {
+    let checked = (|| -> Option<()> {
+        let e_in_doubt = ev(1, 2)?;
+        let e_cancel = ev(1, 3)?;
+        let e_wrong_cancel = ev(1, 99)?;
+        assert_eq!(
+            check_phase_transition(JobLifecycle::Created, false, LifecycleAction::Submit),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Submitted { cancel_request: None },
+                emits_data_tokens: false,
+                admission_delta: 1,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Submitted { cancel_request: None },
+                false,
+                LifecycleAction::MarkRunning
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Running { cancel_request: None },
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Submitted { cancel_request: None },
+                false,
+                LifecycleAction::RequestCancel(e_cancel)
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Submitted { cancel_request: Some(e_cancel) },
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Submitted { cancel_request: Some(e_cancel) },
+                false,
+                LifecycleAction::RequestCancel(e_wrong_cancel)
+            ),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Submitted { cancel_request: None },
+                false,
+                LifecycleAction::MarkInDoubt(e_in_doubt)
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::InDoubt {
+                    in_doubt_event: e_in_doubt,
+                    cancel_request: None,
+                },
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::InDoubt { in_doubt_event: e_in_doubt, cancel_request: None },
+                false,
+                LifecycleAction::ReconcileRunning
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Running { cancel_request: None },
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn check_phase_transition_enforces_cancel_ack_and_retry_laws() {
+    let checked = (|| -> Option<()> {
+        let e_in_doubt = ev(1, 2)?;
+        let e_cancel = ev(1, 3)?;
+        let e_wrong_cancel = ev(1, 99)?;
+        let e_ack = ev(2, 4)?;
+        let deadline = Some(EpochMillis::from_millis(5_000));
+        let ack_action = |cancel_event| LifecycleAction::AcknowledgeCancel {
+            cancel_event,
+            ack_event: e_ack,
+            bounding_deadline: deadline,
+        };
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Running { cancel_request: None },
+                false,
+                ack_action(e_cancel),
+            ),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Running { cancel_request: Some(e_cancel) },
+                false,
+                ack_action(e_wrong_cancel),
+            ),
+            None
+        );
+        let observed = check_phase_transition(
+            JobLifecycle::Running { cancel_request: Some(e_cancel) },
+            false,
+            ack_action(e_cancel),
+        );
+        assert_eq!(
+            observed,
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::CancelObserved {
+                    cancel_event: e_cancel,
+                    ack_event: e_ack,
+                    bounding_deadline: deadline,
+                },
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        assert_eq!(observed.map(TransitionOutcome::next_phase), Some(JobPhase::CancelObserved));
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Running { cancel_request: Some(e_cancel) },
+                false,
+                LifecycleAction::Succeed
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Succeeded { cancel_request: Some(e_cancel) },
+                emits_data_tokens: true,
+                admission_delta: -1,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::CancelObserved {
+                    cancel_event: e_cancel,
+                    ack_event: e_ack,
+                    bounding_deadline: deadline,
+                },
+                false,
+                LifecycleAction::Succeed
+            ),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::InDoubt { in_doubt_event: e_in_doubt, cancel_request: None },
+                false,
+                LifecycleAction::Succeed
+            ),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::InDoubt { in_doubt_event: e_in_doubt, cancel_request: None },
+                false,
+                LifecycleAction::Retry
+            ),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::InDoubt { in_doubt_event: e_in_doubt, cancel_request: None },
+                true,
+                LifecycleAction::Retry
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Retried,
+                emits_data_tokens: false,
+                admission_delta: -1,
+            })
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }
 
 #[test]
 fn check_phase_transition_allows_running_mark_in_doubt_and_forbids_cancel_observed() {
-    assert_eq!(
-        check_phase_transition(JobPhase::Running, false, false, LifecycleAction::MarkInDoubt),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::InDoubt,
-            emits_data_tokens: false,
-            admission_delta: 0,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::Running, true, false, LifecycleAction::MarkInDoubt),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::InDoubt,
-            emits_data_tokens: false,
-            admission_delta: 0,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(JobPhase::CancelObserved, true, false, LifecycleAction::MarkInDoubt),
-        None
-    );
-    assert_eq!(check_phase_transition(JobPhase::InDoubt, true, true, LifecycleAction::Retry), None);
-    assert_eq!(
-        check_phase_transition(JobPhase::InDoubt, false, true, LifecycleAction::Retry),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::Retried,
-            emits_data_tokens: false,
-            admission_delta: -1,
-        })
-    );
+    let checked = (|| -> Option<()> {
+        let e_in_doubt = ev(1, 2)?;
+        let e_cancel = ev(1, 3)?;
+        let e_ack = ev(2, 4)?;
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Running { cancel_request: None },
+                false,
+                LifecycleAction::MarkInDoubt(e_in_doubt)
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::InDoubt {
+                    in_doubt_event: e_in_doubt,
+                    cancel_request: None,
+                },
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::Running { cancel_request: Some(e_cancel) },
+                false,
+                LifecycleAction::MarkInDoubt(e_in_doubt)
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::InDoubt {
+                    in_doubt_event: e_in_doubt,
+                    cancel_request: Some(e_cancel),
+                },
+                emits_data_tokens: false,
+                admission_delta: 0,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::CancelObserved {
+                    cancel_event: e_cancel,
+                    ack_event: e_ack,
+                    bounding_deadline: None,
+                },
+                false,
+                LifecycleAction::MarkInDoubt(e_in_doubt)
+            ),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::InDoubt {
+                    in_doubt_event: e_in_doubt,
+                    cancel_request: Some(e_cancel),
+                },
+                true,
+                LifecycleAction::Retry
+            ),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(
+                JobLifecycle::InDoubt { in_doubt_event: e_in_doubt, cancel_request: None },
+                true,
+                LifecycleAction::Retry
+            ),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Retried,
+                emits_data_tokens: false,
+                admission_delta: -1,
+            })
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }
 
 #[test]
 fn check_phase_transition_handles_cancel_observed_failure_reasons() {
-    assert_eq!(
-        check_phase_transition(
-            JobPhase::CancelObserved,
-            true,
-            false,
-            LifecycleAction::Fail(FailureKind::Cancelled)
-        ),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::Cancelled,
-            emits_data_tokens: false,
-            admission_delta: -1,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(
-            JobPhase::CancelObserved,
-            true,
-            false,
-            LifecycleAction::Fail(FailureKind::TimedOut)
-        ),
-        Some(TransitionOutcome {
-            next_phase: JobPhase::Failed,
-            emits_data_tokens: false,
-            admission_delta: -1,
-        })
-    );
-    assert_eq!(
-        check_phase_transition(
-            JobPhase::CancelObserved,
-            true,
-            false,
-            LifecycleAction::Fail(FailureKind::CapabilityError)
-        ),
-        None
-    );
-    assert_eq!(
-        check_phase_transition(
-            JobPhase::CancelObserved,
-            true,
-            false,
-            LifecycleAction::Fail(FailureKind::ValidationRejected)
-        ),
-        None
-    );
+    let checked = (|| -> Option<()> {
+        let e_cancel = ev(1, 3)?;
+        let e_ack = ev(2, 4)?;
+        let observed = JobLifecycle::CancelObserved {
+            cancel_event: e_cancel,
+            ack_event: e_ack,
+            bounding_deadline: Some(EpochMillis::from_millis(1_000)),
+        };
+        assert!(!check_cancel_observed_deadline_expired(observed, EpochMillis::from_millis(999)));
+        assert!(check_cancel_observed_deadline_expired(observed, EpochMillis::from_millis(1_000)));
+        assert!(!check_cancel_observed_deadline_expired(
+            JobLifecycle::Running { cancel_request: Some(e_cancel) },
+            EpochMillis::from_millis(10_000)
+        ));
+        assert!(event_ids_match(e_cancel, e_cancel));
+        assert!(!event_ids_match(e_cancel, e_ack));
+
+        assert_eq!(
+            check_phase_transition(observed, false, LifecycleAction::Fail(FailureKind::Cancelled)),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Cancelled { cancel_request: Some(e_cancel) },
+                emits_data_tokens: false,
+                admission_delta: -1,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(observed, false, LifecycleAction::Fail(FailureKind::TimedOut)),
+            Some(TransitionOutcome {
+                next_lifecycle: JobLifecycle::Failed { cancel_request: Some(e_cancel) },
+                emits_data_tokens: false,
+                admission_delta: -1,
+            })
+        );
+        assert_eq!(
+            check_phase_transition(
+                observed,
+                false,
+                LifecycleAction::Fail(FailureKind::CapabilityError)
+            ),
+            None
+        );
+        assert_eq!(
+            check_phase_transition(
+                observed,
+                false,
+                LifecycleAction::Fail(FailureKind::ValidationRejected)
+            ),
+            None
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }
 
 #[test]
 fn check_phase_transition_handles_open_and_terminal_failure_reasons() {
     assert_eq!(
         check_phase_transition(
-            JobPhase::Created,
-            false,
+            JobLifecycle::Created,
             false,
             LifecycleAction::Fail(FailureKind::Cancelled)
         ),
         Some(TransitionOutcome {
-            next_phase: JobPhase::Cancelled,
+            next_lifecycle: JobLifecycle::Cancelled { cancel_request: None },
             emits_data_tokens: false,
             admission_delta: 0,
         })
     );
     assert_eq!(
         check_phase_transition(
-            JobPhase::Created,
-            false,
+            JobLifecycle::Created,
             false,
             LifecycleAction::Fail(FailureKind::ValidationRejected)
         ),
         Some(TransitionOutcome {
-            next_phase: JobPhase::Failed,
+            next_lifecycle: JobLifecycle::Failed { cancel_request: None },
             emits_data_tokens: false,
             admission_delta: 0,
         })
     );
     assert_eq!(
         check_phase_transition(
-            JobPhase::Submitted,
-            false,
+            JobLifecycle::Submitted { cancel_request: None },
             false,
             LifecycleAction::Fail(FailureKind::Cancelled)
         ),
         Some(TransitionOutcome {
-            next_phase: JobPhase::Cancelled,
+            next_lifecycle: JobLifecycle::Cancelled { cancel_request: None },
             emits_data_tokens: false,
             admission_delta: -1,
         })
     );
     assert_eq!(
         check_phase_transition(
-            JobPhase::Running,
-            false,
+            JobLifecycle::Running { cancel_request: None },
             false,
             LifecycleAction::Fail(FailureKind::CapabilityError)
         ),
         Some(TransitionOutcome {
-            next_phase: JobPhase::Failed,
+            next_lifecycle: JobLifecycle::Failed { cancel_request: None },
             emits_data_tokens: false,
             admission_delta: -1,
         })
     );
     assert_eq!(
         check_phase_transition(
-            JobPhase::Succeeded,
-            false,
+            JobLifecycle::Succeeded { cancel_request: None },
             false,
             LifecycleAction::Fail(FailureKind::TimedOut)
         ),
@@ -420,36 +579,61 @@ fn check_late_notification_allowed_enforces_phase_and_cap() {
 }
 
 mod check_retry_evidence_allowed {
+    use symbiote_event_log::EventId;
+
     use super::super::check_retry_evidence_allowed;
-    use crate::domain::{JobPhase, RetryEvidenceCount};
+    use crate::domain::{JobLifecycle, RetryEvidenceCount};
 
     #[test]
     fn enforces_in_doubt_cancel_and_per_job_cap() {
-        assert_eq!(
-            check_retry_evidence_allowed(JobPhase::InDoubt, false, RetryEvidenceCount::ZERO)
+        let checked = (|| -> Option<()> {
+            let in_doubt_ev = EventId::try_new(1, 2).ok()?;
+            let cancel_ev = EventId::try_new(1, 3).ok()?;
+            let ack_ev = EventId::try_new(2, 4).ok()?;
+            assert_eq!(
+                check_retry_evidence_allowed(
+                    JobLifecycle::InDoubt { in_doubt_event: in_doubt_ev, cancel_request: None },
+                    RetryEvidenceCount::ZERO
+                )
                 .map(RetryEvidenceCount::as_u8),
-            Some(1)
-        );
-        assert_eq!(
-            check_retry_evidence_allowed(JobPhase::InDoubt, false, RetryEvidenceCount::MAX),
-            None
-        );
-        assert_eq!(
-            check_retry_evidence_allowed(JobPhase::InDoubt, true, RetryEvidenceCount::ZERO),
-            None
-        );
-        for phase in [
-            JobPhase::Created,
-            JobPhase::Submitted,
-            JobPhase::Running,
-            JobPhase::CancelObserved,
-            JobPhase::Succeeded,
-            JobPhase::Failed,
-            JobPhase::Cancelled,
-            JobPhase::Retried,
-        ] {
-            assert_eq!(check_retry_evidence_allowed(phase, false, RetryEvidenceCount::ZERO), None);
-        }
+                Some(1)
+            );
+            assert_eq!(
+                check_retry_evidence_allowed(
+                    JobLifecycle::InDoubt { in_doubt_event: in_doubt_ev, cancel_request: None },
+                    RetryEvidenceCount::MAX
+                ),
+                None
+            );
+            assert_eq!(
+                check_retry_evidence_allowed(
+                    JobLifecycle::InDoubt {
+                        in_doubt_event: in_doubt_ev,
+                        cancel_request: Some(cancel_ev),
+                    },
+                    RetryEvidenceCount::ZERO
+                ),
+                None
+            );
+            for lifecycle in [
+                JobLifecycle::Created,
+                JobLifecycle::Submitted { cancel_request: None },
+                JobLifecycle::Running { cancel_request: None },
+                JobLifecycle::CancelObserved {
+                    cancel_event: cancel_ev,
+                    ack_event: ack_ev,
+                    bounding_deadline: None,
+                },
+                JobLifecycle::Succeeded { cancel_request: None },
+                JobLifecycle::Failed { cancel_request: None },
+                JobLifecycle::Cancelled { cancel_request: None },
+                JobLifecycle::Retried,
+            ] {
+                assert_eq!(check_retry_evidence_allowed(lifecycle, RetryEvidenceCount::ZERO), None);
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }
 

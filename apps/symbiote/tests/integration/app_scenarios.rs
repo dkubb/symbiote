@@ -5737,8 +5737,8 @@ fn seed_app_37_in_doubt_session(state_dir: &Path) -> Option<()> {
     }
     let j2 = JobId::const_new::<2>();
     let j3 = JobId::const_new::<3>();
-    assert_eq!(coord.view().job(j2)?.phase, JobPhase::Running);
-    assert_eq!(coord.view().job(j3)?.phase, JobPhase::Running);
+    assert_eq!(coord.view().job(j2)?.phase(), JobPhase::Running);
+    assert_eq!(coord.view().job(j3)?.phase(), JobPhase::Running);
     drop(coord.request_cancel(j3).ok()?);
     drop(coord.mark_in_doubt(j2).ok()?);
     drop(coord.mark_in_doubt(j3).ok()?);

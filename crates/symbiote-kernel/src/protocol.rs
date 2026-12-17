@@ -10,8 +10,8 @@ use symbiote_petri::{
 
 use crate::domain::{
     ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, EpochMillis, FailureKind, JobId,
-    JobPhase, KernelToken, RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, SessionId, SessionRunSalt, SpliceRejectionReason,
+    JobLifecycle, JobPhase, KernelToken, RetrySafetyEvidence, RevisionId, ScopeDrainState,
+    ScopeInstanceId, ScopeOutputState, SessionId, SessionRunSalt, SpliceRejectionReason,
 };
 
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
@@ -862,10 +862,8 @@ pub struct JobRecord {
     pub transition: TransitionId,
     /// Atomic `CapabilityId` executed by this `Job`.
     pub capability: CapabilityId,
-    /// Current lifecycle [`JobPhase`].
-    pub phase: JobPhase,
-    /// `true` when a cooperative cancellation signal is active on this `Job`.
-    pub cancel_requested: bool,
+    /// Current data-carrying [`JobLifecycle`] state.
+    pub lifecycle: JobLifecycle,
     /// Consumed input tokens paired with their declared [`PortKind`] in declared port order.
     pub input_tokens: Vec<(PortKind, KernelToken)>,
     /// View-independent `CausalDepth` of the event that created this `Job`.
@@ -875,6 +873,43 @@ pub struct JobRecord {
     /// Optional content-addressed [`ArtifactDigest`] recorded on `JobSubmitted`.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub producer_descriptor_id: Option<ArtifactDigest>,
+}
+
+impl JobRecord {
+    /// Return the coarse [`JobPhase`] projected from [`Self::lifecycle`].
+    #[inline]
+    #[must_use]
+    pub const fn phase(&self) -> JobPhase {
+        self.lifecycle.phase()
+    }
+
+    /// Return `true` when [`Self::lifecycle`] holds a `Fact::CancelRequested` `EventId`.
+    #[inline]
+    #[must_use]
+    pub const fn is_cancel_requested(&self) -> bool {
+        self.lifecycle.is_cancel_requested()
+    }
+
+    /// Return the accepted `Fact::CancelRequested` `EventId` held by [`Self::lifecycle`], if any.
+    #[inline]
+    #[must_use]
+    pub const fn cancel_requested_event(&self) -> Option<EventId> {
+        self.lifecycle.cancel_requested_event()
+    }
+
+    /// Return the accepted `Fact::JobInDoubt` `EventId` when in `InDoubt`, or `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub const fn in_doubt_event(&self) -> Option<EventId> {
+        self.lifecycle.in_doubt_event()
+    }
+
+    /// Return the optional bounding deadline when in `CancelObserved`, or `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub const fn cancel_observed_deadline(&self) -> Option<EpochMillis> {
+        self.lifecycle.cancel_observed_deadline()
+    }
 }
 
 #[cfg(test)]

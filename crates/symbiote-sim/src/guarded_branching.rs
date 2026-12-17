@@ -5,9 +5,7 @@ use std::collections::BTreeSet;
 use symbiote_atlas::{InMemoryPatternCatalog, guarded_branch};
 use symbiote_context::ContextStore;
 use symbiote_event_log::EventId;
-use symbiote_kernel::{
-    CapabilityId, ExecutionView, Fact, JobId, JobPhase, SessionId, UnmatchedDataToken,
-};
+use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, SessionId, UnmatchedDataToken};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{Coordinator, DeterministicEnv, EventLogStore, TickKind, TickOutcome};
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
@@ -539,9 +537,7 @@ fn collect_executed_branches(view: ExecutionView<'_>) -> Vec<CapabilityId> {
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {
     for accepted in view.event_log().accepted() {
         if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload()
-            && view
-                .job(*job)
-                .is_some_and(|rec| rec.phase == JobPhase::InDoubt && !rec.cancel_requested)
+            && view.job(*job).is_some_and(|rec| rec.lifecycle.can_retry())
         {
             return Some((*job, accepted.id()));
         }

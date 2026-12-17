@@ -1315,7 +1315,7 @@ mod check_fingerprint_match {
 
     use symbiote_event_log::CausalDepth;
     use symbiote_kernel::{
-        CreatedJobSummary, JobPhase, JobRecord, KernelToken, ReadyTransition, SpliceAdmissibility,
+        CreatedJobSummary, JobRecord, KernelToken, ReadyTransition, SpliceAdmissibility,
         UnmatchedDataToken,
     };
     use symbiote_petri::{Marking, PlaceId};
@@ -1392,8 +1392,7 @@ mod check_fingerprint_match {
                     revision: INITIAL_REVISION_ID,
                     transition: TransitionId::const_new::<1>(),
                     capability: CapabilityId::const_new::<1>(),
-                    phase: JobPhase::Created,
-                    cancel_requested: false,
+                    lifecycle: symbiote_kernel::JobLifecycle::Created,
                     input_tokens: Vec::new(),
                     causal_depth: CausalDepth::ZERO,
                     deadline_epoch_ms: None,
@@ -3779,7 +3778,7 @@ mod verify_producer_provenance {
     #[test]
     fn negative_controls_cover_lineage_bijection_and_submitted_record_failures() {
         use symbiote_event_log::CausalDepth;
-        use symbiote_kernel::{ArtifactDigest, JobPhase, JobRecord};
+        use symbiote_kernel::{ArtifactDigest, JobRecord};
 
         use super::super::{
             check_cancel_lineage_facts, verify_context_entries_bijection, verify_submitted_record,
@@ -3831,8 +3830,7 @@ mod verify_producer_provenance {
                     revision: INITIAL_REVISION_ID,
                     transition: TransitionId::const_new::<1>(),
                     capability: CapabilityId::const_new::<1>(),
-                    phase: JobPhase::Submitted,
-                    cancel_requested: false,
+                    lifecycle: symbiote_kernel::JobLifecycle::Submitted { cancel_request: None },
                     input_tokens: Vec::new(),
                     causal_depth: CausalDepth::ZERO,
                     deadline_epoch_ms: None,

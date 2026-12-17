@@ -1430,13 +1430,13 @@ where
         let Some(record) = self.persisted.view().job(job) else {
             return Err(RuntimeError::Kernel(KernelError::UnknownJob(job)));
         };
-        if record.phase != JobPhase::InDoubt {
+        if record.phase() != JobPhase::InDoubt {
             return Err(RuntimeError::Kernel(KernelError::InvalidPhaseTransition {
                 job,
-                phase: record.phase,
+                phase: record.phase(),
             }));
         }
-        if !record.cancel_requested {
+        if !record.is_cancel_requested() {
             return Err(RuntimeError::Kernel(KernelError::CancelNotRequested(job)));
         }
         let accepted = self.apply_coordinator_command(Command::ReportFailure {
@@ -2196,7 +2196,7 @@ where
 
 fn recovered_reconcile_command(view: ExecutionView<'_>, job: JobId) -> Option<Command> {
     let rec = view.job(job)?;
-    match rec.phase {
+    match rec.phase() {
         JobPhase::Submitted | JobPhase::Running => Some(Command::MarkInDoubt { job }),
         JobPhase::CancelObserved => {
             Some(Command::ReportFailure { job, reason: FailureKind::Cancelled })
@@ -2221,7 +2221,7 @@ fn collect_cancel_observed_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
     let mut observed = BTreeSet::new();
     for accepted in view.event_log().accepted() {
         if let Fact::CancelAcknowledged { job, .. } = accepted.payload()
-            && view.job(*job).is_some_and(|rec| rec.phase == JobPhase::CancelObserved)
+            && view.job(*job).is_some_and(|rec| rec.phase() == JobPhase::CancelObserved)
         {
             let _ = observed.insert(*job);
         }
@@ -2672,17 +2672,17 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
                 })
         }),
         WorkerReport::Started { job } => {
-            view.job(*job).is_some_and(|rec| rec.phase == JobPhase::Running)
+            view.job(*job).is_some_and(|rec| rec.phase() == JobPhase::Running)
                 && last_phase_transition_for_job(accepted, *job)
                     == Some((JobPhase::Submitted, JobPhase::Running))
         }
         WorkerReport::Reconciled { job } => {
-            view.job(*job).is_some_and(|rec| rec.phase == JobPhase::Running)
+            view.job(*job).is_some_and(|rec| rec.phase() == JobPhase::Running)
                 && last_phase_transition_for_job(accepted, *job)
                     == Some((JobPhase::InDoubt, JobPhase::Running))
         }
         WorkerReport::RetryEvidence { job, evidence } => {
-            view.job(*job).is_some_and(|rec| rec.phase == JobPhase::InDoubt)
+            view.job(*job).is_some_and(|rec| rec.phase() == JobPhase::InDoubt)
                 && has_retry_evidence_in_current_in_doubt(accepted, *job, *evidence)
         }
         WorkerReport::InDoubt { .. } | WorkerReport::LateNotification { .. } => false,
@@ -2696,7 +2696,7 @@ fn is_capped_late_notification<Item>(view: ExecutionView<'_>, report: &WorkerRep
     let Some((record, count)) = view.job(*job).zip(view.late_notification_count(*job)) else {
         return false;
     };
-    matches!(record.phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
+    matches!(record.phase(), JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
         && (!count.can_record() || !view.session_late_notification_count().can_record())
 }
 
@@ -2707,10 +2707,10 @@ fn is_capped_retry_evidence<Item>(view: ExecutionView<'_>, report: &WorkerReport
     let Some(record) = view.job(*job) else {
         return false;
     };
-    if record.phase != JobPhase::InDoubt {
+    if record.phase() != JobPhase::InDoubt {
         return false;
     }
-    if record.cancel_requested {
+    if record.is_cancel_requested() {
         return true;
     }
     view.retry_evidence_count(*job).is_some_and(|count| !count.can_record())
@@ -3207,10 +3207,9 @@ where
         }
         WorkerReport::CancelAcknowledged { job } => {
             if requires_cancel_token
-                && persisted
-                    .view()
-                    .job(*job)
-                    .is_some_and(|rec| rec.phase == JobPhase::Running && rec.cancel_requested)
+                && persisted.view().job(*job).is_some_and(|rec| {
+                    rec.phase() == JobPhase::Running && rec.is_cancel_requested()
+                })
             {
                 // Uncorrelated CancelAcknowledged from a token-enforcing worker must be refused
                 // cleanly via the kernel without transitioning Running -> CancelObserved.
@@ -3223,7 +3222,7 @@ where
             Ok((Command::AcknowledgeCancel { job: *job, cancel_event: Some(*cancel_event) }, None))
         }
         WorkerReport::Failed { job, reason } => {
-            if persisted.view().job(*job).is_some_and(|rec| rec.phase == JobPhase::Created) {
+            if persisted.view().job(*job).is_some_and(|rec| rec.phase() == JobPhase::Created) {
                 // Workers only observe admitted Jobs; route premature Created failures
                 // to a kernel-refused transition so EventId rejection persists cleanly
                 // without killing undispatched work.
@@ -3269,7 +3268,7 @@ where
     P: PatternCatalog<CapabilityId, GuardTag>,
     C: ContextStoreSink<Item>,
 {
-    if persisted.view().job(job).is_none_or(|rec| rec.phase != JobPhase::Running) {
+    if persisted.view().job(job).is_none_or(|rec| rec.phase() != JobPhase::Running) {
         return Ok((
             Command::ReportSuccess {
                 job,

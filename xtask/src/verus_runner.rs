@@ -695,6 +695,11 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "check_cancel_observed_deadline_expired",
+        ensures: "out == spec_cancel_observed_deadline_expired (lifecycle , now)",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
         fn_name: "check_composite_entry_outcome",
         ensures: "out == spec_composite_entry_outcome_from_first (first_consumed_tag , default_outcome) , first_consumed_tag matches Some (tag) ==> out == tag , first_consumed_tag is None ==> out == default_outcome",
     },
@@ -711,12 +716,12 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-kernel/src/proofs.rs",
         fn_name: "check_phase_transition",
-        ensures: "out == spec_valid_transition (phase , cancel_requested , has_retry_evidence , action) , out matches Some (res) ==> (res . emits_data_tokens ==> action == LifecycleAction :: Succeed) , (phase == JobPhase :: CancelObserved && action == LifecycleAction :: Succeed) ==> out is None , (phase == JobPhase :: CancelObserved && action == LifecycleAction :: MarkInDoubt) ==> out is None , (action == LifecycleAction :: Retry && ! has_retry_evidence) ==> out is None , (action == LifecycleAction :: Retry && cancel_requested) ==> out is None , out matches Some (res) ==> (res . next_phase == JobPhase :: Running ==> (phase == JobPhase :: Submitted || phase == JobPhase :: InDoubt)) , out matches Some (res) ==> (spec_admitted_weight (res . next_phase) - spec_admitted_weight (phase) == res . admission_delta as int)",
+        ensures: "out == spec_valid_transition (lifecycle , has_retry_evidence , action) , out matches Some (res) ==> (res . emits_data_tokens ==> action == LifecycleAction :: Succeed) , (lifecycle . spec_phase () == JobPhase :: CancelObserved && action == LifecycleAction :: Succeed) ==> out is None , (lifecycle . spec_phase () == JobPhase :: CancelObserved && action matches LifecycleAction :: MarkInDoubt (_)) ==> out is None , (action == LifecycleAction :: Retry && ! has_retry_evidence) ==> out is None , (action == LifecycleAction :: Retry && lifecycle . spec_is_cancel_requested ()) ==> out is None , out matches Some (res) ==> (res . next_lifecycle . spec_phase () == JobPhase :: Running ==> (lifecycle . spec_phase () == JobPhase :: Submitted || lifecycle . spec_phase () == JobPhase :: InDoubt || (lifecycle . spec_phase () == JobPhase :: Running && action matches LifecycleAction :: RequestCancel (_)))) , out matches Some (res) ==> (spec_admitted_weight (res . next_lifecycle . spec_phase ()) - spec_admitted_weight (lifecycle . spec_phase ()) == res . admission_delta as int)",
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-kernel/src/proofs.rs",
         fn_name: "check_retry_evidence_allowed",
-        ensures: "spec_valid_retry_evidence (phase , cancel_requested , recorded_count) <==> out is Some , out matches Some (next) ==> (matches ! (phase , JobPhase :: InDoubt) && ! cancel_requested && next @ == recorded_count @ + 1 && next @ <= 16) , ! matches ! (phase , JobPhase :: InDoubt) ==> out is None , cancel_requested ==> out is None , ! recorded_count . spec_can_record () ==> out is None",
+        ensures: "spec_valid_retry_evidence (lifecycle , recorded_count) <==> out is Some , out matches Some (next) ==> (lifecycle . spec_can_retry () && next @ == recorded_count @ + 1 && next @ <= 16) , ! lifecycle . spec_can_retry () ==> out is None , ! recorded_count . spec_can_record () ==> out is None",
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-kernel/src/proofs.rs",
@@ -742,6 +747,11 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
         rel_path: "crates/symbiote-kernel/src/proofs.rs",
         fn_name: "checked_provenance_join_len",
         ensures: "out matches Some (total) ==> (total as int == spec_sum (delta_lens @) && total <= KERNEL_MAX_CONTEXT_ITEMS) , out is None ==> spec_sum (delta_lens @) > KERNEL_MAX_CONTEXT_ITEMS",
+    },
+    ExportedHelperEnsures {
+        rel_path: "crates/symbiote-kernel/src/proofs.rs",
+        fn_name: "event_ids_match",
+        ensures: "out == spec_event_ids_match (a , b)",
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-scheduler/src/proofs.rs",

@@ -5709,7 +5709,10 @@ mod concurrent_cli_worker_port {
                 drop(coord.tick().ok()?);
                 drop(coord.tick().ok()?);
                 assert_eq!(
-                    coord.view().job(JobId::const_new::<1>()).map(|j| j.phase),
+                    coord
+                        .view()
+                        .job(JobId::const_new::<1>())
+                        .map(symbiote_kernel::JobRecord::phase),
                     Some(JobPhase::Failed)
                 );
                 assert_eq!(

@@ -499,7 +499,10 @@ mod faulty_event_log_store {
         assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(before.worker_mut().step_delivery(), 1);
         assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-        assert_eq!(before.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(
+            before.view().job(j1).map(symbiote_kernel::JobRecord::phase),
+            Some(JobPhase::Running)
+        );
         assert_eq!(before.worker_mut().step_delivery(), 1);
 
         let mut failing_store =
@@ -516,7 +519,10 @@ mod faulty_event_log_store {
         .ok()?;
 
         assert!(matches!(failing_coord.tick(), Err(RuntimeError::Store(_))));
-        assert_eq!(failing_coord.view().job(j1).map(|r| r.phase), Some(JobPhase::Running));
+        assert_eq!(
+            failing_coord.view().job(j1).map(symbiote_kernel::JobRecord::phase),
+            Some(JobPhase::Running)
+        );
         let store = failing_coord.store().inner().clone();
         let worker = failing_coord.worker().clone();
         let contexts = failing_coord.contexts().clone();
@@ -570,7 +576,10 @@ mod faulty_event_log_store {
                 TickOutcome::Progressed(ref acc)
                     if matches!(acc.payload(), Fact::JobInDoubt { job, .. } if *job == j1)
             ));
-            assert_eq!(fresh.view().job(j1).map(|r| r.phase), Some(JobPhase::InDoubt));
+            assert_eq!(
+                fresh.view().job(j1).map(symbiote_kernel::JobRecord::phase),
+                Some(JobPhase::InDoubt)
+            );
 
             let evidence = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
             fresh

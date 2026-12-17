@@ -2859,8 +2859,14 @@ pub(super) mod execution_state {
                 let mut replayed = ExecutionState::replay(raw_log.accepted()).ok()?;
                 let replayed_ctx =
                     ExecutionState::replay_with_contexts(raw_log.accepted(), &store).ok()?;
-                assert_eq!(replayed.view().job(job).map(|r| r.phase), Some(JobPhase::InDoubt));
-                assert_eq!(replayed.view().job(job).map(|r| r.cancel_requested), Some(true));
+                assert_eq!(
+                    replayed.view().job(job).map(crate::JobRecord::phase),
+                    Some(JobPhase::InDoubt)
+                );
+                assert_eq!(
+                    replayed.view().job(job).map(crate::JobRecord::is_cancel_requested),
+                    Some(true)
+                );
                 assert_eq!(
                     replayed.view().retry_evidence_count(job),
                     Some(RetryEvidenceCount::const_new::<1>())
@@ -5306,7 +5312,10 @@ pub(super) mod execution_view {
                         supplied: wrong_ev,
                     }))
                 );
-                assert_eq!(state.view().job(job).map(|r| r.phase), Some(JobPhase::Running));
+                assert_eq!(
+                    state.view().job(job).map(crate::JobRecord::phase),
+                    Some(JobPhase::Running)
+                );
 
                 // Matching token transitions Running -> CancelObserved cleanly.
                 drop(
@@ -5317,7 +5326,10 @@ pub(super) mod execution_view {
                         ))
                         .ok()?,
                 );
-                assert_eq!(state.view().job(job).map(|r| r.phase), Some(JobPhase::CancelObserved));
+                assert_eq!(
+                    state.view().job(job).map(crate::JobRecord::phase),
+                    Some(JobPhase::CancelObserved)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
