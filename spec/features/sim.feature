@@ -236,3 +236,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When chaos simulations run alongside negative-control probes for cancel lineage, splice revision collision, worker ownership retention, stranded non-terminal Jobs, secret echo, working directory mismatch, and under-fired fault sweeps
       Then every valid chaos simulation satisfies all strict default oracles cleanly
       And every negative-control defect fails closed with its exact typed oracle error
+
+  Rule: Tier 0 direct reference models and precondition-aware kernel fuzzing enforce boundary conformance
+
+    @SIM-25 @DST
+    Scenario: Tier 0 Petri, EventLog, Context, and Scheduler models and targeted kernel refusal fuzzing satisfy independent reference contracts
+      Given seeded Tier 0 conformance models for PetriNet, EventLog, Context, and Scheduler alongside a precondition-aware kernel refusal fuzzer
+      When each Tier 0 model executes randomized operations, boundary cap checks, and persistence rollback probes across bounded seed windows
+      Then PetriNet firing and splice rewrites match the independent multiset model while invalid nets and depth overflows fail closed
+      And EventLog causal depths, rejected-set saturation, and restore paths match the independent causal model identically
+      And Context joins, ContextStore bijections, Scheduler four-state dispositions, and targeted kernel refusals preserve state fingerprints and replay confluence

@@ -32,6 +32,7 @@ mod scenario;
 mod scheduler_stress;
 mod store;
 mod sweep;
+mod tier0_models;
 mod worker;
 
 #[cfg(feature = "adapters")]
@@ -150,5 +151,10 @@ pub use crate::scheduler_stress::{
 pub use crate::store::FaultyEventLogStore;
 pub use crate::sweep::{
     ContinuousSweepMetrics, run_continuous_sweep, run_continuous_sweep_with_seeds,
+};
+pub use crate::tier0_models::{
+    ContextModelReport, EventLogModelReport, KernelTargetedReport, PetriModelReport,
+    SchedulerModelReport, run_kernel_targeted_fuzz, run_tier0_context_model,
+    run_tier0_event_log_model, run_tier0_petri_model, run_tier0_scheduler_model,
 };
 pub use crate::worker::{CancelRaceMode, CapabilityBehavior, SimWorker};

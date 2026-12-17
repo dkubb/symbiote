@@ -1473,3 +1473,25 @@ fn sim_24_strict_default_oracles_enforce_lineage_ownership_isolation_secret_work
         Err(OracleError::InsufficientFaultsFired { fault_class: "crashes", .. })
     ));
 }
+
+/// Bound to `spec/features/sim.feature` (`@SIM-25`).
+#[test]
+fn sim_25_tier0_direct_models_and_kernel_targeted_refusal_fuzz_match_independent_oracles() {
+    use symbiote_sim::{
+        run_kernel_targeted_fuzz, run_tier0_context_model, run_tier0_event_log_model,
+        run_tier0_petri_model, run_tier0_scheduler_model,
+    };
+
+    for seed in 1u64..=12 {
+        let petri = run_tier0_petri_model(seed);
+        assert!(petri.is_ok(), "tier0 petri seed {seed} failed: {petri:?}");
+        let log = run_tier0_event_log_model(seed);
+        assert!(log.is_ok(), "tier0 event-log seed {seed} failed: {log:?}");
+        let ctx = run_tier0_context_model(seed);
+        assert!(ctx.is_ok(), "tier0 context seed {seed} failed: {ctx:?}");
+        let sched = run_tier0_scheduler_model(seed);
+        assert!(sched.is_ok(), "tier0 scheduler seed {seed} failed: {sched:?}");
+        let kernel = run_kernel_targeted_fuzz(seed);
+        assert!(kernel.is_ok(), "kernel targeted seed {seed} failed: {kernel:?}");
+    }
+}
