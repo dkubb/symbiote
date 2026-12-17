@@ -226,7 +226,7 @@ fn canonicalize_and_anchor_dir_with_dyn(
     Ok((canonical_dir, dir_anchor))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn canonicalize_and_anchor_dir_with<A>(
     dir: &Path,
     mut anchor_fn: A,

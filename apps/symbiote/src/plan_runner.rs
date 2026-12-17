@@ -52,8 +52,7 @@ pub(crate) use self::resume::restore_rejected_ids;
 use self::bindings::{
     MAX_PLAN_BINDINGS_BYTES, PersistedRunConfig, PlanBindingsSaveOps, SessionRunConfig,
     decode_plan_bindings_bytes, remove_plan_file_ignoring_not_found_with, save_plan_bindings,
-    save_plan_bindings_bytes_with_anchor_and_ops, save_plan_bindings_bytes_with_ops,
-    save_plan_bindings_with_dir_sync, write_and_sync_plan_file,
+    save_plan_bindings_bytes_with_ops, save_plan_bindings_with_dir_sync, write_and_sync_plan_file,
 };
 use self::bindings::{
     PersistedPlanBindings, PublishedPlanBindings, SerializedPlanBindings,
@@ -63,8 +62,8 @@ use self::bindings::{
 #[cfg(all(test, unix))]
 use self::bindings::{
     remove_owned_plan_file_for_check, remove_temp_plan_after_link_with_checks,
-    rollback_owned_plan_file_with_sync, verify_published_plan_target_with_recovery,
-    verify_temp_plan_file_with_recovery,
+    rollback_owned_plan_file_with_sync, save_plan_bindings_bytes_with_anchor_and_ops,
+    verify_published_plan_target_with_recovery, verify_temp_plan_file_with_recovery,
 };
 #[cfg(test)]
 use self::execution::{
@@ -81,11 +80,10 @@ use self::ndjson::{
     format_report_refused_ndjson,
 };
 use self::platform::PlanDirAnchor;
-#[cfg(test)]
-use self::platform::{PlanFileIdentity, PlanPathIdentityCheck, create_temp_plan_bindings_file};
 #[cfg(all(test, unix))]
 use self::platform::{
-    cleanup_uninspected_temp_plan_file_for_meta, create_temp_plan_bindings_file_with,
+    PlanFileIdentity, PlanPathIdentityCheck, cleanup_uninspected_temp_plan_file_for_meta,
+    create_temp_plan_bindings_file, create_temp_plan_bindings_file_with,
     ensure_plan_dir_identity_matches, plan_path_identity_check,
 };
 #[cfg(test)]

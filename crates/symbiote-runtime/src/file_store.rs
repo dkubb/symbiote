@@ -37,15 +37,10 @@ use self::locking::{
     ensure_existing_session_dir, ensure_session_dir, io_backend_error, remove_path,
     truncate_and_sync_file,
 };
-#[cfg(test)]
-use self::locking::{
-    canonicalize_and_anchor_dir_with, ensure_dir_durable_with, hard_link_path,
-    remove_file_ignoring_not_found_with, remove_owned_locked_file_for_check,
-    rollback_single_event_error,
-};
 #[cfg(all(test, unix))]
 use self::locking::{
-    CreateLockedError, remove_temp_after_link_with_checks, rollback_published_log_error,
+    CreateLockedError, canonicalize_and_anchor_dir_with, remove_owned_locked_file_for_check,
+    remove_temp_after_link_with_checks, rollback_published_log_error, rollback_single_event_error,
     verify_temp_locked_file_with_recovery,
 };
 #[cfg(test)]
@@ -56,12 +51,11 @@ use self::platform::{
     DirAnchor, OpenReadOnlyRegularError, ensure_locked_file_still_at_path,
     open_readonly_regular_file,
 };
-#[cfg(test)]
-use self::platform::{PathIdentityCheck, sync_dir};
 #[cfg(all(test, unix))]
 use self::platform::{
-    dir_identity_check, ensure_dir_identity_matches, ensure_locked_file_still_at_path_for_check,
-    finalize_published_locked_file_with, locked_file_identity_check,
+    PathIdentityCheck, dir_identity_check, ensure_dir_identity_matches,
+    ensure_locked_file_still_at_path_for_check, finalize_published_locked_file_with,
+    locked_file_identity_check,
 };
 #[cfg(test)]
 use self::snapshot::{
@@ -1475,7 +1469,7 @@ impl SessionPersistence {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn open_session_logs_with_hook_and_ops<Item, E, F, B, S, T, R>(
         &self,
         guard: F,
