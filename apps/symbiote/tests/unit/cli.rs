@@ -1668,3 +1668,35 @@ mod cli_env_passthrough {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod requested_output_format_os {
+    use super::*;
+
+    #[test]
+    fn detects_json_flag_before_double_dash_and_ignores_flag_values() {
+        assert_eq!(
+            super::super::requested_output_format_os(["status", "/missing", "--json"]),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            super::super::requested_output_format_os(["status", "/missing"]),
+            OutputFormat::Text
+        );
+        assert_eq!(
+            super::super::requested_output_format_os(["run-plan", "--", "--json"]),
+            OutputFormat::Text
+        );
+        assert_eq!(
+            super::super::requested_output_format_os(["run", "--goal", "plain-value", "--json",]),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            super::super::requested_output_format_os(["run", "--state-dir", "--json"]),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            super::super::requested_output_format_os(["run", "--goal", "ship"]),
+            OutputFormat::Text
+        );
+    }
+}

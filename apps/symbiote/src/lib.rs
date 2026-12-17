@@ -319,12 +319,13 @@ pub use crate::cli::{
     MAX_PLAN_CAPACITY, MaxBlockedPolls, MaxTicks, OutputFormat, PlanCapacity, PlanFilterMode,
     PlanPath, PollIntervalMs, ProviderChoice, ReconcileEvidence, ReconcileOptions, ReconcileTarget,
     ResumeMode, RunOptions, RunPlanOptions, SeedCount, StateDirPath, StatusOptions, parse_cli_args,
-    parse_cli_args_os, usage_text,
+    parse_cli_args_os, requested_output_format_os, usage_text,
 };
 pub use crate::format::{
-    CliOutputFormatVersion, format_demo_report, format_dst_reports, format_plan_dry_run,
-    format_plan_execution_output, format_plan_run_summary, format_provider_schema,
-    format_reconcile_summary, format_session_status, format_session_summary,
+    CliOutputFormatVersion, format_cli_error, format_demo_report, format_dst_reports,
+    format_plan_dry_run, format_plan_execution_output, format_plan_run_summary,
+    format_provider_schema, format_reconcile_summary, format_session_status,
+    format_session_summary,
 };
 pub use crate::plan_runner::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
@@ -340,7 +341,7 @@ pub use crate::reconcile::{
 };
 pub use crate::session::{
     AppError, BudgetStopResumability, CAP_CODE, CAP_DRAFT, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,
-    CAP_TESTS, CAP_VERIFY, CliExitCode, DEFAULT_SESSION_CAPACITY, EXIT_CODE_FAILURE,
+    CAP_TESTS, CAP_VERIFY, CliErrorKind, CliExitCode, DEFAULT_SESSION_CAPACITY, EXIT_CODE_FAILURE,
     EXIT_CODE_IN_DOUBT, EXIT_CODE_RESUMABLE_STOP, EXIT_CODE_SUCCESS, EXIT_CODE_USAGE, EventCount,
     HaltKind, MAX_SCOPE_ROLLUPS, PATTERN_FAN_OUT_IMPLEMENT, PATTERN_REMEDIATION, ScopeRollupList,
     ScopeRollupListError, SessionSummary, build_cli_provider_config, build_starter_catalog,

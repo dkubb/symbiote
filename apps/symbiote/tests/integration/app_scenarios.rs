@@ -5297,3 +5297,72 @@ fn app_34_cli_help_output_omits_internal_rust_symbol_names() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/app.feature` (`@APP-35`).
+#[test]
+fn app_35_json_flag_emits_structured_json_errors_preserving_closed_exit_codes() {
+    let checked = (|| -> Option<()> {
+        let bin = env!("CARGO_BIN_EXE_sym");
+        let canary = "SECRET_JSON_ERROR_CANARY_9911";
+
+        let parse_out =
+            Command::new(bin).args(["run", "--unknown-flag", "--json"]).output().ok()?;
+        assert_eq!(parse_out.status.code(), Some(2));
+        assert_eq!(parse_out.stdout, [] as [u8; 0]);
+        let parse_val: Value = serde_json::from_slice(&parse_out.stderr).ok()?;
+        assert_eq!(parse_val["format_version"], json!(1));
+        assert_eq!(parse_val["error"]["kind"], json!("parse"));
+        assert_ne!(parse_val["error"]["message"].as_str()?, "");
+
+        let secret_out = Command::new(bin)
+            .args([
+                "run",
+                "--provider",
+                "codex",
+                "--goal",
+                "test",
+                &format!("--api-key={canary}"),
+                "--json",
+            ])
+            .output()
+            .ok()?;
+        assert_eq!(secret_out.status.code(), Some(2));
+        assert_eq!(secret_out.stdout, [] as [u8; 0]);
+        let secret_stderr = String::from_utf8(secret_out.stderr).ok()?;
+        assert!(!secret_stderr.contains(canary));
+        let secret_val: Value = serde_json::from_str(&secret_stderr).ok()?;
+        assert_eq!(secret_val["format_version"], json!(1));
+        assert_eq!(secret_val["error"]["kind"], json!("parse"));
+
+        let missing_dir = std::env::temp_dir().join("symbiote-app-35-nonexistent-dir");
+        drop(fs::remove_dir_all(&missing_dir));
+        let status_out =
+            Command::new(bin).args(["status", missing_dir.to_str()?, "--json"]).output().ok()?;
+        assert_eq!(status_out.status.code(), Some(1));
+        assert_eq!(status_out.stdout, [] as [u8; 0]);
+        let status_val: Value = serde_json::from_slice(&status_out.stderr).ok()?;
+        assert_eq!(status_val["format_version"], json!(1));
+        assert_eq!(status_val["error"]["kind"], json!("runtime"));
+
+        let resumable_err = AppError::TickBudgetExceeded {
+            limit: MaxTicks::const_new::<4>(),
+            resumability: symbiote::BudgetStopResumability::Resumable,
+        };
+        assert_eq!(resumable_err.exit_code(), 3);
+        let resumable_val: Value =
+            serde_json::from_str(&symbiote::format_cli_error(&resumable_err, OutputFormat::Json))
+                .ok()?;
+        assert_eq!(resumable_val["format_version"], json!(1));
+        assert_eq!(resumable_val["error"]["kind"], json!("tick_budget_exceeded"));
+
+        let in_doubt_err = AppError::JobsInDoubt(symbiote::InDoubtJobList::default());
+        assert_eq!(in_doubt_err.exit_code(), 4);
+        let in_doubt_val: Value =
+            serde_json::from_str(&symbiote::format_cli_error(&in_doubt_err, OutputFormat::Json))
+                .ok()?;
+        assert_eq!(in_doubt_val["format_version"], json!(1));
+        assert_eq!(in_doubt_val["error"]["kind"], json!("jobs_in_doubt"));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

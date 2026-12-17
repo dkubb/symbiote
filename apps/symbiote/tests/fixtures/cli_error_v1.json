@@ -1,0 +1,7 @@
+{
+  "error": {
+    "kind": "missing_config",
+    "message": "missing required configuration: OPENRESPONSES_MODEL"
+  },
+  "format_version": 1
+}

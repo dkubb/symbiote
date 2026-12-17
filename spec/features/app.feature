@@ -333,3 +333,12 @@ Feature: Symbiote composition root and CLI/session policy binary
       When the test process runs --help for the root CLI and every supported subcommand
       Then every --help invocation exits with code 0
       And zero help outputs contain Rust double-colon paths or internal implementation symbol names
+
+  Rule: CLI errors emit structured versioned JSON under --json while preserving closed exit codes
+
+    @APP-35
+    Scenario: --json error invocations emit format_version 1 JSON error payloads across exit codes 1, 2, 3, and 4
+      Given the compiled sym executable binary and failing CLI parse, missing-state, and secret-flag invocations with --json
+      When each failing command runs with --json
+      Then stderr decodes as a JSON object with "format_version" 1 and "error" containing closed "kind" and "message" fields
+      And stdout remains empty, process exit codes preserve the exact closed exit code contract, and secret values never appear in JSON error output

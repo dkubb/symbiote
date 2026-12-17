@@ -183,6 +183,90 @@ mod app_error {
         let idle_msg = AppError::SessionHalted(HaltKind::Idle).to_string();
         assert!(!idle_msg.contains("without root exit"));
         assert!(idle_msg.contains("idle"));
+
+        let unsupported = symbiote_runtime::FormatVersion::decode_optional(
+            symbiote_runtime::PersistedArtifactKind::PlanBindings,
+            Some(99),
+        )
+        .err();
+        assert!(matches!(
+            unsupported.map(AppError::UnsupportedFormatVersion),
+            Some(err)
+                if err.cli_error_kind() == super::super::CliErrorKind::UnsupportedFormatVersion
+        ));
+    }
+
+    #[test]
+    fn maps_every_variant_to_distinct_closed_cli_error_kind() {
+        use super::super::CliErrorKind;
+
+        let checked = (|| -> Option<()> {
+            for (idx, &kind) in CliErrorKind::members().iter().enumerate() {
+                assert_eq!(kind.index(), idx);
+                assert_eq!(CliErrorKind::parse(kind.as_str()), Ok(kind));
+                assert_eq!(kind.to_string(), kind.as_str());
+            }
+            assert!(CliErrorKind::parse("unknown").is_err());
+
+            let unsupported_ver = symbiote_runtime::FormatVersion::decode_optional(
+                symbiote_runtime::PersistedArtifactKind::PlanBindings,
+                Some(99),
+            )
+            .err()?;
+            let pairs = [
+                (AppError::from(CliParseError::MissingSubcommand), CliErrorKind::Parse),
+                (AppError::from(SimError::TickBudgetExceeded { limit: 1 }), CliErrorKind::Sim),
+                (
+                    AppError::from(RuntimeError::Kernel(KernelError::SessionNotStarted)),
+                    CliErrorKind::Runtime,
+                ),
+                (AppError::MissingConfig("OPENRESPONSES_MODEL"), CliErrorKind::MissingConfig),
+                (
+                    AppError::InvalidConfig { field: "model", detail: "bad".to_owned() },
+                    CliErrorKind::InvalidConfig,
+                ),
+                (AppError::SessionHalted(HaltKind::Idle), CliErrorKind::SessionHalted),
+                (
+                    AppError::JobsInDoubt(crate::plan_runner::InDoubtJobList::default()),
+                    CliErrorKind::JobsInDoubt,
+                ),
+                (
+                    AppError::TickBudgetExceeded {
+                        limit: MaxTicks::const_new::<1>(),
+                        resumability: BudgetStopResumability::Transient,
+                    },
+                    CliErrorKind::TickBudgetExceeded,
+                ),
+                (
+                    AppError::BlockedPollBudgetExceeded {
+                        limit: crate::cli::MaxBlockedPolls::const_new::<1>(),
+                        resumability: BudgetStopResumability::Transient,
+                    },
+                    CliErrorKind::BlockedPollBudgetExceeded,
+                ),
+                (
+                    AppError::from(symbiote_plan::PlanParseError::MissingTasksSection),
+                    CliErrorKind::PlanParse,
+                ),
+                (
+                    AppError::from(symbiote_plan::CompileError::EmptySubgraph {
+                        filter: symbiote_plan::PlanFilter::Runnable,
+                    }),
+                    CliErrorKind::PlanCompile,
+                ),
+                (
+                    AppError::UnsupportedFormatVersion(unsupported_ver),
+                    CliErrorKind::UnsupportedFormatVersion,
+                ),
+                (AppError::Io { operation: "read", detail: "eof".to_owned() }, CliErrorKind::Io),
+            ];
+            assert_eq!(pairs.len(), CliErrorKind::members().len());
+            for (err, expected) in pairs {
+                assert_eq!(err.cli_error_kind(), expected);
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 
     mod cli_exit_code {

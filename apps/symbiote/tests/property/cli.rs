@@ -296,3 +296,33 @@ mod cli_env_passthrough {
         }
     }
 }
+
+mod requested_output_format_os {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn returns_json_iff_json_flag_appears_before_double_dash(
+            has_json in any::<bool>(),
+            after_dd in any::<bool>(),
+            goal in "[a-zA-Z0-9_-]{1,16}",
+        ) {
+            let mut args = vec!["run".to_owned(), "--goal".to_owned(), goal];
+            if has_json && !after_dd {
+                args.push("--json".to_owned());
+            }
+            if after_dd {
+                args.push("--".to_owned());
+                if has_json {
+                    args.push("--json".to_owned());
+                }
+            }
+            let expected = if has_json && !after_dd {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Text
+            };
+            prop_assert_eq!(super::super::requested_output_format_os(&args), expected);
+        }
+    }
+}

@@ -484,3 +484,31 @@ mod format_plan_execution_output {
         }
     }
 }
+
+mod format_cli_error {
+    use super::*;
+    use crate::session::AppError;
+
+    proptest! {
+        #[test]
+        fn json_error_always_emits_format_version_one_and_preserves_message(
+            detail in "[a-zA-Z0-9 _:-]{1,48}",
+        ) {
+            let err = AppError::Io { operation: "read state", detail };
+            let rendered = super::super::format_cli_error(&err, OutputFormat::Json);
+            let parsed = serde_json::from_str::<Value>(&rendered);
+            prop_assert!(parsed.is_ok());
+            if let Ok(val) = parsed {
+                prop_assert_eq!(
+                    val["format_version"].as_u64(),
+                    Some(u64::from(CliOutputFormatVersion::CURRENT.as_u8()))
+                );
+                prop_assert_eq!(val["error"]["kind"].as_str(), Some("io"));
+                let expected_msg = err.to_string();
+                prop_assert_eq!(val["error"]["message"].as_str(), Some(expected_msg.as_str()));
+            }
+            let text = super::super::format_cli_error(&err, OutputFormat::Text);
+            prop_assert_eq!(text, format!("error: {err}"));
+        }
+    }
+}

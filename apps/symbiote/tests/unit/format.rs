@@ -794,3 +794,19 @@ mod format_reconcile_summary {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod format_cli_error {
+    use super::*;
+    use crate::session::AppError;
+
+    #[test]
+    fn renders_plain_text_and_versioned_json_matching_golden_fixture() {
+        let err = AppError::MissingConfig("OPENRESPONSES_MODEL");
+        assert_eq!(
+            super::super::format_cli_error(&err, OutputFormat::Text),
+            "error: missing required configuration: OPENRESPONSES_MODEL"
+        );
+        let rendered_json = super::super::format_cli_error(&err, OutputFormat::Json);
+        assert_eq!(rendered_json, include_str!("../fixtures/cli_error_v1.json").trim_end());
+    }
+}

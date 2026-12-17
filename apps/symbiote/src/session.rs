@@ -270,6 +270,51 @@ pub enum AppError {
     },
 }
 
+/// Closed machine-readable error kind classification emitted in `--json` error objects.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CliErrorKind {
+    /// CLI argument parsing or usage error (`exit 2`).
+    #[verin(wire = "parse")]
+    Parse,
+    /// Deterministic simulation failure (`exit 1`).
+    #[verin(wire = "sim")]
+    Sim,
+    /// Runtime coordinator or persistence store failure (`exit 1`).
+    #[verin(wire = "runtime")]
+    Runtime,
+    /// Missing required configuration flag or environment variable (`exit 1`).
+    #[verin(wire = "missing_config")]
+    MissingConfig,
+    /// Invalid configuration or persisted-state parity failure (`exit 1`).
+    #[verin(wire = "invalid_config")]
+    InvalidConfig,
+    /// Non-completing terminal session halt (`stuck` or `idle`, `exit 1`).
+    #[verin(wire = "session_halted")]
+    SessionHalted,
+    /// Stranded unowned in-doubt jobs requiring operator reconciliation (`exit 4`).
+    #[verin(wire = "jobs_in_doubt")]
+    JobsInDoubt,
+    /// Tick budget exhausted (`exit 1` transient, `exit 3` resumable).
+    #[verin(wire = "tick_budget_exceeded")]
+    TickBudgetExceeded,
+    /// Consecutive blocked-poll budget exhausted (`exit 1` transient, `exit 3` resumable).
+    #[verin(wire = "blocked_poll_budget_exceeded")]
+    BlockedPollBudgetExceeded,
+    /// Plan YAML parse failure (`exit 1`).
+    #[verin(wire = "plan_parse")]
+    PlanParse,
+    /// Plan graph compilation failure (`exit 1`).
+    #[verin(wire = "plan_compile")]
+    PlanCompile,
+    /// Persisted artifact declared an unsupported future format version (`exit 1`).
+    #[verin(wire = "unsupported_format_version")]
+    UnsupportedFormatVersion,
+    /// Filesystem or stdio I/O failure (`exit 1`).
+    #[verin(wire = "io")]
+    Io,
+}
+
 /// Closed five-state POSIX process exit code classification for `sym` / `symbiote`.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -427,6 +472,27 @@ impl AppError {
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         self.cli_exit_code().as_u8()
+    }
+
+    /// Return the closed [`CliErrorKind`] discriminator emitted under `--json`.
+    #[inline]
+    #[must_use]
+    pub const fn cli_error_kind(&self) -> CliErrorKind {
+        match self {
+            Self::Parse(_) => CliErrorKind::Parse,
+            Self::Sim(_) => CliErrorKind::Sim,
+            Self::Runtime(_) => CliErrorKind::Runtime,
+            Self::MissingConfig(_) => CliErrorKind::MissingConfig,
+            Self::InvalidConfig { .. } => CliErrorKind::InvalidConfig,
+            Self::SessionHalted(_) => CliErrorKind::SessionHalted,
+            Self::JobsInDoubt(_) => CliErrorKind::JobsInDoubt,
+            Self::TickBudgetExceeded { .. } => CliErrorKind::TickBudgetExceeded,
+            Self::BlockedPollBudgetExceeded { .. } => CliErrorKind::BlockedPollBudgetExceeded,
+            Self::PlanParse(_) => CliErrorKind::PlanParse,
+            Self::PlanCompile(_) => CliErrorKind::PlanCompile,
+            Self::UnsupportedFormatVersion(_) => CliErrorKind::UnsupportedFormatVersion,
+            Self::Io { .. } => CliErrorKind::Io,
+        }
     }
 }
 

@@ -1478,6 +1478,42 @@ fn build_reconcile_options(args: ClapReconcileArgs) -> Result<ReconcileOptions, 
     })
 }
 
+/// Detect whether an OS-native CLI argument vector requests structured `--json`
+/// output, even when full argument parsing later fails closed.
+///
+/// Stops scanning at `--` and skips non-flag values following value-taking flags
+/// while operating safely on non-UTF-8 arguments without echoing values.
+#[must_use]
+pub fn requested_output_format_os<I, S>(args: I) -> OutputFormat
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut expect_value = false;
+    for raw in args {
+        let os = raw.into();
+        let bytes = OsStr::as_encoded_bytes(os.as_os_str());
+        if bytes == b"--" {
+            break;
+        }
+        if expect_value {
+            expect_value = false;
+            if !bytes.starts_with(b"-") {
+                continue;
+            }
+        }
+        if bytes == b"--json" {
+            return OutputFormat::Json;
+        }
+        if let Some(token) = os.to_str()
+            && value_taking_flag_name(token).is_some()
+        {
+            expect_value = true;
+        }
+    }
+    OutputFormat::Text
+}
+
 /// Parse UTF-8 command-line arguments (excluding `argv[0]`) into a validated [`CliCommand`].
 ///
 /// # Errors

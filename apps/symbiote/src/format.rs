@@ -13,7 +13,7 @@ use crate::plan_runner::{
     CompiledStepSummary, PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary,
 };
 use crate::reconcile::{ReconcileResolution, ReconcileSummary, ReconciledJobEntry};
-use crate::session::SessionSummary;
+use crate::session::{AppError, SessionSummary};
 use crate::status::{JobProducerProvenance, JobStatusSummary, SessionStatusSummary};
 
 /// Bounded machine-readable CLI output format version discriminator (`1..=1`).
@@ -598,6 +598,26 @@ pub fn format_reconcile_summary(summary: &ReconcileSummary, format: OutputFormat
     let _ = writeln!(out, "remaining_in_doubt: {}", summary.remaining_in_doubt.as_usize());
     let _ = write!(out, "disposition: {}", summary.disposition.as_str());
     out
+}
+
+/// Format an [`AppError`] for CLI `stderr` emission according to [`OutputFormat`].
+///
+/// - [`OutputFormat::Text`]: emits `error: <message>`.
+/// - [`OutputFormat::Json`]: emits pretty-printed JSON with `"format_version": 1`
+///   and `"error": { "kind": "<closed wire kind>", "message": "<message>" }`.
+#[must_use]
+pub fn format_cli_error(error: &AppError, format: OutputFormat) -> String {
+    if format == OutputFormat::Json {
+        let value = json!({
+            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+            "error": {
+                "kind": error.cli_error_kind().as_str(),
+                "message": error.to_string(),
+            },
+        });
+        return format!("{value:#}");
+    }
+    format!("error: {error}")
 }
 
 #[cfg(test)]
