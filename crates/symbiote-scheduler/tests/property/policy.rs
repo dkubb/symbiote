@@ -34,17 +34,17 @@ mod causal_fifo_ranker {
                     depth_raw_b in 0u16..=10_000,
                 ) {
                     if let (
-                        Ok(job_a),
-                        Ok(job_b),
-                        Ok(cap_a),
-                        Ok(cap_b),
+                        Some(job_a),
+                        Some(job_b),
+                        Some(cap_a),
+                        Some(cap_b),
                         Ok(depth_a),
                         Ok(depth_b),
                     ) = (
-                        JobId::try_new(job_raw_a),
-                        JobId::try_new(job_raw_b),
-                        CapabilityId::try_new(cap_raw_a),
-                        CapabilityId::try_new(cap_raw_b),
+                        JobId::try_from_u64(job_raw_a),
+                        JobId::try_from_u64(job_raw_b),
+                        CapabilityId::try_from_u16(cap_raw_a),
+                        CapabilityId::try_from_u16(cap_raw_b),
                         CausalDepth::try_new(depth_raw_a),
                         CausalDepth::try_new(depth_raw_b),
                     ) {
@@ -91,9 +91,9 @@ mod capability_priority_ranker {
                     cap_raw in 1u16..=65_535,
                     depth_raw in 0u16..=10_000,
                 ) {
-                    if let (Ok(job_id), Ok(capability), Ok(causal_depth)) = (
-                        JobId::try_new(job_raw),
-                        CapabilityId::try_new(cap_raw),
+                    if let (Some(job_id), Some(capability), Ok(causal_depth)) = (
+                        JobId::try_from_u64(job_raw),
+                        CapabilityId::try_from_u16(cap_raw),
                         CausalDepth::try_new(depth_raw),
                     ) {
                         let summary = CreatedJobSummary {

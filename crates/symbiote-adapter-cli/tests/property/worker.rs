@@ -370,7 +370,7 @@ mod cli_worker_port {
             raw_job in 1u64..=10_000,
             use_concurrent in any::<bool>(),
         ) {
-            if let Ok(job_id) = JobId::try_new(raw_job) {
+            if let Some(job_id) = JobId::try_from_u64(raw_job) {
                 let mut runner = FakeProcessRunner::new();
                 runner.push_stdout(
                     r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[\"p\"]}"}"#,
@@ -432,8 +432,8 @@ mod cli_worker_port {
             tr_raw in 1u16..=6,
             use_concurrent in any::<bool>(),
         ) {
-            if let (Ok(scope), Some(transition), Ok(worktree_dir)) = (
-                ScopeInstanceId::try_new(scope_raw),
+            if let (Some(scope), Some(transition), Ok(worktree_dir)) = (
+                ScopeInstanceId::try_from_u64(scope_raw),
                 TransitionId::try_from_u16(tr_raw),
                 WorkingDir::try_new("/workspace/root-wt".to_owned()),
             ) {
@@ -550,9 +550,9 @@ mod cli_worker_port {
             digest_b in any::<u128>(),
             use_concurrent in any::<bool>(),
         ) {
-            if let (Ok(sid_a), Ok(sid_b)) = (
-                symbiote_kernel::SessionId::try_new(sid_a_raw),
-                symbiote_kernel::SessionId::try_new(sid_b_raw),
+            if let (Some(sid_a), Some(sid_b)) = (
+                symbiote_kernel::SessionId::try_from_u64(sid_a_raw),
+                symbiote_kernel::SessionId::try_from_u64(sid_b_raw),
             ) {
                 let b_a = symbiote_runtime::SessionBinding::new(
                     sid_a,

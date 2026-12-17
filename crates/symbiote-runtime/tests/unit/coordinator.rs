@@ -10231,11 +10231,11 @@ pub(in crate::coordinator) mod coordinator {
                     assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                     drop(coord.mark_in_doubt(current).ok()?);
                     let ev =
-                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step).ok()?);
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(step)?);
                     let ev_id = coord.record_retry_evidence(current, ev).ok()?.id();
                     drop(coord.retry_job(current, ev_id).ok()?);
                     retired.push(current);
-                    current = JobId::try_new(step + 1).ok()?;
+                    current = JobId::try_from_u64(step + 1)?;
                 }
                 // Fill the session-wide cap (8 * 64 = 512) across the first 8 retired jobs.
                 for &job in &retired[..8] {
@@ -10380,7 +10380,7 @@ pub(in crate::coordinator) mod coordinator {
                 // Queue 18 distinct typed RetryEvidence reports followed by a healthy Reconciled.
                 for idx in 1u64..=18 {
                     let evidence =
-                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(idx).ok()?);
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(idx)?);
                     coord
                         .worker_mut()
                         .reports
@@ -10422,7 +10422,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(cancelled.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 for idx in 1u64..=3 {
                     let evidence =
-                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(idx).ok()?);
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(idx)?);
                     cancelled
                         .worker_mut()
                         .reports
@@ -13248,7 +13248,7 @@ pub(in crate::coordinator) mod coordinator {
                         let mut c = make_flex(2)?;
                         drop(
                             c.start_session(
-                                SessionId::try_new(sid).ok()?,
+                                SessionId::try_from_u64(sid)?,
                                 join_wf.clone(),
                                 Context::empty(),
                                 tag,

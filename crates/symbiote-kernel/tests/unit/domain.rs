@@ -1,3 +1,4 @@
+use core::num::{NonZeroU16, NonZeroU64};
 use core::str::FromStr;
 
 use symbiote_petri::{PlaceId, SpliceError, TransitionId};
@@ -6,8 +7,8 @@ use verin::ClosedSet;
 use super::{
     CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState, FailureKind,
     INITIAL_REVISION_ID, JobId, JobPhase, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
-    RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState, ScopeInstanceId,
-    ScopeOutputState, SessionId, SpliceAdmissibility, SpliceRejectionReason,
+    RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    SpliceAdmissibility, SpliceRejectionReason,
 };
 
 mod capability_id {
@@ -110,41 +111,54 @@ const MAX_I64_U64: u64 = 9_223_372_036_854_775_807;
 
 #[test]
 fn domain_identifiers_enforce_bounds_and_parse() {
-    assert_eq!(SessionId::try_new(1).map(SessionId::as_u64), Ok(1));
-    assert_eq!(SessionId::try_new(MAX_I64_U64).map(SessionId::as_u64), Ok(MAX_I64_U64));
-    assert!(SessionId::try_new(0).is_err());
-    assert!(SessionId::try_new(MAX_I64_U64 + 1).is_err());
+    assert_eq!(SessionId::try_from_u64(1).map(SessionId::as_u64), Some(1));
+    assert_eq!(SessionId::try_from_u64(MAX_I64_U64).map(SessionId::as_u64), Some(MAX_I64_U64));
+    assert_eq!(SessionId::try_from_u64(0), None);
+    assert_eq!(SessionId::try_from_u64(MAX_I64_U64 + 1), None);
+    assert!(NonZeroU64::new(MAX_I64_U64 + 1).is_some_and(|nz| SessionId::try_new(nz).is_err()));
     assert_eq!(SessionId::from_str("7").map(SessionId::as_u64), Ok(7));
     assert!(SessionId::from_str("0").is_err());
     assert!(SessionId::from_str("bad").is_err());
 
     assert_eq!(INITIAL_REVISION_ID.as_u64(), 1);
-    assert_eq!(RevisionId::try_new(MAX_I64_U64).map(RevisionId::as_u64), Ok(MAX_I64_U64));
-    assert!(RevisionId::try_new(0).is_err());
-    assert!(RevisionId::try_new(MAX_I64_U64 + 1).is_err());
+    assert_eq!(RevisionId::try_from_u64(MAX_I64_U64).map(RevisionId::as_u64), Some(MAX_I64_U64));
+    assert_eq!(RevisionId::try_from_u64(0), None);
+    assert_eq!(RevisionId::try_from_u64(MAX_I64_U64 + 1), None);
+    assert!(NonZeroU64::new(MAX_I64_U64 + 1).is_some_and(|nz| RevisionId::try_new(nz).is_err()));
     assert_eq!(RevisionId::from_str("2").map(RevisionId::as_u64), Ok(2));
     assert!(RevisionId::from_str("0").is_err());
     assert!(RevisionId::from_str("bad").is_err());
 
-    assert_eq!(JobId::try_new(1).map(JobId::as_u64), Ok(1));
-    assert_eq!(JobId::try_new(MAX_I64_U64).map(JobId::as_u64), Ok(MAX_I64_U64));
-    assert!(JobId::try_new(0).is_err());
-    assert!(JobId::try_new(MAX_I64_U64 + 1).is_err());
+    assert_eq!(JobId::try_from_u64(1).map(JobId::as_u64), Some(1));
+    assert_eq!(JobId::try_from_u64(MAX_I64_U64).map(JobId::as_u64), Some(MAX_I64_U64));
+    assert_eq!(JobId::try_from_u64(0), None);
+    assert_eq!(JobId::try_from_u64(MAX_I64_U64 + 1), None);
+    assert!(NonZeroU64::new(MAX_I64_U64 + 1).is_some_and(|nz| JobId::try_new(nz).is_err()));
     assert_eq!(JobId::from_str("3").map(JobId::as_u64), Ok(3));
     assert!(JobId::from_str("0").is_err());
     assert!(JobId::from_str("bad").is_err());
 
     assert_eq!(ROOT_SCOPE_ID.as_u64(), 1);
-    assert_eq!(ScopeInstanceId::try_new(MAX_I64_U64).map(ScopeInstanceId::as_u64), Ok(MAX_I64_U64));
-    assert!(ScopeInstanceId::try_new(0).is_err());
-    assert!(ScopeInstanceId::try_new(MAX_I64_U64 + 1).is_err());
+    assert_eq!(
+        ScopeInstanceId::try_from_u64(MAX_I64_U64).map(ScopeInstanceId::as_u64),
+        Some(MAX_I64_U64)
+    );
+    assert_eq!(ScopeInstanceId::try_from_u64(0), None);
+    assert_eq!(ScopeInstanceId::try_from_u64(MAX_I64_U64 + 1), None);
+    assert!(
+        NonZeroU64::new(MAX_I64_U64 + 1).is_some_and(|nz| ScopeInstanceId::try_new(nz).is_err())
+    );
     assert_eq!(ScopeInstanceId::from_str("4").map(ScopeInstanceId::as_u64), Ok(4));
     assert!(ScopeInstanceId::from_str("0").is_err());
     assert!(ScopeInstanceId::from_str("bad").is_err());
 
-    assert_eq!(CapabilityId::try_new(1).map(CapabilityId::as_u16), Ok(1));
-    assert_eq!(CapabilityId::try_new(u16::MAX).map(CapabilityId::as_u16), Ok(u16::MAX));
-    assert!(CapabilityId::try_new(0).is_err());
+    assert_eq!(CapabilityId::try_from_u16(1).map(CapabilityId::as_u16), Some(1));
+    assert_eq!(CapabilityId::try_from_u16(u16::MAX).map(CapabilityId::as_u16), Some(u16::MAX));
+    assert_eq!(CapabilityId::try_from_u16(0), None);
+    assert_eq!(
+        NonZeroU16::new(1).and_then(|nz| CapabilityId::try_new(nz).ok()).map(CapabilityId::as_u16),
+        Some(1)
+    );
     assert_eq!(CapabilityId::from_str("5").map(CapabilityId::as_u16), Ok(5));
     assert!(CapabilityId::from_str("0").is_err());
     assert!(CapabilityId::from_str("bad").is_err());
@@ -430,33 +444,24 @@ fn failure_kind_and_retry_safety_evidence_round_trip() {
     assert!(RetrySafetyKind::parse("other").is_err());
     assert!(RetrySafetyKind::from_str("other").is_err());
 
-    assert_eq!(RetryWitnessIdError::members().len(), 3);
-    for (idx, &err) in RetryWitnessIdError::members().iter().enumerate() {
-        assert_eq!(err.index(), idx);
-        assert_eq!(*err.refined_index().as_inner(), idx);
-        assert_eq!(RetryWitnessIdError::verus_from_index(idx), Some(err));
-        assert_eq!(RetryWitnessIdError::parse(err.as_str()), Ok(err));
-        assert_eq!(RetryWitnessIdError::from_str(err.as_str()), Ok(err));
-        assert_eq!(RetryWitnessIdError::verus_parse_bytes(err.as_str().as_bytes()), Some(err));
-        assert_eq!(err.to_string(), err.as_str());
-    }
-    assert_eq!(RetryWitnessIdError::verus_from_index(3), None);
-    assert_eq!(RetryWitnessIdError::verus_parse_bytes(b"other"), None);
-    assert!(RetryWitnessIdError::parse("other").is_err());
-    assert!(RetryWitnessIdError::from_str("other").is_err());
-
-    assert_eq!(RetryWitnessId::try_new(0), Err(RetryWitnessIdError::Zero));
-    assert_eq!(RetryWitnessId::try_new(MAX_I64_U64 + 1), Err(RetryWitnessIdError::ExceedsMax));
-    assert_eq!(RetryWitnessId::from_str("0"), Err(RetryWitnessIdError::Zero));
-    assert_eq!(
-        RetryWitnessId::from_str("9223372036854775808"),
-        Err(RetryWitnessIdError::ExceedsMax)
+    assert_eq!(RetryWitnessId::try_from_u64(0), None);
+    assert_eq!(RetryWitnessId::try_from_u64(MAX_I64_U64 + 1), None);
+    assert!(
+        NonZeroU64::new(MAX_I64_U64 + 1).is_some_and(|nz| RetryWitnessId::try_new(nz).is_err())
     );
-    assert_eq!(RetryWitnessId::from_str("bad"), Err(RetryWitnessIdError::InvalidSyntax));
-    assert_eq!(RetryWitnessId::try_from(42u64).map(RetryWitnessId::as_u64), Ok(42));
+    assert!(RetryWitnessId::from_str("0").is_err());
+    assert!(RetryWitnessId::from_str("9223372036854775808").is_err());
+    assert!(RetryWitnessId::from_str("bad").is_err());
+    assert_eq!(
+        NonZeroU64::new(42)
+            .and_then(|nz| RetryWitnessId::try_from(nz).ok())
+            .map(RetryWitnessId::as_u64),
+        Some(42)
+    );
+    assert_eq!(RetryWitnessId::try_from_u64(42).map(RetryWitnessId::as_u64), Some(42));
     assert_eq!(RetryWitnessId::from_str("42").map(RetryWitnessId::as_u64), Ok(42));
     assert_eq!(RetryWitnessId::MAX.as_u64(), MAX_I64_U64);
-    assert_eq!(RetryWitnessId::const_new::<42>().as_non_zero().get(), 42);
+    assert_eq!(RetryWitnessId::const_new::<42>().as_inner().get(), 42);
     assert_eq!(RetryWitnessId::const_new::<42>().to_string(), "42");
 
     let w42 = RetryWitnessId::const_new::<42>();
@@ -1445,24 +1450,6 @@ mod failure_kind {
             #[test]
             fn rejects_non_string_wire_values() {
                 assert!(serde_json::from_str::<FailureKind>("123").is_err());
-            }
-        }
-    }
-}
-
-#[cfg(feature = "serde")]
-mod retry_witness_id_error {
-    mod deserialize {
-        #[expect(
-            clippy::module_inception,
-            reason = "RTI trait-method selector path mirrors Deserialize::deserialize"
-        )]
-        mod deserialize {
-            use super::super::super::RetryWitnessIdError;
-
-            #[test]
-            fn rejects_non_string_wire_values() {
-                assert!(serde_json::from_str::<RetryWitnessIdError>("123").is_err());
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Bounded `verin` domain types, closed sets, and retry-authorization attestations for `symbiote-kernel`.
 
 use core::fmt;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU16, NonZeroU64};
 use core::str::FromStr;
 
 use symbiote_context::ContextId;
@@ -11,9 +11,15 @@ use symbiote_petri::{ColoredToken, GuardTag, SpliceError};
 use vstd::prelude::{Seq, View, int};
 
 /// Bounded identifier for a top-level `Session` in `1..=9223372036854775807`.
+///
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<SessionId>` carries zero size overhead.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SessionId(u64);
+pub struct SessionId(NonZeroU64);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<SessionId>>() == core::mem::size_of::<SessionId>());
 
 /// Closed set of supported content-addressed artifact digest algorithms.
 ///
@@ -291,29 +297,60 @@ impl<'de> serde::Deserialize<'de> for ArtifactDigest {
 /// Bounded positive run salt in `1..=9223372036854775807` disambiguating
 /// independent runs that share identical `SessionId`, `WorkflowNet`, and
 /// initial `Context`.
+///
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<SessionRunSalt>` carries zero size overhead.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionRunSalt(NonZeroU64);
 
+const _: () = assert!(
+    core::mem::size_of::<Option<SessionRunSalt>>() == core::mem::size_of::<SessionRunSalt>()
+);
+
 /// Bounded identifier for a `Revision` of a `WorkflowNet` in `1..=9223372036854775807`.
+///
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<RevisionId>` carries zero size overhead.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RevisionId(u64);
+pub struct RevisionId(NonZeroU64);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<RevisionId>>() == core::mem::size_of::<RevisionId>());
 
 /// Bounded identifier for a materialized `Job` in `1..=9223372036854775807`.
+///
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<JobId>` carries zero size overhead.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct JobId(u64);
+pub struct JobId(NonZeroU64);
+
+const _: () = assert!(core::mem::size_of::<Option<JobId>>() == core::mem::size_of::<JobId>());
 
 /// Bounded identifier for an isolated `ScopeInstance` in `1..=9223372036854775807`.
+///
+/// Backed by [`NonZeroU64`] so `0` is unrepresentable in layout and
+/// `Option<ScopeInstanceId>` carries zero size overhead.
 #[verin::domain(1..=9223372036854775807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ScopeInstanceId(u64);
+pub struct ScopeInstanceId(NonZeroU64);
+
+const _: () = assert!(
+    core::mem::size_of::<Option<ScopeInstanceId>>() == core::mem::size_of::<ScopeInstanceId>()
+);
 
 /// Bounded identifier for an atomic capability in `1..=65535`.
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<CapabilityId>` carries zero size overhead.
 #[verin::domain(1..=65535)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CapabilityId(u16);
+pub struct CapabilityId(NonZeroU16);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<CapabilityId>>() == core::mem::size_of::<CapabilityId>());
 
 /// Canonical `ScopeInstanceId` assigned to the root `WorkflowNet` when a `Session` starts.
 pub const ROOT_SCOPE_ID: ScopeInstanceId = ScopeInstanceId::const_new::<1>();
@@ -566,120 +603,22 @@ pub enum FailureKind {
     Cancelled,
 }
 
-/// Closed error classification when constructing a [`RetryWitnessId`] outside `1..=9223372036854775807`.
-#[verin::closed_set]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RetryWitnessIdError {
-    /// Raw value was zero, violating non-zero layout bounds.
-    #[verin(wire = "zero")]
-    Zero,
-    /// Raw value exceeded `9_223_372_036_854_775_807` (`i64::MAX`).
-    #[verin(wire = "exceeds_max")]
-    ExceedsMax,
-    /// Text input could not be parsed as an unsigned 64-bit integer.
-    #[verin(wire = "invalid_syntax")]
-    InvalidSyntax,
-}
-
-impl core::error::Error for RetryWitnessIdError {}
-
 /// Bounded positive identifier for a retry-authorization witness in `1..=9223372036854775807`.
 ///
 /// Backed by [`NonZeroU64`] so zero is unrepresentable in layout representation and
 /// `Option<RetryWitnessId>` occupies the exact same 8 bytes as `u64`.
+#[verin::domain(1..=9_223_372_036_854_775_807)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RetryWitnessId(NonZeroU64);
 
 const _: () = assert!(core::mem::size_of::<RetryWitnessId>() == core::mem::size_of::<u64>());
-const _: () =
-    assert!(core::mem::size_of::<Option<RetryWitnessId>>() == core::mem::size_of::<u64>());
+const _: () = assert!(
+    core::mem::size_of::<Option<RetryWitnessId>>() == core::mem::size_of::<RetryWitnessId>()
+);
 
 impl RetryWitnessId {
     /// Maximum representable [`RetryWitnessId`] (`9223372036854775807`, `i64::MAX`).
     pub const MAX: Self = Self::const_new::<9_223_372_036_854_775_807>();
-
-    /// Construct a validated [`RetryWitnessId`] at compile time in `1..=9223372036854775807`.
-    #[inline]
-    #[must_use]
-    pub const fn const_new<const N: u64>() -> Self {
-        const {
-            match Self::try_new(N) {
-                Ok(id) => id,
-                Err(_) => {
-                    core::panic!("RetryWitnessId constant must be in 1..=9223372036854775807")
-                }
-            }
-        }
-    }
-
-    /// Construct a [`RetryWitnessId`] when `raw` lies in `1..=9223372036854775807`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RetryWitnessIdError::Zero`] when `raw == 0` or
-    /// [`RetryWitnessIdError::ExceedsMax`] when `raw > 9_223_372_036_854_775_807`.
-    #[inline]
-    pub const fn try_new(raw: u64) -> Result<Self, RetryWitnessIdError> {
-        if raw > 9_223_372_036_854_775_807 {
-            return Err(RetryWitnessIdError::ExceedsMax);
-        }
-        match NonZeroU64::new(raw) {
-            Some(nz) => Ok(Self(nz)),
-            None => Err(RetryWitnessIdError::Zero),
-        }
-    }
-
-    /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
-    #[inline]
-    #[must_use]
-    pub const fn as_u64(self) -> u64 {
-        self.0.get()
-    }
-
-    /// Return the underlying [`NonZeroU64`] value.
-    #[inline]
-    #[must_use]
-    pub const fn as_non_zero(self) -> NonZeroU64 {
-        self.0
-    }
-}
-
-impl fmt::Display for RetryWitnessId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for RetryWitnessId {
-    type Err = RetryWitnessIdError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        raw.parse::<u64>().map_err(|_| RetryWitnessIdError::InvalidSyntax).and_then(Self::try_new)
-    }
-}
-
-impl TryFrom<u64> for RetryWitnessId {
-    type Error = RetryWitnessIdError;
-
-    #[inline]
-    fn try_from(raw: u64) -> Result<Self, Self::Error> {
-        Self::try_new(raw)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for RetryWitnessId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.as_u64().serialize(serializer)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for RetryWitnessId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = u64::deserialize(deserializer)?;
-        Self::try_new(raw).map_err(serde::de::Error::custom)
-    }
 }
 
 /// Closed classification of accepted [`RetrySafetyEvidence`] sources.
@@ -1248,7 +1187,19 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 9_223_372_036_854_775_807,
         {
-            *self.as_inner()
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=9223372036854775807`) and construct a [`SessionId`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                out matches Some(id) ==> id@ == raw,
+        {
+            let nz = NonZeroU64::new(raw)?;
+            Self::try_new(nz).ok()
         }
     }
 
@@ -1261,7 +1212,19 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 9_223_372_036_854_775_807,
         {
-            *self.as_inner()
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=9223372036854775807`) and construct a [`RevisionId`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                out matches Some(id) ==> id@ == raw,
+        {
+            let nz = NonZeroU64::new(raw)?;
+            Self::try_new(nz).ok()
         }
 
         /// Specification predicate: `true` when a strictly greater `RevisionId` exists.
@@ -1290,7 +1253,7 @@ verin::verus! {
         {
             let raw = self.as_u64();
             if raw < 9_223_372_036_854_775_807 {
-                Self::try_new(raw + 1).ok()
+                Self::try_from_u64(raw + 1)
             } else {
                 None
             }
@@ -1306,7 +1269,19 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 9_223_372_036_854_775_807,
         {
-            *self.as_inner()
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=9223372036854775807`) and construct a [`JobId`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                out matches Some(id) ==> id@ == raw,
+        {
+            let nz = NonZeroU64::new(raw)?;
+            Self::try_new(nz).ok()
         }
     }
 
@@ -1319,7 +1294,19 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 9_223_372_036_854_775_807,
         {
-            *self.as_inner()
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=9223372036854775807`) and construct a [`ScopeInstanceId`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                out matches Some(id) ==> id@ == raw,
+        {
+            let nz = NonZeroU64::new(raw)?;
+            Self::try_new(nz).ok()
         }
     }
 
@@ -1332,21 +1319,58 @@ verin::verus! {
                 out == self@,
                 1 <= out && out <= 65_535,
         {
-            *self.as_inner()
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=65535`) and construct a [`CapabilityId`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u16(raw: u16) -> (out: Option<Self>)
+            ensures
+                (raw >= 1) <==> out is Some,
+                out matches Some(id) ==> id@ == raw,
+        {
+            let nz = NonZeroU16::new(raw)?;
+            Self::try_new(nz).ok()
         }
 
         /// Clamp `raw` into the valid positive capability domain `1..=65535`.
         #[inline]
         #[must_use]
-        pub const fn saturating_from_u16(raw: u16) -> (out: Self)
+        pub fn saturating_from_u16(raw: u16) -> (out: Self)
             ensures
                 raw == 0 ==> out@ == 1,
                 raw >= 1 ==> out@ == raw,
         {
-            match Self::try_new(raw) {
-                Ok(id) => id,
-                Err(_) => Self::const_new::<1>(),
+            match Self::try_from_u16(raw) {
+                Some(id) => id,
+                None => Self::const_new::<1>(),
             }
+        }
+    }
+
+    impl RetryWitnessId {
+        /// Return the underlying raw `u64` value in `1..=9223372036854775807`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u64(self) -> (out: u64)
+            ensures
+                out == self@,
+                1 <= out && out <= 9_223_372_036_854_775_807,
+        {
+            self.as_inner().get()
+        }
+
+        /// Validate `raw` (`1..=9223372036854775807`) and construct a [`RetryWitnessId`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u64(raw: u64) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= 9_223_372_036_854_775_807) <==> out is Some,
+                out matches Some(id) ==> id@ == raw,
+        {
+            let nz = NonZeroU64::new(raw)?;
+            Self::try_new(nz).ok()
         }
     }
 

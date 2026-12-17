@@ -298,7 +298,7 @@ fn acli_03_malformed_outputs_fail_closed_with_validation_rejected() {
                 InMemoryPatternCatalog::new(),
                 Vec::new(),
             );
-            let session_id = SessionId::try_new((idx as u64) + 10).ok()?;
+            let session_id = SessionId::try_from_u64((idx as u64) + 10)?;
             drop(
                 coord
                     .start_session(session_id, wf, Context::empty(), GuardTag::const_new::<1>())
@@ -353,7 +353,7 @@ fn acli_04_nonzero_exit_spawn_failure_and_provider_error_map_to_capability_error
                 InMemoryPatternCatalog::new(),
                 Vec::new(),
             );
-            let session_id = SessionId::try_new((idx as u64) + 20).ok()?;
+            let session_id = SessionId::try_from_u64((idx as u64) + 20)?;
             drop(
                 coord
                     .start_session(session_id, wf, Context::empty(), GuardTag::const_new::<1>())

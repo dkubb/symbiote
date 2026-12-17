@@ -55,11 +55,11 @@ impl Driver {
 
 fn summary(job_id: u64, capability: u16, depth: u16) -> TestResult<CreatedJobSummary> {
     Ok(CreatedJobSummary {
-        job_id: JobId::try_new(job_id)?,
+        job_id: JobId::try_from_u64(job_id).ok_or("invalid JobId")?,
         scope: ROOT_SCOPE_ID,
         revision: INITIAL_REVISION_ID,
         transition: TransitionId::const_new::<1>(),
-        capability: CapabilityId::try_new(capability)?,
+        capability: CapabilityId::try_from_u16(capability).ok_or("invalid CapabilityId")?,
         causal_depth: CausalDepth::try_new(depth)?,
     })
 }
@@ -157,7 +157,7 @@ fn create_three_parallel_jobs() -> TestResult<Driver> {
     for (job_raw, tr_raw) in [(2u64, 2u16), (3u64, 3u16), (4u64, 4u16)] {
         let _ = drv.ok(Command::CreateJob {
             scope: ROOT_SCOPE_ID,
-            job: JobId::try_new(job_raw)?,
+            job: JobId::try_from_u64(job_raw).ok_or("invalid JobId")?,
             transition: TransitionId::try_from_u16(tr_raw).ok_or("invalid TransitionId")?,
             selected_indices: vec![0],
         })?;

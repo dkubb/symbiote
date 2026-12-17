@@ -697,9 +697,9 @@ impl ProvenanceIndex {
                         ),
                     });
                 }
-                let job = JobId::try_new(job_id).map_err(|err| AppError::InvalidConfig {
+                let job = JobId::try_from_u64(job_id).ok_or_else(|| AppError::InvalidConfig {
                     field: "provenance",
-                    detail: format!("provenance log line {line_no} has invalid job_id: {err}"),
+                    detail: format!("provenance log line {line_no} has invalid job_id: {job_id}"),
                 })?;
                 let digest = ArtifactDigest::try_new(artifact_digest).map_err(|err| {
                     AppError::InvalidConfig {
@@ -726,16 +726,16 @@ impl ProvenanceIndex {
                         ),
                     });
                 }
-                let job = JobId::try_new(job_id).map_err(|err| AppError::InvalidConfig {
+                let job = JobId::try_from_u64(job_id).ok_or_else(|| AppError::InvalidConfig {
                     field: "provenance",
-                    detail: format!("provenance log line {line_no} has invalid job_id: {err}"),
+                    detail: format!("provenance log line {line_no} has invalid job_id: {job_id}"),
                 })?;
                 let witness = match witness_id {
-                    Some(raw) => Some(RetryWitnessId::try_new(raw).map_err(|err| {
+                    Some(raw) => Some(RetryWitnessId::try_from_u64(raw).ok_or_else(|| {
                         AppError::InvalidConfig {
                             field: "provenance",
                             detail: format!(
-                                "provenance log line {line_no} has invalid witness_id: {err}"
+                                "provenance log line {line_no} has invalid witness_id: {raw}"
                             ),
                         }
                     })?),

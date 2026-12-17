@@ -28,27 +28,27 @@ proptest! {
     #[test]
     fn u64_domain_ids_match_positive_i64_range(raw in any::<u64>()) {
         let expected = (1..=MAX_I64_U64).contains(&raw);
-        prop_assert_eq!(SessionId::try_new(raw).is_ok(), expected);
-        let rev = RevisionId::try_new(raw);
-        prop_assert_eq!(rev.is_ok(), expected);
-        if let Ok(r) = rev {
+        prop_assert_eq!(SessionId::try_from_u64(raw).is_some(), expected);
+        let rev = RevisionId::try_from_u64(raw);
+        prop_assert_eq!(rev.is_some(), expected);
+        if let Some(r) = rev {
             prop_assert_eq!(r.next().map(RevisionId::as_u64), (raw < MAX_I64_U64).then_some(raw + 1));
         }
-        prop_assert_eq!(JobId::try_new(raw).is_ok(), expected);
-        prop_assert_eq!(ScopeInstanceId::try_new(raw).is_ok(), expected);
+        prop_assert_eq!(JobId::try_from_u64(raw).is_some(), expected);
+        prop_assert_eq!(ScopeInstanceId::try_from_u64(raw).is_some(), expected);
     }
 
     #[test]
     fn capability_id_matches_nonzero_u16(raw in any::<u16>()) {
-        prop_assert_eq!(CapabilityId::try_new(raw).is_ok(), raw >= 1);
+        prop_assert_eq!(CapabilityId::try_from_u16(raw).is_some(), raw >= 1);
     }
 
     #[test]
     fn retry_safety_evidence_preserves_kind_and_id(raw in any::<u64>()) {
         let expected = (1..=MAX_I64_U64).contains(&raw);
-        let parsed = RetryWitnessId::try_new(raw);
-        prop_assert_eq!(parsed.is_ok(), expected);
-        if let Ok(id) = parsed {
+        let parsed = RetryWitnessId::try_from_u64(raw);
+        prop_assert_eq!(parsed.is_some(), expected);
+        if let Some(id) = parsed {
             prop_assert_eq!(id.as_u64(), raw);
             let typed = RetrySafetyEvidence::typed_semantics(id);
             prop_assert_eq!(typed.kind(), RetrySafetyKind::TypedSemantics);

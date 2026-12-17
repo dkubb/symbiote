@@ -82,8 +82,8 @@ proptest! {
 
     #[test]
     fn revision_strictly_increasing_matches_u64_gt(a in 1u64..=10_000, b in 1u64..=10_000) {
-        let ra = RevisionId::try_new(a).ok();
-        let rb = RevisionId::try_new(b).ok();
+        let ra = RevisionId::try_from_u64(a);
+        let rb = RevisionId::try_from_u64(b);
         if let (Some(curr), Some(next)) = (ra, rb) {
             prop_assert_eq!(check_revision_strictly_increasing(curr, next), b > a);
         }

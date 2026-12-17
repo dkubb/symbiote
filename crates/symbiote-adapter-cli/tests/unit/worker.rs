@@ -339,12 +339,9 @@ mod cli_failure_summary {
 }
 
 fn test_job_id(raw: u64) -> JobId {
-    let res = JobId::try_new(raw);
-    assert!(res.is_ok(), "invalid test JobId({raw}): {res:?}");
-    match res {
-        Ok(id) => id,
-        Err(_) => JobId::const_new::<1>(),
-    }
+    let res = JobId::try_from_u64(raw);
+    assert!(res.is_some(), "invalid test JobId({raw})");
+    res.unwrap_or(JobId::const_new::<1>())
 }
 
 fn make_job(job_id: JobId, capability: CapabilityId, items: Vec<&str>) -> DispatchedJob<String> {
@@ -626,7 +623,7 @@ mod cli_worker_port {
 
             // Bounded retention evicts oldest diagnostic past 256 failed jobs.
             for raw in 10u64..=270 {
-                if let Ok(job_id) = JobId::try_new(raw) {
+                if let Some(job_id) = JobId::try_from_u64(raw) {
                     let job = make_job(job_id, CapabilityId::const_new::<1>(), vec![huge.as_str()]);
                     assert_eq!(port.dispatch(job), Ok(()));
                     drop(port.poll_report());
@@ -755,7 +752,7 @@ mod cli_worker_port {
             // Record 2..=256 (255 entries), then 1 (256th), then 257 (257th -> evicts 2).
             let sequence: Vec<u64> = (2u64..=256).chain([1u64, 257u64]).collect();
             for raw in sequence {
-                if let Ok(job_id) = JobId::try_new(raw) {
+                if let Some(job_id) = JobId::try_from_u64(raw) {
                     let job = make_job(job_id, CapabilityId::const_new::<1>(), vec![huge.as_str()]);
                     assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
                     drop(sync_port.poll_report());
@@ -3762,7 +3759,7 @@ mod concurrent_cli_worker_port {
 
         // Unknown cancels must not dirty retention_state or accumulate unbounded state.
         for raw in 1_000u64..1_050 {
-            if let Ok(unknown) = JobId::try_new(raw) {
+            if let Some(unknown) = JobId::try_from_u64(raw) {
                 sync_port.send_cancel(unknown);
             }
         }
@@ -6373,7 +6370,7 @@ mod concurrent_cli_worker_port {
 
         let mut cache = CompletedTelemetryCache::new();
         for id in 1..=(MAX_RETAINED_FAILURE_DIAGNOSTICS as u64 + 2) {
-            if let Ok(job_id) = JobId::try_new(id) {
+            if let Some(job_id) = JobId::try_from_u64(id) {
                 cache.record(WorkerProgressTelemetry {
                     job_id,
                     elapsed_ms: id,
@@ -6488,7 +6485,9 @@ mod concurrent_cli_worker_port {
 
         // Fill up to capacity + 1 to trigger oldest-entry eviction.
         for raw in 1..=(cap as u64 + 1) {
-            if let Ok(job_id) = JobId::try_new(raw) {
+            if let Some(job_id) =
+                core::num::NonZeroU64::new(raw).and_then(|nz| JobId::try_new(nz).ok())
+            {
                 telemetry_cache.record(super::super::WorkerProgressTelemetry {
                     job_id,
                     elapsed_ms: raw,

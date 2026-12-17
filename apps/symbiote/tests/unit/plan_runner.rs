@@ -502,9 +502,9 @@ mod format_fact_progress_ndjson {
                     .restore_accepted(
                         event_id,
                         symbiote_kernel::Fact::JobCreated {
-                            scope: symbiote_kernel::ScopeInstanceId::try_new(scope_raw).ok()?,
+                            scope: symbiote_kernel::ScopeInstanceId::try_from_u64(scope_raw)?,
                             revision: symbiote_kernel::INITIAL_REVISION_ID,
-                            job: symbiote_kernel::JobId::try_new(seq).ok()?,
+                            job: symbiote_kernel::JobId::try_from_u64(seq)?,
                             transition: symbiote_petri::TransitionId::try_from_u16(tr_raw)?,
                             input_tokens: vec![(symbiote_petri::PortKind::Dependency, tok)],
                             causes: vec![],

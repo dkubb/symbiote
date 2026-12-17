@@ -7,7 +7,7 @@ use crate::domain::JobId;
 proptest! {
     #[test]
     fn fact_causes_returns_exact_declared_slice(seq in 1u64..=10_000, job_raw in 1u64..=10_000) {
-        if let (Ok(eid), Ok(job)) = (EventId::try_new(1, seq), JobId::try_new(job_raw)) {
+        if let (Ok(eid), Some(job)) = (EventId::try_new(1, seq), JobId::try_from_u64(job_raw)) {
             let fact = Fact::JobSubmitted {
                 job,
                 deadline_epoch_ms: None,

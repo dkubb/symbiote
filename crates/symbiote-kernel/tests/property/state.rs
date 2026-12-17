@@ -18,9 +18,8 @@ fn check_replay_round_trip(session_raw: u64, job_raw: u64, ctx_raw: u64, tag_raw
         .ok()
         .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
         .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-    let ids = SessionId::try_new(session_raw)
-        .ok()
-        .zip(JobId::try_new(job_raw).ok())
+    let ids = SessionId::try_from_u64(session_raw)
+        .zip(JobId::try_from_u64(job_raw))
         .zip(ContextId::try_from_u64(ctx_raw))
         .zip(GuardTag::try_from_u16(tag_raw));
     let events = EventId::try_new(1, 1)
@@ -133,9 +132,9 @@ pub(super) mod execution_state {
                 .ok()
                 .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
                 .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-                if let (Some(wf), Ok(session), Ok(eid)) = (
+                if let (Some(wf), Some(session), Ok(eid)) = (
                     wf,
-                    SessionId::try_new(session_raw),
+                    SessionId::try_from_u64(session_raw),
                     EventId::try_new(1, seq),
                 ) {
                     let mut state = ExecutionState::new();
@@ -285,8 +284,8 @@ pub(super) mod execution_state {
                         for (job_raw, tid_raw, out_ctx) in
                             [(1u64, 1u16, seed), (2, 2, left), (3, 3, right)]
                         {
-                            if let (Ok(job), Some(tid)) =
-                                (JobId::try_new(job_raw), TransitionId::try_from_u16(tid_raw))
+                            if let (Some(job), Some(tid)) =
+                                (JobId::try_from_u64(job_raw), TransitionId::try_from_u16(tid_raw))
                             {
                                 for cmd in [
                                     Command::CreateJob {
@@ -378,10 +377,10 @@ pub(super) mod execution_state {
                 .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
                 let mut store = ContextStore::<u32>::new();
                 let interned = store.intern(Context::empty()).ok();
-                if let (Some(wf), Some(ctx_id), Ok(session), Ok(eid)) = (
+                if let (Some(wf), Some(ctx_id), Some(session), Ok(eid)) = (
                     wf,
                     interned,
-                    SessionId::try_new(session_raw),
+                    SessionId::try_from_u64(session_raw),
                     EventId::try_new(1, seq),
                 ) {
                     let mut state = ExecutionState::new();
@@ -935,8 +934,7 @@ mod execution_view {
                 let p1 = PlaceId::const_new::<1>();
                 let p2 = PlaceId::const_new::<2>();
                 let t1 = TransitionId::const_new::<1>();
-                let wf = CapabilityId::try_new(cap_raw)
-                    .ok()
+                let wf = CapabilityId::try_from_u16(cap_raw)
                     .and_then(|cap| {
                         Transition::try_atomic(
                             t1,
@@ -948,10 +946,10 @@ mod execution_view {
                     })
                     .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
                     .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-                if let (Some(wf), Ok(e1), Ok(other_scope)) = (
+                if let (Some(wf), Ok(e1), Some(other_scope)) = (
                     wf,
                     EventId::try_new(1, 1),
-                    ScopeInstanceId::try_new(other_scope_raw),
+                    ScopeInstanceId::try_from_u64(other_scope_raw),
                 ) {
                     let mut state = ExecutionState::new();
                     let started = state.apply(Proposal::new(
@@ -986,8 +984,8 @@ mod execution_view {
         ctx_b_raw: u64,
         tag_b_raw: u16,
     ) -> Option<(ExecutionState, EventId, CapabilityId, ContextId, GuardTag)> {
-        let first_cap = CapabilityId::try_new(first_cap_raw).ok()?;
-        let second_cap = CapabilityId::try_new(second_cap_raw).ok()?;
+        let first_cap = CapabilityId::try_from_u16(first_cap_raw)?;
+        let second_cap = CapabilityId::try_from_u16(second_cap_raw)?;
         let ctx_b = ContextId::try_from_u64(ctx_b_raw)?;
         let tag_b = GuardTag::try_from_u16(tag_b_raw)?;
         let (state, second_res) =
@@ -1010,9 +1008,9 @@ mod execution_view {
                 second_cap_raw in 10u16..=500,
                 other_scope_raw in 2u64..=10_000,
             ) {
-                if let (Some((state, _, second_cap, _, _)), Ok(other_scope)) = (
+                if let (Some((state, _, second_cap, _, _)), Some(other_scope)) = (
                     prop_seed_sibling_continuation(first_cap_raw, second_cap_raw, 20, 1),
-                    ScopeInstanceId::try_new(other_scope_raw),
+                    ScopeInstanceId::try_from_u64(other_scope_raw),
                 ) {
                     let view = state.view();
                     let conts = view.scope_continuations(ROOT_SCOPE_ID);
@@ -1050,12 +1048,12 @@ mod execution_view {
             ) {
                 if let (
                     Some((state, second_res, _, ctx_b, tag_b)),
-                    Ok(query_rev),
-                    Ok(other_scope),
+                    Some(query_rev),
+                    Some(other_scope),
                 ) = (
                     prop_seed_sibling_continuation(101, 102, ctx_b_raw, tag_b_raw),
-                    RevisionId::try_new(query_rev_raw),
-                    ScopeInstanceId::try_new(other_scope_raw),
+                    RevisionId::try_from_u64(query_rev_raw),
+                    ScopeInstanceId::try_from_u64(other_scope_raw),
                 ) {
                     let view = state.view();
                     let scope = if query_root { ROOT_SCOPE_ID } else { other_scope };
@@ -1096,7 +1094,7 @@ mod execution_view {
                 .ok()
                 .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
                 .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-                if let (Some(wf), Ok(e1), Ok(e2), Ok(e3), Ok(e4), Ok(e5), Ok(other_ev), Ok(other_scope)) = (
+                if let (Some(wf), Ok(e1), Ok(e2), Ok(e3), Ok(e4), Ok(e5), Ok(other_ev), Some(other_scope)) = (
                     wf,
                     EventId::try_new(1, 1),
                     EventId::try_new(1, 2),
@@ -1104,7 +1102,7 @@ mod execution_view {
                     EventId::try_new(1, 4),
                     EventId::try_new(1, 5),
                     EventId::try_new(1, non_pending_seq),
-                    ScopeInstanceId::try_new(other_scope_raw),
+                    ScopeInstanceId::try_from_u64(other_scope_raw),
                 ) {
                     let ctx = ContextId::const_new::<1>();
                     let tag = GuardTag::const_new::<1>();
@@ -1364,9 +1362,9 @@ mod replay_depth {
             .ok()
             .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
             .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-            if let (Some(wf), Ok(session), Ok(e1), Ok(e2), Ok(e3)) = (
+            if let (Some(wf), Some(session), Ok(e1), Ok(e2), Ok(e3)) = (
                 wf,
-                SessionId::try_new(session_raw),
+                SessionId::try_from_u64(session_raw),
                 EventId::try_new(1, 1),
                 EventId::try_new(1, 2),
                 EventId::try_new(1, 3),
@@ -1463,9 +1461,9 @@ mod replay_depth {
             .ok()
             .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
             .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
-            if let (Some(wf), Ok(session), Ok(e1), Ok(e2), Ok(e3)) = (
+            if let (Some(wf), Some(session), Ok(e1), Ok(e2), Ok(e3)) = (
                 wf,
-                SessionId::try_new(session_raw),
+                SessionId::try_from_u64(session_raw),
                 EventId::try_new(1, 1),
                 EventId::try_new(1, 2),
                 EventId::try_new(1, 3),

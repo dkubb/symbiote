@@ -319,7 +319,7 @@ mod file_event_log_store {
                                     }
                                     None => Some(JobReportCursor::Exhausted),
                                 };
-                                if let (Ok(job), Some(cursor)) = (JobId::try_new(job_raw), cursor) {
+                                if let (Some(job), Some(cursor)) = (JobId::try_from_u64(job_raw), cursor) {
                                     prop_assert_eq!(
                                         store.persist_job_report_cursor(job, cursor),
                                         Ok(())
@@ -363,7 +363,7 @@ mod file_event_log_store {
                                     }
                                     None => Some(JobReportCursor::Exhausted),
                                 };
-                                if let (Ok(job), Some(cursor)) = (JobId::try_new(job_raw), cursor) {
+                                if let (Some(job), Some(cursor)) = (JobId::try_from_u64(job_raw), cursor) {
                                     prop_assert_eq!(
                                         store.persist_job_report_cursor(job, cursor),
                                         Ok(())

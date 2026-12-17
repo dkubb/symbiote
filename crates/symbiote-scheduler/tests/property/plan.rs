@@ -29,7 +29,7 @@ mod selected_batch {
             raw_ids in prop::collection::vec(1u64..=32, 0..=16),
         ) {
             let jobs: Vec<JobId> =
-                raw_ids.iter().filter_map(|&id| JobId::try_new(id).ok()).collect();
+                raw_ids.iter().filter_map(|&id| JobId::try_from_u64(id)).collect();
             let mut seen = BTreeSet::new();
             let all_unique = jobs.iter().all(|&id| seen.insert(id));
             let res = SelectedBatch::try_new(jobs.clone());
@@ -45,7 +45,7 @@ mod selected_batch {
         #[test]
         fn rejects_counts_above_max_selected_batch(extra in 1usize..=8) {
             let jobs: Vec<JobId> = (1u64..=(MAX_SELECTED_BATCH + extra) as u64)
-                .filter_map(|id| JobId::try_new(id).ok())
+                .filter_map(JobId::try_from_u64)
                 .collect();
             prop_assert_eq!(
                 SelectedBatch::try_new(jobs),
@@ -168,9 +168,8 @@ mod rank_created_jobs {
             let mut by_id = BTreeMap::new();
             for (idx, (cap_raw, depth_raw)) in entries.into_iter().enumerate() {
                 let job_raw = (idx as u64) + 1;
-                let built = JobId::try_new(job_raw)
-                    .ok()
-                    .zip(CapabilityId::try_new(cap_raw).ok())
+                let built = JobId::try_from_u64(job_raw)
+                    .zip(CapabilityId::try_from_u16(cap_raw))
                     .zip(CausalDepth::try_new(depth_raw).ok())
                     .map(|((job_id, capability), causal_depth)| CreatedJobSummary {
                         job_id,

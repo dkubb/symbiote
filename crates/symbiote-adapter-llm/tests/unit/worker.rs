@@ -540,12 +540,9 @@ mod open_responses_worker_port {
     }
 
     fn sync_jid(id: u64) -> JobId {
-        let res = JobId::try_new(id);
-        assert!(res.is_ok(), "invalid test JobId({id}): {res:?}");
-        match res {
-            Ok(val) => val,
-            Err(_) => JobId::const_new::<1>(),
-        }
+        let res = JobId::try_from_u64(id);
+        assert!(res.is_some(), "invalid test JobId({id})");
+        res.unwrap_or(JobId::const_new::<1>())
     }
 
     fn sync_job_with_deadline(
@@ -1763,7 +1760,7 @@ mod concurrent_open_responses_worker_port {
             let mut port = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
 
             for raw in 1_000u64..1_050 {
-                if let Ok(unknown) = JobId::try_new(raw) {
+                if let Some(unknown) = JobId::try_from_u64(raw) {
                     port.send_cancel(unknown);
                 }
             }
@@ -3387,12 +3384,9 @@ mod concurrent_open_responses_worker_port {
     }
 
     fn matrix_jid(id: u64) -> JobId {
-        let res = JobId::try_new(id);
-        assert!(res.is_ok(), "invalid test JobId({id}): {res:?}");
-        match res {
-            Ok(val) => val,
-            Err(_) => JobId::const_new::<1>(),
-        }
+        let res = JobId::try_from_u64(id);
+        assert!(res.is_some(), "invalid test JobId({id})");
+        res.unwrap_or(JobId::const_new::<1>())
     }
 
     fn matrix_job_with_deadline(
@@ -3728,7 +3722,7 @@ mod open_responses_streaming_and_accounting {
     use crate::gateway::PROVIDER_RESPONSE_SCHEMA_NAME;
 
     fn jid(raw: u64) -> Option<JobId> {
-        JobId::try_new(core::num::NonZeroU64::new(raw)?.into()).ok()
+        JobId::try_from_u64(core::num::NonZeroU64::new(raw)?.into())
     }
 
     #[test]
@@ -3818,7 +3812,7 @@ mod gemini_worker_port {
     };
 
     fn jid(raw: u64) -> Option<JobId> {
-        JobId::try_new(core::num::NonZeroU64::new(raw)?.into()).ok()
+        JobId::try_from_u64(core::num::NonZeroU64::new(raw)?.into())
     }
 
     #[test]
@@ -4066,7 +4060,7 @@ mod concurrent_gemini_worker_port {
     };
 
     fn jid(raw: u64) -> Option<JobId> {
-        JobId::try_new(core::num::NonZeroU64::new(raw)?.into()).ok()
+        JobId::try_from_u64(core::num::NonZeroU64::new(raw)?.into())
     }
 
     #[test]

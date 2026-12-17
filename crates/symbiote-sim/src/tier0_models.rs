@@ -897,7 +897,7 @@ fn setup_scheduler_fanout_state(
         let mut ready = state.view().ready_atomic_transitions();
         rng.shuffle(&mut ready);
         for (idx, rt) in ready.into_iter().enumerate() {
-            let jid = JobId::try_new(2 + u64::try_from(idx).unwrap_or(0))
+            let jid = JobId::try_from_u64(2 + u64::try_from(idx).unwrap_or(0))
                 .unwrap_or(JobId::const_new::<2>());
             apply_ok(
                 &mut state,
@@ -1095,7 +1095,7 @@ impl FuzzDriver {
     }
 
     fn drive_atomic_job(&mut self, rt: ReadyTransition, rng: &mut SimRng) {
-        let jid = JobId::try_new(self.next_job).unwrap_or(JobId::const_new::<1>());
+        let jid = JobId::try_from_u64(self.next_job).unwrap_or(JobId::const_new::<1>());
         self.next_job += 1;
 
         self.probe_refusal(Command::CreateJob {
@@ -1169,7 +1169,7 @@ impl FuzzDriver {
             if let Some((child_scope, idx)) = view.ready_composite_exits().first().copied() {
                 self.apply_valid(Command::ExitComposite { child_scope, exit_token_index: idx });
             } else if let Some(rt) = view.ready_composite_entries().first().cloned() {
-                let cs = ScopeInstanceId::try_new(self.next_scope)
+                let cs = ScopeInstanceId::try_from_u64(self.next_scope)
                     .unwrap_or(ScopeInstanceId::const_new::<2>());
                 self.next_scope += 1;
                 let entry_ctx = view

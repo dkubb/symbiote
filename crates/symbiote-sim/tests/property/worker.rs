@@ -92,9 +92,9 @@ mod sim_worker {
                 scope_a_raw in 1u64..=100,
                 scope_b_raw in 1u64..=100,
             ) {
-                if let (Ok(scope_a), Ok(scope_b), Ok(wf)) = (
-                    ScopeInstanceId::try_new(scope_a_raw),
-                    ScopeInstanceId::try_new(scope_b_raw),
+                if let (Some(scope_a), Some(scope_b), Ok(wf)) = (
+                    ScopeInstanceId::try_from_u64(scope_a_raw),
+                    ScopeInstanceId::try_from_u64(scope_b_raw),
                     sequence(vec![CapabilityId::const_new::<9>()]),
                 ) {
                     let cap = CapabilityId::const_new::<6>();
@@ -188,7 +188,7 @@ mod sim_worker {
 
         #[test]
         fn durable_poll_redelivers_until_acknowledged_for_any_job_id(raw_job in 1u64..=10_000) {
-            if let Ok(job_id) = JobId::try_new(raw_job) {
+            if let Some(job_id) = JobId::try_from_u64(raw_job) {
                 let mut worker = SimWorker::new(SimSeed(raw_job), FaultProfile::clean());
                 let job = DispatchedJob {
                     job_id,
@@ -225,7 +225,7 @@ mod sim_worker {
             seed in any::<u64>(),
             raw_job in 1u64..=10_000,
         ) {
-            if let Ok(job_id) = JobId::try_new(raw_job) {
+            if let Some(job_id) = JobId::try_from_u64(raw_job) {
                 let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean())
                     .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
                 let job = DispatchedJob {
@@ -271,9 +271,9 @@ mod sim_worker {
             digest_a in any::<u128>(),
             digest_b in any::<u128>(),
         ) {
-            if let (Ok(sid_a), Ok(sid_b)) = (
-                symbiote_kernel::SessionId::try_new(sid_a_raw),
-                symbiote_kernel::SessionId::try_new(sid_b_raw),
+            if let (Some(sid_a), Some(sid_b)) = (
+                symbiote_kernel::SessionId::try_from_u64(sid_a_raw),
+                symbiote_kernel::SessionId::try_from_u64(sid_b_raw),
             ) {
                 let b_a = symbiote_runtime::SessionBinding::new(
                     sid_a,
@@ -330,8 +330,8 @@ mod sim_worker {
                     seq in 1u64..=10_000,
                     ack_first in any::<bool>(),
                 ) {
-                    if let (Ok(job_id), Ok(cancel_event)) =
-                        (JobId::try_new(raw_job), EventId::try_new(producer, seq))
+                    if let (Some(job_id), Ok(cancel_event)) =
+                        (JobId::try_from_u64(raw_job), EventId::try_new(producer, seq))
                     {
                         let mode = if ack_first {
                             CancelRaceMode::AlwaysAckFirst

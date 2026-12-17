@@ -58,7 +58,7 @@ impl Driver {
         outcome: GuardTag,
     ) -> TestResult<Accepted<Fact>> {
         self.ok(Command::StartSession {
-            session: SessionId::try_new(session)?,
+            session: SessionId::try_from_u64(session).ok_or("invalid SessionId")?,
             workflow,
             initial_context_id: ctx,
             entry_outcome: outcome,
@@ -3428,7 +3428,7 @@ fn kernel_14_reject_composite_entry_in_returned_child_scope_and_splice_confluenc
         (5, 6, ctx_left, None),
         (4, 5, ctx_right, None),
     ] {
-        let job = JobId::try_new(job_raw)?;
+        let job = JobId::try_from_u64(job_raw).ok_or("invalid JobId")?;
         let _ = apply_cmd(
             &mut state,
             1,
@@ -3888,7 +3888,7 @@ fn prepare_two_branch_state<
         run_salt: None,
     })?;
     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed_ctx), (2, 2, left_ctx), (3, 3, right_ctx)] {
-        let job = JobId::try_new(job_raw)?;
+        let job = JobId::try_from_u64(job_raw).ok_or("invalid JobId")?;
         let tid = TransitionId::try_from_u16(tid_raw).ok_or("invalid TransitionId")?;
         for cmd in [
             Command::CreateJob {
@@ -4100,7 +4100,7 @@ fn prepare_two_branch_atomic_join_state(
         run_salt: None,
     })?;
     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed), (2, 2, left), (3, 3, right)] {
-        let job = JobId::try_new(job_raw)?;
+        let job = JobId::try_from_u64(job_raw).ok_or("invalid JobId")?;
         let tid = TransitionId::try_from_u16(tid_raw).ok_or("invalid TransitionId")?;
         apply(Command::CreateJob {
             scope: ROOT_SCOPE_ID,
@@ -4319,7 +4319,7 @@ fn assert_overlapping_diamond_dedup() -> TestResult {
             &mut state,
             &mut store,
             &mut seq,
-            JobId::try_new(jid)?,
+            JobId::try_from_u64(jid).ok_or("invalid JobId")?,
             TransitionId::try_from_u16(tid).ok_or("invalid TransitionId")?,
             picks.to_vec(),
             delta,
@@ -4603,7 +4603,7 @@ fn assert_guarded_feedback_loop_joins_linearly() -> TestResult {
         &store,
         &mut seq,
         AtomicCycleStep {
-            job: JobId::try_new(job_raw)?,
+            job: JobId::try_from_u64(job_raw).ok_or("invalid JobId")?,
             transition: TransitionId::const_new::<1>(),
             selected_indices: vec![0],
             outcome: g_loop,
@@ -4619,7 +4619,7 @@ fn assert_guarded_feedback_loop_joins_linearly() -> TestResult {
             &store,
             &mut seq,
             AtomicCycleStep {
-                job: JobId::try_new(job_raw)?,
+                job: JobId::try_from_u64(job_raw).ok_or("invalid JobId")?,
                 transition: TransitionId::const_new::<2>(),
                 selected_indices: vec![0, 0],
                 outcome,
@@ -4629,7 +4629,7 @@ fn assert_guarded_feedback_loop_joins_linearly() -> TestResult {
         job_raw += 1;
     }
 
-    let exit_job = JobId::try_new(job_raw)?;
+    let exit_job = JobId::try_from_u64(job_raw).ok_or("invalid JobId")?;
     apply_atomic_cycle(
         &mut state,
         &store,
@@ -5139,7 +5139,7 @@ fn assert_concurrent_sibling_splices_isolated() -> TestResult {
     let mut saw_grand_a = false;
     let mut saw_grand_b = false;
     while let Some(ready) = d.state.view().ready_atomic_transitions().into_iter().next() {
-        let job = JobId::try_new(next_job)?;
+        let job = JobId::try_from_u64(next_job).ok_or("invalid JobId")?;
         next_job += 1;
         d.ok(Command::CreateJob {
             scope: ready.scope,
@@ -5179,7 +5179,7 @@ fn assert_concurrent_sibling_splices_isolated() -> TestResult {
             d.ok(Command::AdmitSplice {
                 scope: ROOT_SCOPE_ID,
                 source_result_event: succ,
-                new_revision: RevisionId::try_new(next_rev)?,
+                new_revision: RevisionId::try_from_u64(next_rev).ok_or("invalid RevisionId")?,
             })?;
             assert_all_scope_workflows_valid(d.state.view())?;
             next_rev += 1;
@@ -5615,7 +5615,7 @@ fn assert_nested_continuation_enforces_transitive_output_port_limit() -> TestRes
     let ready = d.state.view().ready_atomic_transitions();
     assert_eq!(ready.len(), 2);
     for (idx, r) in ready.into_iter().enumerate() {
-        let job = JobId::try_new(6 + u64::try_from(idx)?)?;
+        let job = JobId::try_from_u64(6 + u64::try_from(idx)?).ok_or("invalid JobId")?;
         d.ok(Command::CreateJob {
             scope: r.scope,
             job,
@@ -5745,25 +5745,25 @@ fn build_two_token_subworkflow(cap_base: u16) -> TestResult<WorkflowNet<Capabili
                 TransitionId::const_new::<1>(),
                 vec![InputPort::dependency(p1, None)],
                 vec![p2, p3],
-                CapabilityId::try_new(cap_base)?,
+                CapabilityId::try_from_u16(cap_base).ok_or("invalid CapabilityId")?,
             )?,
             Transition::try_atomic(
                 TransitionId::const_new::<2>(),
                 vec![InputPort::dependency(p2, None)],
                 vec![p4],
-                CapabilityId::try_new(cap_base + 1)?,
+                CapabilityId::try_from_u16(cap_base + 1).ok_or("invalid CapabilityId")?,
             )?,
             Transition::try_atomic(
                 TransitionId::const_new::<3>(),
                 vec![InputPort::dependency(p3, None)],
                 vec![p4],
-                CapabilityId::try_new(cap_base + 2)?,
+                CapabilityId::try_from_u16(cap_base + 2).ok_or("invalid CapabilityId")?,
             )?,
             Transition::try_atomic(
                 TransitionId::const_new::<4>(),
                 vec![InputPort::dependency(p4, None)],
                 vec![p5],
-                CapabilityId::try_new(cap_base + 3)?,
+                CapabilityId::try_from_u16(cap_base + 3).ok_or("invalid CapabilityId")?,
             )?,
         ],
     )?;
@@ -5815,7 +5815,7 @@ fn seed_nested_isolated_grandchild_driver(
         .map(|(_, wf)| wf.clone())
         .ok_or("missing continuation rev 3")?;
     let rev3_tr_for_cap = |target_cap: u16| -> TestResult<TransitionId> {
-        let cap = CapabilityId::try_new(target_cap)?;
+        let cap = CapabilityId::try_from_u16(target_cap).ok_or("invalid CapabilityId")?;
         rev3_wf
             .net()
             .transitions()
@@ -5824,25 +5824,17 @@ fn seed_nested_isolated_grandchild_driver(
             .map(Transition::id)
             .ok_or_else(|| "missing continuation transition for cap".into())
     };
-    let mut next_job = 6u64;
-    for (cap_num, step_ctx) in [(200u16, 21u64), (201, 22), (202, 23)] {
-        let tr_id = rev3_tr_for_cap(cap_num)?;
-        let job = JobId::try_new(next_job)?;
-        next_job += 1;
-        d.run_atomic(
-            ROOT_SCOPE_ID,
-            job,
-            tr_id,
-            vec![0],
-            g1,
-            ContextId::try_from_u64(step_ctx).ok_or("invalid ContextId")?,
-        )?;
+    for (cap_num, job, ctx) in [
+        (200u16, JobId::const_new::<6>(), ContextId::const_new::<21>()),
+        (201, JobId::const_new::<7>(), ContextId::const_new::<22>()),
+        (202, JobId::const_new::<8>(), ContextId::const_new::<23>()),
+    ] {
+        d.run_atomic(ROOT_SCOPE_ID, job, rev3_tr_for_cap(cap_num)?, vec![0], g1, ctx)?;
     }
 
     let shared_inner_tr = rev3_tr_for_cap(203)?;
-    let jg1 = JobId::try_new(next_job)?;
-    let jg2 = JobId::try_new(next_job + 1)?;
-    next_job += 2;
+    let (jg1, jg2) = (JobId::const_new::<9>(), JobId::const_new::<10>());
+    let next_job = 11u64;
     for job in [jg1, jg2] {
         d.ok(Command::CreateJob {
             scope: ROOT_SCOPE_ID,
@@ -5908,7 +5900,7 @@ fn assert_nested_isolated_grandchild_inside_continuation() -> TestResult {
 
     let mut saw_caps = Vec::new();
     while let Some(ready) = d.state.view().ready_atomic_transitions().into_iter().next() {
-        let job = JobId::try_new(next_job)?;
+        let job = JobId::try_from_u64(next_job).ok_or("invalid JobId")?;
         next_job += 1;
         d.ok(Command::CreateJob {
             scope: ready.scope,
@@ -6381,7 +6373,9 @@ fn kernel_retry_evidence_per_job_cap_bounds_event_log_growth() -> TestResult {
     d.ok(Command::MarkInDoubt { job: j1 })?;
 
     for idx in 1..=u64::try_from(symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB)? {
-        let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(idx)?);
+        let ev = RetrySafetyEvidence::typed_semantics(
+            RetryWitnessId::try_from_u64(idx).ok_or("invalid RetryWitnessId")?,
+        );
         d.ok(Command::RecordRetryEvidence { job: j1, evidence: ev })?;
     }
     assert_eq!(
@@ -6428,9 +6422,11 @@ fn kernel_late_notifications_enforce_session_wide_cap_across_jobs() -> TestResul
             producer_descriptor_id: None,
         })?;
         d.ok(Command::MarkInDoubt { job: current })?;
-        let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step)?);
+        let ev = RetrySafetyEvidence::typed_semantics(
+            RetryWitnessId::try_from_u64(step).ok_or("invalid RetryWitnessId")?,
+        );
         let ev_id = d.ok(Command::RecordRetryEvidence { job: current, evidence: ev })?.id();
-        let next_job = JobId::try_new(step + 1)?;
+        let next_job = JobId::try_from_u64(step + 1).ok_or("invalid JobId")?;
         d.ok(Command::RetryJob {
             superseded: current,
             replacement: next_job,

@@ -433,7 +433,7 @@ mod session_binding {
                 high in any::<u64>(),
                 low in any::<u64>(),
             ) {
-                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                if let Some(sid) = SessionId::try_from_u64(raw_sid) {
                     let digest = SessionOriginDigest::from_parts(high, low);
                     let binding = SessionBinding::new(sid, digest);
                     prop_assert_eq!(binding.session_id(), sid);
@@ -449,7 +449,7 @@ mod session_binding {
         proptest! {
             #[test]
             fn returns_bound_session_id(raw_sid in 1u64..=10_000, digest in any::<u128>()) {
-                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                if let Some(sid) = SessionId::try_from_u64(raw_sid) {
                     let binding = SessionBinding::new(sid, SessionOriginDigest::from_u128(digest));
                     prop_assert_eq!(binding.session_id(), sid);
                 }
@@ -463,7 +463,7 @@ mod session_binding {
         proptest! {
             #[test]
             fn returns_bound_origin_digest(raw_sid in 1u64..=10_000, digest in any::<u128>()) {
-                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                if let Some(sid) = SessionId::try_from_u64(raw_sid) {
                     let expected = SessionOriginDigest::from_u128(digest);
                     let binding = SessionBinding::new(sid, expected);
                     prop_assert_eq!(binding.origin_digest(), expected);
@@ -480,7 +480,7 @@ mod session_binding {
             high in any::<u64>(),
             low in any::<u64>(),
         ) {
-            if let Ok(sid) = SessionId::try_new(raw_sid) {
+            if let Some(sid) = SessionId::try_from_u64(raw_sid) {
                 let binding = SessionBinding::new(sid, SessionOriginDigest::from_parts(high, low));
                 let json = serde_json::to_string(&binding);
                 prop_assert!(json.is_ok());
@@ -515,7 +515,7 @@ mod worker_session_slot {
                 raw_sid in 1u64..=10_000,
                 digest in any::<u128>(),
             ) {
-                if let Ok(sid) = SessionId::try_new(raw_sid) {
+                if let Some(sid) = SessionId::try_from_u64(raw_sid) {
                     let b = SessionBinding::new(sid, SessionOriginDigest::from_u128(digest));
                     let mut slot = WorkerSessionSlot::new();
                     prop_assert_eq!(slot.binding(), None);
@@ -537,8 +537,8 @@ mod worker_session_slot {
                 digest_a in any::<u128>(),
                 digest_b in any::<u128>(),
             ) {
-                if let (Ok(sid_a), Ok(sid_b)) =
-                    (SessionId::try_new(raw_sid_a), SessionId::try_new(raw_sid_b))
+                if let (Some(sid_a), Some(sid_b)) =
+                    (SessionId::try_from_u64(raw_sid_a), SessionId::try_from_u64(raw_sid_b))
                 {
                     let b_a =
                         SessionBinding::new(sid_a, SessionOriginDigest::from_u128(digest_a));
@@ -572,8 +572,8 @@ mod worker_session_slot {
                 digest_b in any::<u128>(),
                 clean_idx in 0usize..2,
             ) {
-                if let (Ok(sid_a), Ok(sid_b)) =
-                    (SessionId::try_new(raw_sid_a), SessionId::try_new(raw_sid_b))
+                if let (Some(sid_a), Some(sid_b)) =
+                    (SessionId::try_from_u64(raw_sid_a), SessionId::try_from_u64(raw_sid_b))
                 {
                     let b_a = SessionBinding::new(sid_a, SessionOriginDigest::from_u128(digest_a));
                     let b_b = SessionBinding::new(sid_b, SessionOriginDigest::from_u128(digest_b));
@@ -618,7 +618,7 @@ mod worker_session_slot {
         ) {
             let mut slot = WorkerSessionSlot::new();
             if let Some((raw_sid, high, low)) = maybe_bound
-                && let Ok(sid) = SessionId::try_new(raw_sid)
+                && let Some(sid) = SessionId::try_from_u64(raw_sid)
             {
                 let binding = SessionBinding::new(sid, SessionOriginDigest::from_parts(high, low));
                 prop_assert_eq!(slot.bind_or_verify(binding), Ok(()));

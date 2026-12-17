@@ -567,7 +567,7 @@ fn check_serde_round_trip_and_bounds(
 
 fn make_dispatched_job(id: u64) -> DispatchedJob<String> {
     DispatchedJob {
-        job_id: JobId::try_new(id).unwrap_or(JobId::const_new::<1>()),
+        job_id: JobId::try_from_u64(id).unwrap_or(JobId::const_new::<1>()),
         scope: ROOT_SCOPE_ID,
         transition: TransitionId::const_new::<1>(),
         input: EffectiveInput::new(

@@ -196,7 +196,7 @@ pub(in crate::coordinator) mod coordinator {
         ) {
             let cap_ids: Vec<CapabilityId> = caps
                 .iter()
-                .filter_map(|&raw| CapabilityId::try_new(raw).ok())
+                .filter_map(|&raw| CapabilityId::try_from_u16(raw))
                 .collect();
             let checked = sequence(cap_ids).ok().zip(Capacity::try_new(cap_bound).ok()).map(
                 |(wf, capacity)| {
@@ -239,7 +239,7 @@ pub(in crate::coordinator) mod coordinator {
         ) {
             let cap_ids: Vec<CapabilityId> = caps
                 .iter()
-                .filter_map(|&raw| CapabilityId::try_new(raw).ok())
+                .filter_map(|&raw| CapabilityId::try_from_u16(raw))
                 .collect();
             let wf_res = sequence(cap_ids);
             prop_assert!(wf_res.is_ok());
@@ -338,7 +338,7 @@ pub(in crate::coordinator) mod coordinator {
             cap_raw in 1u16..=64,
             retain_worker in any::<bool>(),
         ) {
-            let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+            let wf_res = CapabilityId::try_from_u16(cap_raw).and_then(|cap| sequence(vec![cap]).ok());
             prop_assert!(wf_res.is_some());
             if let Some(wf) = wf_res {
                 let tag = GuardTag::const_new::<1>();
@@ -453,7 +453,7 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 mark_running_first in any::<bool>(),
             ) {
-                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                let wf_res = CapabilityId::try_from_u16(cap_raw).and_then(|cap| sequence(vec![cap]).ok());
                 prop_assert!(wf_res.is_some());
                 if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
@@ -579,8 +579,8 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 witness_raw in 1u64..=10_000,
             ) {
-                if let (Ok(cap), Ok(witness_id)) =
-                    (CapabilityId::try_new(cap_raw), RetryWitnessId::try_new(witness_raw))
+                if let (Some(cap), Some(witness_id)) =
+                    (CapabilityId::try_from_u16(cap_raw), RetryWitnessId::try_from_u64(witness_raw))
                     && let Ok(wf) = sequence(vec![cap])
                 {
                     let tag = GuardTag::const_new::<1>();
@@ -638,9 +638,9 @@ pub(in crate::coordinator) mod coordinator {
                 witness_raw in 1u64..=10_000,
                 use_explicit in any::<bool>(),
             ) {
-                if let (Ok(wf), Ok(witness_id)) = (
+                if let (Ok(wf), Some(witness_id)) = (
                     sequence(vec![CapabilityId::const_new::<1>()]),
-                    RetryWitnessId::try_new(witness_raw),
+                    RetryWitnessId::try_from_u64(witness_raw),
                 ) {
                     let evidence = if use_explicit {
                         RetrySafetyEvidence::explicit_policy(witness_id)
@@ -679,8 +679,8 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 witness_raw in 1u64..=10_000,
             ) {
-                if let (Ok(cap), Ok(witness_id)) =
-                    (CapabilityId::try_new(cap_raw), RetryWitnessId::try_new(witness_raw))
+                if let (Some(cap), Some(witness_id)) =
+                    (CapabilityId::try_from_u16(cap_raw), RetryWitnessId::try_from_u64(witness_raw))
                     && let Ok(wf) = sequence(vec![cap])
                 {
                     let tag = GuardTag::const_new::<1>();
@@ -733,7 +733,7 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 delta_item in any::<u16>(),
             ) {
-                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                let wf_res = CapabilityId::try_from_u16(cap_raw).and_then(|cap| sequence(vec![cap]).ok());
                 prop_assert!(wf_res.is_some());
                 if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
@@ -827,7 +827,7 @@ pub(in crate::coordinator) mod coordinator {
                 retain_worker in any::<bool>(),
                 fail_on_running in any::<bool>(),
             ) {
-                let Ok(cap) = CapabilityId::try_new(cap_raw) else {
+                let Some(cap) = CapabilityId::try_from_u16(cap_raw) else {
                     return Err(TestCaseError::fail(format!(
                         "invalid generated CapabilityId {cap_raw}"
                     )));
@@ -960,11 +960,11 @@ pub(in crate::coordinator) mod coordinator {
             ) {
                 let v2_raw = v1_raw.saturating_add(delta);
                 let cap2_raw = cap1_raw.saturating_add(cap_offset);
-                if let (Ok(v1), Ok(v2), Ok(cap1), Ok(cap2), Ok(pid)) = (
+                if let (Ok(v1), Ok(v2), Some(cap1), Some(cap2), Ok(pid)) = (
                     symbiote_atlas::PatternVersion::try_new(v1_raw),
                     symbiote_atlas::PatternVersion::try_new(v2_raw),
-                    CapabilityId::try_new(cap1_raw),
-                    CapabilityId::try_new(cap2_raw),
+                    CapabilityId::try_from_u16(cap1_raw),
+                    CapabilityId::try_from_u16(cap2_raw),
                     symbiote_atlas::PatternId::try_new("prop/mutable".to_owned()),
                 ) && let (Ok(wf), Ok(wf_v1), Ok(wf_v2)) = (
                     sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()]),
@@ -1039,7 +1039,7 @@ pub(in crate::coordinator) mod coordinator {
                 mark_running in any::<bool>(),
                 restarts in 1usize..=3,
             ) {
-                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                let wf_res = CapabilityId::try_from_u16(cap_raw).and_then(|cap| sequence(vec![cap]).ok());
                 prop_assert!(wf_res.is_some());
                 if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
@@ -1093,7 +1093,7 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 mark_running in any::<bool>(),
             ) {
-                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                let wf_res = CapabilityId::try_from_u16(cap_raw).and_then(|cap| sequence(vec![cap]).ok());
                 prop_assert!(wf_res.is_some());
                 if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
@@ -1151,9 +1151,9 @@ pub(in crate::coordinator) mod coordinator {
                 goal_b in any::<u16>(),
             ) {
                 prop_assume!(sid_a_raw != sid_b_raw || goal_a != goal_b);
-                if let (Ok(sid_a), Ok(sid_b), Ok(wf), Ok(ctx_a), Ok(ctx_b)) = (
-                    SessionId::try_new(sid_a_raw),
-                    SessionId::try_new(sid_b_raw),
+                if let (Some(sid_a), Some(sid_b), Ok(wf), Ok(ctx_a), Ok(ctx_b)) = (
+                    SessionId::try_from_u64(sid_a_raw),
+                    SessionId::try_from_u64(sid_b_raw),
                     sequence(vec![CapabilityId::const_new::<1>()]),
                     Context::try_new(vec![goal_a]),
                     Context::try_new(vec![goal_b]),
@@ -1339,8 +1339,8 @@ pub(in crate::coordinator) mod coordinator {
                 raw_sid in 1u64..=1_000,
                 cap_raw in 1u16..=64,
             ) {
-                if let (Ok(sid), Ok(cap)) =
-                    (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                if let (Some(sid), Some(cap)) =
+                    (SessionId::try_from_u64(raw_sid), CapabilityId::try_from_u16(cap_raw))
                     && let Ok(wf) = sequence(vec![cap])
                 {
                     let tag = GuardTag::const_new::<1>();
@@ -1410,8 +1410,8 @@ pub(in crate::coordinator) mod coordinator {
                 sid in 1u64..1000,
                 suffix in "[a-z0-9]{1,8}",
             ) {
-                if let (Ok(session), Ok(wf), Ok(pid)) = (
-                    SessionId::try_new(sid),
+                if let (Some(session), Ok(wf), Ok(pid)) = (
+                    SessionId::try_from_u64(sid),
                     sequence(vec![CapabilityId::const_new::<1>()]),
                     symbiote_atlas::PatternId::try_new(format!("missing/{suffix}")),
                 ) {
@@ -1581,8 +1581,8 @@ pub(in crate::coordinator) mod coordinator {
                 b in any::<u32>(),
             ) {
                 prop_assume!(a != b);
-                let (Ok(sid), Ok(wf), Ok(ctx_a), Ok(ctx_b)) = (
-                    SessionId::try_new(raw_sid),
+                let (Some(sid), Ok(wf), Ok(ctx_a), Ok(ctx_b)) = (
+                    SessionId::try_from_u64(raw_sid),
                     sequence(vec![CapabilityId::const_new::<1>()]),
                     Context::try_new(vec![PropCollidingItem(a)]),
                     Context::try_new(vec![PropCollidingItem(b)]),
@@ -1747,8 +1747,8 @@ pub(in crate::coordinator) mod coordinator {
                 raw_sid in 1u64..=1_000,
                 cap_raw in 1u16..=64,
             ) {
-                if let (Ok(sid), Ok(cap)) =
-                    (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                if let (Some(sid), Some(cap)) =
+                    (SessionId::try_from_u64(raw_sid), CapabilityId::try_from_u16(cap_raw))
                     && let Ok(wf) = sequence(vec![cap])
                 {
                     let tag = GuardTag::const_new::<1>();
@@ -1818,8 +1818,8 @@ pub(in crate::coordinator) mod coordinator {
                 raw_sid in 1u64..=1_000,
                 cap_raw in 1u16..=64,
             ) {
-                if let (Ok(sid), Ok(cap)) =
-                    (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                if let (Some(sid), Some(cap)) =
+                    (SessionId::try_from_u64(raw_sid), CapabilityId::try_from_u16(cap_raw))
                     && let Ok(wf) = sequence(vec![cap])
                 {
                     let tag = GuardTag::const_new::<1>();
@@ -1887,8 +1887,8 @@ pub(in crate::coordinator) mod coordinator {
                 raw_sid in 1u64..=1_000,
                 cap_raw in 1u16..=64,
             ) {
-                if let (Ok(sid), Ok(cap)) =
-                    (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                if let (Some(sid), Some(cap)) =
+                    (SessionId::try_from_u64(raw_sid), CapabilityId::try_from_u16(cap_raw))
                     && let Ok(wf) = sequence(vec![cap])
                 {
                     let tag = GuardTag::const_new::<1>();
@@ -2203,9 +2203,9 @@ pub(in crate::coordinator) mod coordinator {
                 item_a in any::<u16>(),
                 item_b in any::<u16>(),
             ) {
-                if let (Ok(id_a), Ok(id_b), Some(dir_a), Some(dir_b)) = (
-                    SessionId::try_new(id_a_raw),
-                    SessionId::try_new(id_b_raw),
+                if let (Some(id_a), Some(id_b), Some(dir_a), Some(dir_b)) = (
+                    SessionId::try_from_u64(id_a_raw),
+                    SessionId::try_from_u64(id_b_raw),
                     PropScopedDir::new("a"),
                     PropScopedDir::new("b"),
                 ) {
@@ -2570,7 +2570,7 @@ pub(in crate::coordinator) mod coordinator {
                 cap_raw in 1u16..=64,
                 mark_running in any::<bool>(),
             ) {
-                let wf_res = CapabilityId::try_new(cap_raw).ok().and_then(|cap| sequence(vec![cap]).ok());
+                let wf_res = CapabilityId::try_from_u16(cap_raw).and_then(|cap| sequence(vec![cap]).ok());
                 prop_assert!(wf_res.is_some());
                 if let Some(wf) = wf_res {
                     let tag = GuardTag::const_new::<1>();
@@ -2654,10 +2654,10 @@ pub(in crate::coordinator) mod coordinator {
                 rejected_seq in 1u64..=8,
                 use_rejected_only in any::<bool>(),
             ) {
-                let Ok(cap) = CapabilityId::try_new(cap_raw) else {
+                let Some(cap) = CapabilityId::try_from_u16(cap_raw) else {
                     return Err(TestCaseError::fail("invalid CapabilityId"));
                 };
-                let Ok(session_id) = SessionId::try_new(session_raw) else {
+                let Some(session_id) = SessionId::try_from_u64(session_raw) else {
                     return Err(TestCaseError::fail("invalid SessionId"));
                 };
                 let Ok(wf) = sequence(vec![cap]) else {
@@ -2721,10 +2721,10 @@ pub(in crate::coordinator) mod coordinator {
                 raw_job in 1u64..=1_000,
                 raw_seq in 1u64..=16,
             ) {
-                let Ok(session_id) = SessionId::try_new(raw_sid) else {
+                let Some(session_id) = SessionId::try_from_u64(raw_sid) else {
                     return Err(TestCaseError::fail("invalid SessionId"));
                 };
-                let Ok(job) = JobId::try_new(raw_job) else {
+                let Some(job) = JobId::try_from_u64(raw_job) else {
                     return Err(TestCaseError::fail("invalid JobId"));
                 };
                 let Ok(seq) = crate::JobReportSeq::try_new(raw_seq) else {
@@ -2841,7 +2841,7 @@ pub(in crate::coordinator) mod coordinator {
                 transient_failures in 0u8..=3,
                 pin_near_max_seq in any::<bool>(),
             ) {
-                let Ok(cap) = CapabilityId::try_new(cap_raw) else {
+                let Some(cap) = CapabilityId::try_from_u16(cap_raw) else {
                     return Err(TestCaseError::fail("invalid CapabilityId"));
                 };
                 let Ok(wf) = sequence(vec![cap]) else {
@@ -3132,7 +3132,7 @@ pub(in crate::coordinator) mod coordinator {
                 use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
                 use crate::coordinator::tests::coordinator::tick::make_flood_split_wf;
 
-                let Ok(session_id) = SessionId::try_new(raw_sid) else {
+                let Some(session_id) = SessionId::try_from_u64(raw_sid) else {
                     return Err(TestCaseError::fail("invalid SessionId"));
                 };
                 let Some(wf) = make_flood_split_wf() else {
@@ -3198,7 +3198,7 @@ pub(in crate::coordinator) mod coordinator {
                 use crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK;
                 use crate::coordinator::tests::coordinator::tick::make_flood_split_wf;
 
-                let Ok(session_id) = SessionId::try_new(raw_sid) else {
+                let Some(session_id) = SessionId::try_from_u64(raw_sid) else {
                     return Err(TestCaseError::fail("invalid SessionId"));
                 };
                 let Some(wf) = make_flood_split_wf() else {
@@ -3276,8 +3276,8 @@ pub(in crate::coordinator) mod coordinator {
                 raw_sid in 1u64..=1_000,
                 cap_raw in 1u16..=64,
             ) {
-                if let (Ok(sid), Ok(cap)) =
-                    (SessionId::try_new(raw_sid), CapabilityId::try_new(cap_raw))
+                if let (Some(sid), Some(cap)) =
+                    (SessionId::try_from_u64(raw_sid), CapabilityId::try_from_u16(cap_raw))
                     && let Ok(wf) = sequence(vec![cap])
                 {
                     let tag = GuardTag::const_new::<1>();
@@ -3339,8 +3339,8 @@ pub(in crate::coordinator) mod coordinator {
                 sid in 1u64..1000,
                 v1 in any::<u16>(),
             ) {
-                if let (Ok(session), Ok(wf)) = (
-                    SessionId::try_new(sid),
+                if let (Some(session), Ok(wf)) = (
+                    SessionId::try_from_u64(sid),
                     sequence(vec![CapabilityId::const_new::<1>()]),
                 ) {
                     let tag = GuardTag::const_new::<1>();
@@ -3402,8 +3402,8 @@ pub(in crate::coordinator) mod coordinator {
                 sid in 1u64..1000,
                 fail_store in any::<bool>(),
             ) {
-                if let (Ok(session), Ok(wf)) = (
-                    SessionId::try_new(sid),
+                if let (Some(session), Ok(wf)) = (
+                    SessionId::try_from_u64(sid),
                     sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()]),
                 ) {
                     let mut coord = Coordinator::new(
@@ -3443,8 +3443,8 @@ pub(in crate::coordinator) mod coordinator {
                 sid in 1u64..1000,
                 normal in any::<bool>(),
             ) {
-                if let (Ok(session), Ok(wf)) = (
-                    SessionId::try_new(sid),
+                if let (Some(session), Ok(wf)) = (
+                    SessionId::try_from_u64(sid),
                     sequence(vec![CapabilityId::const_new::<1>()]),
                 ) {
                     let mut coord = Coordinator::new(
@@ -3505,7 +3505,7 @@ mod canonical_digest_encoder {
         fn distinct_retry_evidence_and_failure_kinds_encode_distinctly(
             witness_raw in 1u64..=9_223_372_036_854_775_807u64,
         ) {
-            let Ok(witness) = RetryWitnessId::try_new(witness_raw) else {
+            let Some(witness) = RetryWitnessId::try_from_u64(witness_raw) else {
                 return Err(TestCaseError::fail("invalid RetryWitnessId"));
             };
             let mut enc_typed = CanonicalDigestEncoder::new();

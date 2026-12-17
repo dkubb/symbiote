@@ -168,7 +168,7 @@ mod reconciled_job_list {
         for idx in 1..=count {
             let raw = u64::try_from(idx).ok()?;
             out.push(ReconciledJobEntry {
-                original_job: JobId::try_new(raw).ok()?,
+                original_job: JobId::try_from_u64(raw)?,
                 resolution: ReconcileResolution::Cancelled {
                     cancelled_event: EventId::try_new(1, raw).ok()?,
                 },

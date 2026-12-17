@@ -282,7 +282,7 @@ fn select_target_jobs(
 fn witness_id_from_hash(hash: u64) -> RetryWitnessId {
     let masked = hash & 0x7fff_ffff_ffff_ffff;
     let raw = if masked == 0 { 1 } else { masked };
-    RetryWitnessId::try_new(raw).unwrap_or(RetryWitnessId::const_new::<1>())
+    RetryWitnessId::try_from_u64(raw).unwrap_or(RetryWitnessId::const_new::<1>())
 }
 
 pub(crate) fn derive_retry_witness_id(

@@ -354,8 +354,8 @@ where
     let accepted = if let Some(evidence_event) = existing_evidence {
         coord.retry_job(job_id, evidence_event)?
     } else {
-        let witness_id =
-            RetryWitnessId::try_new(job_id.as_u64()).unwrap_or(RetryWitnessId::const_new::<1>());
+        let witness_id = RetryWitnessId::try_from_u64(job_id.as_u64())
+            .unwrap_or(RetryWitnessId::const_new::<1>());
         coord.record_retry_evidence(job_id, RetrySafetyEvidence::typed_semantics(witness_id))?
     };
     Ok(Some(accepted))

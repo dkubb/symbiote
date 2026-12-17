@@ -1135,8 +1135,7 @@ fn parse_build_cache_clap(raw: &str) -> Result<SharedBuildCacheMode, String> {
 }
 
 fn parse_job_id_value(raw: &str) -> Result<JobId, String> {
-    let parsed = raw.parse::<u64>().map_err(|err| err.to_string())?;
-    JobId::try_new(parsed).map_err(|err| err.to_string())
+    JobId::from_str(raw).map_err(|err| err.to_string())
 }
 
 fn parse_reconcile_evidence_value(raw: &str) -> Result<ReconcileEvidence, String> {

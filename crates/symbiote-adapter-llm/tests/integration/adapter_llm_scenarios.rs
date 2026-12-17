@@ -324,7 +324,7 @@ fn allm_03_malformed_and_refused_outputs_fail_closed_with_validation_rejected() 
                 transport.push_json_ok(response_body(body)?);
                 let mut coord =
                     build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
-                let session_id = SessionId::try_new((idx as u64) + 10).ok()?;
+                let session_id = SessionId::try_from_u64((idx as u64) + 10)?;
                 drop(
                     coord
                         .start_session(session_id, wf, Context::empty(), GuardTag::const_new::<1>())
@@ -381,7 +381,7 @@ fn allm_04_rate_limit_server_transport_and_api_errors_map_to_capability_error() 
                 let transport = FakeHttpTransport::with_responses([scripted]);
                 let mut coord =
                     build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
-                let session_id = SessionId::try_new((idx as u64) + 20).ok()?;
+                let session_id = SessionId::try_from_u64((idx as u64) + 20)?;
                 drop(
                     coord
                         .start_session(session_id, wf, Context::empty(), GuardTag::const_new::<1>())
@@ -426,7 +426,7 @@ fn allm_05_http_408_and_transport_timeout_map_to_timed_out() {
                 let transport = FakeHttpTransport::with_responses([scripted]);
                 let mut coord =
                     build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
-                let session_id = SessionId::try_new((idx as u64) + 30).ok()?;
+                let session_id = SessionId::try_from_u64((idx as u64) + 30)?;
                 drop(
                     coord
                         .start_session(session_id, wf, Context::empty(), GuardTag::const_new::<1>())

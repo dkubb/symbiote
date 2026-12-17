@@ -18,24 +18,18 @@ use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, Di
 use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
 
 fn summary(job_id: u64, capability: u16, depth: u16) -> CreatedJobSummary {
-    let job_res = JobId::try_new(job_id);
-    assert!(job_res.is_ok(), "invalid test JobId({job_id}): {job_res:?}");
-    let cap_res = CapabilityId::try_new(capability);
-    assert!(cap_res.is_ok(), "invalid test CapabilityId({capability}): {cap_res:?}");
+    let job_res = JobId::try_from_u64(job_id);
+    assert!(job_res.is_some(), "invalid test JobId({job_id})");
+    let cap_res = CapabilityId::try_from_u16(capability);
+    assert!(cap_res.is_some(), "invalid test CapabilityId({capability})");
     let depth_res = CausalDepth::try_new(depth);
     assert!(depth_res.is_ok(), "invalid test CausalDepth({depth}): {depth_res:?}");
     CreatedJobSummary {
-        job_id: match job_res {
-            Ok(id) => id,
-            Err(_) => JobId::const_new::<1>(),
-        },
+        job_id: job_res.unwrap_or(JobId::const_new::<1>()),
         scope: ROOT_SCOPE_ID,
         revision: INITIAL_REVISION_ID,
         transition: TransitionId::const_new::<1>(),
-        capability: match cap_res {
-            Ok(id) => id,
-            Err(_) => CapabilityId::const_new::<1>(),
-        },
+        capability: cap_res.unwrap_or(CapabilityId::const_new::<1>()),
         causal_depth: match depth_res {
             Ok(d) => d,
             Err(_) => CausalDepth::ZERO,
@@ -69,9 +63,8 @@ mod selected_batch {
         );
         assert!(SelectedBatchError::DuplicateJobId(j1).to_string().contains("duplicate"));
 
-        let oversized: Vec<JobId> = (1u64..=(MAX_SELECTED_BATCH as u64 + 1))
-            .filter_map(|raw| JobId::try_new(raw).ok())
-            .collect();
+        let oversized: Vec<JobId> =
+            (1u64..=(MAX_SELECTED_BATCH as u64 + 1)).filter_map(JobId::try_from_u64).collect();
         assert_eq!(
             SelectedBatch::try_new(oversized),
             Err(SelectedBatchError::TooMany {

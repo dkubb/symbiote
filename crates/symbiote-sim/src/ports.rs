@@ -313,7 +313,7 @@ impl Ranker for SimRanker {
 
     #[inline]
     fn rank(&self, job: &CreatedJobSummary) -> Self::Key {
-        let mut rng = SimRng::from_u64(self.seed.as_u64() ^ job.job_id.into_inner());
+        let mut rng = SimRng::from_u64(self.seed.as_u64() ^ job.job_id.as_u64());
         rng.next_u64()
     }
 }

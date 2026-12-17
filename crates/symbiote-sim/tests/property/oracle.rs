@@ -78,8 +78,8 @@ mod state_fingerprint {
     ) -> Option<ExecutionState> {
         let root_wf = build_three_branch_root_workflow()?;
         let child_root = sequence(vec![CapabilityId::const_new::<50>()]).ok()?;
-        let child_first = sequence(vec![CapabilityId::try_new(first_cap_raw).ok()?]).ok()?;
-        let child_second = sequence(vec![CapabilityId::try_new(second_cap_raw).ok()?]).ok()?;
+        let child_first = sequence(vec![CapabilityId::try_from_u16(first_cap_raw)?]).ok()?;
+        let child_second = sequence(vec![CapabilityId::try_from_u16(second_cap_raw)?]).ok()?;
         let first_ctx = ContextId::try_from_u64(first_ctx_raw)?;
         let second_ctx = ContextId::try_from_u64(second_ctx_raw)?;
         let tag = GuardTag::const_new::<1>();
@@ -357,7 +357,7 @@ mod check_fingerprint_match {
         }
         let mut scope_continuations = BTreeMap::new();
         if cont_cap > 0 {
-            let cap = CapabilityId::try_new(cont_cap).ok()?;
+            let cap = CapabilityId::try_from_u16(cont_cap)?;
             let wf = sequence(vec![cap]).ok()?;
             drop(
                 scope_continuations.insert(ROOT_SCOPE_ID, vec![(RevisionId::const_new::<2>(), wf)]),
@@ -411,8 +411,8 @@ mod check_fingerprint_match {
         let eid2 = EventId::try_new(1, 2).ok()?;
         let rev2 = RevisionId::const_new::<2>();
         let rev3 = RevisionId::const_new::<3>();
-        let wf1 = sequence(vec![CapabilityId::try_new(first_cap).ok()?]).ok()?;
-        let wf2 = sequence(vec![CapabilityId::try_new(second_cap).ok()?]).ok()?;
+        let wf1 = sequence(vec![CapabilityId::try_from_u16(first_cap)?]).ok()?;
+        let wf2 = sequence(vec![CapabilityId::try_from_u16(second_cap)?]).ok()?;
         drop(fp.scope_continuations.insert(ROOT_SCOPE_ID, vec![(rev2, wf1), (rev3, wf2)]));
         let m1 = Marking::with_token(
             PlaceId::const_new::<1>(),
@@ -557,9 +557,9 @@ mod check_fingerprint_match {
                 rhs.run_salt = rhs_salt
                     .and_then(core::num::NonZeroU64::new)
                     .and_then(|s| SessionRunSalt::try_new(s).ok());
-                if let (Ok(lr), Ok(rr), Ok(lc), Ok(rc)) = (
-                    RevisionId::try_new(lhs_rev),
-                    RevisionId::try_new(rhs_rev),
+                if let (Some(lr), Some(rr), Ok(lc), Ok(rc)) = (
+                    RevisionId::try_from_u64(lhs_rev),
+                    RevisionId::try_from_u64(rhs_rev),
                     SessionLateNotificationCount::try_new(lhs_late_count),
                     SessionLateNotificationCount::try_new(rhs_late_count),
                 ) {
@@ -1108,9 +1108,9 @@ mod check_ranked_prefix {
                 }
                 let ready = state.view().ready_atomic_transitions();
                 for (idx, item) in ready.into_iter().enumerate() {
-                    if let (Ok(eid), Ok(jid)) = (
+                    if let (Ok(eid), Some(jid)) = (
                         EventId::try_new(1, 10 + idx as u64),
-                        JobId::try_new(2 + idx as u64),
+                        JobId::try_from_u64(2 + idx as u64),
                     ) {
                         drop(state.apply(Proposal::new(
                             eid,

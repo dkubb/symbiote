@@ -3872,7 +3872,7 @@ mod durable_persistence_scenarios {
         let mut baseline = new_coordinator(InMemoryPatternCatalog::new(), 2);
         baseline.start_session(SessionId::const_new::<19>(), wf, init_ctx, tag).ok()?;
         for (raw_job, delta) in [(1_u64, "phase-1"), (2_u64, "phase-2"), (3_u64, "phase-3")] {
-            let job = JobId::try_new(raw_job).ok()?;
+            let job = JobId::try_from_u64(raw_job)?;
             tick_progressed(&mut baseline, 2);
             baseline.worker_mut().reports.push_back(WorkerReport::Started { job });
             baseline.worker_mut().reports.push_back(WorkerReport::Succeeded {
@@ -3968,7 +3968,7 @@ mod durable_persistence_scenarios {
             assert_eq!(after.view().event_log().rejected().len(), 1);
 
             for (raw_job, delta) in [(2_u64, "phase-2"), (3_u64, "phase-3")] {
-                let job = JobId::try_new(raw_job).ok()?;
+                let job = JobId::try_from_u64(raw_job)?;
                 assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(after.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 after.worker_mut().reports.push_back(WorkerReport::Started { job });

@@ -122,7 +122,7 @@ mod provider_response_json_schema {
                     false
                 }
                 GeneratedExpansion::ValidInlineWorkflow(cap) => {
-                    if let Ok(cap_id) = CapabilityId::try_new(cap)
+                    if let Some(cap_id) = CapabilityId::try_from_u16(cap)
                         && let Ok(wf) = sequence(vec![cap_id])
                         && let Ok(wf_val) = serde_json::to_value(&wf)
                     {
@@ -232,7 +232,7 @@ mod parse_provider_response {
             cap in 1u16..=u16::MAX,
         ) {
             let valid_outcome = (1..=1024).contains(&raw_outcome);
-            if let Ok(cap_id) = CapabilityId::try_new(cap)
+            if let Some(cap_id) = CapabilityId::try_from_u16(cap)
                 && let Ok(wf) = sequence(vec![cap_id])
                 && let Ok(wf_val) = serde_json::to_value(&wf)
             {
@@ -281,7 +281,7 @@ mod render_job_prompt {
             items in prop::collection::vec("[a-z0-9_\\-\n\r\"\\\\]{1,16}", 0..=4),
             raw_ids in prop::collection::vec("[a-z0-9_/-]{1,16}", 0..=4),
         ) {
-            if let Ok(cap_id) = CapabilityId::try_new(cap)
+            if let Some(cap_id) = CapabilityId::try_from_u16(cap)
                 && let Ok(ctx) = Context::try_new(items.clone())
             {
                 let catalog_ids: Vec<PatternId> = raw_ids
@@ -340,7 +340,7 @@ mod render_job_prompt_for_profile {
             cap in 1u16..=u16::MAX,
             profile_idx in 0usize..2,
         ) {
-            if let Ok(cap_id) = CapabilityId::try_new(cap) {
+            if let Some(cap_id) = CapabilityId::try_from_u16(cap) {
                 let profile = ResponseSchemaProfile::members()[profile_idx];
                 let job = DispatchedJob {
                     job_id: JobId::const_new::<1>(),

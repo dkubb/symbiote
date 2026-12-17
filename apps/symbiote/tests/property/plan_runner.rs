@@ -129,9 +129,9 @@ tasks:
   - T-B
 ";
             prop_assert!(fs::write(&file_path, yaml).is_ok());
-            let (Some(raw), Ok(scope), Some(tr)) = (
+            let (Some(raw), Some(scope), Some(tr)) = (
                 file_path.to_str(),
-                symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
+                symbiote_kernel::ScopeInstanceId::try_from_u64(scope_raw),
                 symbiote_petri::TransitionId::try_from_u16(tr_raw),
             ) else {
                 return Err(TestCaseError::fail("failed to construct path/scope/transition"));
@@ -142,7 +142,7 @@ tasks:
             let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable) else {
                 return Err(TestCaseError::fail("failed to compile diamond plan"));
             };
-            let cap = cap_raw.and_then(|c| symbiote_kernel::CapabilityId::try_new(c).ok());
+            let cap = cap_raw.and_then(symbiote_kernel::CapabilityId::try_from_u16);
             let actual = compiled_binding_for_job(&compiled, scope, tr, cap);
             if scope == symbiote_kernel::ROOT_SCOPE_ID {
                 let expected = compiled
@@ -182,14 +182,14 @@ tasks:
 ";
                 prop_assert!(fs::write(&file_path, yaml).is_ok());
                 let raw = file_path.to_str();
-                let scope = symbiote_kernel::ScopeInstanceId::try_new(scope_raw);
+                let scope = symbiote_kernel::ScopeInstanceId::try_from_u64(scope_raw);
                 let tr = symbiote_petri::TransitionId::try_from_u16(tr_raw);
                 let e1 = symbiote_event_log::EventId::try_new(1, 1);
                 prop_assert!(raw.is_some());
-                prop_assert!(scope.is_ok());
+                prop_assert!(scope.is_some());
                 prop_assert!(tr.is_some());
                 prop_assert!(e1.is_ok());
-                if let (Some(raw), Ok(scope), Some(tr), Ok(e1)) = (raw, scope, tr, e1) {
+                if let (Some(raw), Some(scope), Some(tr), Ok(e1)) = (raw, scope, tr, e1) {
                     let plan_path = PlanPath::try_new(raw.to_owned());
                     prop_assert!(plan_path.is_ok());
                     if let Ok(plan_path) = plan_path {
@@ -1889,7 +1889,7 @@ mod format_worker_telemetry_ndjson {
             pending_count in 0usize..64,
             guidance_slug in "[a-zA-Z0-9 _-]{1,32}",
         ) {
-            if let Ok(job_id) = symbiote_kernel::JobId::try_new(job_raw) {
+            if let Some(job_id) = symbiote_kernel::JobId::try_from_u64(job_raw) {
                 let base = crate::WorkerTelemetryEvent::from_worker_progress(
                     WorkerProgressTelemetry { job_id, elapsed_ms, bytes_observed, idle_ms: 0 },
                 );

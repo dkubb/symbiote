@@ -120,7 +120,7 @@ mod compilation {
         assert_eq!(compiled.bindings().len(), 4);
         assert_eq!(compiled.task_order(), &[id("T-A")?, id("T-B")?, id("T-C")?, id("T-D")?]);
 
-        let root_cap = CapabilityId::try_new(FIRST_TASK_CAPABILITY_ID)?;
+        let root_cap = CapabilityId::try_from_u16(FIRST_TASK_CAPABILITY_ID).ok_or("invalid cap")?;
         let root_binding = compiled.binding(root_cap).ok_or("missing root binding")?;
         assert_eq!(root_binding.capability_id(), root_cap);
         assert_eq!(root_binding.transition_id(), TransitionId::const_new::<1>());

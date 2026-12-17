@@ -143,8 +143,8 @@ mod bound_task {
                 65_000u16..=u16::MAX
             ]
         ) {
-            if let (Ok(cap), Ok(tid), Ok(title)) = (
-                CapabilityId::try_new(raw_cap),
+            if let (Some(cap), Ok(tid), Ok(title)) = (
+                CapabilityId::try_from_u16(raw_cap),
                 TaskId::from_str("T-1"),
                 TaskTitle::from_str("Work"),
             ) {

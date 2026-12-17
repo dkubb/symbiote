@@ -144,7 +144,7 @@ mod event_log_store {
                 job_raw in 1u64..=16,
                 cursor_raw in prop::option::of(1u64..=64),
             ) {
-                if let Ok(job) = JobId::try_new(job_raw) {
+                if let Some(job) = JobId::try_from_u64(job_raw) {
                     let cursor = cursor_raw
                         .and_then(|raw| JobReportSeq::try_new(raw).ok())
                         .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
@@ -429,7 +429,7 @@ mod in_memory_event_log_store {
                             Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
                             None => Some(JobReportCursor::Exhausted),
                         };
-                        if let (Ok(job), Some(cursor)) = (JobId::try_new(job_raw), cursor) {
+                        if let (Some(job), Some(cursor)) = (JobId::try_from_u64(job_raw), cursor) {
                             prop_assert_eq!(store.persist_job_report_cursor(job, cursor), Ok(()));
                             let _ = expected
                                 .entry(job)
@@ -457,7 +457,7 @@ mod in_memory_event_log_store {
                             Some(raw) => JobReportSeq::try_new(raw).ok().map(JobReportCursor::Next),
                             None => Some(JobReportCursor::Exhausted),
                         };
-                        if let (Ok(job), Some(cursor)) = (JobId::try_new(job_raw), cursor) {
+                        if let (Some(job), Some(cursor)) = (JobId::try_from_u64(job_raw), cursor) {
                             prop_assert_eq!(store.persist_job_report_cursor(job, cursor), Ok(()));
                             let _ = expected
                                 .entry(job)

@@ -416,7 +416,7 @@ mod reconcile_session_jobs {
             )
             .ok()?;
             for idx in 1..=u64::try_from(symbiote_kernel::MAX_RETRY_EVIDENCE_PER_JOB).ok()? {
-                let w = symbiote_kernel::RetryWitnessId::try_new(idx).ok()?;
+                let w = symbiote_kernel::RetryWitnessId::try_from_u64(idx)?;
                 drop(
                     coord
                         .record_retry_evidence(
@@ -1202,7 +1202,7 @@ mod reconciled_job_list {
 
     fn sample_entry(job_raw: u64) -> Option<super::super::ReconciledJobEntry> {
         Some(super::super::ReconciledJobEntry {
-            original_job: JobId::try_new(job_raw).ok()?,
+            original_job: JobId::try_from_u64(job_raw)?,
             resolution: ReconcileResolution::Cancelled {
                 cancelled_event: EventId::try_new(1, job_raw).ok()?,
             },

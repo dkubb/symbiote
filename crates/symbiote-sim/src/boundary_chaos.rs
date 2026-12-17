@@ -2304,7 +2304,7 @@ impl AdversarialLoopWorker {
                     batches.push(vec![WorkerReport::RetryEvidence {
                         job: job_id,
                         evidence: RetrySafetyEvidence::typed_semantics(
-                            RetryWitnessId::try_new(job_id.as_u64())
+                            RetryWitnessId::try_from_u64(job_id.as_u64())
                                 .unwrap_or(RetryWitnessId::const_new::<1>()),
                         ),
                     }]);

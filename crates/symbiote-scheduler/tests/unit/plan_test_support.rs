@@ -82,9 +82,7 @@ pub(super) fn parallel_workflow(
                 .ok()
                 .and_then(TransitionId::try_from_u16)
                 .zip(
-                    u16::try_from(branch_count + 1 - idx)
-                        .ok()
-                        .and_then(|v| CapabilityId::try_new(v).ok()),
+                    u16::try_from(branch_count + 1 - idx).ok().and_then(CapabilityId::try_from_u16),
                 )
                 .and_then(|(tid, cap)| {
                     Transition::try_atomic(
@@ -147,7 +145,7 @@ pub(super) fn build_parallel_state(branches: usize, submit_count: usize) -> Opti
             },
         ];
         for idx in 0..branches {
-            let job = JobId::try_new((idx as u64) + 2).ok()?;
+            let job = JobId::try_from_u64((idx as u64) + 2)?;
             let transition = u16::try_from(idx + 2).ok().and_then(TransitionId::try_from_u16)?;
             cmds.push(Command::CreateJob {
                 scope: ROOT_SCOPE_ID,
@@ -157,7 +155,7 @@ pub(super) fn build_parallel_state(branches: usize, submit_count: usize) -> Opti
             });
         }
         for idx in 0..submit_count.min(branches) {
-            let job = JobId::try_new((idx as u64) + 2).ok()?;
+            let job = JobId::try_from_u64((idx as u64) + 2)?;
             cmds.push(Command::SubmitJob {
                 job,
                 deadline_epoch_ms: None,
@@ -390,7 +388,7 @@ pub(super) fn build_enlarged_created_state(work_jobs: usize) -> Option<Execution
     let mut first_work_job: Option<JobId> = None;
     while created_work < work_jobs {
         next_job_id += 1;
-        let gen_job = JobId::try_new(next_job_id).ok()?;
+        let gen_job = JobId::try_from_u64(next_job_id)?;
         for cmd in [
             Command::CreateJob {
                 scope: ROOT_SCOPE_ID,
@@ -417,7 +415,7 @@ pub(super) fn build_enlarged_created_state(work_jobs: usize) -> Option<Execution
         let batch = (work_jobs - created_work).min(63);
         for remaining_in_batch in (0..batch).rev() {
             next_job_id += 1;
-            let work_job = JobId::try_new(next_job_id).ok()?;
+            let work_job = JobId::try_from_u64(next_job_id)?;
             if first_work_job.is_none() {
                 first_work_job = Some(work_job);
             }

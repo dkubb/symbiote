@@ -2636,7 +2636,7 @@ pub(super) mod execution_state {
                             .ok()?,
                     );
                     for (job_raw, tid_raw, out_ctx) in [(1, 1, seed), (2, 2, left), (3, 3, right)] {
-                        let job = JobId::try_new(job_raw).ok()?;
+                        let job = JobId::try_from_u64(job_raw)?;
                         let tid = TransitionId::try_from_u16(tid_raw)?;
                         for cmd in [
                             Command::CreateJob {
@@ -2932,7 +2932,7 @@ pub(super) mod execution_state {
                 let in_doubt_ev = EventId::try_new(1, 4).ok()?;
                 for idx in 1u64..=16 {
                     let evidence =
-                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(idx).ok()?);
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(idx)?);
                     let ev = EventId::try_new(1, seq).ok()?;
                     let cmd = Command::RecordRetryEvidence { job: j1, evidence };
                     drop(state.apply_with_contexts(Proposal::new(ev, cmd), &store).ok()?);
@@ -3007,8 +3007,8 @@ pub(super) mod execution_state {
                 let mut retired = Vec::new();
                 let mut retired_latest = Vec::new();
                 for step in 1u64..=9 {
-                    let cur = JobId::try_new(step).ok()?;
-                    let next = JobId::try_new(step + 1).ok()?;
+                    let cur = JobId::try_from_u64(step)?;
+                    let next = JobId::try_from_u64(step + 1)?;
                     push(Command::SubmitJob {
                         job: cur,
                         deadline_epoch_ms: None,
@@ -3016,7 +3016,7 @@ pub(super) mod execution_state {
                     })?;
                     push(Command::MarkInDoubt { job: cur })?;
                     let evidence =
-                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step).ok()?);
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(step)?);
                     let ev_id = push(Command::RecordRetryEvidence { job: cur, evidence })?;
                     let retry_ev_id = push(Command::RetryJob {
                         superseded: cur,
@@ -3526,7 +3526,7 @@ pub(super) mod execution_state {
                     }))
                 );
                 let evidence =
-                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(1).ok()?);
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(1)?);
                 assert_eq!(
                     state.apply(Proposal::new(
                         ev()?,
@@ -3811,7 +3811,7 @@ pub(super) mod execution_state {
                             Command::AdmitSplice {
                                 scope: ROOT_SCOPE_ID,
                                 source_result_event: src,
-                                new_revision: RevisionId::try_new(rev).ok()?,
+                                new_revision: RevisionId::try_from_u64(rev)?,
                             },
                         ))
                         .ok()?,
@@ -3949,7 +3949,7 @@ pub(super) mod execution_state {
                                 Fact::RetryEvidenceRecorded {
                                     job: j1,
                                     evidence: RetrySafetyEvidence::typed_semantics(
-                                        RetryWitnessId::try_new(1).ok()?,
+                                        RetryWitnessId::try_from_u64(1)?,
                                     ),
                                     causes: vec![created.id()],
                                 },
@@ -4572,7 +4572,7 @@ pub(super) mod execution_view {
                         TransitionId::try_from_u16(u16::try_from(10 + i).ok()?)?,
                         vec![InputPort::dependency(p_in, None)],
                         vec![p_out],
-                        CapabilityId::try_new(u16::try_from(10 + i).ok()?).ok()?,
+                        CapabilityId::try_from_u16(u16::try_from(10 + i).ok()?)?,
                     )
                     .ok()?,
                 );
@@ -4708,7 +4708,7 @@ pub(super) mod execution_view {
                 apply(&mut state, cmd)?;
             }
             for i in 0..branches {
-                let job = JobId::try_new(u64::try_from(10 + i).ok()?).ok()?;
+                let job = JobId::try_from_u64(u64::try_from(10 + i).ok()?)?;
                 let tr = TransitionId::try_from_u16(u16::try_from(10 + i).ok()?)?;
                 for cmd in [
                     Command::CreateJob {
@@ -5041,7 +5041,7 @@ pub(super) mod execution_view {
                 }
                 assert_eq!(state.view().retry_evidence_count(job), Some(RetryEvidenceCount::ZERO));
                 for i in 1..=u64::try_from(MAX_RETRY_EVIDENCE_PER_JOB).ok()? {
-                    let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(i).ok()?);
+                    let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(i)?);
                     drop(
                         state
                             .apply(Proposal::new(
@@ -5146,12 +5146,12 @@ pub(super) mod execution_view {
                     },
                 )?;
                 let _ = apply_next(&mut state, Command::MarkInDoubt { job: current })?;
-                let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_new(step).ok()?);
+                let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(step)?);
                 let ev_id = apply_next(
                     &mut state,
                     Command::RecordRetryEvidence { job: current, evidence: ev },
                 )?;
-                let replacement = JobId::try_new(step + 1).ok()?;
+                let replacement = JobId::try_from_u64(step + 1)?;
                 let _ = apply_next(
                     &mut state,
                     Command::RetryJob { superseded: current, replacement, evidence_event: ev_id },

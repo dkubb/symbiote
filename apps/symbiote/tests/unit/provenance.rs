@@ -503,7 +503,7 @@ mod artifact_decoders {
                 }
             );
             // Mismatched witness fails closed with Invalid.
-            let wrong_witness = RetryWitnessId::try_new(witness.as_u64() ^ 1)
+            let wrong_witness = RetryWitnessId::try_from_u64(witness.as_u64() ^ 1)
                 .unwrap_or(RetryWitnessId::const_new::<2>());
             assert!(matches!(
                 load_reconcile_rationale_artifact(

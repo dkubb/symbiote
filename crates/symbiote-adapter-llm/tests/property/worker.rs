@@ -137,10 +137,10 @@ mod open_responses_worker_port {
             raw_job in 1u64..=10_000,
             use_concurrent in any::<bool>(),
         ) {
-            if let (Ok(url), Ok(model), Ok(job_id)) = (
+            if let (Ok(url), Ok(model), Some(job_id)) = (
                 EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
                 ModelName::try_new("gpt-5.4".to_owned()),
-                JobId::try_new(raw_job),
+                JobId::try_from_u64(raw_job),
             ) {
                 let body = json!({
                     "id": "resp_prop",
@@ -214,11 +214,11 @@ mod open_responses_worker_port {
             digest_b in any::<u128>(),
             use_concurrent in any::<bool>(),
         ) {
-            if let (Ok(url), Ok(model), Ok(sid_a), Ok(sid_b)) = (
+            if let (Ok(url), Ok(model), Some(sid_a), Some(sid_b)) = (
                 EndpointUrl::try_new("https://api.example.com/v1".to_owned()),
                 ModelName::try_new("gpt-5.4".to_owned()),
-                symbiote_kernel::SessionId::try_new(sid_a_raw),
-                symbiote_kernel::SessionId::try_new(sid_b_raw),
+                symbiote_kernel::SessionId::try_from_u64(sid_a_raw),
+                symbiote_kernel::SessionId::try_from_u64(sid_b_raw),
             ) {
                 let cfg = OpenResponsesConfig::new(url, model);
                 let b_a = symbiote_runtime::SessionBinding::new(

@@ -411,7 +411,7 @@ impl SimWorker {
             }
             InFlightPhase::InDoubt { will_retry: true } => {
                 let mut batch = self.hostile_probes_for_in_doubt(job_id);
-                let witness_id = RetryWitnessId::try_new(job_id.as_u64())
+                let witness_id = RetryWitnessId::try_from_u64(job_id.as_u64())
                     .unwrap_or(RetryWitnessId::const_new::<1>());
                 let evidence = if self.rng.chance_percent(50) {
                     self.explicit_policy_retries += 1;
@@ -521,7 +521,7 @@ impl SimWorker {
             2 => WorkerReport::RetryEvidence {
                 job: job_id,
                 evidence: RetrySafetyEvidence::explicit_policy(
-                    RetryWitnessId::try_new(job_id.as_u64())
+                    RetryWitnessId::try_from_u64(job_id.as_u64())
                         .unwrap_or(RetryWitnessId::const_new::<1>()),
                 ),
             },
@@ -567,7 +567,7 @@ impl SimWorker {
             3 => WorkerReport::RetryEvidence {
                 job: job_id,
                 evidence: RetrySafetyEvidence::typed_semantics(
-                    RetryWitnessId::try_new(job_id.as_u64())
+                    RetryWitnessId::try_from_u64(job_id.as_u64())
                         .unwrap_or(RetryWitnessId::const_new::<1>()),
                 ),
             },
@@ -795,9 +795,9 @@ impl WorkerPort<String> for SimWorker {
             let items = job.input.context().items();
             let mut prompt_bytes = Vec::with_capacity(64 + items.len() * 16);
             prompt_bytes.extend_from_slice(b"sim-prompt-v1\0");
-            prompt_bytes.extend_from_slice(&job.scope.into_inner().to_be_bytes());
+            prompt_bytes.extend_from_slice(&job.scope.as_u64().to_be_bytes());
             prompt_bytes.extend_from_slice(&job.transition.as_u16().to_be_bytes());
-            prompt_bytes.extend_from_slice(&cap.into_inner().to_be_bytes());
+            prompt_bytes.extend_from_slice(&cap.as_u16().to_be_bytes());
             let item_count = u64::try_from(items.len()).unwrap_or(u64::MAX);
             prompt_bytes.extend_from_slice(&item_count.to_be_bytes());
             for item in items {

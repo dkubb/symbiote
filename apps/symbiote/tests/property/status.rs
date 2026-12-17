@@ -46,7 +46,7 @@ mod inspect_session_status {
             drop_writer in any::<bool>(),
             goal_item in "[a-z]{1,8}",
         ) {
-            let Ok(session_id) = SessionId::try_new(session_raw) else {
+            let Some(session_id) = SessionId::try_from_u64(session_raw) else {
                 return Err(TestCaseError::fail("invalid SessionId"));
             };
             let Ok(tmp) = super::super::tests::TempStatusDir::new("prop-status") else {

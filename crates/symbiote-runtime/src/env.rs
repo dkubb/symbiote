@@ -189,18 +189,17 @@ impl DeterministicEnv {
     }
 
     fn advance_job(&mut self, seen: JobId) {
-        let next_needed = seen.as_u64().checked_add(1).and_then(|v| JobId::try_new(v).ok());
+        let next_needed = seen.as_u64().checked_add(1).and_then(JobId::try_from_u64);
         advance_opt(&mut self.next_job, next_needed);
     }
 
     fn advance_scope(&mut self, seen: ScopeInstanceId) {
-        let next_needed =
-            seen.as_u64().checked_add(1).and_then(|v| ScopeInstanceId::try_new(v).ok());
+        let next_needed = seen.as_u64().checked_add(1).and_then(ScopeInstanceId::try_from_u64);
         advance_opt(&mut self.next_scope, next_needed);
     }
 
     fn advance_revision(&mut self, seen: RevisionId) {
-        let next_needed = seen.as_u64().checked_add(1).and_then(|v| RevisionId::try_new(v).ok());
+        let next_needed = seen.as_u64().checked_add(1).and_then(RevisionId::try_from_u64);
         advance_opt(&mut self.next_revision, next_needed);
     }
 }
@@ -223,7 +222,7 @@ impl RuntimeEnv for DeterministicEnv {
         let Some(id) = self.next_job else {
             return Err(EnvError::JobIdExhausted);
         };
-        self.next_job = id.as_u64().checked_add(1).and_then(|v| JobId::try_new(v).ok());
+        self.next_job = id.as_u64().checked_add(1).and_then(JobId::try_from_u64);
         self.diagnostic_nanos = self.diagnostic_nanos.saturating_add(1);
         Ok(id)
     }
@@ -232,7 +231,7 @@ impl RuntimeEnv for DeterministicEnv {
         let Some(id) = self.next_scope else {
             return Err(EnvError::ScopeIdExhausted);
         };
-        self.next_scope = id.as_u64().checked_add(1).and_then(|v| ScopeInstanceId::try_new(v).ok());
+        self.next_scope = id.as_u64().checked_add(1).and_then(ScopeInstanceId::try_from_u64);
         self.diagnostic_nanos = self.diagnostic_nanos.saturating_add(1);
         Ok(id)
     }
@@ -241,7 +240,7 @@ impl RuntimeEnv for DeterministicEnv {
         let Some(id) = self.next_revision else {
             return Err(EnvError::RevisionIdExhausted);
         };
-        self.next_revision = id.as_u64().checked_add(1).and_then(|v| RevisionId::try_new(v).ok());
+        self.next_revision = id.as_u64().checked_add(1).and_then(RevisionId::try_from_u64);
         self.diagnostic_nanos = self.diagnostic_nanos.saturating_add(1);
         Ok(id)
     }

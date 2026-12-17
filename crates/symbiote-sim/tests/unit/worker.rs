@@ -11,24 +11,18 @@ use crate::fault::{FaultProfile, Percent};
 use crate::rng::SimSeed;
 
 fn dispatched(job: u64, cap: u16, tr: u16) -> DispatchedJob<String> {
-    let job_res = JobId::try_new(job);
-    assert!(job_res.is_ok(), "invalid test JobId({job}): {job_res:?}");
+    let job_res = JobId::try_from_u64(job);
+    assert!(job_res.is_some(), "invalid test JobId({job})");
     let tr_res = TransitionId::try_from_u16(tr);
     assert!(tr_res.is_some(), "invalid test TransitionId({tr})");
-    let cap_res = CapabilityId::try_new(cap);
-    assert!(cap_res.is_ok(), "invalid test CapabilityId({cap}): {cap_res:?}");
+    let cap_res = CapabilityId::try_from_u16(cap);
+    assert!(cap_res.is_some(), "invalid test CapabilityId({cap})");
     DispatchedJob {
-        job_id: match job_res {
-            Ok(id) => id,
-            Err(_) => JobId::const_new::<1>(),
-        },
+        job_id: job_res.unwrap_or(JobId::const_new::<1>()),
         scope: ROOT_SCOPE_ID,
         transition: tr_res.unwrap_or(TransitionId::const_new::<1>()),
         input: EffectiveInput::new(
-            match cap_res {
-                Ok(id) => id,
-                Err(_) => CapabilityId::const_new::<1>(),
-            },
+            cap_res.unwrap_or(CapabilityId::const_new::<1>()),
             Context::empty(),
         ),
         deadline_epoch_ms: None,
@@ -291,22 +285,16 @@ mod sim_worker {
         fn dispatched_with_ctx(job: u64, cap: u16, items: Vec<&str>) -> DispatchedJob<String> {
             let ctx_res = Context::try_new(items.into_iter().map(ToOwned::to_owned).collect());
             assert!(ctx_res.is_ok(), "invalid test Context items: {ctx_res:?}");
-            let job_res = JobId::try_new(job);
-            assert!(job_res.is_ok(), "invalid test JobId({job}): {job_res:?}");
-            let cap_res = CapabilityId::try_new(cap);
-            assert!(cap_res.is_ok(), "invalid test CapabilityId({cap}): {cap_res:?}");
+            let job_res = JobId::try_from_u64(job);
+            assert!(job_res.is_some(), "invalid test JobId({job})");
+            let cap_res = CapabilityId::try_from_u16(cap);
+            assert!(cap_res.is_some(), "invalid test CapabilityId({cap})");
             DispatchedJob {
-                job_id: match job_res {
-                    Ok(id) => id,
-                    Err(_) => JobId::const_new::<1>(),
-                },
+                job_id: job_res.unwrap_or(JobId::const_new::<1>()),
                 scope: ROOT_SCOPE_ID,
                 transition: TransitionId::const_new::<1>(),
                 input: EffectiveInput::new(
-                    match cap_res {
-                        Ok(id) => id,
-                        Err(_) => CapabilityId::const_new::<1>(),
-                    },
+                    cap_res.unwrap_or(CapabilityId::const_new::<1>()),
                     match ctx_res {
                         Ok(val) => val,
                         Err(_) => Context::empty(),

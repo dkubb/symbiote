@@ -93,10 +93,10 @@ mod reconcile_rationale_artifact {
             let Ok(evidence) = ReconcileEvidence::try_new(text) else {
                 return Ok(());
             };
-            let Ok(sid) = SessionId::try_new(session_raw) else {
+            let Some(sid) = SessionId::try_from_u64(session_raw) else {
                 return Err(TestCaseError::fail("valid SessionId"));
             };
-            let Ok(job) = JobId::try_new(job_raw) else {
+            let Some(job) = JobId::try_from_u64(job_raw) else {
                 return Err(TestCaseError::fail("valid JobId"));
             };
             let witness = with_witness.then(|| derive_retry_witness_id(sid, job, &evidence));

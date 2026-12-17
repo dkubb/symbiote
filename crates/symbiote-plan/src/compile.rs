@@ -779,7 +779,7 @@ fn transition_id(raw: usize) -> TransitionId {
 
 fn task_capability_id(task_index: usize) -> CapabilityId {
     task_capability_raw(task_index)
-        .and_then(|raw| CapabilityId::try_new(raw).ok())
+        .and_then(CapabilityId::try_from_u16)
         .unwrap_or(CapabilityId::const_new::<1001>())
 }
 

@@ -22,10 +22,10 @@ mod task_route_key {
             tr_raw in 1u16..=100,
             cap_raw in 1u16..=100,
         ) {
-            if let (Ok(scope), Some(transition), Ok(capability)) = (
-                ScopeInstanceId::try_new(scope_raw),
+            if let (Some(scope), Some(transition), Some(capability)) = (
+                ScopeInstanceId::try_from_u64(scope_raw),
                 TransitionId::try_from_u16(tr_raw),
-                CapabilityId::try_new(cap_raw),
+                CapabilityId::try_from_u16(cap_raw),
             ) {
                 let key = TaskRouteKey::new(scope, transition, capability);
                 prop_assert_eq!(key.scope(), scope);
@@ -60,12 +60,12 @@ mod capability_task_router {
             job_tr in 1u16..=8,
             job_cap in 1u16..=8,
         ) {
-            if let (Some(r_tr), Ok(r_cap), Ok(j_scope), Some(j_tr), Ok(j_cap)) = (
+            if let (Some(r_tr), Some(r_cap), Some(j_scope), Some(j_tr), Some(j_cap)) = (
                 TransitionId::try_from_u16(route_tr),
-                CapabilityId::try_new(route_cap),
-                ScopeInstanceId::try_new(job_scope),
+                CapabilityId::try_from_u16(route_cap),
+                ScopeInstanceId::try_from_u64(job_scope),
                 TransitionId::try_from_u16(job_tr),
-                CapabilityId::try_new(job_cap),
+                CapabilityId::try_from_u16(job_cap),
             ) {
                 let mut router = CapabilityTaskRouter::new();
                 let route = TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
@@ -95,8 +95,8 @@ mod render_routed_job_prompt {
             cap in 1u16..=u16::MAX,
             custom_raw in "[A-Za-z0-9 _.:/-]{1,64}",
         ) {
-            if let (Ok(cap_id), Ok(custom)) =
-                (CapabilityId::try_new(cap), PromptText::try_new(custom_raw.clone()))
+            if let (Some(cap_id), Ok(custom)) =
+                (CapabilityId::try_from_u16(cap), PromptText::try_new(custom_raw.clone()))
             {
                 let job = DispatchedJob {
                     job_id: JobId::const_new::<1>(),
@@ -125,8 +125,8 @@ mod render_routed_job_prompt_for_profile {
             profile_idx in 0usize..2,
             custom_raw in "[A-Za-z0-9 _.:/-]{1,64}",
         ) {
-            if let (Ok(cap_id), Ok(custom)) =
-                (CapabilityId::try_new(cap), PromptText::try_new(custom_raw.clone()))
+            if let (Some(cap_id), Ok(custom)) =
+                (CapabilityId::try_from_u16(cap), PromptText::try_new(custom_raw.clone()))
             {
                 let profile = ResponseSchemaProfile::members()[profile_idx];
                 let job = DispatchedJob {

@@ -249,8 +249,8 @@ mod sim_env {
                         let Ok(job) = env.next_job_id() else {
                             return Err(TestCaseError::fail("expected job id"));
                         };
-                        prop_assert_eq!(job.into_inner(), prev + 1);
-                        prev = job.into_inner();
+                        prop_assert_eq!(job.as_u64(), prev + 1);
+                        prev = job.as_u64();
                     }
                 }
             }
@@ -337,10 +337,10 @@ mod sim_env {
                     let Ok(ev_job) = EventId::try_new(1, ev_base + 2) else {
                         return Err(TestCaseError::fail("valid job event"));
                     };
-                    let Ok(job_id) = JobId::try_new(job_raw) else {
+                    let Some(job_id) = JobId::try_from_u64(job_raw) else {
                         return Err(TestCaseError::fail("valid job id"));
                     };
-                    let Ok(child_scope) = ScopeInstanceId::try_new(scope_raw) else {
+                    let Some(child_scope) = ScopeInstanceId::try_from_u64(scope_raw) else {
                         return Err(TestCaseError::fail("valid scope id"));
                     };
                     let mut state = ExecutionState::new();
@@ -394,7 +394,7 @@ mod sim_env {
                     let Ok(next_ev) = env.next_event_id(ProducerId::const_new::<1>()) else {
                         return Err(TestCaseError::fail("next event id failed"));
                     };
-                    prop_assert_eq!(next_job.into_inner(), job_raw + 1);
+                    prop_assert_eq!(next_job.as_u64(), job_raw + 1);
                     prop_assert_eq!(next_scope.as_u64(), scope_raw + 1);
                     prop_assert_eq!(*next_ev.seq(), ev_base + 3);
                 }
@@ -712,10 +712,10 @@ mod sim_ranker {
                     seed in any::<u64>(),
                     job_raw in 1u64..=1_000_000,
                 ) {
-                    let Ok(job_id_a) = JobId::try_new(job_raw) else {
+                    let Some(job_id_a) = JobId::try_from_u64(job_raw) else {
                         return Err(TestCaseError::fail("valid job id a"));
                     };
-                    let Ok(job_id_b) = JobId::try_new(job_raw + 1) else {
+                    let Some(job_id_b) = JobId::try_from_u64(job_raw + 1) else {
                         return Err(TestCaseError::fail("valid job id b"));
                     };
                     let job_a = sample_job(job_id_a);
