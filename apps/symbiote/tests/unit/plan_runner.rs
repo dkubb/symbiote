@@ -8824,4 +8824,104 @@ mod streaming_telemetry_and_interrupt {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn classify_admitted_jobs_and_in_doubt_halt_cover_cancel_requested_and_empty_views() {
+        use symbiote_petri::GuardTag;
+        use symbiote_runtime::EventLogStore as _;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("admitted-cancel-branches").ok()?;
+            let plan_path = tmp.write_plan(
+                "fork.yaml",
+                "tasks:\n  - id: T-A\n    title: A\n    status: pending\n  - id: T-B\n    title: B\n    status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let make_worker = || {
+                let spawner = StreamingTestSpawner {
+                    polls_until_done: 100,
+                    observed_bytes: Arc::new(AtomicU64::new(0)),
+                    killed: Arc::new(AtomicBool::new(false)),
+                    spawns: Arc::new(AtomicUsize::new(0)),
+                    stdout: agy_ok("never"),
+                };
+                symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
+                    symbiote_adapter_cli::CliProviderConfig::agy(),
+                    spawner,
+                    Arc::new(ManualClock::new()),
+                    Vec::new(),
+                )
+            };
+            let policy = symbiote_scheduler::SchedulerPolicy::new(
+                Capacity::const_new::<1>(),
+                symbiote_scheduler::CausalFifoRanker,
+            );
+            let mut coord = symbiote_runtime::Coordinator::with_context_sink(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::new(),
+                make_worker(),
+                symbiote_runtime::DeterministicEnv::new(),
+                policy,
+                symbiote_context::ContextStore::new(),
+                symbiote_runtime::NoopContextSink,
+            );
+            let check_halt = |view: symbiote_kernel::ExecutionView<'_>| {
+                super::super::execution::check_normal_in_doubt_halt(view, &compiled, &mut |_| {})
+            };
+
+            // Empty view -> Ok(()).
+            assert_eq!(check_halt(coord.view()), Ok(()));
+
+            let init_ctx = symbiote_context::Context::try_new(vec!["synth".to_owned()]).ok()?;
+            drop(
+                coord
+                    .start_session(
+                        symbiote_kernel::SessionId::const_new::<1>(),
+                        compiled.workflow().clone(),
+                        init_ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            drop(coord.tick().ok()?);
+            drop(coord.tick().ok()?);
+
+            let recover_from =
+                |snap: symbiote_runtime::EventLogSnapshot,
+                 contexts: symbiote_context::ContextStore<String>| {
+                    let mut store = symbiote_runtime::InMemoryEventLogStore::new();
+                    for acc in snap.accepted {
+                        drop(store.persist_accepted(&acc));
+                    }
+                    symbiote_runtime::Coordinator::recover_with_context_sink(
+                        store,
+                        symbiote_atlas::InMemoryPatternCatalog::new(),
+                        make_worker(),
+                        symbiote_runtime::DeterministicEnv::new(),
+                        policy,
+                        contexts,
+                        symbiote_runtime::NoopContextSink,
+                    )
+                    .ok()
+                };
+            let mut recovered =
+                recover_from(coord.store().load_snapshot().ok()?, coord.contexts().clone())?;
+
+            // In-flight job with cancel_requested == true -> Ok(()).
+            drop(coord.request_cancel(JobId::const_new::<1>()).ok()?);
+            assert_eq!(check_halt(coord.view()), Ok(()));
+
+            // Synthetic InDoubt without cancel -> Ok(()).
+            drop(recovered.mark_in_doubt(JobId::const_new::<1>()).ok()?);
+            assert_eq!(check_halt(recovered.view()), Ok(()));
+
+            // Synthetic InDoubt with prior cancel_requested == true -> Err(JobsInDoubt).
+            let mut recovered_cancel =
+                recover_from(coord.store().load_snapshot().ok()?, coord.contexts().clone())?;
+            drop(recovered_cancel.mark_in_doubt(JobId::const_new::<1>()).ok()?);
+            assert!(matches!(check_halt(recovered_cancel.view()), Err(AppError::JobsInDoubt(_))));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
