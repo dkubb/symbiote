@@ -1685,50 +1685,6 @@ tasks:
             ));
         }
     }
-
-    /// Bound to `spec/features/plan.feature` (`@PLAN-04`).
-    #[test]
-    fn rejects_forbidden_raw_control_characters_with_exact_physical_line() {
-        // Form feed inside next-line multiline flow sequence must fail closed on line 9.
-        let form_feed_flow = "\
-tasks:
-- id: T-A
-  title: Alpha
-  status: pending
-- id: T-B
-  title: Beta
-  status: pending
-  depends_on:
-    [T-A\x0c]
-";
-        assert!(matches!(
-            TaskGraph::from_str(form_feed_flow),
-            Err(PlanParseError::YamlSyntax { line: 9, ref detail })
-                if detail.contains("U+000C")
-        ));
-
-        // Every YAML 1.2 forbidden raw C0, DEL, and C1 control character fails closed.
-        for (ch, code) in [
-            ('\x00', "U+0000"),
-            ('\x08', "U+0008"),
-            ('\x0b', "U+000B"),
-            ('\x0c', "U+000C"),
-            ('\x0e', "U+000E"),
-            ('\x1f', "U+001F"),
-            ('\x7f', "U+007F"),
-            ('\u{0080}', "U+0080"),
-            ('\u{009f}', "U+009F"),
-        ] {
-            let raw = alloc::format!(
-                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on:\n    [T-A{ch}]\n"
-            );
-            assert!(matches!(
-                TaskGraph::from_str(&raw),
-                Err(PlanParseError::YamlSyntax { line: 9, ref detail })
-                    if detail.contains(code)
-            ));
-        }
-    }
 }
 
 mod parse_plan_yaml {
@@ -2017,5 +1973,76 @@ tasks:
             Err(PlanParseError::DuplicateField { line: 6, ref field }) if field == "evidence_waived"
         ));
         Ok(())
+    }
+
+    /// Bound to `spec/features/plan.feature` (`@PLAN-04`).
+    #[test]
+    fn rejects_forbidden_raw_control_characters_with_exact_physical_line() {
+        // Form feed inside next-line multiline flow sequence must fail closed on line 9.
+        let form_feed_flow = "\
+tasks:
+- id: T-A
+  title: Alpha
+  status: pending
+- id: T-B
+  title: Beta
+  status: pending
+  depends_on:
+    [T-A\x0c]
+";
+        assert!(matches!(
+            parse_str(form_feed_flow),
+            Err(PlanParseError::YamlSyntax { line: 9, ref detail })
+                if detail.contains("U+000C")
+        ));
+
+        // Every YAML 1.2 forbidden raw C0, DEL, and C1 control character fails closed.
+        for (ch, code) in [
+            ('\x00', "U+0000"),
+            ('\x08', "U+0008"),
+            ('\x0b', "U+000B"),
+            ('\x0c', "U+000C"),
+            ('\x0e', "U+000E"),
+            ('\x1f', "U+001F"),
+            ('\x7f', "U+007F"),
+            ('\u{0080}', "U+0080"),
+            ('\u{009f}', "U+009F"),
+        ] {
+            let raw = alloc::format!(
+                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on:\n    [T-A{ch}]\n"
+            );
+            assert!(matches!(
+                parse_str(&raw),
+                Err(PlanParseError::YamlSyntax { line: 9, ref detail })
+                    if detail.contains(code)
+            ));
+        }
+    }
+
+    #[test]
+    fn quoted_65th_depends_on_element_reports_cap_before_trailing_nested_syntax() {
+        use core::fmt::Write as _;
+
+        for quote in ["", "'", "\""] {
+            for next_line_opener in [false, true] {
+                let mut over_cap = String::from(
+                    "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on:",
+                );
+                if next_line_opener {
+                    over_cap.push_str("\n    [\n");
+                } else {
+                    over_cap.push_str(" [\n");
+                }
+                for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
+                    let _ = writeln!(over_cap, "    D-{idx},");
+                }
+                let _ = writeln!(over_cap, "    {quote}D-64{quote},");
+                over_cap.push_str("    [nested]\n  ]\n");
+                assert!(matches!(
+                    parse_str(&over_cap),
+                    Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+                ));
+            }
+        }
     }
 }

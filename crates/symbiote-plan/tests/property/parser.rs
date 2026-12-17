@@ -50,62 +50,6 @@ proptest! {
     }
 
     #[test]
-    fn quoted_65th_depends_on_element_reports_cap_before_trailing_nested_syntax(
-        quote_idx in 0usize..3,
-        next_line_opener in any::<bool>(),
-    ) {
-        use core::fmt::Write as _;
-
-        const QUOTES: [&str; 3] = ["", "'", "\""];
-        let q = QUOTES[quote_idx];
-        let mut yaml = String::from(
-            "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on:",
-        );
-        if next_line_opener {
-            yaml.push_str("\n    [\n");
-        } else {
-            yaml.push_str(" [\n");
-        }
-        for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
-            let _ = writeln!(yaml, "    D-{idx},");
-        }
-        let _ = writeln!(yaml, "    {q}D-64{q},");
-        yaml.push_str("    [nested]\n  ]\n");
-        let is_cap_err = matches!(
-            yaml.parse::<TaskGraph>(),
-            Err(super::PlanParseError::InvalidFieldValue { field: "depends_on", .. })
-        );
-        prop_assert!(is_cap_err);
-    }
-
-    #[test]
-    fn raw_control_characters_fail_closed_with_exact_physical_line(
-        ctrl_code in prop_oneof![
-            0x00u32..=0x08,
-            Just(0x0Bu32),
-            Just(0x0Cu32),
-            0x0Eu32..=0x1F,
-            Just(0x7Fu32),
-            0x80u32..=0x84,
-            0x86u32..=0x9F,
-        ],
-        extra_blank_lines in 0usize..=4,
-    ) {
-        if let Some(ch) = char::from_u32(ctrl_code) {
-            let blanks = "\n".repeat(extra_blank_lines);
-            let expected_line = 9 + extra_blank_lines;
-            let yaml = format!(
-                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on:\n{blanks}    [T-A{ch}]\n"
-            );
-            let is_expected = matches!(
-                yaml.parse::<TaskGraph>(),
-                Err(super::PlanParseError::YamlSyntax { line, .. }) if line == expected_line
-            );
-            prop_assert!(is_expected);
-        }
-    }
-
-    #[test]
     fn yaml_null_tokens_match_omission_while_quoted_tokens_preserve_text(
         token_idx in 0usize..4,
         quoted in any::<bool>(),
@@ -329,6 +273,61 @@ mod parse_plan_yaml {
                 );
                 prop_assert!(is_invalid);
             }
+        }
+
+        #[test]
+        fn quoted_65th_depends_on_element_reports_cap_before_trailing_nested_syntax(
+            quote_idx in 0usize..3,
+            next_line_opener in any::<bool>(),
+        ) {
+            const QUOTES: [&str; 3] = ["", "'", "\""];
+            let q = QUOTES[quote_idx];
+            let mut yaml = String::from(
+                "tasks:\n- id: T-BIG\n  title: Big\n  status: pending\n  depends_on:",
+            );
+            if next_line_opener {
+                yaml.push_str("\n    [\n");
+            } else {
+                yaml.push_str(" [\n");
+            }
+            for idx in 0..crate::domain::MAX_DEPENDS_PER_TASK {
+                let _ = writeln!(yaml, "    D-{idx},");
+            }
+            let _ = writeln!(yaml, "    {q}D-64{q},");
+            yaml.push_str("    [nested]\n  ]\n");
+            let is_cap_err = matches!(
+                parse_str(&yaml),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            );
+            prop_assert!(is_cap_err);
+        }
+
+        #[test]
+        fn raw_control_characters_fail_closed_with_exact_physical_line(
+            ctrl_code in prop_oneof![
+                0x00u32..=0x08,
+                Just(0x0Bu32),
+                Just(0x0Cu32),
+                0x0Eu32..=0x1F,
+                Just(0x7Fu32),
+                0x80u32..=0x84,
+                0x86u32..=0x9F,
+            ],
+            extra_blank_lines in 0usize..=4,
+        ) {
+            let Some(ch) = char::from_u32(ctrl_code) else {
+                return Err(TestCaseError::fail("invalid control scalar"));
+            };
+            let blanks = "\n".repeat(extra_blank_lines);
+            let expected_line = 9 + extra_blank_lines;
+            let yaml = alloc::format!(
+                "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Beta\n  status: pending\n  depends_on:\n{blanks}    [T-A{ch}]\n"
+            );
+            let is_expected = matches!(
+                parse_str(&yaml),
+                Err(PlanParseError::YamlSyntax { line, .. }) if line == expected_line
+            );
+            prop_assert!(is_expected);
         }
     }
 }
