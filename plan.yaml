@@ -1413,11 +1413,14 @@ tasks:
 - id: T-EFF-NATIVE-PROVIDERS
   title: Build native OpenAI OpenResponses and Gemini streaming tool-calling adapters
   description: 'Wave 3 Self-Hosting Efficiency: replace the CLI-delegation stopgap with native OpenAI (OpenResponses) and Gemini HTTP/streaming tool-calling adapters supporting prompt caching, structured JSON schema outputs, fine-grained token/cost accounting, and direct cancellation without spawning external CLI binaries per step.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-PROVIDER-SCHEMA-AND-URL
   - T-BUG-WORKER-POLL-AND-IO-PARITY
+  evidence: 4d0d26fce684bf0891001e909e0ba0774df6a6c8
+  git_base_revision: d1780bd40c576f614b8065466ada79616d60149c
+  git_head_revision: 4d0d26fce684bf0891001e909e0ba0774df6a6c8
 - id: T-EFF-LIVENESS-AND-STEERING
   title: Add liveness timeouts, shared build caching, streaming telemetry, and mid-flight steering
   description: 'Wave 3 Self-Hosting Efficiency: replace fixed wall-clock poll caps with liveness-based worker timeouts, support shared Rust build caching (sccache / warm target dir) across isolated worktrees, emit streaming per-worker progress/token/cost telemetry, and expose pause/inject-guidance/resume coordinator steering for operator monitoring. Also install a safe (zero-unsafe) SIGINT/SIGTERM interrupt handler in apps/symbiote so Ctrl-C terminates child process_group(0) workspace-writing agents cleanly instead of bypassing Drop cleanup (Codex Pass 25 High).'
@@ -1862,10 +1865,13 @@ tasks:
 - id: T-BUG-CONTEXT-PLAN-PASS67
   title: Fix validation-rejected ack evidence, streaming byte proof, YAML control escaping, and RTI gaps
   description: 'Follow-up from Codex Pass 67 on T-BUG-CONTEXT-PLAN-PASS52 (1 P1, 5 P2, 4 P3): (1) P1: require durable original-report evidence before auto-acknowledging ValidationRejected on byte-overflowing successes (extends PASS62); (2) P2: restore streaming byte-limit accumulation linked directly to Verus without allocating a sizes Vec up front, escape forbidden control characters when rendering plan YAML for round-trip parity, make the crash-before-ack byte-overflow test actually exercise the digestless fallback branch, close remaining RTI module ownership gaps in parser.rs/file_store.rs/state.rs, and cover ContextStore capacity/collision/next_id branches; (3) P3: restore encoded-JSON vs raw-length test discrimination in plan_runner.rs, tighten plan_runner/coordinator property assertions, cover accepted/rejected overlap and binding-only mismatch in sim oracle/plan_chaos, and keep multi-method test additions atomic.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-CONTEXT-PLAN-PASS52
+  evidence: 12b49d47f292f2e458c0e23b94452e8d650fce7e
+  git_base_revision: d1780bd40c576f614b8065466ada79616d60149c
+  git_head_revision: 12b49d47f292f2e458c0e23b94452e8d650fce7e
 - id: T-BUG-COORD-RECOVERY-PASS62
   title: Fix multi-swap report retention, stale-worker fencing, ValidationRejected/session collision safety, and bounded cursor durability
   description: 'Follow-up from Codex Pass 62 on T-BUG-COORD-RECOVERY-PASS46 (5 P1, 6 P2, 2 P3): (1) P1: preserve distinct unresolved replacement worker reports across a second worker replacement and persistence failures in sync_worker_after_mut; (2) P1: track ownership reconciliation across actual worker replacement and report capture so CancelObserved and Reconciled-then-swapped Running jobs are always registered as orphans; (3) P1: fence stale queued work for retired jobs (including terminal Succeeded facts committed from a displaced worker or racing historical CancelRequested) before polling; (4) P1: require exact original-report evidence before auto-acknowledging ValidationRejected (never trust digest alone or weak metadata-free missing_pattern fallback); (5) P1: establish exact initial-context run identity at the worker attachment boundary so hash-colliding initial contexts cannot transfer reports between sessions (@RT-22); (6) P2: use durable sequence consumption as deduplication authority for sequenced workers, fail closed (or require explicit impl) instead of silently discarding nonempty metadata/cursor writes in EventLogStore defaults, validate fact/producer/job/metadata relationships on persist and replay, capture originating worker requires_cancel_token policy on pending CancelAcknowledged, bound durable capped-drop cursor records and avoid O(N^2) ready-queue retain scans on ordinary acks, and close all 6 RTI/assertion gaps; (7) P3: persist sequence-exhausted cursor state across fresh recovery (JobReportSeq::MAX) and track standalone cursor fault counts separately from rejected-event faults in FaultyEventLogStore.'
@@ -2002,10 +2008,13 @@ tasks:
 - id: T-BUG-RECONCILE-PASS68
   title: Fix temp cleanup ownership, directory serialization, standalone anchor sync, and RTI gaps
   description: 'Follow-up from Codex Pass 68 on T-BUG-RECONCILE-PASS54 (2 P1, 5 P2, 4 P3): (1) P1: retry descriptor identity verification before removing unverified temp bindings files (refuse removal if ownership remains unknown), and serialize directory-entry publication/rollback under directory-level locking; (2) P2: clean up temp files on pre-link/post-link metadata errors, require confirmed temp removal before AlreadyExists clean-contention fallback, retain DirAnchor and final verification in standalone log openers, re-verify context identity after event torn-tail truncation, and gate Unix-only test helpers under #[cfg(all(test, unix))]; (3) P3: fix RTI module ownership in coordinator.rs and file_store.rs, assert zero bindings sync calls on pre-publication failure, exercise post-publication drift in rollback proptests, and use try_lock_shared() in exclusive-lock probes.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-BUG-RECONCILE-PASS54
+  evidence: 94b5413d27f41684c5a1780ee365e338515fa4f5
+  git_base_revision: d1780bd40c576f614b8065466ada79616d60149c
+  git_head_revision: 94b5413d27f41684c5a1780ee365e338515fa4f5
 - id: T-DST-GEN-AND-ORACLE-HARDENING
   title: Upstream 3-seed separation, high-coverage generators, app/file-store tracks, and strict DST oracles
   description: 'Maturity: publishable. Tier: cargo xtask test / cargo xtask ci (bounded seed windows) + cargo xtask dst (deep sweep). Reference-only implementation guardrail: use local shared-repo branch dkubb/add/dst-hunt-claude (always reference by branch name via git log main..dkubb/add/dst-hunt-claude because it rebases onto main each sync round; untracked ledger/repros live in ../symbiote-2026-dec-wt-dst-claude/dst-hunt/) strictly as a behavioral and design reference—do NOT cherry-pick or copy code verbatim from the hunter branch. Re-implement every track cleanly in Neon''s own repo-native symbiote-sdlc style (verin types, zero primitive obsession, strict Clippy + #![deny(clippy::wildcard_enum_match_arm)], lockstep @DST Gherkin specs, 100% coverage, RTI, and clean atomic commits). Scope: Opus DST Ledger APPROACH-001..039, APPROACH-042, and all DST-WEAKNESS entries open in ledger.md when work starts (treating simulator-side weaknesses as oracle/track authoring acceptance criteria—oracles must assert the documented spec contract rather than freezing incidental behavior, and every track must pass cargo xtask verify and sim unit tests—rather than duplicate tracks): (1) APPROACH-042: split single seed into independent (workflow_seed, schedule_seed, fault_seed) streams with reproducible 3-tuple reporting and per-dimension shrinking; (2) rebuild mature tracks cleanly in crates/symbiote-sim: kernel fuzz, Tier 0 direct Petri/EventLog/Context/Scheduler model tracks, structured plan-DAG + exact context oracle, hostile YAML + grammar-aware YAML round-tripper, Atlas combinator/routing/action/SDLC-pattern/catalog track, adapter/app plan_runner/CLI/reconcile/clap grammar/--catalog starter tracks, fs-hostile/ENOSPC/durable file-store multi-crash tracks, fake clock + deadline + cli_stop_contract + OrderedWorkerPort/cancel-token tracks, provider JSON edge tracks, coordinator misuse track, and oracle adaptations; (3) enable cancel-lineage, splice-isolation, worker-ownership, in-doubt/stranded-status, secret-echo, working-dir, and minimum fault-fired oracles by default; (4) calibrate bounded default seed windows to fit .config/nextest.toml slow-timeout (60s/90s) so cargo xtask test catches compile lag and oracle lag at commit time, and wire debug-assertions + overflow-checks as an explicit DST verification profile rather than a global release override. Additional guardrails: treat the hunter UNSHADOW BUG-014 product prototype commit as reproduction evidence only (never upstream it; BUG-014 is tracked in T-BUG-BUDGET-STATUS-AND-FLOOD), and ignore WIP/exploratory branches (dkubb/add/dst-hunt-claude-cov8, dkubb/explore/dst-scheduler, rebased*, cov5, pre-sync).'
