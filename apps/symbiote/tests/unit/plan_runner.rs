@@ -5084,20 +5084,30 @@ tasks:
                 )
                 .is_err()
             );
+            // 1. Transient first metadata error: retry verifies descriptor identity and cleans up.
             let tmp_meta_path = dir.join("f.tmp");
+            let mut meta_calls = 0usize;
             assert!(matches!(
                 super::super::create_temp_plan_bindings_file_with(
                     &anchor,
                     &dir,
                     &tmp_meta_path,
                     |p| fs::OpenOptions::new().create_new(true).write(true).open(p),
-                    |_| Err(io::Error::other("tmp meta err")),
+                    |file| {
+                        meta_calls += 1;
+                        if meta_calls == 1 {
+                            Err(io::Error::other("tmp meta err"))
+                        } else {
+                            file.metadata()
+                        }
+                    },
                     &mut rm,
                 ),
                 Err(AppError::Io { operation: "inspect temporary plan bindings file", ref detail })
                     if detail.contains("tmp meta err")
             ));
-            // Pass 54 P2 #5: zero leftover .tmp file after metadata failure!
+            assert_eq!(meta_calls, 2);
+            // Zero leftover .tmp file after verified cleanup!
             assert!(!tmp_meta_path.exists());
             let state_dir = tmp.state_dir("state")?;
             assert!(
@@ -5106,6 +5116,78 @@ tasks:
                 })
                 .is_err()
             );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_temp_plan_bindings_file_refuses_unknown_or_replaced_cleanup() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("plan-temp-cleanup-ownership").ok()?;
+            let dir = tmp.path.join("state");
+            fs::create_dir(&dir).ok()?;
+            let anchor = super::super::PlanDirAnchor::open(&dir).ok()?;
+
+            // 1. Persistent metadata error: ownership stays unknown, so removal is refused.
+            let tmp_unknown_path = dir.join("f-unknown.tmp");
+            let mut remove_calls = 0usize;
+            assert!(matches!(
+                super::super::create_temp_plan_bindings_file_with(
+                    &anchor,
+                    &dir,
+                    &tmp_unknown_path,
+                    |p| fs::OpenOptions::new().create_new(true).write(true).open(p),
+                    |_| Err(io::Error::other("persistent meta err")),
+                    &mut |p| {
+                        remove_calls += 1;
+                        fs::remove_file(p)
+                    },
+                ),
+                Err(AppError::Io { operation: "inspect temporary plan bindings file", ref detail })
+                    if detail.contains("persistent meta err")
+                        && detail.contains("refused to remove")
+            ));
+            assert_eq!(remove_calls, 0);
+            assert!(tmp_unknown_path.is_file());
+            fs::remove_file(&tmp_unknown_path).ok()?;
+
+            // 2. Transient metadata error where tmp_path was replaced by another regular file:
+            //    retry recovers original fd identity, detects inode mismatch, preserves replacement.
+            let tmp_replaced_path = dir.join("f-replaced.tmp");
+            let replacement_bytes = b"foreign-temp-file";
+            let mut replace_meta_calls = 0usize;
+            let mut replace_remove_calls = 0usize;
+            assert!(matches!(
+                super::super::create_temp_plan_bindings_file_with(
+                    &anchor,
+                    &dir,
+                    &tmp_replaced_path,
+                    |p| fs::OpenOptions::new().create_new(true).write(true).open(p),
+                    |file| {
+                        replace_meta_calls += 1;
+                        if replace_meta_calls == 1 {
+                            drop(fs::remove_file(&tmp_replaced_path));
+                            drop(fs::write(&tmp_replaced_path, replacement_bytes));
+                            Err(io::Error::other("raced meta err"))
+                        } else {
+                            file.metadata()
+                        }
+                    },
+                    &mut |p| {
+                        replace_remove_calls += 1;
+                        fs::remove_file(p)
+                    },
+                ),
+                Err(AppError::Io { operation: "inspect temporary plan bindings file", ref detail })
+                    if detail.contains("raced meta err")
+                        && detail.contains("refused to unlink replaced")
+            ));
+            assert_eq!(replace_meta_calls, 2);
+            assert_eq!(replace_remove_calls, 0);
+            assert_eq!(fs::read(&tmp_replaced_path).ok().as_deref(), Some(&replacement_bytes[..]));
+            fs::remove_file(&tmp_replaced_path).ok()?;
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -5126,17 +5208,61 @@ tasks:
                 operation: "inspect temporary plan bindings file",
                 detail: "primary meta fail".to_owned(),
             };
+            let retry_err = AppError::Io {
+                operation: "inspect temporary plan bindings file",
+                detail: "retry meta fail".to_owned(),
+            };
+            let owned_path = dir.join("owned.tmp");
+            let owned_file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&owned_path)
+                .ok()?;
+            let owned_identity = super::super::PlanFileIdentity::from_file_with(
+                &owned_file,
+                &owned_path,
+                fs::File::metadata,
+            )
+            .ok()?;
+
+            // 1. Unknown descriptor identity refuses removal without invoking remove_fn.
+            let mut unknown_rm_calls = 0usize;
+            assert!(matches!(
+                super::super::cleanup_uninspected_temp_plan_file_for_meta(
+                    &anchor,
+                    &dir,
+                    &owned_path,
+                    Err(retry_err),
+                    fs::symlink_metadata(&owned_path),
+                    primary_meta.clone(),
+                    &mut |p| {
+                        unknown_rm_calls += 1;
+                        fs::remove_file(p)
+                    },
+                ),
+                AppError::Io { ref detail, .. }
+                    if detail.contains("primary meta fail")
+                        && detail.contains("refused to remove")
+                        && detail.contains("retry meta fail")
+            ));
+            assert_eq!(unknown_rm_calls, 0);
+            assert!(owned_path.is_file());
+
+            // 2. Directory mismatch refuses removal.
             assert!(matches!(
                 super::super::cleanup_uninspected_temp_plan_file_for_meta(
                     &anchor,
                     &other_dir,
                     &other_dir.join("f.tmp"),
+                    Ok(owned_identity),
                     Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
                     primary_meta.clone(),
                     &mut rm,
                 ),
-                AppError::Io { ref detail, .. } if detail.contains("refused to remove")
+                AppError::Io { ref detail, .. } if detail.contains("refused to unlink")
             ));
+
+            // 3. Replaced symlink refuses removal and leaves symlink intact.
             let link_target = dir.join("real.txt");
             fs::write(&link_target, b"real").ok()?;
             let sym_tmp = dir.join("sym.tmp");
@@ -5147,48 +5273,103 @@ tasks:
                     &anchor,
                     &dir,
                     &sym_tmp,
+                    Ok(owned_identity),
                     Ok(sym_meta),
                     primary_meta.clone(),
                     &mut rm,
                 ),
-                AppError::Io { ref detail, .. } if detail.contains("replaced symlink")
+                AppError::Io { ref detail, .. } if detail.contains("refused to unlink replaced")
             ));
             assert!(fs::symlink_metadata(&sym_tmp).ok()?.file_type().is_symlink());
-            let regular_meta = fs::symlink_metadata(&link_target).ok()?;
+
+            // 4. Replaced regular file with different inode refuses removal and preserves bytes.
+            let foreign_meta = fs::symlink_metadata(&link_target).ok()?;
             assert!(matches!(
                 super::super::cleanup_uninspected_temp_plan_file_for_meta(
                     &anchor,
                     &dir,
                     &link_target,
-                    Ok(regular_meta),
+                    Ok(owned_identity),
+                    Ok(foreign_meta),
+                    primary_meta.clone(),
+                    &mut rm,
+                ),
+                AppError::Io { ref detail, .. } if detail.contains("refused to unlink replaced")
+            ));
+            assert_eq!(fs::read(&link_target).ok().as_deref(), Some(&b"real"[..]));
+            drop(owned_file);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn covers_uninspected_temp_plan_file_unlink_and_stat_error_branches() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("plan-uninspected-tmp-stat-err").ok()?;
+            let dir = tmp.path.join("state");
+            fs::create_dir(&dir).ok()?;
+            let anchor = super::super::PlanDirAnchor::open(&dir).ok()?;
+            let mut rm = super::super::remove_plan_path;
+            let primary_meta = AppError::Io {
+                operation: "inspect temporary plan bindings file",
+                detail: "primary meta fail".to_owned(),
+            };
+            let owned_path = dir.join("owned.tmp");
+            let owned_file =
+                fs::OpenOptions::new().create_new(true).write(true).open(&owned_path).ok()?;
+            let owned_identity = super::super::PlanFileIdentity::from_file_with(
+                &owned_file,
+                &owned_path,
+                fs::File::metadata,
+            )
+            .ok()?;
+
+            // 5. Verified owned file with failing unlink surfaces both primary and unlink errors.
+            let owned_meta = fs::symlink_metadata(&owned_path).ok()?;
+            assert!(matches!(
+                super::super::cleanup_uninspected_temp_plan_file_for_meta(
+                    &anchor,
+                    &dir,
+                    &owned_path,
+                    Ok(owned_identity),
+                    Ok(owned_meta),
                     primary_meta.clone(),
                     &mut |_: &Path| Err(io::Error::other("unlink denied")),
                 ),
                 AppError::Io { ref detail, .. }
                     if detail.contains("primary meta fail") && detail.contains("unlink denied")
             ));
+
+            // 6. Verified identity with NotFound path returns primary error cleanly.
             assert_eq!(
                 super::super::cleanup_uninspected_temp_plan_file_for_meta(
                     &anchor,
                     &dir,
                     &dir.join("already-gone.tmp"),
+                    Ok(owned_identity),
                     Err(io::Error::new(io::ErrorKind::NotFound, "gone")),
                     primary_meta.clone(),
                     &mut rm,
                 ),
                 primary_meta
             );
+
+            // 7. Path lstat error surfaces both primary and stat errors.
             assert!(matches!(
                 super::super::cleanup_uninspected_temp_plan_file_for_meta(
                     &anchor,
                     &dir,
                     &dir.join("stat-denied.tmp"),
+                    Ok(owned_identity),
                     Err(io::Error::new(io::ErrorKind::PermissionDenied, "lstat denied")),
                     primary_meta,
                     &mut rm,
                 ),
                 AppError::Io { ref detail, .. } if detail.contains("lstat denied")
             ));
+            drop(owned_file);
             Some(())
         })();
         assert_eq!(checked, Some(()));

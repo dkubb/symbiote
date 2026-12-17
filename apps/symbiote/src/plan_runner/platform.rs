@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::session::AppError;
 
-use super::bindings::remove_plan_file_ignoring_not_found_with;
+use super::bindings::remove_owned_plan_file_for_check;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlanPathIdentityCheck {
@@ -237,6 +237,7 @@ pub(super) fn cleanup_uninspected_temp_plan_file_for_meta<R>(
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     tmp_path: &Path,
+    retry_identity: Result<PlanFileIdentity, AppError>,
     path_meta: io::Result<fs::Metadata>,
     primary: AppError,
     remove_fn: &mut R,
@@ -244,38 +245,31 @@ pub(super) fn cleanup_uninspected_temp_plan_file_for_meta<R>(
 where
     R: FnMut(&Path) -> io::Result<()>,
 {
-    if let Err(dir_err) = dir_anchor.ensure_matches(state_dir) {
-        return AppError::Io {
-            operation: "inspect temporary plan bindings file",
-            detail: format!(
-                "{primary}; refused to remove temporary file `{}`: {dir_err}",
-                tmp_path.display()
-            ),
-        };
-    }
-    match path_meta {
-        Ok(meta) if meta.file_type().is_symlink() => AppError::Io {
-            operation: "inspect temporary plan bindings file",
-            detail: format!(
-                "{primary}; refused to remove replaced symlink `{}`",
-                tmp_path.display()
-            ),
-        },
-        Ok(_) => match remove_plan_file_ignoring_not_found_with(tmp_path, remove_fn) {
-            Ok(()) => primary,
-            Err(cleanup_err) => AppError::Io {
+    let recovered_identity = match retry_identity {
+        Ok(identity) => identity,
+        Err(retry_err) => {
+            return AppError::Io {
                 operation: "inspect temporary plan bindings file",
                 detail: format!(
-                    "{primary}; failed to remove temporary file `{}`: {cleanup_err}",
+                    "{primary}; refused to remove temporary file `{}` because descriptor identity could not be verified: {retry_err}",
                     tmp_path.display()
                 ),
-            },
-        },
-        Err(err) if err.kind() == io::ErrorKind::NotFound => primary,
-        Err(meta_err) => AppError::Io {
+            };
+        }
+    };
+    let dir_check = dir_anchor.check_path(state_dir);
+    let file_check = plan_path_identity_check(
+        (recovered_identity.dev, recovered_identity.ino),
+        path_meta,
+        tmp_path,
+        "verify temporary plan bindings file",
+    );
+    match remove_owned_plan_file_for_check(dir_check, file_check, tmp_path, remove_fn) {
+        Ok(_) => primary,
+        Err(cleanup_err) => AppError::Io {
             operation: "inspect temporary plan bindings file",
             detail: format!(
-                "{primary}; failed to inspect temporary file `{}` for cleanup: {meta_err}",
+                "{primary}; failed to remove temporary file `{}`: {cleanup_err}",
                 tmp_path.display()
             ),
         },
@@ -288,25 +282,28 @@ pub(super) fn create_temp_plan_bindings_file_with<'a, O, M, R>(
     state_dir: &Path,
     tmp_path: &'a Path,
     open_fn: O,
-    meta_fn: M,
+    mut meta_fn: M,
     remove_fn: &mut R,
 ) -> Result<(File, PlanFileIdentity), AppError>
 where
     O: FnOnce(&'a Path) -> io::Result<File>,
-    M: FnOnce(&File) -> io::Result<fs::Metadata>,
+    M: FnMut(&File) -> io::Result<fs::Metadata>,
     R: FnMut(&Path) -> io::Result<()>,
 {
     let tmp_file = open_fn(tmp_path).map_err(|err| AppError::Io {
         operation: "create temporary plan bindings file",
         detail: format!("`{}`: {err}", tmp_path.display()),
     })?;
-    match PlanFileIdentity::from_file_with(&tmp_file, tmp_path, meta_fn) {
+    match PlanFileIdentity::from_file_with(&tmp_file, tmp_path, &mut meta_fn) {
         Ok(identity) => Ok((tmp_file, identity)),
         Err(primary) => {
+            let retry_identity =
+                PlanFileIdentity::from_file_with(&tmp_file, tmp_path, &mut meta_fn);
             let err = cleanup_uninspected_temp_plan_file_for_meta(
                 dir_anchor,
                 state_dir,
                 tmp_path,
+                retry_identity,
                 fs::symlink_metadata(tmp_path),
                 primary,
                 remove_fn,
