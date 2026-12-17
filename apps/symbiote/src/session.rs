@@ -178,7 +178,7 @@ impl fmt::Display for ScopeRollupListError {
 
 impl core::error::Error for ScopeRollupListError {}
 
-/// Bounded hierarchical [`ScopeRollup`] collection (`0..=10_001` entries).
+/// Bounded hierarchical [`ScopeRollup`] collection (`0..=65_537` entries).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeRollupList {
     inner: BoundedList<ScopeRollup, MAX_SCOPE_ROLLUPS>,
@@ -201,6 +201,14 @@ impl ScopeRollupList {
         BoundedList::try_new(items)
             .map(|inner| Self { inner })
             .map_err(|err| ScopeRollupListError { len: err.actual() })
+    }
+
+    /// Construct a [`ScopeRollupList`] directly from an `ExecutionView` rollup whose
+    /// length is proven to stay within `1 + EventCapacity::MAX == MAX_SCOPE_ROLLUPS`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_proven_bounded(items: Vec<ScopeRollup>) -> Self {
+        Self { inner: BoundedList::from_proven_bounded(items) }
     }
 
     /// Borrow the validated [`ScopeRollup`] entries as a slice.
@@ -904,11 +912,6 @@ pub(crate) fn checked_event_count(
     })
 }
 
-pub(crate) fn checked_scope_rollup(rollup: Vec<ScopeRollup>) -> Result<ScopeRollupList, AppError> {
-    ScopeRollupList::try_new(rollup)
-        .map_err(|err| AppError::InvalidConfig { field: "scope_rollup", detail: err.to_string() })
-}
-
 fn summarize_completed_session(
     provider: ProviderChoice,
     ticks: MaxTicks,
@@ -928,7 +931,7 @@ fn summarize_completed_session(
     let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
     let rejected_events = checked_event_count("rejected_events", snapshot.rejected.len())?;
     let splices_admitted = checked_event_count("splices_admitted", splices_admitted)?;
-    let scope_rollup = checked_scope_rollup(view.scope_rollup())?;
+    let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
 
     Ok(SessionSummary {
         provider,

@@ -302,31 +302,24 @@ pub(super) fn classify_admitted_jobs(
     }
 }
 
-pub(super) fn bounded_in_doubt_list(
-    jobs: Vec<InDoubtJobSummary>,
-) -> Result<InDoubtJobList, AppError> {
-    InDoubtJobList::try_new(jobs)
-        .map_err(|err| AppError::InvalidConfig { field: "in_doubt_jobs", detail: err.to_string() })
-}
-
 pub(super) fn unrecoverable_in_doubt_at_budget(
     view: symbiote_kernel::ExecutionView<'_>,
     compiled: &CompiledPlan,
     policy: SchedulerPolicy<CausalFifoRanker>,
-) -> Result<Option<InDoubtJobList>, AppError> {
+) -> Option<InDoubtJobList> {
     if crate::status::classify_capacity_progress(view, policy)
         != crate::status::CapacityProgressState::BlockedByAdmitted
     {
-        return Ok(None);
+        return None;
     }
     let admitted = classify_admitted_jobs(view, compiled);
     if admitted.synthetic_in_doubt.is_some()
         || !admitted.in_flight_jobs.is_empty()
         || admitted.external_in_doubt.is_empty()
     {
-        return Ok(None);
+        return None;
     }
-    bounded_in_doubt_list(admitted.external_in_doubt).map(Some)
+    Some(InDoubtJobList::from_proven_bounded(admitted.external_in_doubt))
 }
 
 pub(super) fn step_synthetic_in_doubt_recovery<S, C, W, A>(
@@ -496,14 +489,14 @@ pub(super) fn classify_budget_stop(
     compiled: &CompiledPlan,
     policy: SchedulerPolicy<CausalFifoRanker>,
     persistence: StatePersistenceMode,
-) -> Result<BudgetStopDisposition, AppError> {
+) -> BudgetStopDisposition {
     match classify_terminal_view(view) {
-        Some(TerminalViewOutcome::Completed) => return Ok(BudgetStopDisposition::Completed),
-        Some(TerminalViewOutcome::Halted(kind)) => return Ok(BudgetStopDisposition::Halted(kind)),
+        Some(TerminalViewOutcome::Completed) => return BudgetStopDisposition::Completed,
+        Some(TerminalViewOutcome::Halted(kind)) => return BudgetStopDisposition::Halted(kind),
         None => {}
     }
-    if let Some(in_doubt) = unrecoverable_in_doubt_at_budget(view, compiled, policy)? {
-        return Ok(BudgetStopDisposition::Stranded(in_doubt));
+    if let Some(in_doubt) = unrecoverable_in_doubt_at_budget(view, compiled, policy) {
+        return BudgetStopDisposition::Stranded(in_doubt);
     }
     let admitted = classify_admitted_jobs(view, compiled);
     if let Some(verified_stop) = VerifiedBudgetStop::classify(
@@ -511,12 +504,12 @@ pub(super) fn classify_budget_stop(
         admitted.in_flight_jobs.len(),
         admitted.external_in_doubt.len(),
     ) {
-        return Ok(BudgetStopDisposition::Stopped(verified_stop));
+        return BudgetStopDisposition::Stopped(verified_stop);
     }
     let mut stranded = admitted.in_flight_jobs;
     stranded.extend(admitted.external_in_doubt);
     stranded.sort_by_key(|job| job.job_id);
-    bounded_in_doubt_list(stranded).map(BudgetStopDisposition::Stranded)
+    BudgetStopDisposition::Stranded(InDoubtJobList::from_proven_bounded(stranded))
 }
 
 pub(super) fn has_drain_work(
@@ -565,7 +558,7 @@ where
         params.compiled,
         *coord.policy(),
         StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref()),
-    )? {
+    ) {
         BudgetStopDisposition::Completed => {
             let exit_tokens = view.root_exit_tokens();
             finalize_plan_summary(
@@ -763,7 +756,7 @@ pub(super) fn check_normal_in_doubt_halt(
         && admitted.in_flight_jobs.is_empty()
         && !admitted.external_in_doubt.is_empty()
     {
-        let in_doubt = bounded_in_doubt_list(admitted.external_in_doubt)?;
+        let in_doubt = InDoubtJobList::from_proven_bounded(admitted.external_in_doubt);
         progress(&format_in_doubt_halted_ndjson(&in_doubt));
         return Err(AppError::JobsInDoubt(in_doubt));
     }
@@ -971,7 +964,7 @@ fn build_plan_run_summary(
 
     crate::session::log_execution_soft_limits(view, contexts, &mut std::io::stderr());
     let final_context = derive_final_context(contexts, exit_tokens)?;
-    let scope_rollup: ScopeRollupList = crate::session::checked_scope_rollup(view.scope_rollup())?;
+    let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
     let ticks = checked_event_count("ticks", progress_ticks)?;
     let blocked_polls = BlockedPollCount::saturating_new(total_blocked_polls);
     let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;

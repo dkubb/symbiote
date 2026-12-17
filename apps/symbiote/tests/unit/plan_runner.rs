@@ -1253,13 +1253,10 @@ mod execute_plan_with_spawner_and_clock {
             let dummy = super::super::CompiledStepSummary::PlanFork {
                 transition_id: TransitionId::const_new::<1>(),
             };
-            assert!(matches!(
-                super::super::routing::checked_compiled_step_list(vec![
-                    dummy;
-                    MAX_COMPILED_STEPS + 1
-                ]),
-                Err(AppError::InvalidConfig { field: "steps", .. })
-            ));
+            assert!(
+                super::super::CompiledStepList::try_new(vec![dummy; MAX_COMPILED_STEPS + 1])
+                    .is_err()
+            );
 
             Some(())
         })();
@@ -6116,8 +6113,7 @@ tasks:
                 &ext_compiled,
                 policy,
                 crate::plan_runner::execution::StatePersistenceMode::Durable,
-            )
-            .ok()?;
+            );
             assert!(matches!(
                 ext_stop,
                 super::super::BudgetStopDisposition::Stranded(ref list) if list.len() == 1
@@ -6142,8 +6138,7 @@ tasks:
                 &fork_compiled,
                 policy,
                 crate::plan_runner::execution::StatePersistenceMode::Durable,
-            )
-            .ok()?;
+            );
             assert!(matches!(
                 fork_stop,
                 super::super::BudgetStopDisposition::Stopped(verified)
@@ -6214,8 +6209,7 @@ tasks:
                 &three_compiled,
                 policy3,
                 crate::plan_runner::execution::StatePersistenceMode::Durable,
-            )
-            .ok()?;
+            );
             assert!(matches!(
                 spare_stop,
                 super::super::BudgetStopDisposition::Stranded(ref list)
@@ -6226,8 +6220,7 @@ tasks:
                 &three_compiled,
                 policy3,
                 crate::plan_runner::execution::StatePersistenceMode::Transient,
-            )
-            .ok()?;
+            );
             assert!(matches!(
                 transient_stop,
                 super::super::BudgetStopDisposition::Stopped(verified)
@@ -6836,14 +6829,10 @@ tasks:
                 transition_id: TransitionId::const_new::<1>(),
                 task_id: None,
             };
-            assert!(matches!(
-                super::super::execution::bounded_in_doubt_list(vec![
-                    sample;
-                    symbiote_event_log::DEFAULT_MAX_EVENTS
-                        + 1
-                ]),
-                Err(AppError::InvalidConfig { field: "in_doubt_jobs", .. })
-            ));
+            assert!(
+                InDoubtJobList::try_new(vec![sample; symbiote_event_log::DEFAULT_MAX_EVENTS + 1])
+                    .is_err()
+            );
 
             let plan_path = tmp.write_plan(
                 "single.yaml",
@@ -6997,7 +6986,6 @@ tasks:
                     &fork_compiled,
                     policy1,
                 )
-                .ok()?
                 .is_none()
             );
             drop(fork_coord.request_cancel(JobId::const_new::<1>()).ok()?);
@@ -7012,7 +7000,6 @@ tasks:
                     &fork_compiled,
                     policy1,
                 )
-                .ok()?
                 .is_some()
             );
             Some(())
@@ -7062,8 +7049,7 @@ tasks:
                 &fork_compiled,
                 policy2,
                 crate::plan_runner::execution::StatePersistenceMode::Durable,
-            )
-            .ok()?;
+            );
             assert!(matches!(
                 two_stop,
                 super::super::BudgetStopDisposition::Stranded(ref list)
@@ -8709,7 +8695,7 @@ mod streaming_telemetry_and_interrupt {
                     &compiled,
                     *recovered.policy(),
                 ),
-                Ok(None)
+                None
             );
             Some(())
         })();

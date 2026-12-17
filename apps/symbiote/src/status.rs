@@ -238,6 +238,14 @@ impl JobStatusList {
         BoundedList::try_new(items).map(|inner| Self { inner })
     }
 
+    /// Construct a [`JobStatusList`] directly from replayed jobs proven to stay
+    /// within `EventCapacity::MAX == MAX_STATUS_JOBS` (`65_536`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_proven_bounded(items: Vec<JobStatusSummary>) -> Self {
+        Self { inner: BoundedList::from_proven_bounded(items) }
+    }
+
     /// Borrow the validated [`JobStatusSummary`] slice.
     #[inline]
     #[must_use]
@@ -538,11 +546,6 @@ pub(crate) fn classify_offline_status_disposition(
     Ok((jobs, disposition))
 }
 
-fn checked_job_status_list(jobs: Vec<JobStatusSummary>) -> Result<JobStatusList, AppError> {
-    JobStatusList::try_new(jobs)
-        .map_err(|err| AppError::InvalidConfig { field: "jobs", detail: err.to_string() })
-}
-
 fn checked_reconcile_provenance_list(
     entries: Vec<ReconcileRationaleProvenance>,
 ) -> Result<ReconcileProvenanceList, AppError> {
@@ -719,7 +722,7 @@ fn collect_job_summaries<A: ArtifactStore>(
             });
         }
     }
-    checked_job_status_list(jobs)
+    Ok(JobStatusList::from_proven_bounded(jobs))
 }
 
 /// Inspect a durable `Session` directory read-only without acquiring writer locks.
@@ -756,7 +759,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let context_status = validated.context_status();
     let disposition =
         classify_status_disposition(view, jobs.as_slice(), writer_lock, &plan, context_status);
-    let scope_rollup: ScopeRollupList = crate::session::checked_scope_rollup(view.scope_rollup())?;
+    let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
     let final_context = match (disposition, validated.verified_contexts()) {
         (StatusDisposition::Completed, Some(contexts)) => {
             Some(derive_final_context(contexts, &view.root_exit_tokens())?)

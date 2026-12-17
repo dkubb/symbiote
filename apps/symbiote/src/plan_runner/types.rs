@@ -38,14 +38,20 @@ verin::verus! {
     /// Maximum total `TickKind::Blocked` polls tracked across all waits (`10_000_000_000`).
     pub const MAX_TOTAL_BLOCKED_POLLS: u64 = 10_000_000_000;
 
-    /// Formal proof that the worst-case product of `MAX_SESSION_TICKS` and
-    /// `MAX_BLOCKED_POLLS` fits inside [`MAX_TOTAL_BLOCKED_POLLS`].
+    /// Formal proof that the worst-case product of `(MAX_SESSION_TICKS + 1)` and
+    /// `MAX_BLOCKED_POLLS` fits inside [`MAX_TOTAL_BLOCKED_POLLS`] (`PROOF-CANDIDATE-004`).
     proof fn lemma_max_blocked_polls_product_fits()
         ensures
+            ((crate::cli::MAX_SESSION_TICKS as u64) + 1) * (crate::cli::MAX_BLOCKED_POLLS as u64)
+                <= MAX_TOTAL_BLOCKED_POLLS,
             (crate::cli::MAX_SESSION_TICKS as u64) * (crate::cli::MAX_BLOCKED_POLLS as u64)
                 <= MAX_TOTAL_BLOCKED_POLLS,
     {
         crate::cli::lemma_cli_defaults_in_bounds();
+        assert(
+            ((crate::cli::MAX_SESSION_TICKS as u64) + 1) * (crate::cli::MAX_BLOCKED_POLLS as u64)
+                == 1_728_172_800u64
+        ) by (compute_only);
     }
 
     /// Formal proof that compiled plan transition bindings (at most
@@ -408,6 +414,20 @@ verin::verus! {
             Ok(Self { items })
         }
 
+        /// Construct a [`BoundedList`] directly when the caller's derived bound is
+        /// proven (`items@.len() <= MAX`), eliminating unreachable error arms.
+        #[inline]
+        #[must_use]
+        pub(crate) fn from_proven_bounded(items: Vec<T>) -> (out: Self)
+            requires
+                items@.len() <= MAX,
+            ensures
+                out@ == items@,
+                out@.len() <= MAX,
+        {
+            Self { items }
+        }
+
         /// Borrow the validated element slice, propagating `out@.len() <= MAX`.
         #[inline]
         #[must_use]
@@ -459,6 +479,14 @@ impl CompiledStepList {
     /// Returns [`BoundedListError`] if `items.len() > MAX_COMPILED_STEPS`.
     pub fn try_new(items: Vec<CompiledStepSummary>) -> Result<Self, BoundedListError> {
         BoundedList::try_new(items).map(|inner| Self { inner })
+    }
+
+    /// Construct a [`CompiledStepList`] from compiled plan bindings already proven to
+    /// contain at most `PETRI_MAX_TRANSITIONS <= MAX_COMPILED_STEPS` transitions.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_proven_bounded(items: Vec<CompiledStepSummary>) -> Self {
+        Self { inner: BoundedList::from_proven_bounded(items) }
     }
 
     /// Borrow the validated [`CompiledStepSummary`] slice.
@@ -533,6 +561,20 @@ verin::verus! {
                 return Err(BoundedListError::new(items.len(), MAX_IN_DOUBT_JOBS));
             }
             Ok(Self { items })
+        }
+
+        /// Construct an [`InDoubtJobList`] directly when `items` is derived from an
+        /// `ExecutionView` bounded by `EventCapacity::MAX` (`65_536`).
+        #[inline]
+        #[must_use]
+        pub(crate) fn from_proven_bounded(items: Vec<InDoubtJobSummary>) -> (out: Self)
+            requires
+                items@.len() <= 65_536,
+            ensures
+                out@ == items@,
+                out@.len() <= 65_536,
+        {
+            Self { items }
         }
 
         /// Borrow the validated [`InDoubtJobSummary`] slice.

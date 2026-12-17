@@ -907,10 +907,9 @@ mod inspect_session_status {
                 worktree_commits: crate::provenance::WorktreeCommitProvenance::Unrecorded,
                 reconciliations: crate::provenance::ReconcileProvenanceList::default(),
             };
-            assert!(matches!(
-                super::super::checked_job_status_list(vec![dummy_job; MAX_STATUS_JOBS + 1]),
-                Err(AppError::InvalidConfig { field: "jobs", .. })
-            ));
+            assert!(
+                super::super::JobStatusList::try_new(vec![dummy_job; MAX_STATUS_JOBS + 1]).is_err()
+            );
 
             let mut raw_log: EventLog<Fact> = EventLog::new();
             let bad_ev = EventId::try_new(1, 1).ok()?;

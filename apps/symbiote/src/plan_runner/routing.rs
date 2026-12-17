@@ -401,13 +401,6 @@ pub(super) fn insert_plan_route(
     Ok(())
 }
 
-pub(super) fn checked_compiled_step_list(
-    steps: Vec<CompiledStepSummary>,
-) -> Result<CompiledStepList, AppError> {
-    CompiledStepList::try_new(steps)
-        .map_err(|err| AppError::InvalidConfig { field: "steps", detail: err.to_string() })
-}
-
 pub(super) fn build_plan_router_with_base(
     plan_path: &PlanPath,
     compiled: &CompiledPlan,
@@ -454,7 +447,7 @@ pub(super) fn build_plan_router_with_base(
     }
 
     steps.sort_by_key(CompiledStepSummary::transition_id);
-    let step_list = checked_compiled_step_list(steps)?;
+    let step_list = CompiledStepList::from_proven_bounded(steps);
     Ok((router, step_list, fallback_dir))
 }
 

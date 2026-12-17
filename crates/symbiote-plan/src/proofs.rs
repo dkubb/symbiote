@@ -64,7 +64,7 @@ pub struct PlanTopology {
 )]
 #[verin::check(
     InconsistentCounts,
-    "compiled budget place and transition counts must satisfy compiled workflow structural lower bounds",
+    "compiled budget place and transition counts must satisfy compiled workflow structural lower and upper bounds",
     exec = Self::check_consistent_counts,
     spec = Self::spec_consistent_counts
 )]
@@ -1397,6 +1397,16 @@ verin::verus! {
         }
 
         Some(ports)
+    }
+
+    /// Prove that every compiled plan's transition binding count fits within both
+    /// `PETRI_MAX_TRANSITIONS` (`1_024`) and `MAX_PLAN_TASKS + 2` (`1_026`).
+    pub proof fn lemma_compiled_bindings_bounded(tracked budget: CompiledBudget)
+        ensures
+            budget.spec_transitions() <= PETRI_MAX_TRANSITIONS,
+            budget.spec_transitions() <= PETRI_MAX_TRANSITIONS + 2,
+    {
+        vstd::prelude::use_type_invariant(budget);
     }
 }
 

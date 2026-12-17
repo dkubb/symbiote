@@ -1454,11 +1454,11 @@ mod execute_session_with_worker {
             output_state: symbiote_kernel::ScopeOutputState::Pending,
             drain_state: symbiote_kernel::ScopeDrainState::Drained,
         };
-        assert!(super::super::checked_scope_rollup(vec![sample_rollup]).is_ok());
-        assert!(matches!(
-            super::super::checked_scope_rollup(vec![sample_rollup; MAX_SCOPE_ROLLUPS + 1]),
-            Err(AppError::InvalidConfig { field: "scope_rollup", .. })
-        ));
+        assert!(super::super::ScopeRollupList::try_new(vec![sample_rollup]).is_ok());
+        assert!(
+            super::super::ScopeRollupList::try_new(vec![sample_rollup; MAX_SCOPE_ROLLUPS + 1])
+                .is_err()
+        );
 
         let ver_err = symbiote_runtime::FormatVersion::decode_optional(
             symbiote_runtime::PersistedArtifactKind::PlanBindings,
