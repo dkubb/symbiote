@@ -576,10 +576,18 @@ tasks:
                         );
                         assert!(mutated_wf.is_ok());
                         if let Ok(mutated_wf) = mutated_wf {
+                            // Port-only mismatch: binding matches expected_leaves, ports are reversed.
                             assert!(!super::super::verify_compiled_plan_wiring(
                                 &mutated_wf,
                                 &compiled,
                                 &expected_leaves,
+                            ));
+                            // Pure binding-only mismatch: mutated_wf ports match reversed_expected,
+                            // so ONLY join.depends_on() disagrees with reversed_expected.
+                            assert!(!super::super::verify_compiled_plan_wiring(
+                                &mutated_wf,
+                                &compiled,
+                                &reversed_expected,
                             ));
                         }
                     }
