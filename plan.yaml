@@ -1743,18 +1743,24 @@ tasks:
 - id: T-MODEL-NONZERO-DOMAINS
   title: Migrate positive integer verin domains and RetryWitnessId to NonZero* backing
   description: 'Leverage latest verin NonZero* carrier support across the workspace: migrate positive #[verin::domain(1..=...)] newtypes (TransitionId(NonZeroU16), PlaceId(NonZeroU16), GuardTag(NonZeroU16), CapabilityId(NonZeroU16), JobId(NonZeroU64), SessionId(NonZeroU64), ScopeInstanceId(NonZeroU64), RevisionId(NonZeroU64), ContextId(NonZeroU64), ProducerId(NonZeroU64), LocalSeq(NonZeroU64), Capacity(NonZeroUsize), PatternVersion(NonZeroU16), etc.) to NonZero* backing with Option<T> layout-niche static assertions, and replace handwritten RetryWitnessId with #[verin::domain(1..=9_223_372_036_854_775_807)] pub struct RetryWitnessId(NonZeroU64) so it carries BOTH 8-byte Option niche AND generated Verus upper-bound invariant. Also tighten every over-wide integer #[verin::domain] backing to the exact smallest width matching its range: CausalDepth(u32 -> u16 for 0..=65535), PollIntervalMs(u64 -> NonZeroU16 for 1..=60000), MaxTicks(usize -> NonZeroU16 for 1..=10000), Capacity(usize -> NonZeroU16 for 1..=1024), AvailableCapacity(usize -> u16 for 0..=1024), MaxBlockedPolls(usize -> NonZeroU32 for 1..=172800), SeedCount(u64 -> NonZeroU32 for 1..=100000), EventCount(usize -> u32 for 0..=1000000), AdmissionCount/CreatedJobCount(usize -> u32 for 0..=2147483647), plus add an xtask verify AST ratchet rejecting any #[verin::domain(min..=max)] whose integer backing is wider than necessary or non-NonZero when min >= 1.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-DEPS-UPDATE-VERIN
   - T-DEPS-VERIN-PORTABLE-PIN
+  git_base_revision: 0bce5057bd06e375ca6702f850a095f84a8ed5f3
+  git_head_revision: 9e15896f455bc1ddc691d62c8f339932e0104520
+  evidence: 9e15896f455bc1ddc691d62c8f339932e0104520
 - id: T-MODEL-PLAN-TICK-DERIVATION-AND-WITNESS-CONVERSION
   title: Derive DEFAULT_PLAN_MAX_TICKS from plan compile caps and replace RetryWitnessId unwrap_or fallbacks
   description: 'Maturity: publishable. Undelivered clause (4) from completed task T-BUG-BUDGET-STATUS-AND-FLOOD plus reconcile sibling: (1) apps/symbiote/src/cli.rs:39 hardcodes DEFAULT_PLAN_MAX_TICKS = 4_096 with no const assertion or Verus lemma tying it to symbiote_plan compile caps (MAX_PLAN_TASKS / CompiledBudget worst-case tick bound); (2) apps/symbiote/src/plan_runner/execution.rs:195 still executes RetryWitnessId::try_new(job_id.as_u64()).unwrap_or(RetryWitnessId::const_new::<1>()) even though JobId (crates/symbiote-kernel/src/domain.rs:31-33) and RetryWitnessId (crates/symbiote-kernel/src/domain.rs:318-328) have the identical domain 1..=9223372036854775807; (3) sibling apps/symbiote/src/reconcile.rs:239 calls RetryWitnessId::try_new(raw).unwrap_or(RetryWitnessId::const_new::<1>()) on a 63-bit nonzero masked value. Fix: add a Verus-verified total conversion impl From<JobId> for RetryWitnessId (and a total nonzero 63-bit constructor or helper for reconcile.rs) in symbiote-kernel so both unwrap_or fallbacks are deleted by construction; add a compile-time const assertion (and/or Verus lemma) deriving/bounding DEFAULT_PLAN_MAX_TICKS from symbiote_plan compile caps so a 100+ task plan cannot outgrow the default tick budget silently. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-MODEL-NONZERO-DOMAINS
+  git_base_revision: 9e15896f455bc1ddc691d62c8f339932e0104520
+  git_head_revision: 38a9dffc8c5e25a802d52b782b57c8df373118af
+  evidence: 38a9dffc8c5e25a802d52b782b57c8df373118af
 - id: T-REFACTOR-THISERROR
   title: Migrate typed error enums to thiserror and ban anyhow in cargo-deny
   description: 'Ratified engineering preference: add thiserror cleanly (atomic dep add + migration commits) across workspace crates and apps/symbiote to replace handwritten Display/core::error::Error boilerplate on typed error enums while preserving Verus compatibility, and ban anyhow in .cargo/deny.toml so untyped boxed errors cannot be introduced.'
