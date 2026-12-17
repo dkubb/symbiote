@@ -431,3 +431,157 @@ fn cli_output_json_shape_snapshot() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn sim_v1_golden_fixtures_match_canonical_formatter_outputs() {
+    let checked = (|| -> Option<()> {
+        let demo_rep = run_hierarchical_splice_demo(1, FaultProfile::clean()).ok()?;
+        assert_eq!(
+            format_demo_report(&demo_rep, OutputFormat::Json),
+            include_str!("../fixtures/demo_output_v1.json").trim_end()
+        );
+
+        let dst_reports = run_seed_sweep(1, 2, FaultProfile::chaos()).ok()?;
+        assert_eq!(
+            format_dst_reports(SimSeed::new(1), &dst_reports, OutputFormat::Json),
+            include_str!("../fixtures/dst_output_v1.json").trim_end()
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn core_cli_v1_golden_fixtures_match_canonical_formatter_outputs() {
+    let checked = (|| -> Option<()> {
+        let single_scope = ScopeRollupList::try_new(vec![symbiote_kernel::ScopeRollup {
+            scope_id: symbiote_kernel::ROOT_SCOPE_ID,
+            parent: None,
+            revision: symbiote_kernel::RevisionId::const_new::<1>(),
+            open_jobs: 0,
+            completed_jobs: 2,
+            output_state: symbiote_kernel::ScopeOutputState::Returned,
+            drain_state: symbiote_kernel::ScopeDrainState::Drained,
+        }])
+        .ok()?;
+        let run_summary = SessionSummary {
+            provider: ProviderChoice::Agy,
+            ticks: MaxTicks::const_new::<4>(),
+            accepted_events: symbiote::EventCount::const_new::<5>(),
+            rejected_events: symbiote::EventCount::const_new::<0>(),
+            splices_admitted: symbiote::EventCount::const_new::<0>(),
+            final_context: Context::try_new(vec!["goal:golden".to_owned(), "done".to_owned()])
+                .ok()?,
+            scope_rollup: single_scope,
+        };
+        assert_eq!(
+            format_session_summary(&run_summary, OutputFormat::Json),
+            include_str!("../fixtures/run_output_v1.json").trim_end()
+        );
+
+        let golden_state_dir = StateDirPath::from_str(".symbiote/golden-session").ok()?;
+        let reconcile_summary = ReconcileSummary {
+            state_dir: golden_state_dir,
+            session_id: SessionId::const_new::<1>(),
+            evidence: ReconcileEvidence::from_str("operator confirmed exit").ok()?,
+            reconciled_jobs: ReconciledJobList::try_new(vec![ReconciledJobEntry {
+                original_job: JobId::const_new::<1>(),
+                resolution: ReconcileResolution::Cancelled {
+                    cancelled_event: EventId::try_new(1, 7).ok()?,
+                },
+            }])
+            .ok()?,
+            remaining_in_doubt: symbiote::EventCount::const_new::<0>(),
+            disposition: StatusDisposition::Active,
+        };
+        assert_eq!(
+            format_reconcile_summary(&reconcile_summary, OutputFormat::Json),
+            include_str!("../fixtures/reconcile_output_v1.json").trim_end()
+        );
+
+        assert_eq!(
+            symbiote::format_cli_error(
+                &symbiote::AppError::MissingConfig("OPENRESPONSES_MODEL"),
+                OutputFormat::Json,
+            ),
+            include_str!("../fixtures/cli_error_v1.json").trim_end()
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn plan_v1_golden_fixtures_match_canonical_formatter_outputs() {
+    let checked = (|| -> Option<()> {
+        let task = symbiote_plan::PlanTask::new(
+            symbiote_plan::TaskId::from_str("T-1").ok()?,
+            symbiote_plan::TaskTitle::from_str("Golden task").ok()?,
+            symbiote_plan::TaskStatus::Pending,
+        )
+        .with_git_branch(symbiote_plan::TaskBranch::from_str("feat/golden").ok()?);
+        let bound = symbiote_plan::BoundTask::try_from_plan_task(
+            symbiote_kernel::CapabilityId::const_new::<1001>(),
+            &task,
+        )
+        .ok()?;
+        let dry_summary = symbiote::PlanDryRunSummary {
+            plan_path: PlanPath::from_str("plan.yaml").ok()?,
+            filter: PlanFilterMode::All,
+            provider: CliProviderChoice::Codex,
+            worker_mode: CliExecutionMode::ReadOnly,
+            capacity: Capacity::const_new::<2>(),
+            task_count: symbiote::EventCount::const_new::<1>(),
+            transition_count: symbiote::EventCount::const_new::<1>(),
+            place_count: symbiote::EventCount::const_new::<2>(),
+            has_plan_fork: symbiote::SyntheticStepPresence::Absent,
+            has_plan_join: symbiote::SyntheticStepPresence::Absent,
+            steps: symbiote::CompiledStepList::try_new(vec![symbiote::CompiledStepSummary::Task {
+                transition_id: symbiote_petri::TransitionId::const_new::<1>(),
+                task: bound,
+                working_dir: symbiote_adapter_cli::WorkingDir::from_str(".").ok()?,
+            }])
+            .ok()?,
+        };
+        assert_eq!(
+            format_plan_dry_run(&dry_summary, OutputFormat::Json),
+            include_str!("../fixtures/run_plan_dry_run_output_v1.json").trim_end()
+        );
+
+        let golden_state_dir = StateDirPath::from_str(".symbiote/golden-session").ok()?;
+        let plan_scope = ScopeRollupList::try_new(vec![symbiote_kernel::ScopeRollup {
+            scope_id: symbiote_kernel::ROOT_SCOPE_ID,
+            parent: None,
+            revision: symbiote_kernel::RevisionId::const_new::<1>(),
+            open_jobs: 0,
+            completed_jobs: 1,
+            output_state: symbiote_kernel::ScopeOutputState::Returned,
+            drain_state: symbiote_kernel::ScopeDrainState::Drained,
+        }])
+        .ok()?;
+        let plan_run_summary = symbiote::PlanRunSummary {
+            plan_path: PlanPath::from_str("plan.yaml").ok()?,
+            provider: CliProviderChoice::Codex,
+            worker_mode: CliExecutionMode::ReadOnly,
+            filter: PlanFilterMode::All,
+            capacity: Capacity::const_new::<2>(),
+            resume: ResumeMode::Fresh,
+            state_dir: Some(golden_state_dir),
+            session_id: SessionId::const_new::<1>(),
+            ticks: symbiote::EventCount::const_new::<5>(),
+            blocked_polls: symbiote::BlockedPollCount::const_new::<0>(),
+            accepted_events: symbiote::EventCount::const_new::<6>(),
+            rejected_events: symbiote::EventCount::const_new::<0>(),
+            splices_admitted: symbiote::EventCount::const_new::<0>(),
+            task_count: symbiote::EventCount::const_new::<1>(),
+            final_context: Context::try_new(vec!["done".to_owned()]).ok()?,
+            scope_rollup: plan_scope,
+        };
+        assert_eq!(
+            format_plan_run_summary(&plan_run_summary, OutputFormat::Json),
+            include_str!("../fixtures/run_plan_output_v1.json").trim_end()
+        );
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

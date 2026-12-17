@@ -1,0 +1,27 @@
+{
+  "capacity": 2,
+  "filter": "all",
+  "format_version": 1,
+  "has_plan_fork": false,
+  "has_plan_join": false,
+  "mode": "dry-run",
+  "place_count": 2,
+  "plan_path": "plan.yaml",
+  "provider": "codex",
+  "steps": [
+    {
+      "capability_id": 1001,
+      "depends_on": [],
+      "git_branch": "feat/golden",
+      "kind": "task",
+      "status": "pending",
+      "task_id": "T-1",
+      "title": "Golden task",
+      "transition_id": 1,
+      "working_dir": "."
+    }
+  ],
+  "task_count": 1,
+  "transition_count": 1,
+  "worker_mode": "read-only"
+}

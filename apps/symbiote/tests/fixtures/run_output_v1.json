@@ -1,0 +1,23 @@
+{
+  "accepted_events": 5,
+  "final_context": [
+    "goal:golden",
+    "done"
+  ],
+  "format_version": 1,
+  "provider": "agy",
+  "rejected_events": 0,
+  "scope_rollup": [
+    {
+      "completed_jobs": 2,
+      "drain_state": "drained",
+      "open_jobs": 0,
+      "output_state": "returned",
+      "parent": null,
+      "revision": 1,
+      "scope_id": 1
+    }
+  ],
+  "splices_admitted": 0,
+  "ticks": 4
+}

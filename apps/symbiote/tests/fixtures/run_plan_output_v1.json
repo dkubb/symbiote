@@ -1,0 +1,32 @@
+{
+  "accepted_events": 6,
+  "blocked_polls": 0,
+  "capacity": 2,
+  "filter": "all",
+  "final_context": [
+    "done"
+  ],
+  "format_version": 1,
+  "mode": "execute",
+  "plan_path": "plan.yaml",
+  "provider": "codex",
+  "rejected_events": 0,
+  "resume": "fresh",
+  "scope_rollup": [
+    {
+      "completed_jobs": 1,
+      "drain_state": "drained",
+      "open_jobs": 0,
+      "output_state": "returned",
+      "parent": null,
+      "revision": 1,
+      "scope_id": 1
+    }
+  ],
+  "session_id": 1,
+  "splices_admitted": 0,
+  "state_dir": ".symbiote/golden-session",
+  "task_count": 1,
+  "ticks": 5,
+  "worker_mode": "read-only"
+}

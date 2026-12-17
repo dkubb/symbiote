@@ -1,0 +1,108 @@
+{
+  "format_version": 1,
+  "oracle_failures": 0,
+  "reports": [
+    {
+      "accepted_events": 57,
+      "cancel_races_tested": 5,
+      "confluence_trials_passed": 12,
+      "crashes_recovered": 16,
+      "final_context": [
+        "goal",
+        "plan",
+        "remediate",
+        "draft",
+        "code",
+        "tests",
+        "integrate",
+        "verify",
+        "inline-check",
+        "ship"
+      ],
+      "rejected_events": 5,
+      "retries_executed": 0,
+      "scope_rollup": [
+        {
+          "completed_jobs": 7,
+          "drain_state": "drained",
+          "open_jobs": 0,
+          "output_state": "returned",
+          "parent": null,
+          "revision": 3,
+          "scope_id": 1
+        },
+        {
+          "completed_jobs": 4,
+          "drain_state": "drained",
+          "open_jobs": 0,
+          "output_state": "returned",
+          "parent": 1,
+          "revision": 1,
+          "scope_id": 2
+        }
+      ],
+      "seed": 1,
+      "splices_admitted": 2,
+      "splices_rejected": 1,
+      "store_faults_recovered": 15,
+      "ticks": 88
+    },
+    {
+      "accepted_events": 68,
+      "cancel_races_tested": 4,
+      "confluence_trials_passed": 12,
+      "crashes_recovered": 16,
+      "final_context": [
+        "goal",
+        "plan",
+        "remediate",
+        "draft",
+        "code",
+        "tests",
+        "integrate",
+        "verify",
+        "inline-check",
+        "ship"
+      ],
+      "rejected_events": 4,
+      "retries_executed": 2,
+      "scope_rollup": [
+        {
+          "completed_jobs": 8,
+          "drain_state": "drained",
+          "open_jobs": 0,
+          "output_state": "returned",
+          "parent": null,
+          "revision": 3,
+          "scope_id": 1
+        },
+        {
+          "completed_jobs": 5,
+          "drain_state": "drained",
+          "open_jobs": 0,
+          "output_state": "returned",
+          "parent": 1,
+          "revision": 1,
+          "scope_id": 2
+        }
+      ],
+      "seed": 2,
+      "splices_admitted": 2,
+      "splices_rejected": 1,
+      "store_faults_recovered": 12,
+      "ticks": 97
+    }
+  ],
+  "seeds_executed": 2,
+  "start_seed": 1,
+  "total_accepted_events": 125,
+  "total_cancel_races_tested": 9,
+  "total_confluence_trials_passed": 24,
+  "total_crashes_recovered": 32,
+  "total_rejected_events": 9,
+  "total_retries_executed": 2,
+  "total_splices_admitted": 4,
+  "total_splices_rejected": 2,
+  "total_store_faults_recovered": 27,
+  "total_ticks": 185
+}

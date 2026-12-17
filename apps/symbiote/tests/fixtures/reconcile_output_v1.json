@@ -1,0 +1,15 @@
+{
+  "disposition": "active",
+  "evidence": "operator confirmed exit",
+  "format_version": 1,
+  "reconciled_jobs": [
+    {
+      "cancelled_event": "1:7",
+      "original_job": 1,
+      "resolution": "cancelled"
+    }
+  ],
+  "remaining_in_doubt": 0,
+  "session_id": 1,
+  "state_dir": ".symbiote/golden-session"
+}
