@@ -1118,7 +1118,9 @@ impl FuzzDriver {
             deadline_epoch_ms: None,
             producer_descriptor_id: None,
         });
-        self.probe_refusal(Command::AcknowledgeCancel { job: jid, cancel_event: None });
+        let _ = EventId::try_new(9, 1).map(|probe_ev| {
+            self.probe_refusal(Command::AcknowledgeCancel { job: jid, cancel_event: probe_ev });
+        });
 
         if rng.chance_percent(50) {
             self.apply_valid(Command::MarkInDoubt { job: jid });

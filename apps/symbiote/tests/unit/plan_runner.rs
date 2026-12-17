@@ -6019,6 +6019,115 @@ tasks:
         assert_eq!(checked, Some(()));
     }
 
+    macro_rules! stateless_plan_worker_port_boilerplate {
+        () => {
+            fn send_cancel(
+                &mut self,
+                _job: symbiote_kernel::JobId,
+                _signal: symbiote_runtime::CancelSignal,
+            ) {
+            }
+
+            fn poll_durable_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+                self.poll_report()
+            }
+
+            fn poll_sequenced_report(
+                &mut self,
+            ) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+                None
+            }
+
+            fn acknowledge_report(&mut self, _job: symbiote_kernel::JobId) {}
+
+            fn unacknowledged_report(&self) -> Option<symbiote_runtime::WorkerReport<String>> {
+                None
+            }
+
+            fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+                None
+            }
+
+            fn job_ownership(
+                &self,
+                _job: symbiote_kernel::JobId,
+            ) -> symbiote_runtime::WorkerJobOwnership {
+                symbiote_runtime::WorkerJobOwnership::Unknown
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: symbiote_runtime::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
+            fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+                None
+            }
+
+            fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+                symbiote_runtime::WorkerRetentionState::Clean
+            }
+
+            fn verify_session_binding(
+                &self,
+                expected: symbiote_runtime::SessionBinding,
+            ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                symbiote_runtime::verify_worker_session_binding(
+                    self.session_binding(),
+                    self.retention_state(),
+                    expected,
+                )
+            }
+
+            fn bind_session(
+                &mut self,
+                _binding: symbiote_runtime::SessionBinding,
+            ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                Ok(())
+            }
+
+            fn session_initial_context(&self) -> Option<&symbiote_runtime::Context<String>> {
+                None
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: symbiote_runtime::SessionBinding,
+                _expected_initial_context: &symbiote_runtime::Context<String>,
+            ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                self.verify_session_binding(expected)
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: symbiote_runtime::SessionBinding,
+                _initial_context: &symbiote_runtime::Context<String>,
+            ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                self.bind_session(binding)
+            }
+
+            fn restore_job_report_cursor(
+                &mut self,
+                _job: symbiote_kernel::JobId,
+                _cursor: symbiote_runtime::JobReportCursor,
+            ) {
+            }
+
+            fn deliver_steering_guidance(
+                &mut self,
+                _job: symbiote_kernel::JobId,
+                _guidance: &[symbiote_runtime::SteeringGuidance],
+            ) {
+            }
+        };
+    }
+
     #[derive(Default)]
     struct PassiveBudgetWorker;
 
@@ -6030,8 +6139,6 @@ tasks:
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
-
         fn producer_provenance(
             &self,
             _job: &symbiote_runtime::DispatchedJob<String>,
@@ -6042,6 +6149,8 @@ tasks:
         fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
             None
         }
+
+        stateless_plan_worker_port_boilerplate!();
     }
 
     type PassiveBudgetCoordinator = symbiote_runtime::Coordinator<
@@ -6938,7 +7047,7 @@ tasks:
             symbiote_runtime::ProducerProvenance::Synthetic
         }
 
-        fn send_cancel(&mut self, _job_id: symbiote_kernel::JobId) {}
+        stateless_plan_worker_port_boilerplate!();
     }
 
     #[test]

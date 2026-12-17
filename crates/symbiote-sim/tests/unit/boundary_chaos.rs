@@ -283,12 +283,18 @@ mod boundary_loop_and_retry_chaos_scenario {
         let j3 = JobId::const_new::<3>();
         let j4 = JobId::const_new::<4>();
 
+        let cancel_res = symbiote_runtime::EventId::try_new(1, 1);
+        assert!(cancel_res.is_ok());
+        let Ok(cancel_event) = cancel_res else {
+            return;
+        };
+
         // Test cancel requested prior to Dispatched -> CancelTimedOut, and InDoubt { will_retry: true } -> InDoubt { will_retry: false }.
         assert_eq!(
             worker.dispatch(dispatched_job(1, ROOT_SCOPE_ID, CAP_BND_LOOP_CHILD_SIDE)),
             Ok(())
         );
-        worker.send_cancel(j1);
+        worker.send_cancel(j1, symbiote_runtime::CancelSignal::Requested(cancel_event));
         worker.step_delivery();
         let polled = worker.poll_durable_report();
         assert!(matches!(polled, Some(WorkerReport::Started { job }) if job == j1));
@@ -310,9 +316,9 @@ mod boundary_loop_and_retry_chaos_scenario {
             job: dispatched_job(4, ROOT_SCOPE_ID, CAP_BND_LOOP_INIT),
             phase: LoopJobPhase::InDoubt { will_retry: true },
         });
-        worker.send_cancel(j2);
-        let _ = worker.cancel_requested_jobs.insert(j3);
-        worker.send_cancel(j4);
+        worker.send_cancel(j2, symbiote_runtime::CancelSignal::Requested(cancel_event));
+        let _ = worker.cancel_requested_jobs.insert(j3, cancel_event);
+        worker.send_cancel(j4, symbiote_runtime::CancelSignal::Requested(cancel_event));
         assert_eq!(
             worker.in_flight.last().map(|e| &e.phase),
             Some(&LoopJobPhase::InDoubt { will_retry: false })
@@ -341,7 +347,7 @@ mod boundary_loop_and_retry_chaos_scenario {
         assert_eq!(by_splices.retention_state(), WorkerRetentionState::RetainingWork);
 
         let mut by_cancels = AdversarialLoopWorker::new(SimSeed(8), FaultProfile::clean());
-        let _ = by_cancels.cancel_requested_jobs.insert(j1);
+        let _ = by_cancels.cancel_requested_jobs.insert(j1, cancel_event);
         assert_eq!(by_cancels.retention_state(), WorkerRetentionState::RetainingWork);
 
         // Cover step_loop_worker_or_halt error path and assert_cancel_refused non-refusal error path.

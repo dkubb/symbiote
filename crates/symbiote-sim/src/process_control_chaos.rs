@@ -419,8 +419,8 @@ impl WorkerPort<String> for ProcessControlStagingPort {
         guard.worker.dispatch(job)
     }
 
-    fn send_cancel(&mut self, job: JobId) {
-        self.0.borrow_mut().worker.send_cancel(job);
+    fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
+        self.0.borrow_mut().worker.send_cancel(job, signal);
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -431,12 +431,20 @@ impl WorkerPort<String> for ProcessControlStagingPort {
         self.0.borrow_mut().worker.poll_durable_report()
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+        self.0.borrow_mut().worker.poll_sequenced_report()
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         self.0.borrow_mut().worker.acknowledge_report(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.0.borrow().worker.unacknowledged_report()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+        self.0.borrow().worker.unacknowledged_report_seq()
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -462,11 +470,50 @@ impl WorkerPort<String> for ProcessControlStagingPort {
         self.0.borrow().worker.retention_state()
     }
 
+    fn verify_session_binding(
+        &self,
+        expected: symbiote_runtime::SessionBinding,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        self.0.borrow().worker.verify_session_binding(expected)
+    }
+
     fn bind_session(
         &mut self,
         binding: symbiote_runtime::SessionBinding,
     ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.0.borrow_mut().worker.bind_session(binding)
+    }
+
+    fn session_initial_context(&self) -> Option<&symbiote_context::Context<String>> {
+        None
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: symbiote_runtime::SessionBinding,
+        initial_context: &symbiote_context::Context<String>,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        self.0.borrow().worker.verify_session_binding_with_context(expected, initial_context)
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: symbiote_runtime::SessionBinding,
+        initial_context: &symbiote_context::Context<String>,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        self.0.borrow_mut().worker.bind_session_with_context(binding, initial_context)
+    }
+
+    fn restore_job_report_cursor(&mut self, job: JobId, cursor: symbiote_runtime::JobReportCursor) {
+        self.0.borrow_mut().worker.restore_job_report_cursor(job, cursor);
+    }
+
+    fn deliver_steering_guidance(
+        &mut self,
+        job: JobId,
+        guidance: &[symbiote_runtime::SteeringGuidance],
+    ) {
+        self.0.borrow_mut().worker.deliver_steering_guidance(job, guidance);
     }
 
     fn producer_provenance(

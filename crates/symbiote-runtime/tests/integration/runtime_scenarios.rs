@@ -29,6 +29,169 @@ use symbiote_scheduler::{
     AdmissionCount, BlockedCounts, Capacity, CausalFifoRanker, CreatedJobCount, SchedulerPolicy,
 };
 
+macro_rules! impl_stateless_worker_tail {
+    ($item:ty) => {
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<$item>> {
+            self.poll_report()
+        }
+        fn poll_sequenced_report(
+            &mut self,
+        ) -> Option<symbiote_runtime::SequencedWorkerReport<$item>> {
+            None
+        }
+        fn acknowledge_report(&mut self, _job: JobId) {}
+        fn unacknowledged_report(&self) -> Option<WorkerReport<$item>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+            None
+        }
+        fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+            WorkerJobOwnership::Unknown
+        }
+        fn next_job_deadline(
+            &self,
+            _target: symbiote_runtime::JobDeadlineTarget,
+        ) -> Option<symbiote_runtime::EpochMillis> {
+            None
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_runtime::EpochMillis> {
+            None
+        }
+        fn session_binding(&self) -> Option<SessionBinding> {
+            None
+        }
+        fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+            symbiote_runtime::retention_state_from_unacknowledged(
+                self.unacknowledged_report().is_some(),
+            )
+        }
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+        fn bind_session(
+            &mut self,
+            _binding: SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn session_initial_context(&self) -> Option<&Context<$item>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<$item>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<$item>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: JobId,
+            _cursor: symbiote_runtime::JobReportCursor,
+        ) {
+        }
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[symbiote_runtime::SteeringGuidance],
+        ) {
+        }
+    };
+}
+
+macro_rules! impl_retaining_worker_tail {
+    ($item:ty) => {
+        fn poll_sequenced_report(
+            &mut self,
+        ) -> Option<symbiote_runtime::SequencedWorkerReport<$item>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+            None
+        }
+        fn next_job_deadline(
+            &self,
+            _target: symbiote_runtime::JobDeadlineTarget,
+        ) -> Option<symbiote_runtime::EpochMillis> {
+            None
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_runtime::EpochMillis> {
+            None
+        }
+        fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+            symbiote_runtime::retention_state_from_unacknowledged(
+                self.unacknowledged_report().is_some(),
+            )
+        }
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+        fn session_initial_context(&self) -> Option<&Context<$item>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<$item>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<$item>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: JobId,
+            _cursor: symbiote_runtime::JobReportCursor,
+        ) {
+        }
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[symbiote_runtime::SteeringGuidance],
+        ) {
+        }
+    };
+}
+
 #[derive(Debug, Default)]
 struct ScriptedWorker {
     dispatched: Vec<DispatchedJob<String>>,
@@ -46,7 +209,7 @@ impl WorkerPort<String> for ScriptedWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
+    fn send_cancel(&mut self, job: JobId, _signal: symbiote_runtime::CancelSignal) {
         self.cancelled.push(job);
     }
 
@@ -60,6 +223,8 @@ impl WorkerPort<String> for ScriptedWorker {
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         self.reports.pop_front()
     }
+
+    impl_stateless_worker_tail!(String);
 }
 
 type ScenarioCoordinator = Coordinator<
@@ -368,10 +533,16 @@ fn rt_04_cooperative_cancellation_race_refuses_late_success_and_persists_rejecti
         coord.worker_mut().reports.push_back(WorkerReport::Started { job });
         assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
 
-        assert!(coord.request_cancel(job).is_ok());
+        let cancel_ev = coord.request_cancel(job).ok().map(|a| a.id());
+        assert!(cancel_ev.is_some());
         assert_eq!(coord.worker().cancelled, vec![job]);
 
-        coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job });
+        if let Some(cancel_event) = cancel_ev {
+            coord
+                .worker_mut()
+                .reports
+                .push_back(WorkerReport::CancelAcknowledged { job, cancel_event });
+        }
         coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
             job,
             outcome: tag,
@@ -1786,7 +1957,7 @@ impl WorkerPort<String> for DurableAckWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
+    fn send_cancel(&mut self, job: JobId, _signal: symbiote_runtime::CancelSignal) {
         self.cancelled.push(job);
     }
 
@@ -1833,6 +2004,8 @@ impl WorkerPort<String> for DurableAckWorker {
             WorkerJobOwnership::Unknown
         }
     }
+
+    impl_retaining_worker_tail!(String);
 
     fn session_binding(&self) -> Option<SessionBinding> {
         self.session.binding()
@@ -2118,7 +2291,7 @@ fn rt_19_owned_in_doubt_job_rejects_retry_evidence_and_retry_job() {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: JobId) {}
+        fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
 
         fn producer_provenance(
             &self,
@@ -2131,6 +2304,16 @@ fn rt_19_owned_in_doubt_job_rejects_retry_evidence_and_retry_job() {
             self.reports.pop_front()
         }
 
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+            self.poll_report()
+        }
+
+        fn acknowledge_report(&mut self, _job: JobId) {}
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+            None
+        }
+
         fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
             if self.owned == Some(job) {
                 WorkerJobOwnership::Owned
@@ -2138,6 +2321,19 @@ fn rt_19_owned_in_doubt_job_rejects_retry_evidence_and_retry_job() {
                 WorkerJobOwnership::Unknown
             }
         }
+
+        fn session_binding(&self) -> Option<SessionBinding> {
+            None
+        }
+
+        fn bind_session(
+            &mut self,
+            _binding: SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+
+        impl_retaining_worker_tail!(String);
     }
 
     let checked = (|| -> Option<()> {
@@ -2390,7 +2586,11 @@ fn rt_19_direct_commands_guard_buffered_pending_report() {
         assert_eq!(cancelling.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         cancelling.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
         assert_eq!(cancelling.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-        cancelling.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+        let bogus_ev = symbiote_event_log::EventId::try_new(9, 1).ok()?;
+        cancelling
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event: bogus_ev });
         assert!(matches!(cancelling.tick(), Err(RuntimeError::Store(_))));
         assert_eq!(cancelling.request_cancel(j1), Err(RuntimeError::PendingWorkerReport(j1)));
         assert_eq!(cancelling.worker().cancelled, Vec::new());
@@ -2438,7 +2638,11 @@ fn rt_19_recovered_cancel_ack_refusal_blocks_direct_commands_before_first_tick()
         assert_eq!(before_cancel.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         before_cancel.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
         assert_eq!(before_cancel.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-        before_cancel.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+        let bogus_ev = symbiote_event_log::EventId::try_new(9, 1).ok()?;
+        before_cancel
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event: bogus_ev });
         assert!(matches!(before_cancel.tick(), Err(RuntimeError::Store(_))));
 
         let store_c = before_cancel.store().inner.clone();
@@ -2579,8 +2783,11 @@ fn rt_20_recovered_unowned_cancel_observed_finalizes_to_cancelled_without_in_dou
         assert_eq!(before.view().job(j3).map(JobRecord::phase), Some(JobPhase::Created));
         before.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
         tick_progressed(&mut before, 1);
-        before.request_cancel(j2).ok()?;
-        before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j2 });
+        let cancel_event = before.request_cancel(j2).ok()?.id();
+        before
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::CancelAcknowledged { job: j2, cancel_event });
         tick_progressed(&mut before, 1);
         assert_eq!(before.view().job(j2).map(JobRecord::phase), Some(JobPhase::CancelObserved));
 
@@ -2728,7 +2935,7 @@ struct QueuedCancelRetainingWorker {
     pending_jobs: VecDeque<JobId>,
     reports: VecDeque<WorkerReport<String>>,
     unacked: Option<WorkerReport<String>>,
-    cancelled: std::collections::BTreeSet<JobId>,
+    cancelled: std::collections::BTreeMap<JobId, symbiote_runtime::CancelSignal>,
     executed: Vec<JobId>,
 }
 
@@ -2739,8 +2946,8 @@ impl WorkerPort<String> for QueuedCancelRetainingWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
-        let _ = self.cancelled.insert(job);
+    fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
+        let _ = self.cancelled.insert(job, signal);
     }
 
     fn producer_provenance(
@@ -2758,9 +2965,17 @@ impl WorkerPort<String> for QueuedCancelRetainingWorker {
             return Some(report);
         }
         let job = self.pending_jobs.pop_front()?;
-        if self.cancelled.remove(&job) {
-            self.reports.push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
-            return Some(WorkerReport::CancelAcknowledged { job });
+        if let Some(signal) = self.cancelled.remove(&job) {
+            return match signal {
+                symbiote_runtime::CancelSignal::Requested(cancel_event) => {
+                    self.reports
+                        .push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
+                    Some(WorkerReport::CancelAcknowledged { job, cancel_event })
+                }
+                symbiote_runtime::CancelSignal::FenceRetired => {
+                    Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
+                }
+            };
         }
         self.executed.push(job);
         Some(WorkerReport::Succeeded {
@@ -2800,6 +3015,8 @@ impl WorkerPort<String> for QueuedCancelRetainingWorker {
             WorkerJobOwnership::Unknown
         }
     }
+
+    impl_retaining_worker_tail!(String);
 
     fn session_binding(&self) -> Option<SessionBinding> {
         self.session.binding()
@@ -3040,10 +3257,13 @@ fn superseded_retried_job_fences_reattached_queued_worker() {
         recovered.retry_job(j1, ev.id()).ok()?;
         assert_eq!(recovered.view().job(j1).map(JobRecord::phase), Some(JobPhase::Retried));
 
-        // Reattaching the original queued worker MUST fence superseded j1 before polling!
+        // Reattaching the original queued worker MUST fence superseded j1 with FenceRetired
+        // (suppressing any spurious CancelAcknowledged) before polling!
         *recovered.worker_mut() = original_queued_worker;
         assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(recovered.worker().executed, Vec::new());
+        // With j1 cleanly fenced, the next tick immediately dispatches replacement job j2.
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(recovered.worker().executed, Vec::new());
         Some(())
     })();
@@ -3229,8 +3449,11 @@ fn rt_21_recover_acknowledges_already_persisted_cancel_ack_without_refusal() {
         assert_eq!(crash_window.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         crash_window.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
         assert_eq!(crash_window.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-        crash_window.request_cancel(j1).ok()?;
-        crash_window.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+        let cancel_event = crash_window.request_cancel(j1).ok()?.id();
+        crash_window
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event });
         crash_window
             .worker_mut()
             .reports
@@ -3238,7 +3461,7 @@ fn rt_21_recover_acknowledges_already_persisted_cancel_ack_without_refusal() {
         let mut pre_ack_worker = crash_window.worker().clone();
         assert_eq!(
             pre_ack_worker.poll_durable_report(),
-            Some(WorkerReport::CancelAcknowledged { job: j1 })
+            Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event })
         );
         assert_eq!(crash_window.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         assert_eq!(
@@ -3525,7 +3748,7 @@ impl WorkerPort<CollidingScenarioItem> for CollidingScenarioInnerWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, _job: JobId) {}
+    fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
 
     fn poll_report(&mut self) -> Option<WorkerReport<CollidingScenarioItem>> {
         None
@@ -3537,6 +3760,8 @@ impl WorkerPort<CollidingScenarioItem> for CollidingScenarioInnerWorker {
     ) -> symbiote_runtime::ProducerProvenance {
         symbiote_runtime::ProducerProvenance::Synthetic
     }
+
+    impl_stateless_worker_tail!(CollidingScenarioItem);
 }
 
 /// Bound to `spec/features/runtime.feature` (`@RT-22`).
@@ -4297,8 +4522,11 @@ mod durable_persistence_scenarios {
             assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
             assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            before.request_cancel(j1).ok()?;
-            before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+            let cancel_event = before.request_cancel(j1).ok()?.id();
+            before
+                .worker_mut()
+                .reports
+                .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event });
             assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(before.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
             drop(before);
@@ -4952,7 +5180,7 @@ mod durable_persistence_scenarios {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _: JobId) {}
+        fn send_cancel(&mut self, _: JobId, _: symbiote_runtime::CancelSignal) {}
 
         fn producer_provenance(
             &self,
@@ -4962,6 +5190,26 @@ mod durable_persistence_scenarios {
         }
 
         fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            None
+        }
+
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+            None
+        }
+
+        fn poll_sequenced_report(
+            &mut self,
+        ) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+            None
+        }
+
+        fn acknowledge_report(&mut self, _job: JobId) {}
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+            None
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
             None
         }
 
@@ -4986,6 +5234,72 @@ mod durable_persistence_scenarios {
             use symbiote_runtime::ClockPort;
 
             Some(self.clock.now_epoch_millis())
+        }
+
+        fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+            None
+        }
+
+        fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+            symbiote_runtime::WorkerRetentionState::Clean
+        }
+
+        fn verify_session_binding(
+            &self,
+            expected: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+
+        fn bind_session(
+            &mut self,
+            _binding: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn session_initial_context(&self) -> Option<&Context<String>> {
+            None
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            expected: symbiote_runtime::SessionBinding,
+            initial_context: &Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            binding: symbiote_runtime::SessionBinding,
+            initial_context: &Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: JobId,
+            _cursor: symbiote_runtime::JobReportCursor,
+        ) {
+        }
+
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[symbiote_runtime::SteeringGuidance],
+        ) {
         }
     }
 
@@ -6730,8 +7044,8 @@ impl WorkerPort<String> for OwningInnerWorker {
         let _ = self.owned_jobs.insert(job.job_id);
         self.inner.dispatch(job)
     }
-    fn send_cancel(&mut self, job: JobId) {
-        self.inner.send_cancel(job);
+    fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
+        self.inner.send_cancel(job, signal);
     }
     fn producer_provenance(
         &self,
@@ -6767,6 +7081,7 @@ impl WorkerPort<String> for OwningInnerWorker {
     ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         self.inner.bind_session(binding)
     }
+    impl_retaining_worker_tail!(String);
 }
 
 #[test]
@@ -7387,7 +7702,7 @@ impl WorkerPort<String> for ProvenanceWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, _job: JobId) {}
+    fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         None
@@ -7399,6 +7714,8 @@ impl WorkerPort<String> for ProvenanceWorker {
     ) -> symbiote_runtime::ProducerProvenance {
         symbiote_runtime::ProducerProvenance::Recorded(self.recorded.clone())
     }
+
+    impl_stateless_worker_tail!(String);
 }
 
 fn verify_rt_29_artifact_persistence_failure(
@@ -8205,10 +8522,102 @@ impl WorkerPort<String> for Rt36SteeringCaptureWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, _job: JobId) {}
+    fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         self.reports.pop_front()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_report()
+    }
+
+    fn poll_sequenced_report(&mut self) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+        None
+    }
+
+    fn acknowledge_report(&mut self, _job: JobId) {}
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        None
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+        None
+    }
+
+    fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+        WorkerJobOwnership::Unknown
+    }
+
+    fn next_job_deadline(
+        &self,
+        _target: symbiote_runtime::JobDeadlineTarget,
+    ) -> Option<symbiote_runtime::EpochMillis> {
+        None
+    }
+
+    fn current_epoch_millis(&self) -> Option<symbiote_runtime::EpochMillis> {
+        None
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        None
+    }
+
+    fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+        symbiote_runtime::WorkerRetentionState::Clean
+    }
+
+    fn verify_session_binding(
+        &self,
+        expected: SessionBinding,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        symbiote_runtime::verify_worker_session_binding(
+            self.session_binding(),
+            self.retention_state(),
+            expected,
+        )
+    }
+
+    fn bind_session(
+        &mut self,
+        _binding: SessionBinding,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        Ok(())
+    }
+
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        None
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        symbiote_runtime::verify_worker_session_context_match(
+            self.verify_session_binding(expected),
+            self.session_binding(),
+            self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+            expected,
+        )
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        self.verify_session_binding_with_context(binding, initial_context)?;
+        self.bind_session(binding)
+    }
+
+    fn restore_job_report_cursor(
+        &mut self,
+        _job: JobId,
+        _cursor: symbiote_runtime::JobReportCursor,
+    ) {
     }
 
     fn producer_provenance(

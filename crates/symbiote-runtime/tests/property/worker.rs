@@ -6,8 +6,15 @@ use symbiote_context::Context;
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId};
 use symbiote_petri::GuardTag;
 
-use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
-use crate::domain::{SessionBinding, WorkerJobOwnership, WorkerRetentionState};
+use super::{
+    CancelSignal, DispatchedJob, ExpansionProposal, JobDeadlineTarget, SequencedWorkerReport,
+    WorkerError, WorkerPort, WorkerReport, retention_state_from_unacknowledged,
+    verify_worker_session_binding, verify_worker_session_context_match,
+};
+use crate::domain::{
+    JobReportCursor, JobReportSeq, SessionBinding, WorkerJobOwnership, WorkerRetentionState,
+    WorkerSessionError,
+};
 
 mod expansion_proposal {
     use super::*;
@@ -139,8 +146,7 @@ mod worker_report {
                                 RetryWitnessId::const_new::<1>(),
                             ),
                         },
-                        4 => WorkerReport::CancelAcknowledged { job },
-                        5 => WorkerReport::CancelAcknowledgedWithToken { job, cancel_event },
+                        4 | 5 => WorkerReport::CancelAcknowledged { job, cancel_event },
                         6 => WorkerReport::Succeeded {
                             job,
                             outcome: GuardTag::const_new::<1>(),
@@ -178,14 +184,101 @@ mod worker_port {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: JobId) {}
+        fn send_cancel(&mut self, _job: JobId, _signal: CancelSignal) {}
 
         fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
             self.reports.pop_front()
         }
 
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<u8>> {
+            self.poll_report()
+        }
+
+        fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<u8>> {
+            None
+        }
+
+        fn acknowledge_report(&mut self, _job: JobId) {}
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
+            None
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+            None
+        }
+
+        fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+            WorkerJobOwnership::Unknown
+        }
+
+        fn next_job_deadline(
+            &self,
+            _target: JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+
         fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
             crate::ProducerProvenance::Synthetic
+        }
+
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+
+        fn session_binding(&self) -> Option<SessionBinding> {
+            None
+        }
+
+        fn retention_state(&self) -> WorkerRetentionState {
+            retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
+        }
+
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_binding(self.session_binding(), self.retention_state(), expected)
+        }
+
+        fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+            Ok(())
+        }
+
+        fn session_initial_context(&self) -> Option<&Context<u8>> {
+            None
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
         }
     }
 
@@ -974,9 +1067,42 @@ mod ordered_worker_port {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: JobId) {}
+        fn send_cancel(&mut self, _job: JobId, _signal: CancelSignal) {}
 
         fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+            None
+        }
+
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<u8>> {
+            None
+        }
+
+        fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<u8>> {
+            None
+        }
+
+        fn acknowledge_report(&mut self, _job: JobId) {}
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
+            None
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+            None
+        }
+
+        fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+            WorkerJobOwnership::Unknown
+        }
+
+        fn next_job_deadline(
+            &self,
+            _target: JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
             None
         }
 
@@ -996,9 +1122,51 @@ mod ordered_worker_port {
             }
         }
 
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_binding(self.session_binding(), self.retention_state(), expected)
+        }
+
         fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
             let retention = self.retention_state();
             self.session.bind_or_verify_with_state(binding, retention)
+        }
+
+        fn session_initial_context(&self) -> Option<&Context<u8>> {
+            None
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
         }
     }
 
@@ -1173,10 +1341,32 @@ mod ordered_worker_port {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: JobId) {}
+        fn send_cancel(&mut self, _job: JobId, _signal: CancelSignal) {}
 
         fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
             None
+        }
+
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<u8>> {
+            None
+        }
+
+        fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<u8>> {
+            None
+        }
+
+        fn acknowledge_report(&mut self, _job: JobId) {}
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
+            None
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+            None
+        }
+
+        fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+            WorkerJobOwnership::Unknown
         }
 
         fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
@@ -1192,6 +1382,60 @@ mod ordered_worker_port {
 
         fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
             self.now_epoch
+        }
+
+        fn session_binding(&self) -> Option<SessionBinding> {
+            None
+        }
+
+        fn retention_state(&self) -> WorkerRetentionState {
+            WorkerRetentionState::Clean
+        }
+
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_binding(self.session_binding(), self.retention_state(), expected)
+        }
+
+        fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+            Ok(())
+        }
+
+        fn session_initial_context(&self) -> Option<&Context<u8>> {
+            None
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
         }
     }
 

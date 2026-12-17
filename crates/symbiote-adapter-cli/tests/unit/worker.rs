@@ -9,8 +9,8 @@ use symbiote_context::{Context, EffectiveInput};
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, ExpansionProposal, ManualClock, MonotonicInstant, WorkerError,
-    WorkerJobOwnership, WorkerPort, WorkerReport,
+    CancelSignal, ClockPort, DispatchedJob, EventId, ExpansionProposal, ManualClock,
+    MonotonicInstant, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 
 use super::{
@@ -342,6 +342,11 @@ fn test_job_id(raw: u64) -> JobId {
     let res = JobId::try_from_u64(raw);
     assert!(res.is_some(), "invalid test JobId({raw})");
     res.unwrap_or(JobId::const_new::<1>())
+}
+
+fn with_cancel_event(f: impl FnOnce(EventId)) {
+    let checked = EventId::try_new(1, 1).ok().map(f);
+    assert_eq!(checked, Some(()));
 }
 
 fn make_job(job_id: JobId, capability: CapabilityId, items: Vec<&str>) -> DispatchedJob<String> {
@@ -835,28 +840,33 @@ mod cli_worker_port {
 
         #[test]
         fn pre_execution_cancel_emits_cancel_acknowledged_and_failed_without_spawning() {
-            let mut runner = FakeProcessRunner::new();
-            runner.push_stdout(
-                r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[]}"}"#,
-            );
-            let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+            with_cancel_event(|cancel_event| {
+                let mut runner = FakeProcessRunner::new();
+                runner.push_stdout(
+                    r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[]}"}"#,
+                );
+                let mut port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
 
-            let job_id = JobId::const_new::<11>();
-            assert_eq!(
-                port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
-                Ok(())
-            );
-            port.send_cancel(job_id);
+                let job_id = JobId::const_new::<11>();
+                assert_eq!(
+                    port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])),
+                    Ok(())
+                );
+                port.send_cancel(job_id, CancelSignal::Requested(cancel_event));
 
-            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
-            assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
-            assert_eq!(
-                port.poll_report(),
-                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
-            );
-            assert_eq!(port.poll_report(), None);
-            assert_eq!(port.runner().recorded(), []);
-            assert_eq!(port.runner().remaining(), 1);
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: job_id, cancel_event })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+                );
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.runner().recorded(), []);
+                assert_eq!(port.runner().remaining(), 1);
+            });
         }
 
         #[test]
@@ -1814,19 +1824,26 @@ mod cli_worker_port {
             let j_can = jid(5);
             assert_eq!(port.dispatch(make_job(j_keep, cli_cap, vec!["k"])), Ok(()));
             assert_eq!(port.dispatch(make_job(j_can, cli_cap, vec!["c"])), Ok(()));
-            port.send_cancel(j_can);
-            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_keep }));
-            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_can }));
-            assert_eq!(port.job_ownership(j_keep), WorkerJobOwnership::Owned);
-            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
-            assert!(
-                matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_keep)
-            );
-            assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j_can }));
-            assert_eq!(
-                port.poll_report(),
-                Some(WorkerReport::Failed { job: j_can, reason: FailureKind::Cancelled })
-            );
+            let cancel_res = EventId::try_new(1, 5);
+            assert!(cancel_res.is_ok());
+            if let Ok(cancel_event) = cancel_res {
+                port.send_cancel(j_can, CancelSignal::Requested(cancel_event));
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_keep }));
+                assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_can }));
+                assert_eq!(port.job_ownership(j_keep), WorkerJobOwnership::Owned);
+                assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+                assert!(
+                    matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_keep)
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: j_can, cancel_event })
+                );
+                assert_eq!(
+                    port.poll_report(),
+                    Some(WorkerReport::Failed { job: j_can, reason: FailureKind::Cancelled })
+                );
+            }
 
             for (id, deadline_opt, expected_reason) in [
                 (6, None, FailureKind::ValidationRejected),
@@ -1984,7 +2001,7 @@ mod cli_worker_port {
         assert_eq!(sync_port.poll_report(), None);
         assert_eq!(sync_port.job_ownership(job), WorkerJobOwnership::Owned);
         assert_eq!(sync_port.retention_state(), WorkerRetentionState::RetainingWork);
-        sync_port.send_cancel(job);
+        sync_port.send_cancel(job, CancelSignal::FenceRetired);
         assert_eq!(sync_port.poll_report(), None);
         state.store(1, Ordering::Release);
         assert_eq!(sync_port.poll_report(), None);
@@ -2267,36 +2284,41 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.in_flight_count(), 1);
         assert!(matches!(port.dispatch(job), Err(WorkerError::DispatchRejected(_))));
 
-        // Cancel unknown job is a no-op.
-        port.send_cancel(JobId::const_new::<99>());
-        assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+        with_cancel_event(|cancel_event| {
+            // Cancel unknown job is a no-op.
+            port.send_cancel(JobId::const_new::<99>(), CancelSignal::Requested(cancel_event));
+            assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
 
-        // Cancel active job calls kill() and duplicate cancel is a no-op.
-        port.send_cancel(JobId::const_new::<1>());
-        port.send_cancel(JobId::const_new::<1>());
-        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(port.in_flight_count(), 0);
+            // Cancel active job calls kill() and duplicate cancel is a no-op.
+            port.send_cancel(JobId::const_new::<1>(), CancelSignal::Requested(cancel_event));
+            port.send_cancel(JobId::const_new::<1>(), CancelSignal::Requested(cancel_event));
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 0);
 
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Started { job: JobId::const_new::<1>() })
-        );
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::CancelAcknowledged { job: JobId::const_new::<1>() })
-        );
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed {
-                job: JobId::const_new::<1>(),
-                reason: FailureKind::Cancelled,
-            })
-        );
-        assert_eq!(port.poll_report(), None);
-        assert_eq!(
-            port.failure_diagnostic(JobId::const_new::<1>()).map(CliFailureDiagnostic::class),
-            Some(CliFailureClass::Cancelled)
-        );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Started { job: JobId::const_new::<1>() })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged {
+                    job: JobId::const_new::<1>(),
+                    cancel_event,
+                })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<1>(),
+                    reason: FailureKind::Cancelled,
+                })
+            );
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.failure_diagnostic(JobId::const_new::<1>()).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::Cancelled)
+            );
+        });
     }
 
     #[test]
@@ -2350,19 +2372,24 @@ mod concurrent_cli_worker_port {
         );
         assert_eq!(port.poll_report(), None);
 
-        port.send_cancel(JobId::const_new::<1>());
-        assert!(killed_1.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::CancelAcknowledged { job: JobId::const_new::<1>() })
-        );
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed {
-                job: JobId::const_new::<1>(),
-                reason: FailureKind::Cancelled,
-            })
-        );
+        with_cancel_event(|cancel_event| {
+            port.send_cancel(JobId::const_new::<1>(), CancelSignal::Requested(cancel_event));
+            assert!(killed_1.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged {
+                    job: JobId::const_new::<1>(),
+                    cancel_event,
+                })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<1>(),
+                    reason: FailureKind::Cancelled,
+                })
+            );
+        });
         assert_eq!(port.poll_report(), None);
         assert_eq!(
             port.failure_diagnostic(JobId::const_new::<1>()).map(CliFailureDiagnostic::class),
@@ -2604,29 +2631,34 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
 
-        // First cancel fails kill(): job remains in flight and no cancellation is emitted.
-        port.send_cancel(job_id);
-        assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(port.in_flight_count(), 1);
+        with_cancel_event(|cancel_event| {
+            // First cancel fails kill(): job remains in flight and no cancellation is emitted.
+            port.send_cancel(job_id, CancelSignal::Requested(cancel_event));
+            assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 1);
 
-        // First poll retries kill(), still fails transiently, and keeps job in flight.
-        assert_eq!(port.poll_report(), None);
-        assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(port.in_flight_count(), 1);
+            // First poll retries kill(), still fails transiently, and keeps job in flight.
+            assert_eq!(port.poll_report(), None);
+            assert!(!killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 1);
 
-        // Next poll retries kill() without another send_cancel(), succeeds, and emits cancellation.
-        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
-        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(port.in_flight_count(), 0);
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
-        );
-        assert_eq!(port.poll_report(), None);
-        assert_eq!(
-            port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
-            Some(CliFailureClass::Cancelled)
-        );
+            // Next poll retries kill() without another send_cancel(), succeeds, and emits cancellation.
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: job_id, cancel_event })
+            );
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+            );
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::Cancelled)
+            );
+        });
     }
 
     #[test]
@@ -2651,8 +2683,10 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.dispatch(make_job(job_id, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
 
-        port.send_cancel(job_id);
-        assert_eq!(port.in_flight_count(), 1);
+        with_cancel_event(|cancel_event| {
+            port.send_cancel(job_id, CancelSignal::Requested(cancel_event));
+            assert_eq!(port.in_flight_count(), 1);
+        });
 
         // Retry kill() still fails, so poll_report() observes natural completion.
         assert_eq!(
@@ -2691,29 +2725,34 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: job_id }));
 
         // First cancel fails kill(): handle enters Stopping(Cancelled).
-        port.send_cancel(job_id);
-        assert_eq!(port.in_flight_count(), 1);
-        assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+        with_cancel_event(|cancel_event| {
+            port.send_cancel(job_id, CancelSignal::Requested(cancel_event));
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
 
-        // First poll fails kill() AND try_wait() returns IoFailed: MUST NOT emit terminal Failed!
-        assert_eq!(port.poll_report(), None);
-        assert_eq!(port.in_flight_count(), 1);
-        assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
-        assert_eq!(port.failure_diagnostic(job_id), None);
+            // First poll fails kill() AND try_wait() returns IoFailed: MUST NOT emit terminal Failed!
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+            assert_eq!(port.failure_diagnostic(job_id), None);
 
-        // Second poll retries kill(), succeeds, and only then emits CancelAcknowledged + Failed.
-        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: job_id }));
-        assert!(killed.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(port.in_flight_count(), 0);
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
-        );
-        assert_eq!(port.poll_report(), None);
-        assert_eq!(
-            port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
-            Some(CliFailureClass::Cancelled)
-        );
+            // Second poll retries kill(), succeeds, and only then emits CancelAcknowledged + Failed.
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: job_id, cancel_event })
+            );
+            assert!(killed.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+            );
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.failure_diagnostic(job_id).map(CliFailureDiagnostic::class),
+                Some(CliFailureClass::Cancelled)
+            );
+        });
     }
 
     #[test]
@@ -2895,7 +2934,7 @@ mod concurrent_cli_worker_port {
         );
         assert_eq!(port_late.poll_report(), Some(WorkerReport::Started { job: job_late }));
         assert_eq!(port_late.poll_report(), None);
-        port_late.send_cancel(job_late);
+        with_cancel_event(|ev| port_late.send_cancel(job_late, CancelSignal::Requested(ev)));
         assert_eq!(
             port_late.poll_report(),
             Some(WorkerReport::Failed { job: job_late, reason: FailureKind::CapabilityError })
@@ -2924,7 +2963,7 @@ mod concurrent_cli_worker_port {
         );
         assert_eq!(port_kill.poll_report(), Some(WorkerReport::Started { job: job_kill }));
         assert_eq!(port_kill.poll_report(), None);
-        port_kill.send_cancel(job_kill);
+        with_cancel_event(|ev| port_kill.send_cancel(job_kill, CancelSignal::Requested(ev)));
         assert_eq!(
             port_kill.poll_report(),
             Some(WorkerReport::Failed { job: job_kill, reason: FailureKind::CapabilityError })
@@ -3541,43 +3580,45 @@ mod concurrent_cli_worker_port {
         // Wait until the worker thread is actively inside runner.run().
         let _ = entered.wait();
 
-        // Cancel while the background thread is still executing: capacity and
-        // ownership MUST stay held and no CancelAcknowledged/Failed may be emitted
-        // until the worker thread actually exits.
-        port.send_cancel(job_id);
-        for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 4 {
-            assert_eq!(port.poll_report(), None);
-            assert_eq!(port.in_flight_count(), 1);
-            assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+        with_cancel_event(|cancel_event| {
+            // Cancel while the background thread is still executing: capacity and
+            // ownership MUST stay held and no CancelAcknowledged/Failed may be emitted
+            // until the worker thread actually exits.
+            port.send_cancel(job_id, CancelSignal::Requested(cancel_event));
+            for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 4 {
+                assert_eq!(port.poll_report(), None);
+                assert_eq!(port.in_flight_count(), 1);
+                assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Owned);
+                assert_eq!(
+                    port.retention_state(),
+                    symbiote_runtime::WorkerRetentionState::RetainingWork
+                );
+            }
+
+            // Schema file MUST still exist on disk while the worker thread is running.
+            let schema_path = captured.lock().ok().and_then(|g| g.clone());
+            assert!(schema_path.as_ref().is_some_and(|p| p.is_file()));
+
+            // Release the worker thread: once it exits, cancellation completes and
+            // releases capacity, and the retained schema file/directory are already gone.
+            let _ = release.wait();
             assert_eq!(
-                port.retention_state(),
-                symbiote_runtime::WorkerRetentionState::RetainingWork
+                poll_next_report(&mut port, Duration::from_secs(5)),
+                Some(WorkerReport::CancelAcknowledged { job: job_id, cancel_event })
             );
-        }
-
-        // Schema file MUST still exist on disk while the worker thread is running.
-        let schema_path = captured.lock().ok().and_then(|g| g.clone());
-        assert!(schema_path.as_ref().is_some_and(|p| p.is_file()));
-
-        // Release the worker thread: once it exits, cancellation completes and
-        // releases capacity, and the retained schema file/directory are already gone.
-        let _ = release.wait();
-        assert_eq!(
-            poll_next_report(&mut port, Duration::from_secs(5)),
-            Some(WorkerReport::CancelAcknowledged { job: job_id })
-        );
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
-        );
-        assert_eq!(port.in_flight_count(), 0);
-        assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Unknown);
-        assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
-        if let Some(path) = schema_path {
-            assert!(existed_at_end.load(std::sync::atomic::Ordering::Acquire));
-            assert!(!path.exists());
-            assert!(path.parent().is_some_and(|dir| !dir.exists()));
-        }
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
+            );
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(port.job_ownership(job_id), WorkerJobOwnership::Unknown);
+            assert_eq!(port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
+            if let Some(path) = schema_path {
+                assert!(existed_at_end.load(std::sync::atomic::Ordering::Acquire));
+                assert!(!path.exists());
+                assert!(path.parent().is_some_and(|dir| !dir.exists()));
+            }
+        });
     }
 
     #[test]
@@ -3760,7 +3801,7 @@ mod concurrent_cli_worker_port {
         // Unknown cancels must not dirty retention_state or accumulate unbounded state.
         for raw in 1_000u64..1_050 {
             if let Some(unknown) = JobId::try_from_u64(raw) {
-                sync_port.send_cancel(unknown);
+                sync_port.send_cancel(unknown, CancelSignal::FenceRetired);
             }
         }
         assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
@@ -3785,7 +3826,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
 
         // Post-completion cancel is also ignored and keeps retention_state Clean.
-        sync_port.send_cancel(j1);
+        sync_port.send_cancel(j1, CancelSignal::FenceRetired);
         assert_eq!(sync_port.retention_state(), symbiote_runtime::WorkerRetentionState::Clean);
 
         // Concurrent port likewise reports Clean after draining failed/cancelled jobs.
@@ -3903,7 +3944,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.in_flight_count(), 1);
 
         // Late cancel MUST NOT overwrite Stopping(TimedOut) with Cancelled.
-        port.send_cancel(job);
+        with_cancel_event(|ev| port.send_cancel(job, CancelSignal::Requested(ev)));
         assert_eq!(
             port.poll_report(),
             Some(WorkerReport::Failed { job, reason: FailureKind::TimedOut })
@@ -3967,7 +4008,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
         // Exhaust 1 + MAX_STOPPING_KILL_ATTEMPTS kill failures and enter UnconfirmedStop.
-        port.send_cancel(job);
+        with_cancel_event(|ev| port.send_cancel(job, CancelSignal::Requested(ev)));
         for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 6 {
             assert_eq!(port.poll_report(), None);
         }
@@ -4347,7 +4388,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
         // Initial send_cancel fails kill() and enters Stopping.
-        port.send_cancel(job);
+        with_cancel_event(|ev| port.send_cancel(job, CancelSignal::Requested(ev)));
         assert_eq!(kill_calls.load(std::sync::atomic::Ordering::Acquire), 1);
 
         // Exhaust all MAX_STOPPING_KILL_ATTEMPTS poll retries plus extra polls:
@@ -4368,7 +4409,7 @@ mod concurrent_cli_worker_port {
         );
 
         // Once parked in UnconfirmedStop, send_cancel does not retry kill().
-        port.send_cancel(job);
+        with_cancel_event(|ev| port.send_cancel(job, CancelSignal::Requested(ev)));
         assert_eq!(
             kill_calls.load(std::sync::atomic::Ordering::Acquire),
             1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
@@ -4598,9 +4639,11 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
-        for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 10 {
-            port.send_cancel(job);
-        }
+        with_cancel_event(|ev| {
+            for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 10 {
+                port.send_cancel(job, CancelSignal::Requested(ev));
+            }
+        });
         assert_eq!(
             kill_calls.load(std::sync::atomic::Ordering::Acquire),
             1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS)
@@ -4804,7 +4847,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(conc_port.in_flight_count(), 1);
         assert_eq!(conc_port.job_ownership(init_job), WorkerJobOwnership::Owned);
         assert_eq!(conc_port.retention_state(), WorkerRetentionState::RetainingWork);
-        conc_port.send_cancel(init_job);
+        conc_port.send_cancel(init_job, CancelSignal::FenceRetired);
         assert_eq!(conc_port.poll_report(), None);
 
         init_state.store(2, Ordering::Release);
@@ -4941,7 +4984,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
         assert_eq!(port.in_flight_count(), 1);
 
-        port.send_cancel(job);
+        port.send_cancel(job, CancelSignal::FenceRetired);
         assert_eq!(port.poll_report(), None);
         assert_eq!(port.job_ownership(job), WorkerJobOwnership::Owned);
         assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
@@ -5067,41 +5110,46 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
 
-        // Cancel triggers initial kill + MAX_STOPPING_KILL_ATTEMPTS retries.
-        port.send_cancel(job);
-        for _ in 0..super::super::MAX_STOPPING_KILL_ATTEMPTS {
+        with_cancel_event(|cancel_event| {
+            // Cancel triggers initial kill + MAX_STOPPING_KILL_ATTEMPTS retries.
+            port.send_cancel(job, CancelSignal::Requested(cancel_event));
+            for _ in 0..super::super::MAX_STOPPING_KILL_ATTEMPTS {
+                assert_eq!(port.poll_report(), None);
+            }
+            assert_eq!(
+                kills.load(Ordering::Acquire),
+                1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
+            );
+            assert_eq!(reaps.load(Ordering::Acquire), 0);
+
+            // First post-exhaustion poll reaps the exited leader and retains capacity while
+            // the descendant remains alive, issuing zero additional kills.
             assert_eq!(port.poll_report(), None);
-        }
-        assert_eq!(
-            kills.load(Ordering::Acquire),
-            1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
-        );
-        assert_eq!(reaps.load(Ordering::Acquire), 0);
+            assert_eq!(reaps.load(Ordering::Acquire), 1);
+            assert_eq!(
+                kills.load(Ordering::Acquire),
+                1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
+            );
+            assert_eq!(port.in_flight_count(), 1);
+            assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
 
-        // First post-exhaustion poll reaps the exited leader and retains capacity while
-        // the descendant remains alive, issuing zero additional kills.
-        assert_eq!(port.poll_report(), None);
-        assert_eq!(reaps.load(Ordering::Acquire), 1);
-        assert_eq!(
-            kills.load(Ordering::Acquire),
-            1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
-        );
-        assert_eq!(port.in_flight_count(), 1);
-        assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
-
-        // Once the descendant exits (ESRCH), the next poll confirms stop and releases capacity.
-        descendant_alive.store(false, Ordering::Release);
-        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job }));
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
-        );
-        assert_eq!(port.in_flight_count(), 0);
-        assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
-        assert_eq!(
-            kills.load(Ordering::Acquire),
-            1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
-        );
+            // Once the descendant exits (ESRCH), the next poll confirms stop and releases capacity.
+            descendant_alive.store(false, Ordering::Release);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job, cancel_event })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
+            );
+            assert_eq!(port.in_flight_count(), 0);
+            assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+            assert_eq!(
+                kills.load(Ordering::Acquire),
+                1 + usize::from(super::super::MAX_STOPPING_KILL_ATTEMPTS)
+            );
+        });
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5302,7 +5350,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(port1.dispatch(make_job(job1, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(port1.poll_report(), Some(WorkerReport::Started { job: job1 }));
         assert_eq!(clock1.advance_millis(999), MonotonicInstant::from_millis(999));
-        port1.send_cancel(job1);
+        with_cancel_event(|ev| port1.send_cancel(job1, CancelSignal::Requested(ev)));
         assert_eq!(clock1.advance_millis(2), MonotonicInstant::from_millis(1_001));
         assert_eq!(
             port1.poll_report(),
@@ -5324,9 +5372,11 @@ mod concurrent_cli_worker_port {
         assert_eq!(port2.dispatch(make_job(job2, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(port2.poll_report(), Some(WorkerReport::Started { job: job2 }));
         assert_eq!(clock2.advance_millis(999), MonotonicInstant::from_millis(999));
-        port2.send_cancel(job2);
-        assert_eq!(clock2.advance_millis(2), MonotonicInstant::from_millis(1_001));
-        port2.send_cancel(job2);
+        with_cancel_event(|ev| {
+            port2.send_cancel(job2, CancelSignal::Requested(ev));
+            assert_eq!(clock2.advance_millis(2), MonotonicInstant::from_millis(1_001));
+            port2.send_cancel(job2, CancelSignal::Requested(ev));
+        });
         assert_eq!(
             port2.poll_report(),
             Some(WorkerReport::Failed { job: job2, reason: FailureKind::TimedOut })
@@ -5478,7 +5528,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
         assert_eq!(clock.advance_millis(500), MonotonicInstant::from_millis(500));
-        port.send_cancel(job);
+        with_cancel_event(|ev| port.send_cancel(job, CancelSignal::Requested(ev)));
         assert_eq!(clock.advance_millis(600), MonotonicInstant::from_millis(1_100));
         assert_eq!(
             port.poll_report(),
@@ -5952,13 +6002,18 @@ mod concurrent_cli_worker_port {
             port.dispatch(make_job(j_syn_c, syn_cap, vec!["dup"])),
             Err(WorkerError::DispatchRejected(_))
         ));
-        port.send_cancel(j_syn_c);
-        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_syn_c }));
-        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j_syn_c }));
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: j_syn_c, reason: FailureKind::Cancelled })
-        );
+        with_cancel_event(|cancel_event| {
+            port.send_cancel(j_syn_c, CancelSignal::Requested(cancel_event));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_syn_c }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: j_syn_c, cancel_event })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_syn_c, reason: FailureKind::Cancelled })
+            );
+        });
 
         let j_syn = jid(2);
         assert_eq!(port.dispatch(make_job(j_syn, syn_cap, vec!["s"])), Ok(()));
@@ -6035,8 +6090,8 @@ mod concurrent_cli_worker_port {
             Arc::new(Mutex::new(VecDeque::from([ProcessStopStatus::StillRunning, confirmed_stop])));
         port.spawner_mut().steps.push_back(SpawnStep::UnconfirmedInit(init_statuses));
         assert_eq!(port.dispatch(make_job(j_init, cli_cap, vec!["i"])), Ok(()));
-        port.send_cancel(j_init);
-        port.send_cancel(jid(9999));
+        port.send_cancel(j_init, CancelSignal::FenceRetired);
+        port.send_cancel(jid(9999), CancelSignal::FenceRetired);
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_init }));
         assert_eq!(port.poll_report(), None);
         assert_eq!(
@@ -6115,7 +6170,7 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exp_err }));
         let _ = clock.advance_millis(2_000);
         assert_eq!(port.poll_report(), None);
-        port.send_cancel(j_exp_err);
+        with_cancel_event(|ev| port.send_cancel(j_exp_err, CancelSignal::Requested(ev)));
         assert_eq!(
             port.poll_report(),
             Some(WorkerReport::Failed { job: j_exp_err, reason: FailureKind::TimedOut })
@@ -6196,42 +6251,50 @@ mod concurrent_cli_worker_port {
         let cli_cap = CapabilityId::const_new::<1>();
         let jid = test_job_id;
 
-        push_matrix_handle(&mut port, MatrixHandleState::new(Arc::clone(&clock)));
-        let j_cancel_ok = jid(14);
-        assert_eq!(port.dispatch(make_job(j_cancel_ok, cli_cap, vec!["co"])), Ok(()));
-        port.send_cancel(j_cancel_ok);
-        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_cancel_ok }));
-        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j_cancel_ok }));
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: j_cancel_ok, reason: FailureKind::Cancelled })
-        );
+        with_cancel_event(|cancel_event| {
+            push_matrix_handle(&mut port, MatrixHandleState::new(Arc::clone(&clock)));
+            let j_cancel_ok = jid(14);
+            assert_eq!(port.dispatch(make_job(j_cancel_ok, cli_cap, vec!["co"])), Ok(()));
+            port.send_cancel(j_cancel_ok, CancelSignal::Requested(cancel_event));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_cancel_ok }));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: j_cancel_ok, cancel_event })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_cancel_ok, reason: FailureKind::Cancelled })
+            );
 
-        push_matrix_handle(&mut port, MatrixHandleState::new(Arc::clone(&clock)));
-        let j_cancel_expired = jid(15);
-        assert_eq!(port.dispatch(make_job(j_cancel_expired, cli_cap, vec!["ce"])), Ok(()));
-        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_cancel_expired }));
-        let _ = clock.advance_millis(2_000);
-        port.send_cancel(j_cancel_expired);
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: j_cancel_expired, reason: FailureKind::TimedOut })
-        );
+            push_matrix_handle(&mut port, MatrixHandleState::new(Arc::clone(&clock)));
+            let j_cancel_expired = jid(15);
+            assert_eq!(port.dispatch(make_job(j_cancel_expired, cli_cap, vec!["ce"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_cancel_expired }));
+            let _ = clock.advance_millis(2_000);
+            port.send_cancel(j_cancel_expired, CancelSignal::Requested(cancel_event));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_cancel_expired, reason: FailureKind::TimedOut })
+            );
 
-        let mut st_retry = MatrixHandleState::new(Arc::clone(&clock));
-        st_retry.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
-        st_retry.kills.push_back(Ok(()));
-        push_matrix_handle(&mut port, st_retry);
-        let j_retry = jid(16);
-        assert_eq!(port.dispatch(make_job(j_retry, cli_cap, vec!["cr"])), Ok(()));
-        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_retry }));
-        port.send_cancel(j_retry);
-        port.send_cancel(j_retry);
-        assert_eq!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j_retry }));
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: j_retry, reason: FailureKind::Cancelled })
-        );
+            let mut st_retry = MatrixHandleState::new(Arc::clone(&clock));
+            st_retry.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+            st_retry.kills.push_back(Ok(()));
+            push_matrix_handle(&mut port, st_retry);
+            let j_retry = jid(16);
+            assert_eq!(port.dispatch(make_job(j_retry, cli_cap, vec!["cr"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_retry }));
+            port.send_cancel(j_retry, CancelSignal::Requested(cancel_event));
+            port.send_cancel(j_retry, CancelSignal::Requested(cancel_event));
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: j_retry, cancel_event })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_retry, reason: FailureKind::Cancelled })
+            );
+        });
     }
 
     #[test]
@@ -6258,65 +6321,70 @@ mod concurrent_cli_worker_port {
             ),
         };
 
-        let mut st_exhaust_cancel = MatrixHandleState::new(Arc::clone(&clock));
-        for _ in 0..20 {
-            st_exhaust_cancel.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
-        }
-        st_exhaust_cancel.stops.push_back(ProcessStopStatus::StillRunning);
-        st_exhaust_cancel.stops.push_back(confirmed_stop);
-        push_matrix_handle(&mut port, st_exhaust_cancel);
-        let j_exhaust_cancel = jid(17);
-        assert_eq!(port.dispatch(make_job(j_exhaust_cancel, cli_cap, vec!["cx"])), Ok(()));
-        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exhaust_cancel }));
-        port.send_cancel(j_exhaust_cancel);
-        for _ in 0..16 {
-            port.send_cancel(j_exhaust_cancel);
-        }
-        port.send_cancel(j_exhaust_cancel);
-        assert_eq!(port.poll_report(), None);
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::CancelAcknowledged { job: j_exhaust_cancel })
-        );
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: j_exhaust_cancel, reason: FailureKind::Cancelled })
-        );
-
-        let mut st_exhaust_poll = MatrixHandleState::new(Arc::clone(&clock));
-        for _ in 0..20 {
-            st_exhaust_poll.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
-        }
-        for _ in 0..16 {
-            st_exhaust_poll.stops.push_back(ProcessStopStatus::StillRunning);
-        }
-        st_exhaust_poll.stops.push_back(confirmed_with_out.clone());
-        push_matrix_handle(&mut port, st_exhaust_poll);
-        let j_exhaust_poll = jid(18);
-        assert_eq!(port.dispatch(make_job(j_exhaust_poll, cli_cap, vec!["px"])), Ok(()));
-        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exhaust_poll }));
-        port.send_cancel(j_exhaust_poll);
-        for _ in 0..16 {
+        with_cancel_event(|cancel_event| {
+            let mut st_exhaust_cancel = MatrixHandleState::new(Arc::clone(&clock));
+            for _ in 0..20 {
+                st_exhaust_cancel.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+            }
+            st_exhaust_cancel.stops.push_back(ProcessStopStatus::StillRunning);
+            st_exhaust_cancel.stops.push_back(confirmed_stop);
+            push_matrix_handle(&mut port, st_exhaust_cancel);
+            let j_exhaust_cancel = jid(17);
+            assert_eq!(port.dispatch(make_job(j_exhaust_cancel, cli_cap, vec!["cx"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exhaust_cancel }));
+            port.send_cancel(j_exhaust_cancel, CancelSignal::Requested(cancel_event));
+            for _ in 0..16 {
+                port.send_cancel(j_exhaust_cancel, CancelSignal::Requested(cancel_event));
+            }
+            port.send_cancel(j_exhaust_cancel, CancelSignal::Requested(cancel_event));
             assert_eq!(port.poll_report(), None);
-        }
-        assert!(
-            matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_exhaust_poll)
-        );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job: j_exhaust_cancel, cancel_event })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: j_exhaust_cancel,
+                    reason: FailureKind::Cancelled
+                })
+            );
 
-        let mut st_late_out = MatrixHandleState::new(Arc::clone(&clock));
-        st_late_out.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
-        st_late_out.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
-        st_late_out.stops.push_back(confirmed_with_out);
-        push_matrix_handle(&mut port, st_late_out);
-        let j_late_out = jid(19);
-        assert_eq!(port.dispatch(make_job(j_late_out, cli_cap, vec!["cl"])), Ok(()));
-        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_late_out }));
-        port.send_cancel(j_late_out);
-        let _ = clock.advance_millis(2_000);
-        assert_eq!(
-            port.poll_report(),
-            Some(WorkerReport::Failed { job: j_late_out, reason: FailureKind::TimedOut })
-        );
+            let mut st_exhaust_poll = MatrixHandleState::new(Arc::clone(&clock));
+            for _ in 0..20 {
+                st_exhaust_poll.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+            }
+            for _ in 0..16 {
+                st_exhaust_poll.stops.push_back(ProcessStopStatus::StillRunning);
+            }
+            st_exhaust_poll.stops.push_back(confirmed_with_out.clone());
+            push_matrix_handle(&mut port, st_exhaust_poll);
+            let j_exhaust_poll = jid(18);
+            assert_eq!(port.dispatch(make_job(j_exhaust_poll, cli_cap, vec!["px"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_exhaust_poll }));
+            port.send_cancel(j_exhaust_poll, CancelSignal::Requested(cancel_event));
+            for _ in 0..16 {
+                assert_eq!(port.poll_report(), None);
+            }
+            assert!(
+                matches!(port.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j_exhaust_poll)
+            );
+
+            let mut st_late_out = MatrixHandleState::new(Arc::clone(&clock));
+            st_late_out.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+            st_late_out.kills.push_back(Err(ProcessError::IoFailed("busy".to_owned())));
+            st_late_out.stops.push_back(confirmed_with_out);
+            push_matrix_handle(&mut port, st_late_out);
+            let j_late_out = jid(19);
+            assert_eq!(port.dispatch(make_job(j_late_out, cli_cap, vec!["cl"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_late_out }));
+            port.send_cancel(j_late_out, CancelSignal::Requested(cancel_event));
+            let _ = clock.advance_millis(2_000);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j_late_out, reason: FailureKind::TimedOut })
+            );
+        });
     }
 
     struct FlakyLivenessKillHandle {
@@ -6452,7 +6520,7 @@ mod concurrent_cli_worker_port {
         let _ = conc.clock().advance_millis(2_000);
         assert_eq!(conc.poll_report(), None);
         assert!(!conc.record_job_heartbeat(j2));
-        conc.send_cancel(j2);
+        conc.send_cancel(j2, CancelSignal::FenceRetired);
         assert_eq!(conc.poll_report(), None);
         assert_eq!(
             conc.poll_report(),

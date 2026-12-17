@@ -3463,17 +3463,18 @@ pub(super) mod execution_state {
                         phase: JobPhase::Submitted,
                     }))
                 );
+                let probe_ev = EventId::try_new(1, 900).ok()?;
                 assert_eq!(
                     state.apply(Proposal::new(
                         ev()?,
-                        Command::AcknowledgeCancel { job: missing_job, cancel_event: None },
+                        Command::AcknowledgeCancel { job: missing_job, cancel_event: probe_ev },
                     )),
                     Err(Refusal::DomainRejected(KernelError::UnknownJob(missing_job)))
                 );
                 assert_eq!(
                     state.apply(Proposal::new(
                         ev()?,
-                        Command::AcknowledgeCancel { job: j1, cancel_event: None },
+                        Command::AcknowledgeCancel { job: j1, cancel_event: probe_ev },
                     )),
                     Err(Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
                         job: j1,
@@ -3484,7 +3485,7 @@ pub(super) mod execution_state {
                 assert_eq!(
                     state.apply(Proposal::new(
                         ev()?,
-                        Command::AcknowledgeCancel { job: j1, cancel_event: None },
+                        Command::AcknowledgeCancel { job: j1, cancel_event: probe_ev },
                     )),
                     Err(Refusal::DomainRejected(KernelError::CancelNotRequested(j1)))
                 );
@@ -3494,20 +3495,11 @@ pub(super) mod execution_state {
                         .apply(Proposal::new(cancel_ev, Command::RequestCancel { job: j1 }))
                         .ok()?,
                 );
-                let mut state_no_tok = state.clone();
-                assert!(
-                    state_no_tok
-                        .apply(Proposal::new(
-                            ev()?,
-                            Command::AcknowledgeCancel { job: j1, cancel_event: None },
-                        ))
-                        .is_ok()
-                );
                 let wrong_ev = EventId::try_new(1, 999).ok()?;
                 assert_eq!(
                     state.apply(Proposal::new(
                         ev()?,
-                        Command::AcknowledgeCancel { job: j1, cancel_event: Some(wrong_ev) },
+                        Command::AcknowledgeCancel { job: j1, cancel_event: wrong_ev },
                     )),
                     Err(Refusal::DomainRejected(KernelError::CancelRequestMismatch {
                         job: j1,
@@ -3519,9 +3511,25 @@ pub(super) mod execution_state {
                     state
                         .apply(Proposal::new(
                             ev()?,
-                            Command::AcknowledgeCancel { job: j1, cancel_event: Some(cancel_ev) },
+                            Command::AcknowledgeCancel { job: j1, cancel_event: cancel_ev },
                         ))
                         .is_ok()
+                );
+                // Replaying a forged CancelAcknowledged fact with empty causes fails closed.
+                let mut forged_log = symbiote_event_log::EventLog::new();
+                for accepted in state.event_log().accepted() {
+                    let payload = match accepted.payload() {
+                        crate::Fact::CancelAcknowledged { job, .. } => {
+                            crate::Fact::CancelAcknowledged { job: *job, causes: Vec::new() }
+                        }
+                        other => other.clone(),
+                    };
+                    drop(forged_log.restore_accepted(accepted.id(), payload).ok()?);
+                }
+                let ack_id = state.event_log().accepted().last()?.id();
+                assert_eq!(
+                    ExecutionState::replay(forged_log.accepted()),
+                    Err(KernelError::ReplayLogMismatch(ack_id))
                 );
                 Some(())
             })();
@@ -5304,7 +5312,7 @@ pub(super) mod execution_view {
                 assert_eq!(
                     state.apply(Proposal::new(
                         EventId::try_new(1, 6).ok()?,
-                        Command::AcknowledgeCancel { job, cancel_event: Some(wrong_ev) },
+                        Command::AcknowledgeCancel { job, cancel_event: wrong_ev },
                     )),
                     Err(Refusal::DomainRejected(KernelError::CancelRequestMismatch {
                         job,
@@ -5322,7 +5330,7 @@ pub(super) mod execution_view {
                     state
                         .apply(Proposal::new(
                             EventId::try_new(1, 7).ok()?,
-                            Command::AcknowledgeCancel { job, cancel_event: Some(cancel_ev) },
+                            Command::AcknowledgeCancel { job, cancel_event: cancel_ev },
                         ))
                         .ok()?,
                 );

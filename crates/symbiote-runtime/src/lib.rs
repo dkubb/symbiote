@@ -25,6 +25,8 @@ mod temp_id;
 mod worker;
 
 pub use symbiote_atlas::PatternCatalog;
+pub use symbiote_context::Context;
+pub use symbiote_event_log::EventId;
 pub use symbiote_kernel::EpochMillis;
 pub use symbiote_scheduler::BlockedCounts;
 
@@ -74,7 +76,9 @@ pub use crate::soft_limit::{
 };
 pub use crate::temp_id::{ManualTempIdPort, OsTempIdPort, TempIdPort};
 pub use crate::worker::{
-    DispatchedJob, ExpansionProposal, JobDeadlineTarget, MAX_OUT_OF_ORDER_REPORTS_PER_JOB,
-    OrderedWorkerPort, PerJobReportOrderer, ReportOrderError, ResolvedExpansion,
-    SequencedWorkerReport, WorkerError, WorkerPort, WorkerReport, WorkerSessionContextSlot,
+    CancelSignal, DispatchedJob, ExpansionProposal, JobDeadlineTarget,
+    MAX_OUT_OF_ORDER_REPORTS_PER_JOB, OrderedWorkerPort, PerJobReportOrderer, ReportOrderError,
+    ResolvedExpansion, SequencedWorkerReport, WorkerError, WorkerPort, WorkerReport,
+    WorkerSessionContextSlot, retention_state_from_unacknowledged, verify_worker_session_binding,
+    verify_worker_session_context_match,
 };

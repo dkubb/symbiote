@@ -127,6 +127,32 @@ pub struct DispatchedJob<Item> {
     pub deadline_epoch_ms: Option<EpochMillis>,
 }
 
+/// Typed cancellation signal delivered to [`WorkerPort::send_cancel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub enum CancelSignal {
+    /// Cooperative cancellation correlated with the accepted
+    /// `Fact::CancelRequested` `EventId`.
+    Requested(EventId),
+    /// Retirement fence for a `Job` that is already terminal without an active
+    /// `Fact::CancelRequested` signal.
+    FenceRetired,
+}
+
+impl CancelSignal {
+    /// Return the correlated `Fact::CancelRequested` `EventId`, or `None` for
+    /// [`Self::FenceRetired`].
+    #[inline]
+    #[must_use]
+    pub const fn cancel_event(self) -> Option<EventId> {
+        match self {
+            Self::Requested(cancel_event) => Some(cancel_event),
+            Self::FenceRetired => None,
+        }
+    }
+}
+
 /// Non-blocking lifecycle report polled from [`WorkerPort::poll_report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -154,18 +180,13 @@ pub enum WorkerReport<Item> {
         /// Typed retry-authorization attestation.
         evidence: RetrySafetyEvidence,
     },
-    /// Worker observed an active cooperative cancellation signal (`AcknowledgeCancel`).
+    /// Worker observed an active cooperative cancellation signal correlated with the
+    /// persisted `Fact::CancelRequested` `EventId` (`AcknowledgeCancel`).
     CancelAcknowledged {
         /// Target `JobId`.
         job: JobId,
-    },
-    /// Worker observed an active cooperative cancellation signal correlated with the
-    /// persisted `Fact::CancelRequested` `EventId` (`AcknowledgeCancel`).
-    CancelAcknowledgedWithToken {
-        /// Target `JobId`.
-        job: JobId,
-        /// `EventId` of the `Fact::CancelRequested` signal received via
-        /// [`WorkerPort::send_cancel_with_token`].
+        /// `EventId` of the `Fact::CancelRequested` signal delivered via
+        /// [`WorkerPort::send_cancel`].
         cancel_event: EventId,
     },
     /// Worker finished the `Job` successfully with outcome tag, context delta, and optional expansion.
@@ -205,8 +226,7 @@ impl<Item> WorkerReport<Item> {
             | Self::InDoubt { job }
             | Self::Reconciled { job }
             | Self::RetryEvidence { job, .. }
-            | Self::CancelAcknowledged { job }
-            | Self::CancelAcknowledgedWithToken { job, .. }
+            | Self::CancelAcknowledged { job, .. }
             | Self::Succeeded { job, .. }
             | Self::Failed { job, .. }
             | Self::LateNotification { job, .. } => *job,
@@ -216,8 +236,10 @@ impl<Item> WorkerReport<Item> {
 
 /// Non-blocking injectable execution boundary for atomic `Job`s.
 ///
-/// Supports Deterministic Simulation Testing worlds, CLI adapters, and model
-/// runners without coupling `symbiote-runtime` to any async runtime or network stack.
+/// Every method is explicitly required with zero fail-open defaults so forwarding
+/// wrappers (`OrderedWorkerPort`, adapters, and simulation decorators) cannot
+/// silently drop ownership, deadline, clock, cancellation, sequencing, or session
+/// binding semantics.
 pub trait WorkerPort<Item> {
     /// Dispatch a submitted `Job` to the worker implementation.
     ///
@@ -226,26 +248,11 @@ pub trait WorkerPort<Item> {
     /// Returns [`WorkerError`] if the worker refuses the dispatch.
     fn dispatch(&mut self, job: DispatchedJob<Item>) -> Result<(), WorkerError>;
 
-    /// Deliver a cooperative cancellation signal to a previously submitted `Job`.
-    fn send_cancel(&mut self, job: JobId);
-
-    /// Deliver a cooperative cancellation signal tagged with the persisted
-    /// `Fact::CancelRequested` `EventId` so correlated workers can echo the exact
-    /// token in [`WorkerReport::CancelAcknowledgedWithToken`].
+    /// Deliver a typed [`CancelSignal`] to a previously submitted `Job`.
     ///
-    /// Defaults to forwarding to [`Self::send_cancel`].
-    fn send_cancel_with_token(&mut self, job: JobId, _cancel_event: EventId) {
-        self.send_cancel(job);
-    }
-
-    /// Return `true` when this worker enforces correlated cancellation tokens and
-    /// uncorrelated [`WorkerReport::CancelAcknowledged`] reports must be refused.
-    ///
-    /// Defaults to `false` for legacy workers that emit [`WorkerReport::CancelAcknowledged`].
-    #[must_use]
-    fn requires_cancel_token(&self) -> bool {
-        false
-    }
+    /// Workers acknowledging [`CancelSignal::Requested`] must echo the exact
+    /// `EventId` in [`WorkerReport::CancelAcknowledged`].
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal);
 
     /// Poll the next buffered [`WorkerReport`], if any is ready.
     #[must_use]
@@ -253,19 +260,20 @@ pub trait WorkerPort<Item> {
 
     /// Poll the next buffered [`WorkerReport`] without discarding it until
     /// [`Self::acknowledge_report`] confirms durable persistence or permanent refusal.
-    ///
-    /// Defaults to [`Self::poll_report`] for lightweight mocks that do not retain
-    /// unacknowledged reports across coordinator restarts.
     #[must_use]
-    fn poll_durable_report(&mut self) -> Option<WorkerReport<Item>> {
-        self.poll_report()
-    }
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<Item>>;
+
+    /// Poll the next monotonic per-job [`SequencedWorkerReport`] when this worker
+    /// emits sequenced reports for an enclosing [`OrderedWorkerPort`], or return
+    /// `None` when this worker is unsequenced or has no ready report.
+    #[must_use]
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<Item>>;
 
     /// Acknowledge that the currently delivered [`WorkerReport`] for `job` was
     /// durably persisted or permanently refused, allowing the worker to retire it.
     ///
     /// Unknown or already-acknowledged `JobId`s must be treated as a safe no-op.
-    fn acknowledge_report(&mut self, _job: JobId) {}
+    fn acknowledge_report(&mut self, job: JobId);
 
     /// Return any already-delivered unacknowledged [`WorkerReport`] retained by
     /// this worker without executing queued work or mutating internal state.
@@ -274,38 +282,24 @@ pub trait WorkerPort<Item> {
     /// `Coordinator::recover` and direct coordinator commands preserve report
     /// ordering ahead of lifecycle mutations.
     #[must_use]
-    fn unacknowledged_report(&self) -> Option<WorkerReport<Item>> {
-        None
-    }
+    fn unacknowledged_report(&self) -> Option<WorkerReport<Item>>;
 
     /// Return the [`JobReportSeq`] of the currently unacknowledged report when
     /// this worker tracks monotonic per-job report sequences.
-    ///
-    /// Defaults to `None` for unsequenced workers; [`OrderedWorkerPort`] overrides
-    /// this so `Coordinator` persists the exact consumed sequence cursor atomically
-    /// across accepted facts, permanent refusals, and dropped capped reports.
     #[must_use]
-    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
-        None
-    }
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq>;
 
     /// Report whether this worker currently holds in-flight execution state or an
     /// unacknowledged report for `job`.
-    ///
-    /// Defaults to [`WorkerJobOwnership::Unknown`] for stateless or non-retaining workers.
     #[must_use]
-    fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
-        WorkerJobOwnership::Unknown
-    }
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership;
 
     /// Return the durable wall-clock deadline that will apply to a newly
     /// submitted `Job` described by `target`, or `None` when this worker
     /// enforces no bounded deadline for that job (such as a synthetic
     /// in-process routing step).
     #[must_use]
-    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
-        None
-    }
+    fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis>;
 
     /// Return the explicit [`ProducerProvenance`] classifying whether `job` executes
     /// through an external producer (supplying standing instruction bytes and rendered
@@ -318,87 +312,48 @@ pub trait WorkerPort<Item> {
     /// recorded durable `Job` deadlines, or `None` when this worker has no
     /// wall-clock source.
     #[must_use]
-    fn current_epoch_millis(&self) -> Option<EpochMillis> {
-        None
-    }
+    fn current_epoch_millis(&self) -> Option<EpochMillis>;
 
     /// Return the durable [`SessionBinding`] currently bound to this worker port, if any.
     ///
     /// Retaining or stateful workers must track their binding with
-    /// [`crate::WorkerSessionSlot`] so `Coordinator` rejects cross-`Session` reuse
-    /// before polling, cancelling, or acknowledging retained work.
+    /// [`crate::WorkerSessionSlot`] or [`WorkerSessionContextSlot`] so `Coordinator`
+    /// rejects cross-`Session` reuse before polling, cancelling, or acknowledging
+    /// retained work.
     #[must_use]
-    fn session_binding(&self) -> Option<SessionBinding> {
-        None
-    }
+    fn session_binding(&self) -> Option<SessionBinding>;
 
     /// Classify whether this worker currently holds any dispatched, queued,
     /// in-flight, or unacknowledged work.
-    ///
-    /// Retaining workers override this alongside [`Self::bind_session`] so
-    /// `Coordinator` rejects a dirty unbound worker before mutating
-    /// `EventLogStore` or binding a fresh `Session`.
     #[must_use]
-    fn retention_state(&self) -> WorkerRetentionState {
-        retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
-    }
+    fn retention_state(&self) -> WorkerRetentionState;
 
     /// Verify without mutating state whether this worker is compatible with `expected`.
-    ///
-    /// Defaults to checking [`Self::session_binding`] and [`Self::retention_state`];
-    /// composite decorators such as [`OrderedWorkerPort`] override this to verify
-    /// both their own retained session identity and their wrapped inner worker.
     ///
     /// # Errors
     ///
     /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained
     /// work, or [`WorkerSessionError::AlreadyBound`] when bound to a different
     /// [`SessionBinding`].
-    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
-        match self.session_binding() {
-            Some(actual) if actual == expected => Ok(()),
-            Some(actual) => Err(WorkerSessionError::AlreadyBound(actual)),
-            None if self.retention_state().has_retained_work() => {
-                Err(WorkerSessionError::DirtyUnbound)
-            }
-            None => Ok(()),
-        }
-    }
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError>;
 
     /// Bind this worker port to `binding` on first clean attachment, or verify
     /// that it already matches `binding`.
-    ///
-    /// Retaining or stateful workers must delegate to
-    /// [`crate::WorkerSessionSlot::bind_or_verify_with_state`] so the first clean
-    /// `Session` binds once, dirty unbound workers fail closed with
-    /// [`WorkerSessionError::DirtyUnbound`], and any mismatched `Session` fails
-    /// closed with [`WorkerSessionError::AlreadyBound`].
     ///
     /// # Errors
     ///
     /// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained
     /// work, or [`WorkerSessionError::AlreadyBound`] when already bound to a
     /// different [`SessionBinding`].
-    fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
-        Ok(())
-    }
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError>;
 
     /// Return the exact initial [`Context`] of the `Session` currently bound to
     /// this worker port, if recorded.
-    ///
-    /// Retaining workers that track exact initial-context identity via
-    /// [`WorkerSessionContextSlot`] override this so hash-colliding initial
-    /// contexts cannot transfer reports between distinct `Session`s (`@RT-22`).
     #[must_use]
-    fn session_initial_context(&self) -> Option<&Context<Item>> {
-        None
-    }
+    fn session_initial_context(&self) -> Option<&Context<Item>>;
 
     /// Verify without mutating state whether this worker is compatible with
     /// `expected` and the exact `initial_context` of that `Session`.
-    ///
-    /// Defaults to calling [`Self::verify_session_binding`] and checking exact
-    /// equality against [`Self::session_initial_context`] when present.
     ///
     /// # Errors
     ///
@@ -411,24 +366,10 @@ pub trait WorkerPort<Item> {
         initial_context: &Context<Item>,
     ) -> Result<(), WorkerSessionError>
     where
-        Item: PartialEq,
-    {
-        self.verify_session_binding(expected)?;
-        if let Some(bound_ctx) = self.session_initial_context()
-            && bound_ctx != initial_context
-        {
-            return Err(WorkerSessionError::AlreadyBound(
-                self.session_binding().unwrap_or(expected),
-            ));
-        }
-        Ok(())
-    }
+        Item: PartialEq;
 
     /// Bind this worker port to `(binding, initial_context)` on first clean
     /// attachment, or verify that both already match identically.
-    ///
-    /// Defaults to verifying [`Self::verify_session_binding_with_context`] and
-    /// delegating to [`Self::bind_session`].
     ///
     /// # Errors
     ///
@@ -441,26 +382,15 @@ pub trait WorkerPort<Item> {
         initial_context: &Context<Item>,
     ) -> Result<(), WorkerSessionError>
     where
-        Item: PartialEq,
-    {
-        self.verify_session_binding_with_context(binding, initial_context)?;
-        self.bind_session(binding)
-    }
+        Item: PartialEq;
 
     /// Restore the durable per-job [`JobReportCursor`] during recovery
     /// for a previously dispatched `Job`.
-    ///
-    /// Defaults to a no-op for unsequenced workers; [`OrderedWorkerPort`] overrides
-    /// this so fresh wrappers reconstructed on recovery track dispatched jobs,
-    /// advance past already-persisted worker reports, and preserve post-`MAX`
-    /// sequence exhaustion.
-    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+    fn restore_job_report_cursor(&mut self, job: JobId, cursor: JobReportCursor);
 
     /// Receive bounded operator [`SteeringGuidance`] queued on `Coordinator`
     /// immediately before [`Self::dispatch`] is called for `job`.
-    ///
-    /// Defaults to a no-op for workers that do not consume steering guidance.
-    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
+    fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]);
 }
 
 /// Maximum out-of-order future [`SequencedWorkerReport`]s buffered per `Job` while
@@ -516,12 +446,53 @@ pub enum ReportOrderError {
     },
 }
 
-const fn retention_state_from_unacknowledged(has_unacknowledged: bool) -> WorkerRetentionState {
+/// Classify [`WorkerRetentionState`] from whether a worker retains an unacknowledged report.
+#[inline]
+#[must_use]
+pub const fn retention_state_from_unacknowledged(has_unacknowledged: bool) -> WorkerRetentionState {
     if has_unacknowledged {
         WorkerRetentionState::RetainingWork
     } else {
         WorkerRetentionState::Clean
     }
+}
+
+/// Verify session binding compatibility from explicit `binding` and `retention` state.
+///
+/// # Errors
+///
+/// Returns [`WorkerSessionError::DirtyUnbound`] when unbound with retained work,
+/// or [`WorkerSessionError::AlreadyBound`] when bound to a different [`SessionBinding`].
+pub fn verify_worker_session_binding(
+    binding: Option<SessionBinding>,
+    retention: WorkerRetentionState,
+    expected: SessionBinding,
+) -> Result<(), WorkerSessionError> {
+    match binding {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(WorkerSessionError::AlreadyBound(actual)),
+        None if retention.has_retained_work() => Err(WorkerSessionError::DirtyUnbound),
+        None => Ok(()),
+    }
+}
+
+/// Combine a [`verify_worker_session_binding`] result with an explicit initial-context match check.
+///
+/// # Errors
+///
+/// Propagates `binding_result`, or returns [`WorkerSessionError::AlreadyBound`]
+/// when `context_matches` is `false`.
+pub fn verify_worker_session_context_match(
+    binding_result: Result<(), WorkerSessionError>,
+    current_binding: Option<SessionBinding>,
+    context_matches: bool,
+    expected: SessionBinding,
+) -> Result<(), WorkerSessionError> {
+    binding_result?;
+    if !context_matches {
+        return Err(WorkerSessionError::AlreadyBound(current_binding.unwrap_or(expected)));
+    }
+    Ok(())
 }
 
 impl fmt::Display for ReportOrderError {
@@ -776,6 +747,16 @@ impl<Item> PerJobReportOrderer<Item> {
         let out = next.report.clone();
         self.unacknowledged = Some(next);
         Some(out)
+    }
+
+    /// Poll and immediately acknowledge the next contiguous [`SequencedWorkerReport`].
+    #[must_use]
+    pub fn poll_sequenced(&mut self) -> Option<SequencedWorkerReport<Item>> {
+        let entry = self.unacknowledged.take().or_else(|| self.ready.pop_front())?;
+        let job = entry.report.job_id();
+        let _ =
+            self.per_job.entry(job).and_modify(|state| state.last_acknowledged = Some(entry.seq));
+        Some(entry)
     }
 
     /// Acknowledge and retire the currently delivered report when it belongs to `job`.
@@ -1046,16 +1027,8 @@ where
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
-        self.inner.send_cancel(job);
-    }
-
-    fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
-        self.inner.send_cancel_with_token(job, cancel_event);
-    }
-
-    fn requires_cancel_token(&self) -> bool {
-        self.inner.requires_cancel_token()
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        self.inner.send_cancel(job, signal);
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<Item>> {
@@ -1067,6 +1040,10 @@ where
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<Item>> {
         self.orderer.poll_durable()
+    }
+
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<Item>> {
+        self.orderer.poll_sequenced()
     }
 
     fn acknowledge_report(&mut self, job: JobId) {

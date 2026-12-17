@@ -27,7 +27,7 @@ mod run_ordered_reports_and_cancel_token_track {
 
         // Exercise fallback WorkerPort methods on CancelTokenInnerWorker for full coverage.
         let mut inner = CancelTokenInnerWorker::new();
-        inner.send_cancel(JobId::const_new::<1>());
+        inner.send_cancel(JobId::const_new::<1>(), symbiote_runtime::CancelSignal::FenceRetired);
         assert_eq!(inner.poll_report(), None);
         assert_eq!(inner.session_binding(), None);
         assert_eq!(inner.session_initial_context(), None);

@@ -27,6 +27,161 @@ struct PropDurableWorker {
     owned: bool,
 }
 
+macro_rules! impl_prop_stateless_worker_tail {
+    ($item:ty) => {
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<$item>> {
+            self.poll_report()
+        }
+        fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<$item>> {
+            None
+        }
+        fn acknowledge_report(&mut self, _job: symbiote_kernel::JobId) {}
+        fn unacknowledged_report(&self) -> Option<WorkerReport<$item>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+            None
+        }
+        fn job_ownership(&self, _job: symbiote_kernel::JobId) -> crate::WorkerJobOwnership {
+            crate::WorkerJobOwnership::Unknown
+        }
+        fn next_job_deadline(
+            &self,
+            _target: crate::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn session_binding(&self) -> Option<crate::SessionBinding> {
+            None
+        }
+        fn retention_state(&self) -> crate::WorkerRetentionState {
+            crate::retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
+        }
+        fn verify_session_binding(
+            &self,
+            expected: crate::SessionBinding,
+        ) -> Result<(), crate::WorkerSessionError> {
+            crate::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+        fn bind_session(
+            &mut self,
+            _binding: crate::SessionBinding,
+        ) -> Result<(), crate::WorkerSessionError> {
+            Ok(())
+        }
+        fn session_initial_context(&self) -> Option<&symbiote_context::Context<$item>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            expected: crate::SessionBinding,
+            initial_context: &symbiote_context::Context<$item>,
+        ) -> Result<(), crate::WorkerSessionError> {
+            crate::verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+        fn bind_session_with_context(
+            &mut self,
+            binding: crate::SessionBinding,
+            initial_context: &symbiote_context::Context<$item>,
+        ) -> Result<(), crate::WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _cursor: crate::JobReportCursor,
+        ) {
+        }
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
+        }
+    };
+}
+
+macro_rules! impl_prop_retaining_worker_tail {
+    ($item:ty) => {
+        fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<$item>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+            None
+        }
+        fn next_job_deadline(
+            &self,
+            _target: crate::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn retention_state(&self) -> crate::WorkerRetentionState {
+            crate::retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
+        }
+        fn verify_session_binding(
+            &self,
+            expected: crate::SessionBinding,
+        ) -> Result<(), crate::WorkerSessionError> {
+            crate::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+        fn session_initial_context(&self) -> Option<&symbiote_context::Context<$item>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            expected: crate::SessionBinding,
+            initial_context: &symbiote_context::Context<$item>,
+        ) -> Result<(), crate::WorkerSessionError> {
+            crate::verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+        fn bind_session_with_context(
+            &mut self,
+            binding: crate::SessionBinding,
+            initial_context: &symbiote_context::Context<$item>,
+        ) -> Result<(), crate::WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _cursor: crate::JobReportCursor,
+        ) {
+        }
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
+        }
+    };
+}
+
 impl WorkerPort<u16> for PropDurableWorker {
     fn dispatch(&mut self, job: DispatchedJob<u16>) -> Result<(), WorkerError> {
         self.owned = true;
@@ -40,7 +195,7 @@ impl WorkerPort<u16> for PropDurableWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, _job: JobId) {}
+    fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
     fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
         crate::ProducerProvenance::Synthetic
@@ -90,6 +245,8 @@ impl WorkerPort<u16> for PropDurableWorker {
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
     }
+
+    impl_prop_retaining_worker_tail!(u16);
 }
 
 #[derive(Default)]
@@ -174,7 +331,7 @@ impl WorkerPort<u16> for AutoWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
+    fn send_cancel(&mut self, _job: symbiote_kernel::JobId, _signal: crate::CancelSignal) {}
 
     fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
         crate::ProducerProvenance::Synthetic
@@ -183,6 +340,8 @@ impl WorkerPort<u16> for AutoWorker {
     fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
         self.reports.pop_front()
     }
+
+    impl_prop_stateless_worker_tail!(u16);
 }
 
 pub(in crate::coordinator) mod coordinator {
@@ -201,7 +360,10 @@ pub(in crate::coordinator) mod coordinator {
             let checked = sequence(cap_ids).ok().zip(Capacity::try_from_usize(cap_bound)).map(
                 |(wf, capacity)| {
                     let mut worker = AutoWorker::default();
-                    worker.send_cancel(symbiote_kernel::JobId::const_new::<1>());
+                    worker.send_cancel(
+                        symbiote_kernel::JobId::const_new::<1>(),
+                        crate::CancelSignal::FenceRetired,
+                    );
                     let mut coord = Coordinator::new(
                         InMemoryEventLogStore::new(),
                         InMemoryPatternCatalog::new(),
@@ -360,13 +522,19 @@ pub(in crate::coordinator) mod coordinator {
                 prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                prop_assert!(before.request_cancel(j1).is_ok());
+                let Ok(cancel_acc) = before.request_cancel(j1) else {
+                    prop_assert!(false, "request_cancel must succeed");
+                    return Ok(());
+                };
                 // Replace queued Succeeded with CancelAcknowledged so Job enters CancelObserved.
                 before.worker_mut().reports.clear();
                 before
                     .worker_mut()
                     .reports
-                    .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                    .push_back(WorkerReport::CancelAcknowledged {
+                        job: j1,
+                        cancel_event: cancel_acc.id(),
+                    });
                 prop_assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 prop_assert_eq!(
                     before.view().job(j1).map(symbiote_kernel::JobRecord::phase),
@@ -434,7 +602,7 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
             fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
                 crate::ProducerProvenance::Synthetic
@@ -443,6 +611,8 @@ pub(in crate::coordinator) mod coordinator {
             fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
                 self.reports.pop_front()
             }
+
+            impl_prop_stateless_worker_tail!(u16);
         }
 
         proptest! {
@@ -762,10 +932,16 @@ pub(in crate::coordinator) mod coordinator {
                     coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                     prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
 
+                    let Ok(bogus_ev) = EventId::try_new(9, 1) else {
+                        return Err(TestCaseError::fail("valid bogus EventId"));
+                    };
                     coord
                         .worker_mut()
                         .reports
-                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                        .push_back(WorkerReport::CancelAcknowledged {
+                            job: j1,
+                            cancel_event: bogus_ev,
+                        });
                     coord.store_mut().fail_next_reject = true;
                     prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
                     prop_assert_eq!(
@@ -805,7 +981,7 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, job: JobId) {
+            fn send_cancel(&mut self, job: JobId, _signal: crate::CancelSignal) {
                 self.cancelled.push(job);
             }
 
@@ -816,6 +992,8 @@ pub(in crate::coordinator) mod coordinator {
             fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
                 self.reports.pop_front()
             }
+
+            impl_prop_stateless_worker_tail!(u16);
         }
 
         proptest! {
@@ -1503,7 +1681,7 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
             fn producer_provenance(
                 &self,
@@ -1528,6 +1706,12 @@ pub(in crate::coordinator) mod coordinator {
                 Some(next)
             }
 
+            fn poll_sequenced_report(
+                &mut self,
+            ) -> Option<crate::SequencedWorkerReport<PropCollidingItem>> {
+                None
+            }
+
             fn acknowledge_report(&mut self, job: JobId) {
                 if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
                     self.unacked = None;
@@ -1538,8 +1722,42 @@ pub(in crate::coordinator) mod coordinator {
                 self.unacked.clone()
             }
 
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                None
+            }
+
+            fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+                WorkerJobOwnership::Unknown
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
             fn session_binding(&self) -> Option<SessionBinding> {
                 self.session.binding()
+            }
+
+            fn retention_state(&self) -> crate::WorkerRetentionState {
+                crate::retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
+            }
+
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                crate::verify_worker_session_binding(
+                    self.session_binding(),
+                    self.retention_state(),
+                    expected,
+                )
             }
 
             fn session_initial_context(&self) -> Option<&Context<PropCollidingItem>> {
@@ -1568,6 +1786,15 @@ pub(in crate::coordinator) mod coordinator {
 
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
                 self.session.bind_or_verify_binding_with_state(binding, self.retention_state())
+            }
+
+            fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: crate::JobReportCursor) {}
+
+            fn deliver_steering_guidance(
+                &mut self,
+                _job: JobId,
+                _guidance: &[crate::SteeringGuidance],
+            ) {
             }
         }
 
@@ -1650,21 +1877,24 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, job: JobId) {
-                self.bare_cancels.push(job);
+            fn send_cancel(&mut self, job: JobId, signal: crate::CancelSignal) {
+                match signal {
+                    crate::CancelSignal::Requested(cancel_event) => {
+                        self.tokens.push((job, cancel_event));
+                    }
+                    crate::CancelSignal::FenceRetired => self.bare_cancels.push(job),
+                }
             }
 
             fn producer_provenance(&self, _job: &DispatchedJob<u16>) -> crate::ProducerProvenance {
                 crate::ProducerProvenance::Synthetic
             }
 
-            fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
-                self.tokens.push((job, cancel_event));
-            }
-
             fn poll_report(&mut self) -> Option<WorkerReport<u16>> {
                 None
             }
+
+            impl_prop_stateless_worker_tail!(u16);
         }
 
         proptest! {
@@ -1847,7 +2077,10 @@ pub(in crate::coordinator) mod coordinator {
                     coord
                         .worker_mut()
                         .reports
-                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                        .push_back(WorkerReport::CancelAcknowledged {
+                            job: j1,
+                            cancel_event: cancel_acc.id(),
+                        });
                     coord.worker_mut().reports.push_back(WorkerReport::Failed {
                         job: j1,
                         reason: FailureKind::TimedOut,
@@ -3297,12 +3530,18 @@ pub(in crate::coordinator) mod coordinator {
                             Ok(TickKind::Progressed)
                         );
                     }
-                    prop_assert!(coord.request_cancel(j1).is_ok());
+                    let Ok(cancel_acc) = coord.request_cancel(j1) else {
+                        prop_assert!(false, "request_cancel must succeed");
+                        return Ok(());
+                    };
                     coord.worker_mut().reports.clear();
                     coord
                         .worker_mut()
                         .reports
-                        .push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                        .push_back(WorkerReport::CancelAcknowledged {
+                            job: j1,
+                            cancel_event: cancel_acc.id(),
+                        });
                     coord.store_mut().fail_next = true;
                     prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
 
@@ -3359,7 +3598,13 @@ pub(in crate::coordinator) mod coordinator {
                         prop_assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                     }
                     coord.worker_mut().reports.clear();
-                    coord.worker_mut().unacked = Some(WorkerReport::CancelAcknowledged { job: j1 });
+                    let Ok(bogus_ev) = EventId::try_new(9, 1) else {
+                        return Err(TestCaseError::fail("valid bogus EventId"));
+                    };
+                    coord.worker_mut().unacked = Some(WorkerReport::CancelAcknowledged {
+                        job: j1,
+                        cancel_event: bogus_ev,
+                    });
                     coord.store_mut().fail_next_reject = true;
                     prop_assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
 
@@ -3623,7 +3868,7 @@ mod coordinator_steering_props {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: JobId) {}
+        fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
         fn poll_report(&mut self) -> Option<WorkerReport<String>> {
             None
@@ -3632,6 +3877,8 @@ mod coordinator_steering_props {
         fn producer_provenance(&self, _job: &DispatchedJob<String>) -> ProducerProvenance {
             ProducerProvenance::Synthetic
         }
+
+        impl_prop_stateless_worker_tail!(String);
     }
 
     proptest! {

@@ -2,7 +2,9 @@ use proptest::prelude::*;
 use symbiote_context::{Context, EffectiveInput};
 use symbiote_kernel::{CapabilityId, JobId, ROOT_SCOPE_ID};
 use symbiote_petri::{GuardTag, TransitionId};
-use symbiote_runtime::{DispatchedJob, WorkerJobOwnership, WorkerPort, WorkerReport};
+use symbiote_runtime::{
+    CancelSignal, DispatchedJob, EventId, WorkerJobOwnership, WorkerPort, WorkerReport,
+};
 
 use super::{CancelRaceMode, CapabilityBehavior, SimWorker};
 use crate::fault::FaultProfile;
@@ -239,27 +241,29 @@ mod sim_worker {
                     deadline_epoch_ms: None,
                 };
                 prop_assert_eq!(worker.dispatch(job), Ok(()));
-                worker.send_cancel(job_id);
-                prop_assert_eq!(worker.step_delivery(), 1);
-                prop_assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: job_id }));
-                prop_assert_eq!(worker.step_delivery(), 3);
-                prop_assert_eq!(worker.observed_cancel_races(), 1);
-                prop_assert_eq!(
-                    worker.poll_report(),
-                    Some(WorkerReport::CancelAcknowledged { job: job_id })
-                );
-                let saw_stale_success = matches!(
-                    worker.poll_report(),
-                    Some(WorkerReport::Succeeded { job, .. }) if job == job_id
-                );
-                prop_assert!(saw_stale_success);
-                prop_assert_eq!(
-                    worker.poll_report(),
-                    Some(WorkerReport::Failed {
-                        job: job_id,
-                        reason: symbiote_kernel::FailureKind::Cancelled,
-                    })
-                );
+                if let Ok(cancel_event) = EventId::try_new(1, 1) {
+                    worker.send_cancel(job_id, CancelSignal::Requested(cancel_event));
+                    prop_assert_eq!(worker.step_delivery(), 1);
+                    prop_assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: job_id }));
+                    prop_assert_eq!(worker.step_delivery(), 3);
+                    prop_assert_eq!(worker.observed_cancel_races(), 1);
+                    prop_assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::CancelAcknowledged { job: job_id, cancel_event })
+                    );
+                    let saw_stale_success = matches!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Succeeded { job, .. }) if job == job_id
+                    );
+                    prop_assert!(saw_stale_success);
+                    prop_assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Failed {
+                            job: job_id,
+                            reason: symbiote_kernel::FailureKind::Cancelled,
+                        })
+                    );
+                }
             }
         }
 
@@ -302,23 +306,9 @@ mod sim_worker {
     }
 
     mod worker_port {
-        use symbiote_event_log::EventId;
-
         use super::*;
 
-        mod requires_cancel_token {
-            use super::*;
-
-            proptest! {
-                #[test]
-                fn always_returns_true_for_any_seed(seed in any::<u64>()) {
-                    let worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
-                    prop_assert!(worker.requires_cancel_token());
-                }
-            }
-        }
-
-        mod send_cancel_with_token {
+        mod send_cancel {
             use super::*;
 
             proptest! {
@@ -351,13 +341,13 @@ mod sim_worker {
                             deadline_epoch_ms: None,
                         };
                         prop_assert_eq!(worker.dispatch(job), Ok(()));
-                        worker.send_cancel_with_token(job_id, cancel_event);
+                        worker.send_cancel(job_id, CancelSignal::Requested(cancel_event));
                         prop_assert_eq!(worker.step_delivery(), 1);
                         prop_assert_eq!(
                             worker.poll_report(),
                             Some(WorkerReport::Started { job: job_id })
                         );
-                        let expected_ack = WorkerReport::CancelAcknowledgedWithToken {
+                        let expected_ack = WorkerReport::CancelAcknowledged {
                             job: job_id,
                             cancel_event,
                         };

@@ -11,9 +11,11 @@ use symbiote_provider_contract::{
     PromptText, ResponseSchemaProfile, parse_provider_response, render_job_prompt_for_profile,
 };
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, ProducerProvenance,
-    ProviderName, RecordedProducer, SessionBinding, SystemClock, WorkerError, WorkerJobOwnership,
-    WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    CancelSignal, ClockPort, Context, DispatchedJob, EpochMillis, JobDeadlineTarget,
+    JobReportCursor, JobReportSeq, MonotonicInstant, ProducerProvenance, ProviderName,
+    RecordedProducer, SequencedWorkerReport, SessionBinding, SteeringGuidance, SystemClock,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    WorkerSessionContextSlot, WorkerSessionError, verify_worker_session_binding,
 };
 
 use crate::accounting::{CostMicros, TokenPricing, TokenUsage, ToolCall};
@@ -592,7 +594,19 @@ impl UnconfirmedHttpStop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingCancelState {
     Active,
-    Cancelled,
+    Cancelled(CancelSignal),
+}
+
+const fn merge_cancel_signal(
+    existing: Option<CancelSignal>,
+    incoming: CancelSignal,
+) -> CancelSignal {
+    match (existing, incoming) {
+        (Some(CancelSignal::Requested(ev)), CancelSignal::FenceRetired) => {
+            CancelSignal::Requested(ev)
+        }
+        _ => incoming,
+    }
 }
 
 #[derive(Debug)]
@@ -607,14 +621,15 @@ struct PendingHttpJob {
 ///
 /// Defers HTTP execution until [`WorkerPort::poll_report`] drains the queued
 /// `Started` report so pre-execution [`WorkerPort::send_cancel`] calls emit
-/// `CancelAcknowledged` and `Failed(Cancelled)` without sending any HTTP request.
+/// `CancelAcknowledged` (for [`CancelSignal::Requested`]) and
+/// `Failed(Cancelled)` without sending any HTTP request.
 #[derive(Debug)]
 pub struct OpenResponsesWorkerPort<T, C = SystemClock, P = OpenResponsesConfig> {
     config: P,
     transport: T,
     clock: C,
     catalog_ids: Vec<PatternId>,
-    session: WorkerSessionSlot,
+    session: WorkerSessionContextSlot<String>,
     pending: VecDeque<PendingHttpJob>,
     unconfirmed_stops: BTreeMap<JobId, UnconfirmedHttpStop>,
     reports: VecDeque<WorkerReport<String>>,
@@ -650,7 +665,7 @@ impl<T, C, P> OpenResponsesWorkerPort<T, C, P> {
             transport,
             clock,
             catalog_ids,
-            session: WorkerSessionSlot::new(),
+            session: WorkerSessionContextSlot::new(),
             pending: VecDeque::new(),
             unconfirmed_stops: BTreeMap::new(),
             reports: VecDeque::new(),
@@ -842,10 +857,15 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
         self.pending.push_back(PendingHttpJob { job, cancel_state: PendingCancelState::Active });
     }
 
-    fn send_cancel_impl(&mut self, job: JobId) {
+    fn send_cancel_impl(&mut self, job: JobId, signal: CancelSignal) {
         for entry in &mut self.pending {
             if entry.job.job_id == job {
-                entry.cancel_state = PendingCancelState::Cancelled;
+                let existing = match entry.cancel_state {
+                    PendingCancelState::Active => None,
+                    PendingCancelState::Cancelled(sig) => Some(sig),
+                };
+                entry.cancel_state =
+                    PendingCancelState::Cancelled(merge_cancel_signal(existing, signal));
             }
         }
     }
@@ -865,12 +885,20 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
         }
 
         let entry = self.pending.pop_front()?;
-        if entry.cancel_state == PendingCancelState::Cancelled {
-            self.reports.push_back(WorkerReport::Failed {
-                job: entry.job.job_id,
-                reason: FailureKind::Cancelled,
-            });
-            return Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id });
+        if let PendingCancelState::Cancelled(signal) = entry.cancel_state {
+            return match signal {
+                CancelSignal::Requested(cancel_event) => {
+                    self.reports.push_back(WorkerReport::Failed {
+                        job: entry.job.job_id,
+                        reason: FailureKind::Cancelled,
+                    });
+                    Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id, cancel_event })
+                }
+                CancelSignal::FenceRetired => Some(WorkerReport::Failed {
+                    job: entry.job.job_id,
+                    reason: FailureKind::Cancelled,
+                }),
+            };
         }
 
         self.execute_job(&entry.job)
@@ -922,9 +950,33 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
         }
     }
 
+    fn verify_session_binding_impl(
+        &self,
+        expected: SessionBinding,
+    ) -> Result<(), WorkerSessionError> {
+        verify_worker_session_binding(self.session.binding(), self.retention_state_impl(), expected)
+    }
+
     fn bind_session_impl(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state_impl();
-        self.session.bind_or_verify_with_state(binding, retention)
+        self.session.bind_or_verify_binding_with_state(binding, retention)
+    }
+
+    fn verify_session_binding_with_context_impl(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.session.verify_with_state(expected, initial_context, self.retention_state_impl())
+    }
+
+    fn bind_session_with_context_impl(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state_impl();
+        self.session.bind_or_verify_with_state(binding, initial_context, retention)
     }
 
     fn next_job_deadline_impl(&self) -> EpochMillis
@@ -945,8 +997,8 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
-        self.send_cancel_impl(job);
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        self.send_cancel_impl(job, signal);
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -957,12 +1009,20 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
         self.poll_durable_report_impl()
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
+        None
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         self.acknowledge_report_impl(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.unacknowledged_report_impl()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        None
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -977,8 +1037,32 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
         self.retention_state_impl()
     }
 
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.verify_session_binding_impl(expected)
+    }
+
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         self.bind_session_impl(binding)
+    }
+
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.verify_session_binding_with_context_impl(expected, initial_context)
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.bind_session_with_context_impl(binding, initial_context)
     }
 
     fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
@@ -992,6 +1076,10 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
         Some(self.clock.now_epoch_millis())
     }
+
+    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 }
 
 impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
@@ -1002,8 +1090,8 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
-        self.send_cancel_impl(job);
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        self.send_cancel_impl(job, signal);
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -1014,12 +1102,20 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
         self.poll_durable_report_impl()
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
+        None
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         self.acknowledge_report_impl(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.unacknowledged_report_impl()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        None
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -1034,8 +1130,32 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
         self.retention_state_impl()
     }
 
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.verify_session_binding_impl(expected)
+    }
+
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         self.bind_session_impl(binding)
+    }
+
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.verify_session_binding_with_context_impl(expected, initial_context)
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.bind_session_with_context_impl(binding, initial_context)
     }
 
     fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
@@ -1049,6 +1169,10 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
         Some(self.clock.now_epoch_millis())
     }
+
+    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 }
 
 const MAX_STOPPING_CANCEL_ATTEMPTS: u8 = 16;
@@ -1090,7 +1214,7 @@ verin::verus! {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpStopReason {
-    Cancelled,
+    Cancelled(CancelSignal),
     TimedOut,
     PollFailure(FailureKind),
 }
@@ -1098,12 +1222,17 @@ enum HttpStopReason {
 impl HttpStopReason {
     const fn into_confirmed_completion(self, job_id: JobId) -> CompletedHttpJob {
         match self {
-            Self::Cancelled => CompletedHttpJob {
-                report: WorkerReport::CancelAcknowledged { job: job_id },
+            Self::Cancelled(CancelSignal::Requested(cancel_event)) => CompletedHttpJob {
+                report: WorkerReport::CancelAcknowledged { job: job_id, cancel_event },
                 follow_up: Some(WorkerReport::Failed {
                     job: job_id,
                     reason: FailureKind::Cancelled,
                 }),
+                accounting: None,
+            },
+            Self::Cancelled(CancelSignal::FenceRetired) => CompletedHttpJob {
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled },
+                follow_up: None,
                 accounting: None,
             },
             Self::TimedOut => CompletedHttpJob {
@@ -1312,11 +1441,11 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> CompletedHttpJob {
         match reason {
-            HttpStopReason::Cancelled => {
+            HttpStopReason::Cancelled(signal) => {
                 if Self::is_expired(deadline, deadline_epoch_ms, clock) {
                     HttpStopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
-                    HttpStopReason::Cancelled.into_confirmed_completion(job_id)
+                    HttpStopReason::Cancelled(signal).into_confirmed_completion(job_id)
                 }
             }
             HttpStopReason::TimedOut | HttpStopReason::PollFailure(_) => {
@@ -1335,7 +1464,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> CompletedHttpJob {
         match reason {
-            HttpStopReason::Cancelled => {
+            HttpStopReason::Cancelled(_) => {
                 if Self::is_expired(deadline, deadline_epoch_ms, clock) {
                     HttpStopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
@@ -1390,7 +1519,7 @@ pub struct ConcurrentOpenResponsesWorkerPort<
     spawner: S,
     clock: C,
     catalog_ids: Vec<PatternId>,
-    session: WorkerSessionSlot,
+    session: WorkerSessionContextSlot<String>,
     in_flight: BTreeMap<JobId, InFlightHttpJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
@@ -1425,7 +1554,7 @@ impl<S: HttpTransportSpawner, C, P> ConcurrentOpenResponsesWorkerPort<S, C, P> {
             spawner,
             clock,
             catalog_ids,
-            session: WorkerSessionSlot::new(),
+            session: WorkerSessionContextSlot::new(),
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
@@ -1606,47 +1735,51 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
         Ok(())
     }
 
-    fn send_cancel_impl(&mut self, job: JobId) {
+    fn send_cancel_impl(&mut self, job: JobId, signal: CancelSignal) {
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
         let InFlightHttpJob::Exchange(live) = in_flight_job else {
             return;
         };
-        match live.state {
+        let effective_signal = match live.state {
             LiveExchangeState::Stopping {
                 reason: HttpStopReason::PollFailure(_) | HttpStopReason::TimedOut,
                 ..
             }
             | LiveExchangeState::UnconfirmedStop { .. } => return,
             LiveExchangeState::Stopping {
-                reason: HttpStopReason::Cancelled,
+                reason: HttpStopReason::Cancelled(ref mut held),
                 ref mut attempts_remaining,
             } => {
+                *held = merge_cancel_signal(Some(*held), signal);
+                let merged = *held;
                 if live.handle.cancel().is_err() {
                     if let Some(next) = attempts_remaining.decrement() {
                         *attempts_remaining = next;
                     } else {
                         live.state = LiveExchangeState::UnconfirmedStop {
-                            reason: HttpStopReason::Cancelled,
+                            reason: HttpStopReason::Cancelled(merged),
                         };
                     }
                     return;
                 }
+                merged
             }
             LiveExchangeState::Running => {
                 if live.handle.cancel().is_err() {
                     live.state = LiveExchangeState::Stopping {
-                        reason: HttpStopReason::Cancelled,
+                        reason: HttpStopReason::Cancelled(signal),
                         attempts_remaining: StoppingCancelAttempts::MAX,
                     };
                     return;
                 }
+                signal
             }
-        }
+        };
         let done = LiveExchange::<S::Handle>::complete_after_confirmed_stop(
             job,
-            HttpStopReason::Cancelled,
+            HttpStopReason::Cancelled(effective_signal),
             &self.clock,
             live.deadline,
             live.deadline_epoch_ms,
@@ -1736,9 +1869,33 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
         }
     }
 
+    fn verify_session_binding_impl(
+        &self,
+        expected: SessionBinding,
+    ) -> Result<(), WorkerSessionError> {
+        verify_worker_session_binding(self.session.binding(), self.retention_state_impl(), expected)
+    }
+
     fn bind_session_impl(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state_impl();
-        self.session.bind_or_verify_with_state(binding, retention)
+        self.session.bind_or_verify_binding_with_state(binding, retention)
+    }
+
+    fn verify_session_binding_with_context_impl(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.session.verify_with_state(expected, initial_context, self.retention_state_impl())
+    }
+
+    fn bind_session_with_context_impl(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state_impl();
+        self.session.bind_or_verify_with_state(binding, initial_context, retention)
     }
 
     fn next_job_deadline_impl(&self) -> EpochMillis
@@ -1758,8 +1915,8 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         self.dispatch_impl(&job)
     }
 
-    fn send_cancel(&mut self, job: JobId) {
-        self.send_cancel_impl(job);
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        self.send_cancel_impl(job, signal);
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -1770,12 +1927,20 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         self.poll_durable_report_impl()
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
+        None
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         self.acknowledge_report_impl(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.unacknowledged_report_impl()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        None
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -1790,8 +1955,32 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         self.retention_state_impl()
     }
 
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.verify_session_binding_impl(expected)
+    }
+
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         self.bind_session_impl(binding)
+    }
+
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.verify_session_binding_with_context_impl(expected, initial_context)
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.bind_session_with_context_impl(binding, initial_context)
     }
 
     fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
@@ -1805,6 +1994,10 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
         Some(self.clock.now_epoch_millis())
     }
+
+    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 }
 
 impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
@@ -1814,8 +2007,8 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         self.dispatch_impl(&job)
     }
 
-    fn send_cancel(&mut self, job: JobId) {
-        self.send_cancel_impl(job);
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        self.send_cancel_impl(job, signal);
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -1826,12 +2019,20 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         self.poll_durable_report_impl()
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
+        None
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         self.acknowledge_report_impl(job);
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.unacknowledged_report_impl()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        None
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -1846,8 +2047,32 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         self.retention_state_impl()
     }
 
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.verify_session_binding_impl(expected)
+    }
+
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         self.bind_session_impl(binding)
+    }
+
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.verify_session_binding_with_context_impl(expected, initial_context)
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.bind_session_with_context_impl(binding, initial_context)
     }
 
     fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
@@ -1861,6 +2086,10 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
         Some(self.clock.now_epoch_millis())
     }
+
+    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 }
 
 #[cfg(test)]

@@ -6,13 +6,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use symbiote_atlas::PatternId;
+use symbiote_context::Context;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_provider_contract::{PromptText, parse_provider_response};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, OsTempIdPort,
-    ProducerProvenance, ProviderName, RecordedProducer, SessionBinding, SteeringGuidance,
-    SystemClock, TempIdPort, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    CancelSignal, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, JobReportCursor,
+    JobReportSeq, MonotonicInstant, OsTempIdPort, ProducerProvenance, ProviderName,
+    RecordedProducer, SequencedWorkerReport, SessionBinding, SteeringGuidance, SystemClock,
+    TempIdPort, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    WorkerSessionContextSlot, WorkerSessionError, verify_worker_session_binding,
 };
 
 use crate::provider::{
@@ -1225,15 +1227,27 @@ impl UnconfirmedCliStop {
 struct PendingCliJob {
     job: DispatchedJob<String>,
     route: ResolvedCliRoute,
-    cancelled: bool,
+    cancel_signal: Option<CancelSignal>,
+}
+
+const fn merge_cancel_signal(
+    existing: Option<CancelSignal>,
+    incoming: CancelSignal,
+) -> CancelSignal {
+    match (existing, incoming) {
+        (Some(CancelSignal::Requested(ev)), CancelSignal::FenceRetired) => {
+            CancelSignal::Requested(ev)
+        }
+        _ => incoming,
+    }
 }
 
 /// [`WorkerPort`] adapter that executes atomic `Job`s synchronously through a local CLI provider.
 ///
 /// Defers subprocess invocation until [`WorkerPort::poll_report`] drains the
 /// queued `Started` report so pre-execution [`WorkerPort::send_cancel`] calls
-/// emit `CancelAcknowledged` and `Failed(Cancelled)` without spawning any child
-/// process.
+/// emit `CancelAcknowledged` (for [`CancelSignal::Requested`]) and
+/// `Failed(Cancelled)` without spawning any child process.
 #[derive(Debug)]
 pub struct CliWorkerPort<R, C = SystemClock, T = OsTempIdPort> {
     config: CliProviderConfig,
@@ -1242,7 +1256,7 @@ pub struct CliWorkerPort<R, C = SystemClock, T = OsTempIdPort> {
     temp_id: T,
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
-    session: WorkerSessionSlot,
+    session: WorkerSessionContextSlot<String>,
     pending: VecDeque<PendingCliJob>,
     unconfirmed_stops: BTreeMap<JobId, UnconfirmedCliStop>,
     reports: VecDeque<WorkerReport<String>>,
@@ -1297,7 +1311,7 @@ impl<R, C, T> CliWorkerPort<R, C, T> {
             temp_id,
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
-            session: WorkerSessionSlot::new(),
+            session: WorkerSessionContextSlot::new(),
             pending: VecDeque::new(),
             unconfirmed_stops: BTreeMap::new(),
             reports: VecDeque::new(),
@@ -1550,15 +1564,15 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         let route = resolve_cli_route(&self.task_router, &job);
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        self.pending.push_back(PendingCliJob { job, route, cancelled: false });
+        self.pending.push_back(PendingCliJob { job, route, cancel_signal: None });
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
         drop(self.pending_steering.remove(&job));
         for entry in &mut self.pending {
             if entry.job.job_id == job {
-                entry.cancelled = true;
+                entry.cancel_signal = Some(merge_cancel_signal(entry.cancel_signal, signal));
             }
         }
     }
@@ -1575,16 +1589,24 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
         }
 
         let entry = self.pending.pop_front()?;
-        if entry.cancelled {
+        if let Some(signal) = entry.cancel_signal {
             self.failure_diagnostics.record(
                 entry.job.job_id,
                 CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None),
             );
-            self.reports.push_back(WorkerReport::Failed {
-                job: entry.job.job_id,
-                reason: FailureKind::Cancelled,
-            });
-            return Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id });
+            return match signal {
+                CancelSignal::Requested(cancel_event) => {
+                    self.reports.push_back(WorkerReport::Failed {
+                        job: entry.job.job_id,
+                        reason: FailureKind::Cancelled,
+                    });
+                    Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id, cancel_event })
+                }
+                CancelSignal::FenceRetired => Some(WorkerReport::Failed {
+                    job: entry.job.job_id,
+                    reason: FailureKind::Cancelled,
+                }),
+            };
         }
 
         self.execute_job(&entry.job, &entry.route)
@@ -1599,6 +1621,10 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
         Some(next)
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
+        None
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
             self.unacked_report = None;
@@ -1607,6 +1633,10 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.unacked_report.clone()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        None
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -1637,9 +1667,34 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
         }
     }
 
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        verify_worker_session_binding(self.session.binding(), self.retention_state(), expected)
+    }
+
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state();
-        self.session.bind_or_verify_with_state(binding, retention)
+        self.session.bind_or_verify_binding_with_state(binding, retention)
+    }
+
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.session.verify_with_state(expected, initial_context, self.retention_state())
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_with_state(binding, initial_context, retention)
     }
 
     fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis> {
@@ -1665,6 +1720,8 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
         Some(self.clock.now_epoch_millis())
     }
 
+    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
     fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
         enqueue_pending_steering(&mut self.pending_steering, job, guidance);
     }
@@ -1674,7 +1731,7 @@ const MAX_STOPPING_KILL_ATTEMPTS: u16 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StopReason {
-    Cancelled,
+    Cancelled(CancelSignal),
     TimedOut,
     LivenessTimedOut { timeout: LivenessTimeoutSecs },
     PollFailure(CliFailureDiagnostic),
@@ -1683,13 +1740,20 @@ enum StopReason {
 impl StopReason {
     fn into_confirmed_completion(self, job_id: JobId) -> CompletedCliJob {
         match self {
-            Self::Cancelled => CompletedCliJob {
+            Self::Cancelled(CancelSignal::Requested(cancel_event)) => CompletedCliJob {
                 job_id,
-                report: WorkerReport::CancelAcknowledged { job: job_id },
+                report: WorkerReport::CancelAcknowledged { job: job_id, cancel_event },
                 follow_up: Some(WorkerReport::Failed {
                     job: job_id,
                     reason: FailureKind::Cancelled,
                 }),
+                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None)),
+                telemetry: None,
+            },
+            Self::Cancelled(CancelSignal::FenceRetired) => CompletedCliJob {
+                job_id,
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled },
+                follow_up: None,
                 diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None)),
                 telemetry: None,
             },
@@ -2098,12 +2162,12 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> (CompletedCliJob, MonotonicInstant) {
         match reason {
-            StopReason::Cancelled => {
+            StopReason::Cancelled(signal) => {
                 let (expired, now) = Self::check_expired(deadline, deadline_epoch_ms, clock);
                 let completed = if expired {
                     StopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
-                    StopReason::Cancelled.into_confirmed_completion(job_id)
+                    StopReason::Cancelled(*signal).into_confirmed_completion(job_id)
                 };
                 (completed, now)
             }
@@ -2125,7 +2189,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> (CompletedCliJob, MonotonicInstant) {
         match reason {
-            StopReason::Cancelled => {
+            StopReason::Cancelled(_) => {
                 let (expired, now) = Self::check_expired(deadline, deadline_epoch_ms, clock);
                 let completed = if expired {
                     StopReason::TimedOut.into_confirmed_completion(job_id)
@@ -2177,7 +2241,7 @@ pub struct ConcurrentCliWorkerPort<S: ProcessSpawner, C = SystemClock, T = OsTem
     temp_id: T,
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
-    session: WorkerSessionSlot,
+    session: WorkerSessionContextSlot<String>,
     in_flight: BTreeMap<JobId, InFlightCliJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
@@ -2236,7 +2300,7 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
             temp_id,
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
-            session: WorkerSessionSlot::new(),
+            session: WorkerSessionContextSlot::new(),
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
@@ -2519,16 +2583,18 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
         drop(self.pending_steering.remove(&job));
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
         let done = match in_flight_job {
             InFlightCliJob::UnconfirmedInitStop(_) => return,
-            InFlightCliJob::Synthetic(_) => StopReason::Cancelled.into_confirmed_completion(job),
+            InFlightCliJob::Synthetic(_) => {
+                StopReason::Cancelled(signal).into_confirmed_completion(job)
+            }
             InFlightCliJob::Process(live) => {
-                match live.state {
+                let effective_signal = match live.state {
                     LiveProcessState::Stopping {
                         reason:
                             StopReason::PollFailure(_)
@@ -2538,33 +2604,37 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                     }
                     | LiveProcessState::UnconfirmedStop { .. } => return,
                     LiveProcessState::Stopping {
-                        reason: StopReason::Cancelled,
+                        reason: StopReason::Cancelled(ref mut held),
                         ref mut attempts_remaining,
                     } => {
+                        *held = merge_cancel_signal(Some(*held), signal);
+                        let merged = *held;
                         if live.handle.kill().is_err() {
                             *attempts_remaining = attempts_remaining.saturating_sub(1);
                             if *attempts_remaining == 0 {
                                 live.state = LiveProcessState::UnconfirmedStop {
-                                    reason: StopReason::Cancelled,
+                                    reason: StopReason::Cancelled(merged),
                                 };
                             }
                             return;
                         }
+                        merged
                     }
                     LiveProcessState::Running => {
                         if live.handle.kill().is_err() {
                             live.state = LiveProcessState::Stopping {
-                                reason: StopReason::Cancelled,
+                                reason: StopReason::Cancelled(signal),
                                 attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
                             };
                             return;
                         }
+                        signal
                     }
-                }
+                };
                 let (completed, completed_at) =
                     LiveProcess::<S::Handle>::complete_after_confirmed_stop(
                         job,
-                        &StopReason::Cancelled,
+                        &StopReason::Cancelled(effective_signal),
                         &self.clock,
                         live.deadline,
                         live.deadline_epoch_ms,
@@ -2628,6 +2698,10 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
         Some(next)
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
+        None
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
             self.unacked_report = None;
@@ -2636,6 +2710,10 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.unacked_report.clone()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        None
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -2661,9 +2739,34 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
         }
     }
 
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        verify_worker_session_binding(self.session.binding(), self.retention_state(), expected)
+    }
+
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state();
-        self.session.bind_or_verify_with_state(binding, retention)
+        self.session.bind_or_verify_binding_with_state(binding, retention)
+    }
+
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.session.verify_with_state(expected, initial_context, self.retention_state())
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_with_state(binding, initial_context, retention)
     }
 
     fn next_job_deadline(&self, target: JobDeadlineTarget) -> Option<EpochMillis> {
@@ -2688,6 +2791,8 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
         Some(self.clock.now_epoch_millis())
     }
+
+    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
 
     fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
         enqueue_pending_steering(&mut self.pending_steering, job, guidance);

@@ -577,7 +577,11 @@ where
         }
         BudgetStopDisposition::Stranded(stranded) => {
             for job in stranded.iter() {
-                coord.worker_mut().send_cancel(job.job_id);
+                let signal = coord.view().cancel_requested_event(job.job_id).map_or(
+                    symbiote_runtime::CancelSignal::FenceRetired,
+                    symbiote_runtime::CancelSignal::Requested,
+                );
+                coord.worker_mut().send_cancel(job.job_id, signal);
             }
             progress(&format_in_doubt_halted_ndjson(&stranded));
             Err(AppError::JobsInDoubt(stranded))
@@ -725,7 +729,11 @@ where
     for (job_id, already_requested) in actions {
         cancelled_job_ids.push(job_id);
         if already_requested {
-            coord.worker_mut().send_cancel(job_id);
+            let signal = coord.view().cancel_requested_event(job_id).map_or(
+                symbiote_runtime::CancelSignal::FenceRetired,
+                symbiote_runtime::CancelSignal::Requested,
+            );
+            coord.worker_mut().send_cancel(job_id, signal);
         } else {
             let accepted = coord.request_cancel(job_id)?;
             progress(&format_fact_progress_ndjson(&accepted, params.compiled));

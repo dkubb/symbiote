@@ -30,7 +30,9 @@ use crate::event_store::{
 };
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
-use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
+use crate::worker::{
+    CancelSignal, DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
+};
 
 mod ownership_witness {
     use symbiote_kernel::{ExecutionView, JobId, JobLifecycle, KernelError};
@@ -622,24 +624,15 @@ struct PendingWorkerReport<Item> {
     event_id: Option<EventId>,
     worker_mutated: bool,
     reconcile_ownership: bool,
-    requires_cancel_token: bool,
 }
 
 impl<Item> PendingWorkerReport<Item> {
     const fn new(
         report: WorkerReport<Item>,
         seq: Option<JobReportSeq>,
-        requires_cancel_token: bool,
         reconcile_ownership: bool,
     ) -> Self {
-        Self {
-            report,
-            seq,
-            event_id: None,
-            worker_mutated: false,
-            reconcile_ownership,
-            requires_cancel_token,
-        }
+        Self { report, seq, event_id: None, worker_mutated: false, reconcile_ownership }
     }
 
     fn ensure_event_id<E: RuntimeEnv>(&mut self, env: &mut E) -> Result<EventId, RuntimeError> {
@@ -1260,12 +1253,7 @@ where
             &mut worker,
         ) {
             Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq }) => {
-                pending_reports.push_back(PendingWorkerReport::new(
-                    report,
-                    seq,
-                    worker.requires_cancel_token(),
-                    true,
-                ));
+                pending_reports.push_back(PendingWorkerReport::new(report, seq, true));
             }
             Ok(
                 UnackedReconcileOutcome::None
@@ -1439,8 +1427,9 @@ where
     {
         self.verify_or_bind_current_worker()?;
         self.ensure_direct_command_ready()?;
-        self.apply_coordinator_command(Command::RequestCancel { job })
-            .inspect(|accepted| self.worker.send_cancel_with_token(job, accepted.id()))
+        self.apply_coordinator_command(Command::RequestCancel { job }).inspect(|accepted| {
+            self.worker.send_cancel(job, CancelSignal::Requested(accepted.id()));
+        })
     }
 
     fn probe_unowned_job(&mut self, job: JobId) -> Result<UnownedJobWitness, RuntimeError>
@@ -1731,12 +1720,7 @@ where
                 && let Some(polled) = self.worker.poll_durable_report().map(normalize_worker_report)
             {
                 let seq = self.worker.unacknowledged_report_seq();
-                self.pending_reports.push_back(PendingWorkerReport::new(
-                    polled,
-                    seq,
-                    self.worker.requires_cancel_token(),
-                    false,
-                ));
+                self.pending_reports.push_back(PendingWorkerReport::new(polled, seq, false));
             }
             let Some(pending) = self.pending_reports.pop_front() else {
                 break;
@@ -1852,12 +1836,7 @@ where
             UnackedReconcileOutcome::DroppedCapped => 1,
             UnackedReconcileOutcome::RetainedUnresolved { report, seq } => {
                 if !self.pending_reports.iter().any(|p| p.report == report && p.seq == seq) {
-                    self.pending_reports.push_back(PendingWorkerReport::new(
-                        report,
-                        seq,
-                        self.worker.requires_cancel_token(),
-                        true,
-                    ));
+                    self.pending_reports.push_back(PendingWorkerReport::new(report, seq, true));
                 }
                 0
             }
@@ -1930,7 +1909,6 @@ where
             &self.catalog,
             &mut self.contexts,
             &mut self.context_sink,
-            pending.requires_cancel_token,
             &pending.report,
         ) {
             Ok(translated) => translated,
@@ -2357,11 +2335,10 @@ fn fence_worker_job<Item, W: WorkerPort<Item>>(
     worker: &mut W,
     job: JobId,
 ) {
-    if let Some(cancel_event) = view.cancel_requested_event(job) {
-        worker.send_cancel_with_token(job, cancel_event);
-    } else {
-        worker.send_cancel(job);
-    }
+    let signal = view
+        .cancel_requested_event(job)
+        .map_or(CancelSignal::FenceRetired, CancelSignal::Requested);
+    worker.send_cancel(job, signal);
 }
 
 fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
@@ -2370,11 +2347,11 @@ fn redeliver_outstanding_cancels<Item, W: WorkerPort<Item>>(
 ) {
     let cancel_jobs = collect_outstanding_cancel_jobs(view);
     for (&job, &cancel_event) in &cancel_jobs {
-        worker.send_cancel_with_token(job, cancel_event);
+        worker.send_cancel(job, CancelSignal::Requested(cancel_event));
     }
     for job in collect_retired_jobs(view) {
         if !cancel_jobs.contains_key(&job) {
-            worker.send_cancel(job);
+            worker.send_cancel(job, CancelSignal::FenceRetired);
         }
     }
 }
@@ -2664,7 +2641,6 @@ fn is_unacknowledged_report_already_persisted<
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
     in_memory_reports: &BTreeMap<EventId, WorkerReport<Item>>,
-    requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> bool {
     is_unacknowledged_report_already_persisted_dyn(
@@ -2676,7 +2652,6 @@ fn is_unacknowledged_report_already_persisted<
         contexts,
         in_memory_metadata,
         in_memory_reports,
-        requires_cancel_token,
         report,
     )
 }
@@ -2694,7 +2669,6 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
     in_memory_reports: &BTreeMap<EventId, WorkerReport<Item>>,
-    requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> bool {
     let accepted = view.event_log().accepted();
@@ -2702,13 +2676,7 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
     let recorded_metadata =
         |ev_id: EventId| lookup_metadata(ev_id).or_else(|| in_memory_metadata.get(&ev_id).cloned());
     match report {
-        WorkerReport::CancelAcknowledged { job } => {
-            !requires_cancel_token && accepted.iter().any(|ev| {
-                *ev.id().producer() == WORKER_PRODUCER.as_u16()
-                    && matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)
-            })
-        }
-        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
+        WorkerReport::CancelAcknowledged { job, cancel_event } => {
             view.cancel_requested_event(*job) == Some(*cancel_event) && accepted.iter().any(|ev| {
                 *ev.id().producer() == WORKER_PRODUCER.as_u16()
                     && matches!(ev.payload(), Fact::CancelAcknowledged { job: j, .. } if j == job)
@@ -2853,7 +2821,6 @@ fn reconcile_persisted_unacknowledged_report<
             contexts,
             in_memory_metadata,
             in_memory_reports,
-            worker.requires_cancel_token(),
             &report,
         )
     };
@@ -3010,11 +2977,7 @@ fn compute_worker_report_digest<Item: ContextItemBytes>(
             encoder.write_u64(job.as_u64());
             encoder.write_retry_safety_evidence(*evidence);
         }
-        WorkerReport::CancelAcknowledged { job } => {
-            encoder.write_u8(4);
-            encoder.write_u64(job.as_u64());
-        }
-        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
+        WorkerReport::CancelAcknowledged { job, cancel_event } => {
             encoder.write_u8(5);
             encoder.write_u64(job.as_u64());
             encoder.write_u16(*cancel_event.producer());
@@ -3286,7 +3249,6 @@ fn translate_worker_report<Item, S, P, C>(
     catalog: &P,
     contexts: &mut ContextStore<Item>,
     context_sink: &mut C,
-    requires_cancel_token: bool,
     report: &WorkerReport<Item>,
 ) -> Result<(Command, Option<(PatternId, PatternVersion)>), RuntimeError>
 where
@@ -3301,21 +3263,8 @@ where
         WorkerReport::RetryEvidence { job, evidence } => {
             Ok((Command::RecordRetryEvidence { job: *job, evidence: *evidence }, None))
         }
-        WorkerReport::CancelAcknowledged { job } => {
-            if requires_cancel_token
-                && persisted.view().job(*job).is_some_and(|rec| {
-                    rec.phase() == JobPhase::Running && rec.is_cancel_requested()
-                })
-            {
-                // Uncorrelated CancelAcknowledged from a token-enforcing worker must be refused
-                // cleanly via the kernel without transitioning Running -> CancelObserved.
-                Ok((Command::MarkRunning { job: *job }, None))
-            } else {
-                Ok((Command::AcknowledgeCancel { job: *job, cancel_event: None }, None))
-            }
-        }
-        WorkerReport::CancelAcknowledgedWithToken { job, cancel_event } => {
-            Ok((Command::AcknowledgeCancel { job: *job, cancel_event: Some(*cancel_event) }, None))
+        WorkerReport::CancelAcknowledged { job, cancel_event } => {
+            Ok((Command::AcknowledgeCancel { job: *job, cancel_event: *cancel_event }, None))
         }
         WorkerReport::Failed { job, reason } => {
             if persisted.view().job(*job).is_some_and(|rec| rec.phase() == JobPhase::Created) {

@@ -1449,7 +1449,7 @@ impl ExecutionState {
         &self,
         event_id: EventId,
         job: JobId,
-        cancel_event: Option<EventId>,
+        cancel_event: EventId,
     ) -> Result<WitnessedTransition, KernelError> {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
@@ -1463,17 +1463,20 @@ impl ExecutionState {
                 return Err(KernelError::InvalidPhaseTransition { job, phase: other.phase() });
             }
         };
-        let supplied = cancel_event.unwrap_or(expected);
         let Some(outcome) = check_phase_transition(
             job_state.record.lifecycle,
             false,
             LifecycleAction::AcknowledgeCancel {
-                cancel_event: supplied,
+                cancel_event,
                 ack_event: event_id,
                 bounding_deadline: job_state.record.deadline_epoch_ms,
             },
         ) else {
-            return Err(KernelError::CancelRequestMismatch { job, expected, supplied });
+            return Err(KernelError::CancelRequestMismatch {
+                job,
+                expected,
+                supplied: cancel_event,
+            });
         };
         let causes = dedup_causes(&[expected, job_state.latest_event]);
         let fact = Fact::CancelAcknowledged { job, causes };
@@ -1893,8 +1896,10 @@ impl ExecutionState {
                 Ok(Self::job_retried_command(*superseded, *replacement, *evidence_event))
             }
             Fact::CancelRequested { job, .. } => Ok(Command::RequestCancel { job: *job }),
-            Fact::CancelAcknowledged { job, .. } => {
-                Ok(Command::AcknowledgeCancel { job: *job, cancel_event: None })
+            Fact::CancelAcknowledged { job, causes } => {
+                let cancel_event =
+                    causes.first().copied().ok_or(KernelError::ReplayLogMismatch(event_id))?;
+                Ok(Command::AcknowledgeCancel { job: *job, cancel_event })
             }
             Fact::JobSucceeded { job, outcome, output_context_id, proposed_expansion, .. } => {
                 Ok(Self::job_succeeded_command(

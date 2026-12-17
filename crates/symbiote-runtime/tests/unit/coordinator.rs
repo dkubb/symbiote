@@ -27,6 +27,148 @@ use crate::env::{DeterministicEnv, EnvError};
 use crate::event_store::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
 use crate::worker::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
 
+macro_rules! impl_unit_stateless_worker_tail {
+    ($item:ty) => {
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<$item>> {
+            self.poll_report()
+        }
+        fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<$item>> {
+            None
+        }
+        fn acknowledge_report(&mut self, _job: JobId) {}
+        fn unacknowledged_report(&self) -> Option<WorkerReport<$item>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+            None
+        }
+        fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+            WorkerJobOwnership::Unknown
+        }
+        fn next_job_deadline(
+            &self,
+            _target: crate::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn session_binding(&self) -> Option<SessionBinding> {
+            None
+        }
+        fn retention_state(&self) -> crate::WorkerRetentionState {
+            crate::retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
+        }
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), WorkerSessionError> {
+            crate::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+        fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+            Ok(())
+        }
+        fn session_initial_context(&self) -> Option<&Context<$item>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<$item>,
+        ) -> Result<(), WorkerSessionError> {
+            crate::verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<$item>,
+        ) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: crate::JobReportCursor) {}
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
+        }
+    };
+}
+
+macro_rules! impl_unit_retaining_worker_tail {
+    ($item:ty) => {
+        fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<$item>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+            None
+        }
+        fn next_job_deadline(
+            &self,
+            _target: crate::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn retention_state(&self) -> crate::WorkerRetentionState {
+            crate::retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
+        }
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), WorkerSessionError> {
+            crate::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+        fn session_initial_context(&self) -> Option<&Context<$item>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<$item>,
+        ) -> Result<(), WorkerSessionError> {
+            crate::verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<$item>,
+        ) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: crate::JobReportCursor) {}
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
+        }
+    };
+}
+
 #[derive(Debug, Default)]
 struct MockWorker {
     dispatched: Vec<DispatchedJob<String>>,
@@ -44,7 +186,7 @@ impl WorkerPort<String> for MockWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
+    fn send_cancel(&mut self, job: JobId, _signal: crate::CancelSignal) {
         self.cancelled.push(job);
     }
 
@@ -55,6 +197,8 @@ impl WorkerPort<String> for MockWorker {
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         self.reports.pop_front()
     }
+
+    impl_unit_stateless_worker_tail!(String);
 }
 
 type TestCoord = Coordinator<
@@ -535,10 +679,16 @@ pub(in crate::coordinator) mod coordinator {
             coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j2 });
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            assert!(coord.request_cancel(j2).is_ok());
+            let cancel_ev = coord.request_cancel(j2).ok().map(|a| a.id());
+            assert!(cancel_ev.is_some());
             // Prior worker_mut() syncs fenced superseded retried j1 before j2 cancellation.
             assert_eq!(coord.worker().cancelled, vec![j1, j1, j2]);
-            coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j2 });
+            if let Some(cancel_event) = cancel_ev {
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::CancelAcknowledged { job: j2, cancel_event });
+            }
             coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
                 job: j2,
                 outcome: tag,
@@ -2918,7 +3068,7 @@ pub(in crate::coordinator) mod coordinator {
             Ok(())
         }
 
-        fn send_cancel(&mut self, job: JobId) {
+        fn send_cancel(&mut self, job: JobId, _signal: crate::CancelSignal) {
             self.cancelled.push(job);
         }
 
@@ -2966,6 +3116,8 @@ pub(in crate::coordinator) mod coordinator {
                 WorkerJobOwnership::Unknown
             }
         }
+
+        impl_unit_retaining_worker_tail!(String);
 
         fn session_binding(&self) -> Option<SessionBinding> {
             self.session.binding()
@@ -3127,8 +3279,11 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             before.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
             assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-            drop(before.request_cancel(j1).ok()?);
-            before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+            let cancel_event = before.request_cancel(j1).ok()?.id();
+            before
+                .worker_mut()
+                .reports
+                .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event });
             assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             assert_eq!(before.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
 
@@ -3624,41 +3779,61 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(checked, Some(()));
         }
 
+        struct OwnedInDoubtWorker {
+            reports: VecDeque<WorkerReport<String>>,
+            owned_job: Option<JobId>,
+        }
+
+        impl WorkerPort<String> for OwnedInDoubtWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                self.owned_job = Some(job.job_id);
+                Ok(())
+            }
+
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
+
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.reports.pop_front()
+            }
+
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                self.poll_report()
+            }
+
+            fn acknowledge_report(&mut self, _job: JobId) {}
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                None
+            }
+
+            fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                if self.owned_job == Some(job) {
+                    WorkerJobOwnership::Owned
+                } else {
+                    WorkerJobOwnership::Unknown
+                }
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                None
+            }
+
+            fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                Ok(())
+            }
+
+            impl_unit_retaining_worker_tail!(String);
+        }
+
         #[test]
         fn rejects_record_retry_evidence_and_retry_job_while_worker_still_owns_job() {
-            struct OwnedInDoubtWorker {
-                reports: VecDeque<WorkerReport<String>>,
-                owned_job: Option<JobId>,
-            }
-
-            impl WorkerPort<String> for OwnedInDoubtWorker {
-                fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
-                    self.owned_job = Some(job.job_id);
-                    Ok(())
-                }
-
-                fn send_cancel(&mut self, _job: JobId) {}
-
-                fn producer_provenance(
-                    &self,
-                    _job: &DispatchedJob<String>,
-                ) -> crate::ProducerProvenance {
-                    crate::ProducerProvenance::Synthetic
-                }
-
-                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-                    self.reports.pop_front()
-                }
-
-                fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
-                    if self.owned_job == Some(job) {
-                        WorkerJobOwnership::Owned
-                    } else {
-                        WorkerJobOwnership::Unknown
-                    }
-                }
-            }
-
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                 let tag = GuardTag::const_new::<1>();
@@ -3759,7 +3934,11 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
                 // Premature CancelAcknowledged hits transient refusal persistence failure.
-                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                let bogus_ev = EventId::try_new(9, 1).ok()?;
+                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged {
+                    job: j1,
+                    cancel_event: bogus_ev,
+                });
                 coord.store_mut().fail_reject = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
                 assert!(coord.pending_reports.front().is_some());
@@ -3828,52 +4007,60 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(checked, Some(()));
         }
 
+        struct FailingEnsureSink;
+        impl crate::ContextStoreSink<String> for FailingEnsureSink {
+            fn persist_context(
+                &mut self,
+                _id: symbiote_context::ContextId,
+                _context: &Context<String>,
+            ) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn ensure_persisted(
+                &mut self,
+                _id: symbiote_context::ContextId,
+                _context: &Context<String>,
+            ) -> Result<(), StoreError> {
+                Err(StoreError::Backend("ensure_persisted failed".to_owned()))
+            }
+        }
+
+        struct RejectBindWorker;
+        impl WorkerPort<String> for RejectBindWorker {
+            fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                Ok(())
+            }
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                None
+            }
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                None
+            }
+            fn acknowledge_report(&mut self, _job: JobId) {}
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                None
+            }
+            fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+                WorkerJobOwnership::Unknown
+            }
+            fn session_binding(&self) -> Option<SessionBinding> {
+                None
+            }
+            fn producer_provenance(
+                &self,
+                _job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                crate::ProducerProvenance::Synthetic
+            }
+            fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                Err(WorkerSessionError::DirtyUnbound)
+            }
+            impl_unit_retaining_worker_tail!(String);
+        }
+
         #[test]
         fn propagates_snapshot_load_post_start_bind_and_ensure_persisted_errors() {
-            use symbiote_context::ContextId;
-
-            use crate::ContextStoreSink;
-
-            struct FailingEnsureSink;
-            impl ContextStoreSink<String> for FailingEnsureSink {
-                fn persist_context(
-                    &mut self,
-                    _id: ContextId,
-                    _context: &Context<String>,
-                ) -> Result<(), StoreError> {
-                    Ok(())
-                }
-                fn ensure_persisted(
-                    &mut self,
-                    _id: ContextId,
-                    _context: &Context<String>,
-                ) -> Result<(), StoreError> {
-                    Err(StoreError::Backend("ensure_persisted failed".to_owned()))
-                }
-            }
-            struct RejectBindWorker;
-            impl WorkerPort<String> for RejectBindWorker {
-                fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
-                    Ok(())
-                }
-                fn send_cancel(&mut self, _job: JobId) {}
-                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-                    None
-                }
-                fn producer_provenance(
-                    &self,
-                    _job: &DispatchedJob<String>,
-                ) -> crate::ProducerProvenance {
-                    crate::ProducerProvenance::Synthetic
-                }
-                fn bind_session(
-                    &mut self,
-                    _binding: SessionBinding,
-                ) -> Result<(), WorkerSessionError> {
-                    Err(WorkerSessionError::DirtyUnbound)
-                }
-            }
-
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                 let tag = GuardTag::const_new::<1>();
@@ -4191,7 +4378,11 @@ pub(in crate::coordinator) mod coordinator {
                 // 2. While CancelObserved or Cancelled is persisted, recover STILL redelivers
                 //    send_cancel so a retained pre-cancel worker snapshot cannot execute
                 //    queued work; once Succeeded wins a cancel race, send_cancel is skipped.
-                before.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                let cancel_event = before.view().cancel_requested_event(j1)?;
+                before
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event });
                 assert_eq!(before.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(
                     before.view().job(j1).map(JobRecord::phase),
@@ -4282,11 +4473,15 @@ pub(in crate::coordinator) mod coordinator {
                 let evidence =
                     RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<21>());
                 let mut coord = make_running_durable_session(SessionId::const_new::<62>(), "g")?;
-                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                let bogus_ev = EventId::try_new(9, 1).ok()?;
+                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged {
+                    job: j1,
+                    cancel_event: bogus_ev,
+                });
                 // Simulate poll_durable_report succeeded before crash/persist failure.
                 assert_eq!(
                     coord.worker_mut().poll_durable_report(),
-                    Some(WorkerReport::CancelAcknowledged { job: j1 })
+                    Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event: bogus_ev })
                 );
 
                 // Direct command guard detects unacknowledged report even when pending_report is None.
@@ -4333,15 +4528,17 @@ pub(in crate::coordinator) mod coordinator {
                 //    acknowledge_report: recovery acknowledges CancelAcknowledged cleanly
                 //    so next tick processes queued Failed(Cancelled) with zero refusals.
                 let mut c1 = make_running_durable_session(SessionId::const_new::<63>(), "g1")?;
-                drop(c1.request_cancel(j1).ok()?);
-                c1.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                let cancel_event = c1.request_cancel(j1).ok()?.id();
+                c1.worker_mut()
+                    .reports
+                    .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event });
                 c1.worker_mut()
                     .reports
                     .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled });
                 let mut worker_before_ack = c1.worker().clone();
                 assert_eq!(
                     worker_before_ack.poll_durable_report(),
-                    Some(WorkerReport::CancelAcknowledged { job: j1 })
+                    Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event })
                 );
                 assert_eq!(c1.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(c1.view().job(j1).map(JobRecord::phase), Some(JobPhase::CancelObserved));
@@ -4410,10 +4607,14 @@ pub(in crate::coordinator) mod coordinator {
                 // 4. Stale mismatched report (CancelAcknowledged after JobSucceeded) is NOT
                 //    auto-acknowledged and still surfaces as ReportRefused.
                 let mut w2_stale = c2.worker().clone();
-                w2_stale.reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                let bogus_ev = EventId::try_new(9, 2).ok()?;
+                w2_stale.reports.push_back(WorkerReport::CancelAcknowledged {
+                    job: j1,
+                    cancel_event: bogus_ev,
+                });
                 assert_eq!(
                     w2_stale.poll_durable_report(),
-                    Some(WorkerReport::CancelAcknowledged { job: j1 })
+                    Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event: bogus_ev })
                 );
                 let mut rec_stale = Coordinator::recover(
                     c2.store().clone(),
@@ -5154,7 +5355,7 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
             fn producer_provenance(
                 &self,
@@ -5166,6 +5367,8 @@ pub(in crate::coordinator) mod coordinator {
             fn poll_report(&mut self) -> Option<WorkerReport<EqCountingItem>> {
                 self.reports.pop_front()
             }
+
+            impl_unit_stateless_worker_tail!(EqCountingItem);
         }
 
         fn build_prefix_fork_join_workflow(
@@ -5641,7 +5844,7 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
             fn producer_provenance(
                 &self,
@@ -5654,8 +5857,45 @@ pub(in crate::coordinator) mod coordinator {
                 None
             }
 
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                None
+            }
+
+            fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+                None
+            }
+
+            fn acknowledge_report(&mut self, _job: JobId) {}
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                None
+            }
+
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                None
+            }
+
+            fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+                WorkerJobOwnership::Unknown
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
             fn session_binding(&self) -> Option<SessionBinding> {
                 self.bound
+            }
+
+            fn retention_state(&self) -> crate::WorkerRetentionState {
+                crate::WorkerRetentionState::Clean
             }
 
             fn session_initial_context(&self) -> Option<&Context<String>> {
@@ -5703,6 +5943,24 @@ pub(in crate::coordinator) mod coordinator {
                         Ok(())
                     }
                 }
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.verify_session_binding_with_context(binding, initial_context)?;
+                self.bind_session(binding)
+            }
+
+            fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: crate::JobReportCursor) {}
+
+            fn deliver_steering_guidance(
+                &mut self,
+                _job: JobId,
+                _guidance: &[crate::SteeringGuidance],
+            ) {
             }
         }
 
@@ -5861,8 +6119,8 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.dispatch(job)
             }
 
-            fn send_cancel(&mut self, job: JobId) {
-                self.inner.send_cancel(job);
+            fn send_cancel(&mut self, job: JobId, signal: crate::CancelSignal) {
+                self.inner.send_cancel(job, signal);
             }
 
             fn producer_provenance(
@@ -5880,6 +6138,10 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.poll_durable_report()
             }
 
+            fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+                self.inner.poll_sequenced_report()
+            }
+
             fn acknowledge_report(&mut self, job: JobId) {
                 self.inner.acknowledge_report(job);
             }
@@ -5888,8 +6150,23 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.unacknowledged_report()
             }
 
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                self.inner.unacknowledged_report_seq()
+            }
+
             fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
                 self.inner.job_ownership(job)
+            }
+
+            fn next_job_deadline(
+                &self,
+                target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.next_job_deadline(target)
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.current_epoch_millis()
             }
 
             fn session_binding(&self) -> Option<SessionBinding> {
@@ -5900,8 +6177,47 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.retention_state()
             }
 
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.verify_session_binding(expected)
+            }
+
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
                 self.inner.bind_session(binding)
+            }
+
+            fn session_initial_context(&self) -> Option<&Context<String>> {
+                self.inner.session_initial_context()
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.verify_session_binding_with_context(expected, initial_context)
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.bind_session_with_context(binding, initial_context)
+            }
+
+            fn restore_job_report_cursor(&mut self, job: JobId, cursor: crate::JobReportCursor) {
+                self.inner.restore_job_report_cursor(job, cursor);
+            }
+
+            fn deliver_steering_guidance(
+                &mut self,
+                job: JobId,
+                guidance: &[crate::SteeringGuidance],
+            ) {
+                self.inner.deliver_steering_guidance(job, guidance);
             }
         }
 
@@ -6603,7 +6919,6 @@ pub(in crate::coordinator) mod coordinator {
                         ctxs,
                         meta,
                         &empty_reports,
-                        false,
                         report,
                     )
                 };
@@ -6704,7 +7019,6 @@ pub(in crate::coordinator) mod coordinator {
                         ctxs,
                         meta,
                         reports,
-                        false,
                         report,
                     )
                 };
@@ -6784,54 +7098,40 @@ pub(in crate::coordinator) mod coordinator {
                 let cancel_acc = cancel_coord.request_cancel(j1).ok()?;
                 let wrong_event = EventId::try_new(9, 99).ok()?;
                 cancel_coord.worker_mut().reports.extend([
-                    WorkerReport::CancelAcknowledgedWithToken {
-                        job: j1,
-                        cancel_event: cancel_acc.id(),
-                    },
+                    WorkerReport::CancelAcknowledged { job: j1, cancel_event: cancel_acc.id() },
                     WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled },
                 ]);
                 for _ in 0..2 {
                     assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 }
 
-                let check_cancel = |req_tok: bool, report: &WorkerReport<String>| {
+                let check_cancel = |report: &WorkerReport<String>| {
                     crate::coordinator::is_unacknowledged_report_already_persisted(
                         &cancel_coord.persisted,
                         &catalog,
                         cancel_coord.contexts(),
                         &empty_meta,
                         &empty_reports,
-                        req_tok,
                         report,
                     )
                 };
-                for (req_tok, report, expected) in [
-                    (true, WorkerReport::CancelAcknowledged { job: j1 }, false),
-                    (false, WorkerReport::CancelAcknowledged { job: j2 }, false),
+                for (report, expected) in [
                     (
+                        WorkerReport::CancelAcknowledged { job: j1, cancel_event: cancel_acc.id() },
                         true,
-                        WorkerReport::CancelAcknowledgedWithToken {
-                            job: j1,
-                            cancel_event: wrong_event,
-                        },
+                    ),
+                    (
+                        WorkerReport::CancelAcknowledged { job: j1, cancel_event: wrong_event },
                         false,
                     ),
                     (
-                        true,
-                        WorkerReport::CancelAcknowledgedWithToken {
-                            job: j2,
-                            cancel_event: cancel_acc.id(),
-                        },
+                        WorkerReport::CancelAcknowledged { job: j2, cancel_event: cancel_acc.id() },
                         false,
                     ),
-                    (false, WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled }, true),
-                    (
-                        false,
-                        WorkerReport::Failed { job: j2, reason: FailureKind::Cancelled },
-                        false,
-                    ),
+                    (WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled }, true),
+                    (WorkerReport::Failed { job: j2, reason: FailureKind::Cancelled }, false),
                 ] {
-                    assert_eq!(check_cancel(req_tok, &report), expected);
+                    assert_eq!(check_cancel(&report), expected);
                 }
                 let cancel_ev_id = cancel_coord.store().accepted().last()?.id();
                 let cancel_report =
@@ -6843,7 +7143,6 @@ pub(in crate::coordinator) mod coordinator {
                         cancel_coord.contexts(),
                         &empty_meta,
                         reports,
-                        false,
                         &cancel_report,
                     )
                 };
@@ -6902,7 +7201,6 @@ pub(in crate::coordinator) mod coordinator {
                         plain.contexts(),
                         &empty_meta,
                         &plain.persisted_reports,
-                        false,
                         r,
                     )
                 };
@@ -6977,7 +7275,6 @@ pub(in crate::coordinator) mod coordinator {
                         inline_c.contexts(),
                         meta,
                         &empty_reports,
-                        false,
                         r,
                     )
                 };
@@ -7057,7 +7354,6 @@ pub(in crate::coordinator) mod coordinator {
                         pat_c.contexts(),
                         meta,
                         &empty_reports,
-                        false,
                         r,
                     )
                 };
@@ -7118,7 +7414,6 @@ pub(in crate::coordinator) mod coordinator {
                         val_c.contexts(),
                         meta,
                         reports,
-                        false,
                         &val_report,
                     )
                 };
@@ -7196,7 +7491,6 @@ pub(in crate::coordinator) mod coordinator {
                             fail_c.contexts(),
                             meta,
                             reports,
-                            false,
                             r,
                         )
                     };
@@ -7270,7 +7564,6 @@ pub(in crate::coordinator) mod coordinator {
                     sub_fail.contexts(),
                     &empty_meta,
                     &empty_reports,
-                    false,
                     &ok_report,
                 ));
                 Some(())
@@ -7336,7 +7629,7 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 let cancel_j2 = coord.request_cancel(j2).ok()?;
                 let cancel_j3 = coord.request_cancel(j3).ok()?;
-                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledgedWithToken {
+                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged {
                     job: j2,
                     cancel_event: cancel_j2.id(),
                 });
@@ -7350,11 +7643,7 @@ pub(in crate::coordinator) mod coordinator {
                     coord.contexts(),
                     &empty_meta,
                     &empty_reports,
-                    true,
-                    &WorkerReport::CancelAcknowledgedWithToken {
-                        job: j3,
-                        cancel_event: cancel_j3.id(),
-                    },
+                    &WorkerReport::CancelAcknowledged { job: j3, cancel_event: cancel_j3.id() },
                 ));
                 Some(())
             })();
@@ -7571,7 +7860,7 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
             fn producer_provenance(
                 &self,
@@ -7596,6 +7885,12 @@ pub(in crate::coordinator) mod coordinator {
                 Some(next)
             }
 
+            fn poll_sequenced_report(
+                &mut self,
+            ) -> Option<crate::SequencedWorkerReport<CollidingItem>> {
+                None
+            }
+
             fn acknowledge_report(&mut self, job: JobId) {
                 if self.unacked.as_ref().is_some_and(|r| r.job_id() == job) {
                     self.unacked = None;
@@ -7606,8 +7901,42 @@ pub(in crate::coordinator) mod coordinator {
                 self.unacked.clone()
             }
 
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                None
+            }
+
+            fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+                WorkerJobOwnership::Unknown
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
             fn session_binding(&self) -> Option<SessionBinding> {
                 self.session.binding()
+            }
+
+            fn retention_state(&self) -> crate::WorkerRetentionState {
+                crate::retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
+            }
+
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), crate::domain::WorkerSessionError> {
+                crate::verify_worker_session_binding(
+                    self.session_binding(),
+                    self.retention_state(),
+                    expected,
+                )
             }
 
             fn session_initial_context(&self) -> Option<&Context<CollidingItem>> {
@@ -7639,6 +7968,15 @@ pub(in crate::coordinator) mod coordinator {
                 binding: SessionBinding,
             ) -> Result<(), crate::domain::WorkerSessionError> {
                 self.session.bind_or_verify_binding_with_state(binding, self.retention_state())
+            }
+
+            fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: crate::JobReportCursor) {}
+
+            fn deliver_steering_guidance(
+                &mut self,
+                _job: JobId,
+                _guidance: &[crate::SteeringGuidance],
+            ) {
             }
         }
 
@@ -7981,8 +8319,11 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                drop(coord.request_cancel(j1).ok()?);
-                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                let cancel_event = coord.request_cancel(j1).ok()?.id();
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 coord
                     .worker_mut()
@@ -8072,73 +8413,128 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(checked, Some(()));
         }
 
+        struct DropSpyWorker {
+            inner: DurableMockWorker,
+            drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl Drop for DropSpyWorker {
+            fn drop(&mut self) {
+                let _ = self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        impl WorkerPort<String> for DropSpyWorker {
+            fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+                self.inner.dispatch(job)
+            }
+
+            fn send_cancel(&mut self, job: JobId, signal: crate::CancelSignal) {
+                self.inner.send_cancel(job, signal);
+            }
+
+            fn producer_provenance(
+                &self,
+                job: &DispatchedJob<String>,
+            ) -> crate::ProducerProvenance {
+                self.inner.producer_provenance(job)
+            }
+
+            fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+                self.inner.poll_report()
+            }
+
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                self.inner.poll_durable_report()
+            }
+
+            fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+                self.inner.poll_sequenced_report()
+            }
+
+            fn acknowledge_report(&mut self, job: JobId) {
+                self.inner.acknowledge_report(job);
+            }
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                self.inner.unacknowledged_report()
+            }
+
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                self.inner.unacknowledged_report_seq()
+            }
+
+            fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+                self.inner.job_ownership(job)
+            }
+
+            fn next_job_deadline(
+                &self,
+                target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.next_job_deadline(target)
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.current_epoch_millis()
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                self.inner.session_binding()
+            }
+
+            fn retention_state(&self) -> crate::domain::WorkerRetentionState {
+                self.inner.retention_state()
+            }
+
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.verify_session_binding(expected)
+            }
+
+            fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                self.inner.bind_session(binding)
+            }
+
+            fn session_initial_context(&self) -> Option<&Context<String>> {
+                self.inner.session_initial_context()
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.verify_session_binding_with_context(expected, initial_context)
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.bind_session_with_context(binding, initial_context)
+            }
+
+            fn restore_job_report_cursor(&mut self, job: JobId, cursor: crate::JobReportCursor) {
+                self.inner.restore_job_report_cursor(job, cursor);
+            }
+
+            fn deliver_steering_guidance(
+                &mut self,
+                job: JobId,
+                guidance: &[crate::SteeringGuidance],
+            ) {
+                self.inner.deliver_steering_guidance(job, guidance);
+            }
+        }
+
         #[test]
         fn returns_foreign_worker_without_dropping() {
             use std::sync::Arc;
             use std::sync::atomic::{AtomicUsize, Ordering};
-
-            struct DropSpyWorker {
-                inner: DurableMockWorker,
-                drops: Arc<AtomicUsize>,
-            }
-
-            impl Drop for DropSpyWorker {
-                fn drop(&mut self) {
-                    let _ = self.drops.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-
-            impl WorkerPort<String> for DropSpyWorker {
-                fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
-                    self.inner.dispatch(job)
-                }
-
-                fn send_cancel(&mut self, job: JobId) {
-                    self.inner.send_cancel(job);
-                }
-
-                fn producer_provenance(
-                    &self,
-                    job: &DispatchedJob<String>,
-                ) -> crate::ProducerProvenance {
-                    self.inner.producer_provenance(job)
-                }
-
-                fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-                    self.inner.poll_report()
-                }
-
-                fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
-                    self.inner.poll_durable_report()
-                }
-
-                fn acknowledge_report(&mut self, job: JobId) {
-                    self.inner.acknowledge_report(job);
-                }
-
-                fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
-                    self.inner.unacknowledged_report()
-                }
-
-                fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
-                    self.inner.job_ownership(job)
-                }
-
-                fn session_binding(&self) -> Option<SessionBinding> {
-                    self.inner.session_binding()
-                }
-
-                fn retention_state(&self) -> crate::domain::WorkerRetentionState {
-                    self.inner.retention_state()
-                }
-
-                fn bind_session(
-                    &mut self,
-                    binding: SessionBinding,
-                ) -> Result<(), WorkerSessionError> {
-                    self.inner.bind_session(binding)
-                }
-            }
 
             let checked = (|| -> Option<()> {
                 let a = make_running_durable_session(SessionId::const_new::<82>(), "goal-A")?;
@@ -8653,8 +9049,8 @@ pub(in crate::coordinator) mod coordinator {
             fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
                 self.inner.dispatch(job)
             }
-            fn send_cancel(&mut self, job: JobId) {
-                self.inner.send_cancel(job);
+            fn send_cancel(&mut self, job: JobId, signal: crate::CancelSignal) {
+                self.inner.send_cancel(job, signal);
             }
             fn producer_provenance(
                 &self,
@@ -8668,23 +9064,74 @@ pub(in crate::coordinator) mod coordinator {
             fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
                 self.inner.poll_durable_report()
             }
+            fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+                self.inner.poll_sequenced_report()
+            }
             fn acknowledge_report(&mut self, job: JobId) {
                 self.inner.acknowledge_report(job);
             }
             fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
                 self.inner.unacknowledged_report()
             }
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                self.inner.unacknowledged_report_seq()
+            }
             fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
                 self.inner.job_ownership(job)
             }
+            fn next_job_deadline(
+                &self,
+                target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.next_job_deadline(target)
+            }
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.current_epoch_millis()
+            }
             fn session_binding(&self) -> Option<crate::SessionBinding> {
                 self.inner.session_binding()
+            }
+            fn retention_state(&self) -> crate::WorkerRetentionState {
+                self.inner.retention_state()
+            }
+            fn verify_session_binding(
+                &self,
+                expected: crate::SessionBinding,
+            ) -> Result<(), crate::WorkerSessionError> {
+                self.inner.verify_session_binding(expected)
             }
             fn bind_session(
                 &mut self,
                 binding: crate::SessionBinding,
             ) -> Result<(), crate::WorkerSessionError> {
                 self.inner.bind_session(binding)
+            }
+            fn session_initial_context(&self) -> Option<&Context<String>> {
+                self.inner.session_initial_context()
+            }
+            fn verify_session_binding_with_context(
+                &self,
+                expected: crate::SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), crate::WorkerSessionError> {
+                self.inner.verify_session_binding_with_context(expected, initial_context)
+            }
+            fn bind_session_with_context(
+                &mut self,
+                binding: crate::SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), crate::WorkerSessionError> {
+                self.inner.bind_session_with_context(binding, initial_context)
+            }
+            fn restore_job_report_cursor(&mut self, job: JobId, cursor: crate::JobReportCursor) {
+                self.inner.restore_job_report_cursor(job, cursor);
+            }
+            fn deliver_steering_guidance(
+                &mut self,
+                job: JobId,
+                guidance: &[crate::SteeringGuidance],
+            ) {
+                self.inner.deliver_steering_guidance(job, guidance);
             }
         }
 
@@ -8830,8 +9277,8 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.dispatch(job)
             }
 
-            fn send_cancel(&mut self, job: JobId) {
-                self.inner.send_cancel(job);
+            fn send_cancel(&mut self, job: JobId, signal: crate::CancelSignal) {
+                self.inner.send_cancel(job, signal);
             }
 
             fn producer_provenance(
@@ -8849,6 +9296,10 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.poll_durable_report()
             }
 
+            fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+                self.inner.poll_sequenced_report()
+            }
+
             fn acknowledge_report(&mut self, job: JobId) {
                 self.inner.acknowledge_report(job);
             }
@@ -8857,8 +9308,23 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.unacknowledged_report()
             }
 
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                self.inner.unacknowledged_report_seq()
+            }
+
             fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
                 self.inner.job_ownership(job)
+            }
+
+            fn next_job_deadline(
+                &self,
+                target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.next_job_deadline(target)
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.current_epoch_millis()
             }
 
             fn session_binding(&self) -> Option<SessionBinding> {
@@ -8869,8 +9335,47 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.retention_state()
             }
 
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.verify_session_binding(expected)
+            }
+
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
                 self.inner.bind_session(binding)
+            }
+
+            fn session_initial_context(&self) -> Option<&Context<String>> {
+                self.inner.session_initial_context()
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.verify_session_binding_with_context(expected, initial_context)
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.bind_session_with_context(binding, initial_context)
+            }
+
+            fn restore_job_report_cursor(&mut self, job: JobId, cursor: crate::JobReportCursor) {
+                self.inner.restore_job_report_cursor(job, cursor);
+            }
+
+            fn deliver_steering_guidance(
+                &mut self,
+                job: JobId,
+                guidance: &[crate::SteeringGuidance],
+            ) {
+                self.inner.deliver_steering_guidance(job, guidance);
             }
         }
 
@@ -9685,7 +10190,7 @@ pub(in crate::coordinator) mod coordinator {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: JobId) {}
+        fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
         fn producer_provenance(&self, _job: &DispatchedJob<String>) -> crate::ProducerProvenance {
             crate::ProducerProvenance::Synthetic
@@ -9715,6 +10220,10 @@ pub(in crate::coordinator) mod coordinator {
             self.unacked.clone()
         }
 
+        fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+            WorkerJobOwnership::Unknown
+        }
+
         fn session_binding(&self) -> Option<SessionBinding> {
             self.session.binding()
         }
@@ -9722,6 +10231,8 @@ pub(in crate::coordinator) mod coordinator {
         fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
             self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
         }
+
+        impl_unit_retaining_worker_tail!(String);
     }
 
     pub(in crate::coordinator) mod tick {
@@ -9996,8 +10507,11 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.dispatch(job)
             }
 
-            fn send_cancel(&mut self, job: JobId) {
-                self.inner.send_cancel(job);
+            fn send_cancel(&mut self, job: JobId, signal: crate::CancelSignal) {
+                if let crate::CancelSignal::Requested(cancel_event) = signal {
+                    self.cancel_tokens.push((job, cancel_event));
+                }
+                self.inner.send_cancel(job, signal);
             }
 
             fn producer_provenance(
@@ -10005,15 +10519,6 @@ pub(in crate::coordinator) mod coordinator {
                 job: &DispatchedJob<String>,
             ) -> crate::ProducerProvenance {
                 self.inner.producer_provenance(job)
-            }
-
-            fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
-                self.cancel_tokens.push((job, cancel_event));
-                self.inner.send_cancel(job);
-            }
-
-            fn requires_cancel_token(&self) -> bool {
-                true
             }
 
             fn poll_report(&mut self) -> Option<WorkerReport<String>> {
@@ -10024,6 +10529,10 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.poll_durable_report()
             }
 
+            fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+                self.inner.poll_sequenced_report()
+            }
+
             fn acknowledge_report(&mut self, job: JobId) {
                 self.inner.acknowledge_report(job);
             }
@@ -10032,8 +10541,23 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.unacknowledged_report()
             }
 
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                self.inner.unacknowledged_report_seq()
+            }
+
             fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
                 self.inner.job_ownership(job)
+            }
+
+            fn next_job_deadline(
+                &self,
+                target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.next_job_deadline(target)
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                self.inner.current_epoch_millis()
             }
 
             fn session_binding(&self) -> Option<SessionBinding> {
@@ -10044,13 +10568,52 @@ pub(in crate::coordinator) mod coordinator {
                 self.inner.retention_state()
             }
 
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.verify_session_binding(expected)
+            }
+
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
                 self.inner.bind_session(binding)
+            }
+
+            fn session_initial_context(&self) -> Option<&Context<String>> {
+                self.inner.session_initial_context()
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.verify_session_binding_with_context(expected, initial_context)
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.inner.bind_session_with_context(binding, initial_context)
+            }
+
+            fn restore_job_report_cursor(&mut self, job: JobId, cursor: crate::JobReportCursor) {
+                self.inner.restore_job_report_cursor(job, cursor);
+            }
+
+            fn deliver_steering_guidance(
+                &mut self,
+                job: JobId,
+                guidance: &[crate::SteeringGuidance],
+            ) {
+                self.inner.deliver_steering_guidance(job, guidance);
             }
         }
 
         #[test]
-        fn rejects_mismatched_and_uncorrelated_cancel_acks_without_wedging_job() {
+        fn rejects_mismatched_cancel_acks_without_wedging_job() {
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
                 let tag = GuardTag::const_new::<1>();
@@ -10076,28 +10639,20 @@ pub(in crate::coordinator) mod coordinator {
                 let cancel_ev = coord.request_cancel(j1).ok()?.id();
                 assert_eq!(coord.worker().cancel_tokens, vec![(j1, cancel_ev)]);
 
-                // 1. Bare uncorrelated CancelAcknowledged is refused and does NOT wedge j1.
-                coord
-                    .worker_mut()
-                    .inner
-                    .reports
-                    .push_back(WorkerReport::CancelAcknowledged { job: j1 });
-                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
-                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
-
-                // 2. Wrong cancel_event token is refused with CancelRequestMismatch.
+                // 1. Wrong cancel_event token is refused with CancelRequestMismatch without wedging j1.
                 let wrong_ev = EventId::try_new(1, 1).ok()?;
-                coord.worker_mut().inner.reports.push_back(
-                    WorkerReport::CancelAcknowledgedWithToken { job: j1, cancel_event: wrong_ev },
-                );
+                coord.worker_mut().inner.reports.push_back(WorkerReport::CancelAcknowledged {
+                    job: j1,
+                    cancel_event: wrong_ev,
+                });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                 assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
 
-                // 3. Matching token transitions Running -> CancelObserved, and recovery
+                // 2. Matching token transitions Running -> CancelObserved, and recovery
                 //    reconciles an unacknowledged matching token idempotently while
                 //    redelivering the exact cancel_event token.
                 let matching =
-                    WorkerReport::CancelAcknowledgedWithToken { job: j1, cancel_event: cancel_ev };
+                    WorkerReport::CancelAcknowledged { job: j1, cancel_event: cancel_ev };
                 coord.worker_mut().inner.reports.push_back(matching.clone());
                 let mut w_unacked = coord.worker().clone();
                 assert_eq!(w_unacked.poll_durable_report(), Some(matching));
@@ -10601,8 +11156,11 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                drop(coord.request_cancel(j1).ok()?);
-                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged { job: j1 });
+                let cancel_event = coord.request_cancel(j1).ok()?.id();
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event });
                 // Fail persistence of CancelAcknowledged once so it stays in pending_report.
                 coord.store_mut().fail_accept = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
@@ -11041,7 +11599,9 @@ pub(in crate::coordinator) mod coordinator {
 
                 let mut old_snap = FloodDurableWorker::new();
                 old_snap.session = before.worker().session;
-                old_snap.unacked = Some(WorkerReport::CancelAcknowledged { job: j1 });
+                let bogus_ev = EventId::try_new(9, 1).ok()?;
+                old_snap.unacked =
+                    Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event: bogus_ev });
 
                 let mut newer_snap = FloodDurableWorker::new();
                 newer_snap.session = before.worker().session;
@@ -11089,7 +11649,6 @@ pub(in crate::coordinator) mod coordinator {
                     super::super::super::PendingWorkerReport::new(
                         WorkerReport::Started { job: j1 },
                         None,
-                        false,
                         false,
                     ),
                 );
@@ -11230,11 +11789,11 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 cancel_coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(cancel_coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                drop(cancel_coord.request_cancel(j1).ok()?);
+                let cancel_event = cancel_coord.request_cancel(j1).ok()?.id();
 
                 let unowned_with_ack = DurableMockWorker {
                     session: cancel_coord.worker().session,
-                    unacked: Some(WorkerReport::CancelAcknowledged { job: j1 }),
+                    unacked: Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event }),
                     ..DurableMockWorker::default()
                 };
                 *cancel_coord.worker_mut() = unowned_with_ack;
@@ -11305,7 +11864,6 @@ pub(in crate::coordinator) mod coordinator {
 
         struct ConfigurableTokenWorker {
             session: WorkerSessionSlot,
-            require_token: bool,
             unacked: Option<WorkerReport<String>>,
         }
 
@@ -11313,7 +11871,7 @@ pub(in crate::coordinator) mod coordinator {
             fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
                 Ok(())
             }
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
             fn producer_provenance(
                 &self,
                 _job: &DispatchedJob<String>,
@@ -11334,8 +11892,8 @@ pub(in crate::coordinator) mod coordinator {
                     self.unacked = None;
                 }
             }
-            fn requires_cancel_token(&self) -> bool {
-                self.require_token
+            fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+                WorkerJobOwnership::Unknown
             }
             fn session_binding(&self) -> Option<SessionBinding> {
                 self.session.binding()
@@ -11343,10 +11901,11 @@ pub(in crate::coordinator) mod coordinator {
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
                 self.session.bind_or_verify(binding).map_err(WorkerSessionError::AlreadyBound)
             }
+            impl_unit_retaining_worker_tail!(String);
         }
 
         #[test]
-        fn pending_cancel_ack_preserves_originating_requires_cancel_token_across_worker_swap() {
+        fn pending_mismatched_cancel_ack_remains_refused_across_worker_swap() {
             let checked = (|| -> Option<()> {
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
@@ -11354,11 +11913,7 @@ pub(in crate::coordinator) mod coordinator {
                 let mut coord = Coordinator::new(
                     FailingStore::new(false, false, false),
                     InMemoryPatternCatalog::new(),
-                    ConfigurableTokenWorker {
-                        session: WorkerSessionSlot::new(),
-                        require_token: true,
-                        unacked: None,
-                    },
+                    ConfigurableTokenWorker { session: WorkerSessionSlot::new(), unacked: None },
                     DeterministicEnv::new(),
                     SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                     ContextStore::<String>::new(),
@@ -11374,15 +11929,16 @@ pub(in crate::coordinator) mod coordinator {
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 drop(coord.request_cancel(j1).ok()?);
 
-                // Token-enforcing worker emits untokened CancelAcknowledged; persist fails transiently.
-                coord.worker_mut().unacked = Some(WorkerReport::CancelAcknowledged { job: j1 });
+                // Worker emits mismatched CancelAcknowledged token; persist fails transiently.
+                let wrong_ev = EventId::try_new(9, 1).ok()?;
+                coord.worker_mut().unacked =
+                    Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event: wrong_ev });
                 coord.store_mut().fail_reject = true;
                 assert!(matches!(coord.tick(), Err(RuntimeError::Store(_))));
 
-                // Swap to non-token worker (require_token: false); pending report MUST still be refused!
+                // Swap to replacement worker; pending mismatched report MUST still be refused!
                 let session = coord.worker().session;
-                *coord.worker_mut() =
-                    ConfigurableTokenWorker { session, require_token: false, unacked: None };
+                *coord.worker_mut() = ConfigurableTokenWorker { session, unacked: None };
                 coord.store_mut().fail_reject = false;
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
                 assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
@@ -11549,7 +12105,7 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, job: JobId) {
+            fn send_cancel(&mut self, job: JobId, _signal: crate::CancelSignal) {
                 self.cancelled.push(job);
             }
 
@@ -11564,9 +12120,31 @@ pub(in crate::coordinator) mod coordinator {
                 self.reports.pop_front()
             }
 
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<SizedBytesItem>> {
+                self.poll_report()
+            }
+
             fn acknowledge_report(&mut self, job: JobId) {
                 self.acked.push(job);
             }
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<SizedBytesItem>> {
+                None
+            }
+
+            fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+                WorkerJobOwnership::Unknown
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                None
+            }
+
+            fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                Ok(())
+            }
+
+            impl_unit_retaining_worker_tail!(SizedBytesItem);
         }
 
         pub(in crate::coordinator) fn build_side_sibling_workflow()
@@ -12511,41 +13089,32 @@ pub(in crate::coordinator) mod coordinator {
                     &WorkerReport::<String>::RetryEvidence { job: j1, evidence: retry_ev },
                 ));
 
-                // translate_worker_report with requires_cancel_token = true while job is Submitted
-                // (not Running) and while Running with cancel_requested = false.
+                // translate_worker_report translates CancelAcknowledged with its exact cancel_event.
                 let catalog = InMemoryPatternCatalog::<CapabilityId, GuardTag>::new();
                 let mut contexts = coord.contexts().clone();
                 let mut sink = crate::event_store::NoopContextSink;
+                let probe_ev = EventId::try_new(1, 77).ok()?;
                 assert_eq!(
                     crate::coordinator::translate_worker_report(
                         &coord.persisted,
                         &catalog,
                         &mut contexts,
                         &mut sink,
-                        true,
-                        &WorkerReport::<String>::CancelAcknowledged { job: j1 },
+                        &WorkerReport::<String>::CancelAcknowledged {
+                            job: j1,
+                            cancel_event: probe_ev,
+                        },
                     ),
                     Ok((
-                        symbiote_kernel::Command::AcknowledgeCancel { job: j1, cancel_event: None },
+                        symbiote_kernel::Command::AcknowledgeCancel {
+                            job: j1,
+                            cancel_event: probe_ev,
+                        },
                         None,
                     ))
                 );
                 coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
                 assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                assert_eq!(
-                    crate::coordinator::translate_worker_report(
-                        &coord.persisted,
-                        &catalog,
-                        &mut contexts,
-                        &mut sink,
-                        true,
-                        &WorkerReport::<String>::CancelAcknowledged { job: j1 },
-                    ),
-                    Ok((
-                        symbiote_kernel::Command::AcknowledgeCancel { job: j1, cancel_event: None },
-                        None,
-                    ))
-                );
 
                 // apply_coordinator_command_with_id domain refusal returns RuntimeError::Refused.
                 let bad_ev = EventId::try_new(1, 500).ok()?;
@@ -12686,12 +13255,30 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, job: JobId) {
+            fn send_cancel(&mut self, job: JobId, _signal: crate::CancelSignal) {
                 self.cancelled.push(job);
             }
 
             fn poll_report(&mut self) -> Option<WorkerReport<String>> {
                 self.reports.pop_front()
+            }
+
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+                self.poll_report()
+            }
+
+            fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+                None
+            }
+
+            fn acknowledge_report(&mut self, _job: JobId) {}
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+                None
+            }
+
+            fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+                None
             }
 
             fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -12718,6 +13305,64 @@ pub(in crate::coordinator) mod coordinator {
 
             fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
                 self.now
+            }
+
+            fn session_binding(&self) -> Option<SessionBinding> {
+                None
+            }
+
+            fn retention_state(&self) -> crate::WorkerRetentionState {
+                crate::WorkerRetentionState::Clean
+            }
+
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                crate::verify_worker_session_binding(
+                    self.session_binding(),
+                    self.retention_state(),
+                    expected,
+                )
+            }
+
+            fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+                Ok(())
+            }
+
+            fn session_initial_context(&self) -> Option<&Context<String>> {
+                None
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                crate::verify_worker_session_context_match(
+                    self.verify_session_binding(expected),
+                    self.session_binding(),
+                    self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                    expected,
+                )
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<String>,
+            ) -> Result<(), WorkerSessionError> {
+                self.verify_session_binding_with_context(binding, initial_context)?;
+                self.bind_session(binding)
+            }
+
+            fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: crate::JobReportCursor) {}
+
+            fn deliver_steering_guidance(
+                &mut self,
+                _job: JobId,
+                _guidance: &[crate::SteeringGuidance],
+            ) {
             }
         }
 
@@ -12755,10 +13400,10 @@ pub(in crate::coordinator) mod coordinator {
             coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
             assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
             let cancel_ev = coord.request_cancel(j1).ok()?.id();
-            coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledgedWithToken {
-                job: j1,
-                cancel_event: cancel_ev,
-            });
+            coord
+                .worker_mut()
+                .reports
+                .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event: cancel_ev });
             let ack_ev = match coord.tick().ok()? {
                 TickOutcome::Progressed(accepted) => accepted.id(),
                 _ => return None,
@@ -13287,7 +13932,7 @@ pub(in crate::coordinator) mod coordinator {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, _job: JobId, _signal: crate::CancelSignal) {}
 
             fn poll_report(&mut self) -> Option<WorkerReport<String>> {
                 self.reports.pop_front().map(|(r, _)| r)
@@ -13301,6 +13946,10 @@ pub(in crate::coordinator) mod coordinator {
                 let report = next.0.clone();
                 self.unacked = Some(next);
                 Some(report)
+            }
+
+            fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+                None
             }
 
             fn acknowledge_report(&mut self, job: JobId) {
@@ -13323,6 +13972,17 @@ pub(in crate::coordinator) mod coordinator {
                 } else {
                     WorkerJobOwnership::Unknown
                 }
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: crate::JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                None
             }
 
             fn producer_provenance(
@@ -13351,9 +14011,29 @@ pub(in crate::coordinator) mod coordinator {
                 }
             }
 
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                crate::verify_worker_session_binding(
+                    self.session_binding(),
+                    self.retention_state(),
+                    expected,
+                )
+            }
+
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
                 let retention = self.retention_state();
                 self.session.bind_or_verify_binding_with_state(binding, retention)
+            }
+
+            fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: crate::JobReportCursor) {}
+
+            fn deliver_steering_guidance(
+                &mut self,
+                _job: JobId,
+                _guidance: &[crate::SteeringGuidance],
+            ) {
             }
 
             fn verify_session_binding_with_context(
@@ -14090,10 +14770,10 @@ pub(in crate::coordinator) mod coordinator {
                 }
                 c2.worker_mut().reports.push_back((WorkerReport::Started { job: j1 }, None));
                 assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                drop(c2.request_cancel(j1).ok()?);
+                let cancel_event = c2.request_cancel(j1).ok()?.id();
                 c2.worker_mut()
                     .reports
-                    .push_back((WorkerReport::CancelAcknowledged { job: j1 }, None));
+                    .push_back((WorkerReport::CancelAcknowledged { job: j1, cancel_event }, None));
                 assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 let _ = c2.worker_mut();
                 assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));

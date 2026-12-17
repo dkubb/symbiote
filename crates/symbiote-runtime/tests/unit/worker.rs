@@ -2,13 +2,21 @@ use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
 };
 use symbiote_context::{Context, EffectiveInput};
+use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId,
 };
 use symbiote_petri::{GuardTag, TransitionId};
 
-use super::{DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport};
-use crate::domain::{SessionBinding, WorkerJobOwnership, WorkerRetentionState};
+use super::{
+    CancelSignal, DispatchedJob, ExpansionProposal, JobDeadlineTarget, SequencedWorkerReport,
+    WorkerError, WorkerPort, WorkerReport, retention_state_from_unacknowledged,
+    verify_worker_session_binding, verify_worker_session_context_match,
+};
+use crate::domain::{
+    JobReportCursor, JobReportSeq, SessionBinding, WorkerJobOwnership, WorkerRetentionState,
+    WorkerSessionError,
+};
 
 mod expansion_proposal {
     use super::*;
@@ -137,8 +145,7 @@ mod worker_report {
                             RetryWitnessId::const_new::<7>(),
                         ),
                     },
-                    WorkerReport::CancelAcknowledged { job },
-                    WorkerReport::CancelAcknowledgedWithToken { job, cancel_event },
+                    WorkerReport::CancelAcknowledged { job, cancel_event },
                     WorkerReport::Succeeded {
                         job,
                         outcome: GuardTag::const_new::<1>(),
@@ -164,36 +171,45 @@ mod worker_messages {
 
     #[test]
     fn constructs_dispatched_job_and_all_report_variants() {
-        let job = JobId::const_new::<1>();
-        let dispatched = DispatchedJob {
-            job_id: job,
-            scope: ROOT_SCOPE_ID,
-            transition: TransitionId::const_new::<1>(),
-            input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::<u8>::empty()),
-            deadline_epoch_ms: Some(EpochMillis::from_millis(5_000)),
-        };
-        assert_eq!(dispatched.job_id, job);
-        assert_eq!(dispatched.deadline_epoch_ms, Some(EpochMillis::from_millis(5_000)));
+        let checked =
+            EventId::try_new(1, 2).ok().map(|cancel_event| {
+                let job = JobId::const_new::<1>();
+                let dispatched = DispatchedJob {
+                    job_id: job,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(
+                        CapabilityId::const_new::<1>(),
+                        Context::<u8>::empty(),
+                    ),
+                    deadline_epoch_ms: Some(EpochMillis::from_millis(5_000)),
+                };
+                assert_eq!(dispatched.job_id, job);
+                assert_eq!(dispatched.deadline_epoch_ms, Some(EpochMillis::from_millis(5_000)));
 
-        let reports = [
-            WorkerReport::<u8>::Started { job },
-            WorkerReport::InDoubt { job },
-            WorkerReport::Reconciled { job },
-            WorkerReport::RetryEvidence {
-                job,
-                evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>()),
-            },
-            WorkerReport::CancelAcknowledged { job },
-            WorkerReport::Succeeded {
-                job,
-                outcome: GuardTag::const_new::<1>(),
-                context_delta: vec![42],
-                expansion: None,
-            },
-            WorkerReport::Failed { job, reason: FailureKind::TimedOut },
-            WorkerReport::LateNotification { job, detail: "late".to_owned() },
-        ];
-        assert_eq!(reports.len(), 8);
+                let reports = [
+                    WorkerReport::<u8>::Started { job },
+                    WorkerReport::InDoubt { job },
+                    WorkerReport::Reconciled { job },
+                    WorkerReport::RetryEvidence {
+                        job,
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::const_new::<7>(),
+                        ),
+                    },
+                    WorkerReport::CancelAcknowledged { job, cancel_event },
+                    WorkerReport::Succeeded {
+                        job,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec![42],
+                        expansion: None,
+                    },
+                    WorkerReport::Failed { job, reason: FailureKind::TimedOut },
+                    WorkerReport::LateNotification { job, detail: "late".to_owned() },
+                ];
+                assert_eq!(reports.len(), 8);
+            });
+        assert_eq!(checked, Some(()));
     }
 
     #[cfg(feature = "serde")]
@@ -229,6 +245,50 @@ mod worker_messages {
     }
 }
 
+mod cancel_signal {
+    use super::*;
+
+    mod cancel_event {
+        use super::*;
+
+        #[test]
+        fn returns_event_id_for_requested_and_none_for_fence_retired() {
+            let checked = EventId::try_new(1, 7).ok().map(|ev| {
+                let requested = CancelSignal::Requested(ev);
+                let fence = CancelSignal::FenceRetired;
+                assert_eq!(requested.cancel_event(), Some(ev));
+                assert_eq!(fence.cancel_event(), None);
+                #[cfg(feature = "serde")]
+                {
+                    let req_json = serde_json::to_string(&requested).ok();
+                    assert_eq!(
+                        req_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<CancelSignal>(s).ok()),
+                        Some(requested)
+                    );
+                    let fence_json = serde_json::to_string(&fence).ok();
+                    assert_eq!(
+                        fence_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<CancelSignal>(s).ok()),
+                        Some(fence)
+                    );
+                    assert!(serde_json::from_str::<CancelSignal>(r#""Unknown""#).is_err());
+                    assert!(serde_json::from_str::<CancelSignal>("123").is_err());
+                    assert!(
+                        serde_json::from_str::<CancelSignal>(
+                            r#"{"Requested":{"producer":1,"seq":7,"extra":true}}"#
+                        )
+                        .is_err()
+                    );
+                }
+            });
+            assert_eq!(checked, Some(()));
+        }
+    }
+}
+
 mod worker_port {
     use std::collections::VecDeque;
 
@@ -244,19 +304,106 @@ mod worker_port {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: JobId) {}
+        fn send_cancel(&mut self, _job: JobId, _signal: CancelSignal) {}
 
         fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
             self.reports.pop_front()
         }
 
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<u8>> {
+            self.poll_report()
+        }
+
+        fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<u8>> {
+            None
+        }
+
+        fn acknowledge_report(&mut self, _job: JobId) {}
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
+            None
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+            None
+        }
+
+        fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+            WorkerJobOwnership::Unknown
+        }
+
+        fn next_job_deadline(
+            &self,
+            _target: JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+
         fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
             crate::ProducerProvenance::Synthetic
+        }
+
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+
+        fn session_binding(&self) -> Option<SessionBinding> {
+            None
+        }
+
+        fn retention_state(&self) -> WorkerRetentionState {
+            retention_state_from_unacknowledged(self.unacknowledged_report().is_some())
+        }
+
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_binding(self.session_binding(), self.retention_state(), expected)
+        }
+
+        fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+            Ok(())
+        }
+
+        fn session_initial_context(&self) -> Option<&Context<u8>> {
+            None
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
         }
     }
 
     #[test]
-    fn default_methods_delegate_poll_report_and_report_unknown_ownership() {
+    fn explicit_stateless_worker_methods_report_unknown_ownership_and_clean_retention() {
         let job = JobId::const_new::<5>();
         let mut worker = MinimalWorker::default();
         worker.reports.push_back(WorkerReport::Started { job });
@@ -273,44 +420,106 @@ mod worker_port {
         assert_eq!(worker.bind_session(binding), Ok(()));
         assert_eq!(worker.session_binding(), None);
         assert_eq!(worker.poll_durable_report(), Some(WorkerReport::Started { job }));
+        assert_eq!(worker.poll_sequenced_report(), None);
         worker.acknowledge_report(job);
         assert_eq!(worker.poll_durable_report(), None);
         assert_eq!(worker.job_ownership(job), WorkerJobOwnership::Unknown);
     }
 
     #[test]
-    fn default_retention_state_returns_retaining_work_when_unacknowledged_report_is_present() {
-        struct UnackedWorker(JobId);
+    fn retention_state_from_unacknowledged_classifies_clean_and_retaining() {
+        assert_eq!(retention_state_from_unacknowledged(false), WorkerRetentionState::Clean);
+        assert_eq!(retention_state_from_unacknowledged(true), WorkerRetentionState::RetainingWork);
+    }
 
-        impl WorkerPort<u8> for UnackedWorker {
-            fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
+    mod verify_worker_session_binding {
+        use super::*;
+        use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+        #[test]
+        fn classifies_clean_dirty_matching_and_foreign_bindings() {
+            let binding = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<1>(),
+                SessionOriginDigest::from_bytes(b"ctx-verify"),
+            );
+            let other = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<2>(),
+                SessionOriginDigest::from_bytes(b"ctx-verify-other"),
+            );
+            assert_eq!(
+                super::verify_worker_session_binding(None, WorkerRetentionState::Clean, binding),
                 Ok(())
-            }
-
-            fn send_cancel(&mut self, _job: JobId) {}
-
-            fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
-                None
-            }
-
-            fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
-                Some(WorkerReport::Started { job: self.0 })
-            }
-
-            fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
-                crate::ProducerProvenance::Synthetic
-            }
+            );
+            assert_eq!(
+                super::verify_worker_session_binding(
+                    None,
+                    WorkerRetentionState::RetainingWork,
+                    binding
+                ),
+                Err(WorkerSessionError::DirtyUnbound)
+            );
+            assert_eq!(
+                super::verify_worker_session_binding(
+                    Some(binding),
+                    WorkerRetentionState::RetainingWork,
+                    binding
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                super::verify_worker_session_binding(
+                    Some(other),
+                    WorkerRetentionState::Clean,
+                    binding
+                ),
+                Err(WorkerSessionError::AlreadyBound(other))
+            );
         }
+    }
 
-        let worker = UnackedWorker(JobId::const_new::<9>());
-        assert_eq!(worker.retention_state(), WorkerRetentionState::RetainingWork);
+    mod verify_worker_session_context_match {
+        use super::*;
+        use crate::domain::{SessionOriginDigest, WorkerSessionError};
+
+        #[test]
+        fn rejects_context_mismatch_and_propagates_binding_errors() {
+            let binding = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<1>(),
+                SessionOriginDigest::from_bytes(b"ctx-match"),
+            );
+            let other = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<2>(),
+                SessionOriginDigest::from_bytes(b"ctx-match-other"),
+            );
+            assert_eq!(
+                super::verify_worker_session_context_match(Ok(()), Some(binding), true, binding),
+                Ok(())
+            );
+            assert_eq!(
+                super::verify_worker_session_context_match(Ok(()), Some(binding), false, binding),
+                Err(WorkerSessionError::AlreadyBound(binding))
+            );
+            assert_eq!(
+                super::verify_worker_session_context_match(Ok(()), None, false, binding),
+                Err(WorkerSessionError::AlreadyBound(binding))
+            );
+            assert_eq!(
+                super::verify_worker_session_context_match(
+                    Err(WorkerSessionError::AlreadyBound(other)),
+                    Some(other),
+                    true,
+                    binding
+                ),
+                Err(WorkerSessionError::AlreadyBound(other))
+            );
+        }
     }
 
     mod unacknowledged_report_seq {
         use super::*;
 
         #[test]
-        fn defaults_to_none_on_unsequenced_workers() {
+        fn returns_none_on_unsequenced_workers() {
             let worker = MinimalWorker::default();
             assert_eq!(worker.unacknowledged_report_seq(), None);
         }
@@ -320,7 +529,7 @@ mod worker_port {
         use super::*;
 
         #[test]
-        fn defaults_to_no_op_on_unsequenced_workers() {
+        fn accepts_cursor_on_unsequenced_workers() {
             let mut worker = MinimalWorker::default();
             worker.restore_job_report_cursor(
                 JobId::const_new::<1>(),
@@ -334,7 +543,7 @@ mod worker_port {
         use super::*;
 
         #[test]
-        fn defaults_to_none_on_minimal_worker() {
+        fn returns_none_on_minimal_worker() {
             let worker = MinimalWorker::default();
             assert_eq!(worker.session_initial_context(), None);
         }
@@ -342,104 +551,18 @@ mod worker_port {
 
     mod verify_session_binding_with_context {
         use super::*;
-        use crate::domain::{SessionOriginDigest, WorkerSessionError};
+        use crate::domain::SessionOriginDigest;
 
         #[test]
-        fn checks_binding_and_initial_context_when_present() {
-            struct CtxWorker {
-                binding: Option<SessionBinding>,
-                ctx: Option<Context<u8>>,
-            }
-            impl WorkerPort<u8> for CtxWorker {
-                fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
-                    Ok(())
-                }
-                fn send_cancel(&mut self, _job: JobId) {}
-                fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
-                    None
-                }
-                fn producer_provenance(
-                    &self,
-                    _job: &DispatchedJob<u8>,
-                ) -> crate::ProducerProvenance {
-                    crate::ProducerProvenance::Synthetic
-                }
-                fn session_binding(&self) -> Option<SessionBinding> {
-                    self.binding
-                }
-                fn session_initial_context(&self) -> Option<&Context<u8>> {
-                    self.ctx.as_ref()
-                }
-            }
+        fn delegates_through_explicit_context_match_helper() {
             let binding = SessionBinding::new(
                 symbiote_kernel::SessionId::const_new::<1>(),
                 SessionOriginDigest::from_bytes(b"ctx-verify"),
             );
-            let other = SessionBinding::new(
-                symbiote_kernel::SessionId::const_new::<2>(),
-                SessionOriginDigest::from_bytes(b"ctx-verify-other"),
-            );
             let ctx_a = Context::try_new(vec![1u8]).unwrap_or_else(|_| Context::empty());
-            let ctx_b = Context::try_new(vec![2u8]).unwrap_or_else(|_| Context::empty());
-            let without_ctx = CtxWorker { binding: Some(binding), ctx: None };
-            assert_eq!(without_ctx.verify_session_binding_with_context(binding, &ctx_a), Ok(()));
-            let worker = CtxWorker { binding: Some(binding), ctx: Some(ctx_a.clone()) };
-            assert_eq!(worker.verify_session_binding_with_context(binding, &ctx_a), Ok(()));
-            assert_eq!(
-                worker.verify_session_binding_with_context(binding, &ctx_b),
-                Err(WorkerSessionError::AlreadyBound(binding))
-            );
-            assert_eq!(
-                worker.verify_session_binding_with_context(other, &ctx_a),
-                Err(WorkerSessionError::AlreadyBound(binding))
-            );
-        }
-    }
-
-    mod bind_session_with_context {
-        use super::*;
-        use crate::domain::{SessionOriginDigest, WorkerSessionError};
-
-        #[test]
-        fn delegates_to_verify_and_bind_session() {
-            struct RejectingWorker(SessionBinding);
-
-            impl WorkerPort<u8> for RejectingWorker {
-                fn dispatch(&mut self, _job: DispatchedJob<u8>) -> Result<(), WorkerError> {
-                    Ok(())
-                }
-                fn send_cancel(&mut self, _job: JobId) {}
-                fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
-                    None
-                }
-                fn producer_provenance(
-                    &self,
-                    _job: &DispatchedJob<u8>,
-                ) -> crate::ProducerProvenance {
-                    crate::ProducerProvenance::Synthetic
-                }
-                fn session_binding(&self) -> Option<SessionBinding> {
-                    Some(self.0)
-                }
-            }
-
-            let binding = SessionBinding::new(
-                symbiote_kernel::SessionId::const_new::<2>(),
-                SessionOriginDigest::from_bytes(b"ctx-bind"),
-            );
-            let other = SessionBinding::new(
-                symbiote_kernel::SessionId::const_new::<3>(),
-                SessionOriginDigest::from_bytes(b"ctx-bind-other"),
-            );
-            let ctx = Context::try_new(vec![7u8]).unwrap_or_else(|_| Context::empty());
             let mut worker = MinimalWorker::default();
-            assert_eq!(worker.bind_session_with_context(binding, &ctx), Ok(()));
-
-            let mut foreign = RejectingWorker(other);
-            assert_eq!(
-                foreign.bind_session_with_context(binding, &ctx),
-                Err(WorkerSessionError::AlreadyBound(other))
-            );
+            assert_eq!(worker.verify_session_binding_with_context(binding, &ctx_a), Ok(()));
+            assert_eq!(worker.bind_session_with_context(binding, &ctx_a), Ok(()));
         }
     }
 }
@@ -1280,7 +1403,7 @@ mod ordered_worker_port {
     #[derive(Default, Clone)]
     struct StubWorker {
         reports: VecDeque<WorkerReport<u8>>,
-        cancels: Vec<(JobId, Option<symbiote_event_log::EventId>)>,
+        cancels: Vec<(JobId, CancelSignal)>,
         deadline: Option<symbiote_kernel::EpochMillis>,
         now_epoch: Option<symbiote_kernel::EpochMillis>,
         reject_dispatch: bool,
@@ -1294,24 +1417,38 @@ mod ordered_worker_port {
             Ok(())
         }
 
-        fn send_cancel(&mut self, job: JobId) {
-            self.cancels.push((job, None));
+        fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+            self.cancels.push((job, signal));
         }
 
         fn producer_provenance(&self, _job: &DispatchedJob<u8>) -> crate::ProducerProvenance {
             crate::ProducerProvenance::Synthetic
         }
 
-        fn send_cancel_with_token(
-            &mut self,
-            job: JobId,
-            cancel_event: symbiote_event_log::EventId,
-        ) {
-            self.cancels.push((job, Some(cancel_event)));
-        }
-
         fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
             self.reports.pop_front()
+        }
+
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<u8>> {
+            self.poll_report()
+        }
+
+        fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<u8>> {
+            None
+        }
+
+        fn acknowledge_report(&mut self, _job: JobId) {}
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
+            None
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+            None
+        }
+
+        fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+            WorkerJobOwnership::Unknown
         }
 
         fn next_job_deadline(
@@ -1323,6 +1460,60 @@ mod ordered_worker_port {
 
         fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
             self.now_epoch
+        }
+
+        fn session_binding(&self) -> Option<SessionBinding> {
+            None
+        }
+
+        fn retention_state(&self) -> WorkerRetentionState {
+            WorkerRetentionState::Clean
+        }
+
+        fn verify_session_binding(
+            &self,
+            expected: SessionBinding,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_binding(self.session_binding(), self.retention_state(), expected)
+        }
+
+        fn bind_session(&mut self, _binding: SessionBinding) -> Result<(), WorkerSessionError> {
+            Ok(())
+        }
+
+        fn session_initial_context(&self) -> Option<&Context<u8>> {
+            None
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            expected: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                expected,
+            )
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            binding: SessionBinding,
+            initial_context: &Context<u8>,
+        ) -> Result<(), WorkerSessionError> {
+            self.verify_session_binding_with_context(binding, initial_context)?;
+            self.bind_session(binding)
+        }
+
+        fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
         }
     }
 
@@ -1343,9 +1534,42 @@ mod ordered_worker_port {
                 Ok(())
             }
 
-            fn send_cancel(&mut self, _job: JobId) {}
+            fn send_cancel(&mut self, _job: JobId, _signal: CancelSignal) {}
 
             fn poll_report(&mut self) -> Option<WorkerReport<u8>> {
+                None
+            }
+
+            fn poll_durable_report(&mut self) -> Option<WorkerReport<u8>> {
+                None
+            }
+
+            fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<u8>> {
+                None
+            }
+
+            fn acknowledge_report(&mut self, _job: JobId) {}
+
+            fn unacknowledged_report(&self) -> Option<WorkerReport<u8>> {
+                None
+            }
+
+            fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+                None
+            }
+
+            fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+                WorkerJobOwnership::Unknown
+            }
+
+            fn next_job_deadline(
+                &self,
+                _target: JobDeadlineTarget,
+            ) -> Option<symbiote_kernel::EpochMillis> {
+                None
+            }
+
+            fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
                 None
             }
 
@@ -1365,9 +1589,55 @@ mod ordered_worker_port {
                 }
             }
 
+            fn verify_session_binding(
+                &self,
+                expected: SessionBinding,
+            ) -> Result<(), WorkerSessionError> {
+                verify_worker_session_binding(
+                    self.session_binding(),
+                    self.retention_state(),
+                    expected,
+                )
+            }
+
             fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
                 let retention = self.retention_state();
                 self.session.bind_or_verify_with_state(binding, retention)
+            }
+
+            fn session_initial_context(&self) -> Option<&Context<u8>> {
+                None
+            }
+
+            fn verify_session_binding_with_context(
+                &self,
+                expected: SessionBinding,
+                initial_context: &Context<u8>,
+            ) -> Result<(), WorkerSessionError> {
+                verify_worker_session_context_match(
+                    self.verify_session_binding(expected),
+                    self.session_binding(),
+                    self.session_initial_context().is_none_or(|ctx| ctx == initial_context),
+                    expected,
+                )
+            }
+
+            fn bind_session_with_context(
+                &mut self,
+                binding: SessionBinding,
+                initial_context: &Context<u8>,
+            ) -> Result<(), WorkerSessionError> {
+                self.verify_session_binding_with_context(binding, initial_context)?;
+                self.bind_session(binding)
+            }
+
+            fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+            fn deliver_steering_guidance(
+                &mut self,
+                _job: JobId,
+                _guidance: &[crate::SteeringGuidance],
+            ) {
             }
         }
 
@@ -1703,15 +1973,59 @@ mod ordered_worker_port {
             use super::*;
 
             #[test]
-            fn forwards_cancel_and_tokenized_cancel_to_inner_worker() {
+            fn forwards_cancel_signals_to_inner_worker() {
                 let job = JobId::const_new::<11>();
                 let checked = symbiote_event_log::EventId::try_new(1, 5).ok().map(|token| {
                     let mut port = OrderedWorkerPort::new(StubWorker::default());
-                    port.send_cancel(job);
-                    port.send_cancel_with_token(job, token);
-                    assert_eq!(port.inner().cancels, vec![(job, None), (job, Some(token))]);
+                    port.send_cancel(job, CancelSignal::FenceRetired);
+                    port.send_cancel(job, CancelSignal::Requested(token));
+                    assert_eq!(
+                        port.inner().cancels,
+                        vec![
+                            (job, CancelSignal::FenceRetired),
+                            (job, CancelSignal::Requested(token)),
+                        ]
+                    );
                 });
                 assert_eq!(checked, Some(()));
+            }
+        }
+
+        mod poll_sequenced_report {
+            use super::*;
+
+            #[test]
+            fn drains_ordered_sequenced_reports_and_updates_last_acknowledged() {
+                let job = JobId::const_new::<12>();
+                let dispatched = DispatchedJob {
+                    job_id: job,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
+                    deadline_epoch_ms: None,
+                };
+                let mut port = OrderedWorkerPort::new(StubWorker::default());
+                assert_eq!(port.dispatch(dispatched), Ok(()));
+                assert_eq!(port.poll_sequenced_report(), None);
+                let seq1 = SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<1>(),
+                    report: WorkerReport::Started { job },
+                };
+                let seq2 = SequencedWorkerReport {
+                    seq: JobReportSeq::const_new::<2>(),
+                    report: WorkerReport::Failed { job, reason: FailureKind::TimedOut },
+                };
+                assert_eq!(port.enqueue_sequenced_report(seq2.clone()), Ok(()));
+                assert_eq!(port.poll_sequenced_report(), None);
+                assert_eq!(port.enqueue_sequenced_report(seq1.clone()), Ok(()));
+                assert_eq!(port.poll_durable_report(), Some(seq1.report.clone()));
+                assert_eq!(port.poll_sequenced_report(), Some(seq1));
+                assert_eq!(port.poll_sequenced_report(), Some(seq2));
+                assert_eq!(
+                    port.orderer().last_acknowledged_seq(job),
+                    Some(JobReportSeq::const_new::<2>())
+                );
+                assert_eq!(port.poll_sequenced_report(), None);
             }
         }
 

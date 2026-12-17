@@ -170,7 +170,7 @@ pub struct ReconcileSummary {
 /// that no orphaned external subprocess still owns the targeted `Job`s.
 #[derive(Default)]
 struct ReconcileWorker {
-    binding: Option<SessionBinding>,
+    session: symbiote_runtime::WorkerSessionContextSlot<String>,
 }
 
 impl WorkerPort<String> for ReconcileWorker {
@@ -180,28 +180,39 @@ impl WorkerPort<String> for ReconcileWorker {
         ))
     }
 
+    fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
+
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         None
     }
 
-    fn send_cancel(&mut self, _job: JobId) {}
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        None
+    }
+
+    fn poll_sequenced_report(&mut self) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+        None
+    }
+
+    fn acknowledge_report(&mut self, _job: JobId) {}
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        None
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+        None
+    }
 
     fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
         WorkerJobOwnership::Unknown
     }
 
-    fn session_binding(&self) -> Option<SessionBinding> {
-        self.binding
-    }
-
-    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
-        if let Some(existing) = self.binding
-            && existing != binding
-        {
-            return Err(WorkerSessionError::AlreadyBound(existing));
-        }
-        self.binding = Some(binding);
-        Ok(())
+    fn next_job_deadline(
+        &self,
+        _target: symbiote_runtime::JobDeadlineTarget,
+    ) -> Option<symbiote_runtime::EpochMillis> {
+        None
     }
 
     fn producer_provenance(
@@ -209,6 +220,75 @@ impl WorkerPort<String> for ReconcileWorker {
         _job: &DispatchedJob<String>,
     ) -> symbiote_runtime::ProducerProvenance {
         symbiote_runtime::ProducerProvenance::Synthetic
+    }
+
+    fn current_epoch_millis(&self) -> Option<symbiote_runtime::EpochMillis> {
+        None
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+        symbiote_runtime::WorkerRetentionState::Clean
+    }
+
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        symbiote_runtime::verify_worker_session_binding(
+            self.session.binding(),
+            symbiote_runtime::WorkerRetentionState::Clean,
+            expected,
+        )
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.session.bind_or_verify_binding_with_state(
+            binding,
+            symbiote_runtime::WorkerRetentionState::Clean,
+        )
+    }
+
+    fn session_initial_context(&self) -> Option<&symbiote_context::Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &symbiote_context::Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.session.verify_with_state(
+            expected,
+            initial_context,
+            symbiote_runtime::WorkerRetentionState::Clean,
+        )
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &symbiote_context::Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.session.bind_or_verify_with_state(
+            binding,
+            initial_context,
+            symbiote_runtime::WorkerRetentionState::Clean,
+        )
+    }
+
+    fn restore_job_report_cursor(
+        &mut self,
+        _job: JobId,
+        _cursor: symbiote_runtime::JobReportCursor,
+    ) {
+    }
+
+    fn deliver_steering_guidance(
+        &mut self,
+        _job: JobId,
+        _guidance: &[symbiote_runtime::SteeringGuidance],
+    ) {
     }
 }
 

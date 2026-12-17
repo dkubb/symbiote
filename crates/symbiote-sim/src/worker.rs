@@ -3,15 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use symbiote_atlas::{ModelName, PatternId, sequence};
+use symbiote_context::Context;
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, FailureKind, JobId, RetrySafetyEvidence, RetryWitnessId, ScopeInstanceId,
 };
 use symbiote_petri::{GuardTag, MAX_PLACES, TransitionId};
 use symbiote_runtime::{
-    DispatchedJob, ExpansionProposal, ProducerPatternRef, ProducerProvenance, ProviderName,
-    RecordedProducer, SessionBinding, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    CancelSignal, DispatchedJob, EpochMillis, ExpansionProposal, JobDeadlineTarget,
+    JobReportCursor, JobReportSeq, ProducerPatternRef, ProducerProvenance, ProviderName,
+    RecordedProducer, SequencedWorkerReport, SessionBinding, SteeringGuidance, WorkerError,
+    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionContextSlot,
+    WorkerSessionError, verify_worker_session_binding,
 };
 
 use crate::fault::{FaultProfile, Percent};
@@ -22,6 +25,11 @@ const MAX_TRANSITION_RETRIES: usize = 2;
 
 /// Sentinel nonexistent `JobId` used by hostile report probes to exercise `UnknownJob` refusals.
 const HOSTILE_UNKNOWN_JOB_ID: JobId = JobId::const_new::<999_999>();
+
+/// Bogus `EventId` used by hostile `CancelAcknowledged` probes to exercise kernel refusal.
+fn hostile_probe_event_id() -> Option<EventId> {
+    EventId::try_new(999, 1).ok()
+}
 
 /// Programmable execution behavior registered for one simulated atomic `CapabilityId`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +128,7 @@ pub struct SimWorker {
     in_flight: Vec<InFlightJob>,
     ready_reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
-    session: WorkerSessionSlot,
+    session: WorkerSessionContextSlot<String>,
     expanded_capabilities: BTreeSet<CapabilityId>,
     expanded_scopes: BTreeSet<(ScopeInstanceId, CapabilityId)>,
     cancel_requested_jobs: BTreeSet<JobId>,
@@ -152,7 +160,7 @@ impl SimWorker {
             in_flight: Vec::new(),
             ready_reports: VecDeque::new(),
             unacked_report: None,
-            session: WorkerSessionSlot::new(),
+            session: WorkerSessionContextSlot::new(),
             expanded_capabilities: BTreeSet::new(),
             expanded_scopes: BTreeSet::new(),
             cancel_requested_jobs: BTreeSet::new(),
@@ -434,7 +442,7 @@ impl SimWorker {
             InFlightPhase::CancelRace { ack_first: false } => {
                 self.success_won_cancel_races += 1;
                 let winning_success = self.build_success_report(&entry.job, false);
-                Some(vec![winning_success, self.cancel_ack_report(job_id)])
+                Some(vec![winning_success, self.cancel_ack_report(job_id)?])
             }
         }
     }
@@ -468,13 +476,12 @@ impl SimWorker {
         batch
     }
 
-    fn cancel_ack_report(&self, job: JobId) -> WorkerReport<String> {
+    fn cancel_ack_report(&self, job: JobId) -> Option<WorkerReport<String>> {
         self.cancel_tokens
             .get(&job)
             .copied()
-            .map_or(WorkerReport::CancelAcknowledged { job }, |cancel_event| {
-                WorkerReport::CancelAcknowledgedWithToken { job, cancel_event }
-            })
+            .or_else(hostile_probe_event_id)
+            .map(|cancel_event| WorkerReport::CancelAcknowledged { job, cancel_event })
     }
 
     fn advance_cancel_ack_first(
@@ -484,7 +491,11 @@ impl SimWorker {
         let job_id = job.job_id;
         self.observed_cancel_races += 1;
         let stale_success = self.build_success_report(job, false);
-        let mut batch = vec![self.cancel_ack_report(job_id), stale_success];
+        let mut batch = Vec::with_capacity(4);
+        if let Some(ack) = self.cancel_ack_report(job_id) {
+            batch.push(ack);
+        }
+        batch.push(stale_success);
         if self.rng.chance_percent(self.hostile_report_pct.as_u8()) {
             self.hostile_reports_injected += 1;
             let illegal_reason = if self.rng.chance_percent(50) {
@@ -510,24 +521,25 @@ impl SimWorker {
         }
         self.hostile_reports_injected += 1;
         let probe = match self.rng.next_usize_below(5) {
-            0 => WorkerReport::Succeeded {
+            0 => Some(WorkerReport::Succeeded {
                 job: job_id,
                 outcome: GuardTag::const_new::<1>(),
                 context_delta: vec!["hostile-early-success".to_owned()],
                 expansion: None,
-            },
-            1 => WorkerReport::Reconciled { job: job_id },
-            2 => WorkerReport::RetryEvidence {
+            }),
+            1 => Some(WorkerReport::Reconciled { job: job_id }),
+            2 => Some(WorkerReport::RetryEvidence {
                 job: job_id,
                 evidence: RetrySafetyEvidence::explicit_policy(RetryWitnessId::from(job_id)),
-            },
-            3 => WorkerReport::CancelAcknowledged { job: job_id },
-            _ => WorkerReport::LateNotification {
+            }),
+            3 => hostile_probe_event_id()
+                .map(|cancel_event| WorkerReport::CancelAcknowledged { job: job_id, cancel_event }),
+            _ => Some(WorkerReport::LateNotification {
                 job: job_id,
                 detail: "hostile premature late notification on submitted job".to_owned(),
-            },
+            }),
         };
-        vec![probe]
+        probe.into_iter().collect()
     }
 
     fn hostile_probes_for_in_doubt(&mut self, job_id: JobId) -> Vec<WorkerReport<String>> {
@@ -536,19 +548,20 @@ impl SimWorker {
         }
         self.hostile_reports_injected += 1;
         let probe = match self.rng.next_usize_below(3) {
-            0 => WorkerReport::Succeeded {
+            0 => Some(WorkerReport::Succeeded {
                 job: job_id,
                 outcome: GuardTag::const_new::<1>(),
                 context_delta: vec!["hostile-indoubt-success".to_owned()],
                 expansion: None,
-            },
-            1 => WorkerReport::CancelAcknowledged { job: job_id },
-            _ => WorkerReport::LateNotification {
+            }),
+            1 => hostile_probe_event_id()
+                .map(|cancel_event| WorkerReport::CancelAcknowledged { job: job_id, cancel_event }),
+            _ => Some(WorkerReport::LateNotification {
                 job: job_id,
                 detail: "hostile premature late notification on in-doubt job".to_owned(),
-            },
+            }),
         };
-        vec![probe]
+        probe.into_iter().collect()
     }
 
     fn hostile_probes_for_running(&mut self, job_id: JobId) -> Vec<WorkerReport<String>> {
@@ -557,20 +570,21 @@ impl SimWorker {
         }
         self.hostile_reports_injected += 1;
         let probe = match self.rng.next_usize_below(6) {
-            0 => WorkerReport::CancelAcknowledged { job: job_id },
-            1 => WorkerReport::Started { job: job_id },
-            2 => WorkerReport::Reconciled { job: job_id },
-            3 => WorkerReport::RetryEvidence {
+            0 => hostile_probe_event_id()
+                .map(|cancel_event| WorkerReport::CancelAcknowledged { job: job_id, cancel_event }),
+            1 => Some(WorkerReport::Started { job: job_id }),
+            2 => Some(WorkerReport::Reconciled { job: job_id }),
+            3 => Some(WorkerReport::RetryEvidence {
                 job: job_id,
                 evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::from(job_id)),
-            },
-            4 => WorkerReport::LateNotification {
+            }),
+            4 => Some(WorkerReport::LateNotification {
                 job: job_id,
                 detail: "hostile premature late notification on running job".to_owned(),
-            },
-            _ => WorkerReport::Started { job: HOSTILE_UNKNOWN_JOB_ID },
+            }),
+            _ => Some(WorkerReport::Started { job: HOSTILE_UNKNOWN_JOB_ID }),
         };
-        vec![probe]
+        probe.into_iter().collect()
     }
 
     fn step_dispatched(&mut self, entry: &mut InFlightJob) -> WorkerReport<String> {
@@ -686,7 +700,10 @@ impl WorkerPort<String> for SimWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
+    fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
+        if let CancelSignal::Requested(cancel_event) = signal {
+            let _ = self.cancel_tokens.insert(job, cancel_event);
+        }
         let _ = self.cancel_requested_jobs.insert(job);
         for entry in &mut self.in_flight {
             if entry.job.job_id == job {
@@ -709,15 +726,6 @@ impl WorkerPort<String> for SimWorker {
         }
     }
 
-    fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
-        let _ = self.cancel_tokens.insert(job, cancel_event);
-        self.send_cancel(job);
-    }
-
-    fn requires_cancel_token(&self) -> bool {
-        true
-    }
-
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
         if let Some(report) = self.unacked_report.take() {
             return Some(report);
@@ -734,6 +742,10 @@ impl WorkerPort<String> for SimWorker {
         Some(next)
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
+        None
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
             self.unacked_report = None;
@@ -742,6 +754,10 @@ impl WorkerPort<String> for SimWorker {
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.unacked_report.clone()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
+        None
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -756,6 +772,14 @@ impl WorkerPort<String> for SimWorker {
         } else {
             WorkerJobOwnership::Unknown
         }
+    }
+
+    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+        None
+    }
+
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        None
     }
 
     fn session_binding(&self) -> Option<SessionBinding> {
@@ -773,10 +797,39 @@ impl WorkerPort<String> for SimWorker {
         }
     }
 
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        verify_worker_session_binding(self.session.binding(), self.retention_state(), expected)
+    }
+
     fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
         let retention = self.retention_state();
-        self.session.bind_or_verify_with_state(binding, retention)
+        self.session.bind_or_verify_binding_with_state(binding, retention)
     }
+
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        self.session.verify_with_state(expected, initial_context, self.retention_state())
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: SessionBinding,
+        initial_context: &Context<String>,
+    ) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_with_state(binding, initial_context, retention)
+    }
+
+    fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
+
+    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
         ProviderName::try_new("sim".to_owned()).map_or(ProducerProvenance::Synthetic, |provider| {

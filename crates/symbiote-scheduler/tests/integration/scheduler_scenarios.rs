@@ -258,9 +258,9 @@ fn sched_04_plan_submissions_blocks_across_all_admitted_phases() -> TestResult {
         producer_descriptor_id: None,
     })?;
     let _ = drv.ok(Command::MarkRunning { job: JobId::const_new::<3>() })?;
-    let _ = drv.ok(Command::RequestCancel { job: JobId::const_new::<3>() })?;
-    let _ =
-        drv.ok(Command::AcknowledgeCancel { job: JobId::const_new::<3>(), cancel_event: None })?;
+    let cancel_ev = drv.ok(Command::RequestCancel { job: JobId::const_new::<3>() })?;
+    let _ = drv
+        .ok(Command::AcknowledgeCancel { job: JobId::const_new::<3>(), cancel_event: cancel_ev })?;
 
     // Both InDoubt and CancelObserved count as admitted -> capacity 2 full, J4 queued.
     assert_eq!(

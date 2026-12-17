@@ -2186,7 +2186,7 @@ enum LoopJobPhase {
     InDoubt { will_retry: bool },
     AwaitingRetry,
     Running,
-    CancelTimedOut,
+    CancelTimedOut(symbiote_event_log::EventId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2201,14 +2201,14 @@ struct LoopInFlight {
 struct AdversarialLoopWorker {
     rng: SimRng,
     profile: FaultProfile,
-    session: symbiote_runtime::WorkerSessionSlot,
+    session: symbiote_runtime::WorkerSessionContextSlot<String>,
     in_flight: Vec<LoopInFlight>,
     ready_reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
     retry_counts: BTreeMap<(symbiote_kernel::ScopeInstanceId, TransitionId), usize>,
     forced_chain_done: bool,
     child_splices_done: BTreeSet<symbiote_kernel::ScopeInstanceId>,
-    cancel_requested_jobs: BTreeSet<JobId>,
+    cancel_requested_jobs: BTreeMap<JobId, symbiote_event_log::EventId>,
 }
 
 impl AdversarialLoopWorker {
@@ -2216,14 +2216,14 @@ impl AdversarialLoopWorker {
         Self {
             rng: SimRng::new(seed),
             profile,
-            session: symbiote_runtime::WorkerSessionSlot::new(),
+            session: symbiote_runtime::WorkerSessionContextSlot::new(),
             in_flight: Vec::new(),
             ready_reports: VecDeque::new(),
             unacked_report: None,
             retry_counts: BTreeMap::new(),
             forced_chain_done: false,
             child_splices_done: BTreeSet::new(),
-            cancel_requested_jobs: BTreeSet::new(),
+            cancel_requested_jobs: BTreeMap::new(),
         }
     }
 
@@ -2273,27 +2273,27 @@ impl AdversarialLoopWorker {
                         entry.phase = LoopJobPhase::InDoubt { will_retry };
                         batches.push(vec![WorkerReport::InDoubt { job: job_id }]);
                     } else {
-                        entry.phase = if self.cancel_requested_jobs.contains(&job_id) {
-                            LoopJobPhase::CancelTimedOut
-                        } else {
-                            LoopJobPhase::Running
-                        };
+                        entry.phase = self
+                            .cancel_requested_jobs
+                            .get(&job_id)
+                            .copied()
+                            .map_or(LoopJobPhase::Running, LoopJobPhase::CancelTimedOut);
                         batches.push(vec![WorkerReport::Started { job: job_id }]);
                     }
                     next_in_flight.push(entry);
                 }
                 LoopJobPhase::InDoubt { will_retry: false } => {
-                    entry.phase = if self.cancel_requested_jobs.contains(&job_id) {
-                        LoopJobPhase::CancelTimedOut
-                    } else {
-                        LoopJobPhase::Running
-                    };
+                    entry.phase = self
+                        .cancel_requested_jobs
+                        .get(&job_id)
+                        .copied()
+                        .map_or(LoopJobPhase::Running, LoopJobPhase::CancelTimedOut);
                     batches.push(vec![WorkerReport::Reconciled { job: job_id }]);
                     next_in_flight.push(entry);
                 }
                 LoopJobPhase::InDoubt { will_retry: true } => {
-                    if self.cancel_requested_jobs.contains(&job_id) {
-                        entry.phase = LoopJobPhase::CancelTimedOut;
+                    if let Some(&cancel_event) = self.cancel_requested_jobs.get(&job_id) {
+                        entry.phase = LoopJobPhase::CancelTimedOut(cancel_event);
                         batches.push(vec![WorkerReport::Reconciled { job: job_id }]);
                         next_in_flight.push(entry);
                         continue;
@@ -2320,12 +2320,12 @@ impl AdversarialLoopWorker {
                         batches.push(vec![report]);
                     }
                 }
-                LoopJobPhase::CancelTimedOut => {
+                LoopJobPhase::CancelTimedOut(cancel_event) => {
                     // Deliver CancelAcknowledged -> stale Succeeded (refused!) -> Failed(TimedOut)
                     // -> LateNotification (accepted on Failed!).
                     let stale_success = self.build_success(&entry.job);
                     batches.push(vec![
-                        WorkerReport::CancelAcknowledged { job: job_id },
+                        WorkerReport::CancelAcknowledged { job: job_id, cancel_event },
                         stale_success,
                         WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
                         WorkerReport::LateNotification {
@@ -2388,12 +2388,16 @@ impl WorkerPort<String> for AdversarialLoopWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
-        let _ = self.cancel_requested_jobs.insert(job);
+    fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
+        if let symbiote_runtime::CancelSignal::Requested(cancel_event) = signal {
+            let _ = self.cancel_requested_jobs.insert(job, cancel_event);
+        }
         for entry in &mut self.in_flight {
             if entry.job.job_id == job {
-                if entry.phase == LoopJobPhase::Running {
-                    entry.phase = LoopJobPhase::CancelTimedOut;
+                if entry.phase == LoopJobPhase::Running
+                    && let symbiote_runtime::CancelSignal::Requested(cancel_event) = signal
+                {
+                    entry.phase = LoopJobPhase::CancelTimedOut(cancel_event);
                 } else if entry.phase == (LoopJobPhase::InDoubt { will_retry: true }) {
                     entry.phase = LoopJobPhase::InDoubt { will_retry: false };
                 }
@@ -2417,6 +2421,10 @@ impl WorkerPort<String> for AdversarialLoopWorker {
         Some(next)
     }
 
+    fn poll_sequenced_report(&mut self) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+        None
+    }
+
     fn acknowledge_report(&mut self, job: JobId) {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
             self.unacked_report = None;
@@ -2425,6 +2433,10 @@ impl WorkerPort<String> for AdversarialLoopWorker {
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
         self.unacked_report.clone()
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+        None
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -2439,6 +2451,17 @@ impl WorkerPort<String> for AdversarialLoopWorker {
         } else {
             WorkerJobOwnership::Unknown
         }
+    }
+
+    fn next_job_deadline(
+        &self,
+        _target: symbiote_runtime::JobDeadlineTarget,
+    ) -> Option<symbiote_kernel::EpochMillis> {
+        None
+    }
+
+    fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+        None
     }
 
     fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
@@ -2458,12 +2481,58 @@ impl WorkerPort<String> for AdversarialLoopWorker {
         }
     }
 
+    fn verify_session_binding(
+        &self,
+        expected: symbiote_runtime::SessionBinding,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        symbiote_runtime::verify_worker_session_binding(
+            self.session.binding(),
+            self.retention_state(),
+            expected,
+        )
+    }
+
     fn bind_session(
         &mut self,
         binding: symbiote_runtime::SessionBinding,
     ) -> Result<(), symbiote_runtime::WorkerSessionError> {
         let retention = self.retention_state();
-        self.session.bind_or_verify_with_state(binding, retention)
+        self.session.bind_or_verify_binding_with_state(binding, retention)
+    }
+
+    fn session_initial_context(&self) -> Option<&symbiote_context::Context<String>> {
+        self.session.initial_context()
+    }
+
+    fn verify_session_binding_with_context(
+        &self,
+        expected: symbiote_runtime::SessionBinding,
+        initial_context: &symbiote_context::Context<String>,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        self.session.verify_with_state(expected, initial_context, self.retention_state())
+    }
+
+    fn bind_session_with_context(
+        &mut self,
+        binding: symbiote_runtime::SessionBinding,
+        initial_context: &symbiote_context::Context<String>,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_with_state(binding, initial_context, retention)
+    }
+
+    fn restore_job_report_cursor(
+        &mut self,
+        _job: JobId,
+        _cursor: symbiote_runtime::JobReportCursor,
+    ) {
+    }
+
+    fn deliver_steering_guidance(
+        &mut self,
+        _job: JobId,
+        _guidance: &[symbiote_runtime::SteeringGuidance],
+    ) {
     }
 
     fn producer_provenance(

@@ -412,8 +412,8 @@ mod faulty_event_log_store {
             self.inner.dispatch(job)
         }
 
-        fn send_cancel(&mut self, job: JobId) {
-            self.inner.send_cancel(job);
+        fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
+            self.inner.send_cancel(job, signal);
         }
 
         fn producer_provenance(
@@ -434,6 +434,12 @@ mod faulty_event_log_store {
             self.inner.poll_durable_report()
         }
 
+        fn poll_sequenced_report(
+            &mut self,
+        ) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+            self.inner.poll_sequenced_report()
+        }
+
         fn acknowledge_report(&mut self, job: JobId) {
             if self.injected.front().is_some_and(|rep| rep.job_id() == job) {
                 drop(self.injected.pop_front());
@@ -446,12 +452,27 @@ mod faulty_event_log_store {
             self.injected.front().cloned().or_else(|| self.inner.unacknowledged_report())
         }
 
+        fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+            self.inner.unacknowledged_report_seq()
+        }
+
         fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
             if self.injected.iter().any(|rep| rep.job_id() == job) {
                 WorkerJobOwnership::Owned
             } else {
                 self.inner.job_ownership(job)
             }
+        }
+
+        fn next_job_deadline(
+            &self,
+            target: symbiote_runtime::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            self.inner.next_job_deadline(target)
+        }
+
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            self.inner.current_epoch_millis()
         }
 
         fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
@@ -466,11 +487,63 @@ mod faulty_event_log_store {
             }
         }
 
+        fn verify_session_binding(
+            &self,
+            expected: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_binding(
+                self.session_binding(),
+                self.retention_state(),
+                expected,
+            )
+        }
+
         fn bind_session(
             &mut self,
             binding: symbiote_runtime::SessionBinding,
         ) -> Result<(), symbiote_runtime::WorkerSessionError> {
             self.inner.bind_session(binding)
+        }
+
+        fn session_initial_context(&self) -> Option<&symbiote_runtime::Context<String>> {
+            self.inner.session_initial_context()
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            expected: symbiote_runtime::SessionBinding,
+            expected_initial_context: &symbiote_runtime::Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            symbiote_runtime::verify_worker_session_context_match(
+                self.verify_session_binding(expected),
+                self.session_binding(),
+                self.session_initial_context().is_none_or(|ctx| ctx == expected_initial_context),
+                expected,
+            )
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            binding: symbiote_runtime::SessionBinding,
+            initial_context: &symbiote_runtime::Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            self.inner.bind_session_with_context(binding, initial_context)
+        }
+
+        fn restore_job_report_cursor(
+            &mut self,
+            job: JobId,
+            cursor: symbiote_runtime::JobReportCursor,
+        ) {
+            self.inner.restore_job_report_cursor(job, cursor);
+        }
+
+        fn deliver_steering_guidance(
+            &mut self,
+            job: JobId,
+            guidance: &[symbiote_runtime::SteeringGuidance],
+        ) {
+            self.inner.deliver_steering_guidance(job, guidance);
         }
     }
 

@@ -260,9 +260,38 @@ mod observe_execution_soft_limits {
             Ok(())
         }
 
-        fn send_cancel(&mut self, _job: symbiote_kernel::JobId) {}
+        fn send_cancel(&mut self, _job: symbiote_kernel::JobId, _signal: crate::CancelSignal) {}
 
         fn poll_report(&mut self) -> Option<crate::WorkerReport<String>> {
+            None
+        }
+
+        fn poll_durable_report(&mut self) -> Option<crate::WorkerReport<String>> {
+            None
+        }
+
+        fn poll_sequenced_report(&mut self) -> Option<crate::SequencedWorkerReport<String>> {
+            None
+        }
+
+        fn acknowledge_report(&mut self, _job: symbiote_kernel::JobId) {}
+
+        fn unacknowledged_report(&self) -> Option<crate::WorkerReport<String>> {
+            None
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<crate::JobReportSeq> {
+            None
+        }
+
+        fn job_ownership(&self, _job: symbiote_kernel::JobId) -> crate::WorkerJobOwnership {
+            crate::WorkerJobOwnership::Unknown
+        }
+
+        fn next_job_deadline(
+            &self,
+            _target: crate::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
             None
         }
 
@@ -271,6 +300,66 @@ mod observe_execution_soft_limits {
             _job: &crate::DispatchedJob<String>,
         ) -> crate::ProducerProvenance {
             crate::ProducerProvenance::Synthetic
+        }
+
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+
+        fn session_binding(&self) -> Option<crate::SessionBinding> {
+            None
+        }
+
+        fn retention_state(&self) -> crate::WorkerRetentionState {
+            crate::WorkerRetentionState::Clean
+        }
+
+        fn verify_session_binding(
+            &self,
+            _expected: crate::SessionBinding,
+        ) -> Result<(), crate::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn bind_session(
+            &mut self,
+            _binding: crate::SessionBinding,
+        ) -> Result<(), crate::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn session_initial_context(&self) -> Option<&symbiote_context::Context<String>> {
+            None
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            _expected: crate::SessionBinding,
+            _initial_context: &symbiote_context::Context<String>,
+        ) -> Result<(), crate::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            _binding: crate::SessionBinding,
+            _initial_context: &symbiote_context::Context<String>,
+        ) -> Result<(), crate::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _cursor: crate::JobReportCursor,
+        ) {
+        }
+
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _guidance: &[crate::SteeringGuidance],
+        ) {
         }
     }
 

@@ -242,17 +242,31 @@ impl WorkerPort<String> for CancelTokenInnerWorker {
         Ok(())
     }
 
-    fn send_cancel(&mut self, _job: JobId) {}
-
-    fn send_cancel_with_token(&mut self, job: JobId, cancel_event: EventId) {
-        let _ = self.cancel_tokens.insert(job, cancel_event);
-    }
-
-    fn requires_cancel_token(&self) -> bool {
-        true
+    fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
+        if let symbiote_runtime::CancelSignal::Requested(cancel_event) = signal {
+            let _ = self.cancel_tokens.insert(job, cancel_event);
+        }
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        None
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        None
+    }
+
+    fn poll_sequenced_report(&mut self) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+        None
+    }
+
+    fn acknowledge_report(&mut self, _job: JobId) {}
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        None
+    }
+
+    fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
         None
     }
 
@@ -268,6 +282,17 @@ impl WorkerPort<String> for CancelTokenInnerWorker {
         }
     }
 
+    fn next_job_deadline(
+        &self,
+        _target: symbiote_runtime::JobDeadlineTarget,
+    ) -> Option<symbiote_kernel::EpochMillis> {
+        None
+    }
+
+    fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+        None
+    }
+
     fn session_binding(&self) -> Option<SessionBinding> {
         self.session.binding()
     }
@@ -278,6 +303,19 @@ impl WorkerPort<String> for CancelTokenInnerWorker {
         } else {
             WorkerRetentionState::RetainingWork
         }
+    }
+
+    fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {
+        symbiote_runtime::verify_worker_session_binding(
+            self.session.binding(),
+            self.retention_state(),
+            expected,
+        )
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state();
+        self.session.bind_or_verify_binding_with_state(binding, retention)
     }
 
     fn session_initial_context(&self) -> Option<&Context<String>> {
@@ -298,6 +336,20 @@ impl WorkerPort<String> for CancelTokenInnerWorker {
         initial_context: &Context<String>,
     ) -> Result<(), WorkerSessionError> {
         self.session.bind_or_verify_with_state(binding, initial_context, self.retention_state())
+    }
+
+    fn restore_job_report_cursor(
+        &mut self,
+        _job: JobId,
+        _cursor: symbiote_runtime::JobReportCursor,
+    ) {
+    }
+
+    fn deliver_steering_guidance(
+        &mut self,
+        _job: JobId,
+        _guidance: &[symbiote_runtime::SteeringGuidance],
+    ) {
     }
 }
 
@@ -472,7 +524,7 @@ fn finish_ordered_cancel_session(
     for (seq, report) in [
         (
             JobReportSeq::const_new::<3>(),
-            WorkerReport::CancelAcknowledgedWithToken { job: side_id, cancel_event: cancel_ev_id },
+            WorkerReport::CancelAcknowledged { job: side_id, cancel_event: cancel_ev_id },
         ),
         (
             JobReportSeq::const_new::<4>(),
@@ -590,7 +642,7 @@ fn run_ordered_cancel_token_session(
             enqueue_seq(
                 &mut recovered_coord,
                 JobReportSeq::const_new::<2>(),
-                WorkerReport::CancelAcknowledgedWithToken { job: side_id, cancel_event: wrong_ev },
+                WorkerReport::CancelAcknowledged { job: side_id, cancel_event: wrong_ev },
                 failure,
             );
             let wrong_out = recovered_coord.tick().ok();

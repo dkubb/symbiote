@@ -36,7 +36,8 @@ use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, ManualClock, TickOutcome,
+    CancelSignal, Coordinator, DeterministicEnv, DispatchedJob, EventId, InMemoryEventLogStore,
+    ManualClock, TickOutcome,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -1428,7 +1429,10 @@ fn acli_13_cli_workers_record_structured_failure_diagnostics() {
         deadline_epoch_ms: None,
     };
     assert_eq!(sync_port.dispatch(cancel_job), Ok(()));
-    sync_port.send_cancel(JobId::const_new::<8>());
+    let Ok(cancel_event) = EventId::try_new(1, 8) else {
+        return;
+    };
+    sync_port.send_cancel(JobId::const_new::<8>(), CancelSignal::Requested(cancel_event));
     for _ in 0..3 {
         drop(sync_port.poll_report());
     }

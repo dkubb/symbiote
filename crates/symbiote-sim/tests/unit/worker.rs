@@ -3,7 +3,8 @@ use symbiote_context::{Context, EffectiveInput};
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::{
-    DispatchedJob, ExpansionProposal, WorkerJobOwnership, WorkerPort, WorkerReport,
+    CancelSignal, DispatchedJob, EventId, ExpansionProposal, WorkerJobOwnership, WorkerPort,
+    WorkerReport,
 };
 
 use super::{CancelRaceMode, CapabilityBehavior, SimWorker};
@@ -179,52 +180,61 @@ mod sim_worker {
 
     #[test]
     fn resolves_cancel_races_under_all_three_modes() {
-        let mut ack_worker = SimWorker::new(SimSeed(1), FaultProfile::clean())
-            .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
-        assert_eq!(ack_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
-        // send_cancel while Dispatched is honored once Started moves the job to Running.
-        ack_worker.send_cancel(JobId::const_new::<1>());
-        assert_eq!(ack_worker.step_delivery(), 1);
-        assert!(matches!(ack_worker.poll_report(), Some(WorkerReport::Started { .. })));
-        // Idempotent redelivery after Started does not disturb CancelRace state.
-        ack_worker.send_cancel(JobId::const_new::<1>());
-        assert_eq!(ack_worker.step_delivery(), 3);
-        assert_eq!(ack_worker.observed_cancel_races(), 1);
-        assert!(matches!(ack_worker.poll_report(), Some(WorkerReport::CancelAcknowledged { .. })));
-        assert!(matches!(ack_worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
-        assert_eq!(
-            ack_worker.poll_report(),
-            Some(WorkerReport::Failed {
-                job: JobId::const_new::<1>(),
-                reason: FailureKind::Cancelled,
-            })
-        );
+        let checked = EventId::try_new(1, 1).ok().map(|cancel_event| {
+            let mut ack_worker = SimWorker::new(SimSeed(1), FaultProfile::clean())
+                .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+            assert_eq!(ack_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+            // send_cancel while Dispatched is honored once Started moves the job to Running.
+            ack_worker.send_cancel(JobId::const_new::<1>(), CancelSignal::Requested(cancel_event));
+            assert_eq!(ack_worker.step_delivery(), 1);
+            assert!(matches!(ack_worker.poll_report(), Some(WorkerReport::Started { .. })));
+            // Idempotent redelivery after Started does not disturb CancelRace state.
+            ack_worker.send_cancel(JobId::const_new::<1>(), CancelSignal::Requested(cancel_event));
+            assert_eq!(ack_worker.step_delivery(), 3);
+            assert_eq!(ack_worker.observed_cancel_races(), 1);
+            assert!(matches!(
+                ack_worker.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { .. })
+            ));
+            assert!(matches!(ack_worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+            assert_eq!(
+                ack_worker.poll_report(),
+                Some(WorkerReport::Failed {
+                    job: JobId::const_new::<1>(),
+                    reason: FailureKind::Cancelled,
+                })
+            );
 
-        let mut succ_worker = SimWorker::new(SimSeed(2), FaultProfile::clean())
-            .with_cancel_race_mode(CancelRaceMode::AlwaysSuccessFirst);
-        assert_eq!(succ_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
-        assert_eq!(succ_worker.step_delivery(), 1);
-        drop(succ_worker.poll_report());
-        succ_worker.send_cancel(JobId::const_new::<1>());
-        assert_eq!(succ_worker.step_delivery(), 2);
-        assert_eq!(succ_worker.success_won_cancel_races(), 1);
-        assert!(matches!(succ_worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
-        assert!(matches!(succ_worker.poll_report(), Some(WorkerReport::CancelAcknowledged { .. })));
+            let mut succ_worker = SimWorker::new(SimSeed(2), FaultProfile::clean())
+                .with_cancel_race_mode(CancelRaceMode::AlwaysSuccessFirst);
+            assert_eq!(succ_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+            assert_eq!(succ_worker.step_delivery(), 1);
+            drop(succ_worker.poll_report());
+            succ_worker.send_cancel(JobId::const_new::<1>(), CancelSignal::Requested(cancel_event));
+            assert_eq!(succ_worker.step_delivery(), 2);
+            assert_eq!(succ_worker.success_won_cancel_races(), 1);
+            assert!(matches!(succ_worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+            assert!(matches!(
+                succ_worker.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { .. })
+            ));
 
-        // Randomized mode on isolated vs main-path jobs.
-        let mut rand_worker = SimWorker::new(SimSeed(5), FaultProfile::clean());
-        let _ = rand_worker.register_capability(
-            CapabilityId::const_new::<10>(),
-            CapabilityBehavior::ok("side").isolated(),
-        );
-        assert_eq!(rand_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
-        assert_eq!(rand_worker.dispatch(dispatched(2, 10, 2)), Ok(()));
-        assert_eq!(rand_worker.step_delivery(), 2);
-        while rand_worker.poll_report().is_some() {}
-        rand_worker.send_cancel(JobId::const_new::<1>());
-        rand_worker.send_cancel(JobId::const_new::<2>());
-        assert!(rand_worker.step_delivery() >= 4);
-        assert!(rand_worker.success_won_cancel_races() >= 1);
+            // Randomized mode on isolated vs main-path jobs.
+            let mut rand_worker = SimWorker::new(SimSeed(5), FaultProfile::clean());
+            let _ = rand_worker.register_capability(
+                CapabilityId::const_new::<10>(),
+                CapabilityBehavior::ok("side").isolated(),
+            );
+            assert_eq!(rand_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+            assert_eq!(rand_worker.dispatch(dispatched(2, 10, 2)), Ok(()));
+            assert_eq!(rand_worker.step_delivery(), 2);
+            while rand_worker.poll_report().is_some() {}
+            rand_worker.send_cancel(JobId::const_new::<1>(), CancelSignal::Requested(cancel_event));
+            rand_worker.send_cancel(JobId::const_new::<2>(), CancelSignal::Requested(cancel_event));
+            assert!(rand_worker.step_delivery() >= 4);
+            assert!(rand_worker.success_won_cancel_races() >= 1);
+        });
+        assert_eq!(checked, Some(()));
     }
 
     #[test]
@@ -670,52 +680,58 @@ mod sim_worker {
 
         #[test]
         fn honors_single_send_cancel_on_dispatched_and_reconciled_in_doubt_jobs() {
-            let j1 = JobId::const_new::<1>();
+            let checked = EventId::try_new(1, 1).ok().map(|cancel_event| {
+                let j1 = JobId::const_new::<1>();
 
-            // Direct SimWorker: one send_cancel while Dispatched cancels after Started.
-            let mut direct = SimWorker::new(SimSeed(41), FaultProfile::clean())
-                .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
-            assert_eq!(direct.dispatch(dispatched(1, 1, 1)), Ok(()));
-            direct.send_cancel(j1);
-            assert_eq!(direct.step_delivery(), 1);
-            assert_eq!(direct.poll_report(), Some(WorkerReport::Started { job: j1 }));
-            assert_eq!(direct.step_delivery(), 3);
-            assert_eq!(direct.observed_cancel_races(), 1);
-            assert_eq!(direct.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j1 }));
-            assert!(
-                matches!(direct.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j1)
-            );
-            assert_eq!(
-                direct.poll_report(),
-                Some(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled })
-            );
-
-            // InDoubt job that reconciles back to Running also honors earlier send_cancel.
-            let mut profile = FaultProfile::clean();
-            profile.in_doubt_pct = Percent::HUNDRED;
-            let mut in_doubt_worker = None;
-            for seed in 1u64..=32 {
-                let mut candidate = SimWorker::new(SimSeed(seed), profile)
+                // Direct SimWorker: one send_cancel while Dispatched cancels after Started.
+                let mut direct = SimWorker::new(SimSeed(41), FaultProfile::clean())
                     .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
-                assert_eq!(candidate.dispatch(dispatched(1, 1, 1)), Ok(()));
-                candidate.send_cancel(j1);
-                assert_eq!(candidate.step_delivery(), 1);
-                assert_eq!(candidate.poll_report(), Some(WorkerReport::InDoubt { job: j1 }));
-                assert_eq!(candidate.step_delivery(), 1);
-                if candidate.poll_report() == Some(WorkerReport::Reconciled { job: j1 }) {
-                    in_doubt_worker = Some(candidate);
-                    break;
-                }
-            }
-            assert!(in_doubt_worker.is_some());
-            if let Some(mut reconciled) = in_doubt_worker {
-                assert_eq!(reconciled.step_delivery(), 3);
-                assert_eq!(reconciled.observed_cancel_races(), 1);
+                assert_eq!(direct.dispatch(dispatched(1, 1, 1)), Ok(()));
+                direct.send_cancel(j1, CancelSignal::Requested(cancel_event));
+                assert_eq!(direct.step_delivery(), 1);
+                assert_eq!(direct.poll_report(), Some(WorkerReport::Started { job: j1 }));
+                assert_eq!(direct.step_delivery(), 3);
+                assert_eq!(direct.observed_cancel_races(), 1);
                 assert_eq!(
-                    reconciled.poll_report(),
-                    Some(WorkerReport::CancelAcknowledged { job: j1 })
+                    direct.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event })
                 );
-            }
+                assert!(
+                    matches!(direct.poll_report(), Some(WorkerReport::Succeeded { job, .. }) if job == j1)
+                );
+                assert_eq!(
+                    direct.poll_report(),
+                    Some(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled })
+                );
+
+                // InDoubt job that reconciles back to Running also honors earlier send_cancel.
+                let mut profile = FaultProfile::clean();
+                profile.in_doubt_pct = Percent::HUNDRED;
+                let mut in_doubt_worker = None;
+                for seed in 1u64..=32 {
+                    let mut candidate = SimWorker::new(SimSeed(seed), profile)
+                        .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+                    assert_eq!(candidate.dispatch(dispatched(1, 1, 1)), Ok(()));
+                    candidate.send_cancel(j1, CancelSignal::Requested(cancel_event));
+                    assert_eq!(candidate.step_delivery(), 1);
+                    assert_eq!(candidate.poll_report(), Some(WorkerReport::InDoubt { job: j1 }));
+                    assert_eq!(candidate.step_delivery(), 1);
+                    if candidate.poll_report() == Some(WorkerReport::Reconciled { job: j1 }) {
+                        in_doubt_worker = Some(candidate);
+                        break;
+                    }
+                }
+                assert!(in_doubt_worker.is_some());
+                if let Some(mut reconciled) = in_doubt_worker {
+                    assert_eq!(reconciled.step_delivery(), 3);
+                    assert_eq!(reconciled.observed_cancel_races(), 1);
+                    assert_eq!(
+                        reconciled.poll_report(),
+                        Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event })
+                    );
+                }
+            });
+            assert_eq!(checked, Some(()));
         }
 
         #[test]
@@ -823,16 +839,22 @@ mod sim_worker {
             assert_eq!(worker.step_delivery(), 0);
 
             // Cancelling an AwaitingRetry job must reconcile and finish cancel instead of stranding.
-            worker.send_cancel(j1);
-            assert_eq!(worker.step_delivery(), 1);
-            assert_eq!(worker.poll_report(), Some(WorkerReport::Reconciled { job: j1 }));
-            assert_eq!(worker.step_delivery(), 3);
-            assert_eq!(worker.poll_report(), Some(WorkerReport::CancelAcknowledged { job: j1 }));
-            let _stale_success = worker.poll_report();
-            assert_eq!(
-                worker.poll_report(),
-                Some(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled })
-            );
+            let checked = EventId::try_new(1, 1).ok().map(|cancel_event| {
+                worker.send_cancel(j1, CancelSignal::Requested(cancel_event));
+                assert_eq!(worker.step_delivery(), 1);
+                assert_eq!(worker.poll_report(), Some(WorkerReport::Reconciled { job: j1 }));
+                assert_eq!(worker.step_delivery(), 3);
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: j1, cancel_event })
+                );
+                let _stale_success = worker.poll_report();
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled })
+                );
+            });
+            assert_eq!(checked, Some(()));
         }
 
         #[test]
@@ -882,7 +904,6 @@ mod sim_worker {
                 let wf = sequence(vec![cap]).ok()?;
                 let worker = SimWorker::new(SimSeed(0), FaultProfile::clean())
                     .with_hostile_report_pct(Percent::HUNDRED);
-                assert!(worker.requires_cancel_token());
 
                 let mut coord = Coordinator::new(
                     InMemoryEventLogStore::new(),
@@ -951,17 +972,7 @@ mod sim_worker {
 
         use super::*;
 
-        mod requires_cancel_token {
-            use super::*;
-
-            #[test]
-            fn always_requires_authentic_cancel_tokens() {
-                let worker = SimWorker::new(SimSeed(1), FaultProfile::clean());
-                assert!(worker.requires_cancel_token());
-            }
-        }
-
-        mod send_cancel_with_token {
+        mod send_cancel {
             use super::*;
 
             #[test]
@@ -969,11 +980,11 @@ mod sim_worker {
                 let checked = EventId::try_new(1, 77).ok().map(|cancel_event| {
                     let job_id = JobId::const_new::<1>();
 
-                    // 1. AlwaysAckFirst emits CancelAcknowledgedWithToken before stale Succeeded.
+                    // 1. AlwaysAckFirst emits CancelAcknowledged before stale Succeeded.
                     let mut ack_first = SimWorker::new(SimSeed(5), FaultProfile::clean())
                         .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
                     assert_eq!(ack_first.dispatch(dispatched(1, 1, 1)), Ok(()));
-                    ack_first.send_cancel_with_token(job_id, cancel_event);
+                    ack_first.send_cancel(job_id, CancelSignal::Requested(cancel_event));
                     assert_eq!(ack_first.step_delivery(), 1);
                     assert_eq!(
                         ack_first.poll_report(),
@@ -982,10 +993,7 @@ mod sim_worker {
                     assert_eq!(ack_first.step_delivery(), 3);
                     assert_eq!(
                         ack_first.poll_report(),
-                        Some(WorkerReport::CancelAcknowledgedWithToken {
-                            job: job_id,
-                            cancel_event,
-                        })
+                        Some(WorkerReport::CancelAcknowledged { job: job_id, cancel_event })
                     );
                     assert!(matches!(
                         ack_first.poll_report(),
@@ -996,7 +1004,7 @@ mod sim_worker {
                         Some(WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled })
                     );
 
-                    // 2. AlwaysSuccessFirst emits Succeeded then CancelAcknowledgedWithToken.
+                    // 2. AlwaysSuccessFirst emits Succeeded then CancelAcknowledged.
                     let mut succ_first = SimWorker::new(SimSeed(6), FaultProfile::clean())
                         .with_cancel_race_mode(CancelRaceMode::AlwaysSuccessFirst);
                     assert_eq!(succ_first.dispatch(dispatched(1, 1, 1)), Ok(()));
@@ -1005,7 +1013,7 @@ mod sim_worker {
                         succ_first.poll_report(),
                         Some(WorkerReport::Started { job: job_id })
                     );
-                    succ_first.send_cancel_with_token(job_id, cancel_event);
+                    succ_first.send_cancel(job_id, CancelSignal::Requested(cancel_event));
                     assert_eq!(succ_first.step_delivery(), 2);
                     assert!(matches!(
                         succ_first.poll_report(),
@@ -1013,10 +1021,7 @@ mod sim_worker {
                     ));
                     assert_eq!(
                         succ_first.poll_report(),
-                        Some(WorkerReport::CancelAcknowledgedWithToken {
-                            job: job_id,
-                            cancel_event,
-                        })
+                        Some(WorkerReport::CancelAcknowledged { job: job_id, cancel_event })
                     );
                 });
                 assert_eq!(checked, Some(()));
@@ -1095,7 +1100,7 @@ mod sim_worker {
 
                 let mut cancel_worker = SimWorker::new(SimSeed(32), FaultProfile::clean());
                 assert_eq!(cancel_worker.retention_state(), WorkerRetentionState::Clean);
-                cancel_worker.send_cancel(JobId::const_new::<1>());
+                cancel_worker.send_cancel(JobId::const_new::<1>(), CancelSignal::FenceRetired);
                 assert_eq!(cancel_worker.dispatched_count(), 0);
                 assert!(!cancel_worker.has_pending_work());
                 assert_eq!(cancel_worker.retention_state(), WorkerRetentionState::RetainingWork);

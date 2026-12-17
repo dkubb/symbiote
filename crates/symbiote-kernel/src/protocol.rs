@@ -127,12 +127,11 @@ pub enum Command {
     AcknowledgeCancel {
         /// Target `JobId`.
         job: JobId,
-        /// Optional `EventId` of the active `Fact::CancelRequested` being acknowledged.
+        /// Accepted `EventId` of the active `Fact::CancelRequested` being acknowledged.
         ///
-        /// When supplied, the kernel rejects mismatched or stale cancellation tokens with
+        /// The kernel rejects mismatched or stale cancellation tokens with
         /// [`KernelError::CancelRequestMismatch`].
-        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
-        cancel_event: Option<EventId>,
+        cancel_event: EventId,
     },
     /// Report success for a `Running` `Job`, optionally proposing a child `WorkflowNet` expansion.
     ReportSuccess {
