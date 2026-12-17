@@ -274,7 +274,9 @@ mod check_fingerprint_match {
     use std::collections::BTreeMap;
 
     use symbiote_atlas::sequence;
-    use symbiote_kernel::{KernelToken, RevisionId};
+    use symbiote_kernel::{
+        INITIAL_REVISION_ID, KernelToken, RevisionId, SessionLateNotificationCount, SessionRunSalt,
+    };
     use symbiote_petri::{Marking, PlaceId};
 
     use super::super::OracleError;
@@ -314,6 +316,9 @@ mod check_fingerprint_match {
         }
         Some(StateFingerprint {
             session_id: None,
+            run_salt: None,
+            highest_revision: INITIAL_REVISION_ID,
+            session_late_notification_count: SessionLateNotificationCount::ZERO,
             admission_count,
             is_root_exited,
             root_exit_tokens: Vec::new(),
@@ -468,6 +473,54 @@ mod check_fingerprint_match {
                     Err(OracleError::StateMismatch { field: "late_notifications" })
                 };
                 prop_assert_eq!(check_fingerprint_match(&lhs, &rhs), expected);
+            }
+        }
+
+        #[test]
+        fn detects_run_salt_highest_revision_and_session_late_count_mismatches(
+            lhs_salt in proptest::option::of(1u64..=100),
+            rhs_salt in proptest::option::of(1u64..=100),
+            lhs_rev in 1u64..=8,
+            rhs_rev in 1u64..=8,
+            lhs_late_count in 0u16..=8,
+            rhs_late_count in 0u16..=8,
+        ) {
+            let lhs_base = build_fingerprint(0, false, false, 0, 0);
+            let rhs_base = build_fingerprint(0, false, false, 0, 0);
+            prop_assert!(lhs_base.is_some());
+            prop_assert!(rhs_base.is_some());
+            if let (Some(mut lhs), Some(mut rhs)) = (lhs_base, rhs_base) {
+                lhs.run_salt = lhs_salt
+                    .and_then(core::num::NonZeroU64::new)
+                    .and_then(|s| SessionRunSalt::try_new(s).ok());
+                rhs.run_salt = rhs_salt
+                    .and_then(core::num::NonZeroU64::new)
+                    .and_then(|s| SessionRunSalt::try_new(s).ok());
+                if let (Ok(lr), Ok(rr), Ok(lc), Ok(rc)) = (
+                    RevisionId::try_new(lhs_rev),
+                    RevisionId::try_new(rhs_rev),
+                    SessionLateNotificationCount::try_new(lhs_late_count),
+                    SessionLateNotificationCount::try_new(rhs_late_count),
+                ) {
+                    lhs.highest_revision = lr;
+                    rhs.highest_revision = rr;
+                    lhs.session_late_notification_count = lc;
+                    rhs.session_late_notification_count = rc;
+                    let expected = if lhs.run_salt != rhs.run_salt {
+                        Err(OracleError::StateMismatch { field: "run_salt" })
+                    } else if lhs.highest_revision != rhs.highest_revision {
+                        Err(OracleError::StateMismatch { field: "highest_revision" })
+                    } else if lhs.session_late_notification_count
+                        != rhs.session_late_notification_count
+                    {
+                        Err(OracleError::StateMismatch {
+                            field: "session_late_notification_count",
+                        })
+                    } else {
+                        Ok(())
+                    };
+                    prop_assert_eq!(check_fingerprint_match(&lhs, &rhs), expected);
+                }
             }
         }
     }

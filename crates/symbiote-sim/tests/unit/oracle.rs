@@ -6,7 +6,8 @@ use symbiote_event_log::{EventId, Proposal};
 use symbiote_kernel::{
     CapabilityId, Command, ExecutionState, FailureKind, INITIAL_REVISION_ID, JobId, KernelError,
     ROOT_SCOPE_ID, RetrySafetyEvidence, RetryWitnessId, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId,
+    ScopeInstanceId, ScopeOutputState, ScopeRollup, SessionId, SessionLateNotificationCount,
+    SessionRunSalt,
 };
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::{EventLogSnapshot, EventLogStore, InMemoryEventLogStore, StoreError};
@@ -811,6 +812,9 @@ mod check_fingerprint_match {
     fn sample_base_fingerprint() -> StateFingerprint {
         StateFingerprint {
             session_id: Some(SessionId::const_new::<1>()),
+            run_salt: None,
+            highest_revision: INITIAL_REVISION_ID,
+            session_late_notification_count: SessionLateNotificationCount::ZERO,
             admission_count: 1,
             is_root_exited: false,
             root_exit_tokens: Vec::new(),
@@ -940,6 +944,31 @@ mod check_fingerprint_match {
                     drop(fp.late_notifications.insert(JobId::const_new::<1>(), vec![eid]));
                 });
             });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn detects_mismatch_on_run_salt_revision_late_count_and_retry_evidence_fields() {
+        let checked = EventId::try_new(1, 1).ok().map(|eid| {
+            let base = sample_base_fingerprint();
+            assert_field_mismatch(&base, "run_salt", |fp| {
+                fp.run_salt = Some(SessionRunSalt::const_new::<77>());
+            });
+            assert_field_mismatch(&base, "highest_revision", |fp| {
+                fp.highest_revision = RevisionId::const_new::<2>();
+            });
+            assert_field_mismatch(&base, "session_late_notification_count", |fp| {
+                fp.session_late_notification_count = SessionLateNotificationCount::const_new::<1>();
+            });
+            assert_field_mismatch(&base, "retry_evidence_events", |fp| {
+                let mut inner = BTreeMap::new();
+                let _ = inner.insert(
+                    eid,
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
+                );
+                drop(fp.retry_evidence_events.insert(JobId::const_new::<1>(), inner));
+            });
+        });
         assert_eq!(checked, Some(()));
     }
 
@@ -1088,6 +1117,148 @@ mod check_step_invariants {
                 ),
                 Err(OracleError::ReplayFailed(KernelError::MissingContext(_)))
             ));
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    fn build_full_projection_state() -> Option<(ExecutionState, SessionRunSalt, EventId)> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let expansion = sequence(vec![CapabilityId::const_new::<2>()]).ok()?;
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        let salt = SessionRunSalt::const_new::<42>();
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        let ev_evidence = EventId::try_new(2, 2).ok()?;
+        let ev_succ = EventId::try_new(2, 5).ok()?;
+
+        let state = apply_seq(vec![
+            (
+                1,
+                1,
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                    run_salt: Some(salt),
+                },
+            ),
+            (1, 2, create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0])),
+            (1, 3, submit_cmd(j1)),
+            (2, 1, Command::MarkInDoubt { job: j1 }),
+            (
+                2,
+                2,
+                evid_cmd(
+                    j1,
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>()),
+                ),
+            ),
+            (
+                1,
+                4,
+                Command::RetryJob { superseded: j1, replacement: j2, evidence_event: ev_evidence },
+            ),
+            (2, 3, Command::RecordLateNotification { job: j1, detail: "late-ping".to_owned() }),
+            (1, 5, submit_cmd(j2)),
+            (2, 4, Command::MarkRunning { job: j2 }),
+            (2, 5, succeed_cmd(j2, ctx, tag, Some(expansion))),
+            (1, 6, splice_cmd(ROOT_SCOPE_ID, ev_succ, RevisionId::const_new::<2>())),
+        ])?;
+        Some((state, salt, ev_evidence))
+    }
+
+    #[test]
+    fn negative_controls_reject_injected_materialized_view_projection_defects() {
+        use std::collections::BTreeMap;
+
+        use super::super::verify_view_projection_against_facts;
+
+        let checked = build_full_projection_state().map(|(state, salt, ev_evidence)| {
+            let j1 = JobId::const_new::<1>();
+            let view = state.view();
+            let fp = StateFingerprint::from_view(&view);
+            assert_eq!(fp.run_salt, Some(salt));
+            assert_eq!(fp.highest_revision, RevisionId::const_new::<2>());
+            assert_eq!(
+                fp.session_late_notification_count,
+                SessionLateNotificationCount::const_new::<1>()
+            );
+            assert_eq!(
+                fp.retry_evidence_events.get(&j1).and_then(|m| m.get(&ev_evidence)).copied(),
+                view.retry_evidence(j1, ev_evidence).copied()
+            );
+            assert_eq!(check_step_invariants(&view, Capacity::const_new::<2>()), Ok(()));
+
+            let accepted = view.event_log().accepted();
+            let late_counts: BTreeMap<JobId, usize> = fp
+                .jobs
+                .keys()
+                .filter_map(|&job| {
+                    view.late_notification_count(job).map(|c| (job, usize::from(*c.as_inner())))
+                })
+                .collect();
+            let retry_counts: BTreeMap<JobId, usize> = fp
+                .jobs
+                .keys()
+                .filter_map(|&job| {
+                    view.retry_evidence_count(job).map(|c| (job, usize::from(*c.as_inner())))
+                })
+                .collect();
+            assert_eq!(
+                verify_view_projection_against_facts(accepted, &fp, &late_counts, &retry_counts),
+                Ok(())
+            );
+
+            let assert_fp_defect = |field: &'static str, mutate: fn(&mut StateFingerprint)| {
+                let mut mutated = fp.clone();
+                mutate(&mut mutated);
+                assert_eq!(
+                    verify_view_projection_against_facts(
+                        accepted,
+                        &mutated,
+                        &late_counts,
+                        &retry_counts,
+                    ),
+                    Err(OracleError::StateMismatch { field })
+                );
+            };
+            assert_fp_defect("retry_evidence_events", |m| {
+                drop(m.retry_evidence_events.remove(&JobId::const_new::<1>()));
+            });
+            assert_fp_defect("run_salt", |m| m.run_salt = None);
+            assert_fp_defect("highest_revision", |m| m.highest_revision = INITIAL_REVISION_ID);
+            assert_fp_defect("session_late_notification_count", |m| {
+                m.session_late_notification_count = SessionLateNotificationCount::ZERO;
+            });
+            assert_fp_defect("late_notifications", |m| {
+                drop(m.late_notifications.remove(&JobId::const_new::<1>()));
+            });
+
+            let mut bad_retry_counts = retry_counts.clone();
+            let _ = bad_retry_counts.insert(j1, 0);
+            assert_eq!(
+                verify_view_projection_against_facts(
+                    accepted,
+                    &fp,
+                    &late_counts,
+                    &bad_retry_counts,
+                ),
+                Err(OracleError::StateMismatch { field: "retry_evidence_count" })
+            );
+
+            let mut bad_late_counts = late_counts;
+            let _ = bad_late_counts.insert(j1, 0);
+            assert_eq!(
+                verify_view_projection_against_facts(
+                    accepted,
+                    &fp,
+                    &bad_late_counts,
+                    &retry_counts,
+                ),
+                Err(OracleError::StateMismatch { field: "late_notification_count" })
+            );
         });
         assert_eq!(checked, Some(()));
     }

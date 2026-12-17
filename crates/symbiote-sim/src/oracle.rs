@@ -7,9 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, CausalRecord, EventId};
 use symbiote_kernel::{
-    ArtifactDigest, CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact, JobId,
-    JobRecord, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence, RevisionId,
-    ScopeInstanceId, ScopeRollup, SessionId, SpliceAdmissibility, UnmatchedDataToken,
+    ArtifactDigest, CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact,
+    INITIAL_REVISION_ID, JobId, JobRecord, KernelError, KernelToken, ReadyTransition,
+    RetrySafetyEvidence, RevisionId, ScopeInstanceId, ScopeRollup, SessionId,
+    SessionLateNotificationCount, SessionRunSalt, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{
@@ -103,6 +104,12 @@ pub type ScopeContinuationMarkings = Vec<(RevisionId, Marking<KernelToken>)>;
 pub struct StateFingerprint {
     /// Active [`SessionId`], or `None` before `StartSession`.
     pub session_id: Option<SessionId>,
+    /// Persisted [`SessionRunSalt`] from `StartSession`, if any.
+    pub run_salt: Option<SessionRunSalt>,
+    /// Highest [`RevisionId`] assigned across all scopes in this `Session`.
+    pub highest_revision: RevisionId,
+    /// Bounded session-wide count of recorded late notifications.
+    pub session_late_notification_count: SessionLateNotificationCount,
     /// Active admitted `Job` count (`Submitted`, `Running`, `InDoubt`, `CancelObserved`).
     pub admission_count: usize,
     /// Whether at least one `Token` reached the root `WorkflowNet`'s `exit` place.
@@ -191,11 +198,12 @@ impl StateFingerprint {
                 Fact::LateNotificationRecorded { job, .. } => {
                     drop(late_notifications.insert(*job, view.late_notifications(*job).to_vec()));
                 }
-                Fact::RetryEvidenceRecorded { job, evidence, .. } => {
-                    let _ = retry_evidence_events
-                        .entry(*job)
-                        .or_default()
-                        .insert(event.id(), *evidence);
+                Fact::RetryEvidenceRecorded { job, .. } => {
+                    retry_evidence_events.entry(*job).or_default().extend(
+                        view.retry_evidence(*job, event.id())
+                            .copied()
+                            .map(|evidence| (event.id(), evidence)),
+                    );
                 }
                 Fact::SessionStarted { .. }
                 | Fact::CompositeEntered { .. }
@@ -215,6 +223,9 @@ impl StateFingerprint {
         }
         Self {
             session_id: view.session_id(),
+            run_salt: view.run_salt(),
+            highest_revision: view.highest_revision(),
+            session_late_notification_count: view.session_late_notification_count(),
             admission_count: view.admission_count(),
             is_root_exited: view.is_root_exited(),
             root_exit_tokens: view.root_exit_tokens(),
@@ -406,6 +417,15 @@ pub fn check_fingerprint_match(
     if expected.session_id != actual.session_id {
         return Err(OracleError::StateMismatch { field: "session_id" });
     }
+    if expected.run_salt != actual.run_salt {
+        return Err(OracleError::StateMismatch { field: "run_salt" });
+    }
+    if expected.highest_revision != actual.highest_revision {
+        return Err(OracleError::StateMismatch { field: "highest_revision" });
+    }
+    if expected.session_late_notification_count != actual.session_late_notification_count {
+        return Err(OracleError::StateMismatch { field: "session_late_notification_count" });
+    }
     if expected.admission_count != actual.admission_count {
         return Err(OracleError::StateMismatch { field: "admission_count" });
     }
@@ -513,6 +533,138 @@ fn verify_context_entries_bijection<Item: Clone + Eq + Hash + ContextItemBytes>(
     Ok(())
 }
 
+struct FactDerivedProjection {
+    run_salt: Option<SessionRunSalt>,
+    highest_revision: RevisionId,
+    late_notifications: BTreeMap<JobId, Vec<EventId>>,
+    session_late_notification_count: usize,
+    retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
+}
+
+impl FactDerivedProjection {
+    fn from_accepted(accepted: &[Accepted<Fact>]) -> Self {
+        let mut run_salt = None;
+        let mut highest_revision = INITIAL_REVISION_ID;
+        let mut late_notifications: BTreeMap<JobId, Vec<EventId>> = BTreeMap::new();
+        let mut session_late_notification_count = 0usize;
+        let mut retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> =
+            BTreeMap::new();
+        for event in accepted {
+            match event.payload() {
+                Fact::SessionStarted { run_salt: salt, .. } => {
+                    run_salt = *salt;
+                }
+                Fact::SpliceAdmitted { new_revision, .. } => {
+                    highest_revision = highest_revision.max(*new_revision);
+                }
+                Fact::LateNotificationRecorded { job, .. } => {
+                    late_notifications.entry(*job).or_default().push(event.id());
+                    session_late_notification_count += 1;
+                }
+                Fact::RetryEvidenceRecorded { job, evidence, .. } => {
+                    let _ = retry_evidence_events
+                        .entry(*job)
+                        .or_default()
+                        .insert(event.id(), *evidence);
+                }
+                Fact::JobCreated { .. }
+                | Fact::CompositeEntered { .. }
+                | Fact::CompositeEntryRejected { .. }
+                | Fact::CompositeExited { .. }
+                | Fact::JobSubmitted { .. }
+                | Fact::JobRunning { .. }
+                | Fact::JobInDoubt { .. }
+                | Fact::JobRetried { .. }
+                | Fact::CancelRequested { .. }
+                | Fact::CancelAcknowledged { .. }
+                | Fact::JobSucceeded { .. }
+                | Fact::JobFailed { .. }
+                | Fact::JobCancelled { .. }
+                | Fact::SpliceRejected { .. } => {}
+            }
+        }
+        for ids in late_notifications.values_mut() {
+            ids.sort();
+        }
+        Self {
+            run_salt,
+            highest_revision,
+            late_notifications,
+            session_late_notification_count,
+            retry_evidence_events,
+        }
+    }
+}
+
+fn verify_view_projection_against_facts(
+    accepted: &[Accepted<Fact>],
+    fp: &StateFingerprint,
+    late_counts: &BTreeMap<JobId, usize>,
+    retry_counts: &BTreeMap<JobId, usize>,
+) -> Result<(), OracleError> {
+    let expected = FactDerivedProjection::from_accepted(accepted);
+    if fp.run_salt != expected.run_salt {
+        return Err(OracleError::StateMismatch { field: "run_salt" });
+    }
+    if fp.highest_revision != expected.highest_revision {
+        return Err(OracleError::StateMismatch { field: "highest_revision" });
+    }
+    if usize::from(*fp.session_late_notification_count.as_inner())
+        != expected.session_late_notification_count
+    {
+        return Err(OracleError::StateMismatch { field: "session_late_notification_count" });
+    }
+    if fp.late_notifications != expected.late_notifications {
+        return Err(OracleError::StateMismatch { field: "late_notifications" });
+    }
+    let expected_late_counts: BTreeMap<JobId, usize> = fp
+        .jobs
+        .keys()
+        .map(|&job| (job, expected.late_notifications.get(&job).map_or(0, Vec::len)))
+        .collect();
+    if late_counts != &expected_late_counts {
+        return Err(OracleError::StateMismatch { field: "late_notification_count" });
+    }
+    if fp.retry_evidence_events != expected.retry_evidence_events {
+        return Err(OracleError::StateMismatch { field: "retry_evidence_events" });
+    }
+    let expected_retry_counts: BTreeMap<JobId, usize> = fp
+        .jobs
+        .keys()
+        .map(|&job| (job, expected.retry_evidence_events.get(&job).map_or(0, BTreeMap::len)))
+        .collect();
+    if retry_counts != &expected_retry_counts {
+        return Err(OracleError::StateMismatch { field: "retry_evidence_count" });
+    }
+    Ok(())
+}
+
+fn check_view_projection_parity(
+    view: ExecutionView<'_>,
+    fp: &StateFingerprint,
+) -> Result<(), OracleError> {
+    let late_counts: BTreeMap<JobId, usize> = fp
+        .jobs
+        .keys()
+        .filter_map(|&job| {
+            view.late_notification_count(job).map(|count| (job, usize::from(*count.as_inner())))
+        })
+        .collect();
+    let retry_counts: BTreeMap<JobId, usize> = fp
+        .jobs
+        .keys()
+        .filter_map(|&job| {
+            view.retry_evidence_count(job).map(|count| (job, usize::from(*count.as_inner())))
+        })
+        .collect();
+    verify_view_projection_against_facts(
+        view.event_log().accepted(),
+        fp,
+        &late_counts,
+        &retry_counts,
+    )
+}
+
 /// Check admission capacity, accepted/rejected `EventId` disjointness, and full
 /// `ExecutionState::replay` parity against the live `view`.
 ///
@@ -535,14 +687,17 @@ pub fn check_step_invariants(
         let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
         let live_fp = StateFingerprint::from_view(view);
 
-        check_disjoint_event_ids(&accepted_ids, &rejected_ids)
+        check_view_projection_parity(*view, &live_fp)
+            .and_then(|()| check_disjoint_event_ids(&accepted_ids, &rejected_ids))
             .and_then(|()| {
                 ExecutionState::replay(view.event_log().accepted())
                     .map_err(OracleError::ReplayFailed)
             })
             .and_then(|replayed| {
-                let replayed_fp = StateFingerprint::from_view(&replayed.view());
-                check_fingerprint_match(&live_fp, &replayed_fp)
+                let replayed_view = replayed.view();
+                let replayed_fp = StateFingerprint::from_view(&replayed_view);
+                check_view_projection_parity(replayed_view, &replayed_fp)
+                    .and_then(|()| check_fingerprint_match(&live_fp, &replayed_fp))
             })
     })
 }
@@ -572,14 +727,17 @@ pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash + ContextItem
             let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
             let live_fp = StateFingerprint::from_view(view);
 
-            check_disjoint_event_ids(&accepted_ids, &rejected_ids)
+            check_view_projection_parity(*view, &live_fp)
+                .and_then(|()| check_disjoint_event_ids(&accepted_ids, &rejected_ids))
                 .and_then(|()| {
                     ExecutionState::replay_with_contexts(view.event_log().accepted(), contexts)
                         .map_err(OracleError::ReplayFailed)
                 })
                 .and_then(|replayed| {
-                    let replayed_fp = StateFingerprint::from_view(&replayed.view());
-                    check_fingerprint_match(&live_fp, &replayed_fp)
+                    let replayed_view = replayed.view();
+                    let replayed_fp = StateFingerprint::from_view(&replayed_view);
+                    check_view_projection_parity(replayed_view, &replayed_fp)
+                        .and_then(|()| check_fingerprint_match(&live_fp, &replayed_fp))
                 })
         })
     })
@@ -689,34 +847,39 @@ pub fn verify_replay_confluence(
     check_disjoint_event_ids(&accepted_ids, &snapshot.rejected)?;
 
     let baseline = ExecutionState::replay(&snapshot.accepted).map_err(OracleError::ReplayFailed)?;
-    let baseline_fp = StateFingerprint::from_view(&baseline.view());
-    let (adj, base_in_degree) = build_precedence_table(&snapshot.accepted);
+    let baseline_view = baseline.view();
+    let baseline_fp = StateFingerprint::from_view(&baseline_view);
+    check_view_projection_parity(baseline_view, &baseline_fp).and_then(|()| {
+        let (adj, base_in_degree) = build_precedence_table(&snapshot.accepted);
 
-    let mut rng = SimRng::from_u64(seed);
-    let mut distinct: BTreeSet<Vec<EventId>> = BTreeSet::new();
+        let mut rng = SimRng::from_u64(seed);
+        let mut distinct: BTreeSet<Vec<EventId>> = BTreeSet::new();
 
-    (0..trials)
-        .try_for_each(|_| {
-            let order = kahn_linearize(&adj, &base_in_degree, &mut rng);
-            let reordered: Vec<Accepted<Fact>> =
-                order.iter().map(|&idx| snapshot.accepted[idx].clone()).collect();
-            let order_ids: Vec<EventId> = reordered.iter().map(Accepted::id).collect();
-            let _ = distinct.insert(order_ids);
+        (0..trials)
+            .try_for_each(|_| {
+                let order = kahn_linearize(&adj, &base_in_degree, &mut rng);
+                let reordered: Vec<Accepted<Fact>> =
+                    order.iter().map(|&idx| snapshot.accepted[idx].clone()).collect();
+                let order_ids: Vec<EventId> = reordered.iter().map(Accepted::id).collect();
+                let _ = distinct.insert(order_ids);
 
-            ExecutionState::replay(&reordered).map_err(OracleError::ReplayFailed).and_then(
-                |replayed| {
-                    let trial_fp = StateFingerprint::from_view(&replayed.view());
-                    check_fingerprint_match(&baseline_fp, &trial_fp)
-                },
-            )
-        })
-        .map(|()| ConfluenceReport {
-            seed: SimSeed(seed),
-            trials_passed: trials,
-            accepted_events: snapshot.accepted.len(),
-            distinct_linearizations: distinct.len(),
-            fingerprint: baseline_fp,
-        })
+                ExecutionState::replay(&reordered).map_err(OracleError::ReplayFailed).and_then(
+                    |replayed| {
+                        let trial_view = replayed.view();
+                        let trial_fp = StateFingerprint::from_view(&trial_view);
+                        check_view_projection_parity(trial_view, &trial_fp)
+                            .and_then(|()| check_fingerprint_match(&baseline_fp, &trial_fp))
+                    },
+                )
+            })
+            .map(|()| ConfluenceReport {
+                seed: SimSeed(seed),
+                trials_passed: trials,
+                accepted_events: snapshot.accepted.len(),
+                distinct_linearizations: distinct.len(),
+                fingerprint: baseline_fp,
+            })
+    })
 }
 
 /// Generate `trials` randomized valid causal linearizations of `snapshot.accepted`
@@ -739,34 +902,39 @@ pub fn verify_replay_confluence_with_contexts<Item: Clone + Eq + Hash + ContextI
 
     let baseline = ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
         .map_err(OracleError::ReplayFailed)?;
-    let baseline_fp = StateFingerprint::from_view(&baseline.view());
-    let (adj, base_in_degree) = build_precedence_table(&snapshot.accepted);
+    let baseline_view = baseline.view();
+    let baseline_fp = StateFingerprint::from_view(&baseline_view);
+    check_view_projection_parity(baseline_view, &baseline_fp).and_then(|()| {
+        let (adj, base_in_degree) = build_precedence_table(&snapshot.accepted);
 
-    let mut rng = SimRng::from_u64(seed);
-    let mut distinct: BTreeSet<Vec<EventId>> = BTreeSet::new();
+        let mut rng = SimRng::from_u64(seed);
+        let mut distinct: BTreeSet<Vec<EventId>> = BTreeSet::new();
 
-    (0..trials)
-        .try_for_each(|_| {
-            let order = kahn_linearize(&adj, &base_in_degree, &mut rng);
-            let reordered: Vec<Accepted<Fact>> =
-                order.iter().map(|&idx| snapshot.accepted[idx].clone()).collect();
-            let order_ids: Vec<EventId> = reordered.iter().map(Accepted::id).collect();
-            let _ = distinct.insert(order_ids);
+        (0..trials)
+            .try_for_each(|_| {
+                let order = kahn_linearize(&adj, &base_in_degree, &mut rng);
+                let reordered: Vec<Accepted<Fact>> =
+                    order.iter().map(|&idx| snapshot.accepted[idx].clone()).collect();
+                let order_ids: Vec<EventId> = reordered.iter().map(Accepted::id).collect();
+                let _ = distinct.insert(order_ids);
 
-            ExecutionState::replay_with_contexts(&reordered, contexts)
-                .map_err(OracleError::ReplayFailed)
-                .and_then(|replayed| {
-                    let trial_fp = StateFingerprint::from_view(&replayed.view());
-                    check_fingerprint_match(&baseline_fp, &trial_fp)
-                })
-        })
-        .map(|()| ConfluenceReport {
-            seed: SimSeed(seed),
-            trials_passed: trials,
-            accepted_events: snapshot.accepted.len(),
-            distinct_linearizations: distinct.len(),
-            fingerprint: baseline_fp,
-        })
+                ExecutionState::replay_with_contexts(&reordered, contexts)
+                    .map_err(OracleError::ReplayFailed)
+                    .and_then(|replayed| {
+                        let trial_view = replayed.view();
+                        let trial_fp = StateFingerprint::from_view(&trial_view);
+                        check_view_projection_parity(trial_view, &trial_fp)
+                            .and_then(|()| check_fingerprint_match(&baseline_fp, &trial_fp))
+                    })
+            })
+            .map(|()| ConfluenceReport {
+                seed: SimSeed(seed),
+                trials_passed: trials,
+                accepted_events: snapshot.accepted.len(),
+                distinct_linearizations: distinct.len(),
+                fingerprint: baseline_fp,
+            })
+    })
 }
 
 fn verify_submitted_record(
