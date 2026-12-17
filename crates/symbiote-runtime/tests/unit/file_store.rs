@@ -986,6 +986,72 @@ mod file_event_log_store {
 
         #[cfg(unix)]
         #[test]
+        fn open_retains_dir_anchor_for_sync_and_final_verification() {
+            use std::io::Write as _;
+
+            let checked = (|| -> Option<()> {
+                // 1. Retained DirAnchor sync error fails closed cleanly.
+                let dir_sync = TempSessionDir::new("ev-standalone-sync-err").ok()?;
+                assert!(matches!(
+                    FileEventLogStore::open_with_ops(
+                        dir_sync.path(),
+                        |_, _| Err(StoreError::Backend("anchor sync failed".to_owned())),
+                        |_| {},
+                    ),
+                    Err(StoreError::Backend(ref msg)) if msg == "anchor sync failed"
+                ));
+
+                // 2. Replacing event_log.jsonl before torn-tail truncation fails closed without
+                //    truncating the replacement file.
+                let dir_torn = TempSessionDir::new("ev-standalone-torn-replace").ok()?;
+                let log = FileEventLogStore::open(dir_torn.path()).ok()?;
+                drop(log);
+                let ev_path = dir_torn.path().join(EVENT_LOG_FILE_NAME);
+                let mut f = fs::OpenOptions::new().append(true).open(&ev_path).ok()?;
+                f.write_all(b"{\"kind\":\"rejected\",\"torn").ok()?;
+                drop(f);
+                let replacement = b"replacement-event-bytes";
+                let res_torn = FileEventLogStore::open_with_ops(
+                    dir_torn.path(),
+                    super::super::super::DirAnchor::sync_all,
+                    |canonical_dir| {
+                        let p = canonical_dir.join(EVENT_LOG_FILE_NAME);
+                        drop(fs::remove_file(&p));
+                        drop(fs::write(&p, replacement));
+                    },
+                );
+                assert!(matches!(
+                    res_torn,
+                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
+                ));
+                assert_eq!(fs::read(&ev_path).ok().as_deref(), Some(&replacement[..]));
+
+                // 3. Swapping the session directory before final return fails closed.
+                let dir_swap = TempSessionDir::new("ev-standalone-final-swap").ok()?;
+                let state = dir_swap.parent_path().join("ev-swap-state");
+                let old = dir_swap.parent_path().join("ev-swap-old");
+                let other = dir_swap.parent_path().join("ev-swap-other");
+                fs::create_dir_all(&state).ok()?;
+                fs::create_dir_all(&other).ok()?;
+                let res_swap = FileEventLogStore::open_with_ops(
+                    &state,
+                    super::super::super::DirAnchor::sync_all,
+                    |canonical_dir| {
+                        drop(fs::rename(canonical_dir, &old));
+                        drop(fs::rename(&other, canonical_dir));
+                    },
+                );
+                assert!(matches!(
+                    res_swap,
+                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn create_new_locked_rejects_replaced_temp_inode_and_preserves_destination() {
             let checked = (|| -> Option<()> {
                 let dir = TempSessionDir::new("publish-replaced-tmp").ok()?;
@@ -1896,7 +1962,9 @@ mod file_event_log_store {
                 )
                 .is_err()
             );
-            assert!(LockedFile::open_or_create_locked(&missing_file, "open").is_err());
+            assert!(
+                LockedFile::open_or_create_locked_with_hook(&missing_file, "open", |_| {}).is_err()
+            );
 
             // Pre-open stale DirAnchor fails ensure_matches inside try_open_existing_locked_in_dir.
             let stale_dir = base.path().join("stale-dir");
@@ -4282,6 +4350,70 @@ mod file_context_log {
                 assert!(matches!(
                     FileContextLog::<String>::open(corrupt_dir.path()),
                     Err(StoreError::Backend(_))
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn open_retains_dir_anchor_for_sync_and_final_verification() {
+            let checked = (|| -> Option<()> {
+                // 1. Retained DirAnchor sync error fails closed cleanly.
+                let dir_sync = TempSessionDir::new("ctx-standalone-sync-err").ok()?;
+                assert!(matches!(
+                    FileContextLog::<String>::open_with_ops(
+                        dir_sync.path(),
+                        |_, _| Err(StoreError::Backend("ctx anchor sync failed".to_owned())),
+                        |_| {},
+                    ),
+                    Err(StoreError::Backend(ref msg)) if msg == "ctx anchor sync failed"
+                ));
+
+                // 2. Replacing contexts.jsonl before torn-tail truncation fails closed without
+                //    truncating the replacement file.
+                let dir_torn = TempSessionDir::new("ctx-standalone-torn-replace").ok()?;
+                let (log, _) = FileContextLog::<String>::open(dir_torn.path()).ok()?;
+                drop(log);
+                let ctx_path = dir_torn.path().join(CONTEXT_LOG_FILE_NAME);
+                let mut f = fs::OpenOptions::new().append(true).open(&ctx_path).ok()?;
+                f.write_all(b"{\"kind\":\"entry\",\"torn").ok()?;
+                drop(f);
+                let replacement = b"replacement-context-bytes";
+                let res_torn = FileContextLog::<String>::open_with_ops(
+                    dir_torn.path(),
+                    super::super::super::DirAnchor::sync_all,
+                    |canonical_dir| {
+                        let p = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
+                        drop(fs::remove_file(&p));
+                        drop(fs::write(&p, replacement));
+                    },
+                );
+                assert!(matches!(
+                    res_torn,
+                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
+                ));
+                assert_eq!(fs::read(&ctx_path).ok().as_deref(), Some(&replacement[..]));
+
+                // 3. Swapping the session directory before final return fails closed.
+                let dir_swap = TempSessionDir::new("ctx-standalone-final-swap").ok()?;
+                let state = dir_swap.parent_path().join("ctx-swap-state");
+                let old = dir_swap.parent_path().join("ctx-swap-old");
+                let other = dir_swap.parent_path().join("ctx-swap-other");
+                fs::create_dir_all(&state).ok()?;
+                fs::create_dir_all(&other).ok()?;
+                let res_swap = FileContextLog::<String>::open_with_ops(
+                    &state,
+                    super::super::super::DirAnchor::sync_all,
+                    |canonical_dir| {
+                        drop(fs::rename(canonical_dir, &old));
+                        drop(fs::rename(&other, canonical_dir));
+                    },
+                );
+                assert!(matches!(
+                    res_swap,
+                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
                 ));
                 Some(())
             })();

@@ -33,7 +33,7 @@ pub use self::snapshot::{load_context_store, save_context_store};
 
 use self::locking::{
     AppendRollbackError, LockedFile, MaterializedLogPair, PairMaterializeOps, PairMaterializeSpec,
-    append_file_bytes, append_with_rollback, canonicalize_and_anchor_dir, canonicalize_session_dir,
+    append_file_bytes, append_with_rollback, canonicalize_and_anchor_dir,
     ensure_existing_session_dir, ensure_session_dir, io_backend_error, remove_path,
     truncate_and_sync_file,
 };
@@ -54,10 +54,10 @@ use self::locking::{ensure_dir_durable_with, hard_link_path, remove_file_ignorin
 use self::platform::sync_dir;
 use self::platform::{
     DirAnchor, OpenReadOnlyRegularError, ensure_locked_file_still_at_path,
-    open_readonly_regular_file, sync_dir,
+    open_readonly_regular_file,
 };
 #[cfg(test)]
-use self::platform::PathIdentityCheck;
+use self::platform::{PathIdentityCheck, sync_dir};
 #[cfg(all(test, unix))]
 use self::platform::{
     dir_identity_check, ensure_dir_identity_matches, ensure_locked_file_still_at_path_for_check,
@@ -122,6 +122,16 @@ pub const MAX_CONTEXTS_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum permitted JSON container nesting depth for persisted records (safely below `serde_json`'s 128 limit).
 pub const MAX_JSON_NESTING_DEPTH: usize = 100;
 
+fn verify_standalone_log_identity(
+    dir_anchor: &DirAnchor,
+    canonical_dir: &Path,
+    file: &File,
+    lock_path: &Path,
+) -> Result<(), StoreError> {
+    dir_anchor.ensure_matches(canonical_dir)?;
+    ensure_locked_file_still_at_path(file, lock_path)
+}
+
 fn truncate_torn_log_tail(
     file: &mut File,
     committed_len: u64,
@@ -176,13 +186,39 @@ impl FileEventLogStore {
     }
 
     fn open_path(dir: &Path) -> Result<Self, StoreError> {
+        Self::open_path_with_ops_dyn(dir, &mut DirAnchor::sync_all, &mut |_| {})
+    }
+
+    #[cfg(all(test, unix))]
+    fn open_with_ops<S, H>(
+        dir: impl AsRef<Path>,
+        mut sync_dir_fn: S,
+        mut before_finish: H,
+    ) -> Result<Self, StoreError>
+    where
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        H: FnMut(&Path),
+    {
+        Self::open_path_with_ops_dyn(dir.as_ref(), &mut sync_dir_fn, &mut before_finish)
+    }
+
+    fn open_path_with_ops_dyn(
+        dir: &Path,
+        sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        before_finish: &mut dyn FnMut(&Path),
+    ) -> Result<Self, StoreError> {
         let dir = dir.to_path_buf();
         ensure_session_dir(&dir)?;
-        let canonical_dir = canonicalize_session_dir(&dir)?;
+        let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(&dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
         let lock_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
-        let mut file = LockedFile::open_or_create_locked(&lock_path, "open event log")?;
-        sync_dir(&canonical_dir)?;
+        let mut file = LockedFile::open_or_create_locked_in_dir(
+            &dir_anchor,
+            &canonical_dir,
+            &lock_path,
+            "open event log",
+        )?;
+        sync_dir_fn(&dir_anchor, &canonical_dir)?;
         let replayed = parse_event_log_reader_with_policy(
             BufReader::new(file.as_file()),
             &path,
@@ -194,7 +230,14 @@ impl FileEventLogStore {
             },
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
+        before_finish(&canonical_dir);
         if replayed.tail_health.is_torn() {
+            verify_standalone_log_identity(
+                &dir_anchor,
+                &canonical_dir,
+                file.as_file(),
+                &lock_path,
+            )?;
             truncate_torn_log_tail(
                 file.as_file_mut(),
                 replayed.committed_len,
@@ -202,6 +245,7 @@ impl FileEventLogStore {
                 &path,
             )?;
         }
+        verify_standalone_log_identity(&dir_anchor, &canonical_dir, file.as_file(), &lock_path)?;
 
         Ok(Self::from_locked_replayed(dir, path, file, replayed))
     }
@@ -598,13 +642,39 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     }
 
     fn open_path(dir: &Path) -> Result<(Self, ContextStore<Item>), StoreError> {
+        Self::open_path_with_ops_dyn(dir, &mut DirAnchor::sync_all, &mut |_| {})
+    }
+
+    #[cfg(all(test, unix))]
+    fn open_with_ops<S, H>(
+        dir: impl AsRef<Path>,
+        mut sync_dir_fn: S,
+        mut before_finish: H,
+    ) -> Result<(Self, ContextStore<Item>), StoreError>
+    where
+        S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        H: FnMut(&Path),
+    {
+        Self::open_path_with_ops_dyn(dir.as_ref(), &mut sync_dir_fn, &mut before_finish)
+    }
+
+    fn open_path_with_ops_dyn(
+        dir: &Path,
+        sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+        before_finish: &mut dyn FnMut(&Path),
+    ) -> Result<(Self, ContextStore<Item>), StoreError> {
         let dir = dir.to_path_buf();
         ensure_session_dir(&dir)?;
-        let canonical_dir = canonicalize_session_dir(&dir)?;
+        let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(&dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
         let lock_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
-        let mut file = LockedFile::open_or_create_locked(&lock_path, "open context log")?;
-        sync_dir(&canonical_dir)?;
+        let mut file = LockedFile::open_or_create_locked_in_dir(
+            &dir_anchor,
+            &canonical_dir,
+            &lock_path,
+            "open context log",
+        )?;
+        sync_dir_fn(&dir_anchor, &canonical_dir)?;
         let replayed = parse_context_log_reader_with_policy::<_, Item>(
             BufReader::new(file.as_file()),
             &path,
@@ -613,7 +683,14 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
             MAX_CONTEXT_LOG_LINES,
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
+        before_finish(&canonical_dir);
         if replayed.tail_health.is_torn() {
+            verify_standalone_log_identity(
+                &dir_anchor,
+                &canonical_dir,
+                file.as_file(),
+                &lock_path,
+            )?;
             truncate_torn_log_tail(
                 file.as_file_mut(),
                 replayed.committed_len,
@@ -621,6 +698,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
                 &path,
             )?;
         }
+        verify_standalone_log_identity(&dir_anchor, &canonical_dir, file.as_file(), &lock_path)?;
         Ok(Self::from_locked_replayed(dir, path, file, replayed))
     }
 

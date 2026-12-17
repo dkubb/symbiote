@@ -805,7 +805,13 @@ impl LockedFile {
         Self::create_new_locked_with_hook(path, op, |_| {})
     }
 
-    fn open_or_create_locked_with_ops_dyn(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threads anchor, paths, and injectable filesystem ops cleanly"
+    )]
+    fn open_or_create_locked_in_dir_with_ops_dyn(
+        dir_anchor: &DirAnchor,
+        parent_dir: &Path,
         path: &Path,
         op: &str,
         before_lock: &mut dyn FnMut(),
@@ -814,10 +820,8 @@ impl LockedFile {
         link_fn: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
         remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<Self, StoreError> {
-        let parent_dir = parent_dir_or_dot(path);
-        let dir_anchor = DirAnchor::open(parent_dir)?;
         if let Some(existing) = Self::try_open_existing_locked_in_dir_with_hook(
-            &dir_anchor,
+            dir_anchor,
             parent_dir,
             path,
             op,
@@ -826,7 +830,7 @@ impl LockedFile {
             return Ok(existing);
         }
         match Self::create_new_locked_in_dir_result_with_ops(
-            &dir_anchor,
+            dir_anchor,
             parent_dir,
             path,
             op,
@@ -838,7 +842,7 @@ impl LockedFile {
             Ok(created) => Ok(created),
             Err(CreateLockedError::AlreadyExists(create_err)) => {
                 Self::try_open_existing_locked_in_dir_with_hook(
-                    &dir_anchor,
+                    dir_anchor,
                     parent_dir,
                     path,
                     op,
@@ -848,6 +852,50 @@ impl LockedFile {
             }
             Err(CreateLockedError::Fatal(create_err)) => Err(create_err),
         }
+    }
+
+    pub(super) fn open_or_create_locked_in_dir(
+        dir_anchor: &DirAnchor,
+        parent_dir: &Path,
+        path: &Path,
+        op: &str,
+    ) -> Result<Self, StoreError> {
+        Self::open_or_create_locked_in_dir_with_ops_dyn(
+            dir_anchor,
+            parent_dir,
+            path,
+            op,
+            &mut || {},
+            &mut |_| {},
+            &mut Self::lock_ref,
+            &mut hard_link_path,
+            &mut remove_path,
+        )
+    }
+
+    #[cfg(test)]
+    fn open_or_create_locked_with_ops_dyn(
+        path: &Path,
+        op: &str,
+        before_lock: &mut dyn FnMut(),
+        before_publish: &mut dyn FnMut(&Path),
+        lock_fn: &mut dyn FnMut(&File, &Path) -> Result<(), StoreError>,
+        link_fn: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+        remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> Result<Self, StoreError> {
+        let parent_dir = parent_dir_or_dot(path);
+        let dir_anchor = DirAnchor::open(parent_dir)?;
+        Self::open_or_create_locked_in_dir_with_ops_dyn(
+            &dir_anchor,
+            parent_dir,
+            path,
+            op,
+            before_lock,
+            before_publish,
+            lock_fn,
+            link_fn,
+            remove_fn,
+        )
     }
 
     #[cfg(test)]
@@ -910,18 +958,6 @@ impl LockedFile {
         F: FnMut(&Path),
     {
         Self::open_or_create_locked_with_hooks(path, op, || {}, before_publish)
-    }
-
-    pub(super) fn open_or_create_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
-        Self::open_or_create_locked_with_ops_dyn(
-            path,
-            op,
-            &mut || {},
-            &mut |_| {},
-            &mut Self::lock_ref,
-            &mut hard_link_path,
-            &mut remove_path,
-        )
     }
 
     fn repair_pair_torn_tails_with_ops_dyn(
