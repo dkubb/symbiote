@@ -446,6 +446,38 @@ mod app_error {
     }
 }
 
+mod cli_error_kind {
+    use core::str::FromStr as _;
+
+    use verin::ClosedSet as _;
+
+    use crate::CliErrorKind;
+
+    #[test]
+    fn round_trips_closed_set_wire_values() {
+        for (idx, &kind) in CliErrorKind::members().iter().enumerate() {
+            assert_eq!(kind.index(), idx);
+            assert_eq!(*kind.refined_index().as_inner(), idx);
+            assert_eq!(CliErrorKind::verus_from_index(idx), Some(kind));
+            assert_eq!(CliErrorKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+            assert_eq!(CliErrorKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(CliErrorKind::from_str(kind.as_str()), Ok(kind));
+            assert_eq!(kind.to_string(), kind.as_str());
+            let encoded = serde_json::to_string(&kind).ok();
+            assert_eq!(encoded.as_deref(), Some(format!("\"{}\"", kind.as_str()).as_str()));
+            let decoded: Option<CliErrorKind> =
+                encoded.as_deref().and_then(|json| serde_json::from_str(json).ok());
+            assert_eq!(decoded, Some(kind));
+        }
+        assert_eq!(CliErrorKind::verus_from_index(CliErrorKind::members().len()), None);
+        assert_eq!(CliErrorKind::verus_parse_bytes(b"unknown"), None);
+        assert!(CliErrorKind::parse("unknown").is_err());
+        assert!(CliErrorKind::from_str("unknown").is_err());
+        assert!(serde_json::from_str::<CliErrorKind>("\"unknown\"").is_err());
+        assert!(serde_json::from_str::<CliErrorKind>("123").is_err());
+    }
+}
+
 mod scope_rollup_list {
     use super::*;
 

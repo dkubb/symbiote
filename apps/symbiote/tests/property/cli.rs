@@ -309,7 +309,7 @@ mod requested_output_format_os {
         fn returns_json_iff_json_flag_appears_before_double_dash(
             has_json in any::<bool>(),
             after_dd in any::<bool>(),
-            goal in "[a-zA-Z0-9_-]{1,16}",
+            goal in "[a-zA-Z0-9][a-zA-Z0-9_-]{0,15}",
         ) {
             let mut args = vec!["run".to_owned(), "--goal".to_owned(), goal];
             if has_json && !after_dd {

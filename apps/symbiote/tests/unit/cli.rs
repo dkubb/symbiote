@@ -1640,6 +1640,22 @@ mod parse_cli_args {
                 assert!(!format!("{err:?}").contains(canary));
             }
 
+            let mut too_many_run_ops = vec![
+                "run".to_owned(),
+                "--provider".to_owned(),
+                "codex".to_owned(),
+                "--goal".to_owned(),
+                "ship".to_owned(),
+            ];
+            for idx in 0..=MAX_OPERATIONAL_ENV_VARS {
+                too_many_run_ops.push("--pass-env".to_owned());
+                too_many_run_ops.push(format!("APP_FLAG_{idx}"));
+            }
+            assert!(matches!(
+                parse_cli_args(&too_many_run_ops),
+                Err(CliParseError::InvalidFlagValue { flag: "--pass-env", .. })
+            ));
+
             let mut too_many_ops = vec!["run-plan".to_owned(), "plan.yaml".to_owned()];
             for idx in 0..=MAX_OPERATIONAL_ENV_VARS {
                 too_many_ops.push("--pass-env".to_owned());
@@ -1767,8 +1783,36 @@ mod requested_output_format_os {
             OutputFormat::Json
         );
         assert_eq!(
+            super::super::requested_output_format_os(["run", "--pass-env", "--json"]),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            super::super::requested_output_format_os([
+                "run",
+                "--pass-secret-env",
+                "OPENAI_API_KEY",
+                "--json",
+            ]),
+            OutputFormat::Json
+        );
+        assert_eq!(
             super::super::requested_output_format_os(["run", "--goal", "ship"]),
             OutputFormat::Text
         );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let non_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+            assert_eq!(
+                super::super::requested_output_format_os([
+                    OsString::from("status"),
+                    non_utf8,
+                    OsString::from("--json"),
+                ]),
+                OutputFormat::Json
+            );
+        }
     }
 }
