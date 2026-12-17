@@ -635,15 +635,12 @@ fn verify_final_context_retention(
     Ok(())
 }
 
-fn verify_causal_and_context_retention(
-    compiled: &CompiledPlan,
+fn collect_succeeded_tasks<'a>(
+    compiled: &'a CompiledPlan,
     snapshot: &EventLogSnapshot,
-    contexts: &ContextStore<String>,
-    final_context_items: &[String],
-    task_outputs: usize,
-) -> Result<(), OracleError> {
+) -> Result<BTreeMap<&'a TaskId, (usize, usize, ContextId)>, OracleError> {
     let mut created: BTreeMap<JobId, (usize, TransitionId)> = BTreeMap::new();
-    let mut succeeded_tasks: BTreeMap<&TaskId, (usize, usize, ContextId)> = BTreeMap::new();
+    let mut succeeded_tasks: BTreeMap<&'a TaskId, (usize, usize, ContextId)> = BTreeMap::new();
 
     for (pos, event) in snapshot.accepted.iter().enumerate() {
         match event.payload() {
@@ -670,9 +667,35 @@ fn verify_causal_and_context_retention(
                     });
                 ensure_plan_state(!duplicate, "plan_task_succeeded_twice")?;
             }
-            _ => {}
+            Fact::SessionStarted { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
         }
     }
+
+    Ok(succeeded_tasks)
+}
+
+fn verify_causal_and_context_retention(
+    compiled: &CompiledPlan,
+    snapshot: &EventLogSnapshot,
+    contexts: &ContextStore<String>,
+    final_context_items: &[String],
+    task_outputs: usize,
+) -> Result<(), OracleError> {
+    let succeeded_tasks = collect_succeeded_tasks(compiled, snapshot)?;
 
     ensure_plan_state(
         succeeded_tasks.len() == compiled.task_order().len(),

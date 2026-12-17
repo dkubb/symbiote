@@ -998,7 +998,21 @@ fn finalize_concurrent_run<W: WorkerPort<String>>(
             }
             Fact::JobCancelled { .. } => cancelled_jobs += 1,
             Fact::JobFailed { .. } => failed_jobs += 1,
-            _ => {}
+            Fact::SessionStarted { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
         }
     }
     let final_context_items = exit_tokens
@@ -1052,6 +1066,60 @@ struct ConcLoopConfig {
     profile: FaultProfile,
     max_ticks: usize,
     threaded_spawner_verified: bool,
+}
+
+fn handle_concurrent_progressed_fact<W, Stage>(
+    coord: &mut ConcCoordinator<W>,
+    fact: &Fact,
+    capacity: Capacity,
+    stage_for_created: &mut Stage,
+    rng: &mut SimRng,
+    cancel_on_running: &mut BTreeSet<JobId>,
+    counters: &mut ConcLoopCounters,
+) -> Result<(), SimError>
+where
+    W: WorkerPort<String>,
+    Stage: FnMut(JobId, CapabilityId, &mut SimRng, &mut BTreeSet<JobId>, &mut usize),
+{
+    match fact {
+        Fact::JobCreated { job, .. } => {
+            let _ = coord.view().job(*job).map(|r| {
+                stage_for_created(
+                    *job,
+                    r.capability,
+                    rng,
+                    cancel_on_running,
+                    &mut counters.cancel_retry_faults_injected,
+                );
+            });
+        }
+        Fact::JobRunning { job, .. } if cancel_on_running.remove(job) => {
+            drop(retry_coord_write_with_contexts(
+                coord,
+                capacity,
+                |c| c.request_cancel(*job),
+                &mut counters.store_faults_recovered,
+            )?);
+        }
+        Fact::SessionStarted { .. }
+        | Fact::CompositeEntered { .. }
+        | Fact::CompositeEntryRejected { .. }
+        | Fact::CompositeExited { .. }
+        | Fact::JobSubmitted { .. }
+        | Fact::JobRunning { .. }
+        | Fact::JobInDoubt { .. }
+        | Fact::RetryEvidenceRecorded { .. }
+        | Fact::JobRetried { .. }
+        | Fact::CancelRequested { .. }
+        | Fact::CancelAcknowledged { .. }
+        | Fact::JobSucceeded { .. }
+        | Fact::JobFailed { .. }
+        | Fact::JobCancelled { .. }
+        | Fact::LateNotificationRecorded { .. }
+        | Fact::SpliceAdmitted { .. }
+        | Fact::SpliceRejected { .. } => {}
+    }
+    Ok(())
 }
 
 fn drive_concurrent_loop<W, Stage, InFlight>(
@@ -1117,28 +1185,17 @@ where
                     threaded_spawner_verified,
                 );
             }
-            TickOutcome::Progressed(accepted) => match accepted.payload().clone() {
-                Fact::JobCreated { job, .. } => {
-                    let _ = coord.view().job(job).map(|r| {
-                        stage_for_created(
-                            job,
-                            r.capability,
-                            &mut rng,
-                            &mut cancel_on_running,
-                            &mut counters.cancel_retry_faults_injected,
-                        );
-                    });
-                }
-                Fact::JobRunning { job, .. } if cancel_on_running.remove(&job) => {
-                    drop(retry_coord_write_with_contexts(
-                        &mut coord,
-                        capacity,
-                        |c| c.request_cancel(job),
-                        &mut counters.store_faults_recovered,
-                    )?);
-                }
-                _ => {}
-            },
+            TickOutcome::Progressed(accepted) => {
+                handle_concurrent_progressed_fact(
+                    &mut coord,
+                    accepted.payload(),
+                    capacity,
+                    &mut stage_for_created,
+                    &mut rng,
+                    &mut cancel_on_running,
+                    &mut counters,
+                )?;
+            }
             TickOutcome::ReportRefused { .. } => {}
             TickOutcome::Blocked { .. } => {
                 counters.blocked_ticks += 1;

@@ -429,6 +429,67 @@ pub fn build_adapter_chaos_catalog() -> InMemoryPatternCatalog<CapabilityId, Gua
     catalog
 }
 
+fn record_artifact_fault_lookup(
+    status: ArtifactStatus,
+    lookup: ArtifactLookup,
+    expected_bytes: &[u8],
+    report: &mut ArtifactChaosReport,
+) -> Result<(), SimError> {
+    match (status, lookup) {
+        (ArtifactStatus::Available, ArtifactLookup::Available(got)) => {
+            ensure_completed(got == expected_bytes)?;
+            report.available_hits += 1;
+            Ok(())
+        }
+        (
+            ArtifactStatus::TransientlyUnavailable,
+            ArtifactLookup::Unavailable(ArtifactStatus::TransientlyUnavailable),
+        ) => {
+            report.transient_faults += 1;
+            Ok(())
+        }
+        (
+            ArtifactStatus::DurablyMissing,
+            ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
+        ) => {
+            report.missing_faults += 1;
+            Ok(())
+        }
+        (ArtifactStatus::Invalid, ArtifactLookup::Unavailable(ArtifactStatus::Invalid)) => {
+            report.invalid_faults += 1;
+            Ok(())
+        }
+        (ArtifactStatus::Redacted, ArtifactLookup::Unavailable(ArtifactStatus::Redacted)) => {
+            report.redacted_faults += 1;
+            Ok(())
+        }
+        (
+            ArtifactStatus::Available,
+            ArtifactLookup::Unavailable(
+                ArtifactStatus::Available
+                | ArtifactStatus::TransientlyUnavailable
+                | ArtifactStatus::DurablyMissing
+                | ArtifactStatus::Invalid
+                | ArtifactStatus::Redacted,
+            ),
+        )
+        | (
+            ArtifactStatus::TransientlyUnavailable
+            | ArtifactStatus::DurablyMissing
+            | ArtifactStatus::Invalid
+            | ArtifactStatus::Redacted,
+            ArtifactLookup::Available(_)
+            | ArtifactLookup::Unavailable(
+                ArtifactStatus::Available
+                | ArtifactStatus::TransientlyUnavailable
+                | ArtifactStatus::DurablyMissing
+                | ArtifactStatus::Invalid
+                | ArtifactStatus::Redacted,
+            ),
+        ) => Err(SimError::SessionDidNotComplete(TickKind::Idle)),
+    }
+}
+
 /// Stress [`InMemoryArtifactStore`] across all five [`ArtifactStatus`] modes,
 /// override recovery, deduplication, and payload-size rejection under `seed`.
 ///
@@ -499,28 +560,7 @@ pub fn run_artifact_store_chaos(seed: u64) -> Result<ArtifactChaosReport, SimErr
             store.set_status_override(digest.clone(), status);
             let lookup = store.get(digest);
             ensure_completed(lookup.status() == status)?;
-            match (status, lookup) {
-                (ArtifactStatus::Available, ArtifactLookup::Available(got)) => {
-                    ensure_completed(got == *expected_bytes)?;
-                    report.available_hits += 1;
-                }
-                (
-                    ArtifactStatus::TransientlyUnavailable,
-                    ArtifactLookup::Unavailable(ArtifactStatus::TransientlyUnavailable),
-                ) => report.transient_faults += 1,
-                (
-                    ArtifactStatus::DurablyMissing,
-                    ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
-                ) => report.missing_faults += 1,
-                (ArtifactStatus::Invalid, ArtifactLookup::Unavailable(ArtifactStatus::Invalid)) => {
-                    report.invalid_faults += 1;
-                }
-                (
-                    ArtifactStatus::Redacted,
-                    ArtifactLookup::Unavailable(ArtifactStatus::Redacted),
-                ) => report.redacted_faults += 1,
-                _ => return Err(SimError::SessionDidNotComplete(TickKind::Idle)),
-            }
+            record_artifact_fault_lookup(status, lookup, expected_bytes, &mut report)?;
         }
         // Seeded fault followed by clear_status_override must restore exact bytes.
         let picked = fault_modes[1 + ((idx + rng.next_usize_below(4)) % 4)];
@@ -742,7 +782,23 @@ where
                         &mut stats.store_faults_recovered,
                     )?);
                 }
-                _ => {}
+                Fact::SessionStarted { .. }
+                | Fact::JobCreated { .. }
+                | Fact::CompositeEntered { .. }
+                | Fact::CompositeEntryRejected { .. }
+                | Fact::CompositeExited { .. }
+                | Fact::JobRunning { .. }
+                | Fact::JobInDoubt { .. }
+                | Fact::RetryEvidenceRecorded { .. }
+                | Fact::JobRetried { .. }
+                | Fact::CancelRequested { .. }
+                | Fact::CancelAcknowledged { .. }
+                | Fact::JobSucceeded { .. }
+                | Fact::JobFailed { .. }
+                | Fact::JobCancelled { .. }
+                | Fact::LateNotificationRecorded { .. }
+                | Fact::SpliceAdmitted { .. }
+                | Fact::SpliceRejected { .. } => {}
             },
             TickOutcome::ReportRefused { .. } => {}
             TickOutcome::Blocked(_) => {
@@ -872,7 +928,21 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
                     Fact::JobFailed { reason: FailureKind::TimedOut, .. } => {
                         timeout_failures += 1;
                     }
-                    _ => {}
+                    Fact::JobFailed { reason: FailureKind::Cancelled, .. }
+                    | Fact::SessionStarted { .. }
+                    | Fact::JobCreated { .. }
+                    | Fact::CompositeEntered { .. }
+                    | Fact::CompositeEntryRejected { .. }
+                    | Fact::CompositeExited { .. }
+                    | Fact::JobRunning { .. }
+                    | Fact::JobInDoubt { .. }
+                    | Fact::RetryEvidenceRecorded { .. }
+                    | Fact::JobRetried { .. }
+                    | Fact::CancelRequested { .. }
+                    | Fact::CancelAcknowledged { .. }
+                    | Fact::JobSucceeded { .. }
+                    | Fact::LateNotificationRecorded { .. }
+                    | Fact::SpliceRejected { .. } => {}
                 }
             }
             let final_context_items = exit_tokens

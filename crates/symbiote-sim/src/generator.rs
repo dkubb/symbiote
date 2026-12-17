@@ -917,7 +917,21 @@ fn finalize_generated_run<R: Ranker>(
             Fact::SpliceAdmitted { .. } => splices_admitted += 1,
             Fact::SpliceRejected { .. } => splices_rejected += 1,
             Fact::CompositeEntryRejected { .. } => composite_entry_rejections += 1,
-            _ => {}
+            Fact::SessionStarted { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. } => {}
         }
     }
     let final_context_items = exit_tokens
@@ -1144,7 +1158,23 @@ fn handle_progressed_fact<R: Ranker>(
             verify_coord_step_with_contexts_and_parity(coord, capacity)
                 .map_err(SimError::Oracle)?;
         }
-        _ => {}
+        Fact::SessionStarted { .. }
+        | Fact::JobCreated { .. }
+        | Fact::CompositeEntered { .. }
+        | Fact::CompositeEntryRejected { .. }
+        | Fact::CompositeExited { .. }
+        | Fact::JobSubmitted { .. }
+        | Fact::JobRunning { .. }
+        | Fact::JobInDoubt { .. }
+        | Fact::JobRetried { .. }
+        | Fact::CancelRequested { .. }
+        | Fact::CancelAcknowledged { .. }
+        | Fact::JobSucceeded { .. }
+        | Fact::JobFailed { .. }
+        | Fact::JobCancelled { .. }
+        | Fact::LateNotificationRecorded { .. }
+        | Fact::SpliceAdmitted { .. }
+        | Fact::SpliceRejected { .. } => {}
     }
     Ok(())
 }

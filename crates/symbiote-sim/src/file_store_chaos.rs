@@ -318,7 +318,23 @@ fn handle_disk_progressed(
             verify_coord_step_with_contexts_and_parity(coord, capacity)
                 .map_err(SimError::Oracle)?;
         }
-        _ => {}
+        Fact::SessionStarted { .. }
+        | Fact::JobCreated { .. }
+        | Fact::CompositeEntered { .. }
+        | Fact::CompositeEntryRejected { .. }
+        | Fact::CompositeExited { .. }
+        | Fact::JobSubmitted { .. }
+        | Fact::JobRunning { .. }
+        | Fact::JobInDoubt { .. }
+        | Fact::JobRetried { .. }
+        | Fact::CancelRequested { .. }
+        | Fact::CancelAcknowledged { .. }
+        | Fact::JobSucceeded { .. }
+        | Fact::JobFailed { .. }
+        | Fact::JobCancelled { .. }
+        | Fact::LateNotificationRecorded { .. }
+        | Fact::SpliceAdmitted { .. }
+        | Fact::SpliceRejected { .. } => {}
     }
     Ok(())
 }
@@ -365,13 +381,31 @@ fn run_in_memory_twin(
                     let retried = coord.retry_job(job, accepted.id()).map_err(SimError::Runtime)?;
                     notify_retried_worker(coord.worker_mut(), retried.payload());
                 }
-                _ => {}
+                Fact::SessionStarted { .. }
+                | Fact::JobCreated { .. }
+                | Fact::CompositeEntered { .. }
+                | Fact::CompositeEntryRejected { .. }
+                | Fact::CompositeExited { .. }
+                | Fact::JobSubmitted { .. }
+                | Fact::JobRunning { .. }
+                | Fact::JobInDoubt { .. }
+                | Fact::JobRetried { .. }
+                | Fact::CancelRequested { .. }
+                | Fact::CancelAcknowledged { .. }
+                | Fact::JobSucceeded { .. }
+                | Fact::JobFailed { .. }
+                | Fact::JobCancelled { .. }
+                | Fact::LateNotificationRecorded { .. }
+                | Fact::SpliceAdmitted { .. }
+                | Fact::SpliceRejected { .. } => {}
             },
             TickOutcome::ReportRefused { .. } => {}
             TickOutcome::Blocked { .. } => {
                 let _ = coord.worker_mut().step_delivery();
             }
-            other => return Err(SimError::SessionDidNotComplete(other.kind())),
+            other @ (TickOutcome::Stuck(_) | TickOutcome::Idle) => {
+                return Err(SimError::SessionDidNotComplete(other.kind()));
+            }
         }
         if reopens < MAX_FS_REOPENS && rng.chance_percent(profile.crash_recover_pct.as_u8()) {
             let store = coord.store().clone();

@@ -316,7 +316,22 @@ impl BoundarySpliceRaceScenario {
                     splices_rejected += 1;
                     rejection_reasons.push(*reason);
                 }
-                _ => {}
+                Fact::SessionStarted { .. }
+                | Fact::JobCreated { .. }
+                | Fact::CompositeEntered { .. }
+                | Fact::CompositeEntryRejected { .. }
+                | Fact::CompositeExited { .. }
+                | Fact::JobSubmitted { .. }
+                | Fact::JobRunning { .. }
+                | Fact::JobInDoubt { .. }
+                | Fact::RetryEvidenceRecorded { .. }
+                | Fact::JobRetried { .. }
+                | Fact::CancelRequested { .. }
+                | Fact::CancelAcknowledged { .. }
+                | Fact::JobSucceeded { .. }
+                | Fact::JobFailed { .. }
+                | Fact::JobCancelled { .. }
+                | Fact::LateNotificationRecorded { .. } => {}
             }
         }
         let final_wf = coord.view().scope_workflow(ROOT_SCOPE_ID);
@@ -1222,7 +1237,31 @@ impl BoundaryCompositeOverflowScenario {
                     atomic_join_overflow_rejections += 1;
                 }
                 Fact::SpliceAdmitted { .. } => splices_admitted += 1,
-                _ => {}
+                Fact::CompositeEntryRejected {
+                    reason:
+                        CompositeEntryRejectionReason::RecordTooLarge
+                        | CompositeEntryRejectionReason::InvalidRecord,
+                    ..
+                }
+                | Fact::JobFailed {
+                    reason:
+                        FailureKind::CapabilityError | FailureKind::TimedOut | FailureKind::Cancelled,
+                    ..
+                }
+                | Fact::SessionStarted { .. }
+                | Fact::JobCreated { .. }
+                | Fact::CompositeEntered { .. }
+                | Fact::JobSubmitted { .. }
+                | Fact::JobRunning { .. }
+                | Fact::JobInDoubt { .. }
+                | Fact::RetryEvidenceRecorded { .. }
+                | Fact::JobRetried { .. }
+                | Fact::CancelRequested { .. }
+                | Fact::CancelAcknowledged { .. }
+                | Fact::JobSucceeded { .. }
+                | Fact::JobCancelled { .. }
+                | Fact::LateNotificationRecorded { .. }
+                | Fact::SpliceRejected { .. } => {}
             }
         }
 
@@ -1407,7 +1446,22 @@ impl LoopCancelProbes {
                     store_faults_recovered,
                 )?;
             }
-            _ => {}
+            Fact::SessionStarted { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
         }
         Ok(())
     }
@@ -1461,7 +1515,26 @@ fn summarize_loop_facts(facts: &[(u32, &Fact)]) -> LoopFactSummary {
             Fact::LateNotificationRecorded { job, .. } => {
                 let _ = late_notified_jobs.insert(*job);
             }
-            _ => {}
+            Fact::JobFailed {
+                reason:
+                    FailureKind::CapabilityError
+                    | FailureKind::ValidationRejected
+                    | FailureKind::TimedOut
+                    | FailureKind::Cancelled,
+                ..
+            }
+            | Fact::SessionStarted { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::SpliceRejected { .. } => {}
         }
     }
 

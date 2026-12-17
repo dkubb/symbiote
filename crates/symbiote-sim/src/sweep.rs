@@ -563,7 +563,14 @@ fn verify_guarded_report(
         (BranchSelection::UnmatchedControl, GuardedOutcome::Stuck { unmatched }) => {
             unmatched.len() == 1 && *unmatched[0].token.tag() == TAG_CONTROL_DENY
         }
-        _ => false,
+        (
+            BranchSelection::Alpha | BranchSelection::Beta | BranchSelection::Gamma,
+            GuardedOutcome::Stuck { .. },
+        )
+        | (
+            BranchSelection::UnmatchedRouter | BranchSelection::UnmatchedControl,
+            GuardedOutcome::Completed { .. },
+        ) => false,
     };
     ensure_sweep_state(valid, "guarded_branching")
 }

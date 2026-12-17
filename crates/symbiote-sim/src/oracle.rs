@@ -197,7 +197,20 @@ impl StateFingerprint {
                         .or_default()
                         .insert(event.id(), *evidence);
                 }
-                _ => {}
+                Fact::SessionStarted { .. }
+                | Fact::CompositeEntered { .. }
+                | Fact::CompositeEntryRejected { .. }
+                | Fact::CompositeExited { .. }
+                | Fact::JobSubmitted { .. }
+                | Fact::JobRunning { .. }
+                | Fact::JobInDoubt { .. }
+                | Fact::CancelRequested { .. }
+                | Fact::CancelAcknowledged { .. }
+                | Fact::JobSucceeded { .. }
+                | Fact::JobFailed { .. }
+                | Fact::JobCancelled { .. }
+                | Fact::SpliceAdmitted { .. }
+                | Fact::SpliceRejected { .. } => {}
             }
         }
         Self {
@@ -458,7 +471,23 @@ fn check_cancel_lineage_facts<'a>(
             Fact::JobRetried { superseded, .. } if cancel_requested.contains(superseded) => {
                 return Err(OracleError::StateMismatch { field: "cancel_lineage_retry" });
             }
-            _ => {}
+            Fact::SessionStarted { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
         }
     }
     Ok(())

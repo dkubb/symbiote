@@ -468,7 +468,24 @@ impl NestedTerminalChaosScenario {
                 .and_then(|_| check_drain_consistency(coord.view()))?;
                 state.running_cancels_tested += 1;
             }
-            _ => {}
+            Fact::SessionStarted { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
         }
 
         while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
@@ -569,7 +586,18 @@ impl NestedTerminalChaosScenario {
                         }
                         Fact::JobRetried { .. } => retries_executed += 1,
                         Fact::CancelRequested { .. } => cancel_races_tested += 1,
-                        _ => {}
+                        Fact::SessionStarted { .. }
+                        | Fact::JobCreated { .. }
+                        | Fact::CompositeEntryRejected { .. }
+                        | Fact::JobSubmitted { .. }
+                        | Fact::JobRunning { .. }
+                        | Fact::JobInDoubt { .. }
+                        | Fact::RetryEvidenceRecorded { .. }
+                        | Fact::CancelAcknowledged { .. }
+                        | Fact::JobSucceeded { .. }
+                        | Fact::JobFailed { .. }
+                        | Fact::JobCancelled { .. }
+                        | Fact::LateNotificationRecorded { .. } => {}
                     }
                 }
 

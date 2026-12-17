@@ -526,7 +526,20 @@ impl DemoScenario {
                             Fact::SpliceRejected { .. } => splices_rejected += 1,
                             Fact::JobRetried { .. } => retries_executed += 1,
                             Fact::CancelRequested { .. } => cancel_races_tested += 1,
-                            _ => {}
+                            Fact::SessionStarted { .. }
+                            | Fact::JobCreated { .. }
+                            | Fact::CompositeEntered { .. }
+                            | Fact::CompositeEntryRejected { .. }
+                            | Fact::CompositeExited { .. }
+                            | Fact::JobSubmitted { .. }
+                            | Fact::JobRunning { .. }
+                            | Fact::JobInDoubt { .. }
+                            | Fact::RetryEvidenceRecorded { .. }
+                            | Fact::CancelAcknowledged { .. }
+                            | Fact::JobSucceeded { .. }
+                            | Fact::JobFailed { .. }
+                            | Fact::JobCancelled { .. }
+                            | Fact::LateNotificationRecorded { .. } => {}
                         }
                     }
 
