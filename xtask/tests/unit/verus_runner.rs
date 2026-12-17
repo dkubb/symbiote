@@ -285,26 +285,26 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus",
-            "verification results:: 135 verified, 0 errors\n"
+            "verification results:: 169 verified, 0 errors\n"
         ),
-        Ok((135, 135))
+        Ok((169, 169))
     );
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus,serde",
-            "verification results:: 142 verified, 0 errors\n"
+            "verification results:: 176 verified, 0 errors\n"
         ),
-        Ok((142, 135))
+        Ok((176, 169))
     );
     // Multi-target package (`apps/symbiote`: lib + thin bins) sums verified counts.
     assert_eq!(
         super::check_verus_obligation_floor(
             "symbiote",
             "verus",
-            "verification results:: 482 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
+            "verification results:: 559 verified, 0 errors\nverification results:: 0 verified, 0 errors\nverification results:: 0 verified, 0 errors\n"
         ),
-        Ok((482, 482))
+        Ok((559, 559))
     );
     // Feature-sensitive floor (`symbiote-atlas` with `routing` requires >= 223).
     assert_eq!(
@@ -323,18 +323,18 @@ fn enforces_per_package_verus_obligation_floors_and_rejects_regressions_or_missi
         ),
         Ok((223, 223))
     );
-    assert_eq!(super::required_verus_obligation_floor("symbiote-petri", "verus,routing"), Ok(135));
+    assert_eq!(super::required_verus_obligation_floor("symbiote-petri", "verus,routing"), Ok(169));
 
     // Dropping below the floor fails closed.
     assert!(
         super::check_verus_obligation_floor(
             "symbiote-petri",
             "verus",
-            "verification results:: 134 verified, 0 errors\n",
+            "verification results:: 168 verified, 0 errors\n",
         )
         .as_ref()
         .is_err_and(
-            |m| m.contains("verified-obligation regression") && m.contains("134 < floor 135")
+            |m| m.contains("verified-obligation regression") && m.contains("168 < floor 169")
         )
     );
     assert!(
