@@ -37,10 +37,10 @@ verin::verus! {
     pub const MAX_SESSION_TICKS: usize = 10_000;
 
     /// Default concurrent `Job` admission capacity for `run-plan` (`2`).
-    pub const DEFAULT_PLAN_CAPACITY: usize = 2;
+    pub const DEFAULT_PLAN_CAPACITY: u16 = 2;
 
     /// Maximum permitted concurrent `Job` admission capacity for `run-plan` (`64`).
-    pub const MAX_PLAN_CAPACITY: usize = 64;
+    pub const MAX_PLAN_CAPACITY: u16 = 64;
 
     /// Default maximum kernel-transition tick budget for `run-plan` (`4_096`).
     pub const DEFAULT_PLAN_MAX_TICKS: usize = 4_096;
@@ -608,7 +608,7 @@ verin::verus! {
             match self {
                 Self::Default => Ok(persisted),
                 Self::Explicit(cap) => {
-                    if *cap.as_inner() == *persisted.as_inner() {
+                    if cap.as_u16() == persisted.as_u16() {
                         Ok(persisted)
                     } else {
                         Err(cap)
@@ -1105,10 +1105,10 @@ fn parse_catalog_mode_value(raw: &str) -> Result<CatalogMode, String> {
 }
 
 fn parse_plan_capacity_clap(raw: &str) -> Result<Capacity, String> {
-    let parsed = raw.parse::<usize>().map_err(|err| err.to_string())?;
-    let cap = Capacity::try_new(parsed)
-        .map_err(|_| format!("expected integer in 1..={MAX_PLAN_CAPACITY}"))?;
-    if cap.into_inner() > MAX_PLAN_CAPACITY {
+    let parsed = raw.parse::<u16>().map_err(|err| err.to_string())?;
+    let cap = Capacity::try_from_u16(parsed)
+        .ok_or_else(|| format!("expected integer in 1..={MAX_PLAN_CAPACITY}"))?;
+    if cap.as_u16() > MAX_PLAN_CAPACITY {
         return Err(format!("expected integer in 1..={MAX_PLAN_CAPACITY}"));
     }
     Ok(cap)

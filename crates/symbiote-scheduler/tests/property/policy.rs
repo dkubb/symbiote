@@ -121,7 +121,7 @@ mod scheduler_policy {
         proptest! {
             #[test]
             fn preserves_capacity_and_ranker_fields(cap_raw in 1usize..=1024) {
-                if let Ok(cap) = Capacity::try_new(cap_raw) {
+                if let Some(cap) = Capacity::try_from_usize(cap_raw) {
                     let policy = SchedulerPolicy::new(cap, CapabilityPriorityRanker);
                     prop_assert_eq!(policy.capacity(), cap);
                     prop_assert_eq!(policy.ranker(), &CapabilityPriorityRanker);
@@ -136,7 +136,7 @@ mod scheduler_policy {
         proptest! {
             #[test]
             fn matches_initial_capacity(cap_raw in 1usize..=1024) {
-                if let Ok(cap) = Capacity::try_new(cap_raw) {
+                if let Some(cap) = Capacity::try_from_usize(cap_raw) {
                     let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
                     prop_assert_eq!(policy.capacity().as_usize(), cap_raw);
                 }
@@ -150,7 +150,7 @@ mod scheduler_policy {
         proptest! {
             #[test]
             fn returns_exact_ranker_reference(cap_raw in 1usize..=1024) {
-                if let Ok(cap) = Capacity::try_new(cap_raw) {
+                if let Some(cap) = Capacity::try_from_usize(cap_raw) {
                     let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
                     prop_assert_eq!(policy.ranker(), &CausalFifoRanker);
                 }

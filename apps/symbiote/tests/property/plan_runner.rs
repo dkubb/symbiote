@@ -469,7 +469,7 @@ mod execute_plan_with_spawner_and_clock {
             }
             let file_path = tmp.0.join("plan.yaml");
             prop_assert!(fs::write(&file_path, yaml).is_ok());
-            let (Some(raw), Ok(capacity)) = (file_path.to_str(), Capacity::try_new(cap)) else {
+            let (Some(raw), Some(capacity)) = (file_path.to_str(), Capacity::try_from_usize(cap)) else {
                 return Err(TestCaseError::fail("invalid path or capacity"));
             };
             let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
@@ -1063,7 +1063,7 @@ mod execute_plan_with_spawner_and_clock {
             let res = super::super::decode_plan_bindings_bytes(json.as_bytes(), p);
             match raw {
                 None | Some(0) => match cap {
-                    Some(c) if c > crate::cli::MAX_PLAN_CAPACITY => {
+                    Some(c) if c > usize::from(crate::cli::MAX_PLAN_CAPACITY) => {
                         let is_cap_err = matches!(
                             res,
                             Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
@@ -1074,7 +1074,7 @@ mod execute_plan_with_spawner_and_clock {
                         prop_assert!(res.is_ok());
                         if let Ok(b) = res {
                             prop_assert_eq!(b.format_version, FormatVersion::LEGACY_V0);
-                            prop_assert_eq!(b.run_config.capacity().into_inner(), cap.unwrap_or(1));
+                            prop_assert_eq!(b.run_config.capacity().as_usize(), cap.unwrap_or(1));
                         }
                     }
                 },
@@ -1086,7 +1086,7 @@ mod execute_plan_with_spawner_and_clock {
                         );
                         prop_assert!(is_cap_err);
                     }
-                    Some(c) if c > crate::cli::MAX_PLAN_CAPACITY => {
+                    Some(c) if c > usize::from(crate::cli::MAX_PLAN_CAPACITY) => {
                         let is_cap_err = matches!(
                             res,
                             Err(crate::session::AppError::InvalidConfig { field: "capacity", .. })
@@ -1099,7 +1099,7 @@ mod execute_plan_with_spawner_and_clock {
                             let expected_ver =
                                 if v == 1 { FormatVersion::V1 } else { FormatVersion::CURRENT };
                             prop_assert_eq!(b.format_version, expected_ver);
-                            prop_assert_eq!(b.run_config.capacity().into_inner(), c);
+                            prop_assert_eq!(b.run_config.capacity().as_usize(), c);
                         }
                     }
                 },
@@ -1118,8 +1118,8 @@ mod execute_plan_with_spawner_and_clock {
 
         #[test]
         fn session_run_config_structural_match_legacy_projection_and_typed_decode_fail_closed(
-            cap_a in 1usize..=crate::cli::MAX_PLAN_CAPACITY,
-            cap_b in 1usize..=crate::cli::MAX_PLAN_CAPACITY,
+            cap_a in 1u16..=crate::cli::MAX_PLAN_CAPACITY,
+            cap_b in 1u16..=crate::cli::MAX_PLAN_CAPACITY,
             provider_idx in 0usize..2,
             worker_idx in 0usize..2,
             catalog_idx in 0usize..2,
@@ -1138,10 +1138,10 @@ mod execute_plan_with_spawner_and_clock {
             let providers = [CliProviderChoice::Agy, CliProviderChoice::Codex];
             let worker_modes = [CliExecutionMode::ReadOnly, CliExecutionMode::WorkspaceWrite];
             let catalogs = [crate::cli::CatalogMode::None, crate::cli::CatalogMode::Starter];
-            let Ok(cap_a) = Capacity::try_new(cap_a) else {
+            let Some(cap_a) = Capacity::try_from_u16(cap_a) else {
                 return Err(TestCaseError::fail("invalid cap_a"));
             };
-            let Ok(cap_b) = Capacity::try_new(cap_b) else {
+            let Some(cap_b) = Capacity::try_from_u16(cap_b) else {
                 return Err(TestCaseError::fail("invalid cap_b"));
             };
             let Ok(base_a) = WorkingDir::try_new("/tmp/sym-base-a".to_owned()) else {
@@ -1507,7 +1507,7 @@ mod execute_plan_with_spawner_and_clock {
             let Ok(state_dir) = crate::cli::StateDirPath::try_new(state_raw.to_owned()) else {
                 return Err(TestCaseError::fail("invalid StateDirPath"));
             };
-            let Ok(cap) = Capacity::try_new(cap_raw) else {
+            let Some(cap) = Capacity::try_from_usize(cap_raw) else {
                 return Err(TestCaseError::fail("invalid Capacity"));
             };
 
@@ -1692,7 +1692,7 @@ mod execute_plan_with_spawner_and_clock {
                     let Ok(plan_path) = PlanPath::try_new(plan_raw.to_owned()) else {
                         return Err(TestCaseError::fail("invalid PlanPath"));
                     };
-                    let cap3 = Capacity::try_new(cap_raw.max(3)).unwrap_or(Capacity::const_new::<3>());
+                    let cap3 = Capacity::try_from_usize(cap_raw.max(3)).unwrap_or(Capacity::const_new::<3>());
                     let fresh = RunPlanOptions {
                         plan_path,
                         provider: CliProviderChoice::Agy,
@@ -1837,7 +1837,7 @@ mod validate_concurrent_write_workdirs {
             else {
                 return Err(TestCaseError::fail("failed to build plan router"));
             };
-            let Ok(capacity) = Capacity::try_new(cap) else {
+            let Some(capacity) = Capacity::try_from_usize(cap) else {
                 return Err(TestCaseError::fail("invalid Capacity"));
             };
             let worker_mode = if writable {

@@ -599,7 +599,7 @@ fn prepare_plan_execution(
         });
     }
     if let PlanCapacity::Explicit(cap) = options.capacity
-        && *cap.as_inner() > MAX_PLAN_CAPACITY
+        && cap.as_u16() > MAX_PLAN_CAPACITY
     {
         return Err(AppError::InvalidConfig {
             field: "capacity",

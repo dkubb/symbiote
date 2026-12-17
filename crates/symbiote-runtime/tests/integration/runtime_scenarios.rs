@@ -75,12 +75,9 @@ fn new_coordinator(
     catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
     capacity: usize,
 ) -> ScenarioCoordinator {
-    let cap_res = Capacity::try_new(capacity);
-    assert!(cap_res.is_ok(), "invalid test Capacity({capacity}): {cap_res:?}");
-    let cap = match cap_res {
-        Ok(val) => val,
-        Err(_) => Capacity::const_new::<4>(),
-    };
+    let cap_res = Capacity::try_from_usize(capacity);
+    assert!(cap_res.is_some(), "invalid test Capacity({capacity})");
+    let cap = cap_res.unwrap_or(Capacity::const_new::<4>());
     Coordinator::new(
         InMemoryEventLogStore::new(),
         catalog,

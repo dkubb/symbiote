@@ -114,9 +114,8 @@ mod session_disposition {
                 admitted in 1usize..=16,
                 queued in 0usize..=16,
             ) {
-                let counts = AdmissionCount::try_new(admitted)
-                    .ok()
-                    .zip(CreatedJobCount::try_new(queued).ok())
+                let counts = AdmissionCount::try_from_usize(admitted)
+                    .zip(CreatedJobCount::try_from_usize(queued))
                     .and_then(|(a, q)| BlockedCounts::try_new(a, q).ok());
                 let disp = match variant {
                     0 => SelectedBatch::try_new(vec![JobId::const_new::<1>()])
@@ -246,15 +245,15 @@ mod plan_submissions {
             use_cap_ranker in any::<bool>(),
         ) {
             let checked = build_parallel_state(branches, submit_count)
-                .zip(Capacity::try_new(cap_raw).ok())
+                .zip(Capacity::try_from_usize(cap_raw))
                 .and_then(|(state, cap)| {
                     let view = state.view();
                     let created = view.created_jobs();
                     let admitted = view.admission_count();
                     let expected_selected = selected_count(
                         cap,
-                        AdmissionCount::try_new(admitted).ok()?,
-                        CreatedJobCount::try_new(created.len()).ok()?,
+                        AdmissionCount::try_from_usize(admitted)?,
+                        CreatedJobCount::try_from_usize(created.len())?,
                     );
 
                     let disp = if use_cap_ranker {
@@ -289,9 +288,8 @@ mod plan_submissions {
                     };
 
                     if expected_selected == 0 {
-                        let expected = AdmissionCount::try_new(admitted)
-                            .ok()
-                            .zip(CreatedJobCount::try_new(created.len()).ok())
+                        let expected = AdmissionCount::try_from_usize(admitted)
+                            .zip(CreatedJobCount::try_from_usize(created.len()))
                             .and_then(|(a, q)| BlockedCounts::try_new(a, q).ok())
                             .map(SessionDisposition::Blocked);
                         assert_eq!(Some(disp), expected);
@@ -307,7 +305,7 @@ mod plan_submissions {
             cap_raw in 1usize..=8,
         ) {
             let checked = build_ready_work_state(mode)
-                .zip(Capacity::try_new(cap_raw).ok())
+                .zip(Capacity::try_from_usize(cap_raw))
                 .map(|(state, cap)| {
                     let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
                     let disp = plan_submissions(&state.view(), &policy);
@@ -334,14 +332,14 @@ mod verify_ranked_prefix {
             use_cap_ranker in any::<bool>(),
         ) {
             let checked = build_parallel_state(branches, submit_count)
-                .zip(Capacity::try_new(cap_raw).ok())
+                .zip(Capacity::try_from_usize(cap_raw))
                 .and_then(|(state, cap)| {
                     let view = state.view();
                     let created = view.created_jobs();
                     let max_batch = selected_count(
                         cap,
-                        AdmissionCount::try_new(view.admission_count()).ok()?,
-                        CreatedJobCount::try_new(created.len()).ok()?,
+                        AdmissionCount::try_from_usize(view.admission_count())?,
+                        CreatedJobCount::try_from_usize(created.len())?,
                     );
                     let check_with = |ranked: Vec<JobId>,
                                       verify: &dyn Fn(&[JobId]) -> bool| {

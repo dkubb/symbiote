@@ -120,7 +120,7 @@ verin::verus! {
         if count == 0 {
             None
         } else {
-            Capacity::try_new(count).ok()
+            Capacity::try_from_usize(count)
         }
     }
 

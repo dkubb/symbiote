@@ -373,9 +373,9 @@ pub fn plan_submissions<R: Ranker>(
     policy: &SchedulerPolicy<R>,
 ) -> SessionDisposition {
     let created = view.created_jobs();
-    let admitted = AdmissionCount::try_new(view.admission_count())
+    let admitted = AdmissionCount::try_from_usize(view.admission_count())
         .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
-    let created_count = CreatedJobCount::try_new(created.len())
+    let created_count = CreatedJobCount::try_from_usize(created.len())
         .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
 
     if let Ok(counts) = BlockedCounts::try_new(admitted, created_count) {
@@ -424,9 +424,9 @@ pub fn verify_ranked_prefix<R: Ranker>(
     submitted_batch: &[JobId],
 ) -> bool {
     let created = view.created_jobs();
-    let admitted = AdmissionCount::try_new(view.admission_count())
+    let admitted = AdmissionCount::try_from_usize(view.admission_count())
         .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
-    let created_count = CreatedJobCount::try_new(created.len())
+    let created_count = CreatedJobCount::try_from_usize(created.len())
         .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
     let max_batch = selected_count(policy.capacity(), admitted, created_count);
     if submitted_batch.len() > max_batch {

@@ -216,12 +216,12 @@ mod format_plan_dry_run {
         ) {
             let provider = CliProviderChoice::members()[provider_idx];
             let filter = PlanFilterMode::members()[filter_idx];
-            if let (Ok(plan_path), Ok(task_id), Ok(title), Ok(wdir), Ok(capacity)) = (
+            if let (Ok(plan_path), Ok(task_id), Ok(title), Ok(wdir), Some(capacity)) = (
                 PlanPath::from_str("plan.yaml"),
                 TaskId::from_str("T-1"),
                 TaskTitle::from_str("Task 1"),
                 WorkingDir::from_str("."),
-                Capacity::try_new(capacity_raw),
+                Capacity::try_from_usize(capacity_raw),
             ) && let Ok(task) = BoundTask::try_from_plan_task(
                 CapabilityId::const_new::<1001>(),
                 &PlanTask::new(task_id, title, TaskStatus::Pending),

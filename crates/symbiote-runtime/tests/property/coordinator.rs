@@ -198,7 +198,7 @@ pub(in crate::coordinator) mod coordinator {
                 .iter()
                 .filter_map(|&raw| CapabilityId::try_from_u16(raw))
                 .collect();
-            let checked = sequence(cap_ids).ok().zip(Capacity::try_new(cap_bound).ok()).map(
+            let checked = sequence(cap_ids).ok().zip(Capacity::try_from_usize(cap_bound)).map(
                 |(wf, capacity)| {
                     let mut worker = AutoWorker::default();
                     worker.send_cancel(symbiote_kernel::JobId::const_new::<1>());

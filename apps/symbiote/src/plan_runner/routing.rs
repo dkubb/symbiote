@@ -513,7 +513,7 @@ verin::verus! {
         ensures
             out <==> (!matches!(worker_mode, CliExecutionMode::ReadOnly) && capacity@ > 1),
     {
-        !matches!(worker_mode, CliExecutionMode::ReadOnly) && *capacity.as_inner() > 1
+        !matches!(worker_mode, CliExecutionMode::ReadOnly) && capacity.as_u16() > 1
     }
 }
 

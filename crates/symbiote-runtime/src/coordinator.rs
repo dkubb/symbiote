@@ -2097,9 +2097,9 @@ where
         match plan_submissions(&view, &self.policy) {
             SessionDisposition::Blocked(counts) => TickOutcome::Blocked(counts),
             SessionDisposition::Selected(_) => {
-                let admitted = AdmissionCount::try_new(view.admission_count())
+                let admitted = AdmissionCount::try_from_usize(view.admission_count())
                     .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
-                let queued = CreatedJobCount::try_new(view.created_jobs().len())
+                let queued = CreatedJobCount::try_from_usize(view.created_jobs().len())
                     .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
                 BlockedCounts::try_new(admitted, queued)
                     .map_or(TickOutcome::Idle, TickOutcome::Blocked)

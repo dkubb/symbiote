@@ -18,8 +18,8 @@ mod remaining_capacity {
             cap_raw in 1usize..=1024,
             admitted_raw in 0usize..=2048,
         ) {
-            if let (Ok(cap), Ok(admitted)) =
-                (Capacity::try_new(cap_raw), AdmissionCount::try_new(admitted_raw))
+            if let (Some(cap), Some(admitted)) =
+                (Capacity::try_from_usize(cap_raw), AdmissionCount::try_from_usize(admitted_raw))
             {
                 let rem = remaining_capacity(cap, admitted);
                 prop_assert_eq!(rem, cap_raw.saturating_sub(admitted_raw));
@@ -44,10 +44,10 @@ mod selected_count {
             admitted_raw in 0usize..=2048,
             created_raw in 0usize..=2048,
         ) {
-            if let (Ok(cap), Ok(admitted), Ok(created)) = (
-                Capacity::try_new(cap_raw),
-                AdmissionCount::try_new(admitted_raw),
-                CreatedJobCount::try_new(created_raw),
+            if let (Some(cap), Some(admitted), Some(created)) = (
+                Capacity::try_from_usize(cap_raw),
+                AdmissionCount::try_from_usize(admitted_raw),
+                CreatedJobCount::try_from_usize(created_raw),
             ) {
                 let rem = remaining_capacity(cap, admitted);
                 let chosen = selected_count(cap, admitted, created);
@@ -72,10 +72,10 @@ mod selected_batch_limit {
             admitted_raw in 0usize..=2048,
             created_raw in 0usize..=2048,
         ) {
-            if let (Ok(cap), Ok(admitted), Ok(created)) = (
-                Capacity::try_new(cap_raw),
-                AdmissionCount::try_new(admitted_raw),
-                CreatedJobCount::try_new(created_raw),
+            if let (Some(cap), Some(admitted), Some(created)) = (
+                Capacity::try_from_usize(cap_raw),
+                AdmissionCount::try_from_usize(admitted_raw),
+                CreatedJobCount::try_from_usize(created_raw),
             ) {
                 let count = selected_count(cap, admitted, created);
                 let limit = selected_batch_limit(cap, admitted, created);
@@ -97,9 +97,9 @@ mod classify_disposition {
             unmatched_idx in 0usize..2,
             ready_idx in 0usize..2,
         ) {
-            if let (Ok(available), Ok(admitted)) = (
-                AvailableCapacity::try_new(available_raw),
-                AdmissionCount::try_new(admitted_raw),
+            if let (Some(available), Some(admitted)) = (
+                AvailableCapacity::try_from_usize(available_raw),
+                AdmissionCount::try_from_usize(admitted_raw),
             ) {
                 let created_queue = CreatedQueueState::members()[created_idx];
                 let unmatched_tokens = UnmatchedTokenState::members()[unmatched_idx];

@@ -168,10 +168,10 @@ fn create_three_parallel_jobs() -> TestResult<Driver> {
 /// Scenario `@SCHED-01`: `Capacity` enforces positive bounds and `DispositionKind` defines strict priority order.
 #[test]
 fn sched_01_capacity_bounds_and_disposition_kind_priority() -> TestResult {
-    assert!(Capacity::try_new(0).is_err());
-    assert!(Capacity::try_new(1025).is_err());
-    assert_eq!(Capacity::try_new(1)?.as_usize(), 1);
-    assert_eq!(Capacity::try_new(1024)?.as_usize(), 1024);
+    assert_eq!(Capacity::try_from_u16(0), None);
+    assert_eq!(Capacity::try_from_u16(1025), None);
+    assert_eq!(Capacity::try_from_u16(1).ok_or("invalid Capacity")?.as_usize(), 1);
+    assert_eq!(Capacity::try_from_u16(1024).ok_or("invalid Capacity")?.as_usize(), 1024);
 
     assert_eq!(
         DispositionKind::members(),

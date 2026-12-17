@@ -1044,11 +1044,8 @@ mod check_ranked_prefix {
             cap_raw in 1usize..=8,
             use_cap_ranker in any::<bool>(),
         ) {
-            let cap = match Capacity::try_new(cap_raw) {
-                Ok(val) => val,
-                Err(err) => {
-                    return Err(TestCaseError::fail(format!("invalid test Capacity({cap_raw}): {err}")));
-                }
+            let Some(cap) = Capacity::try_from_usize(cap_raw) else {
+                return Err(TestCaseError::fail(format!("invalid test Capacity({cap_raw})")));
             };
             if let Ok(wf) = fan_out_join(
                 CapabilityId::const_new::<1>(),

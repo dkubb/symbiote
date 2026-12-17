@@ -18,9 +18,9 @@ mod admission_count {
             ]
         ) {
             let expected = raw <= 2_147_483_647;
-            let res = AdmissionCount::try_new(raw);
-            prop_assert_eq!(res.is_ok(), expected);
-            if let Ok(val) = res {
+            let res = AdmissionCount::try_from_usize(raw);
+            prop_assert_eq!(res.is_some(), expected);
+            if let Some(val) = res {
                 prop_assert_eq!(val.as_usize(), raw);
             }
         }
@@ -39,9 +39,9 @@ mod created_job_count {
             ]
         ) {
             let expected = raw <= 2_147_483_647;
-            let res = CreatedJobCount::try_new(raw);
-            prop_assert_eq!(res.is_ok(), expected);
-            if let Ok(val) = res {
+            let res = CreatedJobCount::try_from_usize(raw);
+            prop_assert_eq!(res.is_some(), expected);
+            if let Some(val) = res {
                 prop_assert_eq!(val.as_usize(), raw);
             }
         }
@@ -55,9 +55,9 @@ mod available_capacity {
         #[test]
         fn try_new_matches_inclusive_bound(raw in 0usize..=2048) {
             let expected = raw <= 1024;
-            let res = AvailableCapacity::try_new(raw);
-            prop_assert_eq!(res.is_ok(), expected);
-            if let Ok(val) = res {
+            let res = AvailableCapacity::try_from_usize(raw);
+            prop_assert_eq!(res.is_some(), expected);
+            if let Some(val) = res {
                 prop_assert_eq!(val.as_usize(), raw);
             }
         }
@@ -70,8 +70,8 @@ mod blocked_counts {
     proptest! {
         #[test]
         fn try_new_matches_non_empty_cross_field_invariant(
-            admitted_raw in 0usize..=16,
-            queued_raw in 0usize..=16,
+            admitted_raw in 0u32..=16,
+            queued_raw in 0u32..=16,
         ) {
             if let (Ok(admitted), Ok(queued)) = (
                 AdmissionCount::try_new(admitted_raw),
@@ -131,10 +131,10 @@ mod capacity {
         #[test]
         fn try_new_matches_inclusive_bound(raw in 0usize..=4096) {
             let expected = (1..=1024).contains(&raw);
-            let result = Capacity::try_new(raw);
-            prop_assert_eq!(result.is_ok(), expected);
-            if let Ok(cap) = result {
-                prop_assert_eq!(cap.into_inner(), raw);
+            let result = Capacity::try_from_usize(raw);
+            prop_assert_eq!(result.is_some(), expected);
+            if let Some(cap) = result {
+                prop_assert_eq!(cap.as_usize(), raw);
             }
         }
     }
@@ -145,8 +145,8 @@ mod capacity {
         proptest! {
             #[test]
             fn equals_validated_raw_value(raw in 1usize..=1024) {
-                let cap = Capacity::try_new(raw);
-                prop_assert_eq!(cap.map(Capacity::as_usize), Ok(raw));
+                let cap = Capacity::try_from_usize(raw);
+                prop_assert_eq!(cap.map(Capacity::as_usize), Some(raw));
             }
         }
     }

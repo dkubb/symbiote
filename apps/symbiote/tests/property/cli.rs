@@ -19,12 +19,12 @@ mod plan_capacity {
 
         proptest! {
             #[test]
-            fn resolves_default_to_constant_and_preserves_explicit(raw in 1usize..=MAX_PLAN_CAPACITY) {
+            fn resolves_default_to_constant_and_preserves_explicit(raw in 1u16..=MAX_PLAN_CAPACITY) {
                 prop_assert_eq!(
                     PlanCapacity::Default.resolve_fresh(),
                     Capacity::const_new::<DEFAULT_PLAN_CAPACITY>()
                 );
-                if let Ok(cap) = Capacity::try_new(raw) {
+                if let Some(cap) = Capacity::try_from_u16(raw) {
                     prop_assert_eq!(PlanCapacity::Explicit(cap).resolve_fresh(), cap);
                 }
             }
@@ -37,11 +37,11 @@ mod plan_capacity {
         proptest! {
             #[test]
             fn inherits_persisted_on_default_and_checks_exact_equality_on_explicit(
-                persisted_raw in 1usize..=MAX_PLAN_CAPACITY,
-                requested_raw in 1usize..=MAX_PLAN_CAPACITY,
+                persisted_raw in 1u16..=MAX_PLAN_CAPACITY,
+                requested_raw in 1u16..=MAX_PLAN_CAPACITY,
             ) {
-                if let (Ok(persisted), Ok(requested)) =
-                    (Capacity::try_new(persisted_raw), Capacity::try_new(requested_raw))
+                if let (Some(persisted), Some(requested)) =
+                    (Capacity::try_from_u16(persisted_raw), Capacity::try_from_u16(requested_raw))
                 {
                     prop_assert_eq!(PlanCapacity::Default.resolve_resumed(persisted), Ok(persisted));
                     if persisted == requested {

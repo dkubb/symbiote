@@ -83,7 +83,7 @@ verin::verus! {
     {
         match raw_capacity {
             Some(cap) => {
-                if *cap.as_inner() > MAX_PLAN_CAPACITY {
+                if cap.as_u16() > MAX_PLAN_CAPACITY {
                     Err(PersistedCapacityError::ExceedsPlanMax)
                 } else {
                     Ok(cap)

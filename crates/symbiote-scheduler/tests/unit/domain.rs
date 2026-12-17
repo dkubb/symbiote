@@ -347,19 +347,34 @@ mod capacity {
     fn accepts_valid_bounds_and_rejects_out_of_range() {
         let min = Capacity::const_new::<1>();
         let max = Capacity::const_new::<1024>();
-        assert_eq!(*min.as_inner(), 1);
-        assert_eq!(max.into_inner(), 1024);
-        assert_eq!(Capacity::try_new(1), Ok(min));
-        assert_eq!(Capacity::try_new(1024), Ok(max));
-        assert_eq!(Capacity::try_from(1usize), Ok(min));
-        assert_eq!(Capacity::from_str("64").ok(), Capacity::try_new(64).ok());
+        assert_eq!(min.as_inner().get(), 1);
+        assert_eq!(min.as_u16(), 1);
+        assert_eq!(max.into_inner().get(), 1024);
+        assert_eq!(max.as_u16(), 1024);
+        assert_eq!(core::num::NonZeroU16::new(1).map(Capacity::try_new), Some(Ok(min)));
+        assert_eq!(core::num::NonZeroU16::new(1024).map(Capacity::try_new), Some(Ok(max)));
+        assert_eq!(core::num::NonZeroU16::new(1).map(Capacity::try_from), Some(Ok(min)));
+        assert_eq!(Capacity::try_from_u16(1), Some(min));
+        assert_eq!(Capacity::try_from_u16(1024), Some(max));
+        assert_eq!(Capacity::try_from_u16(0), None);
+        assert_eq!(Capacity::try_from_u16(1025), None);
+        assert_eq!(Capacity::try_from_usize(1), Some(min));
+        assert_eq!(Capacity::try_from_usize(1024), Some(max));
+        assert_eq!(Capacity::try_from_usize(0), None);
+        assert_eq!(Capacity::try_from_usize(1025), None);
+        assert_eq!(Capacity::from_str("64").ok(), Capacity::try_from_u16(64));
         assert_eq!(min.to_string(), "1");
-        assert!(Capacity::try_new(0).is_err());
-        assert!(Capacity::try_new(1025).is_err());
+        assert!(core::num::NonZeroU16::new(1025).is_some_and(|nz| Capacity::try_new(nz).is_err()));
         assert!(Capacity::from_str("0").is_err());
         assert!(Capacity::from_str("1025").is_err());
         assert!(Capacity::from_str("invalid").is_err());
         assert!(min < max);
+        assert_eq!(AdmissionCount::try_from_usize(0).map(AdmissionCount::as_u32), Some(0));
+        assert_eq!(AdmissionCount::try_from_usize(2_147_483_648), None);
+        assert_eq!(CreatedJobCount::try_from_usize(0).map(CreatedJobCount::as_u32), Some(0));
+        assert_eq!(CreatedJobCount::try_from_usize(2_147_483_648), None);
+        assert_eq!(AvailableCapacity::try_from_usize(0).map(AvailableCapacity::as_u16), Some(0));
+        assert_eq!(AvailableCapacity::try_from_usize(1025), None);
     }
 
     #[cfg(feature = "serde")]
