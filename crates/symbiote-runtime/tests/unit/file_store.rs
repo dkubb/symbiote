@@ -4467,6 +4467,28 @@ mod file_context_log {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn rejects_oversized_raw_entry_before_parsing_later_lines() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-open-early-byte-reject").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+                let path = dir.path().join(CONTEXT_LOG_FILE_NAME);
+                let five_mib = "a".repeat(5 * 1024 * 1024);
+                let line1 = format!(r#"{{"kind":"entry","id":1,"context":["{five_mib}"]}}"#);
+                let payload = format!("{line1}\n{{malformed-line-2\n");
+                fs::write(&path, payload).ok()?;
+
+                let open_err = FileContextLog::<String>::open(dir.path());
+                assert!(matches!(
+                    open_err,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("line 1") && msg.contains("payload size")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 
     #[test]
@@ -5020,34 +5042,6 @@ mod file_context_log {
     }
 
     #[test]
-    fn rejects_oversized_raw_entry_before_parsing_later_lines() {
-        let checked = (|| -> Option<()> {
-            let dir = TempSessionDir::new("context-log-early-byte-reject").ok()?;
-            fs::create_dir_all(dir.path()).ok()?;
-            let path = dir.path().join(CONTEXT_LOG_FILE_NAME);
-            let five_mib = "a".repeat(5 * 1024 * 1024);
-            let line1 = format!(r#"{{"kind":"entry","id":1,"context":["{five_mib}"]}}"#);
-            let payload = format!("{line1}\n{{malformed-line-2\n");
-            fs::write(&path, payload).ok()?;
-
-            let open_err = FileContextLog::<String>::open(dir.path());
-            assert!(matches!(
-                open_err,
-                Err(StoreError::Backend(ref msg))
-                    if msg.contains("line 1") && msg.contains("payload size")
-            ));
-            let readonly_err = FileContextLog::<String>::load_readonly(dir.path());
-            assert!(matches!(
-                readonly_err,
-                Err(StoreError::Backend(ref msg))
-                    if msg.contains("line 1") && msg.contains("payload size")
-            ));
-            Some(())
-        })();
-        assert_eq!(checked, Some(()));
-    }
-
-    #[test]
     fn context_log_line_visitor_rejects_missing_duplicate_and_mismatched_fields() {
         let bad_lines: &[&[u8]] = &[
             b"{\"kind\":\"watermark\"}\n",
@@ -5134,6 +5128,32 @@ mod file_context_log {
         assert_eq!(checked, Some(()));
     }
 
+    mod load_readonly {
+        use super::*;
+
+        #[test]
+        fn rejects_oversized_raw_entry_before_parsing_later_lines() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-ro-early-byte-reject").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+                let path = dir.path().join(CONTEXT_LOG_FILE_NAME);
+                let five_mib = "a".repeat(5 * 1024 * 1024);
+                let line1 = format!(r#"{{"kind":"entry","id":1,"context":["{five_mib}"]}}"#);
+                let payload = format!("{line1}\n{{malformed-line-2\n");
+                fs::write(&path, payload).ok()?;
+
+                let readonly_err = FileContextLog::<String>::load_readonly(dir.path());
+                assert!(matches!(
+                    readonly_err,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("line 1") && msg.contains("payload size")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
     mod load_readonly_with_health {
         use super::*;
 
@@ -5157,6 +5177,28 @@ mod file_context_log {
                     fs::set_permissions(&ctx_file, fs::Permissions::from_mode(0o600)).ok()?;
                     assert!(ro_res.is_err());
                 }
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn rejects_oversized_raw_entry_before_parsing_later_lines() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("context-log-ro-health-early-byte-reject").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+                let path = dir.path().join(CONTEXT_LOG_FILE_NAME);
+                let five_mib = "a".repeat(5 * 1024 * 1024);
+                let line1 = format!(r#"{{"kind":"entry","id":1,"context":["{five_mib}"]}}"#);
+                let payload = format!("{line1}\n{{malformed-line-2\n");
+                fs::write(&path, payload).ok()?;
+
+                let err = FileContextLog::<String>::load_readonly_with_health(dir.path());
+                assert!(matches!(
+                    err,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("line 1") && msg.contains("payload size")
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

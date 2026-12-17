@@ -662,6 +662,74 @@ mod file_context_log {
             }
         }
     }
+
+    mod load_readonly {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn rejects_oversized_raw_entry_before_trailing_corrupt_lines(
+                extra_bytes in 1usize..=64,
+            ) {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("failed to create temp dir"));
+                };
+                if fs::create_dir_all(dir.path()).is_err() {
+                    return Err(TestCaseError::fail("failed to create session dir"));
+                }
+                let path = dir.path().join(CONTEXT_LOG_FILE_NAME);
+                let over = "a".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES + extra_bytes);
+                let payload = format!(
+                    r#"{{"kind":"entry","id":1,"context":["{over}"]}}"#
+                ) + "\n{malformed-line-2\n";
+                if fs::write(&path, payload).is_err() {
+                    return Err(TestCaseError::fail("failed to write context log"));
+                }
+                let res = FileContextLog::<String>::load_readonly(dir.path());
+                prop_assert!(matches!(
+                    res,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("line 1") && msg.contains("payload size")
+                ));
+            }
+        }
+    }
+
+    mod load_readonly_with_health {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn rejects_oversized_raw_entry_before_trailing_corrupt_lines(
+                extra_bytes in 1usize..=64,
+            ) {
+                let Ok(dir) = PropTempDir::new() else {
+                    return Err(TestCaseError::fail("failed to create temp dir"));
+                };
+                if fs::create_dir_all(dir.path()).is_err() {
+                    return Err(TestCaseError::fail("failed to create session dir"));
+                }
+                let path = dir.path().join(CONTEXT_LOG_FILE_NAME);
+                let over = "a".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES + extra_bytes);
+                let payload = format!(
+                    r#"{{"kind":"entry","id":1,"context":["{over}"]}}"#
+                ) + "\n{malformed-line-2\n";
+                if fs::write(&path, payload).is_err() {
+                    return Err(TestCaseError::fail("failed to write context log"));
+                }
+                let res = FileContextLog::<String>::load_readonly_with_health(dir.path());
+                prop_assert!(matches!(
+                    res,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("line 1") && msg.contains("payload size")
+                ));
+            }
+        }
+    }
 }
 
 mod save_context_store {
