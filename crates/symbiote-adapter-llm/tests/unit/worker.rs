@@ -3720,3 +3720,435 @@ mod concurrent_open_responses_worker_port {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod open_responses_streaming_and_accounting {
+    use super::*;
+    use crate::accounting::{CostMicros, MicrosPerMillionTokens, TokenCount, TokenPricing};
+    use crate::config::PromptCacheKey;
+    use crate::gateway::PROVIDER_RESPONSE_SCHEMA_NAME;
+
+    fn jid(raw: u64) -> Option<JobId> {
+        JobId::try_new(core::num::NonZeroU64::new(raw)?.into()).ok()
+    }
+
+    #[test]
+    fn streams_sse_tracks_usage_cost_and_accepts_structured_tool_call_responses() {
+        let pricing = TokenPricing::new(
+            MicrosPerMillionTokens::const_new::<2_000_000>(),
+            MicrosPerMillionTokens::const_new::<500_000>(),
+            MicrosPerMillionTokens::const_new::<8_000_000>(),
+        );
+        let checked = EndpointUrl::from_str("https://api.example.com/v1")
+            .ok()
+            .zip(ModelName::from_str("gpt-5.4").ok())
+            .zip(PromptCacheKey::try_new("plan-cache-1".to_owned()).ok())
+            .and_then(|((url, model), cache_key)| {
+                let cfg = OpenResponsesConfig::new(url, model)
+                    .with_prompt_cache_key(cache_key)
+                    .with_streaming(true)
+                    .with_pricing(pricing);
+                let mut transport = FakeHttpTransport::new();
+                let sse_ok = concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"outcome\\\":1,\"}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\"context_delta\\\":[\\\"sse_ok\\\"]}\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":800},\"output_tokens\":200,\"output_tokens_details\":{\"reasoning_tokens\":50}}}}\n\n",
+                );
+                push_ok_body(&mut transport, sse_ok);
+                let sse_tool = format!(
+                    "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r2\",\"status\":\"completed\",\"output\":[{{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"{PROVIDER_RESPONSE_SCHEMA_NAME}\",\"arguments\":\"{{\\\"outcome\\\":2,\\\"context_delta\\\":[\\\"via_tool\\\"]}}\"}}],\"usage\":{{\"input_tokens\":500,\"output_tokens\":100}}}}}}\n\n"
+                );
+                push_ok_body(&mut transport, sse_tool);
+                let sse_unknown_tool = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r3\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"other_tool\",\"arguments\":\"{}\"}]}}\n\n";
+                push_ok_body(&mut transport, sse_unknown_tool);
+                push_ok_body(
+                    &mut transport,
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
+                );
+
+                let mut worker = OpenResponsesWorkerPort::new(cfg, transport, Vec::new());
+                assert_eq!(worker.last_usage(), None);
+                assert_eq!(worker.last_cost(), None);
+                assert_eq!(worker.total_cost(), CostMicros::ZERO);
+                assert_eq!(worker.last_tool_calls().len(), 0);
+
+                let cap = CapabilityId::const_new::<1>();
+                for id in 1u64..=4 {
+                    assert_eq!(worker.dispatch(make_job(jid(id)?, cap, vec!["s"])), Ok(()));
+                }
+                for id in 1u64..=4 {
+                    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: jid(id)? }));
+                }
+
+                assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+                assert_eq!(
+                    worker.last_usage().map(crate::accounting::TokenUsage::cached_input_tokens),
+                    Some(TokenCount::const_new::<800>())
+                );
+                assert!(worker.last_cost().is_some_and(|c| c.as_u64() > 0));
+                let cost_after_1 = worker.total_cost();
+
+                assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+                assert_eq!(worker.last_tool_calls().len(), 1);
+                assert_eq!(worker.total_usage().input_tokens().as_u64(), 1_500);
+                assert!(worker.total_cost() > cost_after_1);
+
+                assert!(matches!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Failed { reason: FailureKind::ValidationRejected, .. })
+                ));
+                assert!(matches!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Failed { reason: FailureKind::CapabilityError, .. })
+                ));
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod gemini_worker_port {
+    use super::*;
+    use crate::accounting::{CostMicros, MicrosPerMillionTokens, TokenCount, TokenPricing};
+    use crate::config::{GeminiApiKey, GeminiCachedContentName, GeminiConfig, SystemInstructions};
+    use crate::worker::GeminiWorkerPort;
+    use symbiote_kernel::SessionId;
+    use symbiote_runtime::{
+        JobDeadlineTarget, ProducerProvenance, SessionBinding, SessionOriginDigest,
+        WorkerRetentionState,
+    };
+
+    fn jid(raw: u64) -> Option<JobId> {
+        JobId::try_new(core::num::NonZeroU64::new(raw)?.into()).ok()
+    }
+
+    #[test]
+    fn executes_json_tracks_accounting_and_session_lifecycle() {
+        let pricing = TokenPricing::new(
+            MicrosPerMillionTokens::const_new::<1_250_000>(),
+            MicrosPerMillionTokens::const_new::<312_500>(),
+            MicrosPerMillionTokens::const_new::<10_000_000>(),
+        );
+        let checked = EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta")
+            .ok()
+            .zip(ModelName::from_str("gemini-2.5-pro").ok())
+            .zip(GeminiApiKey::from_str("AIza-worker-secret").ok())
+            .zip(SystemInstructions::from_str("Be deterministic.").ok())
+            .zip(GeminiCachedContentName::try_new("cachedContents/ctx-9".to_owned()).ok())
+            .and_then(|((((url, model), key), instr), cached)| {
+                let cfg = GeminiConfig::new(url, model)
+                    .with_api_key(key)
+                    .ok()?
+                    .with_instructions(instr)
+                    .with_cached_content(cached)
+                    .with_pricing(pricing);
+                let mut transport = FakeHttpTransport::new();
+                let ok_json = json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": r#"{"outcome":1,"context_delta":["gemini_ok"]}"#}]
+                        },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 1_000,
+                        "cachedContentTokenCount": 600,
+                        "candidatesTokenCount": 100,
+                        "thoughtsTokenCount": 20
+                    }
+                })
+                .to_string();
+                push_ok_body(&mut transport, ok_json);
+
+                let clock = ManualClock::new();
+                let mut worker = GeminiWorkerPort::with_clock(cfg, transport, clock, Vec::new());
+                let binding = SessionBinding::new(
+                    SessionId::const_new::<1>(),
+                    SessionOriginDigest::from_bytes(b"gem-1"),
+                );
+                let target = JobDeadlineTarget {
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                };
+                assert_eq!(worker.session_binding(), None);
+                assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+                assert_eq!(worker.bind_session(binding), Ok(()));
+                assert_eq!(worker.session_binding(), Some(binding));
+                assert!(worker.next_job_deadline(target).is_some());
+                assert!(worker.current_epoch_millis().is_some());
+
+                let cap = CapabilityId::const_new::<1>();
+                let j1 = make_job(jid(1)?, cap, vec!["g1"]);
+                assert!(matches!(worker.producer_provenance(&j1), ProducerProvenance::Recorded(_)));
+                assert_eq!(worker.dispatch(j1.clone()), Ok(()));
+                assert_eq!(worker.job_ownership(j1.job_id), WorkerJobOwnership::Owned);
+                let durable = worker.poll_durable_report();
+                assert_eq!(durable, Some(WorkerReport::Started { job: j1.job_id }));
+                assert_eq!(worker.unacknowledged_report(), durable);
+                worker.acknowledge_report(j1.job_id);
+                assert_eq!(worker.unacknowledged_report(), None);
+
+                assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+                assert_eq!(
+                    worker.last_usage().map(crate::accounting::TokenUsage::cached_input_tokens),
+                    Some(TokenCount::const_new::<600>())
+                );
+                assert!(worker.total_cost() > CostMicros::ZERO);
+                assert_eq!(
+                    worker.transport().recorded()[0].url.as_str(),
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+                );
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn maps_http_gateway_failures_and_handles_cancellation() {
+        let checked = EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta")
+            .ok()
+            .zip(ModelName::from_str("gemini-2.5-pro").ok())
+            .zip(GeminiApiKey::from_str("AIza-worker-secret").ok())
+            .and_then(|((url, model), key)| {
+                let cfg = GeminiConfig::new(url, model).with_api_key(key).ok()?;
+                let mut transport = FakeHttpTransport::new();
+                transport.push_response(HttpResponse {
+                    status_code: HttpStatusCode::REQUEST_TIMEOUT,
+                    body: try_body("")?,
+                });
+                transport.push_response(HttpResponse {
+                    status_code: HttpStatusCode::const_new::<500>(),
+                    body: try_body("err")?,
+                });
+                push_ok_body(&mut transport, "{not json");
+                push_ok_body(&mut transport, r#"{"candidates":[{"finishReason":"SAFETY"}]}"#);
+                push_ok_body(&mut transport, r#"{"candidates":[{"finishReason":"MAX_TOKENS"}]}"#);
+
+                let clock = ManualClock::new();
+                let mut worker = GeminiWorkerPort::with_clock(cfg, transport, clock, Vec::new());
+                let cap = CapabilityId::const_new::<1>();
+                let expected = [
+                    FailureKind::TimedOut,
+                    FailureKind::CapabilityError,
+                    FailureKind::ValidationRejected,
+                    FailureKind::ValidationRejected,
+                    FailureKind::CapabilityError,
+                ];
+                for (idx, exp) in expected.into_iter().enumerate() {
+                    let j = make_job(jid((idx as u64) + 2)?, cap, vec!["err"]);
+                    assert_eq!(worker.dispatch(j.clone()), Ok(()));
+                    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: j.job_id }));
+                    assert_eq!(
+                        worker.poll_report(),
+                        Some(WorkerReport::Failed { job: j.job_id, reason: exp })
+                    );
+                }
+
+                let j_cancel = make_job(jid(99)?, cap, vec!["cancel"]);
+                assert_eq!(worker.dispatch(j_cancel.clone()), Ok(()));
+                worker.send_cancel(j_cancel.job_id);
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Started { job: j_cancel.job_id })
+                );
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::CancelAcknowledged { job: j_cancel.job_id })
+                );
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: j_cancel.job_id,
+                        reason: FailureKind::Cancelled,
+                    })
+                );
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn streams_sse_and_fails_closed_on_url_or_prompt_overflow() {
+        let checked = EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta")
+            .ok()
+            .zip(ModelName::from_str("gemini-2.5-pro").ok())
+            .zip(GeminiApiKey::from_str("AIza-sse-secret").ok())
+            .and_then(|((url, model), key)| {
+                let cap = CapabilityId::const_new::<1>();
+                let sse_cfg =
+                    GeminiConfig::new(url, model.clone()).with_api_key(key).ok()?.with_streaming(true);
+                let mut sse_transport = FakeHttpTransport::new();
+                push_ok_body(
+                    &mut sse_transport,
+                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"{\\\"outcome\\\":1,\\\"context_delta\\\":[]}\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                );
+                push_ok_body(&mut sse_transport, "data: {bad\n\n");
+                let mut sse_worker = GeminiWorkerPort::new(sse_cfg, sse_transport, Vec::new());
+                let js1 = make_job(jid(10)?, cap, vec!["s1"]);
+                let js2 = make_job(jid(11)?, cap, vec!["s2"]);
+                assert_eq!(sse_worker.dispatch(js1.clone()), Ok(()));
+                assert_eq!(sse_worker.dispatch(js2.clone()), Ok(()));
+                assert_eq!(sse_worker.poll_report(), Some(WorkerReport::Started { job: js1.job_id }));
+                assert_eq!(sse_worker.poll_report(), Some(WorkerReport::Started { job: js2.job_id }));
+                assert!(matches!(sse_worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+                assert_eq!(
+                    sse_worker.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: js2.job_id,
+                        reason: FailureKind::ValidationRejected,
+                    })
+                );
+                assert!(
+                    sse_worker.transport().recorded()[0]
+                        .url
+                        .as_str()
+                        .ends_with(":streamGenerateContent?alt=sse")
+                );
+
+                let near_limit =
+                    EndpointUrl::try_new(format!("https://api.example.com/{}", "a".repeat(2_020)))
+                        .ok()?;
+                let mut bad_url_worker = GeminiWorkerPort::new(
+                    GeminiConfig::new(near_limit, model),
+                    FakeHttpTransport::new(),
+                    Vec::new(),
+                );
+                let j_url = make_job(jid(12)?, cap, vec!["u"]);
+                assert_eq!(bad_url_worker.dispatch(j_url.clone()), Ok(()));
+                assert_eq!(
+                    bad_url_worker.poll_report(),
+                    Some(WorkerReport::Started { job: j_url.job_id })
+                );
+                assert_eq!(
+                    bad_url_worker.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: j_url.job_id,
+                        reason: FailureKind::CapabilityError,
+                    })
+                );
+
+                let huge_ctx = Context::try_new(vec!["x".repeat(140_000)]).ok()?;
+                let huge_job = DispatchedJob {
+                    job_id: j_url.job_id,
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    input: EffectiveInput::new(cap, huge_ctx),
+                    deadline_epoch_ms: None,
+                };
+                assert_eq!(bad_url_worker.dispatch(huge_job.clone()), Ok(()));
+                assert_eq!(
+                    bad_url_worker.poll_report(),
+                    Some(WorkerReport::Started { job: huge_job.job_id })
+                );
+                assert_eq!(
+                    bad_url_worker.poll_report(),
+                    Some(WorkerReport::Failed {
+                        job: huge_job.job_id,
+                        reason: FailureKind::ValidationRejected,
+                    })
+                );
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod concurrent_gemini_worker_port {
+    use super::*;
+    use crate::accounting::{MicrosPerMillionTokens, TokenPricing};
+    use crate::config::{GeminiApiKey, GeminiConfig};
+    use crate::worker::ConcurrentGeminiWorkerPort;
+    use symbiote_kernel::SessionId;
+    use symbiote_runtime::{
+        JobDeadlineTarget, ProducerProvenance, SessionBinding, SessionOriginDigest,
+        WorkerRetentionState,
+    };
+
+    fn jid(raw: u64) -> Option<JobId> {
+        JobId::try_new(core::num::NonZeroU64::new(raw)?.into()).ok()
+    }
+
+    #[test]
+    fn satisfies_full_worker_port_contract_and_records_usage_and_cost() {
+        let pricing = TokenPricing::new(
+            MicrosPerMillionTokens::const_new::<1_000_000>(),
+            MicrosPerMillionTokens::const_new::<250_000>(),
+            MicrosPerMillionTokens::const_new::<4_000_000>(),
+        );
+        let checked = EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta")
+            .ok()
+            .zip(ModelName::from_str("gemini-2.5-flash").ok())
+            .zip(GeminiApiKey::from_str("AIza-concurrent-secret").ok())
+            .and_then(|((url, model), key)| {
+                let cfg =
+                    GeminiConfig::new(url, model).with_api_key(key).ok()?.with_pricing(pricing);
+                let mut transport = FakeHttpTransport::new();
+                let body = json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": r#"{"outcome":1,"context_delta":["conc_gem"]}"#}]
+                        },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 500,
+                        "cachedContentTokenCount": 200,
+                        "candidatesTokenCount": 50
+                    }
+                })
+                .to_string();
+                push_ok_body(&mut transport, body);
+
+                let mut worker =
+                    ConcurrentGeminiWorkerPort::from_transport(cfg, transport, Vec::new());
+                let binding = SessionBinding::new(
+                    SessionId::const_new::<2>(),
+                    SessionOriginDigest::from_bytes(b"gem-2"),
+                );
+                let target = JobDeadlineTarget {
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1>(),
+                };
+                assert_eq!(worker.session_binding(), None);
+                assert_eq!(worker.retention_state(), WorkerRetentionState::Clean);
+                assert_eq!(worker.bind_session(binding), Ok(()));
+                assert_eq!(worker.session_binding(), Some(binding));
+                assert!(worker.next_job_deadline(target).is_some());
+                assert!(worker.current_epoch_millis().is_some());
+
+                let cap = CapabilityId::const_new::<1>();
+                let j1 = make_job(jid(1)?, cap, vec!["cg1"]);
+                assert!(matches!(worker.producer_provenance(&j1), ProducerProvenance::Recorded(_)));
+                assert_eq!(worker.dispatch(j1.clone()), Ok(()));
+                assert_eq!(worker.job_ownership(j1.job_id), WorkerJobOwnership::Owned);
+
+                let started = worker.poll_durable_report();
+                assert_eq!(started, Some(WorkerReport::Started { job: j1.job_id }));
+                assert_eq!(worker.unacknowledged_report(), started);
+                worker.acknowledge_report(j1.job_id);
+                assert_eq!(worker.unacknowledged_report(), None);
+
+                let mut terminal = None;
+                for _ in 0..200 {
+                    if let Some(report) = worker.poll_report() {
+                        terminal = Some(report);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(matches!(terminal, Some(WorkerReport::Succeeded { .. })));
+                assert!(worker.last_usage().is_some());
+                assert_eq!(worker.total_usage().input_tokens().as_u64(), 500);
+                assert!(worker.last_cost().is_some());
+                assert!(worker.total_cost().as_u64() > 0);
+                assert_eq!(worker.last_tool_calls().len(), 0);
+
+                worker.send_cancel(j1.job_id);
+                Some(())
+            });
+        assert_eq!(checked, Some(()));
+    }
+}

@@ -1,4 +1,6 @@
-//! Anti-Corruption Layer and `WorkerPort` implementation for `OpenResponses` `/responses`.
+//! Anti-Corruption Layer and `WorkerPort` implementations for native
+//! `OpenResponses` `/responses` and Gemini `generateContent` /
+//! `streamGenerateContent` HTTP providers.
 
 use core::num::NonZeroU16;
 use std::collections::{BTreeMap, VecDeque};
@@ -14,11 +16,18 @@ use symbiote_runtime::{
     WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
 };
 
+use crate::accounting::{CostMicros, TokenPricing, TokenUsage, ToolCall};
 use crate::config::{
-    OpenResponsesConfig, SystemInstructions, TimeoutSecs, timeout_secs_saturating_from_u16,
+    EndpointUrl, GeminiCachedContentName, GeminiConfig, OpenResponsesConfig, SystemInstructions,
+    TimeoutSecs, timeout_secs_saturating_from_u16,
 };
 use crate::gateway::{
-    GatewayError, ResponsesResponseDto, build_responses_request, extract_output_text,
+    GatewayError, PROVIDER_RESPONSE_SCHEMA_NAME, ResponsesResponseDto, build_responses_request,
+    decode_open_responses_sse, extract_open_responses_output,
+};
+use crate::gemini::{
+    GeminiGatewayError, GeminiGenerateContentResponseDto, build_gemini_request, decode_gemini_sse,
+    extract_gemini_output,
 };
 use crate::transport::{
     BoxedSpawnedHttpRequest, HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpStopStatus,
@@ -26,16 +35,25 @@ use crate::transport::{
     TransportError, TransportFailure,
 };
 
-fn assemble_open_responses_http_request(
-    config: &OpenResponsesConfig,
-    url: crate::config::EndpointUrl,
+fn assemble_http_request(
+    url: EndpointUrl,
+    headers: HttpHeaders,
     body_json: String,
+    timeout_secs: TimeoutSecs,
 ) -> Result<HttpRequest, FailureKind> {
     let Ok(body) = HttpBody::try_new(body_json) else {
         return Err(FailureKind::ValidationRejected);
     };
+    Ok(HttpRequest { url, headers, body, timeout_secs })
+}
+
+fn assemble_open_responses_http_request(
+    config: &OpenResponsesConfig,
+    url: EndpointUrl,
+    body_json: String,
+) -> Result<HttpRequest, FailureKind> {
     let headers = HttpHeaders::for_json_request(config.bearer_token().cloned());
-    Ok(HttpRequest { url, headers, body, timeout_secs: config.timeout_secs })
+    assemble_http_request(url, headers, body_json, config.timeout_secs)
 }
 
 fn build_open_responses_http_request(
@@ -55,6 +73,31 @@ fn build_open_responses_http_request(
     };
     let request_dto = build_responses_request(config, &prompt);
     assemble_open_responses_http_request(config, url, request_dto.to_json_value().to_string())
+}
+
+fn build_gemini_http_request(
+    config: &GeminiConfig,
+    catalog_ids: &[PatternId],
+    job: &DispatchedJob<String>,
+) -> Result<HttpRequest, FailureKind> {
+    let Ok(prompt) = PromptText::try_new(render_job_prompt_for_profile(
+        job,
+        catalog_ids,
+        ResponseSchemaProfile::Standard,
+    )) else {
+        return Err(FailureKind::ValidationRejected);
+    };
+    let Ok(url) = config.validate_endpoint() else {
+        return Err(FailureKind::CapabilityError);
+    };
+    let request_dto = build_gemini_request(config, &prompt);
+    let headers = HttpHeaders::for_gemini_json_request(config.api_key().cloned());
+    assemble_http_request(
+        url,
+        headers,
+        request_dto.to_json_value().to_string(),
+        config.timeout_secs,
+    )
 }
 
 fn build_open_responses_producer_provenance(
@@ -88,6 +131,32 @@ fn build_open_responses_producer_provenance(
     )
 }
 
+fn build_gemini_producer_provenance(
+    config: &GeminiConfig,
+    catalog_ids: &[PatternId],
+    job: &DispatchedJob<String>,
+) -> ProducerProvenance {
+    ProviderName::try_new("gemini".to_owned()).map_or(ProducerProvenance::Synthetic, |provider| {
+        let user_prompt =
+            render_job_prompt_for_profile(job, catalog_ids, ResponseSchemaProfile::Standard);
+        let standing_instructions =
+            config.instructions.as_ref().map(|text| text.as_str().as_bytes().to_vec());
+        let outbound_prompt = serde_json::json!({
+            "systemInstruction": config.instructions.as_ref().map(SystemInstructions::as_str),
+            "cachedContent": config.cached_content.as_ref().map(GeminiCachedContentName::as_str),
+            "input": user_prompt,
+        })
+        .to_string()
+        .into_bytes();
+        ProducerProvenance::Recorded(RecordedProducer::new(
+            provider,
+            Some(config.model.clone()),
+            standing_instructions,
+            outbound_prompt,
+        ))
+    })
+}
+
 verin::verus! {
     const fn map_transport_error(error: &TransportError) -> (out: FailureKind)
         ensures
@@ -115,50 +184,317 @@ verin::verus! {
     }
 }
 
-fn translate_http_response(job_id: JobId, response: &HttpResponse) -> WorkerReport<String> {
-    if response.status_code.is_timeout() {
-        return WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut };
-    }
-    if !response.status_code.is_success() {
-        return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
-    }
+#[derive(Debug, Default)]
+struct UsageTracker {
+    last_usage: Option<TokenUsage>,
+    total_usage: TokenUsage,
+    last_cost: Option<CostMicros>,
+    total_cost: CostMicros,
+    last_tool_calls: Vec<ToolCall>,
+}
 
-    let Ok(response_dto) = serde_json::from_str::<ResponsesResponseDto>(response.body.as_str())
-    else {
-        return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
-    };
-
-    let output_text = match extract_output_text(&response_dto) {
-        Ok(text) => text,
-        Err(
-            GatewayError::ApiError { .. }
-            | GatewayError::IncompleteStatus(_)
-            | GatewayError::IncompleteStream,
-        ) => {
-            return WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError };
+impl UsageTracker {
+    const fn new() -> Self {
+        Self {
+            last_usage: None,
+            total_usage: TokenUsage::zero(),
+            last_cost: None,
+            total_cost: CostMicros::ZERO,
+            last_tool_calls: Vec::new(),
         }
-        Err(
-            GatewayError::Refusal(_)
-            | GatewayError::MissingOutputText
-            | GatewayError::UnexpectedMessageRole(_)
-            | GatewayError::IncompleteMessageStatus(_)
-            | GatewayError::IncompleteFunctionCallStatus(_)
-            | GatewayError::InvalidToolCall(_)
-            | GatewayError::InvalidUsage(_)
-            | GatewayError::MalformedStreamEvent(_),
-        ) => {
-            return WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected };
-        }
-    };
+    }
 
-    match parse_provider_response(&output_text) {
-        Ok(parsed) => WorkerReport::Succeeded {
+    fn record_optional(&mut self, accounting: Option<&TranslatedAccounting>) {
+        if let Some(accounting) = accounting {
+            self.record(accounting);
+        }
+    }
+
+    fn record(&mut self, accounting: &TranslatedAccounting) {
+        self.last_usage = accounting.usage;
+        if let Some(usage) = accounting.usage {
+            self.total_usage = self.total_usage.saturating_add(usage);
+        }
+        self.last_cost = accounting.cost;
+        if let Some(cost) = accounting.cost {
+            self.total_cost = self.total_cost.saturating_add(cost);
+        }
+        self.last_tool_calls.clone_from(&accounting.tool_calls);
+    }
+}
+
+#[derive(Debug, Default)]
+struct TranslatedAccounting {
+    usage: Option<TokenUsage>,
+    cost: Option<CostMicros>,
+    tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Debug)]
+struct TranslatedHttpResponse {
+    report: WorkerReport<String>,
+    accounting: Option<TranslatedAccounting>,
+}
+
+fn translate_payload_to_report(
+    job_id: JobId,
+    output_text: Option<&str>,
+    tool_calls: Vec<ToolCall>,
+    usage: Option<TokenUsage>,
+    pricing: Option<TokenPricing>,
+) -> TranslatedHttpResponse {
+    let cost = usage.and_then(|u| pricing.map(|p| p.estimate_cost(u)));
+    let structured_json = output_text.map(str::to_owned).or_else(|| {
+        tool_calls
+            .iter()
+            .find(|call| call.name.as_str() == PROVIDER_RESPONSE_SCHEMA_NAME)
+            .map(|call| call.arguments.to_string())
+    });
+
+    let report = match structured_json.as_deref().map(parse_provider_response) {
+        Some(Ok(parsed)) => WorkerReport::Succeeded {
             job: job_id,
             outcome: parsed.outcome,
             context_delta: parsed.context_delta.items().to_vec(),
             expansion: parsed.expansion,
         },
-        Err(_) => WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected },
+        Some(Err(_)) | None => {
+            WorkerReport::Failed { job: job_id, reason: FailureKind::ValidationRejected }
+        }
+    };
+
+    TranslatedHttpResponse {
+        report,
+        accounting: Some(TranslatedAccounting { usage, cost, tool_calls }),
+    }
+}
+
+const fn map_open_responses_gateway_error(error: &GatewayError) -> FailureKind {
+    match error {
+        GatewayError::ApiError { .. }
+        | GatewayError::IncompleteStatus(_)
+        | GatewayError::IncompleteStream => FailureKind::CapabilityError,
+        GatewayError::Refusal(_)
+        | GatewayError::MissingOutputText
+        | GatewayError::UnexpectedMessageRole(_)
+        | GatewayError::IncompleteMessageStatus(_)
+        | GatewayError::IncompleteFunctionCallStatus(_)
+        | GatewayError::InvalidToolCall(_)
+        | GatewayError::InvalidUsage(_)
+        | GatewayError::MalformedStreamEvent(_) => FailureKind::ValidationRejected,
+    }
+}
+
+const fn map_gemini_gateway_error(error: &GeminiGatewayError) -> FailureKind {
+    match error {
+        GeminiGatewayError::ApiError { .. }
+        | GeminiGatewayError::IncompleteFinishReason(_)
+        | GeminiGatewayError::IncompleteStream => FailureKind::CapabilityError,
+        GeminiGatewayError::PromptBlocked(_)
+        | GeminiGatewayError::Refusal(_)
+        | GeminiGatewayError::UnexpectedRole(_)
+        | GeminiGatewayError::InvalidToolCall(_)
+        | GeminiGatewayError::InvalidUsage(_)
+        | GeminiGatewayError::MissingOutput
+        | GeminiGatewayError::MalformedStreamEvent(_) => FailureKind::ValidationRejected,
+    }
+}
+
+trait NativeProviderConfig {
+    fn timeout_secs(&self) -> TimeoutSecs;
+    fn build_http_request(
+        &self,
+        catalog_ids: &[PatternId],
+        job: &DispatchedJob<String>,
+    ) -> Result<HttpRequest, FailureKind>;
+    fn build_producer_provenance(
+        &self,
+        catalog_ids: &[PatternId],
+        job: &DispatchedJob<String>,
+    ) -> ProducerProvenance;
+    fn translate_http_response(
+        &self,
+        job_id: JobId,
+        response: &HttpResponse,
+    ) -> TranslatedHttpResponse;
+}
+
+impl NativeProviderConfig for OpenResponsesConfig {
+    fn timeout_secs(&self) -> TimeoutSecs {
+        self.timeout_secs
+    }
+
+    fn build_http_request(
+        &self,
+        catalog_ids: &[PatternId],
+        job: &DispatchedJob<String>,
+    ) -> Result<HttpRequest, FailureKind> {
+        build_open_responses_http_request(self, catalog_ids, job)
+    }
+
+    fn build_producer_provenance(
+        &self,
+        catalog_ids: &[PatternId],
+        job: &DispatchedJob<String>,
+    ) -> ProducerProvenance {
+        build_open_responses_producer_provenance(self, catalog_ids, job)
+    }
+
+    fn translate_http_response(
+        &self,
+        job_id: JobId,
+        response: &HttpResponse,
+    ) -> TranslatedHttpResponse {
+        if response.status_code.is_timeout() {
+            return TranslatedHttpResponse {
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
+                accounting: None,
+            };
+        }
+        if !response.status_code.is_success() {
+            return TranslatedHttpResponse {
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError },
+                accounting: None,
+            };
+        }
+
+        let response_dto = if self.stream {
+            match decode_open_responses_sse(response.body.as_str()) {
+                Ok(dto) => dto,
+                Err(err) => {
+                    return TranslatedHttpResponse {
+                        report: WorkerReport::Failed {
+                            job: job_id,
+                            reason: map_open_responses_gateway_error(&err),
+                        },
+                        accounting: None,
+                    };
+                }
+            }
+        } else {
+            let Ok(dto) = serde_json::from_str::<ResponsesResponseDto>(response.body.as_str())
+            else {
+                return TranslatedHttpResponse {
+                    report: WorkerReport::Failed {
+                        job: job_id,
+                        reason: FailureKind::ValidationRejected,
+                    },
+                    accounting: None,
+                };
+            };
+            dto
+        };
+
+        let extracted = match extract_open_responses_output(&response_dto) {
+            Ok(output) => output,
+            Err(err) => {
+                return TranslatedHttpResponse {
+                    report: WorkerReport::Failed {
+                        job: job_id,
+                        reason: map_open_responses_gateway_error(&err),
+                    },
+                    accounting: None,
+                };
+            }
+        };
+
+        translate_payload_to_report(
+            job_id,
+            extracted.output_text.as_deref(),
+            extracted.tool_calls,
+            extracted.usage,
+            self.pricing,
+        )
+    }
+}
+
+impl NativeProviderConfig for GeminiConfig {
+    fn timeout_secs(&self) -> TimeoutSecs {
+        self.timeout_secs
+    }
+
+    fn build_http_request(
+        &self,
+        catalog_ids: &[PatternId],
+        job: &DispatchedJob<String>,
+    ) -> Result<HttpRequest, FailureKind> {
+        build_gemini_http_request(self, catalog_ids, job)
+    }
+
+    fn build_producer_provenance(
+        &self,
+        catalog_ids: &[PatternId],
+        job: &DispatchedJob<String>,
+    ) -> ProducerProvenance {
+        build_gemini_producer_provenance(self, catalog_ids, job)
+    }
+
+    fn translate_http_response(
+        &self,
+        job_id: JobId,
+        response: &HttpResponse,
+    ) -> TranslatedHttpResponse {
+        if response.status_code.is_timeout() {
+            return TranslatedHttpResponse {
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
+                accounting: None,
+            };
+        }
+        if !response.status_code.is_success() {
+            return TranslatedHttpResponse {
+                report: WorkerReport::Failed { job: job_id, reason: FailureKind::CapabilityError },
+                accounting: None,
+            };
+        }
+
+        let response_dto = if self.stream {
+            match decode_gemini_sse(response.body.as_str()) {
+                Ok(dto) => dto,
+                Err(err) => {
+                    return TranslatedHttpResponse {
+                        report: WorkerReport::Failed {
+                            job: job_id,
+                            reason: map_gemini_gateway_error(&err),
+                        },
+                        accounting: None,
+                    };
+                }
+            }
+        } else {
+            let Ok(dto) =
+                serde_json::from_str::<GeminiGenerateContentResponseDto>(response.body.as_str())
+            else {
+                return TranslatedHttpResponse {
+                    report: WorkerReport::Failed {
+                        job: job_id,
+                        reason: FailureKind::ValidationRejected,
+                    },
+                    accounting: None,
+                };
+            };
+            dto
+        };
+
+        let extracted = match extract_gemini_output(&response_dto) {
+            Ok(output) => output,
+            Err(err) => {
+                return TranslatedHttpResponse {
+                    report: WorkerReport::Failed {
+                        job: job_id,
+                        reason: map_gemini_gateway_error(&err),
+                    },
+                    accounting: None,
+                };
+            }
+        };
+
+        translate_payload_to_report(
+            job_id,
+            extracted.output_text.as_deref(),
+            extracted.tool_calls,
+            extracted.usage,
+            self.pricing,
+        )
     }
 }
 
@@ -265,14 +601,16 @@ struct PendingHttpJob {
     cancel_state: PendingCancelState,
 }
 
-/// [`WorkerPort`] adapter executing atomic `Job`s over an `OpenResponses` `/responses` endpoint.
+/// [`WorkerPort`] adapter executing atomic `Job`s over an `OpenResponses`
+/// `/responses` endpoint (or a native Gemini `generateContent` /
+/// `streamGenerateContent` endpoint via [`GeminiWorkerPort`]).
 ///
 /// Defers HTTP execution until [`WorkerPort::poll_report`] drains the queued
 /// `Started` report so pre-execution [`WorkerPort::send_cancel`] calls emit
 /// `CancelAcknowledged` and `Failed(Cancelled)` without sending any HTTP request.
 #[derive(Debug)]
-pub struct OpenResponsesWorkerPort<T, C = SystemClock> {
-    config: OpenResponsesConfig,
+pub struct OpenResponsesWorkerPort<T, C = SystemClock, P = OpenResponsesConfig> {
+    config: P,
     transport: T,
     clock: C,
     catalog_ids: Vec<PatternId>,
@@ -281,26 +619,28 @@ pub struct OpenResponsesWorkerPort<T, C = SystemClock> {
     unconfirmed_stops: BTreeMap<JobId, UnconfirmedHttpStop>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
+    usage: UsageTracker,
 }
 
-impl<T> OpenResponsesWorkerPort<T, SystemClock> {
-    /// Construct an [`OpenResponsesWorkerPort`] with validated config, transport, and catalog IDs.
+/// Native Gemini [`WorkerPort`] adapter executing atomic `Job`s over
+/// `generateContent` or `streamGenerateContent?alt=sse` via an injectable
+/// [`HttpTransport`] and [`ClockPort`].
+pub type GeminiWorkerPort<T, C = SystemClock> = OpenResponsesWorkerPort<T, C, GeminiConfig>;
+
+impl<T, P> OpenResponsesWorkerPort<T, SystemClock, P> {
+    /// Construct a native HTTP worker with validated config, transport, and catalog IDs.
     #[must_use]
-    pub const fn new(
-        config: OpenResponsesConfig,
-        transport: T,
-        catalog_ids: Vec<PatternId>,
-    ) -> Self {
+    pub const fn new(config: P, transport: T, catalog_ids: Vec<PatternId>) -> Self {
         Self::with_clock(config, transport, SystemClock::new(), catalog_ids)
     }
 }
 
-impl<T, C> OpenResponsesWorkerPort<T, C> {
-    /// Construct an [`OpenResponsesWorkerPort`] with an explicit [`ClockPort`]
-    /// driving durable and per-job execution deadlines.
+impl<T, C, P> OpenResponsesWorkerPort<T, C, P> {
+    /// Construct a native HTTP worker with an explicit [`ClockPort`] driving
+    /// durable and per-job execution deadlines.
     #[must_use]
     pub const fn with_clock(
-        config: OpenResponsesConfig,
+        config: P,
         transport: T,
         clock: C,
         catalog_ids: Vec<PatternId>,
@@ -315,6 +655,7 @@ impl<T, C> OpenResponsesWorkerPort<T, C> {
             unconfirmed_stops: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
+            usage: UsageTracker::new(),
         }
     }
 
@@ -325,10 +666,10 @@ impl<T, C> OpenResponsesWorkerPort<T, C> {
         &self.clock
     }
 
-    /// Borrow the active [`OpenResponsesConfig`].
+    /// Borrow the active provider configuration.
     #[inline]
     #[must_use]
-    pub const fn config(&self) -> &OpenResponsesConfig {
+    pub const fn config(&self) -> &P {
         &self.config
     }
 
@@ -364,18 +705,55 @@ impl<T, C> OpenResponsesWorkerPort<T, C> {
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
+
+    /// Return the validated [`TokenUsage`] from the most recently completed HTTP exchange.
+    #[inline]
+    #[must_use]
+    pub const fn last_usage(&self) -> Option<TokenUsage> {
+        self.usage.last_usage
+    }
+
+    /// Return the cumulative saturating [`TokenUsage`] across completed HTTP exchanges.
+    #[inline]
+    #[must_use]
+    pub const fn total_usage(&self) -> TokenUsage {
+        self.usage.total_usage
+    }
+
+    /// Return the estimated [`CostMicros`] from the most recently completed HTTP exchange.
+    #[inline]
+    #[must_use]
+    pub const fn last_cost(&self) -> Option<CostMicros> {
+        self.usage.last_cost
+    }
+
+    /// Return the cumulative saturating [`CostMicros`] across completed HTTP exchanges.
+    #[inline]
+    #[must_use]
+    pub const fn total_cost(&self) -> CostMicros {
+        self.usage.total_cost
+    }
+
+    /// Return validated [`ToolCall`] invocations captured from the most recently completed exchange.
+    #[inline]
+    #[must_use]
+    pub fn last_tool_calls(&self) -> &[ToolCall] {
+        &self.usage.last_tool_calls
+    }
 }
 
-impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
-    fn execute_job(&mut self, job: &DispatchedJob<String>) -> Option<WorkerReport<String>> {
-        let mut request =
-            match build_open_responses_http_request(&self.config, &self.catalog_ids, job) {
-                Ok(req) => req,
-                Err(reason) => return Some(WorkerReport::Failed { job: job.job_id, reason }),
-            };
+impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
+    fn execute_job(&mut self, job: &DispatchedJob<String>) -> Option<WorkerReport<String>>
+    where
+        P: NativeProviderConfig,
+    {
+        let mut request = match self.config.build_http_request(&self.catalog_ids, job) {
+            Ok(req) => req,
+            Err(reason) => return Some(WorkerReport::Failed { job: job.job_id, reason }),
+        };
 
         let effective_timeout =
-            effective_http_timeout(self.config.timeout_secs, self.transport.max_timeout_secs());
+            effective_http_timeout(self.config.timeout_secs(), self.transport.max_timeout_secs());
         let start_mono = self.clock.now();
         let (budget_ms, live_deadline) = if let Some(deadline_epoch) = job.deadline_epoch_ms {
             let now_epoch = self.clock.now_epoch_millis();
@@ -441,7 +819,9 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
             return Some(WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut });
         }
 
-        Some(translate_http_response(job.job_id, &response))
+        let translated = self.config.translate_http_response(job.job_id, &response);
+        self.usage.record_optional(translated.accounting.as_ref());
+        Some(translated.report)
     }
 
     fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
@@ -456,16 +836,13 @@ impl<T: HttpTransport, C: ClockPort> OpenResponsesWorkerPort<T, C> {
         drop(self.unconfirmed_stops.remove(&job_id));
         Some(report)
     }
-}
 
-impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerPort<T, C> {
-    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+    fn dispatch_impl(&mut self, job: DispatchedJob<String>) {
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
         self.pending.push_back(PendingHttpJob { job, cancel_state: PendingCancelState::Active });
-        Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
+    fn send_cancel_impl(&mut self, job: JobId) {
         for entry in &mut self.pending {
             if entry.job.job_id == job {
                 entry.cancel_state = PendingCancelState::Cancelled;
@@ -473,7 +850,10 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         }
     }
 
-    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+    fn poll_report_impl(&mut self) -> Option<WorkerReport<String>>
+    where
+        P: NativeProviderConfig,
+    {
         if let Some(report) = self.unacked_report.take() {
             return Some(report);
         }
@@ -496,26 +876,29 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         self.execute_job(&entry.job)
     }
 
-    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+    fn poll_durable_report_impl(&mut self) -> Option<WorkerReport<String>>
+    where
+        P: NativeProviderConfig,
+    {
         if let Some(report) = self.unacked_report.as_ref() {
             return Some(report.clone());
         }
-        let next = self.poll_report()?;
+        let next = self.poll_report_impl()?;
         self.unacked_report = Some(next.clone());
         Some(next)
     }
 
-    fn acknowledge_report(&mut self, job: JobId) {
+    fn acknowledge_report_impl(&mut self, job: JobId) {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
             self.unacked_report = None;
         }
     }
 
-    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+    fn unacknowledged_report_impl(&self) -> Option<WorkerReport<String>> {
         self.unacked_report.clone()
     }
 
-    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+    fn job_ownership_impl(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.reports.iter().any(|report| report.job_id() == job)
             || self.pending.iter().any(|entry| entry.job.job_id == job)
@@ -527,11 +910,7 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         }
     }
 
-    fn session_binding(&self) -> Option<SessionBinding> {
-        self.session.binding()
-    }
-
-    fn retention_state(&self) -> WorkerRetentionState {
+    fn retention_state_impl(&self) -> WorkerRetentionState {
         if self.unacked_report.is_some()
             || !self.reports.is_empty()
             || !self.pending.is_empty()
@@ -543,19 +922,128 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String> for OpenResponsesWorkerP
         }
     }
 
-    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
-        let retention = self.retention_state();
+    fn bind_session_impl(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state_impl();
         self.session.bind_or_verify_with_state(binding, retention)
     }
 
-    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+    fn next_job_deadline_impl(&self) -> EpochMillis
+    where
+        P: NativeProviderConfig,
+    {
         let effective =
-            effective_http_timeout(self.config.timeout_secs, self.transport.max_timeout_secs());
-        Some(self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective)))
+            effective_http_timeout(self.config.timeout_secs(), self.transport.max_timeout_secs());
+        self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective))
+    }
+}
+
+impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
+    for OpenResponsesWorkerPort<T, C, OpenResponsesConfig>
+{
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.dispatch_impl(job);
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        self.send_cancel_impl(job);
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_report_impl()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_durable_report_impl()
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        self.acknowledge_report_impl(job);
+    }
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacknowledged_report_impl()
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        self.job_ownership_impl(job)
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn retention_state(&self) -> WorkerRetentionState {
+        self.retention_state_impl()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.bind_session_impl(binding)
+    }
+
+    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+        Some(self.next_job_deadline_impl())
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        build_open_responses_producer_provenance(&self.config, &self.catalog_ids, job)
+        self.config.build_producer_provenance(&self.catalog_ids, job)
+    }
+
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        Some(self.clock.now_epoch_millis())
+    }
+}
+
+impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
+    for OpenResponsesWorkerPort<T, C, GeminiConfig>
+{
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.dispatch_impl(job);
+        Ok(())
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        self.send_cancel_impl(job);
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_report_impl()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_durable_report_impl()
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        self.acknowledge_report_impl(job);
+    }
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacknowledged_report_impl()
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        self.job_ownership_impl(job)
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn retention_state(&self) -> WorkerRetentionState {
+        self.retention_state_impl()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.bind_session_impl(binding)
+    }
+
+    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+        Some(self.next_job_deadline_impl())
+    }
+
+    fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
+        self.config.build_producer_provenance(&self.catalog_ids, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -611,14 +1099,17 @@ impl HttpStopReason {
                     job: job_id,
                     reason: FailureKind::Cancelled,
                 }),
+                accounting: None,
             },
             Self::TimedOut => CompletedHttpJob {
                 report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
                 follow_up: None,
+                accounting: None,
             },
             Self::PollFailure(failure_reason) => CompletedHttpJob {
                 report: WorkerReport::Failed { job: job_id, reason: failure_reason },
                 follow_up: None,
+                accounting: None,
             },
         }
     }
@@ -635,6 +1126,7 @@ enum LiveExchangeState {
 struct CompletedHttpJob {
     report: WorkerReport<String>,
     follow_up: Option<WorkerReport<String>>,
+    accounting: Option<TranslatedAccounting>,
 }
 
 #[derive(Debug)]
@@ -656,19 +1148,29 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
                 .is_some_and(|epoch_deadline| clock.now_epoch_millis().has_reached(epoch_deadline))
     }
 
-    fn poll_step<C: ClockPort>(&mut self, job_id: JobId, clock: &C) -> Option<CompletedHttpJob> {
+    fn poll_step<C: ClockPort, P: NativeProviderConfig>(
+        &mut self,
+        job_id: JobId,
+        clock: &C,
+        config: &P,
+    ) -> Option<CompletedHttpJob> {
         match self.state {
-            LiveExchangeState::Running => self.poll_running(job_id, clock),
+            LiveExchangeState::Running => self.poll_running(job_id, clock, config),
             LiveExchangeState::Stopping { reason, attempts_remaining } => {
-                self.poll_stopping(job_id, reason, attempts_remaining, clock)
+                self.poll_stopping(job_id, reason, attempts_remaining, clock, config)
             }
             LiveExchangeState::UnconfirmedStop { reason } => {
-                self.poll_unconfirmed_stop(job_id, reason, clock)
+                self.poll_unconfirmed_stop(job_id, reason, clock, config)
             }
         }
     }
 
-    fn poll_running<C: ClockPort>(&mut self, job_id: JobId, clock: &C) -> Option<CompletedHttpJob> {
+    fn poll_running<C: ClockPort, P: NativeProviderConfig>(
+        &mut self,
+        job_id: JobId,
+        clock: &C,
+        config: &P,
+    ) -> Option<CompletedHttpJob> {
         if Self::is_expired(self.deadline, self.deadline_epoch_ms, clock) {
             if self.handle.cancel().is_ok() {
                 return Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id));
@@ -685,9 +1187,11 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
                 if Self::is_expired(self.deadline, self.deadline_epoch_ms, clock) {
                     return Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id));
                 }
+                let translated = config.translate_http_response(job_id, &response);
                 Some(CompletedHttpJob {
-                    report: translate_http_response(job_id, &response),
+                    report: translated.report,
                     follow_up: None,
+                    accounting: translated.accounting,
                 })
             }
             Ok(None) => None,
@@ -697,6 +1201,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
                     Some(CompletedHttpJob {
                         report: WorkerReport::Failed { job: job_id, reason },
                         follow_up: None,
+                        accounting: None,
                     })
                 } else {
                     let stop_reason = if reason == FailureKind::TimedOut {
@@ -714,12 +1219,13 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         }
     }
 
-    fn poll_stopping<C: ClockPort>(
+    fn poll_stopping<C: ClockPort, P: NativeProviderConfig>(
         &mut self,
         job_id: JobId,
         reason: HttpStopReason,
         attempts_remaining: StoppingCancelAttempts,
         clock: &C,
+        config: &P,
     ) -> Option<CompletedHttpJob> {
         if self.handle.cancel().is_ok() {
             return Some(Self::complete_after_confirmed_stop(
@@ -738,6 +1244,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
                     reason,
                     &response,
                     clock,
+                    config,
                     self.deadline,
                     self.deadline_epoch_ms,
                 ));
@@ -762,11 +1269,12 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         None
     }
 
-    fn poll_unconfirmed_stop<C: ClockPort>(
+    fn poll_unconfirmed_stop<C: ClockPort, P: NativeProviderConfig>(
         &mut self,
         job_id: JobId,
         reason: HttpStopReason,
         clock: &C,
+        config: &P,
     ) -> Option<CompletedHttpJob> {
         match self.handle.poll_stop_status_after_cancel_exhaustion() {
             HttpStopStatus::ConfirmedWithResponse(response) => {
@@ -775,6 +1283,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
                     reason,
                     &response,
                     clock,
+                    config,
                     self.deadline,
                     self.deadline_epoch_ms,
                 ))
@@ -811,11 +1320,12 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         }
     }
 
-    fn complete_after_confirmed_exit<C: ClockPort>(
+    fn complete_after_confirmed_exit<C: ClockPort, P: NativeProviderConfig>(
         job_id: JobId,
         reason: HttpStopReason,
         response: &HttpResponse,
         clock: &C,
+        config: &P,
         deadline: MonotonicInstant,
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> CompletedHttpJob {
@@ -824,9 +1334,11 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
                 if Self::is_expired(deadline, deadline_epoch_ms, clock) {
                     HttpStopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
+                    let translated = config.translate_http_response(job_id, response);
                     CompletedHttpJob {
-                        report: translate_http_response(job_id, response),
+                        report: translated.report,
                         follow_up: None,
+                        accounting: translated.accounting,
                     }
                 }
             }
@@ -844,7 +1356,8 @@ enum InFlightHttpJob<H> {
 }
 
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
-/// over an `OpenResponses` `/responses` endpoint via an injectable
+/// over an `OpenResponses` `/responses` endpoint (or a native Gemini endpoint
+/// via [`ConcurrentGeminiWorkerPort`]) using an injectable
 /// [`HttpTransportSpawner`] and monotonic [`ClockPort`].
 ///
 /// [`WorkerPort::dispatch`] queues `Started` and starts the HTTP exchange in
@@ -863,8 +1376,12 @@ enum InFlightHttpJob<H> {
 /// after the retry ceiling, the handle remains retained in flight so scheduler
 /// capacity is never released until exchange termination is confirmed.
 #[derive(Debug)]
-pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner, C = SystemClock> {
-    config: OpenResponsesConfig,
+pub struct ConcurrentOpenResponsesWorkerPort<
+    S: HttpTransportSpawner,
+    C = SystemClock,
+    P = OpenResponsesConfig,
+> {
+    config: P,
     spawner: S,
     clock: C,
     catalog_ids: Vec<PatternId>,
@@ -872,30 +1389,32 @@ pub struct ConcurrentOpenResponsesWorkerPort<S: HttpTransportSpawner, C = System
     in_flight: BTreeMap<JobId, InFlightHttpJob<S::Handle>>,
     reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
+    usage: UsageTracker,
 }
 
-impl<S: HttpTransportSpawner> ConcurrentOpenResponsesWorkerPort<S, SystemClock> {
-    /// Construct a [`ConcurrentOpenResponsesWorkerPort`] with validated config,
+/// Concurrent non-blocking Gemini [`WorkerPort`] adapter executing atomic `Job`s
+/// concurrently over `generateContent` / `streamGenerateContent?alt=sse` via
+/// an injectable [`HttpTransportSpawner`] and [`ClockPort`].
+pub type ConcurrentGeminiWorkerPort<S, C = SystemClock> =
+    ConcurrentOpenResponsesWorkerPort<S, C, GeminiConfig>;
+
+impl<S: HttpTransportSpawner, P> ConcurrentOpenResponsesWorkerPort<S, SystemClock, P> {
+    /// Construct a concurrent native HTTP worker with validated config,
     /// spawner, catalog IDs, and the real-OS [`SystemClock`].
     #[must_use]
-    pub const fn new(config: OpenResponsesConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
+    pub const fn new(config: P, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
         Self::with_clock(config, spawner, SystemClock::new(), catalog_ids)
     }
 }
 
-impl<S: HttpTransportSpawner, C> ConcurrentOpenResponsesWorkerPort<S, C> {
-    /// Construct a [`ConcurrentOpenResponsesWorkerPort`] with an explicit
+impl<S: HttpTransportSpawner, C, P> ConcurrentOpenResponsesWorkerPort<S, C, P> {
+    /// Construct a concurrent native HTTP worker with an explicit
     /// [`ClockPort`] driving per-job wall-clock deadlines.
     ///
     /// Clock injection is construction-only so active in-flight deadlines can
     /// never be shifted across unrelated clock origins.
     #[must_use]
-    pub const fn with_clock(
-        config: OpenResponsesConfig,
-        spawner: S,
-        clock: C,
-        catalog_ids: Vec<PatternId>,
-    ) -> Self {
+    pub const fn with_clock(config: P, spawner: S, clock: C, catalog_ids: Vec<PatternId>) -> Self {
         Self {
             config,
             spawner,
@@ -905,6 +1424,7 @@ impl<S: HttpTransportSpawner, C> ConcurrentOpenResponsesWorkerPort<S, C> {
             in_flight: BTreeMap::new(),
             reports: VecDeque::new(),
             unacked_report: None,
+            usage: UsageTracker::new(),
         }
     }
 
@@ -915,10 +1435,10 @@ impl<S: HttpTransportSpawner, C> ConcurrentOpenResponsesWorkerPort<S, C> {
         &self.clock
     }
 
-    /// Borrow the active [`OpenResponsesConfig`].
+    /// Borrow the active provider configuration.
     #[inline]
     #[must_use]
-    pub const fn config(&self) -> &OpenResponsesConfig {
+    pub const fn config(&self) -> &P {
         &self.config
     }
 
@@ -954,27 +1474,59 @@ impl<S: HttpTransportSpawner, C> ConcurrentOpenResponsesWorkerPort<S, C> {
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
     }
+
+    /// Return the validated [`TokenUsage`] from the most recently completed HTTP exchange.
+    #[inline]
+    #[must_use]
+    pub const fn last_usage(&self) -> Option<TokenUsage> {
+        self.usage.last_usage
+    }
+
+    /// Return the cumulative saturating [`TokenUsage`] across completed HTTP exchanges.
+    #[inline]
+    #[must_use]
+    pub const fn total_usage(&self) -> TokenUsage {
+        self.usage.total_usage
+    }
+
+    /// Return the estimated [`CostMicros`] from the most recently completed HTTP exchange.
+    #[inline]
+    #[must_use]
+    pub const fn last_cost(&self) -> Option<CostMicros> {
+        self.usage.last_cost
+    }
+
+    /// Return the cumulative saturating [`CostMicros`] across completed HTTP exchanges.
+    #[inline]
+    #[must_use]
+    pub const fn total_cost(&self) -> CostMicros {
+        self.usage.total_cost
+    }
+
+    /// Return validated [`ToolCall`] invocations captured from the most recently completed exchange.
+    #[inline]
+    #[must_use]
+    pub fn last_tool_calls(&self) -> &[ToolCall] {
+        &self.usage.last_tool_calls
+    }
 }
 
-impl<T: HttpTransport + Clone + Send + 'static>
-    ConcurrentOpenResponsesWorkerPort<ThreadedHttpTransportSpawner<T>, SystemClock>
+impl<T: HttpTransport + Clone + Send + 'static, P>
+    ConcurrentOpenResponsesWorkerPort<ThreadedHttpTransportSpawner<T>, SystemClock, P>
 {
-    /// Construct a [`ConcurrentOpenResponsesWorkerPort`] wrapping a cloneable
+    /// Construct a concurrent native HTTP worker wrapping a cloneable
     /// [`HttpTransport`] in a [`ThreadedHttpTransportSpawner`].
     #[must_use]
-    pub fn from_transport(
-        config: OpenResponsesConfig,
-        transport: T,
-        catalog_ids: Vec<PatternId>,
-    ) -> Self {
+    pub fn from_transport(config: P, transport: T, catalog_ids: Vec<PatternId>) -> Self {
         Self::new(config, ThreadedHttpTransportSpawner::new(transport), catalog_ids)
     }
 }
 
-impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
-    for ConcurrentOpenResponsesWorkerPort<S, C>
-{
-    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort<S, C, P> {
+    fn dispatch_impl(&mut self, job: &DispatchedJob<String>) -> Result<(), WorkerError>
+    where
+        P: NativeProviderConfig,
+    {
         if self.in_flight.contains_key(&job.job_id) {
             return Err(WorkerError::DispatchRejected(format!(
                 "job {} is already in flight",
@@ -982,76 +1534,74 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
             )));
         }
 
-        let exchange =
-            match build_open_responses_http_request(&self.config, &self.catalog_ids, &job) {
-                Ok(mut request) => {
-                    let effective_timeout = effective_http_timeout(
-                        self.config.timeout_secs,
-                        self.spawner.max_timeout_secs(),
-                    );
-                    let start_mono = self.clock.now();
-                    let (budget_ms, live_deadline) = if let Some(deadline_epoch) =
-                        job.deadline_epoch_ms
-                    {
-                        let now_epoch = self.clock.now_epoch_millis();
-                        if now_epoch.has_reached(deadline_epoch) {
+        let exchange = match self.config.build_http_request(&self.catalog_ids, job) {
+            Ok(mut request) => {
+                let effective_timeout = effective_http_timeout(
+                    self.config.timeout_secs(),
+                    self.spawner.max_timeout_secs(),
+                );
+                let start_mono = self.clock.now();
+                let (budget_ms, live_deadline) = if let Some(deadline_epoch) = job.deadline_epoch_ms
+                {
+                    let now_epoch = self.clock.now_epoch_millis();
+                    if now_epoch.has_reached(deadline_epoch) {
+                        self.reports.push_back(WorkerReport::Failed {
+                            job: job.job_id,
+                            reason: FailureKind::TimedOut,
+                        });
+                        return Ok(());
+                    }
+                    let remaining_ms = deadline_epoch
+                        .as_millis()
+                        .saturating_sub(now_epoch.as_millis())
+                        .min(http_timeout_ms(effective_timeout));
+                    request.timeout_secs =
+                        http_timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
+                    let live_deadline = start_mono.saturating_add_millis(remaining_ms);
+                    (Some(remaining_ms), live_deadline)
+                } else {
+                    request.timeout_secs = effective_timeout;
+                    (None, start_mono.saturating_add_millis(http_timeout_ms(effective_timeout)))
+                };
+
+                let spawn_result =
+                    self.spawner.spawn_post_json_with_stop_handle(&request, budget_ms);
+                match spawn_result {
+                    Ok(handle) => InFlightHttpJob::Exchange(LiveExchange {
+                        handle,
+                        state: LiveExchangeState::Running,
+                        deadline: live_deadline,
+                        deadline_epoch_ms: job.deadline_epoch_ms,
+                    }),
+                    Err(failure) => match split_transport_failure(failure) {
+                        Err((err, unconfirmed_stop)) => {
+                            InFlightHttpJob::UnconfirmedInitStop(UnconfirmedHttpStop {
+                                handle: UnconfirmedHttpSlot(unconfirmed_stop),
+                                reason: map_transport_error(&err),
+                            })
+                        }
+                        Ok(err) => {
                             self.reports.push_back(WorkerReport::Failed {
                                 job: job.job_id,
-                                reason: FailureKind::TimedOut,
+                                reason: map_transport_error(&err),
                             });
                             return Ok(());
                         }
-                        let remaining_ms = deadline_epoch
-                            .as_millis()
-                            .saturating_sub(now_epoch.as_millis())
-                            .min(http_timeout_ms(effective_timeout));
-                        request.timeout_secs =
-                            http_timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-                        let live_deadline = start_mono.saturating_add_millis(remaining_ms);
-                        (Some(remaining_ms), live_deadline)
-                    } else {
-                        request.timeout_secs = effective_timeout;
-                        (None, start_mono.saturating_add_millis(http_timeout_ms(effective_timeout)))
-                    };
-
-                    let spawn_result =
-                        self.spawner.spawn_post_json_with_stop_handle(&request, budget_ms);
-                    match spawn_result {
-                        Ok(handle) => InFlightHttpJob::Exchange(LiveExchange {
-                            handle,
-                            state: LiveExchangeState::Running,
-                            deadline: live_deadline,
-                            deadline_epoch_ms: job.deadline_epoch_ms,
-                        }),
-                        Err(failure) => match split_transport_failure(failure) {
-                            Err((err, unconfirmed_stop)) => {
-                                InFlightHttpJob::UnconfirmedInitStop(UnconfirmedHttpStop {
-                                    handle: UnconfirmedHttpSlot(unconfirmed_stop),
-                                    reason: map_transport_error(&err),
-                                })
-                            }
-                            Ok(err) => {
-                                self.reports.push_back(WorkerReport::Failed {
-                                    job: job.job_id,
-                                    reason: map_transport_error(&err),
-                                });
-                                return Ok(());
-                            }
-                        },
-                    }
+                    },
                 }
-                Err(reason) => {
-                    self.reports.push_back(WorkerReport::Failed { job: job.job_id, reason });
-                    return Ok(());
-                }
-            };
+            }
+            Err(reason) => {
+                self.reports.push_back(WorkerReport::Failed { job: job.job_id, reason });
+                return Ok(());
+            }
+        };
 
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
         drop(self.in_flight.insert(job.job_id, exchange));
         Ok(())
     }
 
-    fn send_cancel(&mut self, job: JobId) {
+    fn send_cancel_impl(&mut self, job: JobId) {
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
@@ -1103,7 +1653,10 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         }
     }
 
-    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+    fn poll_report_impl(&mut self) -> Option<WorkerReport<String>>
+    where
+        P: NativeProviderConfig,
+    {
         if let Some(report) = self.unacked_report.take() {
             return Some(report);
         }
@@ -1114,10 +1667,12 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         let mut completed: Option<(JobId, CompletedHttpJob)> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
             let maybe_done = match in_flight_job {
-                InFlightHttpJob::Exchange(live) => live.poll_step(job_id, &self.clock),
+                InFlightHttpJob::Exchange(live) => {
+                    live.poll_step(job_id, &self.clock, &self.config)
+                }
                 InFlightHttpJob::UnconfirmedInitStop(stop) => stop
                     .poll_confirmed(job_id)
-                    .map(|report| CompletedHttpJob { report, follow_up: None }),
+                    .map(|report| CompletedHttpJob { report, follow_up: None, accounting: None }),
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
@@ -1128,32 +1683,36 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         let (job_id, done) = completed?;
         drop(self.in_flight.remove(&job_id));
 
+        self.usage.record_optional(done.accounting.as_ref());
         if let Some(next_report) = done.follow_up {
             self.reports.push_back(next_report);
         }
         Some(done.report)
     }
 
-    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+    fn poll_durable_report_impl(&mut self) -> Option<WorkerReport<String>>
+    where
+        P: NativeProviderConfig,
+    {
         if let Some(report) = self.unacked_report.as_ref() {
             return Some(report.clone());
         }
-        let next = self.poll_report()?;
+        let next = self.poll_report_impl()?;
         self.unacked_report = Some(next.clone());
         Some(next)
     }
 
-    fn acknowledge_report(&mut self, job: JobId) {
+    fn acknowledge_report_impl(&mut self, job: JobId) {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job) {
             self.unacked_report = None;
         }
     }
 
-    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+    fn unacknowledged_report_impl(&self) -> Option<WorkerReport<String>> {
         self.unacked_report.clone()
     }
 
-    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+    fn job_ownership_impl(&self, job: JobId) -> WorkerJobOwnership {
         if self.unacked_report.as_ref().is_some_and(|report| report.job_id() == job)
             || self.reports.iter().any(|report| report.job_id() == job)
             || self.in_flight.contains_key(&job)
@@ -1164,11 +1723,7 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         }
     }
 
-    fn session_binding(&self) -> Option<SessionBinding> {
-        self.session.binding()
-    }
-
-    fn retention_state(&self) -> WorkerRetentionState {
+    fn retention_state_impl(&self) -> WorkerRetentionState {
         if self.unacked_report.is_some() || !self.reports.is_empty() || !self.in_flight.is_empty() {
             WorkerRetentionState::RetainingWork
         } else {
@@ -1176,19 +1731,126 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
         }
     }
 
-    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
-        let retention = self.retention_state();
+    fn bind_session_impl(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        let retention = self.retention_state_impl();
         self.session.bind_or_verify_with_state(binding, retention)
     }
 
-    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+    fn next_job_deadline_impl(&self) -> EpochMillis
+    where
+        P: NativeProviderConfig,
+    {
         let effective =
-            effective_http_timeout(self.config.timeout_secs, self.spawner.max_timeout_secs());
-        Some(self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective)))
+            effective_http_timeout(self.config.timeout_secs(), self.spawner.max_timeout_secs());
+        self.clock.now_epoch_millis().saturating_add_millis(http_timeout_ms(effective))
+    }
+}
+
+impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
+    for ConcurrentOpenResponsesWorkerPort<S, C, OpenResponsesConfig>
+{
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.dispatch_impl(&job)
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        self.send_cancel_impl(job);
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_report_impl()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_durable_report_impl()
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        self.acknowledge_report_impl(job);
+    }
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacknowledged_report_impl()
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        self.job_ownership_impl(job)
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn retention_state(&self) -> WorkerRetentionState {
+        self.retention_state_impl()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.bind_session_impl(binding)
+    }
+
+    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+        Some(self.next_job_deadline_impl())
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        build_open_responses_producer_provenance(&self.config, &self.catalog_ids, job)
+        self.config.build_producer_provenance(&self.catalog_ids, job)
+    }
+
+    fn current_epoch_millis(&self) -> Option<EpochMillis> {
+        Some(self.clock.now_epoch_millis())
+    }
+}
+
+impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
+    for ConcurrentOpenResponsesWorkerPort<S, C, GeminiConfig>
+{
+    fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.dispatch_impl(&job)
+    }
+
+    fn send_cancel(&mut self, job: JobId) {
+        self.send_cancel_impl(job);
+    }
+
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_report_impl()
+    }
+
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_durable_report_impl()
+    }
+
+    fn acknowledge_report(&mut self, job: JobId) {
+        self.acknowledge_report_impl(job);
+    }
+
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        self.unacknowledged_report_impl()
+    }
+
+    fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        self.job_ownership_impl(job)
+    }
+
+    fn session_binding(&self) -> Option<SessionBinding> {
+        self.session.binding()
+    }
+
+    fn retention_state(&self) -> WorkerRetentionState {
+        self.retention_state_impl()
+    }
+
+    fn bind_session(&mut self, binding: SessionBinding) -> Result<(), WorkerSessionError> {
+        self.bind_session_impl(binding)
+    }
+
+    fn next_job_deadline(&self, _target: JobDeadlineTarget) -> Option<EpochMillis> {
+        Some(self.next_job_deadline_impl())
+    }
+
+    fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
+        self.config.build_producer_provenance(&self.catalog_ids, job)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {

@@ -53,4 +53,7 @@ pub use crate::transport::{
     SpawnedHttpRequest, ThreadedHttpHandle, ThreadedHttpTransportSpawner, TransportError,
     TransportFailure,
 };
-pub use crate::worker::{ConcurrentOpenResponsesWorkerPort, OpenResponsesWorkerPort};
+pub use crate::worker::{
+    ConcurrentGeminiWorkerPort, ConcurrentOpenResponsesWorkerPort, GeminiWorkerPort,
+    OpenResponsesWorkerPort,
+};
