@@ -393,6 +393,14 @@ fn dst_sweep_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> 
     let max_seeds = DstSeedCount::from_u32(MAX_DST_SEED_COUNT).ok_or("max seeds valid")?;
     assert_eq!(min_seeds.as_u32(), MIN_DST_SEED_COUNT);
     assert_eq!(max_seeds.as_u32(), MAX_DST_SEED_COUNT);
+    assert_eq!(min_seeds.as_inner().get(), MIN_DST_SEED_COUNT);
+    assert_eq!(min_seeds.into_inner().get(), MIN_DST_SEED_COUNT);
+    assert_eq!(format!("{min_seeds}"), "1");
+    assert!(DstSeedCount::try_new(std::num::NonZeroU32::MIN).is_ok());
+    assert!(DstSeedCount::try_new(std::num::NonZeroU32::MAX).is_err());
+    assert_eq!(DstSeedCount::try_from(std::num::NonZeroU32::MIN), Ok(min_seeds));
+    assert_eq!("1".parse::<DstSeedCount>(), Ok(min_seeds));
+    assert!("0".parse::<DstSeedCount>().is_err());
 
     assert_eq!(DstConfluenceTrials::from_u16(0), None);
     assert_eq!(DstConfluenceTrials::from_u16(MAX_DST_CONFLUENCE_TRIALS + 1), None);
@@ -401,6 +409,14 @@ fn dst_sweep_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> 
     let max_t = DstConfluenceTrials::from_u16(MAX_DST_CONFLUENCE_TRIALS).ok_or("max trials")?;
     assert_eq!(min_t.as_u16(), MIN_DST_CONFLUENCE_TRIALS);
     assert_eq!(max_t.as_u16(), MAX_DST_CONFLUENCE_TRIALS);
+    assert_eq!(min_t.as_inner().get(), MIN_DST_CONFLUENCE_TRIALS);
+    assert_eq!(min_t.into_inner().get(), MIN_DST_CONFLUENCE_TRIALS);
+    assert_eq!(format!("{min_t}"), "1");
+    assert!(DstConfluenceTrials::try_new(std::num::NonZeroU16::MIN).is_ok());
+    assert!(DstConfluenceTrials::try_new(std::num::NonZeroU16::MAX).is_err());
+    assert_eq!(DstConfluenceTrials::try_from(std::num::NonZeroU16::MIN), Ok(min_t));
+    assert_eq!("1".parse::<DstConfluenceTrials>(), Ok(min_t));
+    assert!("0".parse::<DstConfluenceTrials>().is_err());
 
     let expr = DstFilterExpr::try_new("  test(sim_23)  ".to_owned()).map_err(|e| e.to_string())?;
     assert_eq!(expr.as_str(), "test(sim_23)");

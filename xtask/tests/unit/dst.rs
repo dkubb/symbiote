@@ -147,6 +147,7 @@ fn rejects_missing_duplicate_invalid_and_unsupported_arguments() {
         (&["--filter="], "invalid `--filter`"),
         (&["--filter=--release"], "invalid `--filter`"),
         (&["--filter=a", "--filter=b"], "duplicate `--filter`"),
+        (&["--profilex"], "unsupported dst argument"),
         (&["--unknown"], "unsupported dst argument"),
         (&["positional"], "unsupported dst argument"),
     ];
@@ -284,6 +285,9 @@ fn runs_dry_run_and_propagates_write_spawn_and_exit_errors() -> Result<(), Strin
         &mut spawn_out,
     );
     assert!(spawn_err.as_ref().is_err_and(|m| m.contains("failed to spawn")));
+
+    assert_eq!(super::run(&temp.path, &[s("--dry-run")]), Ok(()));
+    assert!(super::run(&temp.path, &[s("--unknown")]).is_err());
     Ok(())
 }
 

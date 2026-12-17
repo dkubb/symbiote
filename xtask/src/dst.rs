@@ -137,15 +137,13 @@ fn take_opt_value<'a>(
     arg: &'a str,
     iter: &mut std::slice::Iter<'a, String>,
 ) -> Result<Option<&'a str>, String> {
-    if let Some(rest) = arg.strip_prefix(flag) {
-        if let Some(val) = rest.strip_prefix('=') {
-            return Ok(Some(val));
-        }
-        if rest.is_empty() {
-            let next =
-                iter.next().ok_or_else(|| format!("option `{flag}` requires a value argument"))?;
-            return Ok(Some(next.as_str()));
-        }
+    if let Some(val) = arg.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
+        return Ok(Some(val));
+    }
+    if arg == flag {
+        let next =
+            iter.next().ok_or_else(|| format!("option `{flag}` requires a value argument"))?;
+        return Ok(Some(next.as_str()));
     }
     Ok(None)
 }
