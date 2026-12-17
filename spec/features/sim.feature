@@ -270,5 +270,5 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Given simulated-clock worker deadlines, an ordered per-job report decorator with cancel-token enforcement, provider wire parsers, and Coordinator recovery misuse probes
       When the clock-deadline, ordered-report cancel-token, provider JSON edge, and Coordinator misuse tracks execute across bounded seed windows
       Then deadlines never time out early, never succeed after timeout, hold worker ownership until stop confirmation, honor routed working directories, and avoid echoing secrets
-      And out-of-order reports buffer up to capacity and deliver in strict ascending order while wrong cancel tokens and Coordinator misuse calls fail without mutating accepted state
+      And out-of-order reports buffer up to capacity and deliver in strict ascending order while mismatched cancel acknowledgements and Coordinator misuse calls fail without mutating accepted state, and all forwarding simulation WorkerPort wrappers implement required port methods explicitly with zero silent fail-open defaults
       And valid provider JSON envelopes parse identically while hostile JSON payloads reject deterministically without leaking secrets

@@ -48,17 +48,17 @@ Feature: Symbiote composition root and CLI/session policy binary
     @APP-05
     Scenario: Injectable process runner executes agy and codex Sessions with dynamic pattern-reference Splices
       Given run invocations for agy and codex with a valid goal and pre-registered remediation and fan-out-implement Patterns
-      When the CLI drives Coordinator through Plan, a spliced pattern-reference Transition, and Verify over an injectable process runner
+      When the CLI drives Coordinator through Plan, a spliced pattern-reference Transition, and Verify over an ordered CLI WorkerPort backed by an injectable process runner
       Then Coordinator admits the dynamic pattern-reference Splice under a strictly greater Revision
-      And both providers complete with the accumulated Context and Returned, Drained root scope rollup
+      And both providers enforce monotonic per-job report ordering and complete with the accumulated Context and Returned, Drained root scope rollup
 
   Rule: The run subcommand wires openresponses with environment-resolved credentials
 
     @APP-06
     Scenario: Injectable HTTP and curl transports execute openresponses Sessions without exposing secrets
       Given a run invocation for openresponses with OPENRESPONSES_BASE_URL, OPENRESPONSES_MODEL, and OPENRESPONSES_API_KEY
-      When the CLI drives Coordinator over an injectable HTTP transport and curl HTTP transport
-      Then the Session completes with the accumulated Context and Returned, Drained root scope rollup
+      When the CLI drives Coordinator over an ordered HTTP WorkerPort backed by an injectable HTTP transport and curl HTTP transport
+      Then the Session enforces monotonic per-job report ordering and completes with the accumulated Context and Returned, Drained root scope rollup
       And the bearer credential never appears in CLI flags, curl argv, or rendered output
 
   Rule: CLI argument parsing fails closed on invalid or secret flags

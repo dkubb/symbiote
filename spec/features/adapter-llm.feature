@@ -97,7 +97,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       Given a parallel WorkflowNet with two ready atomic Transitions and a Coordinator with capacity 2
       And a concurrent OpenResponses WorkerPort backed by an injectable HTTP transport spawner with one held exchange and one completing exchange
       When Coordinator requests cancellation on the held Job while both Jobs are Running
-      Then the concurrent OpenResponses WorkerPort cancels the held handle and emits cancel acknowledgement and cancelled failure reports
+      Then the concurrent OpenResponses WorkerPort cancels the held handle and emits correlated cancel acknowledgement for the requested CancelSignal and cancelled failure reports in monotonic per-job sequence order
       And Coordinator transitions the cancelled Job to Cancelled while the concurrent sibling Job finishes as Succeeded
 
   Rule: OpenResponses workers embed the OpenAI-strict JSON Schema in input
@@ -178,5 +178,5 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       Given a parallel WorkflowNet with two ready atomic Transitions and a Coordinator with capacity 2
       And a concurrent Gemini WorkerPort backed by an injectable HTTP transport spawner with one held exchange and one completing exchange
       When Coordinator requests cancellation on the held Gemini Job while both Jobs are Running
-      Then the concurrent Gemini WorkerPort cancels the held HTTP handle directly without spawning external CLI binaries and emits cancel acknowledgement and cancelled failure reports
+      Then the concurrent Gemini WorkerPort cancels the held HTTP handle directly without spawning external CLI binaries and emits correlated cancel acknowledgement for the requested CancelSignal and cancelled failure reports in monotonic per-job sequence order
       And Coordinator transitions the cancelled Job to Cancelled while the concurrent sibling Gemini Job finishes as Succeeded with recorded token usage

@@ -79,8 +79,9 @@ Feature: Lowered Petri execution authority and replayable kernel state
       When Job 1 admits success before cancel acknowledgement
       Then Job 1 transitions to Succeeded and emits its output Token
       And the Job-succeeded Fact cites the cancel-requested EventId
-      When Job 2 admits cancel acknowledgement and enters CancelObserved
+      When Job 2 admits cancel acknowledgement carrying the matching cancel-requested EventId and enters CancelObserved
       Then the admitted Job count still counts Job 2 until terminal completion
+      And cancel acknowledgement carrying a mismatched EventId is rejected without entering CancelObserved
       And reporting success for Job 2 fails because observed cancellation forbids success
       And reporting a capability failure for Job 2 fails with an invalid observed-cancel failure reason
       When failure with cancellation reason is admitted for Job 2
@@ -220,15 +221,15 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And equal-text sibling Jobs feeding a Composite Transition enter with the joined Context or reject overflow cleanly
       And overflowing provenance-deduplicated Context joins still fail closed with a Context limit-exceeded error
 
-  Rule: Active cancel signal forbids Job retry across the Job lifecycle
+  Rule: JobLifecycle encodes cancel state directly so active cancellation forbids Job retry
 
     @KERNEL-18
     Scenario: Job retry fails closed when cancellation is active on the superseded InDoubt Job
-      Given a Submitted or Running Job that admits a cancel-requested Fact and later enters InDoubt phase
+      Given a Submitted or Running Job that admits a cancel-requested Fact and later enters InDoubt inside JobLifecycle
       When accepted RetrySafetyEvidence exists for that Job and Job retry proposes a replacement Job
-      Then Command admission rejects the retry because active cancellation forbids retry without materializing a replacement Job
+      Then Command admission rejects the retry because JobLifecycle defines retry only on InDoubt without an active cancel signal and materializes zero replacement Jobs
       And kernel replay rejects a tampered Job-retried Fact superseding a cancel-requested Job because active cancellation forbids retry
-      And reconciling the InDoubt Job back to Running preserves the active cancel signal so cancel acknowledgement and cancelled failure complete cancellation cleanly
+      And reconciling the InDoubt Job back to Running preserves the held cancel-requested EventId so correlated cancel acknowledgement and cancelled failure complete cancellation cleanly
 
   Rule: Accepted late notifications are bounded per terminal Job
 

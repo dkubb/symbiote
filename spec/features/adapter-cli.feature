@@ -48,7 +48,7 @@ Feature: Local CLI provider adapter for agy and codex
     Scenario: Coordinator cancels a dispatched Job before execution without invoking the process runner
       Given a Coordinator that submits and dispatches a Job to a CLI WorkerPort
       When Coordinator requests cancellation before the CLI WorkerPort executes the queued Job
-      Then the CLI WorkerPort emits started, cancel acknowledgement, and cancelled failure reports
+      Then the CLI WorkerPort emits started, correlated cancel acknowledgement for a requested CancelSignal, and cancelled failure reports in monotonic per-job report sequence order while a fence-retired CancelSignal suppresses cancel acknowledgement
       And Coordinator transitions the Job to Cancelled
       And the process runner records zero process invocations
 

@@ -196,7 +196,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then Coordinator fails closed with a pending-worker-report or worker-still-owns-job error without mutating the Job phase
       And the subsequent Coordinator tick persists the buffered success report and completes the Session with replay parity
       And when an InDoubt Job has a buffered reconciled report after a store error, recording RetrySafetyEvidence and retrying the Job fail closed with a pending-worker-report error so the buffered reconciliation completes without superseding the Job
-      And when WorkerPort still reports Owned WorkerJobOwnership for an InDoubt Job, recording RetrySafetyEvidence and retrying the Job fail closed with a worker-still-owns-job error without consuming a replacement JobId or creating concurrent duplicate execution
+      And when WorkerPort still reports Owned WorkerJobOwnership for an InDoubt Job, unowned-Job commands fail closed through a single typed ownership-probe witness with a worker-still-owns-job error without consuming a replacement JobId or creating concurrent duplicate execution
       And when a Running Job has a buffered premature cancel acknowledgement whose refusal write failed with a store error, direct cancellation fails closed with a pending-worker-report error without notifying WorkerPort so flushing first preserves the refusal and permits racing success to complete the Session
       And when Coordinator recovers with a retained durable WorkerPort holding an unacknowledged report, direct commands before the first recovered tick fail closed with a pending-worker-report error until a tick flushes that report
 
@@ -206,10 +206,12 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
     Scenario: Recovered unowned CancelObserved Jobs finalize to Cancelled without entering InDoubt while direct RetrySafetyEvidence recording authorizes InDoubt retries
       Given a Session whose Running Job enters CancelObserved after cancellation and cancel acknowledgement before a crash
       When Coordinator recovers with Owned WorkerJobOwnership
-      Then Coordinator ticks preserve CancelObserved until the worker delivers its terminal failure report
+      Then Coordinator ticks preserve CancelObserved until the worker delivers its terminal failure report or the CancelObserved bounding deadline expires to timed-out failure
+      And when a CancelObserved Job has no expired bounding deadline and its clocked worker sends no terminal report within 30 seconds after acknowledgement, no-progress ticks fail with cancel-terminal-overdue while preserving CancelObserved and admission capacity until a terminal report arrives
       When Coordinator recovers with Unknown WorkerJobOwnership on a non-persistent store or durable disk persistence
       Then Coordinator ticks emit a Job-cancelled Fact directly without entering InDoubt or violating observed cancellation and release admission capacity
       And when an orphaned Running Job enters InDoubt on recovery, recording RetrySafetyEvidence and retrying the Job directly complete the Session with replay parity
+      And WorkerPort declares required ownership, deadline, retention, session-binding, cursor-restore, steering, sequenced-report, and typed CancelSignal methods with zero silent fail-open defaults
 
   Rule: Coordinator recovery redelivers outstanding cancel signals before polling launches work
 
