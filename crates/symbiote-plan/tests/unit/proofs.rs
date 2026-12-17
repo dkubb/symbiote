@@ -283,6 +283,24 @@ mod compiled_budget {
         }
     }
 
+    mod worst_case_clean_ticks {
+        use super::*;
+        use crate::MAX_COMPILED_PLAN_TICKS;
+
+        #[test]
+        fn scales_linearly_with_transition_count_up_to_max_compiled_plan_ticks() {
+            let single = CompiledBudget::try_new(2, 1, 0, 0);
+            assert_eq!(single.map(CompiledBudget::worst_case_clean_ticks), Ok(5));
+
+            let hundred_tasks = CompiledBudget::try_new(104, 102, 1, 1);
+            assert_eq!(hundred_tasks.map(CompiledBudget::worst_case_clean_ticks), Ok(409));
+
+            let max_chain = CompiledBudget::try_new(1024, 1023, 0, 0);
+            assert_eq!(max_chain.map(CompiledBudget::worst_case_clean_ticks), Ok(4_093));
+            assert_eq!(MAX_COMPILED_PLAN_TICKS, 4_097);
+        }
+    }
+
     #[cfg(feature = "serde")]
     mod serialize {
         #[expect(

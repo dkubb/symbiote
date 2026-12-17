@@ -13,6 +13,7 @@ use crate::domain::{
 
 const _: () = assert!(PETRI_MAX_PLACES == MAX_PLACES);
 const _: () = assert!(PETRI_MAX_TRANSITIONS == MAX_TRANSITIONS);
+const _: () = assert!(PETRI_MAX_TRANSITIONS == crate::domain::MAX_PLAN_TASKS);
 const _: () = assert!(PETRI_MAX_INPUT_PORTS == MAX_INPUT_PORTS);
 const _: () = assert!(PETRI_MAX_OUTPUT_PLACES == MAX_OUTPUT_PLACES);
 const _: () = assert!(PLAN_FIRST_TASK_CAP == FIRST_TASK_CAPABILITY_ID);
@@ -107,6 +108,23 @@ verin::verus! {
 
     /// Local mirror of `LAST_TASK_CAPABILITY_ID` (`2024`).
     pub const PLAN_LAST_TASK_CAP: u16 = 2024;
+
+    /// Kernel-transition ticks consumed per compiled `Transition` in a clean
+    /// single-attempt execution (`CreateJob`, `SubmitJob`, `MarkRunning`,
+    /// `ReportSuccess`).
+    pub const PLAN_TRANSITION_LIFECYCLE_TICKS: u16 = 4;
+
+    /// Terminal completion observation tick after the final compiled `Job` succeeds.
+    pub const PLAN_COMPLETION_TICKS: u16 = 1;
+
+    /// Worst-case clean kernel-transition tick bound for any compiled plan
+    /// represented by [`CompiledBudget`] (`4 * PETRI_MAX_TRANSITIONS + 1 = 4_097`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "PETRI_MAX_TRANSITIONS is 1024 <= u16::MAX"
+    )]
+    pub const MAX_COMPILED_PLAN_TICKS: u16 =
+        (PETRI_MAX_TRANSITIONS as u16) * PLAN_TRANSITION_LIFECYCLE_TICKS + PLAN_COMPLETION_TICKS;
 
     impl PlanTopology {
         /// Specification predicate enforcing finite simple DAG structural invariants:
@@ -415,6 +433,24 @@ verin::verus! {
                 out == (self.spec_join_transitions() == 1usize),
         {
             *self.join_transitions() == 1
+        }
+
+        /// Compute the worst-case clean execution tick bound (`4 * transitions + 1`)
+        /// for this [`CompiledBudget`] (`5..=MAX_COMPILED_PLAN_TICKS`).
+        #[inline]
+        #[must_use]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Verus proves transitions <= PETRI_MAX_TRANSITIONS (1024 <= u16::MAX)"
+        )]
+        pub const fn worst_case_clean_ticks(self) -> (out: u16)
+            ensures
+                out as int == (self.spec_transitions() as int)
+                    * (PLAN_TRANSITION_LIFECYCLE_TICKS as int)
+                    + (PLAN_COMPLETION_TICKS as int),
+                5 <= out && out <= MAX_COMPILED_PLAN_TICKS,
+        {
+            (*self.transitions() as u16) * PLAN_TRANSITION_LIFECYCLE_TICKS + PLAN_COMPLETION_TICKS
         }
     }
 

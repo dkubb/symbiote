@@ -150,6 +150,16 @@ mod max_ticks {
     fn enforces_bounds_1_to_10_000() {
         assert_eq!(MaxTicks::const_new::<DEFAULT_MAX_TICKS>().as_u16(), 128);
         assert_eq!(MaxTicks::const_new::<DEFAULT_MAX_TICKS>().as_usize(), 128);
+        assert_eq!(
+            MaxTicks::const_new::<DEFAULT_PLAN_MAX_TICKS>().as_u16(),
+            symbiote_plan::MAX_COMPILED_PLAN_TICKS
+        );
+        assert_eq!(
+            usize::from(DEFAULT_PLAN_MAX_TICKS),
+            symbiote_plan::MAX_PLAN_TASKS
+                * usize::from(symbiote_plan::PLAN_TRANSITION_LIFECYCLE_TICKS)
+                + usize::from(symbiote_plan::PLAN_COMPLETION_TICKS)
+        );
         assert_eq!(MaxTicks::from_str("1").map(MaxTicks::as_usize), Ok(1));
         assert_eq!(
             NonZeroU16::new(10_000)

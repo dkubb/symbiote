@@ -22,6 +22,8 @@ use symbiote_plan::PlanFilter;
 use symbiote_scheduler::Capacity;
 #[cfg(feature = "sim")]
 use symbiote_sim::SimSeed;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::int;
 
 verin::verus! {
     /// Default initial seed for the `demo` and `dst` subcommands (`1`).
@@ -42,8 +44,25 @@ verin::verus! {
     /// Maximum permitted concurrent `Job` admission capacity for `run-plan` (`64`).
     pub const MAX_PLAN_CAPACITY: u16 = 64;
 
-    /// Default maximum kernel-transition tick budget for `run-plan` (`4_096`).
-    pub const DEFAULT_PLAN_MAX_TICKS: u16 = 4_096;
+    /// Local mirror of `symbiote_plan::PETRI_MAX_TRANSITIONS` / `MAX_PLAN_TASKS`
+    /// (`1_024`), verified at compile time against `symbiote_plan`.
+    pub const PLAN_MAX_TRANSITIONS_CAP: u16 = 1_024;
+
+    /// Local mirror of `symbiote_plan::PLAN_TRANSITION_LIFECYCLE_TICKS` (`4`),
+    /// verified at compile time against `symbiote_plan`.
+    pub const PLAN_TICKS_PER_TRANSITION: u16 = 4;
+
+    /// Local mirror of `symbiote_plan::PLAN_COMPLETION_TICKS` (`1`), verified at
+    /// compile time against `symbiote_plan`.
+    pub const PLAN_COMPLETION_TICKS_CAP: u16 = 1;
+
+    /// Default maximum kernel-transition tick budget for `run-plan` (`4_097`),
+    /// derived directly from `symbiote_plan` compile caps
+    /// (`4 * PETRI_MAX_TRANSITIONS + 1`) so any compiled `TaskGraph` up to
+    /// `symbiote_plan::MAX_PLAN_TASKS` (`1_024`) completes cleanly without
+    /// silently outgrowing the default tick budget.
+    pub const DEFAULT_PLAN_MAX_TICKS: u16 =
+        PLAN_MAX_TRANSITIONS_CAP * PLAN_TICKS_PER_TRANSITION + PLAN_COMPLETION_TICKS_CAP;
 
     /// Default poll interval in milliseconds between `TickKind::Blocked` ticks (`50`).
     pub const DEFAULT_POLL_INTERVAL_MS: u16 = 50;
@@ -56,20 +75,47 @@ verin::verus! {
     pub const MAX_BLOCKED_POLLS: u32 = 172_800;
 
     /// Formal proof that every CLI default constant lies strictly within its
-    /// corresponding `verin` domain bound and that worst-case total blocked
-    /// polls across `MAX_SESSION_TICKS` fit within `BlockedPollCount` (`10_000_000_000`).
+    /// corresponding `verin` domain bound, that [`DEFAULT_PLAN_MAX_TICKS`]
+    /// equals the derived worst-case compiled-plan clean tick bound, and that
+    /// worst-case total blocked polls across `MAX_SESSION_TICKS` fit within
+    /// `BlockedPollCount` (`10_000_000_000`).
     pub(crate) proof fn lemma_cli_defaults_in_bounds()
         ensures
             1 <= DEFAULT_DST_SEEDS && DEFAULT_DST_SEEDS <= 100_000,
             1 <= DEFAULT_MAX_TICKS && DEFAULT_MAX_TICKS <= MAX_SESSION_TICKS,
+            DEFAULT_PLAN_MAX_TICKS
+                == PLAN_MAX_TRANSITIONS_CAP * PLAN_TICKS_PER_TRANSITION
+                    + PLAN_COMPLETION_TICKS_CAP,
             1 <= DEFAULT_PLAN_MAX_TICKS && DEFAULT_PLAN_MAX_TICKS <= MAX_SESSION_TICKS,
             1 <= DEFAULT_PLAN_CAPACITY && DEFAULT_PLAN_CAPACITY <= MAX_PLAN_CAPACITY,
             1 <= DEFAULT_POLL_INTERVAL_MS && DEFAULT_POLL_INTERVAL_MS <= 60_000,
             1 <= DEFAULT_MAX_BLOCKED_POLLS && DEFAULT_MAX_BLOCKED_POLLS <= MAX_BLOCKED_POLLS,
             (MAX_SESSION_TICKS as u64) * (MAX_BLOCKED_POLLS as u64) <= 10_000_000_000,
     {
+        assert((MAX_SESSION_TICKS as u64) * (MAX_BLOCKED_POLLS as u64) == 1_728_000_000u64)
+            by (compute);
+    }
+
+    /// Formal proof that [`DEFAULT_PLAN_MAX_TICKS`] covers clean execution of
+    /// every compiled plan up to `symbiote_plan::PETRI_MAX_TRANSITIONS` (`1_024`).
+    pub(crate) proof fn lemma_default_plan_ticks_covers_compiled_plan(transitions: u16)
+        requires
+            1 <= transitions && transitions <= PLAN_MAX_TRANSITIONS_CAP,
+        ensures
+            (transitions as int) * (PLAN_TICKS_PER_TRANSITION as int)
+                + (PLAN_COMPLETION_TICKS_CAP as int)
+                <= DEFAULT_PLAN_MAX_TICKS as int,
+            DEFAULT_PLAN_MAX_TICKS <= MAX_SESSION_TICKS,
+    {
     }
 }
+
+const _: () = assert!(PLAN_MAX_TRANSITIONS_CAP as usize == symbiote_plan::MAX_PLAN_TASKS);
+const _: () = assert!(PLAN_MAX_TRANSITIONS_CAP as usize == symbiote_plan::PETRI_MAX_TRANSITIONS);
+const _: () = assert!(PLAN_TICKS_PER_TRANSITION == symbiote_plan::PLAN_TRANSITION_LIFECYCLE_TICKS);
+const _: () = assert!(PLAN_COMPLETION_TICKS_CAP == symbiote_plan::PLAN_COMPLETION_TICKS);
+const _: () = assert!(DEFAULT_PLAN_MAX_TICKS == symbiote_plan::MAX_COMPILED_PLAN_TICKS);
+const _: () = assert!(DEFAULT_PLAN_MAX_TICKS <= MAX_SESSION_TICKS);
 
 /// Closed set of supported `symbiote` CLI subcommands.
 #[cfg(feature = "sim")]
