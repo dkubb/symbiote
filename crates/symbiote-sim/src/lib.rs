@@ -6,6 +6,7 @@
 //! scenarios over the production `Coordinator`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::wildcard_enum_match_arm)]
 
 #[cfg(feature = "adapters")]
 mod adapter_chaos;

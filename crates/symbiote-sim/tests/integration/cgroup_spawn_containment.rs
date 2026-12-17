@@ -9,6 +9,7 @@
 //! `ContainmentTier::FullContainment` + `SessionEscapeStatus::Contained`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::wildcard_enum_match_arm)]
 #![cfg(feature = "adapters")]
 
 use core::num::NonZeroU32;

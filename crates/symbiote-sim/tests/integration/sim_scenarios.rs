@@ -1,6 +1,7 @@
 //! Behavioral scenario tests bound 1:1 to `spec/features/sim.feature`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::wildcard_enum_match_arm)]
 
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore};
