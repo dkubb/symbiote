@@ -5431,6 +5431,99 @@ tasks:
 
     #[cfg(unix)]
     #[test]
+    fn plan_dir_anchor_post_link_temp_removal_handles_metadata_and_lock_errors() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("plan-post-link-meta-err").ok()?;
+            let err_dir = tmp.path.join("state");
+            fs::create_dir(&err_dir).ok()?;
+            let anchor = super::super::PlanDirAnchor::open(&err_dir).ok()?;
+            let mut rm = super::super::remove_plan_path;
+
+            // Post-link temp removal metadata error recovery in plan bindings publisher.
+            let post_tmp_path = err_dir.join("post_meta.tmp");
+            let (post_file, post_id) = super::super::create_temp_plan_bindings_file(
+                &anchor,
+                &err_dir,
+                &post_tmp_path,
+                &mut rm,
+            )
+            .ok()?;
+            assert!(matches!(
+                super::super::remove_temp_plan_after_link_with_checks(
+                    &anchor,
+                    &err_dir,
+                    post_id,
+                    Err(AppError::Io {
+                        operation: "verify plan state directory",
+                        detail: "post dir stat err".to_owned(),
+                    }),
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    &post_tmp_path,
+                    &mut rm,
+                ),
+                Err(ref msg) if msg.contains("post dir stat err")
+            ));
+            assert!(!post_tmp_path.exists());
+            drop(post_file);
+
+            let post_fail_path = err_dir.join("post_meta_fail.tmp");
+            let (post_fail_file, post_fail_id) = super::super::create_temp_plan_bindings_file(
+                &anchor,
+                &err_dir,
+                &post_fail_path,
+                &mut rm,
+            )
+            .ok()?;
+            assert!(matches!(
+                super::super::remove_temp_plan_after_link_with_checks(
+                    &anchor,
+                    &err_dir,
+                    post_fail_id,
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    Err(AppError::Io {
+                        operation: "verify plan bindings file",
+                        detail: "post file stat err".to_owned(),
+                    }),
+                    &post_fail_path,
+                    &mut |_: &Path| Err(io::Error::other("post unlink denied")),
+                ),
+                Err(ref msg)
+                    if msg.contains("post file stat err") && msg.contains("post unlink denied")
+            ));
+            assert!(post_fail_path.is_file());
+            assert!(matches!(
+                super::super::remove_temp_plan_after_link_with_checks(
+                    &anchor,
+                    &err_dir,
+                    post_fail_id,
+                    Ok(super::super::PlanPathIdentityCheck::Mismatch),
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    &post_fail_path,
+                    &mut rm,
+                ),
+                Err(ref msg) if msg.contains("refused to unlink")
+            ));
+            anchor.arm_lock_error();
+            assert!(matches!(
+                super::super::remove_temp_plan_after_link_with_checks(
+                    &anchor,
+                    &err_dir,
+                    post_fail_id,
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    &post_fail_path,
+                    &mut rm,
+                ),
+                Err(ref msg) if msg.contains("injected plan directory lock failure")
+            ));
+            drop(post_fail_file);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn covers_uninspected_temp_plan_file_cleanup_branches() {
         let checked = (|| -> Option<()> {
             let tmp = TempPlanDir::new("plan-uninspected-tmp-cleanup").ok()?;

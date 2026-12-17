@@ -44,7 +44,14 @@ use self::locking::{
     rollback_single_event_error,
 };
 #[cfg(all(test, unix))]
-use self::locking::{CreateLockedError, rollback_published_log_error};
+use self::locking::{
+    CreateLockedError, remove_temp_after_link_with_checks, rollback_published_log_error,
+    verify_temp_locked_file_with_recovery,
+};
+#[cfg(test)]
+use self::locking::{ensure_dir_durable_with, hard_link_path, remove_file_ignoring_not_found_with};
+#[cfg(test)]
+use self::platform::sync_dir;
 use self::platform::{
     DirAnchor, OpenReadOnlyRegularError, ensure_locked_file_still_at_path,
     open_readonly_regular_file, sync_dir,

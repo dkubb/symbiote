@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::event_store::StoreError;
 
 use super::platform::{
-    DirAnchor, DirLockGuard, PathIdentityCheck, ensure_locked_file_still_at_path,
+    DirAnchor, DirLockGuard, FileIdentityOutcome, PathIdentityCheck,
+    classify_dir_and_file_identity, ensure_locked_file_still_at_path,
     finalize_published_locked_file_locked, locked_file_matches_path, locked_file_path_identity,
     sync_dir,
 };
@@ -48,11 +49,11 @@ pub(super) fn remove_owned_locked_file_for_check(
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> Result<bool, StoreError> {
     match check {
-        Ok(PathIdentityCheck::Matches) => {
-            remove_file_ignoring_not_found_with(path, remove_fn)
-                .map_err(|err| io_backend_error("roll back newly created log", path, &err))?;
-            Ok(true)
-        }
+        Ok(PathIdentityCheck::Matches) => match remove_fn(path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(io_backend_error("roll back newly created log", path, &err)),
+        },
         #[cfg(unix)]
         Ok(PathIdentityCheck::Missing) => Ok(false),
         #[cfg(unix)]
@@ -62,6 +63,120 @@ pub(super) fn remove_owned_locked_file_for_check(
         ))),
         Err(err) => Err(err),
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates held dir lock, anchor, paths, checks, and cleanup callback"
+)]
+fn verify_temp_locked_file_with_recovery_locked(
+    dir_lock: &DirLockGuard<'_>,
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
+    file: &File,
+    dir_check: Result<PathIdentityCheck, StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    tmp_path: &Path,
+    op: &str,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<(), StoreError> {
+    match classify_dir_and_file_identity(dir_check, file_check, parent_dir, tmp_path, op) {
+        FileIdentityOutcome::Matches => Ok(()),
+        #[cfg(unix)]
+        FileIdentityOutcome::Unowned(err) => Err(err),
+        FileIdentityOutcome::MetadataError(primary) => {
+            match remove_owned_locked_file_in_dir_locked(
+                dir_lock, dir_anchor, parent_dir, file, tmp_path, remove_fn,
+            ) {
+                Ok(_) => Err(primary),
+                Err(cleanup_err) => Err(StoreError::Backend(format!(
+                    "{primary}; failed to remove temporary log file `{}`: {cleanup_err}",
+                    tmp_path.display()
+                ))),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test wrapper acquires DirLockGuard before delegating to locked temp recovery helper"
+)]
+pub(super) fn verify_temp_locked_file_with_recovery(
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
+    file: &File,
+    dir_check: Result<PathIdentityCheck, StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    tmp_path: &Path,
+    op: &str,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<(), StoreError> {
+    let dir_lock = dir_anchor.lock_exclusive(parent_dir)?;
+    verify_temp_locked_file_with_recovery_locked(
+        &dir_lock, dir_anchor, parent_dir, file, dir_check, file_check, tmp_path, op, remove_fn,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates held dir lock, anchor, paths, checks, and cleanup callback"
+)]
+fn remove_temp_after_link_locked(
+    dir_lock: &DirLockGuard<'_>,
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
+    file: &File,
+    dir_check: Result<PathIdentityCheck, StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    tmp_path: &Path,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<bool, StoreError> {
+    let dir_meta_err = match dir_check {
+        Ok(PathIdentityCheck::Matches) => None,
+        #[cfg(unix)]
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
+            return Err(StoreError::Backend(format!(
+                "session directory `{}` was removed or replaced; refused to unlink logs",
+                parent_dir.display()
+            )));
+        }
+        Err(err) => Some(err),
+    };
+    let primary = if let Some(err) = dir_meta_err {
+        err
+    } else {
+        match file_check {
+            Ok(check) => return remove_owned_locked_file_for_check(Ok(check), tmp_path, remove_fn),
+            Err(err) => err,
+        }
+    };
+    match remove_owned_locked_file_in_dir_locked(
+        dir_lock, dir_anchor, parent_dir, file, tmp_path, remove_fn,
+    ) {
+        Ok(_) => Err(primary),
+        Err(cleanup_err) => Err(StoreError::Backend(format!(
+            "{primary}; failed to remove temporary log file `{}`: {cleanup_err}",
+            tmp_path.display()
+        ))),
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn remove_temp_after_link_with_checks(
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
+    file: &File,
+    dir_check: Result<PathIdentityCheck, StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    tmp_path: &Path,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<bool, StoreError> {
+    let dir_lock = dir_anchor.lock_exclusive(parent_dir)?;
+    remove_temp_after_link_locked(
+        &dir_lock, dir_anchor, parent_dir, file, dir_check, file_check, tmp_path, remove_fn,
+    )
 }
 
 pub(super) fn remove_owned_locked_file_with(
@@ -495,19 +610,26 @@ impl LockedFile {
         let locked = Self(file);
         before_publish(&tmp_path);
         let dir_lock = dir_anchor.lock_exclusive(parent_dir).map_err(CreateLockedError::Fatal)?;
-        dir_anchor.ensure_matches(parent_dir).map_err(CreateLockedError::Fatal)?;
-        ensure_locked_file_still_at_path(locked.as_file(), &tmp_path).map_err(|err| {
-            CreateLockedError::Fatal(StoreError::Backend(format!(
-                "failed to {op} `{}`: {err}",
-                path.display()
-            )))
-        })?;
-        let link_res = link_fn(&tmp_path, path);
-        let unlink_res = remove_owned_locked_file_in_dir_locked(
+        verify_temp_locked_file_with_recovery_locked(
             &dir_lock,
             dir_anchor,
             parent_dir,
             locked.as_file(),
+            dir_anchor.check_path(parent_dir),
+            locked_file_path_identity(locked.as_file(), &tmp_path),
+            &tmp_path,
+            op,
+            remove_fn,
+        )
+        .map_err(CreateLockedError::Fatal)?;
+        let link_res = link_fn(&tmp_path, path);
+        let unlink_res = remove_temp_after_link_locked(
+            &dir_lock,
+            dir_anchor,
+            parent_dir,
+            locked.as_file(),
+            dir_anchor.check_path(parent_dir),
+            locked_file_path_identity(locked.as_file(), &tmp_path),
             &tmp_path,
             remove_fn,
         );
@@ -535,7 +657,7 @@ impl LockedFile {
     ) -> Result<Self, CreateLockedError> {
         match (link_res, unlink_res) {
             (Ok(()), Ok(_)) => {
-                let dir_check = dir_anchor.ensure_matches(parent_dir);
+                let dir_check = dir_anchor.check_path(parent_dir);
                 let file_check = locked_file_path_identity(locked.as_file(), path);
                 let mut sync_fn = DirAnchor::sync_all;
                 finalize_published_locked_file_locked(
@@ -569,9 +691,15 @@ impl LockedFile {
                     &mut sync_fn,
                 )))
             }
-            (Err(link_err), Ok(_)) => {
+            (Err(link_err), Ok(removed_tmp)) => {
                 let err = io_backend_error(op, path, &link_err);
                 if link_err.kind() == io::ErrorKind::AlreadyExists {
+                    if !removed_tmp {
+                        return Err(CreateLockedError::Fatal(StoreError::Backend(format!(
+                            "{err}; temporary log file `{}` was missing before ownership-verified removal",
+                            tmp_path.display()
+                        ))));
+                    }
                     dir_anchor.ensure_matches(parent_dir).map_err(CreateLockedError::Fatal)?;
                     Err(CreateLockedError::AlreadyExists(err))
                 } else {

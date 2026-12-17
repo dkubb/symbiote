@@ -721,6 +721,85 @@ fn remove_owned_plan_file_locked(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates held dir lock, anchor, paths, checks, and cleanup callback"
+)]
+fn remove_temp_plan_after_link_locked(
+    dir_lock: &PlanDirLockGuard<'_>,
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    tmp_path: &Path,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<bool, String> {
+    let dir_meta_err = match dir_check {
+        Ok(PlanPathIdentityCheck::Matches) => None,
+        #[cfg(unix)]
+        Ok(PlanPathIdentityCheck::Missing | PlanPathIdentityCheck::Mismatch) => {
+            return Err(format!(
+                "state directory was removed or replaced; refused to unlink `{}`",
+                tmp_path.display()
+            ));
+        }
+        Err(err) => Some(err.to_string()),
+    };
+    let primary = if let Some(err) = dir_meta_err {
+        err
+    } else {
+        match file_check {
+            Ok(check) => {
+                return remove_owned_plan_file_for_check(
+                    Ok(PlanPathIdentityCheck::Matches),
+                    Ok(check),
+                    tmp_path,
+                    remove_fn,
+                );
+            }
+            Err(err) => err.to_string(),
+        }
+    };
+    match remove_owned_plan_file_locked(
+        dir_lock,
+        dir_anchor,
+        state_dir,
+        file_identity,
+        tmp_path,
+        remove_fn,
+    ) {
+        Ok(_) => Err(primary),
+        Err(cleanup_err) => Err(format!(
+            "{primary}; failed to remove temporary file `{}`: {cleanup_err}",
+            tmp_path.display()
+        )),
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn remove_temp_plan_after_link_with_checks(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    tmp_path: &Path,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<bool, String> {
+    let dir_lock = dir_anchor.lock_exclusive(state_dir).map_err(|err| err.to_string())?;
+    remove_temp_plan_after_link_locked(
+        &dir_lock,
+        dir_anchor,
+        state_dir,
+        file_identity,
+        dir_check,
+        file_check,
+        tmp_path,
+        remove_fn,
+    )
+}
+
 pub(super) fn remove_owned_plan_file_with(
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
@@ -1018,11 +1097,13 @@ fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
         return Err(err);
     }
     let link_res = fs::hard_link(&tmp_path, &target_path);
-    let unlink_res = remove_owned_plan_file_locked(
+    let unlink_res = remove_temp_plan_after_link_locked(
         &dir_lock,
         dir_anchor,
         state_dir,
         tmp_identity,
+        dir_anchor.check_path(state_dir),
+        tmp_identity.check_path(&tmp_path),
         &tmp_path,
         remove,
     );

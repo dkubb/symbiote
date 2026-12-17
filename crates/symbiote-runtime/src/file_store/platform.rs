@@ -59,88 +59,82 @@ pub(super) fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool,
     Ok(locked_file_path_identity(file, path)? == PathIdentityCheck::Matches)
 }
 
+pub(super) enum FileIdentityOutcome {
+    Matches,
+    #[cfg(unix)]
+    Unowned(StoreError),
+    MetadataError(StoreError),
+}
+
 #[cfg(unix)]
+pub(super) fn classify_dir_and_file_identity(
+    dir_check: Result<PathIdentityCheck, StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    dir: &Path,
+    path: &Path,
+    op: &str,
+) -> FileIdentityOutcome {
+    match dir_check {
+        Ok(PathIdentityCheck::Matches) => {}
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
+            return FileIdentityOutcome::Unowned(StoreError::Backend(format!(
+                "session directory `{}` was removed or replaced",
+                dir.display()
+            )));
+        }
+        Err(err) => return FileIdentityOutcome::MetadataError(err),
+    }
+    match file_check {
+        Ok(PathIdentityCheck::Matches) => FileIdentityOutcome::Matches,
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
+            FileIdentityOutcome::Unowned(StoreError::Backend(format!(
+                "failed to {op} `{}`: file was unlinked or replaced (published destination identity does not match locked descriptor)",
+                path.display()
+            )))
+        }
+        Err(err) => FileIdentityOutcome::MetadataError(err),
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) fn classify_dir_and_file_identity(
+    dir_check: Result<PathIdentityCheck, StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    _dir: &Path,
+    _path: &Path,
+    _op: &str,
+) -> FileIdentityOutcome {
+    match dir_check {
+        Ok(PathIdentityCheck::Matches) => {}
+        Err(err) => return FileIdentityOutcome::MetadataError(err),
+    }
+    match file_check {
+        Ok(PathIdentityCheck::Matches) => FileIdentityOutcome::Matches,
+        Err(err) => FileIdentityOutcome::MetadataError(err),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper coordinates anchor, paths, checks, and rollback callbacks"
+    reason = "internal helper coordinates held dir lock, anchor, paths, checks, and rollback callbacks"
 )]
 pub(super) fn finalize_published_locked_file_locked(
     dir_lock: &DirLockGuard<'_>,
     dir_anchor: &DirAnchor,
     parent_dir: &Path,
     locked: LockedFile,
-    dir_check: Result<(), StoreError>,
+    dir_check: Result<PathIdentityCheck, StoreError>,
     file_check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
     op: &str,
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> Result<LockedFile, StoreError> {
-    if let Err(err) = dir_check {
-        return Err(rollback_published_log_error_locked(
-            dir_lock,
-            dir_anchor,
-            parent_dir,
-            locked.as_file(),
-            path,
-            err,
-            remove_fn,
-            sync_dir_fn,
-        ));
-    }
-    match file_check {
-        Ok(PathIdentityCheck::Matches) => Ok(locked),
-        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
-            Err(StoreError::Backend(format!(
-                "failed to {op} `{}`: published destination identity does not match locked descriptor",
-                path.display()
-            )))
-        }
-        Err(err) => Err(rollback_published_log_error_locked(
-            dir_lock,
-            dir_anchor,
-            parent_dir,
-            locked.as_file(),
-            path,
-            err,
-            remove_fn,
-            sync_dir_fn,
-        )),
-    }
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches Unix helper signature for cross-platform callers"
-)]
-pub(super) fn finalize_published_locked_file_locked(
-    dir_lock: &DirLockGuard<'_>,
-    dir_anchor: &DirAnchor,
-    parent_dir: &Path,
-    locked: LockedFile,
-    dir_check: Result<(), StoreError>,
-    file_check: Result<PathIdentityCheck, StoreError>,
-    path: &Path,
-    _op: &str,
-    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
-    sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-) -> Result<LockedFile, StoreError> {
-    if let Err(err) = dir_check {
-        return Err(rollback_published_log_error_locked(
-            dir_lock,
-            dir_anchor,
-            parent_dir,
-            locked.as_file(),
-            path,
-            err,
-            remove_fn,
-            sync_dir_fn,
-        ));
-    }
-    match file_check {
-        Ok(PathIdentityCheck::Matches) => Ok(locked),
-        Err(err) => Err(rollback_published_log_error_locked(
+    match classify_dir_and_file_identity(dir_check, file_check, parent_dir, path, op) {
+        FileIdentityOutcome::Matches => Ok(locked),
+        #[cfg(unix)]
+        FileIdentityOutcome::Unowned(err) => Err(err),
+        FileIdentityOutcome::MetadataError(err) => Err(rollback_published_log_error_locked(
             dir_lock,
             dir_anchor,
             parent_dir,
@@ -162,7 +156,7 @@ pub(super) fn finalize_published_locked_file_with(
     dir_anchor: &DirAnchor,
     parent_dir: &Path,
     locked: LockedFile,
-    dir_check: Result<(), StoreError>,
+    dir_check: Result<PathIdentityCheck, StoreError>,
     file_check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
     op: &str,
@@ -332,11 +326,12 @@ impl DirAnchor {
         self.lock_exclusive_with_dyn(dir, &mut File::lock)
     }
 
+    pub(super) fn check_path(&self, dir: &Path) -> Result<PathIdentityCheck, StoreError> {
+        dir_identity_check((self.dev, self.ino), fs::symlink_metadata(dir), dir)
+    }
+
     pub(super) fn ensure_matches(&self, dir: &Path) -> Result<(), StoreError> {
-        ensure_dir_identity_matches(
-            dir_identity_check((self.dev, self.ino), fs::symlink_metadata(dir), dir),
-            dir,
-        )
+        ensure_dir_identity_matches(self.check_path(dir), dir)
     }
 
     fn sync_all_with_dyn(
@@ -372,6 +367,10 @@ impl DirAnchor {
 
     pub(super) const fn lock_exclusive(&self, _dir: &Path) -> Result<DirLockGuard<'_>, StoreError> {
         Ok(DirLockGuard { _marker: core::marker::PhantomData })
+    }
+
+    pub(super) const fn check_path(&self, _dir: &Path) -> Result<PathIdentityCheck, StoreError> {
+        Ok(PathIdentityCheck::Matches)
     }
 
     pub(super) const fn ensure_matches(&self, _dir: &Path) -> Result<(), StoreError> {

@@ -789,7 +789,7 @@ mod file_event_log_store {
                         &probe_anchor,
                         dir.path(),
                         probe_locked,
-                        Ok(()),
+                        Ok(super::super::super::PathIdentityCheck::Matches),
                         Err(StoreError::Backend("stat failure".to_owned())),
                         &probe_path,
                         "create probe",
@@ -827,7 +827,7 @@ mod file_event_log_store {
                         &probe_anchor,
                         dir.path(),
                         probe_fail_locked,
-                        Ok(()),
+                        Ok(super::super::super::PathIdentityCheck::Matches),
                         Err(StoreError::Backend("stat failure".to_owned())),
                         &probe_fail_path,
                         "create probe fail",
@@ -839,6 +839,146 @@ mod file_event_log_store {
                             && msg.contains("rollback unlink denied")
                 ));
                 assert!(probe_fail_path.is_file());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn pre_and_post_link_metadata_errors_clean_up_temp_files() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("pre-post-meta-err").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+                let probe_anchor = super::super::super::DirAnchor::open(dir.path()).ok()?;
+                let mut probe_rm = super::super::super::remove_path;
+
+                // Pre-link and post-link metadata errors clean up owned temp files cleanly.
+                let pre_tmp_path = dir.path().join("pre_meta_tmp.jsonl");
+                let pre_tmp_file = File::create(&pre_tmp_path).ok()?;
+                assert!(matches!(
+                    super::super::super::verify_temp_locked_file_with_recovery(
+                        &probe_anchor,
+                        dir.path(),
+                        &pre_tmp_file,
+                        Err(StoreError::Backend("pre dir stat err".to_owned())),
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        &pre_tmp_path,
+                        "create event log",
+                        &mut probe_rm,
+                    ),
+                    Err(StoreError::Backend(ref msg)) if msg == "pre dir stat err"
+                ));
+                assert!(!pre_tmp_path.exists());
+
+                let pre_tmp_fail_path = dir.path().join("pre_meta_fail_tmp.jsonl");
+                let pre_tmp_fail_file = File::create(&pre_tmp_fail_path).ok()?;
+                assert!(matches!(
+                    super::super::super::verify_temp_locked_file_with_recovery(
+                        &probe_anchor,
+                        dir.path(),
+                        &pre_tmp_fail_file,
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        Err(StoreError::Backend("pre file stat err".to_owned())),
+                        &pre_tmp_fail_path,
+                        "create event log",
+                        &mut |_: &Path| Err(io::Error::other("pre unlink denied")),
+                    ),
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("pre file stat err")
+                            && msg.contains("pre unlink denied")
+                ));
+                assert!(pre_tmp_fail_path.is_file());
+                probe_anchor.arm_lock_error();
+                assert!(matches!(
+                    super::super::super::verify_temp_locked_file_with_recovery(
+                        &probe_anchor,
+                        dir.path(),
+                        &pre_tmp_fail_file,
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        &pre_tmp_fail_path,
+                        "create event log",
+                        &mut probe_rm,
+                    ),
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("injected directory lock failure")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn post_link_metadata_errors_clean_up_temp_files() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("post-link-meta-err").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+                let probe_anchor = super::super::super::DirAnchor::open(dir.path()).ok()?;
+                let mut probe_rm = super::super::super::remove_path;
+
+                // Post-link temp removal metadata error cleans up owned temp file and reports error.
+                let post_tmp_path = dir.path().join("post_meta_tmp.jsonl");
+                let post_tmp_file = File::create(&post_tmp_path).ok()?;
+                assert!(matches!(
+                    super::super::super::remove_temp_after_link_with_checks(
+                        &probe_anchor,
+                        dir.path(),
+                        &post_tmp_file,
+                        Err(StoreError::Backend("post dir stat err".to_owned())),
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        &post_tmp_path,
+                        &mut probe_rm,
+                    ),
+                    Err(StoreError::Backend(ref msg)) if msg == "post dir stat err"
+                ));
+                assert!(!post_tmp_path.exists());
+
+                let post_tmp_fail_path = dir.path().join("post_meta_fail_tmp.jsonl");
+                let post_tmp_fail_file = File::create(&post_tmp_fail_path).ok()?;
+                assert!(matches!(
+                    super::super::super::remove_temp_after_link_with_checks(
+                        &probe_anchor,
+                        dir.path(),
+                        &post_tmp_fail_file,
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        Err(StoreError::Backend("post file stat err".to_owned())),
+                        &post_tmp_fail_path,
+                        &mut |_: &Path| Err(io::Error::other("post unlink denied")),
+                    ),
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("post file stat err")
+                            && msg.contains("post unlink denied")
+                ));
+                assert!(post_tmp_fail_path.is_file());
+                assert!(matches!(
+                    super::super::super::remove_temp_after_link_with_checks(
+                        &probe_anchor,
+                        dir.path(),
+                        &post_tmp_fail_file,
+                        Ok(super::super::super::PathIdentityCheck::Mismatch),
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        &post_tmp_fail_path,
+                        &mut probe_rm,
+                    ),
+                    Err(StoreError::Backend(ref msg)) if msg.contains("refused to unlink")
+                ));
+                assert!(post_tmp_fail_path.is_file());
+                probe_anchor.arm_lock_error();
+                assert!(matches!(
+                    super::super::super::remove_temp_after_link_with_checks(
+                        &probe_anchor,
+                        dir.path(),
+                        &post_tmp_fail_file,
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        Ok(super::super::super::PathIdentityCheck::Matches),
+                        &post_tmp_fail_path,
+                        &mut probe_rm,
+                    ),
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("injected directory lock failure")
+                ));
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -2735,6 +2875,60 @@ mod session_persistence {
             assert_eq!(checked, Some(()));
         }
 
+        #[test]
+        fn open_or_create_locked_rejects_unconfirmed_temp_removal_on_already_exists() {
+            let checked = (|| -> Option<()> {
+                let dir = TempSessionDir::new("outer-opener-unconfirmed-rm").ok()?;
+                fs::create_dir_all(dir.path()).ok()?;
+
+                // Pass 68 P2.2: AlreadyExists MUST NOT fall back when temp removal is not
+                // confirmed (e.g. tmp vanished or remove_fn observed NotFound).
+                let p_unconfirmed = dir.path().join("unconfirmed_tmp_remove.jsonl");
+                let err_unconfirmed = LockedFile::open_or_create_locked_with_ops(
+                    &p_unconfirmed,
+                    "open unconfirmed remove log",
+                    || {},
+                    |_| {},
+                    LockedFile::lock_ref,
+                    |tmp, dst| {
+                        fs::write(dst, b"competitor")?;
+                        fs::remove_file(tmp)?;
+                        Err(io::Error::new(io::ErrorKind::AlreadyExists, "competitor won"))
+                    },
+                    super::super::super::remove_path,
+                );
+                assert!(matches!(
+                    err_unconfirmed,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("missing before ownership-verified removal")
+                ));
+
+                let p_notfound_rm = dir.path().join("notfound_rm_fallback.jsonl");
+                let err_notfound_rm = LockedFile::open_or_create_locked_with_ops(
+                    &p_notfound_rm,
+                    "open notfound remove log",
+                    || {},
+                    |_| {},
+                    LockedFile::lock_ref,
+                    |_, dst| {
+                        fs::write(dst, b"competitor")?;
+                        Err(io::Error::new(io::ErrorKind::AlreadyExists, "competitor won"))
+                    },
+                    |tmp| {
+                        drop(fs::remove_file(tmp));
+                        Err(io::Error::new(io::ErrorKind::NotFound, "already unlinked"))
+                    },
+                );
+                assert!(matches!(
+                    err_notfound_rm,
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("missing before ownership-verified removal")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
         #[cfg(unix)]
         #[test]
         fn open_or_create_locked_rejects_replaced_temp_before_linking() {
@@ -3781,7 +3975,7 @@ mod session_persistence {
                         &anchor,
                         d.path(),
                         fin_locked,
-                        Ok(()),
+                        Ok(PathIdentityCheck::Matches),
                         Ok(PathIdentityCheck::Matches),
                         &fin_path,
                         "create fin",

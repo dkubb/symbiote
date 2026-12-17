@@ -62,8 +62,9 @@ use self::bindings::{
 };
 #[cfg(all(test, unix))]
 use self::bindings::{
-    remove_owned_plan_file_for_check, rollback_owned_plan_file_with_sync,
-    verify_published_plan_target_with_recovery, verify_temp_plan_file_with_recovery,
+    remove_owned_plan_file_for_check, remove_temp_plan_after_link_with_checks,
+    rollback_owned_plan_file_with_sync, verify_published_plan_target_with_recovery,
+    verify_temp_plan_file_with_recovery,
 };
 #[cfg(test)]
 use self::execution::{
