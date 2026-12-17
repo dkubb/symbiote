@@ -26,21 +26,28 @@ use crate::domain::{
     SpliceAdmissibility, SpliceRejectionReason,
 };
 use crate::proofs::{
-    DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole,
+    ContinuationArena, ContinuationSlot, DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction,
+    LifecycleAction, ScopeAction, ScopeRole, assign_place_ports_greedy,
     check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
     check_retry_evidence_allowed, check_revision_strictly_increasing, check_scope_action,
     check_session_late_notification_allowed, check_splice_admissibility,
-    checked_provenance_join_len,
+    checked_provenance_join_len, dedup_contributions_in_port_order,
 };
 use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
     ScopeRollup, UnmatchedDataToken,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeWorkflowOwner {
+    Active,
+    Continuation(ContinuationSlot),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompositeParent {
     parent_scope: ScopeInstanceId,
-    parent_continuation: Option<RevisionId>,
+    parent_continuation: ScopeWorkflowOwner,
     parent_transition: TransitionId,
     enter_event: EventId,
 }
@@ -49,7 +56,7 @@ struct CompositeParent {
 struct ContinuationState {
     workflow: WorkflowNet<CapabilityId, GuardTag>,
     marking: Marking<KernelToken>,
-    target_owner: Option<RevisionId>,
+    target_owner: ScopeWorkflowOwner,
     target_outputs: Vec<PlaceId>,
     spliced_targets: BTreeSet<TransitionId>,
 }
@@ -57,12 +64,12 @@ struct ContinuationState {
 #[derive(Debug)]
 enum SplicePlan {
     Structural {
-        owner: Option<RevisionId>,
+        owner: ScopeWorkflowOwner,
         target: TransitionId,
         spliced: SplicedWorkflowNet<CapabilityId, GuardTag>,
     },
     Isolated {
-        owner: Option<RevisionId>,
+        owner: ScopeWorkflowOwner,
         isolated: IsolatedSplice<CapabilityId, GuardTag>,
     },
 }
@@ -75,8 +82,8 @@ struct ScopeState {
     marking: Marking<KernelToken>,
     spliced_targets: BTreeSet<TransitionId>,
     declared_outputs: BTreeMap<TransitionId, Vec<PlaceId>>,
-    continuation_transitions: BTreeMap<TransitionId, RevisionId>,
-    continuations: BTreeMap<RevisionId, ContinuationState>,
+    continuation_transitions: BTreeMap<TransitionId, ContinuationSlot>,
+    continuations: ContinuationArena<ContinuationState>,
     latest_structural_event: EventId,
     structural_readers_at_current_revision: BTreeSet<EventId>,
     output_state: ScopeOutputState,
@@ -101,40 +108,44 @@ impl ScopeState {
             spliced_targets: BTreeSet::new(),
             declared_outputs,
             continuation_transitions: BTreeMap::new(),
-            continuations: BTreeMap::new(),
+            continuations: ContinuationArena::new(),
             latest_structural_event: start_event,
             structural_readers_at_current_revision: BTreeSet::new(),
             output_state: ScopeOutputState::Pending,
         }
     }
 
-    fn transition_owner(&self, transition: TransitionId) -> Option<RevisionId> {
-        self.continuation_transitions.get(&transition).copied()
+    fn transition_owner(&self, transition: TransitionId) -> ScopeWorkflowOwner {
+        self.continuation_transitions
+            .get(&transition)
+            .copied()
+            .map_or(ScopeWorkflowOwner::Active, ScopeWorkflowOwner::Continuation)
     }
 
-    fn workflow_for(&self, owner: Option<RevisionId>) -> &WorkflowNet<CapabilityId, GuardTag> {
-        owner
-            .and_then(|rev| self.continuations.get(&rev))
-            .map_or(&self.active_workflow, |cont| &cont.workflow)
-    }
-
-    fn marking_for(&self, owner: Option<RevisionId>) -> &Marking<KernelToken> {
-        owner
-            .and_then(|rev| self.continuations.get(&rev))
-            .map_or(&self.marking, |cont| &cont.marking)
-    }
-
-    fn set_marking_for(&mut self, owner: Option<RevisionId>, next: Marking<KernelToken>) {
-        if let Some(rev) = owner {
-            let _ = self.continuations.entry(rev).and_modify(|cont| {
-                cont.marking = next;
-            });
-        } else {
-            self.marking = next;
+    fn workflow_for(&self, owner: ScopeWorkflowOwner) -> &WorkflowNet<CapabilityId, GuardTag> {
+        match owner {
+            ScopeWorkflowOwner::Active => &self.active_workflow,
+            ScopeWorkflowOwner::Continuation(slot) => &self.continuations.get(slot).workflow,
         }
     }
 
-    fn emit_tokens(&mut self, owner: Option<RevisionId>, outputs: &[PlaceId], token: KernelToken) {
+    fn marking_for(&self, owner: ScopeWorkflowOwner) -> &Marking<KernelToken> {
+        match owner {
+            ScopeWorkflowOwner::Active => &self.marking,
+            ScopeWorkflowOwner::Continuation(slot) => &self.continuations.get(slot).marking,
+        }
+    }
+
+    fn set_marking_for(&mut self, owner: ScopeWorkflowOwner, next: Marking<KernelToken>) {
+        match owner {
+            ScopeWorkflowOwner::Active => self.marking = next,
+            ScopeWorkflowOwner::Continuation(slot) => {
+                self.continuations.get_mut(slot).marking = next;
+            }
+        }
+    }
+
+    fn emit_tokens(&mut self, owner: ScopeWorkflowOwner, outputs: &[PlaceId], token: KernelToken) {
         for &place in outputs {
             self.emit_token_to_place(owner, place, token);
         }
@@ -142,31 +153,29 @@ impl ScopeState {
 
     fn emit_token_to_place(
         &mut self,
-        owner: Option<RevisionId>,
+        owner: ScopeWorkflowOwner,
         place: PlaceId,
         token: KernelToken,
     ) {
-        let Some(cont_rev) = owner else {
+        let ScopeWorkflowOwner::Continuation(slot) = owner else {
             self.marking.push(place, token);
             return;
         };
-        let forward = self.continuations.get_mut(&cont_rev).and_then(|cont| {
-            if place == cont.workflow.exit() {
-                Some((cont.target_owner, cont.target_outputs.clone()))
-            } else {
-                cont.marking.push(place, token);
-                None
-            }
-        });
-        if let Some((next_owner, targets)) = forward {
+        let cont = self.continuations.get_mut(slot);
+        if place == cont.workflow.exit() {
+            let next_owner = cont.target_owner;
+            let targets = cont.target_outputs.clone();
             self.emit_tokens(next_owner, &targets, token);
+        } else {
+            cont.marking.push(place, token);
         }
     }
 
-    fn ancestor_terminal_targets(&self, owner: Option<RevisionId>) -> Vec<PlaceId> {
+    fn ancestor_terminal_targets(&self, owner: ScopeWorkflowOwner) -> Vec<PlaceId> {
         let mut terminals = Vec::new();
         let mut cursor = owner;
-        while let Some(cont) = cursor.and_then(|rev| self.continuations.get(&rev)) {
+        while let ScopeWorkflowOwner::Continuation(slot) = cursor {
+            let cont = self.continuations.get(slot);
             let parent_wf = self.workflow_for(cont.target_owner);
             for &out_place in &cont.target_outputs {
                 if parent_wf.is_terminal(out_place) {
@@ -176,7 +185,7 @@ impl ScopeState {
             cursor = if cont.target_outputs.contains(&parent_wf.exit()) {
                 cont.target_owner
             } else {
-                None
+                ScopeWorkflowOwner::Active
             };
         }
         terminals
@@ -184,14 +193,14 @@ impl ScopeState {
 
     fn collect_scope_reservations(
         &self,
-        exclude_owner: Option<RevisionId>,
+        exclude_owner: ScopeWorkflowOwner,
     ) -> (Vec<PlaceId>, Vec<TransitionId>, usize, usize) {
         let mut reserved_places = Vec::new();
         let mut reserved_transitions = Vec::new();
         let mut extra_logical_places = 0usize;
         let mut extra_transitions = 0usize;
 
-        if exclude_owner.is_some() {
+        if exclude_owner != ScopeWorkflowOwner::Active {
             reserved_places.extend_from_slice(self.active_workflow.net().places());
             reserved_transitions
                 .extend(self.active_workflow.net().transitions().iter().map(Transition::id));
@@ -203,8 +212,8 @@ impl ScopeState {
                 extra_transitions.saturating_add(self.active_workflow.net().transitions().len());
         }
 
-        for (&rev, cont) in &self.continuations {
-            if exclude_owner == Some(rev) {
+        for (slot, cont) in self.continuations.iter_slots() {
+            if exclude_owner == ScopeWorkflowOwner::Continuation(slot) {
                 continue;
             }
             reserved_places.extend_from_slice(cont.workflow.net().places());
@@ -219,10 +228,11 @@ impl ScopeState {
         (reserved_places, reserved_transitions, extra_logical_places, extra_transitions)
     }
 
-    fn ancestor_exit_fanout(&self, owner: Option<RevisionId>) -> ExitOutputFanout {
-        let Some(cont) = owner.and_then(|cont_rev| self.continuations.get(&cont_rev)) else {
+    fn ancestor_exit_fanout(&self, owner: ScopeWorkflowOwner) -> ExitOutputFanout {
+        let ScopeWorkflowOwner::Continuation(slot) = owner else {
             return ExitOutputFanout::ONE;
         };
+        let cont = self.continuations.get(slot);
         let parent_wf = self.workflow_for(cont.target_owner);
         let parent_exit_weight = self.ancestor_exit_fanout(cont.target_owner).as_usize();
         let total = cont.target_outputs.iter().fold(0usize, |acc, &out_place| {
@@ -251,9 +261,9 @@ impl ScopeState {
             .with_exit_output_fanout(exit_output_fanout);
         let owner_wf = self.workflow_for(owner);
         let already_spliced = match owner {
-            None => self.spliced_targets.contains(&target),
-            Some(rev) => {
-                self.continuations.get(&rev).is_some_and(|c| c.spliced_targets.contains(&target))
+            ScopeWorkflowOwner::Active => self.spliced_targets.contains(&target),
+            ScopeWorkflowOwner::Continuation(slot) => {
+                self.continuations.get(slot).spliced_targets.contains(&target)
             }
         };
         if already_spliced {
@@ -360,7 +370,7 @@ impl Eq for TokenLineage {}
 #[derive(Debug)]
 struct CreateJobEffect {
     scope: ScopeInstanceId,
-    owner: Option<RevisionId>,
+    owner: ScopeWorkflowOwner,
     revision: RevisionId,
     job: JobId,
     transition: TransitionId,
@@ -372,7 +382,7 @@ struct CreateJobEffect {
 #[derive(Debug)]
 struct EnterCompositeEffect {
     parent_scope: ScopeInstanceId,
-    parent_continuation: Option<RevisionId>,
+    parent_continuation: ScopeWorkflowOwner,
     child_scope: ScopeInstanceId,
     transition: TransitionId,
     next_parent_marking: Marking<KernelToken>,
@@ -384,7 +394,7 @@ struct EnterCompositeEffect {
 #[derive(Debug)]
 struct ExitCompositeEffect {
     parent_scope: ScopeInstanceId,
-    parent_continuation: Option<RevisionId>,
+    parent_continuation: ScopeWorkflowOwner,
     child_scope: ScopeInstanceId,
     parent_outputs: Vec<PlaceId>,
     exit_place: PlaceId,
@@ -398,7 +408,7 @@ struct ExitCompositeEffect {
 struct SucceedJobEffect {
     job: JobId,
     scope: ScopeInstanceId,
-    owner: Option<RevisionId>,
+    owner: ScopeWorkflowOwner,
     transition: TransitionId,
     output_places: Vec<PlaceId>,
     outcome: GuardTag,
@@ -437,7 +447,7 @@ enum TransitionEffect {
     EnterComposite(EnterCompositeEffect),
     RejectCompositeEntry {
         parent_scope: ScopeInstanceId,
-        parent_continuation: Option<RevisionId>,
+        parent_continuation: ScopeWorkflowOwner,
         transition: TransitionId,
         consumed_pairs: Vec<(PortKind, KernelToken)>,
         reason: CompositeEntryRejectionReason,
@@ -1518,8 +1528,9 @@ impl ExecutionState {
         ) else {
             return Err(KernelError::InvalidPhaseTransition { job, phase: job_state.record.phase });
         };
-        let (owner, output_places) =
-            self.scopes.get(&job_state.record.scope).map_or((None, Vec::new()), |s| {
+        let (owner, output_places) = self.scopes.get(&job_state.record.scope).map_or(
+            (ScopeWorkflowOwner::Active, Vec::new()),
+            |s| {
                 (
                     s.transition_owner(job_state.record.transition),
                     s.declared_outputs
@@ -1527,7 +1538,8 @@ impl ExecutionState {
                         .cloned()
                         .unwrap_or_default(),
                 )
-            });
+            },
+        );
         let fact = Fact::JobSucceeded {
             job,
             outcome,
@@ -2253,7 +2265,7 @@ impl ExecutionState {
         &mut self,
         event_id: EventId,
         parent_scope: ScopeInstanceId,
-        parent_continuation: Option<RevisionId>,
+        parent_continuation: ScopeWorkflowOwner,
         next_parent_marking: Marking<KernelToken>,
     ) {
         let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
@@ -2332,7 +2344,7 @@ impl ExecutionState {
         self.latest_revision_event = Some(event_id);
         let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
             match eff.plan {
-                SplicePlan::Structural { owner: None, target, spliced } => {
+                SplicePlan::Structural { owner: ScopeWorkflowOwner::Active, target, spliced } => {
                     let spliced_entry = spliced.spliced_entry();
                     let (next_workflow, _, _, transition_map) = spliced.into_parts();
                     for tr in
@@ -2344,30 +2356,34 @@ impl ExecutionState {
                     let _ = scope_state.spliced_targets.insert(target);
                     scope_state.marking.push(spliced_entry, eff.forwarded_token);
                 }
-                SplicePlan::Structural { owner: Some(cont_rev), target, spliced } => {
+                SplicePlan::Structural {
+                    owner: ScopeWorkflowOwner::Continuation(slot),
+                    target,
+                    spliced,
+                } => {
                     let spliced_entry = spliced.spliced_entry();
                     let (next_workflow, _, _, transition_map) = spliced.into_parts();
                     for tr in
                         transition_map.values().filter_map(|&id| next_workflow.net().transition(id))
                     {
                         drop(scope_state.declared_outputs.insert(tr.id(), tr.outputs().to_vec()));
-                        let _ = scope_state.continuation_transitions.insert(tr.id(), cont_rev);
+                        let _ = scope_state.continuation_transitions.insert(tr.id(), slot);
                     }
-                    let _ = scope_state.continuations.entry(cont_rev).and_modify(|cont| {
-                        cont.workflow = next_workflow;
-                        let _ = cont.spliced_targets.insert(target);
-                        cont.marking.push(spliced_entry, eff.forwarded_token);
-                    });
+                    let cont = scope_state.continuations.get_mut(slot);
+                    cont.workflow = next_workflow;
+                    let _ = cont.spliced_targets.insert(target);
+                    cont.marking.push(spliced_entry, eff.forwarded_token);
                 }
                 SplicePlan::Isolated { owner, isolated } => {
                     let (cont_wf, target_outputs, _, _) = isolated.into_parts();
-                    for tr in cont_wf.net().transitions() {
-                        drop(scope_state.declared_outputs.insert(tr.id(), tr.outputs().to_vec()));
-                        let _ =
-                            scope_state.continuation_transitions.insert(tr.id(), eff.new_revision);
-                    }
+                    let new_transitions: Vec<(TransitionId, Vec<PlaceId>)> = cont_wf
+                        .net()
+                        .transitions()
+                        .iter()
+                        .map(|tr| (tr.id(), tr.outputs().to_vec()))
+                        .collect();
                     let marking = cont_wf.initial_marking(eff.forwarded_token);
-                    drop(scope_state.continuations.insert(
+                    let slot = scope_state.continuations.push(
                         eff.new_revision,
                         ContinuationState {
                             workflow: cont_wf,
@@ -2376,7 +2392,11 @@ impl ExecutionState {
                             target_outputs,
                             spliced_targets: BTreeSet::new(),
                         },
-                    ));
+                    );
+                    for (tr_id, outputs) in new_transitions {
+                        drop(scope_state.declared_outputs.insert(tr_id, outputs));
+                        let _ = scope_state.continuation_transitions.insert(tr_id, slot);
+                    }
                 }
             }
             scope_state.active_revision = eff.new_revision;
@@ -2784,7 +2804,7 @@ impl<'a> ExecutionView<'a> {
         scope: ScopeInstanceId,
     ) -> Vec<(RevisionId, &'a WorkflowNet<CapabilityId, GuardTag>)> {
         self.state.scopes.get(&scope).map_or_else(Vec::new, |s| {
-            s.continuations.iter().map(|(&rev, cont)| (rev, &cont.workflow)).collect()
+            s.continuations.iter().map(|(rev, cont)| (rev, &cont.workflow)).collect()
         })
     }
 
@@ -2800,7 +2820,7 @@ impl<'a> ExecutionView<'a> {
         self.state
             .scopes
             .get(&scope)
-            .and_then(|s| s.continuations.get(&revision))
+            .and_then(|s| s.continuations.get_by_revision(revision))
             .map(|c| &c.marking)
     }
 
@@ -3131,12 +3151,10 @@ impl ExecutionState {
         tokens: &[(PortKind, KernelToken)],
         store: &ContextStore<Item>,
     ) -> Result<(Context<Item>, Option<VerifiedContributions>), KernelError> {
-        let (slices, total_len, contribs) = self.collect_dependency_join_slices(tokens, store)?;
-        let mut joined = Vec::with_capacity(total_len);
-        for slice in slices {
-            joined.extend_from_slice(slice);
-        }
-        Context::try_new(joined).map(|context| (context, contribs)).map_err(KernelError::Context)
+        let (slices, _total_len, contribs) = self.collect_dependency_join_slices(tokens, store)?;
+        Context::try_from_slices(&slices)
+            .map(|context| (context, contribs))
+            .map_err(KernelError::Context)
     }
 }
 
@@ -3145,7 +3163,8 @@ fn join_slices_with_verified_contributions<'a, Item: Eq + ContextItemBytes>(
     lineage: &BTreeMap<EventId, TokenLineage>,
     store: &'a ContextStore<Item>,
 ) -> Result<Option<VerifiedSliceJoin<'a, Item>>, KernelError> {
-    let mut root_contribs: Vec<&[VerifiedContribution]> = Vec::with_capacity(roots.len());
+    let mut flat_contribs: Vec<&VerifiedContribution> = Vec::new();
+    let mut keys_and_lens: Vec<((u16, u64), usize)> = Vec::new();
     for root in roots {
         let Some(contribs) = lineage
             .get(root)
@@ -3154,24 +3173,20 @@ fn join_slices_with_verified_contributions<'a, Item: Eq + ContextItemBytes>(
         else {
             return Ok(None);
         };
-        root_contribs.push(&contribs.entries);
-    }
-
-    let mut seen = BTreeSet::new();
-    let mut merged = Vec::new();
-    let mut delta_lens = Vec::new();
-    for contribs in root_contribs {
-        for contrib in contribs {
-            if seen.insert(contrib.event_id) {
-                delta_lens.push(contrib.delta_end - contrib.delta_start);
-                merged.push(contrib.clone());
-            }
+        for contrib in contribs.entries.iter() {
+            flat_contribs.push(contrib);
+            keys_and_lens.push((
+                (*contrib.event_id.producer(), *contrib.event_id.seq()),
+                contrib.delta_end - contrib.delta_start,
+            ));
         }
     }
 
-    let Some(total_len) = checked_provenance_join_len(&delta_lens) else {
+    let Some((kept_indices, total_len)) = dedup_contributions_in_port_order(&keys_and_lens) else {
         return Err(KernelError::Context(ContextError::LimitExceeded));
     };
+    let merged: Vec<VerifiedContribution> =
+        kept_indices.into_iter().map(|idx| flat_contribs[idx].clone()).collect();
     let slices: Vec<&'a [Item]> = merged
         .iter()
         .filter_map(|contrib| {
@@ -3386,54 +3401,21 @@ fn find_matching_indices(
     inputs: &[InputPort<GuardTag>],
     marking: &Marking<KernelToken>,
 ) -> Option<Vec<usize>> {
-    let mut ports_by_place: BTreeMap<PlaceId, Vec<(usize, Option<GuardTag>)>> = BTreeMap::new();
+    let mut ports_by_place: BTreeMap<PlaceId, Vec<(usize, Option<u16>)>> = BTreeMap::new();
     for (port_idx, port) in inputs.iter().enumerate() {
-        ports_by_place.entry(port.place()).or_default().push((port_idx, port.guard().copied()));
+        ports_by_place
+            .entry(port.place())
+            .or_default()
+            .push((port_idx, port.guard().map(|tag| tag.as_u16())));
     }
 
     let mut chosen = vec![0; inputs.len()];
     for (place, ports) in ports_by_place {
         let tokens = marking.tokens_at(place);
-        if ports.len() > tokens.len() {
-            return None;
-        }
-
-        let mut guard_demand: BTreeMap<GuardTag, usize> = BTreeMap::new();
-        for &(_, guard) in &ports {
-            if let Some(tag) = guard {
-                *guard_demand.entry(tag).or_insert(0) += 1;
-            }
-        }
-
-        let mut remaining_by_tag: BTreeMap<GuardTag, usize> = BTreeMap::new();
-        for token in tokens {
-            *remaining_by_tag.entry(*token.tag()).or_insert(0) += 1;
-        }
-
-        // Select the lexicographically smallest valid assignment in declared
-        // port order while reserving enough matching tokens for remaining
-        // guarded ports on this place.
-        let mut used = vec![false; tokens.len()];
-        for (port_idx, guard) in ports {
-            let token_idx = tokens.iter().enumerate().position(|(idx, token)| {
-                if used[idx] {
-                    return false;
-                }
-                let tag = *token.tag();
-                if let Some(req) = guard {
-                    tag == req
-                } else {
-                    let available = remaining_by_tag.get(&tag).copied().unwrap_or(0);
-                    let needed = guard_demand.get(&tag).copied().unwrap_or(0);
-                    available > needed
-                }
-            })?;
-            used[token_idx] = true;
-            let tag = *tokens[token_idx].tag();
-            remaining_by_tag.entry(tag).and_modify(|count| *count -= 1);
-            if let Some(req) = guard {
-                guard_demand.entry(req).and_modify(|demand| *demand -= 1);
-            }
+        let place_guards: Vec<Option<u16>> = ports.iter().map(|&(_, guard)| guard).collect();
+        let token_tags: Vec<u16> = tokens.iter().map(|token| token.tag().as_u16()).collect();
+        let assigned = assign_place_ports_greedy(&place_guards, &token_tags)?;
+        for ((port_idx, _), token_idx) in ports.into_iter().zip(assigned) {
             chosen[port_idx] = token_idx;
         }
     }

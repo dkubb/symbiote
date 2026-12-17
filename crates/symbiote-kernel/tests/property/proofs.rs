@@ -258,3 +258,92 @@ mod check_session_late_notification_allowed {
         }
     }
 }
+
+mod dedup_contributions_in_port_order {
+    use std::collections::BTreeSet;
+
+    use proptest::prelude::*;
+
+    use super::super::{KERNEL_MAX_CONTEXT_ITEMS, dedup_contributions_in_port_order};
+
+    proptest! {
+        #[test]
+        fn matches_reference_first_seen_dedup_and_bound(
+            entries in prop::collection::vec(((0u16..4, 0u64..8), 0usize..=80), 0..=16),
+        ) {
+            let mut seen = BTreeSet::new();
+            let mut expected_kept = Vec::new();
+            let mut expected_total: u128 = 0;
+            for (idx, &(key, len)) in entries.iter().enumerate() {
+                if seen.insert(key) {
+                    expected_kept.push(idx);
+                    expected_total += len as u128;
+                }
+            }
+            let actual = dedup_contributions_in_port_order(&entries);
+            if expected_total <= KERNEL_MAX_CONTEXT_ITEMS as u128 {
+                prop_assert_eq!(actual, Some((expected_kept, expected_total as usize)));
+            } else {
+                prop_assert_eq!(actual, None);
+            }
+        }
+    }
+}
+
+mod assign_place_ports_greedy {
+    use proptest::prelude::*;
+
+    use super::super::assign_place_ports_greedy;
+
+    fn brute_force_exists(
+        ports: &[Option<u16>],
+        token_tags: &[u16],
+        p: usize,
+        used: &mut [bool],
+    ) -> bool {
+        if p == ports.len() {
+            return true;
+        }
+        for (idx, &tag) in token_tags.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            if let Some(req) = ports[p]
+                && tag != req
+            {
+                continue;
+            }
+            used[idx] = true;
+            if brute_force_exists(ports, token_tags, p + 1, used) {
+                return true;
+            }
+            used[idx] = false;
+        }
+        false
+    }
+
+    proptest! {
+        #[test]
+        fn sound_and_complete_against_exhaustive_oracle(
+            ports in prop::collection::vec(prop::option::of(1u16..=4), 0..=6),
+            token_tags in prop::collection::vec(1u16..=4, 0..=6),
+        ) {
+            let mut used = vec![false; token_tags.len()];
+            let satisfiable = brute_force_exists(&ports, &token_tags, 0, &mut used);
+            let assigned = assign_place_ports_greedy(&ports, &token_tags);
+            prop_assert_eq!(assigned.is_some(), satisfiable);
+            if let Some(chosen) = assigned {
+                prop_assert_eq!(chosen.len(), ports.len());
+                let mut seen = vec![false; token_tags.len()];
+                for (p, &t) in chosen.iter().enumerate() {
+                    prop_assert!(t < token_tags.len());
+                    prop_assert!(!seen[t]);
+                    seen[t] = true;
+                    if let Some(req) = ports[p] {
+                        prop_assert_eq!(token_tags[t], req);
+                    }
+                }
+            }
+        }
+    }
+}

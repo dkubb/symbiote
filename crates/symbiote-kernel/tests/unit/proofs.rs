@@ -505,3 +505,66 @@ mod check_session_late_notification_allowed {
         }
     }
 }
+
+mod dedup_contributions_in_port_order {
+    use super::super::{KERNEL_MAX_CONTEXT_ITEMS, dedup_contributions_in_port_order};
+
+    #[test]
+    fn preserves_first_seen_port_order_and_enforces_context_bound() {
+        let entries = [((1, 1), 2), ((2, 1), 3), ((1, 1), 2), ((3, 2), 4), ((2, 1), 3)];
+        assert_eq!(dedup_contributions_in_port_order(&entries), Some((vec![0, 1, 3], 9)));
+        assert_eq!(
+            dedup_contributions_in_port_order(&[((1, 1), KERNEL_MAX_CONTEXT_ITEMS)]),
+            Some((vec![0], KERNEL_MAX_CONTEXT_ITEMS))
+        );
+        assert_eq!(
+            dedup_contributions_in_port_order(&[((1, 1), KERNEL_MAX_CONTEXT_ITEMS), ((1, 1), 99),]),
+            Some((vec![0], KERNEL_MAX_CONTEXT_ITEMS))
+        );
+        assert_eq!(
+            dedup_contributions_in_port_order(&[((1, 1), KERNEL_MAX_CONTEXT_ITEMS), ((2, 1), 1)]),
+            None
+        );
+    }
+}
+
+mod assign_place_ports_greedy {
+    use super::super::assign_place_ports_greedy;
+
+    #[test]
+    fn reserves_guarded_tokens_for_later_ports_and_rejects_unsatisfiable_demands() {
+        // Unguarded port 0 must skip token 0 (tag 2) so guarded port 1 (tag 2) can match it.
+        assert_eq!(assign_place_ports_greedy(&[None, Some(2)], &[2, 1]), Some(vec![1, 0]));
+        // Multiple tokens with tag 2 allow port 0 to take the lexicographically smallest index 0.
+        assert_eq!(assign_place_ports_greedy(&[None, Some(2)], &[2, 2]), Some(vec![0, 1]));
+        // Too few tokens overall.
+        assert_eq!(assign_place_ports_greedy(&[None, None], &[1]), None);
+        // Guard demand exceeds supply for tag 2.
+        assert_eq!(assign_place_ports_greedy(&[Some(2), Some(2)], &[2, 1]), None);
+    }
+}
+
+mod continuation_arena {
+    use super::super::ContinuationArena;
+    use crate::domain::RevisionId;
+
+    #[test]
+    fn preserves_minted_slots_and_total_lookups_across_appends() {
+        let mut arena = ContinuationArena::new();
+        let rev2 = RevisionId::const_new::<2>();
+        let rev3 = RevisionId::const_new::<3>();
+        let slot2 = arena.push(rev2, 20u32);
+        let slot3 = arena.push(rev3, 30u32);
+
+        assert_eq!(*arena.get(slot2), 20);
+        assert_eq!(*arena.get(slot3), 30);
+        *arena.get_mut(slot2) = 25;
+        assert_eq!(*arena.get(slot2), 25);
+        assert_eq!(arena.get_by_revision(rev2), Some(&25));
+        assert_eq!(arena.get_by_revision(rev3), Some(&30));
+        assert_eq!(arena.get_by_revision(RevisionId::const_new::<4>()), None);
+        assert_eq!(arena.iter().collect::<Vec<_>>(), vec![(rev2, &25), (rev3, &30)]);
+        assert_eq!(arena.iter_slots().collect::<Vec<_>>(), vec![(slot2, &25), (slot3, &30)]);
+        assert_eq!(arena.values().copied().collect::<Vec<_>>(), vec![25, 30]);
+    }
+}

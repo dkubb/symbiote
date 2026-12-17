@@ -1,9 +1,10 @@
 //! Verus-verified lifecycle transition laws and revision ordering proofs for `symbiote-kernel`.
 
 use symbiote_context::MAX_CONTEXT_ITEMS;
+use symbiote_event_log::EventCapacity;
 use symbiote_petri::GuardTag;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, SpecNeg, int};
+use vstd::prelude::{Seq, SpecNeg, int, nat, old};
 
 use crate::domain::{
     ExpansionState, FailureKind, JobPhase, LateNotificationCount, RetryEvidenceCount, RevisionId,
@@ -11,6 +12,7 @@ use crate::domain::{
 };
 
 const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
+const _: () = assert!(KERNEL_MAX_EVENTS == EventCapacity::MAX.as_u32() as usize);
 
 /// Default outcome `GuardTag` (`1`) derived when entering a zero-port composite `Transition`.
 pub const DEFAULT_COMPOSITE_ENTRY_OUTCOME: GuardTag = GuardTag::const_new::<1>();
@@ -1068,6 +1070,1514 @@ verin::verus! {
             idx += 1;
         }
         Some(total)
+    }
+
+    /// Local mirror of `symbiote_event_log::MAX_EVENTS` verified at compile time.
+    pub const KERNEL_MAX_EVENTS: usize = 65_536;
+
+    /// Specification predicate: `entries[idx].0` has not appeared at any earlier index `< idx`.
+    pub open spec fn spec_is_first_contribution_key(
+        entries: Seq<((u16, u64), usize)>,
+        idx: int,
+    ) -> bool {
+        0 <= idx < entries.len()
+            && (forall|j: int| 0 <= j < idx ==> (#[trigger] entries[j]).0 != entries[idx].0)
+    }
+
+    /// Canonical first-seen port-order deduplication of contribution indices over `entries[0..count]`.
+    pub open spec fn spec_dedup_contribution_indices_upto(
+        entries: Seq<((u16, u64), usize)>,
+        count: int,
+    ) -> Seq<usize>
+        decreases count,
+    {
+        if count <= 0 || entries.len() == 0 {
+            Seq::empty()
+        } else {
+            let prev = spec_dedup_contribution_indices_upto(entries, count - 1);
+            if spec_is_first_contribution_key(entries, count - 1) {
+                prev.push((count - 1) as usize)
+            } else {
+                prev
+            }
+        }
+    }
+
+    /// Canonical first-seen port-order deduplication of contribution indices over all of `entries`.
+    pub open spec fn spec_dedup_contribution_indices(
+        entries: Seq<((u16, u64), usize)>,
+    ) -> Seq<usize> {
+        spec_dedup_contribution_indices_upto(entries, entries.len() as int)
+    }
+
+    /// Mathematical sum of deduplicated contribution delta lengths over `entries[0..count]`.
+    pub open spec fn spec_dedup_contribution_len_upto(
+        entries: Seq<((u16, u64), usize)>,
+        count: int,
+    ) -> int
+        decreases count,
+    {
+        if count <= 0 || entries.len() == 0 {
+            0
+        } else {
+            let prev = spec_dedup_contribution_len_upto(entries, count - 1);
+            if spec_is_first_contribution_key(entries, count - 1) {
+                prev + entries[count - 1].1 as int
+            } else {
+                prev
+            }
+        }
+    }
+
+    /// Mathematical sum of deduplicated contribution delta lengths over all of `entries`.
+    pub open spec fn spec_dedup_contribution_len(
+        entries: Seq<((u16, u64), usize)>,
+    ) -> int {
+        spec_dedup_contribution_len_upto(entries, entries.len() as int)
+    }
+
+    /// Prove that `spec_dedup_contribution_len_upto` is monotonically non-decreasing.
+    proof fn lemma_dedup_contribution_len_mono(
+        entries: Seq<((u16, u64), usize)>,
+        lo: int,
+        hi: int,
+    )
+        requires
+            0 <= lo && lo <= hi && hi <= entries.len(),
+        ensures
+            spec_dedup_contribution_len_upto(entries, lo)
+                <= spec_dedup_contribution_len_upto(entries, hi),
+        decreases hi - lo,
+    {
+        if lo < hi {
+            lemma_dedup_contribution_len_mono(entries, lo, hi - 1);
+        }
+    }
+
+    /// Specification predicate: `key` appears somewhere in `entries[0..limit]`.
+    pub open spec fn spec_key_appeared_before(
+        entries: Seq<((u16, u64), usize)>,
+        limit: int,
+        key: (u16, u64),
+    ) -> bool {
+        exists|j: int| 0 <= j < limit && (#[trigger] entries[j]).0 == key
+    }
+
+    /// Prove that `spec_dedup_contribution_indices_upto` yields strictly increasing,
+    /// in-bounds indices whose keys are pairwise distinct and first occurrences.
+    proof fn lemma_dedup_indices_strict_and_first(
+        entries: Seq<((u16, u64), usize)>,
+        count: int,
+    )
+        requires
+            0 <= count <= entries.len(),
+            count <= usize::MAX as int,
+        ensures
+            ({
+                let kept = spec_dedup_contribution_indices_upto(entries, count);
+                (forall|m: int|
+                    0 <= m < kept.len() ==> (
+                        (#[trigger] kept[m]) < count as usize
+                        && spec_is_first_contribution_key(entries, kept[m] as int)
+                    ))
+                && (forall|a: int, b: int|
+                    0 <= a < b < kept.len() ==> (
+                        (#[trigger] kept[a]) < (#[trigger] kept[b])
+                        && entries[kept[a] as int].0 != entries[kept[b] as int].0
+                    ))
+            }),
+        decreases count,
+    {
+        if count > 0 {
+            lemma_dedup_indices_strict_and_first(entries, count - 1);
+            let prev = spec_dedup_contribution_indices_upto(entries, count - 1);
+            let kept = spec_dedup_contribution_indices_upto(entries, count);
+            if spec_is_first_contribution_key(entries, count - 1) {
+                assert(kept =~= prev.push((count - 1) as usize));
+                assert forall|m: int| 0 <= m < kept.len() implies (
+                    (#[trigger] kept[m]) < count as usize
+                    && spec_is_first_contribution_key(entries, kept[m] as int)
+                ) by {
+                    if m < prev.len() {
+                        assert(kept[m] == prev[m]);
+                    } else {
+                        assert(kept[m] == (count - 1) as usize);
+                    }
+                };
+                assert forall|a: int, b: int| 0 <= a < b < kept.len() implies (
+                    (#[trigger] kept[a]) < (#[trigger] kept[b])
+                    && entries[kept[a] as int].0 != entries[kept[b] as int].0
+                ) by {
+                    if b < prev.len() {
+                        assert(kept[a] == prev[a] && kept[b] == prev[b]);
+                    } else {
+                        assert(kept[a] == prev[a]);
+                        assert(kept[b] == (count - 1) as usize);
+                        assert((prev[a] as int) < count - 1);
+                        assert(entries[prev[a] as int].0 != entries[count - 1].0);
+                    }
+                };
+            } else {
+                assert(kept == prev);
+            }
+        }
+    }
+
+    /// Prove that every entry in `entries[0..count]` has its key represented in
+    /// `spec_dedup_contribution_indices_upto(entries, count)`.
+    proof fn lemma_dedup_indices_covers_all(
+        entries: Seq<((u16, u64), usize)>,
+        count: int,
+    )
+        requires
+            0 <= count <= entries.len(),
+            count <= usize::MAX as int,
+        ensures
+            ({
+                let kept = spec_dedup_contribution_indices_upto(entries, count);
+                forall|i: int|
+                    0 <= i < count ==> exists|m: int|
+                        0 <= m < kept.len()
+                            && entries[(#[trigger] kept[m]) as int].0 == (#[trigger] entries[i]).0
+            }),
+        decreases count,
+    {
+        if count > 0 {
+            lemma_dedup_indices_covers_all(entries, count - 1);
+            let prev = spec_dedup_contribution_indices_upto(entries, count - 1);
+            let kept = spec_dedup_contribution_indices_upto(entries, count);
+            if spec_is_first_contribution_key(entries, count - 1) {
+                assert(kept =~= prev.push((count - 1) as usize));
+                assert forall|i: int| 0 <= i < count implies exists|m: int|
+                    0 <= m < kept.len()
+                        && entries[(#[trigger] kept[m]) as int].0 == (#[trigger] entries[i]).0 by {
+                    if i < count - 1 {
+                        let m = choose|m: int|
+                            0 <= m < prev.len()
+                                && entries[(#[trigger] prev[m]) as int].0 == entries[i].0;
+                        assert(kept[m] == prev[m]);
+                        assert(entries[kept[m] as int].0 == entries[i].0);
+                    } else {
+                        let last = prev.len() as int;
+                        assert(kept[last] == (count - 1) as usize);
+                        assert(entries[kept[last] as int].0 == entries[i].0);
+                    }
+                };
+            } else {
+                assert(kept == prev);
+                assert forall|i: int| 0 <= i < count implies exists|m: int|
+                    0 <= m < kept.len()
+                        && entries[(#[trigger] kept[m]) as int].0 == (#[trigger] entries[i]).0 by {
+                    if i < count - 1 {
+                        let m = choose|m: int|
+                            0 <= m < prev.len()
+                                && entries[(#[trigger] prev[m]) as int].0 == entries[i].0;
+                        assert(kept[m] == prev[m]);
+                        assert(entries[kept[m] as int].0 == entries[i].0);
+                    } else {
+                        let earlier = choose|j: int|
+                            0 <= j < count - 1 && (#[trigger] entries[j]).0 == entries[count - 1].0;
+                        let m = choose|m: int|
+                            0 <= m < prev.len()
+                                && entries[(#[trigger] prev[m]) as int].0 == entries[earlier].0;
+                        assert(kept[m] == prev[m]);
+                        assert(entries[kept[m] as int].0 == entries[count - 1].0);
+                    }
+                };
+            }
+        }
+    }
+
+    /// Prove that scanning `kept` checks exact membership of `key` in `entries[0..limit]`.
+    fn kept_contains_key(
+        entries: &[((u16, u64), usize)],
+        kept: &[usize],
+        limit: usize,
+        key: (u16, u64),
+    ) -> (found: bool)
+        requires
+            limit <= entries@.len(),
+            kept@ == spec_dedup_contribution_indices_upto(entries@, limit as int),
+        ensures
+            found <==> (exists|j: int| 0 <= j < limit && (#[trigger] entries@[j]).0 == key),
+    {
+        let _ = limit;
+        proof {
+            lemma_dedup_indices_strict_and_first(entries@, limit as int);
+            lemma_dedup_indices_covers_all(entries@, limit as int);
+        }
+        let mut k: usize = 0;
+        while k < kept.len()
+            invariant
+                k <= kept@.len(),
+                limit <= entries@.len(),
+                kept@ == spec_dedup_contribution_indices_upto(entries@, limit as int),
+                forall|m: int| 0 <= m < kept@.len() ==> (#[trigger] kept@[m]) < limit,
+                forall|m: int| 0 <= m < k ==> entries@[(#[trigger] kept@[m]) as int].0 != key,
+            decreases kept@.len() - k,
+        {
+            let entry_idx = kept[k];
+            let existing = entries[entry_idx].0;
+            if existing.0 == key.0 && existing.1 == key.1 {
+                proof {
+                    assert(entries@[entry_idx as int].0 == key);
+                }
+                return true;
+            }
+            k += 1;
+        }
+        proof {
+            if exists|j: int| 0 <= j < limit && (#[trigger] entries@[j]).0 == key {
+                let j = choose|j: int| 0 <= j < limit && (#[trigger] entries@[j]).0 == key;
+                let m = choose|m: int|
+                    0 <= m < kept@.len() && entries@[(#[trigger] kept@[m]) as int].0 == entries@[j].0;
+                assert(entries@[kept@[m] as int].0 == key);
+            }
+        }
+        false
+    }
+
+    /// Deduplicate flattened port-ordered lineage contributions by first-seen `(producer, seq)`
+    /// key and verify that the deduplicated total item count does not exceed
+    /// [`KERNEL_MAX_CONTEXT_ITEMS`] (`256`).
+    ///
+    /// Directly links the kernel's lineage-deduplication join (`BUG-025`) to its Verus
+    /// specification of first-seen port order, uniqueness, completeness, and bounded length.
+    #[must_use]
+    pub fn dedup_contributions_in_port_order(
+        entries: &[((u16, u64), usize)],
+    ) -> (out: Option<(Vec<usize>, usize)>)
+        ensures
+            out matches Some((kept, total)) ==> (
+                kept@ == spec_dedup_contribution_indices(entries@)
+                && total as int == spec_dedup_contribution_len(entries@)
+                && total <= KERNEL_MAX_CONTEXT_ITEMS
+                && (forall|m: int| 0 <= m < kept@.len() ==> (#[trigger] kept@[m]) < entries@.len())
+                && (forall|a: int, b: int|
+                    0 <= a < b < kept@.len() ==> (
+                        (#[trigger] kept@[a]) < (#[trigger] kept@[b])
+                        && entries@[kept@[a] as int].0 != entries@[kept@[b] as int].0
+                    ))
+                && (forall|i: int|
+                    0 <= i < entries@.len() ==> exists|m: int|
+                        0 <= m < kept@.len()
+                        && entries@[(#[trigger] kept@[m]) as int].0 == (#[trigger] entries@[i]).0)
+            ),
+            out is None ==> spec_dedup_contribution_len(entries@) > KERNEL_MAX_CONTEXT_ITEMS,
+    {
+        let mut kept: Vec<usize> = Vec::new();
+        let mut total: usize = 0;
+        let mut idx: usize = 0;
+        while idx < entries.len()
+            invariant
+                idx <= entries@.len(),
+                total <= KERNEL_MAX_CONTEXT_ITEMS,
+                kept@ == spec_dedup_contribution_indices_upto(entries@, idx as int),
+                total as int == spec_dedup_contribution_len_upto(entries@, idx as int),
+            decreases entries@.len() - idx,
+        {
+            let key = entries[idx].0;
+            let delta = entries[idx].1;
+            if !kept_contains_key(entries, &kept, idx, key) {
+                proof {
+                    assert(spec_is_first_contribution_key(entries@, idx as int));
+                }
+                if delta > KERNEL_MAX_CONTEXT_ITEMS - total {
+                    proof {
+                        assert(
+                            spec_dedup_contribution_len_upto(entries@, (idx + 1) as int)
+                                == total as int + delta as int
+                        );
+                        lemma_dedup_contribution_len_mono(
+                            entries@,
+                            (idx + 1) as int,
+                            entries@.len() as int,
+                        );
+                    }
+                    return None;
+                }
+                kept.push(idx);
+                total += delta;
+            } else {
+                proof {
+                    assert(!spec_is_first_contribution_key(entries@, idx as int));
+                }
+            }
+            idx += 1;
+        }
+        proof {
+            lemma_dedup_indices_strict_and_first(entries@, entries@.len() as int);
+            lemma_dedup_indices_covers_all(entries@, entries@.len() as int);
+        }
+        Some((kept, total))
+    }
+
+    /// Prove that joining two diamond branches sharing a common ancestor prefix
+    /// `shared` deduplicates every shared contribution and retains `shared` once
+    /// followed by left-only and right-only contributions in first-seen port order.
+    pub proof fn dag_lineage_join_deduplicates_shared_ancestor(
+        shared: Seq<((u16, u64), usize)>,
+        left_only: Seq<((u16, u64), usize)>,
+        right_only: Seq<((u16, u64), usize)>,
+    )
+        requires
+            forall|a: int, b: int|
+                0 <= a < b < (shared + left_only + right_only).len()
+                ==> (#[trigger] (shared + left_only + right_only)[a]).0
+                    != (#[trigger] (shared + left_only + right_only)[b]).0,
+        ensures
+            spec_dedup_contribution_len(shared + left_only + shared + right_only)
+                == spec_dedup_contribution_len(shared + left_only + right_only),
+    {
+        let flat = shared + left_only + shared + right_only;
+        let canonical = shared + left_only + right_only;
+        let s = shared.len() as int;
+        let l = left_only.len() as int;
+        let r = right_only.len() as int;
+        assert forall|i: int| 0 <= i < s + l implies (#[trigger] flat[i]) == canonical[i] by {};
+        lemma_dedup_prefix_eq(flat, canonical, s + l);
+        assert forall|i: int|
+            s + l <= i < s + l + s implies spec_key_appeared_before(
+                flat,
+                s + l,
+                (#[trigger] flat[i]).0,
+            ) by {
+            let j = i - (s + l);
+            assert(0 <= j < s);
+            assert(flat[j] == shared[j]);
+            assert(flat[i] == shared[j]);
+        };
+        lemma_dedup_skip_duplicates(flat, s + l, s + l + s);
+        assert forall|k: int|
+            0 <= k < r implies (#[trigger] flat[s + l + s + k]) == canonical[s + l + k] by {
+            assert(flat[s + l + s + k] == right_only[k]);
+            assert(canonical[s + l + k] == right_only[k]);
+        };
+        assert forall|k: int|
+            0 <= k < r implies #[trigger] spec_is_first_contribution_key(flat, s + l + s + k) by {
+            assert forall|j: int| 0 <= j < s + l + s + k implies (#[trigger] flat[j]).0 != flat[s + l + s + k].0 by {
+                assert(flat[s + l + s + k] == canonical[s + l + k]);
+                if j < s + l {
+                    assert(flat[j] == canonical[j]);
+                    assert(canonical[j].0 != canonical[s + l + k].0);
+                } else if j < s + l + s {
+                    let sj = j - (s + l);
+                    assert(flat[j] == canonical[sj]);
+                    assert(canonical[sj].0 != canonical[s + l + k].0);
+                } else {
+                    let rj = j - (s + l + s);
+                    assert(flat[j] == canonical[s + l + rj]);
+                    assert(canonical[s + l + rj].0 != canonical[s + l + k].0);
+                }
+            };
+        };
+        assert forall|k: int|
+            0 <= k < r implies #[trigger] spec_is_first_contribution_key(canonical, s + l + k) by {
+            assert forall|j: int| 0 <= j < s + l + k implies (#[trigger] canonical[j]).0 != canonical[s + l + k].0 by {};
+        };
+        lemma_dedup_shifted_suffix_eq(flat, canonical, s + l + s, s + l, r);
+    }
+
+    /// Helper lemma: identical prefixes yield identical deduplicated lengths.
+    proof fn lemma_dedup_prefix_eq(
+        lhs: Seq<((u16, u64), usize)>,
+        rhs: Seq<((u16, u64), usize)>,
+        count: int,
+    )
+        requires
+            0 <= count <= lhs.len(),
+            count <= rhs.len(),
+            forall|i: int| 0 <= i < count ==> (#[trigger] lhs[i]) == rhs[i],
+        ensures
+            spec_dedup_contribution_len_upto(lhs, count)
+                == spec_dedup_contribution_len_upto(rhs, count),
+        decreases count,
+    {
+        if count > 0 {
+            lemma_dedup_prefix_eq(lhs, rhs, count - 1);
+            assert(spec_is_first_contribution_key(lhs, count - 1)
+                <==> spec_is_first_contribution_key(rhs, count - 1)) by {
+                if spec_is_first_contribution_key(lhs, count - 1) {
+                    assert forall|j: int| 0 <= j < count - 1
+                        implies (#[trigger] rhs[j]).0 != rhs[count - 1].0 by {
+                        assert(lhs[j] == rhs[j]);
+                        assert(lhs[count - 1] == rhs[count - 1]);
+                    };
+                }
+                if spec_is_first_contribution_key(rhs, count - 1) {
+                    assert forall|j: int| 0 <= j < count - 1
+                        implies (#[trigger] lhs[j]).0 != lhs[count - 1].0 by {
+                        assert(lhs[j] == rhs[j]);
+                        assert(lhs[count - 1] == rhs[count - 1]);
+                    };
+                }
+            };
+        }
+    }
+
+    /// Helper lemma: entries whose keys already appeared before `start` add zero to the deduplicated sum.
+    proof fn lemma_dedup_skip_duplicates(
+        entries: Seq<((u16, u64), usize)>,
+        start: int,
+        end: int,
+    )
+        requires
+            0 <= start <= end <= entries.len(),
+            forall|i: int|
+                start <= i < end ==> spec_key_appeared_before(
+                    entries,
+                    start,
+                    (#[trigger] entries[i]).0,
+                ),
+        ensures
+            spec_dedup_contribution_len_upto(entries, end)
+                == spec_dedup_contribution_len_upto(entries, start),
+        decreases end - start,
+    {
+        if end > start {
+            lemma_dedup_skip_duplicates(entries, start, end - 1);
+            assert(spec_key_appeared_before(entries, start, entries[end - 1].0));
+            let j = choose|j: int| 0 <= j < start && (#[trigger] entries[j]).0 == entries[end - 1].0;
+            assert(0 <= j < end - 1 && entries[j].0 == entries[end - 1].0);
+            assert(!spec_is_first_contribution_key(entries, end - 1));
+        }
+    }
+
+    /// Helper lemma: appending identical fresh suffixes preserves deduplicated length equality.
+    proof fn lemma_dedup_shifted_suffix_eq(
+        lhs: Seq<((u16, u64), usize)>,
+        rhs: Seq<((u16, u64), usize)>,
+        lhs_base: int,
+        rhs_base: int,
+        len: int,
+    )
+        requires
+            0 <= lhs_base,
+            0 <= rhs_base,
+            0 <= len,
+            lhs_base + len <= lhs.len(),
+            rhs_base + len <= rhs.len(),
+            spec_dedup_contribution_len_upto(lhs, lhs_base)
+                == spec_dedup_contribution_len_upto(rhs, rhs_base),
+            forall|k: int| 0 <= k < len ==> (#[trigger] lhs[lhs_base + k]) == rhs[rhs_base + k],
+            forall|k: int|
+                0 <= k < len ==> #[trigger] spec_is_first_contribution_key(lhs, lhs_base + k),
+            forall|k: int|
+                0 <= k < len ==> #[trigger] spec_is_first_contribution_key(rhs, rhs_base + k),
+        ensures
+            spec_dedup_contribution_len_upto(lhs, lhs_base + len)
+                == spec_dedup_contribution_len_upto(rhs, rhs_base + len),
+        decreases len,
+    {
+        if len > 0 {
+            lemma_dedup_shifted_suffix_eq(lhs, rhs, lhs_base, rhs_base, len - 1);
+            assert(lhs[lhs_base + len - 1] == rhs[rhs_base + len - 1]);
+            assert(spec_is_first_contribution_key(lhs, lhs_base + len - 1));
+            assert(spec_is_first_contribution_key(rhs, rhs_base + len - 1));
+        }
+    }
+
+    // =========================================================================
+    // Greedy per-place port assignment: soundness and completeness (PROOF-CANDIDATE-016)
+    // =========================================================================
+
+    /// Specification predicate: `chosen` is a valid injective assignment of `ports`
+    /// to token indices in `0..token_tags.len()` respecting every port guard.
+    pub open spec fn spec_valid_place_assignment(
+        ports: Seq<Option<u16>>,
+        token_tags: Seq<u16>,
+        chosen: Seq<usize>,
+    ) -> bool {
+        chosen.len() == ports.len()
+            && (forall|p: int|
+                0 <= p < ports.len() ==> (
+                    (#[trigger] chosen[p]) < token_tags.len()
+                    && (match ports[p] {
+                        Some(req) => token_tags[chosen[p] as int] == req,
+                        None => true,
+                    })
+                ))
+            && (forall|p1: int, p2: int|
+                0 <= p1 < p2 < ports.len() ==> (#[trigger] chosen[p1]) != (#[trigger] chosen[p2]))
+    }
+
+    /// Count of `false` entries in `used[0..n]`.
+    pub open spec fn spec_unused_count_prefix(used: Seq<bool>, n: int) -> nat
+        decreases n,
+    {
+        if n <= 0 || used.len() == 0 {
+            0
+        } else {
+            spec_unused_count_prefix(used, n - 1) + if !used[n - 1] { 1nat } else { 0nat }
+        }
+    }
+
+    /// Total count of unused tokens in `used`.
+    pub open spec fn spec_unused_count(used: Seq<bool>) -> nat {
+        spec_unused_count_prefix(used, used.len() as int)
+    }
+
+    /// Count of unused tokens with tag `tag` in `0..n`.
+    pub open spec fn spec_unused_tag_count_prefix(
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+        tag: u16,
+        n: int,
+    ) -> nat
+        decreases n,
+    {
+        if n <= 0 || token_tags.len() == 0 || used.len() == 0 {
+            0
+        } else {
+            spec_unused_tag_count_prefix(token_tags, used, tag, n - 1)
+                + if !used[n - 1] && token_tags[n - 1] == tag { 1nat } else { 0nat }
+        }
+    }
+
+    /// Total count of unused tokens with tag `tag`.
+    pub open spec fn spec_unused_tag_count(
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+        tag: u16,
+    ) -> nat {
+        spec_unused_tag_count_prefix(token_tags, used, tag, token_tags.len() as int)
+    }
+
+    /// Count of guarded ports in `ports[from..]` requiring `tag`.
+    pub open spec fn spec_port_tag_demand(
+        ports: Seq<Option<u16>>,
+        from: int,
+        tag: u16,
+    ) -> nat
+        decreases ports.len() - from,
+    {
+        if from < 0 || from >= ports.len() {
+            0
+        } else {
+            spec_port_tag_demand(ports, from + 1, tag)
+                + match ports[from] {
+                    Some(req) if req == tag => 1nat,
+                    _ => 0nat,
+                }
+        }
+    }
+
+    /// Total count of guarded ports in `ports[from..]`.
+    pub open spec fn spec_total_guarded_demand(ports: Seq<Option<u16>>, from: int) -> nat
+        decreases ports.len() - from,
+    {
+        if from < 0 || from >= ports.len() {
+            0
+        } else {
+            spec_total_guarded_demand(ports, from + 1)
+                + if ports[from] is Some { 1nat } else { 0nat }
+        }
+    }
+
+    /// Hall/pigeonhole condition guaranteeing a valid completion of `ports[from..]`
+    /// into the unused tokens of `token_tags`.
+    pub open spec fn spec_hall_holds(
+        ports: Seq<Option<u16>>,
+        from: int,
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+    ) -> bool {
+        0 <= from <= ports.len()
+            && used.len() == token_tags.len()
+            && (ports.len() - from) <= spec_unused_count(used) as int
+            && (forall|tag: u16|
+                spec_port_tag_demand(ports, from, tag)
+                    <= #[trigger] spec_unused_tag_count(token_tags, used, tag))
+    }
+
+    /// Marking one unused token as used reduces total unused count by 1 and its tag supply by 1.
+    proof fn lemma_mark_used_counts_prefix(
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+        idx: int,
+        tag: u16,
+        n: int,
+    )
+        requires
+            used.len() == token_tags.len(),
+            0 <= idx < used.len(),
+            !used[idx],
+            0 <= n <= used.len(),
+        ensures
+            spec_unused_count_prefix(used.update(idx, true), n)
+                + (if idx < n { 1nat } else { 0nat })
+                == spec_unused_count_prefix(used, n),
+            spec_unused_tag_count_prefix(token_tags, used.update(idx, true), tag, n)
+                + (if idx < n && token_tags[idx] == tag { 1nat } else { 0nat })
+                == spec_unused_tag_count_prefix(token_tags, used, tag, n),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_mark_used_counts_prefix(token_tags, used, idx, tag, n - 1);
+        }
+    }
+
+    /// All-false `used` vector has `spec_unused_count == used.len()`.
+    proof fn lemma_all_false_unused_count(used: Seq<bool>, n: int)
+        requires
+            0 <= n <= used.len(),
+            forall|i: int| 0 <= i < n ==> !used[i],
+        ensures
+            spec_unused_count_prefix(used, n) == n as nat,
+        decreases n,
+    {
+        if n > 0 {
+            lemma_all_false_unused_count(used, n - 1);
+        }
+    }
+
+    /// Positive unused count implies an unused index exists.
+    proof fn lemma_unused_pos_implies_exists(used: Seq<bool>, n: int) -> (t: int)
+        requires
+            0 <= n <= used.len(),
+            spec_unused_count_prefix(used, n) > 0,
+        ensures
+            0 <= t < n,
+            !used[t],
+        decreases n,
+    {
+        if !used[n - 1] {
+            n - 1
+        } else {
+            lemma_unused_pos_implies_exists(used, n - 1)
+        }
+    }
+
+    /// Positive unused tag supply implies an unused token with that tag exists.
+    proof fn lemma_unused_tag_pos_implies_exists(
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+        tag: u16,
+        n: int,
+    ) -> (t: int)
+        requires
+            used.len() == token_tags.len(),
+            0 <= n <= token_tags.len(),
+            spec_unused_tag_count_prefix(token_tags, used, tag, n) > 0,
+        ensures
+            0 <= t < n,
+            !used[t],
+            token_tags[t] == tag,
+        decreases n,
+    {
+        if !used[n - 1] && token_tags[n - 1] == tag {
+            n - 1
+        } else {
+            lemma_unused_tag_pos_implies_exists(token_tags, used, tag, n - 1)
+        }
+    }
+
+    /// Guarded demand for a tag cannot exceed remaining port count.
+    proof fn lemma_total_guarded_demand_le_remaining(ports: Seq<Option<u16>>, from: int)
+        requires
+            0 <= from <= ports.len(),
+        ensures
+            spec_total_guarded_demand(ports, from) <= (ports.len() - from) as nat,
+        decreases ports.len() - from,
+    {
+        if from < ports.len() {
+            lemma_total_guarded_demand_le_remaining(ports, from + 1);
+        }
+    }
+
+    /// Positive tag demand implies some port in `from..` requires that tag.
+    proof fn lemma_port_tag_demand_pos_implies_exists(
+        ports: Seq<Option<u16>>,
+        from: int,
+        tag: u16,
+    ) -> (p: int)
+        requires
+            0 <= from <= ports.len(),
+            spec_port_tag_demand(ports, from, tag) > 0,
+        ensures
+            from <= p < ports.len(),
+            ports[p] == Some(tag),
+        decreases ports.len() - from,
+    {
+        if ports[from] == Some(tag) {
+            from
+        } else {
+            lemma_port_tag_demand_pos_implies_exists(ports, from + 1, tag)
+        }
+    }
+
+    /// Helper: clearing all unused tokens of tag `g` drops `spec_unused_count` by `spec_unused_tag_count(..., g)`
+    /// and preserves `spec_unused_tag_count` for every other tag `other != g`.
+    proof fn lemma_clear_tag_from_used(
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+        used_cleared: Seq<bool>,
+        g: u16,
+        n: int,
+    )
+        requires
+            used.len() == token_tags.len(),
+            used_cleared.len() == used.len(),
+            forall|i: int| 0 <= i < used.len() ==> (#[trigger] used_cleared[i]) == (used[i] || token_tags[i] == g),
+            0 <= n <= token_tags.len(),
+        ensures
+            spec_unused_count_prefix(used_cleared, n)
+                + spec_unused_tag_count_prefix(token_tags, used, g, n)
+                == spec_unused_count_prefix(used, n),
+            forall|other: u16|
+                other != g ==> (#[trigger] spec_unused_tag_count_prefix(token_tags, used_cleared, other, n))
+                    == spec_unused_tag_count_prefix(token_tags, used, other, n),
+        decreases n,
+    {
+        if n > 0 {
+            lemma_clear_tag_from_used(token_tags, used, used_cleared, g, n - 1);
+            assert(used_cleared[n - 1] == (used[n - 1] || token_tags[n - 1] == g));
+            assert forall|other: u16|
+                other != g implies (#[trigger] spec_unused_tag_count_prefix(token_tags, used_cleared, other, n))
+                    == spec_unused_tag_count_prefix(token_tags, used, other, n) by {
+                assert(spec_unused_tag_count_prefix(token_tags, used_cleared, other, n - 1)
+                    == spec_unused_tag_count_prefix(token_tags, used, other, n - 1));
+            };
+        }
+    }
+
+    /// Helper: clearing all `Some(g)` ports drops `spec_total_guarded_demand` by `spec_port_tag_demand(..., g)`
+    /// and preserves `spec_port_tag_demand` for every other tag `other != g`.
+    proof fn lemma_clear_tag_from_ports(
+        ports: Seq<Option<u16>>,
+        ports_cleared: Seq<Option<u16>>,
+        from: int,
+        g: u16,
+    )
+        requires
+            ports_cleared.len() == ports.len(),
+            forall|p: int| 0 <= p < ports.len()
+                ==> (#[trigger] ports_cleared[p]) == (if ports[p] == Some(g) { None } else { ports[p] }),
+            0 <= from <= ports.len(),
+        ensures
+            spec_total_guarded_demand(ports_cleared, from)
+                + spec_port_tag_demand(ports, from, g)
+                == spec_total_guarded_demand(ports, from),
+            forall|other: u16|
+                other != g ==> (#[trigger] spec_port_tag_demand(ports_cleared, from, other))
+                    == spec_port_tag_demand(ports, from, other),
+        decreases ports.len() - from,
+    {
+        if from < ports.len() {
+            lemma_clear_tag_from_ports(ports, ports_cleared, from + 1, g);
+            assert(ports_cleared[from] == (if ports[from] == Some(g) { None } else { ports[from] }));
+            assert forall|other: u16|
+                other != g implies (#[trigger] spec_port_tag_demand(ports_cleared, from, other))
+                    == spec_port_tag_demand(ports, from, other) by {
+                assert(spec_port_tag_demand(ports_cleared, from + 1, other)
+                    == spec_port_tag_demand(ports, from + 1, other));
+            };
+        }
+    }
+
+    /// Pigeonhole lemma: if every unused token's tag has `supply <= demand`, then
+    /// total unused tokens cannot exceed total guarded demand.
+    proof fn lemma_all_tags_saturated_implies_supply_le_guarded(
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+        ports: Seq<Option<u16>>,
+        from: int,
+    )
+        requires
+            used.len() == token_tags.len(),
+            0 <= from <= ports.len(),
+            forall|t: int|
+                0 <= t < token_tags.len() && !used[t]
+                ==> spec_unused_tag_count(token_tags, used, #[trigger] token_tags[t])
+                    <= spec_port_tag_demand(ports, from, token_tags[t]),
+        ensures
+            spec_unused_count(used) <= spec_total_guarded_demand(ports, from),
+        decreases spec_unused_count(used),
+    {
+        if spec_unused_count(used) > 0 {
+            let t0 = lemma_unused_pos_implies_exists(used, used.len() as int);
+            let g = token_tags[t0];
+            lemma_mark_used_counts_prefix(token_tags, used, t0, g, token_tags.len() as int);
+            assert(spec_unused_tag_count(token_tags, used, g) >= 1);
+            let used_cleared = Seq::new(used.len(), |i: int| used[i] || token_tags[i] == g);
+            let ports_cleared = Seq::new(
+                ports.len(),
+                |p: int| if ports[p] == Some(g) { None } else { ports[p] },
+            );
+            lemma_clear_tag_from_used(token_tags, used, used_cleared, g, token_tags.len() as int);
+            lemma_clear_tag_from_ports(ports, ports_cleared, from, g);
+            assert forall|t: int|
+                0 <= t < token_tags.len() && !used_cleared[t]
+                implies spec_unused_tag_count(token_tags, used_cleared, #[trigger] token_tags[t])
+                    <= spec_port_tag_demand(ports_cleared, from, token_tags[t]) by {
+                assert(!used[t]);
+                assert(token_tags[t] != g);
+                assert(spec_unused_tag_count(token_tags, used_cleared, token_tags[t])
+                    == spec_unused_tag_count(token_tags, used, token_tags[t]));
+                assert(spec_port_tag_demand(ports_cleared, from, token_tags[t])
+                    == spec_port_tag_demand(ports, from, token_tags[t]));
+            };
+            lemma_all_tags_saturated_implies_supply_le_guarded(
+                token_tags,
+                used_cleared,
+                ports_cleared,
+                from,
+            );
+        }
+    }
+
+    /// Forward Hall necessity: any valid injective assignment of `ports[from..]` into unused tokens
+    /// implies `spec_hall_holds(ports, from, token_tags, used)`.
+    proof fn lemma_valid_suffix_assignment_implies_hall(
+        ports: Seq<Option<u16>>,
+        from: int,
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+        chosen: Seq<usize>,
+    )
+        requires
+            0 <= from <= ports.len(),
+            used.len() == token_tags.len(),
+            spec_valid_place_assignment(ports, token_tags, chosen),
+            forall|p: int| from <= p < ports.len() ==> !used[(#[trigger] chosen[p]) as int],
+        ensures
+            spec_hall_holds(ports, from, token_tags, used),
+        decreases ports.len() - from,
+    {
+        if from < ports.len() {
+            let t = chosen[from] as int;
+            assert(!used[t]);
+            let next_used = used.update(t, true);
+            assert forall|p: int| from + 1 <= p < ports.len()
+                implies !next_used[(#[trigger] chosen[p]) as int] by {
+                assert(chosen[from] != chosen[p]);
+            };
+            lemma_valid_suffix_assignment_implies_hall(
+                ports,
+                from + 1,
+                token_tags,
+                next_used,
+                chosen,
+            );
+            assert forall|tag: u16|
+                spec_port_tag_demand(ports, from, tag)
+                    <= #[trigger] spec_unused_tag_count(token_tags, used, tag) by {
+                assert(spec_port_tag_demand(ports, from + 1, tag)
+                    <= spec_unused_tag_count(token_tags, next_used, tag));
+                lemma_mark_used_counts_prefix(
+                    token_tags,
+                    used,
+                    t,
+                    tag,
+                    token_tags.len() as int,
+                );
+                if ports[from] == Some(tag) {
+                    assert(token_tags[t] == tag);
+                }
+            };
+            lemma_mark_used_counts_prefix(token_tags, used, t, 0u16, token_tags.len() as int);
+        }
+    }
+
+    /// Ghost `used` mask derived directly from the append-only `chosen` indices.
+    pub open spec fn spec_used_from_chosen(len: nat, chosen: Seq<usize>) -> Seq<bool> {
+        Seq::new(len, |t: int| exists|k: int| 0 <= k < chosen.len() && (#[trigger] chosen[k]) as int == t)
+    }
+
+    /// Check whether `needle` already appears in `slice`.
+    fn slice_contains_usize(slice: &[usize], needle: usize) -> (found: bool)
+        ensures
+            found <==> (exists|k: int| 0 <= k < slice@.len() && (#[trigger] slice@[k]) == needle),
+    {
+        let mut idx: usize = 0;
+        while idx < slice.len()
+            invariant
+                idx <= slice@.len(),
+                forall|k: int| 0 <= k < idx ==> (#[trigger] slice@[k]) != needle,
+            decreases slice@.len() - idx,
+        {
+            if slice[idx] == needle {
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    /// Executable count of unused tokens (not in `chosen`) with tag `tag`.
+    fn count_unused_tag(token_tags: &[u16], chosen: &[usize], tag: u16) -> (out: usize)
+        ensures
+            out as nat == spec_unused_tag_count(
+                token_tags@,
+                spec_used_from_chosen(token_tags@.len(), chosen@),
+                tag,
+            ),
+    {
+        let mut count: usize = 0;
+        let mut idx: usize = 0;
+        while idx < token_tags.len()
+            invariant
+                idx <= token_tags@.len(),
+                count <= idx,
+                count as nat == spec_unused_tag_count_prefix(
+                    token_tags@,
+                    spec_used_from_chosen(token_tags@.len(), chosen@),
+                    tag,
+                    idx as int,
+                ),
+            decreases token_tags@.len() - idx,
+        {
+            if !slice_contains_usize(chosen, idx) && token_tags[idx] == tag {
+                count += 1;
+            }
+            idx += 1;
+        }
+        count
+    }
+
+    /// Executable count of guarded ports in `ports[from..]` requiring `tag`.
+    fn count_port_tag_demand(ports: &[Option<u16>], from: usize, tag: u16) -> (out: usize)
+        requires
+            from <= ports@.len(),
+        ensures
+            out as nat == spec_port_tag_demand(ports@, from as int, tag),
+    {
+        let mut count: usize = 0;
+        let mut idx: usize = ports.len();
+        while idx > from
+            invariant
+                from <= idx <= ports@.len(),
+                count <= ports@.len() - idx,
+                count as nat == spec_port_tag_demand(ports@, idx as int, tag),
+            decreases idx - from,
+        {
+            idx -= 1;
+            #[expect(
+                clippy::collapsible_if,
+                reason = "Verus does not support Rust 2024 if-let chains inside verus! blocks"
+            )]
+            if let Some(req) = ports[idx] {
+                if req == tag {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Helper predicate: port `k`'s guard tag (if any) has sufficient unused token supply.
+    pub open spec fn spec_port_demand_covered(
+        ports: Seq<Option<u16>>,
+        token_tags: Seq<u16>,
+        used: Seq<bool>,
+        k: int,
+    ) -> bool {
+        match ports[k] {
+            Some(req) => spec_port_tag_demand(ports, 0, req)
+                <= spec_unused_tag_count(token_tags, used, req),
+            None => true,
+        }
+    }
+
+    /// Verus-verified greedy port-to-token assignment for one place (`PROOF-CANDIDATE-016`).
+    ///
+    /// Proves BOTH:
+    /// 1. **Soundness**: every `Some(chosen)` satisfies `spec_valid_place_assignment(ports@, token_tags@, chosen@)`.
+    /// 2. **Completeness**: whenever ANY valid injective guard-respecting assignment exists,
+    ///    this greedy selector returns `Some` (selecting the lexicographically smallest valid
+    ///    assignment in declared port order).
+    #[must_use]
+    pub fn assign_place_ports_greedy(
+        ports: &[Option<u16>],
+        token_tags: &[u16],
+    ) -> (out: Option<Vec<usize>>)
+        ensures
+            out matches Some(chosen) ==> spec_valid_place_assignment(ports@, token_tags@, chosen@),
+            (exists|a: Seq<usize>| spec_valid_place_assignment(ports@, token_tags@, a))
+                <==> out is Some,
+    {
+        let mut chosen: Vec<usize> = Vec::with_capacity(ports.len());
+        proof {
+            lemma_all_false_unused_count(
+                spec_used_from_chosen(token_tags@.len(), chosen@),
+                token_tags@.len() as int,
+            );
+        }
+        if ports.len() > token_tags.len() {
+            proof {
+                let empty_used = spec_used_from_chosen(token_tags@.len(), chosen@);
+                if exists|a: Seq<usize>| spec_valid_place_assignment(ports@, token_tags@, a) {
+                    let a = choose|a: Seq<usize>| spec_valid_place_assignment(ports@, token_tags@, a);
+                    lemma_valid_suffix_assignment_implies_hall(
+                        ports@,
+                        0,
+                        token_tags@,
+                        empty_used,
+                        a,
+                    );
+                }
+            }
+            return None;
+        }
+
+        // Verify the Hall guard-demand condition upfront so the greedy selection loop
+        // is proven total with zero failure branches.
+        let mut check_p: usize = 0;
+        while check_p < ports.len()
+            invariant
+                check_p <= ports@.len(),
+                chosen@.len() == 0,
+                ports@.len() <= token_tags@.len(),
+                spec_unused_count(spec_used_from_chosen(token_tags@.len(), chosen@))
+                    == token_tags@.len() as nat,
+                forall|k: int|
+                    0 <= k < check_p ==> #[trigger] spec_port_demand_covered(
+                        ports@,
+                        token_tags@,
+                        spec_used_from_chosen(token_tags@.len(), chosen@),
+                        k,
+                    ),
+            decreases ports@.len() - check_p,
+        {
+            if let Some(req) = ports[check_p] {
+                let demand = count_port_tag_demand(ports, 0, req);
+                let supply = count_unused_tag(token_tags, &chosen, req);
+                if demand > supply {
+                    proof {
+                        let empty_used = spec_used_from_chosen(token_tags@.len(), chosen@);
+                        if exists|a: Seq<usize>| spec_valid_place_assignment(ports@, token_tags@, a) {
+                            let a = choose|a: Seq<usize>|
+                                spec_valid_place_assignment(ports@, token_tags@, a);
+                            lemma_valid_suffix_assignment_implies_hall(
+                                ports@,
+                                0,
+                                token_tags@,
+                                empty_used,
+                                a,
+                            );
+                        }
+                    }
+                    return None;
+                }
+            }
+            check_p += 1;
+        }
+
+        proof {
+            let empty_used = spec_used_from_chosen(token_tags@.len(), chosen@);
+            assert forall|tag: u16|
+                spec_port_tag_demand(ports@, 0, tag)
+                    <= #[trigger] spec_unused_tag_count(token_tags@, empty_used, tag) by {
+                if spec_port_tag_demand(ports@, 0, tag) > 0 {
+                    let p = lemma_port_tag_demand_pos_implies_exists(ports@, 0, tag);
+                    assert(spec_port_demand_covered(ports@, token_tags@, empty_used, p));
+                    assert(ports@[p] == Some(tag));
+                }
+            };
+        }
+
+        let mut p: usize = 0;
+        while p < ports.len()
+            invariant
+                p <= ports@.len(),
+                chosen@.len() == p,
+                spec_hall_holds(
+                    ports@,
+                    p as int,
+                    token_tags@,
+                    spec_used_from_chosen(token_tags@.len(), chosen@),
+                ),
+                forall|k: int|
+                    0 <= k < p ==> (
+                        (#[trigger] chosen@[k]) < token_tags@.len()
+                        && (match ports@[k] {
+                            Some(req) => token_tags@[chosen@[k] as int] == req,
+                            None => true,
+                        })
+                    ),
+                forall|p1: int, p2: int|
+                    0 <= p1 < p2 < p ==> (#[trigger] chosen@[p1]) != (#[trigger] chosen@[p2]),
+            decreases ports@.len() - p,
+        {
+            let guard = ports[p];
+            let next_p = p + 1;
+            proof {
+                let used = spec_used_from_chosen(token_tags@.len(), chosen@);
+                if let Some(req) = guard {
+                    assert(spec_port_tag_demand(ports@, p as int, req) >= 1);
+                    assert(spec_port_tag_demand(ports@, p as int, req)
+                        <= spec_unused_tag_count(token_tags@, used, req));
+                    let witness_t = lemma_unused_tag_pos_implies_exists(
+                        token_tags@,
+                        used,
+                        req,
+                        token_tags@.len() as int,
+                    );
+                    assert(!used[witness_t] && token_tags@[witness_t] == req);
+                } else {
+                    lemma_total_guarded_demand_le_remaining(ports@, next_p as int);
+                    assert(spec_total_guarded_demand(ports@, next_p as int)
+                        < spec_unused_count(used));
+                    if forall|t: int|
+                        0 <= t < token_tags@.len() && !used[t]
+                        ==> spec_unused_tag_count(token_tags@, used, #[trigger] token_tags@[t])
+                            <= spec_port_tag_demand(ports@, next_p as int, token_tags@[t])
+                    {
+                        lemma_all_tags_saturated_implies_supply_le_guarded(
+                            token_tags@,
+                            used,
+                            ports@,
+                            next_p as int,
+                        );
+                    }
+                }
+            }
+
+            let mut scan: usize = 0;
+            let mut found_idx: usize = 0;
+            let mut found = false;
+            while scan < token_tags.len() && !found
+                invariant
+                    scan <= token_tags@.len(),
+                    p < ports@.len(),
+                    next_p == p + 1,
+                    guard == ports@[p as int],
+                    spec_hall_holds(
+                        ports@,
+                        p as int,
+                        token_tags@,
+                        spec_used_from_chosen(token_tags@.len(), chosen@),
+                    ),
+                    found ==> (
+                        found_idx < token_tags@.len()
+                        && !spec_used_from_chosen(token_tags@.len(), chosen@)[found_idx as int]
+                        && (match guard {
+                            Some(req) => token_tags@[found_idx as int] == req,
+                            None => spec_unused_tag_count(
+                                token_tags@,
+                                spec_used_from_chosen(token_tags@.len(), chosen@),
+                                token_tags@[found_idx as int],
+                            ) > spec_port_tag_demand(
+                                ports@,
+                                next_p as int,
+                                token_tags@[found_idx as int],
+                            ),
+                        })
+                    ),
+                    !found ==> exists|t: int|
+                        scan <= t < token_tags@.len()
+                        && !(#[trigger] spec_used_from_chosen(token_tags@.len(), chosen@)[t])
+                        && (match guard {
+                            Some(req) => token_tags@[t] == req,
+                            None => spec_unused_tag_count(
+                                token_tags@,
+                                spec_used_from_chosen(token_tags@.len(), chosen@),
+                                token_tags@[t],
+                            ) > spec_port_tag_demand(
+                                ports@,
+                                next_p as int,
+                                token_tags@[t],
+                            ),
+                        }),
+                decreases token_tags@.len() - scan,
+            {
+                if !slice_contains_usize(&chosen, scan) {
+                    let tag = token_tags[scan];
+                    let eligible = if let Some(req) = guard {
+                        tag == req
+                    } else {
+                        let available = count_unused_tag(token_tags, &chosen, tag);
+                        let needed = count_port_tag_demand(ports, next_p, tag);
+                        available > needed
+                    };
+                    if eligible {
+                        found_idx = scan;
+                        found = true;
+                    }
+                }
+                scan += 1;
+            }
+
+            proof {
+                let used = spec_used_from_chosen(token_tags@.len(), chosen@);
+                assert(found);
+                assert(found_idx < token_tags@.len());
+                assert(!used[found_idx as int]);
+                let next_chosen = chosen@.push(found_idx);
+                let next_used = spec_used_from_chosen(token_tags@.len(), next_chosen);
+                assert(next_used =~= used.update(found_idx as int, true)) by {
+                    assert forall|t: int| 0 <= t < token_tags@.len()
+                        implies (#[trigger] next_used[t])
+                            == used.update(found_idx as int, true)[t] by {
+                        if t == found_idx as int {
+                            assert(next_chosen[chosen@.len() as int] == found_idx);
+                        } else {
+                            if next_used[t] {
+                                let k = choose|k: int|
+                                    0 <= k < next_chosen.len()
+                                    && (#[trigger] next_chosen[k]) as int == t;
+                                assert(k < chosen@.len());
+                                assert(chosen@[k] == next_chosen[k]);
+                            }
+                            if used[t] {
+                                let k = choose|k: int|
+                                    0 <= k < chosen@.len()
+                                    && (#[trigger] chosen@[k]) as int == t;
+                                assert(next_chosen[k] == chosen@[k]);
+                            }
+                        }
+                    };
+                };
+                lemma_mark_used_counts_prefix(
+                    token_tags@,
+                    used,
+                    found_idx as int,
+                    token_tags@[found_idx as int],
+                    token_tags@.len() as int,
+                );
+                assert forall|tag: u16|
+                    spec_port_tag_demand(ports@, next_p as int, tag)
+                        <= #[trigger] spec_unused_tag_count(token_tags@, next_used, tag) by {
+                    assert(spec_port_tag_demand(ports@, p as int, tag)
+                        <= spec_unused_tag_count(token_tags@, used, tag));
+                    lemma_mark_used_counts_prefix(
+                        token_tags@,
+                        used,
+                        found_idx as int,
+                        tag,
+                        token_tags@.len() as int,
+                    );
+                    if tag == token_tags@[found_idx as int] {
+                        match guard {
+                            Some(req) => {
+                                assert(req == tag);
+                                assert(spec_port_tag_demand(ports@, p as int, tag)
+                                    == spec_port_tag_demand(ports@, next_p as int, tag) + 1);
+                            }
+                            None => {
+                                assert(spec_unused_tag_count(token_tags@, used, tag)
+                                    > spec_port_tag_demand(ports@, next_p as int, tag));
+                            }
+                        }
+                    }
+                };
+            }
+
+            chosen.push(found_idx);
+            p = next_p;
+        }
+
+        proof {
+            assert(spec_valid_place_assignment(ports@, token_tags@, chosen@));
+        }
+        Some(chosen)
+    }
+
+    // =========================================================================
+    // Append-only continuation revision witness (PROOF-CANDIDATE-015)
+    // =========================================================================
+
+    /// Opaque revision-existence witness minted strictly by [`ContinuationArena::push`].
+    ///
+    /// Because [`ContinuationArena`] is append-only, every minted `ContinuationSlot`
+    /// remains permanently in-bounds for total lookup without silent `Option` fallbacks.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct ContinuationSlot {
+        index: usize,
+        revision: RevisionId,
+    }
+
+    impl ContinuationSlot {
+        /// Spec view of the arena index carried by this witness.
+        pub(crate) closed spec fn spec_index(self) -> usize {
+            self.index
+        }
+
+        /// Spec view of the [`RevisionId`] carried by this witness.
+        pub(crate) closed spec fn spec_revision(self) -> RevisionId {
+            self.revision
+        }
+    }
+
+    /// Append-only arena mapping strictly increasing [`RevisionId`]s to continuation states,
+    /// keyed by total [`ContinuationSlot`] witnesses (`PROOF-CANDIDATE-015`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct ContinuationArena<T> {
+        entries: Vec<(RevisionId, T)>,
+    }
+
+    impl<T> ContinuationArena<T> {
+        /// Spec view of the stored `(RevisionId, T)` sequence.
+        pub(crate) closed spec fn spec_entries(&self) -> Seq<(RevisionId, T)> {
+            self.entries@
+        }
+
+        /// Spec predicate: `slot` is a valid witness for this arena.
+        pub(crate) open spec fn spec_contains(&self, slot: ContinuationSlot) -> bool {
+            (slot.spec_index() as int) < self.spec_entries().len()
+                && self.spec_entries()[slot.spec_index() as int].0 == slot.spec_revision()
+        }
+
+        /// Create an empty append-only continuation arena.
+        #[inline]
+        #[must_use]
+        pub(crate) const fn new() -> (out: Self)
+            ensures
+                out.spec_entries().len() == 0,
+        {
+            Self { entries: Vec::new() }
+        }
+
+        /// Append a new continuation entry under `revision`, returning a permanent
+        /// [`ContinuationSlot`] witness while preserving every previously minted witness.
+        pub(crate) fn push(&mut self, revision: RevisionId, value: T) -> (slot: ContinuationSlot)
+            ensures
+                final(self).spec_entries().len() == old(self).spec_entries().len() + 1,
+                final(self).spec_contains(slot),
+                slot.spec_revision() == revision,
+                slot.spec_index() == old(self).spec_entries().len(),
+                forall|prev: ContinuationSlot|
+                    old(self).spec_contains(prev) ==> (
+                        #[trigger] final(self).spec_contains(prev)
+                        && final(self).spec_entries()[prev.spec_index() as int]
+                            == old(self).spec_entries()[prev.spec_index() as int]
+                    ),
+        {
+            let index = self.entries.len();
+            self.entries.push((revision, value));
+            ContinuationSlot { index, revision }
+        }
+
+        /// Total lookup of the continuation value witnessed by `slot`.
+        #[inline]
+        #[must_use]
+        pub(crate) fn get(&self, slot: ContinuationSlot) -> (out: &T)
+            requires
+                self.spec_contains(slot),
+            ensures
+                *out == self.spec_entries()[slot.spec_index() as int].1,
+        {
+            &self.entries[slot.index].1
+        }
+    }
+
+    // =========================================================================
+    // Derived replay-bound proofs (PROOF-CANDIDATE-003 & PROOF-CANDIDATE-006)
+    // =========================================================================
+
+    /// Sum of `{0, 1}` step deltas across `events` steps.
+    pub open spec fn spec_step_sum(deltas: Seq<nat>) -> nat
+        decreases deltas.len(),
+    {
+        if deltas.len() == 0 {
+            0
+        } else {
+            spec_step_sum(deltas.drop_last()) + deltas.last()
+        }
+    }
+
+    /// Inductive bound: if each event contributes at most `1` entity, the total
+    /// count never exceeds `deltas.len()`.
+    proof fn lemma_unit_step_sum_bounded(deltas: Seq<nat>)
+        requires
+            forall|i: int| 0 <= i < deltas.len() ==> (#[trigger] deltas[i]) <= 1nat,
+        ensures
+            spec_step_sum(deltas) <= deltas.len(),
+        decreases deltas.len(),
+    {
+        if deltas.len() > 0 {
+            lemma_unit_step_sum_bounded(deltas.drop_last());
+        }
+    }
+
+    /// Prove that materialized `Job` count never exceeds accepted event count
+    /// (`<= KERNEL_MAX_EVENTS = 65_536`, `PROOF-CANDIDATE-006`).
+    pub proof fn lemma_jobs_bounded_by_events(job_deltas: Seq<nat>)
+        requires
+            job_deltas.len() <= KERNEL_MAX_EVENTS,
+            forall|i: int| 0 <= i < job_deltas.len() ==> (#[trigger] job_deltas[i]) <= 1nat,
+        ensures
+            spec_step_sum(job_deltas) <= job_deltas.len(),
+            spec_step_sum(job_deltas) <= KERNEL_MAX_EVENTS,
+    {
+        lemma_unit_step_sum_bounded(job_deltas);
+    }
+
+    /// Prove that materialized `ScopeInstance` count never exceeds accepted event count
+    /// (`<= KERNEL_MAX_EVENTS = 65_536`).
+    pub proof fn lemma_scopes_bounded_by_events(scope_deltas: Seq<nat>)
+        requires
+            scope_deltas.len() <= KERNEL_MAX_EVENTS,
+            forall|i: int| 0 <= i < scope_deltas.len() ==> (#[trigger] scope_deltas[i]) <= 1nat,
+        ensures
+            spec_step_sum(scope_deltas) <= scope_deltas.len(),
+            spec_step_sum(scope_deltas) <= KERNEL_MAX_EVENTS,
+    {
+        lemma_unit_step_sum_bounded(scope_deltas);
+    }
+
+    /// Prove that durable context-log entries (at most 1 pre-seed + at most 1 per accepted event)
+    /// never exceed `accepted_events + 1 <= KERNEL_MAX_EVENTS + 1` (`65_537`, `PROOF-CANDIDATE-003`).
+    pub proof fn lemma_context_entries_bounded_by_events_plus_one(
+        pre_seed: nat,
+        context_deltas: Seq<nat>,
+    )
+        requires
+            pre_seed <= 1nat,
+            context_deltas.len() <= KERNEL_MAX_EVENTS,
+            forall|i: int| 0 <= i < context_deltas.len() ==> (#[trigger] context_deltas[i]) <= 1nat,
+        ensures
+            pre_seed + spec_step_sum(context_deltas) <= context_deltas.len() + 1,
+            pre_seed + spec_step_sum(context_deltas) <= KERNEL_MAX_EVENTS + 1,
+    {
+        lemma_unit_step_sum_bounded(context_deltas);
+    }
+
+    /// Prove that any subset of jobs (such as `InDoubt` jobs) is bounded by total jobs
+    /// and therefore by `KERNEL_MAX_EVENTS` (`65_536`).
+    pub proof fn lemma_in_doubt_jobs_bounded_by_events(
+        in_doubt_count: nat,
+        job_deltas: Seq<nat>,
+    )
+        requires
+            in_doubt_count <= spec_step_sum(job_deltas),
+            job_deltas.len() <= KERNEL_MAX_EVENTS,
+            forall|i: int| 0 <= i < job_deltas.len() ==> (#[trigger] job_deltas[i]) <= 1nat,
+        ensures
+            in_doubt_count <= KERNEL_MAX_EVENTS,
+    {
+        lemma_jobs_bounded_by_events(job_deltas);
+    }
+}
+
+impl<T> ContinuationArena<T> {
+    /// Total mutable lookup of the continuation value witnessed by `slot`.
+    #[inline]
+    pub(crate) fn get_mut(&mut self, slot: ContinuationSlot) -> &mut T {
+        &mut self.entries[slot.index].1
+    }
+
+    /// Iterate over all `(ContinuationSlot, &T)` pairs in ascending `RevisionId` insertion order.
+    pub(crate) fn iter_slots(&self) -> impl Iterator<Item = (ContinuationSlot, &T)> {
+        self.entries.iter().enumerate().map(|(index, (revision, value))| {
+            (ContinuationSlot { index, revision: *revision }, value)
+        })
+    }
+
+    /// Iterate over all `(RevisionId, &T)` pairs in ascending `RevisionId` insertion order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (RevisionId, &T)> {
+        self.entries.iter().map(|(revision, value)| (*revision, value))
+    }
+
+    /// Iterate over all stored continuation values in ascending `RevisionId` insertion order.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
+        self.entries.iter().map(|(_, value)| value)
+    }
+
+    /// External query lookup by untrusted [`RevisionId`].
+    #[must_use]
+    pub(crate) fn get_by_revision(&self, revision: RevisionId) -> Option<&T> {
+        self.entries.iter().find_map(|(rev, value)| (*rev == revision).then_some(value))
     }
 }
 
