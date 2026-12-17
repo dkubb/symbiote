@@ -29,7 +29,7 @@ use crate::event_store::{
 };
 
 pub use self::artifact::{ARTIFACTS_DIR_NAME, FileArtifactStore};
-pub use self::snapshot::{load_context_store, save_context_store};
+pub use self::snapshot::{load_context_store, save_context_store, save_context_store_with_temp_id};
 
 use self::locking::{
     AppendRollbackError, LockedFile, MaterializedLogPair, PairMaterializeOps, PairMaterializeSpec,

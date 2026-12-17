@@ -57,7 +57,7 @@ pub use crate::file_store::{
     EVENT_LOG_FILE_NAME, FileArtifactStore, FileContextLog, FileEventLogStore,
     MAX_CONTEXT_LOG_ENTRIES, MAX_CONTEXT_LOG_LINE_BYTES, MAX_CONTEXT_LOG_LINES,
     MAX_CONTEXTS_FILE_BYTES, MAX_EVENT_LOG_LINE_BYTES, MAX_JSON_NESTING_DEPTH, SessionPersistence,
-    load_context_store, save_context_store,
+    load_context_store, save_context_store, save_context_store_with_temp_id,
 };
 #[cfg(feature = "serde")]
 pub use crate::format_version::{FormatVersionProbeError, probe_json_format_version};

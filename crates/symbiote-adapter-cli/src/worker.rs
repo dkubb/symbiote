@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_provider_contract::{PromptText, parse_provider_response};
 use symbiote_runtime::{
-    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, ProducerProvenance,
-    ProviderName, RecordedProducer, SessionBinding, SystemClock, WorkerError, WorkerJobOwnership,
-    WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot,
+    ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, MonotonicInstant, OsTempIdPort,
+    ProducerProvenance, ProviderName, RecordedProducer, SessionBinding, SystemClock, TempIdPort,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState,
+    WorkerSessionError, WorkerSessionSlot,
 };
 
 use crate::provider::{
@@ -552,9 +552,6 @@ impl FailureDiagnosticCache {
     }
 }
 
-static NEXT_CODEX_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
-static PROCESS_CODEX_SCHEMA_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-
 const CODEX_SCHEMA_DIR_PREFIX: &str = "symbiote-codex-schema-";
 const CODEX_SCHEMA_FILE_NAME: &str = "provider-response.schema.json";
 const MAX_STALE_SCHEMA_SWEEP_ENTRIES: usize = 256;
@@ -576,17 +573,6 @@ impl SchemaSweepCursor {
 }
 
 static STALE_SCHEMA_SWEEP_CURSOR: SchemaSweepCursor = SchemaSweepCursor::new();
-
-fn fresh_codex_schema_nonce(pid: u32, salt: u64) -> u64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher as _;
-
-    RandomState::new().hash_one((pid, salt))
-}
-
-fn process_codex_schema_nonce() -> u64 {
-    *PROCESS_CODEX_SCHEMA_NONCE.get_or_init(|| fresh_codex_schema_nonce(std::process::id(), 0))
-}
 
 fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
@@ -773,47 +759,39 @@ struct CodexSchemaTempFile {
 }
 
 impl CodexSchemaTempFile {
-    fn create() -> io::Result<Self> {
+    fn create_with_temp_id<T: TempIdPort>(temp_id: &T) -> io::Result<Self> {
         let schema_json = CliProviderKind::Codex.schema_profile().json_schema().to_string();
-        Self::create_in(&std::env::temp_dir(), &schema_json)
+        let base = temp_id.temp_dir();
+        Self::create_in_with_temp_id(&base, &schema_json, temp_id)
     }
 
-    fn create_in(base: &Path, schema_json: &str) -> io::Result<Self> {
-        let pid = std::process::id();
-        sweep_stale_schema_dirs(base, pid);
-        Self::create_in_with_nonce(base, schema_json, pid, process_codex_schema_nonce())
-    }
-
-    fn create_in_with_nonce(
+    fn create_in_with_temp_id<T: TempIdPort>(
         base: &Path,
         schema_json: &str,
-        pid: u32,
-        initial_nonce: u64,
+        temp_id: &T,
     ) -> io::Result<Self> {
+        let pid = temp_id.owner_id().get();
+        sweep_stale_schema_dirs(base, pid);
         Self::create_in_with_hooks(
             base,
             schema_json,
-            pid,
-            initial_nonce,
+            temp_id,
             MAX_SCHEMA_DIR_ALLOC_ATTEMPTS,
             &mut |path| fs::canonicalize(path),
         )
     }
 
-    fn create_in_with_hooks(
+    fn create_in_with_hooks<T: TempIdPort>(
         base: &Path,
         schema_json: &str,
-        pid: u32,
-        initial_nonce: u64,
+        temp_id: &T,
         max_attempts: usize,
         canonicalize_dir: &mut dyn FnMut(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {
-        let mut nonce = initial_nonce;
+        let pid = temp_id.owner_id().get();
         for attempt in 0..max_attempts {
-            let seq = NEXT_CODEX_SCHEMA_ID.fetch_add(1, AtomicOrdering::Relaxed);
-            if attempt > 0 {
-                nonce = fresh_codex_schema_nonce(pid, seq);
-            }
+            let seq = temp_id.next_seq();
+            let nonce = temp_id.next_nonce(u64::try_from(attempt).unwrap_or(u64::MAX));
             let dir = base.join(format!("{CODEX_SCHEMA_DIR_PREFIX}{pid}-{nonce:016x}-{seq}"));
             match fs::create_dir(&dir) {
                 Ok(()) => {
@@ -924,19 +902,16 @@ enum PreparedCliJob {
     Command { spec: CommandSpec, schema_file: Option<CodexSchemaTempFile> },
 }
 
-fn prepare_cli_job_with_route(
+fn prepare_cli_job_with_route<T: TempIdPort>(
     config: &CliProviderConfig,
     catalog_ids: &[PatternId],
     route: &ResolvedCliRoute,
     job: &DispatchedJob<String>,
+    temp_id: &T,
 ) -> Result<PreparedCliJob, CliFailureDiagnostic> {
-    prepare_cli_job_with_route_and_schema(
-        config,
-        catalog_ids,
-        route,
-        job,
-        &mut CodexSchemaTempFile::create,
-    )
+    prepare_cli_job_with_route_and_schema(config, catalog_ids, route, job, &mut || {
+        CodexSchemaTempFile::create_with_temp_id(temp_id)
+    })
 }
 
 fn prepare_cli_job_with_route_and_schema(
@@ -986,14 +961,15 @@ fn prepare_cli_job_with_route_and_schema(
     Ok(PreparedCliJob::Command { spec, schema_file })
 }
 
-fn prepare_cli_job(
+fn prepare_cli_job<T: TempIdPort>(
     config: &CliProviderConfig,
     catalog_ids: &[PatternId],
     task_router: &CapabilityTaskRouter,
     job: &DispatchedJob<String>,
+    temp_id: &T,
 ) -> Result<PreparedCliJob, CliFailureDiagnostic> {
     let route = resolve_cli_route(task_router, job);
-    prepare_cli_job_with_route(config, catalog_ids, &route, job)
+    prepare_cli_job_with_route(config, catalog_ids, &route, job, temp_id)
 }
 
 fn build_cli_producer_provenance(
@@ -1164,10 +1140,11 @@ struct PendingCliJob {
 /// emit `CancelAcknowledged` and `Failed(Cancelled)` without spawning any child
 /// process.
 #[derive(Debug)]
-pub struct CliWorkerPort<R, C = SystemClock> {
+pub struct CliWorkerPort<R, C = SystemClock, T = OsTempIdPort> {
     config: CliProviderConfig,
     runner: R,
     clock: C,
+    temp_id: T,
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
     session: WorkerSessionSlot,
@@ -1178,15 +1155,21 @@ pub struct CliWorkerPort<R, C = SystemClock> {
     failure_diagnostics: FailureDiagnosticCache,
 }
 
-impl<R> CliWorkerPort<R, SystemClock> {
+impl<R> CliWorkerPort<R, SystemClock, OsTempIdPort> {
     /// Construct a [`CliWorkerPort`] with provider configuration, runner, and catalog IDs.
     #[must_use]
     pub const fn new(config: CliProviderConfig, runner: R, catalog_ids: Vec<PatternId>) -> Self {
-        Self::with_clock(config, runner, SystemClock::new(), catalog_ids)
+        Self::with_clock_and_temp_id(
+            config,
+            runner,
+            SystemClock::new(),
+            OsTempIdPort::new(),
+            catalog_ids,
+        )
     }
 }
 
-impl<R, C> CliWorkerPort<R, C> {
+impl<R, C> CliWorkerPort<R, C, OsTempIdPort> {
     /// Construct a [`CliWorkerPort`] with an explicit [`ClockPort`] driving
     /// durable and per-job execution deadlines.
     #[must_use]
@@ -1196,10 +1179,26 @@ impl<R, C> CliWorkerPort<R, C> {
         clock: C,
         catalog_ids: Vec<PatternId>,
     ) -> Self {
+        Self::with_clock_and_temp_id(config, runner, clock, OsTempIdPort::new(), catalog_ids)
+    }
+}
+
+impl<R, C, T> CliWorkerPort<R, C, T> {
+    /// Construct a [`CliWorkerPort`] with explicit [`ClockPort`] and
+    /// [`TempIdPort`] seams.
+    #[must_use]
+    pub const fn with_clock_and_temp_id(
+        config: CliProviderConfig,
+        runner: R,
+        clock: C,
+        temp_id: T,
+        catalog_ids: Vec<PatternId>,
+    ) -> Self {
         Self {
             config,
             runner,
             clock,
+            temp_id,
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
             session: WorkerSessionSlot::new(),
@@ -1216,6 +1215,13 @@ impl<R, C> CliWorkerPort<R, C> {
     #[must_use]
     pub const fn clock(&self) -> &C {
         &self.clock
+    }
+
+    /// Borrow the active [`TempIdPort`].
+    #[inline]
+    #[must_use]
+    pub const fn temp_id(&self) -> &T {
+        &self.temp_id
     }
 
     /// Attach a per-capability [`CapabilityTaskRouter`] to this worker port.
@@ -1287,7 +1293,7 @@ impl<R, C> CliWorkerPort<R, C> {
     }
 }
 
-impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
+impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
     fn run_spec_with_policy(
         &mut self,
         spec: &CommandSpec,
@@ -1303,23 +1309,30 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
         )
     }
 
+    fn prepare_routed_job(
+        &self,
+        job: &DispatchedJob<String>,
+        route: &ResolvedCliRoute,
+    ) -> Result<PreparedCliJob, CliFailureDiagnostic> {
+        prepare_cli_job_with_route(&self.config, &self.catalog_ids, route, job, &self.temp_id)
+    }
+
     fn execute_job(
         &mut self,
         job: &DispatchedJob<String>,
         route: &ResolvedCliRoute,
     ) -> Option<WorkerReport<String>> {
-        let (spec, schema_file) =
-            match prepare_cli_job_with_route(&self.config, &self.catalog_ids, route, job) {
-                Ok(PreparedCliJob::Synthetic(outcome)) => {
-                    return Some(synthetic_report(job.job_id, &outcome));
-                }
-                Ok(PreparedCliJob::Command { spec, schema_file }) => (spec, schema_file),
-                Err(diag) => {
-                    let reason = diag.reason();
-                    self.failure_diagnostics.record(job.job_id, diag);
-                    return Some(WorkerReport::Failed { job: job.job_id, reason });
-                }
-            };
+        let (spec, schema_file) = match self.prepare_routed_job(job, route) {
+            Ok(PreparedCliJob::Synthetic(outcome)) => {
+                return Some(synthetic_report(job.job_id, &outcome));
+            }
+            Ok(PreparedCliJob::Command { spec, schema_file }) => (spec, schema_file),
+            Err(diag) => {
+                let reason = diag.reason();
+                self.failure_diagnostics.record(job.job_id, diag);
+                return Some(WorkerReport::Failed { job: job.job_id, reason });
+            }
+        };
 
         let effective_timeout =
             effective_cli_timeout(self.config.timeout_secs, self.runner.max_timeout());
@@ -1427,7 +1440,7 @@ impl<R: ProcessRunner, C: ClockPort> CliWorkerPort<R, C> {
     }
 }
 
-impl<R: ProcessRunner, C: ClockPort> WorkerPort<String> for CliWorkerPort<R, C> {
+impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWorkerPort<R, C, T> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         let route = resolve_cli_route(&self.task_router, &job);
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
@@ -1867,10 +1880,11 @@ enum InFlightCliJob<H> {
 /// remains retained in flight so scheduler capacity is never released until
 /// process exit is actually confirmed.
 #[derive(Debug)]
-pub struct ConcurrentCliWorkerPort<S: ProcessSpawner, C = SystemClock> {
+pub struct ConcurrentCliWorkerPort<S: ProcessSpawner, C = SystemClock, T = OsTempIdPort> {
     config: CliProviderConfig,
     spawner: S,
     clock: C,
+    temp_id: T,
     catalog_ids: Vec<PatternId>,
     task_router: CapabilityTaskRouter,
     session: WorkerSessionSlot,
@@ -1880,16 +1894,22 @@ pub struct ConcurrentCliWorkerPort<S: ProcessSpawner, C = SystemClock> {
     failure_diagnostics: FailureDiagnosticCache,
 }
 
-impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S, SystemClock> {
+impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S, SystemClock, OsTempIdPort> {
     /// Construct a [`ConcurrentCliWorkerPort`] with provider configuration,
-    /// spawner, catalog IDs, and the real-OS [`SystemClock`].
+    /// spawner, catalog IDs, and the real-OS [`SystemClock`] and [`OsTempIdPort`].
     #[must_use]
     pub const fn new(config: CliProviderConfig, spawner: S, catalog_ids: Vec<PatternId>) -> Self {
-        Self::with_clock(config, spawner, SystemClock::new(), catalog_ids)
+        Self::with_clock_and_temp_id(
+            config,
+            spawner,
+            SystemClock::new(),
+            OsTempIdPort::new(),
+            catalog_ids,
+        )
     }
 }
 
-impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C> {
+impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C, OsTempIdPort> {
     /// Construct a [`ConcurrentCliWorkerPort`] with an explicit [`ClockPort`]
     /// driving per-job wall-clock deadlines.
     ///
@@ -1902,10 +1922,26 @@ impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C> {
         clock: C,
         catalog_ids: Vec<PatternId>,
     ) -> Self {
+        Self::with_clock_and_temp_id(config, spawner, clock, OsTempIdPort::new(), catalog_ids)
+    }
+}
+
+impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
+    /// Construct a [`ConcurrentCliWorkerPort`] with explicit [`ClockPort`] and
+    /// [`TempIdPort`] seams.
+    #[must_use]
+    pub const fn with_clock_and_temp_id(
+        config: CliProviderConfig,
+        spawner: S,
+        clock: C,
+        temp_id: T,
+        catalog_ids: Vec<PatternId>,
+    ) -> Self {
         Self {
             config,
             spawner,
             clock,
+            temp_id,
             catalog_ids,
             task_router: CapabilityTaskRouter::new(),
             session: WorkerSessionSlot::new(),
@@ -1921,6 +1957,13 @@ impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C> {
     #[must_use]
     pub const fn clock(&self) -> &C {
         &self.clock
+    }
+
+    /// Borrow the active [`TempIdPort`].
+    #[inline]
+    #[must_use]
+    pub const fn temp_id(&self) -> &T {
+        &self.temp_id
     }
 
     /// Attach a per-capability [`CapabilityTaskRouter`] to this worker port.
@@ -2003,7 +2046,7 @@ impl<S: ProcessSpawner, C> ConcurrentCliWorkerPort<S, C> {
 }
 
 impl<R: ProcessRunner + Clone + Send + 'static>
-    ConcurrentCliWorkerPort<ThreadedProcessSpawner<R>, SystemClock>
+    ConcurrentCliWorkerPort<ThreadedProcessSpawner<R>, SystemClock, OsTempIdPort>
 {
     /// Construct a [`ConcurrentCliWorkerPort`] wrapping a cloneable [`ProcessRunner`]
     /// in a [`ThreadedProcessSpawner`].
@@ -2013,7 +2056,9 @@ impl<R: ProcessRunner + Clone + Send + 'static>
     }
 }
 
-impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorkerPort<S, C> {
+impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
+    for ConcurrentCliWorkerPort<S, C, T>
+{
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         if self.in_flight.contains_key(&job.job_id) {
             return Err(WorkerError::DispatchRejected(format!(
@@ -2022,88 +2067,93 @@ impl<S: ProcessSpawner, C: ClockPort> WorkerPort<String> for ConcurrentCliWorker
             )));
         }
 
-        let in_flight_job =
-            match prepare_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job) {
-                Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
-                Ok(PreparedCliJob::Command { spec, schema_file }) => {
-                    let effective_timeout =
-                        effective_cli_timeout(self.config.timeout_secs, self.spawner.max_timeout());
-                    let start_mono = self.clock.now();
-                    let (spawn_timeout, budget_ms, live_deadline) = match job.deadline_epoch_ms {
-                        Some(deadline_epoch) => {
-                            let now_epoch = self.clock.now_epoch_millis();
-                            if now_epoch.has_reached(deadline_epoch) {
-                                self.failure_diagnostics.record(
-                                    job.job_id,
-                                    CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
-                                );
-                                self.reports.push_back(WorkerReport::Failed {
-                                    job: job.job_id,
-                                    reason: FailureKind::TimedOut,
-                                });
-                                return Ok(());
-                            }
-                            let remaining_ms = deadline_epoch
-                                .as_millis()
-                                .saturating_sub(now_epoch.as_millis())
-                                .min(effective_timeout.as_millis());
-                            let spawn_timeout =
-                                timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-                            let live_deadline = start_mono.saturating_add_millis(remaining_ms);
-                            (spawn_timeout, Some(remaining_ms), live_deadline)
+        let in_flight_job = match prepare_cli_job(
+            &self.config,
+            &self.catalog_ids,
+            &self.task_router,
+            &job,
+            &self.temp_id,
+        ) {
+            Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
+            Ok(PreparedCliJob::Command { spec, schema_file }) => {
+                let effective_timeout =
+                    effective_cli_timeout(self.config.timeout_secs, self.spawner.max_timeout());
+                let start_mono = self.clock.now();
+                let (spawn_timeout, budget_ms, live_deadline) = match job.deadline_epoch_ms {
+                    Some(deadline_epoch) => {
+                        let now_epoch = self.clock.now_epoch_millis();
+                        if now_epoch.has_reached(deadline_epoch) {
+                            self.failure_diagnostics.record(
+                                job.job_id,
+                                CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
+                            );
+                            self.reports.push_back(WorkerReport::Failed {
+                                job: job.job_id,
+                                reason: FailureKind::TimedOut,
+                            });
+                            return Ok(());
                         }
-                        None => (
-                            effective_timeout,
-                            None,
-                            start_mono.saturating_add_millis(effective_timeout.as_millis()),
-                        ),
-                    };
+                        let remaining_ms = deadline_epoch
+                            .as_millis()
+                            .saturating_sub(now_epoch.as_millis())
+                            .min(effective_timeout.as_millis());
+                        let spawn_timeout =
+                            timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
+                        let live_deadline = start_mono.saturating_add_millis(remaining_ms);
+                        (spawn_timeout, Some(remaining_ms), live_deadline)
+                    }
+                    None => (
+                        effective_timeout,
+                        None,
+                        start_mono.saturating_add_millis(effective_timeout.as_millis()),
+                    ),
+                };
 
-                    let spawn_result = self.spawner.spawn_with_env_policy(
-                        &spec,
-                        &self.config.env_policy,
-                        Some(spawn_timeout),
-                        budget_ms,
-                    );
-                    match spawn_result {
-                        Ok(mut handle) => {
-                            let retained_schema =
-                                schema_file.and_then(|file| handle.retain_resource(Box::new(file)));
-                            InFlightCliJob::Process(LiveProcess {
-                                handle,
-                                state: LiveProcessState::Running,
-                                deadline: live_deadline,
-                                deadline_epoch_ms: job.deadline_epoch_ms,
-                                _schema_file: retained_schema,
+                let spawn_result = self.spawner.spawn_with_env_policy(
+                    &spec,
+                    &self.config.env_policy,
+                    Some(spawn_timeout),
+                    budget_ms,
+                );
+                match spawn_result {
+                    Ok(mut handle) => {
+                        let retained_schema =
+                            schema_file.and_then(|file| handle.retain_resource(Box::new(file)));
+                        InFlightCliJob::Process(LiveProcess {
+                            handle,
+                            state: LiveProcessState::Running,
+                            deadline: live_deadline,
+                            deadline_epoch_ms: job.deadline_epoch_ms,
+                            _schema_file: retained_schema,
+                        })
+                    }
+                    Err(failure) => match split_process_failure(failure) {
+                        Err((err, unconfirmed_stop)) => {
+                            let diagnostic = diagnostic_from_process_error(&err);
+                            InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
+                                handle: UnconfirmedProcessSlot(unconfirmed_stop),
+                                diagnostic,
+                                _schema_file: schema_file,
                             })
                         }
-                        Err(failure) => match split_process_failure(failure) {
-                            Err((err, unconfirmed_stop)) => {
-                                let diagnostic = diagnostic_from_process_error(&err);
-                                InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
-                                    handle: UnconfirmedProcessSlot(unconfirmed_stop),
-                                    diagnostic,
-                                    _schema_file: schema_file,
-                                })
-                            }
-                            Ok(err) => {
-                                let diag = diagnostic_from_process_error(&err);
-                                let reason = diag.reason();
-                                self.failure_diagnostics.record(job.job_id, diag);
-                                self.reports
-                                    .push_back(WorkerReport::Failed { job: job.job_id, reason });
-                                return Ok(());
-                            }
-                        },
-                    }
+                        Ok(err) => {
+                            let diag = diagnostic_from_process_error(&err);
+                            let reason = diag.reason();
+                            self.failure_diagnostics.record(job.job_id, diag);
+                            self.reports
+                                .push_back(WorkerReport::Failed { job: job.job_id, reason });
+                            return Ok(());
+                        }
+                    },
                 }
-                Err(diag) => {
-                    let reason = diag.reason();
-                    self.failure_diagnostics.record(job.job_id, diag);
-                    self.reports.push_back(WorkerReport::Failed { job: job.job_id, reason });
-                    return Ok(());
-                }
-            };
+            }
+            Err(diag) => {
+                let reason = diag.reason();
+                self.failure_diagnostics.record(job.job_id, diag);
+                self.reports.push_back(WorkerReport::Failed { job: job.job_id, reason });
+                return Ok(());
+            }
+        };
 
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
         drop(self.in_flight.insert(job.job_id, in_flight_job));

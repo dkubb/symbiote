@@ -14,6 +14,7 @@ use vstd::prelude::int;
 use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
 use crate::domain::ArtifactStatus;
 use crate::event_store::StoreError;
+use crate::temp_id::{OsTempIdPort, TempIdPort};
 
 use super::locking::{ensure_session_dir, remove_path};
 use super::platform::{OpenReadOnlyRegularError, open_readonly_regular_file, sync_dir};
@@ -126,7 +127,7 @@ enum ArtifactStoreAccessMode {
 /// `<dir>/<digest>` with atomic temp-file write + `sync_all` + rename and
 /// digest verification on read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileArtifactStore {
+pub struct FileArtifactStore<T = OsTempIdPort> {
     dir: PathBuf,
     max_bytes: usize,
     max_artifacts: usize,
@@ -134,11 +135,11 @@ pub struct FileArtifactStore {
     stored_artifacts: usize,
     stored_total_bytes: u64,
     mode: ArtifactStoreAccessMode,
-    next_tmp_seq: u64,
+    temp_id: T,
     synced_digests: BTreeSet<ArtifactDigest>,
 }
 
-impl FileArtifactStore {
+impl FileArtifactStore<OsTempIdPort> {
     /// Calibrated default maximum payload byte length per durable file artifact (`256 KiB`).
     pub const DEFAULT_MAX_ARTIFACT_BYTES: usize = DEFAULT_MAX_FILE_ARTIFACT_BYTES;
 
@@ -197,26 +198,13 @@ impl FileArtifactStore {
         max_artifacts: usize,
         max_total_bytes: u64,
     ) -> Result<Self, StoreError> {
-        let dir = dir.as_ref().to_path_buf();
-        ensure_session_dir(&dir)?;
-        let mut store = Self {
+        Self::open_with_limits_and_temp_id(
             dir,
             max_bytes,
             max_artifacts,
             max_total_bytes,
-            stored_artifacts: 0,
-            stored_total_bytes: 0,
-            mode: ArtifactStoreAccessMode::ReadWrite,
-            next_tmp_seq: 0,
-            synced_digests: BTreeSet::new(),
-        };
-        store.check_directory_health()?;
-        let _swept = sweep_stale_temp_files(&store.dir)?;
-        sync_dir(&store.dir)?;
-        let (stored_artifacts, stored_total_bytes) = scan_directory_usage(&store.dir)?;
-        store.stored_artifacts = stored_artifacts;
-        store.stored_total_bytes = stored_total_bytes;
-        Ok(store)
+            OsTempIdPort::new(),
+        )
     }
 
     /// Open a lock-free read-only [`FileArtifactStore`] rooted at `dir` without
@@ -236,17 +224,143 @@ impl FileArtifactStore {
     #[inline]
     #[must_use]
     pub fn open_readonly_with_max_bytes(dir: impl AsRef<Path>, max_bytes: usize) -> Self {
+        Self::open_readonly_with_max_bytes_and_temp_id(dir, max_bytes, OsTempIdPort::new())
+    }
+
+    fn read_bounded_bytes(
+        reader: &mut dyn Read,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ArtifactStatus> {
+        let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+        let mut buf = Vec::new();
+        reader
+            .take(cap)
+            .read_to_end(&mut buf)
+            .map_err(|_| ArtifactStatus::TransientlyUnavailable)?;
+        if buf.len() > max_bytes {
+            return Err(ArtifactStatus::Invalid);
+        }
+        Ok(buf)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper coordinates temp file publish, rename cleanup, and directory sync hooks"
+    )]
+    fn publish_temp_artifact_with(
+        mut tmp_file: File,
+        tmp_path: &Path,
+        target: &Path,
+        dir: &Path,
+        bytes: &[u8],
+        write_fn: &mut dyn FnMut(&mut File, &[u8]) -> io::Result<()>,
+        rename_fn: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+        sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), ArtifactStoreError> {
+        if let Err(err) = write_fn(&mut tmp_file, bytes) {
+            drop(tmp_file);
+            drop(remove_path(tmp_path));
+            return Err(ArtifactStoreError::Backend(format!(
+                "failed to write temp artifact `{}`: {err}",
+                tmp_path.display()
+            )));
+        }
+        drop(tmp_file);
+        if let Err(err) = rename_fn(tmp_path, target) {
+            drop(remove_path(tmp_path));
+            return Err(ArtifactStoreError::Backend(format!(
+                "failed to publish artifact `{}`: {err}",
+                target.display()
+            )));
+        }
+        sync_dir_fn(dir).map_err(|err| ArtifactStoreError::Backend(err.to_string()))
+    }
+}
+
+impl<T: TempIdPort> FileArtifactStore<T> {
+    /// Open or initialize a writable [`FileArtifactStore`] rooted at `dir`
+    /// with default limits and an explicit [`TempIdPort`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is invalid, cannot be created,
+    /// or cannot be read and synced.
+    pub fn open_with_temp_id(dir: impl AsRef<Path>, temp_id: T) -> Result<Self, StoreError> {
+        Self::open_with_limits_and_temp_id(
+            dir,
+            FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES,
+            FileArtifactStore::DEFAULT_MAX_ARTIFACTS,
+            FileArtifactStore::DEFAULT_MAX_TOTAL_BYTES,
+            temp_id,
+        )
+    }
+
+    /// Open or initialize a writable [`FileArtifactStore`] rooted at `dir` with
+    /// explicit limits and an injected [`TempIdPort`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Backend`] when `dir` is invalid, cannot be created,
+    /// or cannot be read and synced.
+    pub fn open_with_limits_and_temp_id(
+        dir: impl AsRef<Path>,
+        max_bytes: usize,
+        max_artifacts: usize,
+        max_total_bytes: u64,
+        temp_id: T,
+    ) -> Result<Self, StoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        ensure_session_dir(&dir)?;
+        let owner_id = temp_id.owner_id().get();
+        let mut store = Self {
+            dir,
+            max_bytes,
+            max_artifacts,
+            max_total_bytes,
+            stored_artifacts: 0,
+            stored_total_bytes: 0,
+            mode: ArtifactStoreAccessMode::ReadWrite,
+            temp_id,
+            synced_digests: BTreeSet::new(),
+        };
+        store.check_directory_health()?;
+        let _swept = sweep_stale_temp_files(&store.dir, owner_id)?;
+        sync_dir(&store.dir)?;
+        let (stored_artifacts, stored_total_bytes) = scan_directory_usage(&store.dir)?;
+        store.stored_artifacts = stored_artifacts;
+        store.stored_total_bytes = stored_total_bytes;
+        Ok(store)
+    }
+}
+
+impl<T> FileArtifactStore<T> {
+    /// Open a lock-free read-only [`FileArtifactStore`] rooted at `dir` with an
+    /// explicit per-artifact read byte cap and [`TempIdPort`].
+    #[inline]
+    #[must_use]
+    pub fn open_readonly_with_max_bytes_and_temp_id(
+        dir: impl AsRef<Path>,
+        max_bytes: usize,
+        temp_id: T,
+    ) -> Self {
         Self {
             dir: dir.as_ref().to_path_buf(),
             max_bytes,
-            max_artifacts: Self::DEFAULT_MAX_ARTIFACTS,
-            max_total_bytes: Self::DEFAULT_MAX_TOTAL_BYTES,
+            max_artifacts: FileArtifactStore::DEFAULT_MAX_ARTIFACTS,
+            max_total_bytes: FileArtifactStore::DEFAULT_MAX_TOTAL_BYTES,
             stored_artifacts: 0,
             stored_total_bytes: 0,
             mode: ArtifactStoreAccessMode::ReadOnly,
-            next_tmp_seq: 0,
+            temp_id,
             synced_digests: BTreeSet::new(),
         }
+    }
+
+    /// Borrow the injected [`TempIdPort`].
+    #[inline]
+    #[must_use]
+    pub const fn temp_id(&self) -> &T {
+        &self.temp_id
     }
 
     /// Validate that the artifact root directory is either absent or a readable,
@@ -366,22 +480,6 @@ impl FileArtifactStore {
         matches!(self.mode, ArtifactStoreAccessMode::ReadOnly)
     }
 
-    fn read_bounded_bytes(
-        reader: &mut dyn Read,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, ArtifactStatus> {
-        let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
-        let mut buf = Vec::new();
-        reader
-            .take(cap)
-            .read_to_end(&mut buf)
-            .map_err(|_| ArtifactStatus::TransientlyUnavailable)?;
-        if buf.len() > max_bytes {
-            return Err(ArtifactStatus::Invalid);
-        }
-        Ok(buf)
-    }
-
     fn read_bounded_file(&self, path: &Path) -> Result<Vec<u8>, ArtifactStatus> {
         let mut file = match open_readonly_regular_file(path) {
             Ok(file) => file,
@@ -395,7 +493,7 @@ impl FileArtifactStore {
                 return Err(ArtifactStatus::TransientlyUnavailable);
             }
         };
-        Self::read_bounded_bytes(&mut file, self.max_bytes)
+        FileArtifactStore::read_bounded_bytes(&mut file, self.max_bytes)
     }
 
     fn map_admission_error(&self, err: ArtifactAdmissionError, size: usize) -> ArtifactStoreError {
@@ -417,46 +515,15 @@ impl FileArtifactStore {
             }
         }
     }
+}
 
-    fn allocate_temp_path(&mut self, digest: &ArtifactDigest) -> PathBuf {
-        let seq = self.next_tmp_seq;
-        self.next_tmp_seq = self.next_tmp_seq.wrapping_add(1);
-        let pid = std::process::id();
+impl<T: TempIdPort> FileArtifactStore<T> {
+    fn allocate_temp_path(&self, digest: &ArtifactDigest) -> PathBuf {
+        let pid = self.temp_id.owner_id().get();
+        let seq = self.temp_id.next_seq();
         self.dir.join(format!(".tmp-{}-{pid}-{seq}", digest.as_str()))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper coordinates temp file publish, rename cleanup, and directory sync hooks"
-    )]
-    fn publish_temp_artifact_with(
-        mut tmp_file: File,
-        tmp_path: &Path,
-        target: &Path,
-        dir: &Path,
-        bytes: &[u8],
-        write_fn: &mut dyn FnMut(&mut File, &[u8]) -> io::Result<()>,
-        rename_fn: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
-        sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
-    ) -> Result<(), ArtifactStoreError> {
-        if let Err(err) = write_fn(&mut tmp_file, bytes) {
-            drop(tmp_file);
-            drop(remove_path(tmp_path));
-            return Err(ArtifactStoreError::Backend(format!(
-                "failed to write temp artifact `{}`: {err}",
-                tmp_path.display()
-            )));
-        }
-        drop(tmp_file);
-        if let Err(err) = rename_fn(tmp_path, target) {
-            drop(remove_path(tmp_path));
-            return Err(ArtifactStoreError::Backend(format!(
-                "failed to publish artifact `{}`: {err}",
-                target.display()
-            )));
-        }
-        sync_dir_fn(dir).map_err(|err| ArtifactStoreError::Backend(err.to_string()))
-    }
     fn put_with_sync_dir(
         &mut self,
         bytes: &[u8],
@@ -523,7 +590,7 @@ impl FileArtifactStore {
                     tmp_path.display()
                 ))
             })?;
-        Self::publish_temp_artifact_with(
+        FileArtifactStore::publish_temp_artifact_with(
             tmp_file,
             &tmp_path,
             &target,
@@ -612,13 +679,13 @@ fn probe_pid_liveness_with(
 }
 
 #[cfg(unix)]
-fn probe_pid_liveness(pid: u32) -> PidLiveness {
-    probe_pid_liveness_with(pid, std::process::id(), Path::new("/proc"), Path::new("/bin/kill"))
+fn probe_pid_liveness(pid: u32, self_pid: u32) -> PidLiveness {
+    probe_pid_liveness_with(pid, self_pid, Path::new("/proc"), Path::new("/bin/kill"))
 }
 
 #[cfg(not(unix))]
-fn probe_pid_liveness(pid: u32) -> PidLiveness {
-    if pid == std::process::id() { PidLiveness::Alive } else { PidLiveness::Unknown }
+fn probe_pid_liveness(pid: u32, self_pid: u32) -> PidLiveness {
+    if pid == self_pid { PidLiveness::Alive } else { PidLiveness::Unknown }
 }
 
 fn open_artifact_read_dir(dir: &Path) -> Result<fs::ReadDir, StoreError> {
@@ -701,8 +768,8 @@ fn sweep_stale_temp_files_with(
     )
 }
 
-fn sweep_stale_temp_files(dir: &Path) -> Result<usize, StoreError> {
-    sweep_stale_temp_files_with(dir, &mut probe_pid_liveness, &mut remove_path)
+fn sweep_stale_temp_files(dir: &Path, self_pid: u32) -> Result<usize, StoreError> {
+    sweep_stale_temp_files_with(dir, &mut |pid| probe_pid_liveness(pid, self_pid), &mut remove_path)
 }
 
 fn scan_directory_entries_with(
@@ -742,7 +809,7 @@ fn scan_directory_usage(dir: &Path) -> Result<(usize, u64), StoreError> {
     scan_directory_entries_with(dir, &mut entries, &mut symlink_metadata_path)
 }
 
-impl ArtifactStore for FileArtifactStore {
+impl<T: TempIdPort> ArtifactStore for FileArtifactStore<T> {
     fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
         self.put_with_sync_dir(bytes, &mut sync_dir)
     }

@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize as _;
 use symbiote_adapter_cli::{
@@ -15,7 +14,8 @@ use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::TransitionId;
 use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
 use symbiote_runtime::{
-    FormatVersion, FormatVersionProbeError, PersistedArtifactKind, probe_json_format_version,
+    FormatVersion, FormatVersionProbeError, OsTempIdPort, PersistedArtifactKind, TempIdPort,
+    probe_json_format_version,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -34,7 +34,6 @@ use super::types::CompiledStepList;
 
 pub(super) const PLAN_BINDINGS_FILE_NAME: &str = "plan_bindings.json";
 pub(super) const MAX_PLAN_BINDINGS_BYTES: usize = 4 * 1024 * 1024;
-static PLAN_BINDINGS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1037,22 +1036,24 @@ fn finalize_plan_bindings_link_with_ops_locked(
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::type_complexity,
-    reason = "internal helper coordinates dynamic save callbacks without introducing extra type aliases"
+    reason = "internal helper coordinates dynamic save callbacks and injected TempIdPort without introducing extra type aliases"
 )]
 fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
     encoded: &SerializedPlanBindings,
+    temp_id: &dyn TempIdPort,
     before_publish: Box<dyn FnOnce(&Path) + '_>,
     write_and_sync: Box<dyn FnOnce(&mut File, &[u8]) -> io::Result<()> + '_>,
     sync_dir: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
     mut remove: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> Result<PublishedPlanBindings, AppError> {
     dir_anchor.ensure_matches(state_dir)?;
-    let seq = PLAN_BINDINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path =
-        state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{}.{seq}", std::process::id()));
+    let owner_id = temp_id.owner_id().get();
+    let seq = temp_id.next_seq();
+    let tmp_path = state_dir.join(format!(".{PLAN_BINDINGS_FILE_NAME}.tmp.{owner_id}.{seq}"));
     let target_path = state_dir.join(PLAN_BINDINGS_FILE_NAME);
     let (mut tmp_file, tmp_identity) =
         create_temp_plan_bindings_file(dir_anchor, state_dir, &tmp_path, &mut remove)?;
@@ -1148,10 +1149,12 @@ where
     R: FnMut(&Path) -> io::Result<()>,
     B: FnOnce(&Path),
 {
+    let temp_id = OsTempIdPort::new();
     save_plan_bindings_bytes_with_anchor_and_ops_dyn(
         state_dir,
         dir_anchor,
         encoded,
+        &temp_id,
         Box::new(before_publish),
         Box::new(ops.write_and_sync),
         &mut ops.sync_dir,

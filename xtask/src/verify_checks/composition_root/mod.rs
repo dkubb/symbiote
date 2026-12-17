@@ -357,6 +357,11 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
         rel_file: "apps/symbiote/src/plan_runner.rs",
         allowed_ports: &["SessionPersistence"],
     },
+    // Plan bindings atomic temp-file helper defaulting to `OsTempIdPort`.
+    CompositionRootAllowance {
+        rel_file: "apps/symbiote/src/plan_runner/bindings.rs",
+        allowed_ports: &["OsTempIdPort"],
+    },
     // CLI `reconcile` composition-root boundary opening durable on-disk session persistence.
     CompositionRootAllowance {
         rel_file: "apps/symbiote/src/reconcile.rs",
@@ -366,6 +371,11 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
     CompositionRootAllowance {
         rel_file: "apps/symbiote/src/status.rs",
         allowed_ports: &["SessionPersistence"],
+    },
+    // Linux cgroup leaf preparation convenience helper defaulting to `OsTempIdPort`.
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-adapter-cli/src/cgroup.rs",
+        allowed_ports: &["OsTempIdPort"],
     },
     // `StdProcessRunner::new` / `ThreadedProcessSpawner::new` default-clock convenience constructors.
     CompositionRootAllowance {
@@ -380,7 +390,7 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
     // `CliWorkerPort::new` / `ConcurrentCliWorkerPort::{new,from_runner}` convenience constructors.
     CompositionRootAllowance {
         rel_file: "crates/symbiote-adapter-cli/src/worker.rs",
-        allowed_ports: &["SystemClock", "ThreadedProcessSpawner"],
+        allowed_ports: &["OsTempIdPort", "SystemClock", "ThreadedProcessSpawner"],
     },
     // `SharedHttpTransport::new`, `CurlHttpTransport::new`, `ThreadedHttpTransportSpawner::new`,
     // and orphan HTTP reaper default-clock convenience constructors.
@@ -397,6 +407,16 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
     CompositionRootAllowance {
         rel_file: "crates/symbiote-runtime/src/file_store.rs",
         allowed_ports: &["FileArtifactStore"],
+    },
+    // `FileArtifactStore::open*` default temp-ID convenience constructors (`open_with_temp_id` is injected).
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-runtime/src/file_store/artifact.rs",
+        allowed_ports: &["OsTempIdPort"],
+    },
+    // `save_context_store` default temp-ID convenience helper (`save_context_store_with_temp_id` is injected).
+    CompositionRootAllowance {
+        rel_file: "crates/symbiote-runtime/src/file_store/snapshot.rs",
+        allowed_ports: &["OsTempIdPort"],
     },
     // Dedicated real-adapter lifecycle and threaded-spawner parity harness in `symbiote-sim`.
     CompositionRootAllowance {

@@ -485,3 +485,35 @@ mod cgroup_attachment_timing {
         }
     }
 }
+
+mod prepare_cgroup_leaf_with_temp_id {
+    use symbiote_runtime::ManualTempIdPort;
+
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn derives_leaf_path_from_injected_owner_and_seq_iff_root_ready(
+            owner_offset in 0u32..50_000,
+            seq in any::<u64>(),
+            has_procs in any::<bool>(),
+            has_kill in any::<bool>(),
+        ) {
+            if let Ok(root) = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote") {
+                let owner = NonZeroU32::MIN.saturating_add(owner_offset);
+                let temp_id = ManualTempIdPort::new("/tmp", owner).with_initial_seq(seq);
+                let fs = PropCgroupFs::new(has_procs, has_kill);
+                let leaf = super::super::prepare_cgroup_leaf_with_temp_id(&root, fs, &temp_id);
+                if has_procs && has_kill {
+                    let expected = format!("/sys/fs/cgroup/symbiote/symbiote-p{}-{seq}", owner.get());
+                    prop_assert_eq!(
+                        leaf.as_ref().map(|item| item.leaf_dir().to_string_lossy().into_owned()),
+                        Some(expected)
+                    );
+                } else {
+                    prop_assert!(leaf.is_none());
+                }
+            }
+        }
+    }
+}

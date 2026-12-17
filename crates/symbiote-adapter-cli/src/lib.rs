@@ -24,7 +24,7 @@ pub use crate::cgroup::{
     CgroupAttachmentTiming, CgroupControlFile, CgroupLeafName, CgroupLeafNameError,
     CgroupLeafState, CgroupProcsState, CgroupV2Error, CgroupV2Fs, CgroupV2Leaf, CgroupV2Root,
     CgroupV2RootError, MAX_CGROUP_LEAF_NAME_BYTES, MAX_CGROUP_V2_ROOT_BYTES,
-    is_delegated_cgroup_v2_root_ready,
+    is_delegated_cgroup_v2_root_ready, prepare_cgroup_leaf_with_temp_id,
 };
 
 pub use crate::env_policy::{

@@ -2302,6 +2302,16 @@ mod context_store_persistence {
             }
             assert_eq!(store.len(), 100);
             assert_eq!(save_context_store(&path, &store), Ok(()));
+            let manual_temp_id = crate::temp_id::ManualTempIdPort::new(
+                dir.path(),
+                core::num::NonZeroU32::MIN.saturating_add(98),
+            )
+            .with_initial_seq(5);
+            assert_eq!(
+                super::super::save_context_store_with_temp_id(&path, &store, &manual_temp_id),
+                Ok(())
+            );
+            assert_eq!(manual_temp_id.peek_next_seq(), 6);
             let loaded: ContextStore<String> = load_context_store(&path).ok()?;
             assert_eq!(loaded.len(), 100);
             assert_eq!(loaded.next_id(), Some(ContextId::const_new::<101>()));

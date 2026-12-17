@@ -1388,12 +1388,16 @@ mod cli_worker_port {
                 );
                 assert_eq!(missing_stats.scanned, 0);
 
+                let temp_id = symbiote_runtime::ManualTempIdPort::new(
+                    root.join("no-such-parent"),
+                    core::num::NonZeroU32::MIN.saturating_add(std::process::id().saturating_sub(1)),
+                )
+                .with_nonce_base(1);
                 assert!(
-                    CodexSchemaTempFile::create_in_with_nonce(
+                    CodexSchemaTempFile::create_in_with_temp_id(
                         &root.join("no-such-parent"),
                         "{}",
-                        std::process::id(),
-                        1,
+                        &temp_id,
                     )
                     .is_err()
                 );
@@ -1501,12 +1505,15 @@ mod cli_worker_port {
             ));
             assert!(fs::create_dir_all(&root).is_ok());
 
+            let owner =
+                core::num::NonZeroU32::MIN.saturating_add(std::process::id().saturating_sub(1));
             // 1. Canonicalize error removes the newly created directory.
+            let canon_temp_id = symbiote_runtime::ManualTempIdPort::new(&root, owner)
+                .with_nonce_base(0x1111_2222_3333_4444);
             let canon_err = CodexSchemaTempFile::create_in_with_hooks(
                 &root,
                 "{}",
-                std::process::id(),
-                0x1111_2222_3333_4444,
+                &canon_temp_id,
                 1,
                 &mut |_| Err(io::Error::other("canonicalize-failed")),
             );
@@ -1514,25 +1521,24 @@ mod cli_worker_port {
             assert_eq!(fs::read_dir(&root).ok().map(Iterator::count), Some(0));
 
             // 2. Exhausted allocation attempts return AlreadyExists.
+            let exhaust_temp_id = symbiote_runtime::ManualTempIdPort::new(&root, owner)
+                .with_nonce_base(0x5555_6666_7777_8888);
             let exhaust_err = CodexSchemaTempFile::create_in_with_hooks(
                 &root,
                 "{}",
-                std::process::id(),
-                0x5555_6666_7777_8888,
+                &exhaust_temp_id,
                 0,
                 &mut |path| fs::canonicalize(path),
             );
             assert_eq!(exhaust_err.err().map(|err| err.kind()), Some(io::ErrorKind::AlreadyExists));
 
-            // 3. write_exclusive error inside create_in_with_nonce removes canonical_dir.
+            // 3. write_exclusive error inside create_in_with_temp_id removes canonical_dir.
             let bad_base = root.join("bad\nbase");
             assert!(fs::create_dir(&bad_base).is_ok());
-            let write_err = CodexSchemaTempFile::create_in_with_nonce(
-                &bad_base,
-                "{}",
-                std::process::id(),
-                0x9999_aaaa_bbbb_cccc,
-            );
+            let write_temp_id = symbiote_runtime::ManualTempIdPort::new(&bad_base, owner)
+                .with_nonce_base(0x9999_aaaa_bbbb_cccc);
+            let write_err =
+                CodexSchemaTempFile::create_in_with_temp_id(&bad_base, "{}", &write_temp_id);
             assert!(write_err.is_err());
             assert_eq!(fs::read_dir(&bad_base).ok().map(Iterator::count), Some(0));
 
@@ -3072,7 +3078,8 @@ mod concurrent_cli_worker_port {
         }
 
         // Exclusive creation never overwrites or deletes a pre-existing file.
-        let collision_base = super::super::CodexSchemaTempFile::create();
+        let os_temp_id = symbiote_runtime::OsTempIdPort::new();
+        let collision_base = super::super::CodexSchemaTempFile::create_with_temp_id(&os_temp_id);
         assert!(collision_base.is_ok());
         if let Ok(guard) = collision_base {
             let existing_file = guard.file.clone();
@@ -3086,6 +3093,35 @@ mod concurrent_cli_worker_port {
             assert!(existing_file.is_file(), "pre-existing file must not be deleted");
             assert_eq!(std::fs::read_to_string(&existing_file).ok(), original);
         }
+    }
+
+    #[test]
+    fn cli_workers_expose_injected_temp_id_port() {
+        let manual_temp_id = symbiote_runtime::ManualTempIdPort::new(
+            std::env::temp_dir(),
+            core::num::NonZeroU32::MIN.saturating_add(77),
+        );
+        let sync_worker = CliWorkerPort::with_clock_and_temp_id(
+            CliProviderConfig::codex(),
+            FakeProcessRunner::new(),
+            symbiote_runtime::ManualClock::new(),
+            manual_temp_id,
+            Vec::new(),
+        );
+        assert_eq!(symbiote_runtime::TempIdPort::owner_id(sync_worker.temp_id()).get(), 78);
+
+        let concurrent_temp_id = symbiote_runtime::ManualTempIdPort::new(
+            std::env::temp_dir(),
+            core::num::NonZeroU32::MIN.saturating_add(88),
+        );
+        let concurrent_worker = ConcurrentCliWorkerPort::with_clock_and_temp_id(
+            CliProviderConfig::codex(),
+            crate::runner::ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            symbiote_runtime::ManualClock::new(),
+            concurrent_temp_id,
+            Vec::new(),
+        );
+        assert_eq!(symbiote_runtime::TempIdPort::owner_id(concurrent_worker.temp_id()).get(), 89);
     }
 
     #[test]
@@ -3111,8 +3147,12 @@ mod concurrent_cli_worker_port {
                 }
                 assert!(!rel_base.is_absolute());
 
-                let created =
-                    super::super::CodexSchemaTempFile::create_in(&rel_base, r#"{"type":"object"}"#);
+                let os_temp_id = symbiote_runtime::OsTempIdPort::new();
+                let created = super::super::CodexSchemaTempFile::create_in_with_temp_id(
+                    &rel_base,
+                    r#"{"type":"object"}"#,
+                    &os_temp_id,
+                );
                 assert!(created.is_ok());
                 if let Ok(guard) = created {
                     let arg_path = Path::new(guard.arg().as_str());
@@ -3127,7 +3167,7 @@ mod concurrent_cli_worker_port {
 
                 // If write_exclusive fails AFTER exclusive file creation (e.g. newline
                 // rejected by CliArg), it cleans up the newly created file.
-                let scratch = super::super::CodexSchemaTempFile::create();
+                let scratch = super::super::CodexSchemaTempFile::create_with_temp_id(&os_temp_id);
                 assert!(scratch.is_ok());
                 if let Ok(holder) = scratch {
                     let bad_name = holder.dir.join("bad\nschema.json");
@@ -3157,11 +3197,11 @@ mod concurrent_cli_worker_port {
             });
         assert!(dead_pid.is_some());
         if let Some(dead_pid) = dead_pid {
+            let os_temp_id = symbiote_runtime::OsTempIdPort::new();
             let sandbox = std::env::temp_dir().join(format!(
                 "symbiote-schema-sweep-test-{}-{}",
                 std::process::id(),
-                super::super::NEXT_CODEX_SCHEMA_ID
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                symbiote_runtime::TempIdPort::next_seq(&os_temp_id)
             ));
             assert!(std::fs::create_dir(&sandbox).is_ok());
 
@@ -3185,8 +3225,11 @@ mod concurrent_cli_worker_port {
             assert!(std::fs::write(stale_extra.join("keep-me.txt"), "keep").is_ok());
             assert!(std::fs::write(live_dir.join("provider-response.schema.json"), "{}").is_ok());
 
-            let created =
-                super::super::CodexSchemaTempFile::create_in(&sandbox, r#"{"type":"object"}"#);
+            let created = super::super::CodexSchemaTempFile::create_in_with_temp_id(
+                &sandbox,
+                r#"{"type":"object"}"#,
+                &os_temp_id,
+            );
             assert!(created.is_ok());
             assert!(!stale_new.exists(), "dead-PID schema dir must be swept");
             assert!(!stale_legacy.exists(), "legacy dead-PID schema dir must be swept");
@@ -3207,18 +3250,22 @@ mod concurrent_cli_worker_port {
 
     #[test]
     fn codex_schema_temp_file_survives_pid_reuse_with_70_stale_dirs() {
+        let os_temp_id = symbiote_runtime::OsTempIdPort::new();
         let pid = std::process::id();
         let nonce = 0xdead_beef_cafe_babe_u64;
         let sandbox = std::env::temp_dir().join(format!(
             "symbiote-schema-pid-reuse-test-{pid}-{}",
-            super::super::NEXT_CODEX_SCHEMA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            symbiote_runtime::TempIdPort::next_seq(&os_temp_id)
         ));
         assert!(std::fs::create_dir(&sandbox).is_ok());
 
         // Pre-populate 70 stale legacy directories AND pre-collide the next
         // sequence values for `nonce` under the exact same PID.
-        let next_seq =
-            super::super::NEXT_CODEX_SCHEMA_ID.load(std::sync::atomic::Ordering::Relaxed);
+        let owner = core::num::NonZeroU32::MIN.saturating_add(pid.saturating_sub(1));
+        let manual_temp_id = symbiote_runtime::ManualTempIdPort::new(&sandbox, owner)
+            .with_initial_seq(1)
+            .with_nonce_base(nonce);
+        let next_seq = manual_temp_id.peek_next_seq();
         for offset in 0..70u64 {
             assert!(
                 std::fs::create_dir(
@@ -3258,11 +3305,10 @@ mod concurrent_cli_worker_port {
             None
         );
 
-        let created = super::super::CodexSchemaTempFile::create_in_with_nonce(
+        let created = super::super::CodexSchemaTempFile::create_in_with_temp_id(
             &sandbox,
             r#"{"type":"object"}"#,
-            pid,
-            nonce,
+            &manual_temp_id,
         );
         assert!(created.is_ok(), "PID reuse with 70 stale dirs must never exhaust startup");
         drop(created);
@@ -3281,11 +3327,11 @@ mod concurrent_cli_worker_port {
             });
         assert!(dead_pid.is_some());
         if let Some(dead_pid) = dead_pid {
+            let os_temp_id = symbiote_runtime::OsTempIdPort::new();
             let current_pid = std::process::id();
             let sandbox = std::env::temp_dir().join(format!(
                 "symbiote-schema-bounded-sweep-{current_pid}-{}",
-                super::super::NEXT_CODEX_SCHEMA_ID
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                symbiote_runtime::TempIdPort::next_seq(&os_temp_id)
             ));
             assert!(std::fs::create_dir(&sandbox).is_ok());
 
@@ -3354,11 +3400,11 @@ mod concurrent_cli_worker_port {
             });
         assert!(dead_pid.is_some());
         if let Some(dead_pid) = dead_pid {
+            let os_temp_id = symbiote_runtime::OsTempIdPort::new();
             let current_pid = std::process::id();
             let sandbox = std::env::temp_dir().join(format!(
                 "symbiote-schema-sweep-over-4096-{current_pid}-{}",
-                super::super::NEXT_CODEX_SCHEMA_ID
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                symbiote_runtime::TempIdPort::next_seq(&os_temp_id)
             ));
             assert!(std::fs::create_dir(&sandbox).is_ok());
 
@@ -3415,8 +3461,7 @@ mod concurrent_cli_worker_port {
             // Also verify real ReadDir cursor persistence across multiple bounded pages.
             let paged_sandbox = std::env::temp_dir().join(format!(
                 "symbiote-schema-fs-paged-{current_pid}-{}",
-                super::super::NEXT_CODEX_SCHEMA_ID
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                symbiote_runtime::TempIdPort::next_seq(&os_temp_id)
             ));
             assert!(std::fs::create_dir(&paged_sandbox).is_ok());
             for idx in 0..600usize {

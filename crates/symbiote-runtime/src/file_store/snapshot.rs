@@ -4,12 +4,12 @@ use core::hash::Hash;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
 
 use crate::domain::{FormatVersion, PersistedArtifactKind};
 use crate::event_store::StoreError;
+use crate::temp_id::{OsTempIdPort, TempIdPort};
 
 use super::locking::{
     attach_cleanup_error, ensure_dir_durable_with, io_backend_error, parent_dir_or_dot,
@@ -18,8 +18,6 @@ use super::locking::{
 use super::platform::{OpenReadOnlyRegularError, open_readonly_regular_file, sync_dir};
 use super::wire::{check_json_nesting_depth, probe_store_format_version};
 use super::{MAX_CONTEXTS_FILE_BYTES, MAX_JSON_NESTING_DEPTH};
-
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,13 +50,47 @@ pub fn save_context_store<Item: Clone + Eq + serde::Serialize>(
     path: impl AsRef<Path>,
     store: &ContextStore<Item>,
 ) -> Result<(), StoreError> {
-    save_context_store_with_limit(path.as_ref(), store, MAX_CONTEXTS_FILE_BYTES)
+    save_context_store_with_temp_id(path, store, &OsTempIdPort::new())
 }
 
+/// Atomically persist `store` as JSON to `path` using an injected [`TempIdPort`]
+/// for deterministic temporary file naming.
+///
+/// # Errors
+///
+/// Returns [`StoreError::RecordTooLarge`] when serialization exceeds
+/// [`MAX_CONTEXTS_FILE_BYTES`], or [`StoreError::Backend`] when `path` is
+/// invalid or disk write, sync, or atomic rename fails.
+pub fn save_context_store_with_temp_id<Item: Clone + Eq + serde::Serialize, T: TempIdPort>(
+    path: impl AsRef<Path>,
+    store: &ContextStore<Item>,
+    temp_id: &T,
+) -> Result<(), StoreError> {
+    save_context_store_with_limit_and_temp_id(
+        path.as_ref(),
+        store,
+        MAX_CONTEXTS_FILE_BYTES,
+        temp_id,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn save_context_store_with_limit<Item: Clone + Eq + serde::Serialize>(
     path: &Path,
     store: &ContextStore<Item>,
     max_bytes: usize,
+) -> Result<(), StoreError> {
+    save_context_store_with_limit_and_temp_id(path, store, max_bytes, &OsTempIdPort::new())
+}
+
+pub(super) fn save_context_store_with_limit_and_temp_id<
+    Item: Clone + Eq + serde::Serialize,
+    T: TempIdPort,
+>(
+    path: &Path,
+    store: &ContextStore<Item>,
+    max_bytes: usize,
+    temp_id: &T,
 ) -> Result<(), StoreError> {
     let (parent, file_name) = resolve_context_target(path)?;
 
@@ -73,7 +105,7 @@ pub(super) fn save_context_store_with_limit<Item: Clone + Eq + serde::Serialize>
     };
     let bytes = encode_context_snapshot(&snapshot, max_bytes)?;
     ensure_dir_durable_with(parent, "create context store directory", sync_dir)?;
-    let tmp_path = next_temp_path(parent, file_name);
+    let tmp_path = next_temp_path_with(parent, file_name, temp_id);
     write_temp_and_rename(&tmp_path, path, &bytes)
 }
 
@@ -126,8 +158,17 @@ pub(super) fn encode_context_snapshot<T: serde::Serialize>(
 }
 
 pub(super) fn next_temp_path(parent: &Path, file_name: &str) -> PathBuf {
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()))
+    next_temp_path_with(parent, file_name, &OsTempIdPort::new())
+}
+
+pub(super) fn next_temp_path_with<T: TempIdPort>(
+    parent: &Path,
+    file_name: &str,
+    temp_id: &T,
+) -> PathBuf {
+    let owner_id = temp_id.owner_id().get();
+    let seq = temp_id.next_seq();
+    parent.join(format!(".{file_name}.tmp.{owner_id}.{seq}"))
 }
 
 pub(super) fn write_temp_and_rename(

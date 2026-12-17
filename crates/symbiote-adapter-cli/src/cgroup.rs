@@ -30,8 +30,10 @@ use core::num::NonZeroU32;
 use core::str::FromStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use symbiote_runtime::OsTempIdPort;
+use symbiote_runtime::TempIdPort;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View, int};
@@ -1173,23 +1175,25 @@ impl<F: CgroupV2Fs> Drop for CgroupV2Leaf<F> {
     }
 }
 
-#[cfg(target_os = "linux")]
-static OS_CGROUP_LEAF_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(target_os = "linux")]
-pub(crate) fn is_os_cgroup_v2_root_ready(root: &CgroupV2Root) -> bool {
-    is_delegated_cgroup_v2_root_ready(root, &OsCgroupV2Fs::new())
+/// Prepare a fresh delegated cgroup v2 leaf directory under `root` using an
+/// injectable [`CgroupV2Fs`] and [`TempIdPort`], returning `None` when `root`
+/// is not ready or leaf creation fails.
+#[must_use]
+pub fn prepare_cgroup_leaf_with_temp_id<F: CgroupV2Fs, T: TempIdPort>(
+    root: &CgroupV2Root,
+    fs: F,
+    temp_id: &T,
+) -> Option<CgroupV2Leaf<F>> {
+    if !is_delegated_cgroup_v2_root_ready(root, &fs) {
+        return None;
+    }
+    let leaf_name = CgroupLeafName::for_spawn(temp_id.owner_id(), temp_id.next_seq());
+    CgroupV2Leaf::prepare(root, &leaf_name, fs).ok()
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_os_cgroup_leaf(root: &CgroupV2Root) -> Option<CgroupV2Leaf<OsCgroupV2Fs>> {
-    if !is_os_cgroup_v2_root_ready(root) {
-        return None;
-    }
-    let parent_pid = NonZeroU32::new(std::process::id())?;
-    let seq = OS_CGROUP_LEAF_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let leaf_name = CgroupLeafName::for_spawn(parent_pid, seq);
-    CgroupV2Leaf::prepare(root, &leaf_name, OsCgroupV2Fs::new()).ok()
+    prepare_cgroup_leaf_with_temp_id(root, OsCgroupV2Fs::new(), &OsTempIdPort::new())
 }
 
 #[cfg(test)]

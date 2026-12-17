@@ -53,6 +53,21 @@ mod file_artifact_store {
             assert_eq!(store.max_bytes(), FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES);
             assert_eq!(store.max_artifacts(), FileArtifactStore::DEFAULT_MAX_ARTIFACTS);
             assert_eq!(store.max_total_bytes(), FileArtifactStore::DEFAULT_MAX_TOTAL_BYTES);
+
+            let custom_temp_id = crate::temp_id::ManualTempIdPort::new(
+                &dir.path,
+                core::num::NonZeroU32::MIN.saturating_add(50),
+            )
+            .with_initial_seq(12);
+            let mut custom_store =
+                FileArtifactStore::open_with_temp_id(&dir.path, custom_temp_id).ok()?;
+            assert_eq!(crate::temp_id::TempIdPort::owner_id(custom_store.temp_id()).get(), 51);
+            let custom_digest = custom_store.put(b"deterministic-temp-artifact").ok()?;
+            assert_eq!(custom_store.temp_id().peek_next_seq(), 13);
+            assert_eq!(
+                custom_store.get(&custom_digest),
+                ArtifactLookup::Available(b"deterministic-temp-artifact".to_vec())
+            );
             assert_eq!(store.stored_artifacts(), 0);
             assert_eq!(store.stored_total_bytes(), 0);
             assert!(!store.is_read_only());
@@ -516,7 +531,7 @@ mod file_artifact_store {
                     PidLiveness::Unknown
                 );
                 assert_eq!(
-                    super::super::probe_pid_liveness(std::process::id()),
+                    super::super::probe_pid_liveness(std::process::id(), std::process::id()),
                     PidLiveness::Alive
                 );
             }

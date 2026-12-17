@@ -11,7 +11,7 @@ use verin::ClosedSet as _;
 use super::{
     CgroupControlFile, CgroupLeafName, CgroupLeafState, CgroupProcsState, CgroupV2Error,
     CgroupV2Fs, CgroupV2Leaf, CgroupV2Root, MAX_CGROUP_LEAF_NAME_BYTES, MAX_CGROUP_V2_ROOT_BYTES,
-    OsCgroupV2Fs, is_delegated_cgroup_v2_root_ready,
+    OsCgroupV2Fs, is_delegated_cgroup_v2_root_ready, prepare_cgroup_leaf_with_temp_id,
 };
 use crate::runner::ContainmentTier;
 
@@ -982,5 +982,33 @@ mod cgroup_attachment_timing {
                 );
             }
         }
+    }
+}
+
+mod prepare_cgroup_leaf_with_temp_id {
+    use symbiote_runtime::ManualTempIdPort;
+
+    use super::*;
+
+    #[test]
+    fn allocates_deterministic_leaf_name_when_ready_and_returns_none_when_not_ready() {
+        let checked = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote").ok().map(|root| {
+            let owner = NonZeroU32::MIN.saturating_add(41);
+            let temp_id = ManualTempIdPort::new("/tmp", owner).with_initial_seq(7);
+
+            let fs_ready = MockCgroupV2Fs::new_ready();
+            let leaf = prepare_cgroup_leaf_with_temp_id(&root, fs_ready, &temp_id);
+            assert!(leaf.is_some());
+            if let Some(leaf) = leaf {
+                assert_eq!(leaf.leaf_dir(), Path::new("/sys/fs/cgroup/symbiote/symbiote-p42-7"));
+            }
+
+            let fs_not_ready = MockCgroupV2Fs::new_ready();
+            let _ = fs_not_ready.with_state(|state| {
+                state.root.kill = false;
+            });
+            assert!(prepare_cgroup_leaf_with_temp_id(&root, fs_not_ready, &temp_id).is_none());
+        });
+        assert_eq!(checked, Some(()));
     }
 }
