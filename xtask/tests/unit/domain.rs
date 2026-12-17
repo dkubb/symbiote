@@ -1,10 +1,12 @@
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use super::{
     AuditRuleId, AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain,
-    CoverageTotals, CrateEdge, CrateTier, DepSection, FullGitSha, GherkinStepKeyword, GitOid,
-    GlossaryScope, NonEmptyProvenanceField, PackageName, ProvenanceKey, PublicTraitKind,
-    ScenarioTag, SourceColumnNumber, SourceLineNumber, StaticCrateEdge, TaskId, TierDependencyKind,
+    CoverageTotals, CrateEdge, CrateTier, DEFAULT_MUTANT_TIMEOUT_SECS, DepSection, DstMutantsMode,
+    FullGitSha, GherkinStepKeyword, GitBaseRef, GitOid, GlossaryScope, LeadingDashError,
+    MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, MutantsPathFilter,
+    NonEmptyProvenanceField, PackageName, ProvenanceKey, PublicTraitKind, ScenarioTag,
+    SourceColumnNumber, SourceLineNumber, StaticCrateEdge, TaskId, TierDependencyKind,
     VerusLinkageTier,
 };
 
@@ -306,5 +308,61 @@ fn task_id_scenario_tag_provenance_and_audit_location_domains() -> Result<(), St
     assert!(AuditRuleId::try_new("pub-struct-bare-int-field".to_owned()).is_ok());
     assert!(AuditRuleId::try_new(String::new()).is_err());
     assert!(AuditRuleId::try_new("bad rule".to_owned()).is_err());
+    Ok(())
+}
+
+#[test]
+fn dst_mutants_domains_and_closed_set_enforce_bounds_and_flag_safety() -> Result<(), String> {
+    for &mode in DstMutantsMode::members() {
+        assert_eq!(DstMutantsMode::parse(mode.as_str()), Ok(mode));
+    }
+    assert!(!DstMutantsMode::Run.is_list_only());
+    assert!(DstMutantsMode::List.is_list_only());
+    assert!(DstMutantsMode::parse("check").is_err());
+
+    let default_timeout = MutantTimeoutSecs::default_timeout();
+    assert_eq!(default_timeout.as_u16(), DEFAULT_MUTANT_TIMEOUT_SECS);
+    assert_eq!(std::mem::size_of::<Option<MutantTimeoutSecs>>(), std::mem::size_of::<u16>());
+
+    assert_eq!(MutantTimeoutSecs::from_u16(0), None);
+    assert_eq!(MutantTimeoutSecs::from_u16(MIN_MUTANT_TIMEOUT_SECS - 1), None);
+    assert_eq!(MutantTimeoutSecs::from_u16(MAX_MUTANT_TIMEOUT_SECS + 1), None);
+
+    let min_timeout = MutantTimeoutSecs::from_u16(MIN_MUTANT_TIMEOUT_SECS)
+        .ok_or("min timeout should be valid")?;
+    let max_timeout = MutantTimeoutSecs::from_u16(MAX_MUTANT_TIMEOUT_SECS)
+        .ok_or("max timeout should be valid")?;
+    assert_eq!(min_timeout.as_u16(), MIN_MUTANT_TIMEOUT_SECS);
+    assert_eq!(max_timeout.as_u16(), MAX_MUTANT_TIMEOUT_SECS);
+
+    let nz_valid = NonZeroU16::new(45).ok_or("nonzero literal")?;
+    let valid_timeout = MutantTimeoutSecs::try_new(nz_valid).map_err(|e| e.to_string())?;
+    assert_eq!(valid_timeout.as_u16(), 45);
+    assert_eq!(format!("{valid_timeout}"), "45");
+    let nz_low = NonZeroU16::new(4).ok_or("nonzero literal")?;
+    assert!(MutantTimeoutSecs::try_new(nz_low).is_err());
+    let nz_high = NonZeroU16::new(601).ok_or("nonzero literal")?;
+    assert!(MutantTimeoutSecs::try_new(nz_high).is_err());
+
+    assert_eq!(format!("{LeadingDashError}"), "value must not start with `-`");
+
+    let base = GitBaseRef::try_new("  origin/main  ".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(base.as_str(), "origin/main");
+    assert!(GitBaseRef::try_new("HEAD~1".to_owned()).is_ok());
+    assert!(GitBaseRef::try_new("abcd1234~1..abcd1234".to_owned()).is_ok());
+    assert!(GitBaseRef::try_new("HEAD@{1}".to_owned()).is_ok());
+    assert!(GitBaseRef::try_new("   ".to_owned()).is_err());
+    assert!(GitBaseRef::try_new("--ext-diff".to_owned()).is_err());
+    assert!(GitBaseRef::try_new("origin main".to_owned()).is_err());
+    assert!(GitBaseRef::try_new("a".repeat(257)).is_err());
+
+    let filter = MutantsPathFilter::try_new("  crates/symbiote-runtime/src/*.rs  ".to_owned())
+        .map_err(|e| e.to_string())?;
+    assert_eq!(filter.as_str(), "crates/symbiote-runtime/src/*.rs");
+    assert!(MutantsPathFilter::try_new(String::new()).is_err());
+    assert!(MutantsPathFilter::try_new("   ".to_owned()).is_err());
+    assert!(MutantsPathFilter::try_new("--in-place".to_owned()).is_err());
+    assert!(MutantsPathFilter::try_new("crates/foo\nbar.rs".to_owned()).is_err());
+    assert!(MutantsPathFilter::try_new("a".repeat(513)).is_err());
     Ok(())
 }

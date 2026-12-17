@@ -45,6 +45,11 @@ coverage *args:
 dst-cov *args:
     cargo xtask dst-cov "$@"
 
+# Run opt-in diff-scoped DST mutation audit against symbiote-sim (never in ci)
+[positional-arguments]
+dst-mutants *args:
+    cargo xtask dst-mutants "$@"
+
 # Run cargo-deny supply-chain check
 deny:
     cargo xtask deny

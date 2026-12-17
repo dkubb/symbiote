@@ -1,7 +1,7 @@
 //! Verus-verified `verin` domain types, closed sets, and models for `xtask`.
 
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View, int, use_type_invariant};
@@ -484,6 +484,77 @@ pub enum AtomicCommitVerb {
     #[verin(wire = "Downgrade")]
     Downgrade,
 }
+
+/// Execution mode for `cargo xtask dst-mutants`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DstMutantsMode {
+    /// Execute diff-scoped mutations against `symbiote-sim --test sim_scenarios`.
+    #[verin(wire = "run")]
+    Run,
+    /// List selected mutants (`--list`) without compiling or executing tests.
+    #[verin(wire = "list")]
+    List,
+}
+
+/// Bounded per-mutant timeout in seconds (`5..=600`) for `cargo xtask dst-mutants`.
+///
+/// Backed by [`NonZeroU16`] so `0` is unrepresentable in layout and
+/// `Option<MutantTimeoutSecs>` carries zero size overhead.
+#[verin::domain(5..=600)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MutantTimeoutSecs(NonZeroU16);
+
+const _: () =
+    assert!(std::mem::size_of::<Option<MutantTimeoutSecs>>() == std::mem::size_of::<u16>());
+
+/// Typed error returned when a CLI argument value starts with `-` (option injection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LeadingDashError;
+
+impl fmt::Display for LeadingDashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("value must not start with `-`")
+    }
+}
+
+impl std::error::Error for LeadingDashError {}
+
+/// Pure `verin` predicate rejecting values that start with `-` to prevent CLI flag injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NoLeadingDash;
+
+impl verin::Predicate<str> for NoLeadingDash {
+    type Error = LeadingDashError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        if value.starts_with('-') { Err(LeadingDashError) } else { Ok(()) }
+    }
+}
+
+/// Validated Git base revision or range for `cargo xtask dst-mutants --base <REV>`
+/// (`1..=256` safe ASCII revision bytes, never starting with `-`).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=256),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | '/' | '~' | '^' | ':' | '@' | '{' | '}'),
+    predicate(NoLeadingDash),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitBaseRef(String);
+
+/// Validated path or glob filter for `cargo xtask dst-mutants --file <PATH>`
+/// (`1..=512` single-line printable bytes, never starting with `-`).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=512),
+    printable_line,
+    predicate(NoLeadingDash),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MutantsPathFilter(String);
 
 verin::verus! {
     impl AxisCounts {
@@ -1393,6 +1464,76 @@ verin::verus! {
                 1 <= out && out <= 1_000_000,
         {
             self.as_inner().get() as usize
+        }
+    }
+
+    /// Minimum permitted per-mutant timeout in seconds (`5`).
+    pub const MIN_MUTANT_TIMEOUT_SECS: u16 = 5;
+
+    /// Default per-mutant timeout in seconds (`120`).
+    pub const DEFAULT_MUTANT_TIMEOUT_SECS: u16 = 120;
+
+    /// Maximum permitted per-mutant timeout in seconds (`600`).
+    pub const MAX_MUTANT_TIMEOUT_SECS: u16 = 600;
+
+    /// Prove that [`DEFAULT_MUTANT_TIMEOUT_SECS`] lies within [`MutantTimeoutSecs`] bounds.
+    pub proof fn lemma_default_mutant_timeout_in_bounds()
+        ensures
+            MIN_MUTANT_TIMEOUT_SECS <= DEFAULT_MUTANT_TIMEOUT_SECS,
+            DEFAULT_MUTANT_TIMEOUT_SECS <= MAX_MUTANT_TIMEOUT_SECS,
+    {
+    }
+
+    impl MutantTimeoutSecs {
+        /// Construct the default per-mutant timeout (`120` seconds).
+        #[inline]
+        #[must_use]
+        pub const fn default_timeout() -> (out: Self)
+            ensures
+                out@ == DEFAULT_MUTANT_TIMEOUT_SECS,
+                MIN_MUTANT_TIMEOUT_SECS <= out@ && out@ <= MAX_MUTANT_TIMEOUT_SECS,
+        {
+            Self::const_new::<DEFAULT_MUTANT_TIMEOUT_SECS>()
+        }
+
+        /// Return the underlying per-mutant timeout in seconds (`5..=600`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u16(self) -> (out: u16)
+            ensures
+                out == self@,
+                MIN_MUTANT_TIMEOUT_SECS <= out && out <= MAX_MUTANT_TIMEOUT_SECS,
+        {
+            self.as_inner().get()
+        }
+
+        /// Construct a [`MutantTimeoutSecs`] from a raw `u16` in `5..=600`.
+        #[inline]
+        #[must_use]
+        pub fn from_u16(raw: u16) -> (out: Option<Self>)
+            ensures
+                (MIN_MUTANT_TIMEOUT_SECS <= raw && raw <= MAX_MUTANT_TIMEOUT_SECS) <==> out is Some,
+                out matches Some(val) ==> val@ == raw,
+        {
+            let nz = NonZeroU16::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    impl DstMutantsMode {
+        /// Specification predicate: `true` when `self` only lists mutants without running tests.
+        pub open spec fn spec_is_list_only(self) -> bool {
+            matches!(self, DstMutantsMode::List)
+        }
+
+        /// Return `true` when this mode only lists mutants without compiling or running tests.
+        #[inline]
+        #[must_use]
+        pub const fn is_list_only(self) -> (out: bool)
+            ensures
+                out == self.spec_is_list_only(),
+        {
+            matches!(self, Self::List)
         }
     }
 }

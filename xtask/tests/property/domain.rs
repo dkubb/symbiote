@@ -1,7 +1,8 @@
 use proptest::prelude::*;
 
 use super::{
-    AxisCounts, CoverageAxis, CoverageFloor, CoverageTotals, CrateTier, GitOid, ScenarioTag,
+    AxisCounts, CoverageAxis, CoverageFloor, CoverageTotals, CrateTier, GitOid,
+    MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, ScenarioTag,
     TierDependencyKind,
 };
 
@@ -158,6 +159,16 @@ proptest! {
         prop_assert!(parsed.is_ok());
         if let Ok(tag) = parsed {
             prop_assert_eq!(tag.to_string(), raw);
+        }
+    }
+
+    #[test]
+    fn mutant_timeout_secs_from_u16_accepts_iff_within_bounded_range(raw in 0u16..=1000) {
+        let parsed = MutantTimeoutSecs::from_u16(raw);
+        let in_bounds = (MIN_MUTANT_TIMEOUT_SECS..=MAX_MUTANT_TIMEOUT_SECS).contains(&raw);
+        prop_assert_eq!(parsed.is_some(), in_bounds);
+        if let Some(timeout) = parsed {
+            prop_assert_eq!(timeout.as_u16(), raw);
         }
     }
 }
