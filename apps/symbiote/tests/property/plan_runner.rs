@@ -109,11 +109,11 @@ mod compiled_binding_for_job {
                 9000u16..=9005,
             ]),
         ) {
-            let tmp = PropPlanDir::new();
-            prop_assert!(tmp.is_ok());
-            if let Ok(tmp) = tmp {
-                let file_path = tmp.0.join("diamond.yaml");
-                let yaml = "\
+            let Ok(tmp) = PropPlanDir::new() else {
+                return Err(TestCaseError::fail("failed to create PropPlanDir"));
+            };
+            let file_path = tmp.0.join("diamond.yaml");
+            let yaml = "\
 tasks:
 - id: T-A
   title: Branch A
@@ -128,27 +128,29 @@ tasks:
   - T-A
   - T-B
 ";
-                prop_assert!(fs::write(&file_path, yaml).is_ok());
-                if let (Some(raw), Ok(scope), Ok(tr)) = (
-                    file_path.to_str(),
-                    symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
-                    symbiote_petri::TransitionId::try_new(tr_raw),
-                ) && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                    && let Ok(compiled) =
-                        load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
-                {
-                    let cap =
-                        cap_raw.and_then(|c| symbiote_kernel::CapabilityId::try_new(c).ok());
-                    let actual = compiled_binding_for_job(&compiled, scope, tr, cap);
-                    if scope == symbiote_kernel::ROOT_SCOPE_ID {
-                        let expected = compiled
-                            .binding_for_transition(tr)
-                            .filter(|b| cap.is_none_or(|c| b.capability_id() == c));
-                        prop_assert_eq!(actual, expected);
-                    } else {
-                        prop_assert_eq!(actual, None);
-                    }
-                }
+            prop_assert!(fs::write(&file_path, yaml).is_ok());
+            let (Some(raw), Ok(scope), Ok(tr)) = (
+                file_path.to_str(),
+                symbiote_kernel::ScopeInstanceId::try_new(scope_raw),
+                symbiote_petri::TransitionId::try_new(tr_raw),
+            ) else {
+                return Err(TestCaseError::fail("failed to construct path/scope/transition"));
+            };
+            let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid PlanPath"));
+            };
+            let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable) else {
+                return Err(TestCaseError::fail("failed to compile diamond plan"));
+            };
+            let cap = cap_raw.and_then(|c| symbiote_kernel::CapabilityId::try_new(c).ok());
+            let actual = compiled_binding_for_job(&compiled, scope, tr, cap);
+            if scope == symbiote_kernel::ROOT_SCOPE_ID {
+                let expected = compiled
+                    .binding_for_transition(tr)
+                    .filter(|b| cap.is_none_or(|c| b.capability_id() == c));
+                prop_assert_eq!(actual, expected);
+            } else {
+                prop_assert_eq!(actual, None);
             }
         }
     }
@@ -277,75 +279,77 @@ mod format_fact_progress_ndjson_with_diagnostic {
             exit_raw in prop::option::of(1u8..=255),
             detail_raw in prop::option::of("[a-zA-Z0-9 _.:/-]{1,40}"),
         ) {
-            let tmp = PropPlanDir::new();
-            prop_assert!(tmp.is_ok());
-            if let Ok(tmp) = tmp {
-                let file_path = tmp.0.join("single.yaml");
-                let yaml = "tasks:\n- id: T-1\n  title: Task 1\n  status: pending\n";
-                prop_assert!(fs::write(&file_path, yaml).is_ok());
-                if let (Some(raw), Ok(e1)) =
-                    (file_path.to_str(), symbiote_event_log::EventId::try_new(1, 1))
-                    && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                    && let Ok(compiled) =
-                        load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
-                {
-                    let reason = FailureKind::members()[reason_idx];
-                    let diag = class_idx.and_then(|idx| {
-                        let class = CliFailureClass::members()[idx];
-                        let exit = if class == CliFailureClass::ProcessExit {
-                            Some(
-                                exit_raw
-                                    .map(ExitCode::new)
-                                    .filter(|c| c.as_u8() != 0)
-                                    .map_or(ProcessExit::Signaled, ProcessExit::Exited),
-                            )
-                        } else {
-                            None
-                        };
-                        let detail = detail_raw
-                            .as_ref()
-                            .and_then(|s| CliFailureSummary::try_new(s.clone()).ok());
-                        CliFailureDiagnostic::try_new(class, exit, detail).ok()
-                    });
-                    let mut log = symbiote_event_log::EventLog::new();
-                    if let Ok(accepted) = log.restore_accepted(
-                        e1,
-                        symbiote_kernel::Fact::JobFailed {
-                            job: symbiote_kernel::JobId::const_new::<1>(),
-                            reason,
-                            causes: vec![],
-                        },
-                    ) {
-                        let line = format_fact_progress_ndjson_with_diagnostic(
-                            &accepted,
-                            &compiled,
-                            diag.as_ref(),
-                        );
-                        prop_assert!(!line.contains('\n'));
-                        let parsed = serde_json::from_str::<serde_json::Value>(&line);
-                        prop_assert!(parsed.is_ok());
-                        if let Ok(val) = parsed {
-                            prop_assert_eq!(val["format_version"].as_u64(), Some(1));
-                            prop_assert_eq!(val["event"].as_str(), Some("job_failed"));
-                            prop_assert_eq!(val["reason"].as_str(), Some(reason.as_str()));
-                            let expected_class =
-                                diag.as_ref().map_or(reason.as_str(), |d| d.class().as_str());
-                            prop_assert_eq!(val["failure_class"].as_str(), Some(expected_class));
-                            let expected_exit = diag
-                                .as_ref()
-                                .and_then(CliFailureDiagnostic::exit)
-                                .and_then(ProcessExit::exit_code)
-                                .map_or(serde_json::Value::Null, |c| {
-                                    serde_json::Value::from(u64::from(c.as_u8()))
-                                });
-                            prop_assert_eq!(val.get("exit_code"), Some(&expected_exit));
-                            prop_assert!(val["diagnostic"].as_str().is_some_and(|s| !s.is_empty()));
-                            if let Some(d) = diag.as_ref() {
-                                prop_assert_eq!(val["diagnostic"].as_str(), Some(d.summary()));
-                            }
-                        }
-                    }
-                }
+            let Ok(tmp) = PropPlanDir::new() else {
+                return Err(TestCaseError::fail("failed to create PropPlanDir"));
+            };
+            let file_path = tmp.0.join("single.yaml");
+            let yaml = "tasks:\n- id: T-1\n  title: Task 1\n  status: pending\n";
+            prop_assert!(fs::write(&file_path, yaml).is_ok());
+            let (Some(raw), Ok(e1)) =
+                (file_path.to_str(), symbiote_event_log::EventId::try_new(1, 1))
+            else {
+                return Err(TestCaseError::fail("invalid path or EventId"));
+            };
+            let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid PlanPath"));
+            };
+            let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable) else {
+                return Err(TestCaseError::fail("failed to compile plan"));
+            };
+            let reason = FailureKind::members()[reason_idx];
+            let diag = class_idx.and_then(|idx| {
+                let class = CliFailureClass::members()[idx];
+                let exit = if class == CliFailureClass::ProcessExit {
+                    Some(
+                        exit_raw
+                            .map(ExitCode::new)
+                            .filter(|c| c.as_u8() != 0)
+                            .map_or(ProcessExit::Signaled, ProcessExit::Exited),
+                    )
+                } else {
+                    None
+                };
+                let detail = detail_raw
+                    .as_ref()
+                    .and_then(|s| CliFailureSummary::try_new(s.clone()).ok());
+                CliFailureDiagnostic::try_new(class, exit, detail).ok()
+            });
+            let mut log = symbiote_event_log::EventLog::new();
+            let Ok(accepted) = log.restore_accepted(
+                e1,
+                symbiote_kernel::Fact::JobFailed {
+                    job: symbiote_kernel::JobId::const_new::<1>(),
+                    reason,
+                    causes: vec![],
+                },
+            ) else {
+                return Err(TestCaseError::fail("failed to restore accepted JobFailed"));
+            };
+            let line = format_fact_progress_ndjson_with_diagnostic(
+                &accepted,
+                &compiled,
+                diag.as_ref(),
+            );
+            prop_assert!(!line.contains('\n'));
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                return Err(TestCaseError::fail("failed to parse NDJSON line"));
+            };
+            prop_assert_eq!(val["format_version"].as_u64(), Some(1));
+            prop_assert_eq!(val["event"].as_str(), Some("job_failed"));
+            prop_assert_eq!(val["reason"].as_str(), Some(reason.as_str()));
+            let expected_class = diag.as_ref().map_or(reason.as_str(), |d| d.class().as_str());
+            prop_assert_eq!(val["failure_class"].as_str(), Some(expected_class));
+            let expected_exit = diag
+                .as_ref()
+                .and_then(CliFailureDiagnostic::exit)
+                .and_then(ProcessExit::exit_code)
+                .map_or(serde_json::Value::Null, |c| {
+                    serde_json::Value::from(u64::from(c.as_u8()))
+                });
+            prop_assert_eq!(val.get("exit_code"), Some(&expected_exit));
+            prop_assert!(val["diagnostic"].as_str().is_some_and(|s| !s.is_empty()));
+            if let Some(d) = diag.as_ref() {
+                prop_assert_eq!(val["diagnostic"].as_str(), Some(d.summary()));
             }
         }
     }
@@ -361,49 +365,48 @@ mod build_plan_router {
         fn resolves_any_relative_worktree_under_plan_parent_dir(
             wt_name in "wt-[a-z0-9]{1,12}",
         ) {
-            let tmp = PropPlanDir::new();
-            prop_assert!(tmp.is_ok());
-            if let Ok(tmp) = tmp {
-                let plan_dir = tmp.0.join("nested");
-                prop_assert!(fs::create_dir_all(&plan_dir).is_ok());
-                let file_path = plan_dir.join("plan.yaml");
-                let yaml = format!(
-                    "tasks:\n- id: T-1\n  title: Task 1\n  status: pending\n  git_worktree_path: {wt_name}\n"
-                );
-                prop_assert!(fs::write(&file_path, yaml).is_ok());
-                if let Some(raw) = file_path.to_str()
-                    && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                    && let Ok(compiled) =
-                        load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
-                {
-                    let res = build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun);
-                    prop_assert!(res.is_ok());
-                    if let Ok((router, steps)) = res {
-                        let canon_plan_dir = fs::canonicalize(&plan_dir);
-                        prop_assert!(canon_plan_dir.is_ok());
-                        if let Ok(canon_plan_dir) = canon_plan_dir {
-                            let expected = canon_plan_dir.join(&wt_name);
-                            prop_assert_eq!(
-                                steps[0]
-                                    .working_dir()
-                                    .map(symbiote_adapter_cli::WorkingDir::as_str),
-                                expected.to_str()
-                            );
-                        }
-                        let root_key = symbiote_adapter_cli::TaskRouteKey::root(
-                            steps[0].transition_id(),
-                            steps[0].capability_id(),
-                        );
-                        let child_key = symbiote_adapter_cli::TaskRouteKey::new(
-                            symbiote_kernel::ScopeInstanceId::const_new::<2>(),
-                            steps[0].transition_id(),
-                            steps[0].capability_id(),
-                        );
-                        prop_assert!(router.get(root_key).is_some());
-                        prop_assert_eq!(router.get(child_key), None);
-                    }
-                }
-            }
+            let Ok(tmp) = PropPlanDir::new() else {
+                return Err(TestCaseError::fail("failed to create PropPlanDir"));
+            };
+            let plan_dir = tmp.0.join("nested");
+            prop_assert!(fs::create_dir_all(&plan_dir).is_ok());
+            let file_path = plan_dir.join("plan.yaml");
+            let yaml = format!(
+                "tasks:\n- id: T-1\n  title: Task 1\n  status: pending\n  git_worktree_path: {wt_name}\n"
+            );
+            prop_assert!(fs::write(&file_path, yaml).is_ok());
+            let Some(raw) = file_path.to_str() else {
+                return Err(TestCaseError::fail("non-UTF-8 plan path"));
+            };
+            let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid PlanPath"));
+            };
+            let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable) else {
+                return Err(TestCaseError::fail("failed to compile plan"));
+            };
+            let Ok((router, steps)) = build_plan_router(&plan_path, &compiled, ExecutionMode::DryRun)
+            else {
+                return Err(TestCaseError::fail("failed to build plan router"));
+            };
+            let Ok(canon_plan_dir) = fs::canonicalize(&plan_dir) else {
+                return Err(TestCaseError::fail("failed to canonicalize plan dir"));
+            };
+            let expected = canon_plan_dir.join(&wt_name);
+            prop_assert_eq!(
+                steps[0].working_dir().map(symbiote_adapter_cli::WorkingDir::as_str),
+                expected.to_str()
+            );
+            let root_key = symbiote_adapter_cli::TaskRouteKey::root(
+                steps[0].transition_id(),
+                steps[0].capability_id(),
+            );
+            let child_key = symbiote_adapter_cli::TaskRouteKey::new(
+                symbiote_kernel::ScopeInstanceId::const_new::<2>(),
+                steps[0].transition_id(),
+                steps[0].capability_id(),
+            );
+            prop_assert!(router.get(root_key).is_some());
+            prop_assert_eq!(router.get(child_key), None);
         }
     }
 }
@@ -457,86 +460,85 @@ mod execute_plan_with_spawner_and_clock {
             count in 1usize..=8,
             cap in 1usize..=8,
         ) {
-            let tmp = PropPlanDir::new();
-            prop_assert!(tmp.is_ok());
-            if let Ok(tmp) = tmp {
-                let mut yaml = String::from("tasks:\n");
-                for idx in 1..=count {
-                    let _ = writeln!(yaml, "- id: T-{idx}\n  title: Task {idx}\n  status: pending");
-                }
-                let file_path = tmp.0.join("plan.yaml");
-                prop_assert!(fs::write(&file_path, yaml).is_ok());
-                if let (Some(raw), Ok(capacity)) = (file_path.to_str(), Capacity::try_new(cap))
-                    && let Ok(plan_path) = PlanPath::try_new(raw.to_owned())
-                {
-                    let base_opts = RunPlanOptions {
-                        plan_path,
-                        provider: CliProviderChoice::Agy,
-                        worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
-        env_passthrough: crate::CliEnvPassthrough::empty(),
-                        model: None,
-                        capacity: PlanCapacity::Explicit(capacity),
-                        filter: PlanFilterMode::Runnable,
-                        catalog: crate::cli::CatalogMode::None,
-                        state_dir: None,
-                        resume: ResumeMode::Fresh,
-                        execution_mode: ExecutionMode::DryRun,
-                        max_ticks: MaxTicks::const_new::<256>(),
-                        poll_ms: PollIntervalMs::const_new::<1>(),
-                        max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
-                        format: OutputFormat::Json,
+            let Ok(tmp) = PropPlanDir::new() else {
+                return Err(TestCaseError::fail("failed to create PropPlanDir"));
+            };
+            let mut yaml = String::from("tasks:\n");
+            for idx in 1..=count {
+                let _ = writeln!(yaml, "- id: T-{idx}\n  title: Task {idx}\n  status: pending");
+            }
+            let file_path = tmp.0.join("plan.yaml");
+            prop_assert!(fs::write(&file_path, yaml).is_ok());
+            let (Some(raw), Ok(capacity)) = (file_path.to_str(), Capacity::try_new(cap)) else {
+                return Err(TestCaseError::fail("invalid path or capacity"));
+            };
+            let Ok(plan_path) = PlanPath::try_new(raw.to_owned()) else {
+                return Err(TestCaseError::fail("invalid PlanPath"));
+            };
+            let base_opts = RunPlanOptions {
+                plan_path,
+                provider: CliProviderChoice::Agy,
+                worker_mode: symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                env_passthrough: crate::CliEnvPassthrough::empty(),
+                model: None,
+                capacity: PlanCapacity::Explicit(capacity),
+                filter: PlanFilterMode::Runnable,
+                catalog: crate::cli::CatalogMode::None,
+                state_dir: None,
+                resume: ResumeMode::Fresh,
+                execution_mode: ExecutionMode::DryRun,
+                max_ticks: MaxTicks::const_new::<256>(),
+                poll_ms: PollIntervalMs::const_new::<1>(),
+                max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
+                format: OutputFormat::Json,
+            };
+            for (catalog, worker_mode, expect_err_field) in [
+                (
+                    crate::cli::CatalogMode::None,
+                    symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                    None,
+                ),
+                (
+                    crate::cli::CatalogMode::None,
+                    symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
+                    (count > 1 && cap > 1).then_some("working_dir"),
+                ),
+                (
+                    crate::cli::CatalogMode::Starter,
+                    symbiote_adapter_cli::CliExecutionMode::ReadOnly,
+                    None,
+                ),
+                (
+                    crate::cli::CatalogMode::Starter,
+                    symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
+                    Some("catalog"),
+                ),
+            ] {
+                let case_opts = RunPlanOptions { worker_mode, catalog, ..base_opts.clone() };
+                let out = execute_plan_with_spawner(
+                    &case_opts,
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    std::thread::sleep,
+                    |_| {},
+                );
+                if let Some(expected_field) = expect_err_field {
+                    let matches_err = matches!(
+                        out,
+                        Err(crate::AppError::InvalidConfig { field, .. })
+                            if field == expected_field
+                    );
+                    prop_assert!(matches_err);
+                } else {
+                    let Ok(PlanExecutionOutput::DryRun(dry)) = out else {
+                        return Err(TestCaseError::fail(format!(
+                            "expected DryRun output, got {out:?}"
+                        )));
                     };
-                    for (catalog, worker_mode, expect_err_field) in [
-                        (
-                            crate::cli::CatalogMode::None,
-                            symbiote_adapter_cli::CliExecutionMode::ReadOnly,
-                            None,
-                        ),
-                        (
-                            crate::cli::CatalogMode::None,
-                            symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
-                            (count > 1 && cap > 1).then_some("working_dir"),
-                        ),
-                        (
-                            crate::cli::CatalogMode::Starter,
-                            symbiote_adapter_cli::CliExecutionMode::ReadOnly,
-                            None,
-                        ),
-                        (
-                            crate::cli::CatalogMode::Starter,
-                            symbiote_adapter_cli::CliExecutionMode::WorkspaceWrite,
-                            Some("catalog"),
-                        ),
-                    ] {
-                        let case_opts =
-                            RunPlanOptions { worker_mode, catalog, ..base_opts.clone() };
-                        let out = execute_plan_with_spawner(
-                            &case_opts,
-                            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                            |_| {},
-                            |_| {},
-                        );
-                        if let Some(expected_field) = expect_err_field {
-                            let matches_err = matches!(
-                                out,
-                                Err(crate::AppError::InvalidConfig { field, .. })
-                                    if field == expected_field
-                            );
-                            prop_assert!(matches_err);
-                        } else {
-                            prop_assert!(out.is_ok());
-                            if let Ok(PlanExecutionOutput::DryRun(dry)) = out {
-                                prop_assert_eq!(dry.task_count.into_inner(), count);
-                                let expected_synthetic = usize::from(count > 1) * 2;
-                                prop_assert_eq!(
-                                    dry.transition_count.into_inner(),
-                                    count + expected_synthetic
-                                );
-                                prop_assert_eq!(dry.has_plan_fork.is_present(), count > 1);
-                                prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
-                            }
-                        }
-                    }
+                    prop_assert_eq!(dry.task_count.into_inner(), count);
+                    let expected_synthetic = usize::from(count > 1) * 2;
+                    prop_assert_eq!(dry.transition_count.into_inner(), count + expected_synthetic);
+                    prop_assert_eq!(dry.has_plan_fork.is_present(), count > 1);
+                    prop_assert_eq!(dry.has_plan_join.is_present(), count > 1);
                 }
             }
         }
@@ -995,33 +997,34 @@ mod execute_plan_with_spawner_and_clock {
                 }
             }
 
-            if let Ok(program) = ProgramName::try_new("agy".to_owned()) {
-                let spec = CommandSpec {
-                    program,
-                    args: CommandArgs::empty(),
-                    stdin: CommandStdin::empty(),
-                    working_dir: None,
-                };
-                let clock = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
-                let mut pinned = super::super::PinnedWorktreeSpawner::new(
-                    PropPinnedSpy::default(),
-                    PropSteppingClock {
-                        clock,
-                        step_ms: delay_ms,
-                        calls: std::sync::atomic::AtomicUsize::new(0),
-                    },
-                );
-                let limit = CliTimeoutSecs::const_new::<5>();
-                let res = pinned.spawn_with_budget(&spec, limit, budget_ms);
-                let remaining = budget_ms.saturating_sub(delay_ms);
-                if remaining == 0 {
-                    let is_timeout = matches!(res, Err(ProcessError::TimedOut { .. }));
-                    prop_assert!(is_timeout);
-                    prop_assert_eq!(pinned.inner.observed_budget_ms, None);
-                } else {
-                    prop_assert!(res.is_ok());
-                    prop_assert_eq!(pinned.inner.observed_budget_ms, Some(remaining));
-                }
+            let Ok(program) = ProgramName::try_new("agy".to_owned()) else {
+                return Err(TestCaseError::fail("invalid ProgramName"));
+            };
+            let spec = CommandSpec {
+                program,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let clock = std::sync::Arc::new(symbiote_runtime::ManualClock::new());
+            let mut pinned = super::super::PinnedWorktreeSpawner::new(
+                PropPinnedSpy::default(),
+                PropSteppingClock {
+                    clock,
+                    step_ms: delay_ms,
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                },
+            );
+            let limit = CliTimeoutSecs::const_new::<5>();
+            let res = pinned.spawn_with_budget(&spec, limit, budget_ms);
+            let remaining = budget_ms.saturating_sub(delay_ms);
+            if remaining == 0 {
+                let is_timeout = matches!(res, Err(ProcessError::TimedOut { .. }));
+                prop_assert!(is_timeout);
+                prop_assert_eq!(pinned.inner.observed_budget_ms, None);
+            } else {
+                prop_assert!(res.is_ok());
+                prop_assert_eq!(pinned.inner.observed_budget_ms, Some(remaining));
             }
         }
 
@@ -1412,7 +1415,7 @@ mod execute_plan_with_spawner_and_clock {
             let resumed = execute_plan_with_spawner(
                 &resume_opts,
                 ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                |_| {},
+                std::thread::sleep,
                 |_| {},
             );
             prop_assert!(resumed.is_err());
