@@ -3895,10 +3895,8 @@ tasks:
                                 operation: "probe event log lock",
                                 detail: err.to_string(),
                             })?;
-                        observed_event_lock = matches!(
-                            ev_probe.try_lock_shared(),
-                            Err(fs::TryLockError::WouldBlock)
-                        );
+                        observed_event_lock =
+                            matches!(ev_probe.try_lock_shared(), Err(fs::TryLockError::WouldBlock));
                         let ctx_probe = fs::OpenOptions::new()
                             .read(true)
                             .append(true)
@@ -4028,8 +4026,13 @@ tasks:
                 oversized_opts.capacity.resolve_fresh(),
                 &base_dir,
             );
-            oversized_bindings.bindings[0].description =
-                Some("a".repeat(super::super::MAX_PLAN_BINDINGS_BYTES + 1));
+            let raw_desc = "\u{0001}".repeat(super::super::MAX_PLAN_BINDINGS_BYTES / 6 + 1024);
+            assert!(raw_desc.len() < super::super::MAX_PLAN_BINDINGS_BYTES);
+            oversized_bindings.bindings[0].description = Some(raw_desc);
+            assert!(
+                serde_json::to_vec(&oversized_bindings).ok()?.len()
+                    > super::super::MAX_PLAN_BINDINGS_BYTES
+            );
 
             let make_worker = || {
                 let mut cfg = super::super::build_cli_provider_config(
@@ -4040,16 +4043,12 @@ tasks:
                 );
                 cfg.working_dir = Some(base_dir.clone());
                 let clock = Arc::new(symbiote_runtime::ManualClock::new());
-                super::super::ConcurrentCliWorkerPort::with_clock(
-                    cfg,
-                    super::super::PinnedWorktreeSpawner::new(
-                        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                        Arc::clone(&clock),
-                    ),
-                    clock,
-                    Vec::new(),
-                )
-                .with_task_router(router.clone())
+                let spawner = super::super::PinnedWorktreeSpawner::new(
+                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+                    Arc::clone(&clock),
+                );
+                super::super::ConcurrentCliWorkerPort::with_clock(cfg, spawner, clock, Vec::new())
+                    .with_task_router(router.clone())
             };
             let params = super::super::PlanLoopParams {
                 options: &oversized_opts,
@@ -4067,7 +4066,7 @@ tasks:
                     &oversized_bindings,
                     &params,
                     make_worker(),
-                    &mut |_| {},
+                    &mut std::thread::sleep,
                     &mut |_| {},
                 ),
                 Err(AppError::InvalidConfig { field: "plan_bindings", ref detail })
@@ -4084,7 +4083,7 @@ tasks:
                     &oversized_bindings,
                     &params,
                     make_worker(),
-                    &mut |_| {},
+                    &mut std::thread::sleep,
                     &mut |_| {},
                 ),
                 Err(AppError::InvalidConfig { field: "plan_bindings", .. })
@@ -5372,9 +5371,13 @@ tasks:
 
             // Helper lock-error branches: cleanup_uninspected, rollback, verify_temp, verify_pub.
             let probe_path = err_dir.join("probe.tmp");
-            let (probe_file, probe_id) =
-                super::super::create_temp_plan_bindings_file(&anchor, &err_dir, &probe_path, &mut rm)
-                    .ok()?;
+            let (probe_file, probe_id) = super::super::create_temp_plan_bindings_file(
+                &anchor,
+                &err_dir,
+                &probe_path,
+                &mut rm,
+            )
+            .ok()?;
             let primary = AppError::Io {
                 operation: "inspect temporary plan bindings file",
                 detail: "primary".to_owned(),
@@ -5554,11 +5557,8 @@ tasks:
                 detail: "retry meta fail".to_owned(),
             };
             let owned_path = dir.join("owned.tmp");
-            let owned_file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&owned_path)
-                .ok()?;
+            let owned_file =
+                fs::OpenOptions::new().create_new(true).write(true).open(&owned_path).ok()?;
             let owned_identity = super::super::PlanFileIdentity::from_file_with(
                 &owned_file,
                 &owned_path,
