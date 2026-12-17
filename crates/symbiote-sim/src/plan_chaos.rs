@@ -8,7 +8,7 @@ use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use symbiote_atlas::InMemoryPatternCatalog;
-use symbiote_context::{Context, ContextId, ContextStore};
+use symbiote_context::{ContextId, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
 use symbiote_petri::{GuardTag, PlaceId, PortKind, TransitionId, WorkflowNet};
 use symbiote_plan::{
@@ -935,7 +935,7 @@ fn execute_compiled_plan<R: Ranker + Clone>(
         SchedulerPolicy::new(opts.capacity, ranker.clone()),
         ContextStore::new(),
     );
-    let init = Context::singleton("plan-root".to_owned());
+    let init = sim_context!("plan-root");
     let mut metrics = PlanRunMetrics {
         ticks: 0,
         crashes_recovered: 0,

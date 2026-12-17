@@ -346,9 +346,6 @@ pub(super) fn validate_initial_context_for_store(
     contexts: &ContextStore<String>,
     initial_context: &Context<String>,
 ) -> Result<(), AppError> {
-    initial_context
-        .check_byte_limit()
-        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
     let mut probe = contexts.clone();
     let _ = probe
         .intern(initial_context.clone())

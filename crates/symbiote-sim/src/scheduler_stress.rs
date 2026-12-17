@@ -1,7 +1,7 @@
 //! Capacity saturation (`Blocked`) and multi-policy differential `Scheduler` DST scenario.
 
 use symbiote_atlas::{InMemoryPatternCatalog, fan_out_join};
-use symbiote_context::{Context, ContextStore};
+use symbiote_context::ContextStore;
 use symbiote_event_log::EventId;
 use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, JobPhase, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
@@ -173,7 +173,7 @@ impl SchedulerStressScenario {
             |workflow| {
                 let catalog = InMemoryPatternCatalog::new();
                 let worker = Self::build_worker(seed, profile);
-                let initial_context = Context::singleton("goal".to_owned());
+                let initial_context = sim_context!("goal");
                 let store = FaultyEventLogStore::new(
                     SimSeed(seed.as_u64() ^ 0x3c6e_f372_fe94_f82b),
                     profile.store_fault_pct,

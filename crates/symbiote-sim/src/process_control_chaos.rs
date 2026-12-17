@@ -26,7 +26,7 @@ use symbiote_adapter_cli::{
     TerminationProofBasis, WorkingDir,
 };
 use symbiote_atlas::InMemoryPatternCatalog;
-use symbiote_context::{Context, ContextStore};
+use symbiote_context::ContextStore;
 use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
@@ -727,7 +727,7 @@ pub fn run_process_control_chaos(
     );
 
     let mut store_faults_recovered = 0usize;
-    let init = Context::singleton("goal".to_owned());
+    let init = sim_context!("goal");
     start_session_with_retries(
         &mut coord,
         SessionId::const_new::<600>(),
@@ -943,7 +943,7 @@ pub fn run_setsid_containment_chaos(
     );
 
     let mut store_faults_recovered = 0usize;
-    let init = Context::singleton("goal".to_owned());
+    let init = sim_context!("goal");
     start_session_with_retries(
         &mut coord,
         SessionId::const_new::<601>(),
@@ -1029,7 +1029,7 @@ fn build_clock_deadline_router(routed_wd: &WorkingDir) -> Option<CapabilityTaskR
         TaskRouteKey::root(TransitionId::const_new::<1>(), CAP_DEADLINE_FORK),
         TaskRoute::Synthetic(SyntheticOutcome::new(
             GuardTag::const_new::<1>(),
-            Context::singleton("fork".to_owned()),
+            sim_context!("fork"),
         )),
     ));
     PromptText::try_new("Execute main branch inside routed working dir.".to_owned()).ok().map(
@@ -1160,7 +1160,7 @@ fn build_clock_deadline_coordinator(
                     .start_session(
                         SessionId::const_new::<621>(),
                         wf,
-                        Context::singleton("goal".to_owned()),
+                        sim_context!("goal"),
                         GuardTag::const_new::<1>(),
                     )
                     .is_ok(),

@@ -68,8 +68,10 @@ verin::verus! {
         }
         proof {
             assert(combined@ =~= base@ + suffix@);
+            assert(combined@.len() <= MAX_CONTEXT_ITEMS);
         }
-        Context::try_new(combined)
+        let total_bytes = combined.len() * 8;
+        Context::from_verified_parts(combined, total_bytes)
     }
 
     /// Lifts a slice of slices into a sequence of sequences for specifications.
@@ -698,6 +700,7 @@ verin::verus! {
                 join_singleton_is_identity(inputs_in_port_order@[0]@);
             }
         }
-        Context::try_new(joined)
+        let total_bytes = joined.len() * 8;
+        Context::from_verified_parts(joined, total_bytes)
     }
 }

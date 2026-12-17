@@ -1003,11 +1003,11 @@ pub(super) mod execution_state {
         #[test]
         fn validates_multi_port_enter_and_reject_admissible_composite() {
             let mut store = ContextStore::<usize>::new();
-            let seed_id = store.intern(Context::singleton(1)).ok();
+            let seed_id = Context::try_singleton(1).ok().and_then(|c| store.intern(c).ok());
             let left_id = Context::try_new(vec![1, 2]).ok().and_then(|c| store.intern(c).ok());
             let right_id = Context::try_new(vec![1, 3]).ok().and_then(|c| store.intern(c).ok());
             let joined_id = Context::try_new(vec![1, 2, 3]).ok().and_then(|c| store.intern(c).ok());
-            let unrelated_id = store.intern(Context::singleton(99)).ok();
+            let unrelated_id = Context::try_singleton(99).ok().and_then(|c| store.intern(c).ok());
             let checked = two_branch_composite_wf()
                 .zip(seed_id.zip(left_id).zip(right_id.zip(joined_id)).zip(unrelated_id))
                 .and_then(|(wf, (((seed, left), (right, joined)), unrelated))| {

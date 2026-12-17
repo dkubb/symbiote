@@ -5344,10 +5344,10 @@ mod concurrent_cli_worker_port {
             TransitionId::const_new::<2>(),
             CapabilityId::const_new::<2>(),
         );
-        let syn_outcome = SyntheticOutcome::new(
-            GuardTag::const_new::<7>(),
-            Context::singleton("syn-ok".to_owned()),
-        );
+        let Some(syn_ctx) = Context::try_singleton("syn-ok".to_owned()).ok() else {
+            return;
+        };
+        let syn_outcome = SyntheticOutcome::new(GuardTag::const_new::<7>(), syn_ctx);
         let mut router = CapabilityTaskRouter::new();
         drop(router.insert(key_syn, TaskRoute::Synthetic(syn_outcome.clone())));
         drop(router.insert(key_cli, TaskRoute::Cli(CliTaskRoute::new(None, None))));

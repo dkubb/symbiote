@@ -8,8 +8,10 @@ use proptest::prelude::*;
 #[cfg(any(feature = "serde", feature = "proptest"))]
 use super::EffectiveInput;
 use super::{
-    Context, ContextError, ContextId, ContextItemBytes, ContextStore, ContextStoreError,
-    MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit,
+    BoundedStaticStr, Context, ContextError, ContextId, ContextItemBytes, ContextStore,
+    ContextStoreError, EXPECTED_MAX_CONTEXT_ITEMS, EXPECTED_MAX_CONTEXT_STORE_ENTRIES,
+    EXPECTED_MAX_CONTEXT_TOTAL_BYTES, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES,
+    MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit,
 };
 
 #[test]
@@ -47,7 +49,8 @@ fn context_error_closed_set_round_trip_and_display() {
 }
 
 #[test]
-fn context_item_bytes_and_check_byte_limit_enforce_bound() {
+fn context_item_bytes_and_try_new_enforce_byte_bound_by_construction() {
+    #[derive(Debug, PartialEq, Eq)]
     struct SyntheticBytes(usize);
 
     impl ContextItemBytes for SyntheticBytes {
@@ -61,6 +64,10 @@ fn context_item_bytes_and_check_byte_limit_enforce_bound() {
     }
 
     let checked = (|| -> Option<()> {
+        assert_eq!(EXPECTED_MAX_CONTEXT_ITEMS * 2, MAX_CONTEXT_ITEMS);
+        assert_eq!(EXPECTED_MAX_CONTEXT_TOTAL_BYTES * 2, MAX_CONTEXT_TOTAL_BYTES);
+        assert_eq!(EXPECTED_MAX_CONTEXT_STORE_ENTRIES * 2 - 1, MAX_CONTEXT_STORE_ENTRIES);
+
         assert_eq!("abc".context_item_bytes(), 3);
         assert_eq!(alloc::string::String::from("hello").context_item_bytes(), 5);
         assert_eq!(vec![1u8, 2, 3, 4].context_item_bytes(), 4);
@@ -77,18 +84,15 @@ fn context_item_bytes_and_check_byte_limit_enforce_bound() {
         ])
         .ok()?;
         assert_eq!(exact.total_payload_bytes(), MAX_CONTEXT_TOTAL_BYTES);
-        assert_eq!(exact.check_byte_limit(), Ok(MAX_CONTEXT_TOTAL_BYTES));
 
-        let over_by_one =
-            Context::try_new(vec![SyntheticBytes(MAX_CONTEXT_TOTAL_BYTES), SyntheticBytes(1)])
-                .ok()?;
-        assert_eq!(over_by_one.total_payload_bytes(), MAX_CONTEXT_TOTAL_BYTES + 1);
-        assert_eq!(over_by_one.check_byte_limit(), Err(ContextError::ByteLimitExceeded));
-
-        let saturating =
-            Context::try_new(vec![SyntheticBytes(usize::MAX), SyntheticBytes(usize::MAX)]).ok()?;
-        assert_eq!(saturating.total_payload_bytes(), usize::MAX);
-        assert_eq!(saturating.check_byte_limit(), Err(ContextError::ByteLimitExceeded));
+        assert_eq!(
+            Context::try_new(vec![SyntheticBytes(MAX_CONTEXT_TOTAL_BYTES), SyntheticBytes(1)]),
+            Err(ContextError::ByteLimitExceeded)
+        );
+        assert_eq!(
+            Context::try_new(vec![SyntheticBytes(usize::MAX), SyntheticBytes(usize::MAX)]),
+            Err(ContextError::ByteLimitExceeded)
+        );
         Some(())
     })();
     assert_eq!(checked, Some(()));
@@ -542,20 +546,63 @@ mod check_slices_byte_limit {
     }
 }
 
+mod bounded_static_str {
+    use super::*;
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn accepts_small_literal_and_rejects_oversized_static_str() {
+            assert_eq!(BoundedStaticStr::empty().as_str(), "");
+            let small = BoundedStaticStr::try_new("goal");
+            assert!(small.is_some());
+            if let Some(bounded) = small {
+                assert_eq!(bounded.as_str(), "goal");
+            }
+            let oversized: &'static str =
+                alloc::boxed::Box::leak("x".repeat(MAX_CONTEXT_TOTAL_BYTES + 1).into_boxed_str());
+            assert_eq!(BoundedStaticStr::try_new(oversized), None);
+        }
+    }
+}
+
 mod context {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
-    mod singleton {
-        use super::Context;
+    mod try_singleton {
+        use super::*;
 
         #[test]
-        fn creates_single_item_context_infallibly() {
-            let ctx = Context::singleton("goal");
-            assert_eq!(ctx.len(), 1);
-            assert!(!ctx.is_empty());
-            assert_eq!(ctx.items(), &["goal"]);
+        fn creates_bounded_single_item_context_and_rejects_oversized_item() {
+            let ctx = Context::try_singleton("goal");
+            assert!(ctx.is_ok());
+            if let Ok(ctx) = ctx {
+                assert_eq!(ctx.len(), 1);
+                assert!(!ctx.is_empty());
+                assert_eq!(ctx.items(), &["goal"]);
+                assert_eq!(ctx.total_payload_bytes(), 4);
+            }
+            let huge = MeasuredItem { tag: 1, bytes: MAX_CONTEXT_TOTAL_BYTES + 1 };
+            assert_eq!(Context::try_singleton(huge), Err(ContextError::ByteLimitExceeded));
+        }
+    }
+
+    mod from_static_str {
+        use super::*;
+
+        #[test]
+        fn constructs_single_item_string_context_from_bounded_static_str() {
+            let bounded = BoundedStaticStr::try_new("goal");
+            assert!(bounded.is_some());
+            if let Some(bounded) = bounded {
+                let ctx = Context::from_static_str(bounded);
+                assert_eq!(ctx.len(), 1);
+                assert_eq!(ctx.items(), &["goal".to_string()]);
+                assert_eq!(ctx.total_payload_bytes(), 4);
+            }
         }
     }
 
@@ -591,7 +638,7 @@ mod context {
         }
     }
 
-    mod extend_checked_bytes {
+    mod extend {
         use super::*;
 
         #[test]
@@ -605,24 +652,22 @@ mod context {
                 };
                 let base = Context::try_new(vec![make(1, MAX_CONTEXT_TOTAL_BYTES / 2 + 1)]).ok()?;
                 let over = [make(2, MAX_CONTEXT_TOTAL_BYTES / 2 + 1)];
-                assert_eq!(base.extend_checked_bytes(&over), Err(ContextError::ByteLimitExceeded));
+                assert_eq!(base.extend(&over), Err(ContextError::ByteLimitExceeded));
                 assert_eq!(clones.load(Ordering::Relaxed), 0);
 
                 let full = Context::try_new(vec![0u8; MAX_CONTEXT_ITEMS]).ok()?;
-                assert_eq!(full.extend_checked_bytes(&[1u8]), Err(ContextError::LimitExceeded));
+                assert_eq!(full.extend(&[1u8]), Err(ContextError::LimitExceeded));
 
                 // Exact MAX_CONTEXT_ITEMS boundary (255 + 1 = 256 succeeds; 255 + 2 fails).
                 let almost_full = Context::try_new(vec![0u8; MAX_CONTEXT_ITEMS - 1]).ok()?;
-                let exact_full = almost_full.extend_checked_bytes(&[1u8]).ok()?;
+                let exact_full = almost_full.extend(&[1u8]).ok()?;
                 assert_eq!(exact_full.len(), MAX_CONTEXT_ITEMS);
-                assert_eq!(
-                    almost_full.extend_checked_bytes(&[1u8, 2u8]),
-                    Err(ContextError::LimitExceeded)
-                );
+                assert_eq!(almost_full.extend(&[1u8, 2u8]), Err(ContextError::LimitExceeded));
 
                 let fits = [make(3, MAX_CONTEXT_TOTAL_BYTES / 2 - 1)];
-                let extended = base.extend_checked_bytes(&fits).ok()?;
+                let extended = base.extend(&fits).ok()?;
                 assert_eq!(extended.len(), 2);
+                assert_eq!(extended.total_payload_bytes(), MAX_CONTEXT_TOTAL_BYTES);
                 assert_eq!(clones.load(Ordering::Relaxed), 2);
                 Some(())
             })();
@@ -637,24 +682,21 @@ mod context {
             let full = Context::try_new(vec![ok_item; MAX_CONTEXT_ITEMS]);
             let small = Context::try_new(vec![ok_item]);
             let checked = full.ok().zip(small.ok()).map(|(full, small)| {
-                assert_eq!(full.extend_checked_bytes(&[ok_item]), Err(ContextError::LimitExceeded));
-                assert_eq!(
-                    small.extend_checked_bytes(&[huge_item]),
-                    Err(ContextError::ByteLimitExceeded)
-                );
-                assert_eq!(small.extend_checked_bytes(&[ok_item]).map(|c| c.len()), Ok(2));
+                assert_eq!(full.extend(&[ok_item]), Err(ContextError::LimitExceeded));
+                assert_eq!(small.extend(&[huge_item]), Err(ContextError::ByteLimitExceeded));
+                assert_eq!(small.extend(&[ok_item]).map(|c| c.len()), Ok(2));
             });
             assert_eq!(checked, Some(()));
         }
     }
 
-    mod join_checked_bytes {
+    mod join {
         use super::*;
 
         #[test]
         fn rejects_empty_item_and_byte_overflows_with_zero_clones() {
             let checked = (|| -> Option<()> {
-                assert_eq!(Context::<u8>::join_checked_bytes(&[]), Err(ContextError::EmptyJoin));
+                assert_eq!(Context::<u8>::join(&[]), Err(ContextError::EmptyJoin));
 
                 let clones = alloc::sync::Arc::new(AtomicUsize::new(0));
                 let make = |tag, bytes| CountedItem {
@@ -668,38 +710,30 @@ mod context {
                 let right =
                     Context::try_new(vec![make(0, 16), make(2, MAX_CONTEXT_TOTAL_BYTES / 2)])
                         .ok()?;
-                assert_eq!(
-                    Context::join_checked_bytes(&[&left, &right]),
-                    Err(ContextError::ByteLimitExceeded)
-                );
+                assert_eq!(Context::join(&[&left, &right]), Err(ContextError::ByteLimitExceeded));
                 assert_eq!(clones.load(Ordering::Relaxed), 0);
 
                 let big_a = Context::try_new((0..200u16).collect()).ok()?;
                 let big_b = Context::try_new((1000..1200u16).collect()).ok()?;
-                assert_eq!(
-                    Context::join_checked_bytes(&[&big_a, &big_b]),
-                    Err(ContextError::LimitExceeded)
-                );
+                assert_eq!(Context::join(&[&big_a, &big_b]), Err(ContextError::LimitExceeded));
 
                 // Exact MAX_CONTEXT_ITEMS disjoint join boundary (128 + 128 = 256; 128 + 129 fails).
                 let half = MAX_CONTEXT_ITEMS / 2;
                 let half_a = Context::try_new((0..u16::try_from(half).ok()?).collect()).ok()?;
                 let half_b =
                     Context::try_new((1000..1000 + u16::try_from(half).ok()?).collect()).ok()?;
-                let exact_join = Context::join_checked_bytes(&[&half_a, &half_b]).ok()?;
+                let exact_join = Context::join(&[&half_a, &half_b]).ok()?;
                 assert_eq!(exact_join.len(), MAX_CONTEXT_ITEMS);
                 let over_b =
                     Context::try_new((1000..1000 + u16::try_from(half + 1).ok()?).collect())
                         .ok()?;
-                assert_eq!(
-                    Context::join_checked_bytes(&[&half_a, &over_b]),
-                    Err(ContextError::LimitExceeded)
-                );
+                assert_eq!(Context::join(&[&half_a, &over_b]), Err(ContextError::LimitExceeded));
 
                 let small_l = Context::try_new(vec![make(0, 10), make(1, 20)]).ok()?;
                 let small_r = Context::try_new(vec![make(0, 10), make(2, 30)]).ok()?;
-                let joined = Context::join_checked_bytes(&[&small_l, &small_r]).ok()?;
+                let joined = Context::join(&[&small_l, &small_r]).ok()?;
                 assert_eq!(joined.len(), 3);
+                assert_eq!(joined.total_payload_bytes(), 60);
                 assert_eq!(clones.load(Ordering::Relaxed), 3);
                 Some(())
             })();
@@ -709,30 +743,31 @@ mod context {
         #[test]
         fn covers_all_error_and_success_paths_on_single_item_type() {
             let ok_item = MeasuredItem { tag: 1, bytes: 4 };
-            let huge_item = MeasuredItem { tag: 2, bytes: MAX_CONTEXT_TOTAL_BYTES + 1 };
+            let half_item_a = MeasuredItem { tag: 2, bytes: MAX_CONTEXT_TOTAL_BYTES / 2 + 1 };
+            let half_item_b = MeasuredItem { tag: 3, bytes: MAX_CONTEXT_TOTAL_BYTES / 2 + 1 };
 
             let full = Context::try_new(vec![ok_item; MAX_CONTEXT_ITEMS]);
-            let small = Context::try_new(vec![ok_item]);
-            let huge = Context::try_new(vec![huge_item]);
-            let checked = full.ok().zip(small.ok()).zip(huge.ok()).map(|((full, small), huge)| {
-                assert_eq!(
-                    Context::<MeasuredItem>::join_checked_bytes(&[]),
-                    Err(ContextError::EmptyJoin)
-                );
-                let full_b =
-                    Context::try_new(vec![MeasuredItem { tag: 9, bytes: 4 }; MAX_CONTEXT_ITEMS]);
-                if let Ok(full_b) = full_b {
+            let half_a = Context::try_new(vec![half_item_a]);
+            let half_b = Context::try_new(vec![half_item_b]);
+            let checked =
+                full.ok().zip(half_a.ok()).zip(half_b.ok()).map(|((full, half_a), half_b)| {
+                    assert_eq!(Context::<MeasuredItem>::join(&[]), Err(ContextError::EmptyJoin));
+                    let full_b = Context::try_new(vec![
+                        MeasuredItem { tag: 9, bytes: 4 };
+                        MAX_CONTEXT_ITEMS
+                    ]);
+                    if let Ok(full_b) = full_b {
+                        assert_eq!(
+                            Context::join(&[&full, &full_b]),
+                            Err(ContextError::LimitExceeded)
+                        );
+                    }
                     assert_eq!(
-                        Context::join_checked_bytes(&[&full, &full_b]),
-                        Err(ContextError::LimitExceeded)
+                        Context::join(&[&half_a, &half_b]),
+                        Err(ContextError::ByteLimitExceeded)
                     );
-                }
-                assert_eq!(
-                    Context::join_checked_bytes(&[&small, &huge]),
-                    Err(ContextError::ByteLimitExceeded)
-                );
-                assert_eq!(Context::join_checked_bytes(&[&small, &small]).map(|c| c.len()), Ok(1));
-            });
+                    assert_eq!(Context::join(&[&half_a, &half_a]).map(|c| c.len()), Ok(1));
+                });
             assert_eq!(checked, Some(()));
         }
     }
@@ -757,6 +792,14 @@ mod context {
                 let oversized =
                     serde_json::to_string(&vec![0u8; MAX_CONTEXT_ITEMS + 1]).unwrap_or_default();
                 assert!(serde_json::from_str::<Context<u8>>(&oversized).is_err());
+
+                let over_bytes = serde_json::to_string(&vec![
+                    "a".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1),
+                    "b".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1),
+                ])
+                .unwrap_or_default();
+                let byte_err = serde_json::from_str::<Context<alloc::string::String>>(&over_bytes);
+                assert!(byte_err.is_err());
             }
         }
     }
@@ -830,9 +873,10 @@ mod context_store {
                 assert_eq!(store.intern(c1), Ok(id1));
                 assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
 
-                let oversized =
-                    Context::try_new(vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".into()]).ok()?;
-                assert_eq!(store.intern(oversized), Err(ContextError::ByteLimitExceeded));
+                assert_eq!(
+                    Context::try_new(vec!["x".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".into()]),
+                    Err(ContextError::ByteLimitExceeded)
+                );
                 assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
 
                 let max_id = ContextId::const_new::<9_223_372_036_854_775_807>();
@@ -888,19 +932,12 @@ mod context_store {
             let checked = (|| -> Option<()> {
                 let mut store = ContextStore::<alloc::string::String>::new();
                 let ok_ctx = Context::try_new(vec!["hello".into()]).ok()?;
-                let over =
-                    Context::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES), "b".into()]).ok()?;
+                assert_eq!(
+                    Context::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES), "b".into()]),
+                    Err(ContextError::ByteLimitExceeded)
+                );
 
                 let mut calls = 0usize;
-                assert_eq!(
-                    store.intern_with_persist(over, |_, _| -> Result<(), &'static str> {
-                        calls += 1;
-                        Ok(())
-                    }),
-                    Ok(Err(ContextError::ByteLimitExceeded))
-                );
-                assert_eq!(calls, 0);
-
                 assert_eq!(
                     store.intern_with_persist(ok_ctx.clone(), |id, ctx| {
                         calls += 1;
@@ -964,17 +1001,14 @@ mod context_store {
 
             let checked = (|| -> Option<()> {
                 let ok_ctx = Context::try_new(vec![MeasuredItem { tag: 1, bytes: 1 }]).ok()?;
-                let huge_ctx = Context::try_new(vec![MeasuredItem {
-                    tag: 2,
-                    bytes: MAX_CONTEXT_TOTAL_BYTES + 1,
-                }])
-                .ok()?;
-                let mut store: ContextStore<MeasuredItem> = ContextStore::new();
                 assert_eq!(
-                    intern_once(&mut store, huge_ctx, false),
-                    Ok(Err(ContextError::ByteLimitExceeded))
+                    Context::try_new(vec![MeasuredItem {
+                        tag: 2,
+                        bytes: MAX_CONTEXT_TOTAL_BYTES + 1,
+                    }]),
+                    Err(ContextError::ByteLimitExceeded)
                 );
-                assert_eq!(store.next_id(), Some(ContextId::const_new::<1>()));
+                let mut store: ContextStore<MeasuredItem> = ContextStore::new();
                 assert_eq!(intern_once(&mut store, ok_ctx.clone(), true), Err("persist"));
                 assert_eq!(store.next_id(), Some(ContextId::const_new::<1>()));
                 assert_eq!(
@@ -1107,16 +1141,6 @@ mod context_store {
                     ContextStore::from_entries([(id2, a.clone()), (id5, a)]),
                     Err(ContextStoreError::DuplicateContext { existing: id2, duplicate: id5 })
                 );
-                let over =
-                    Context::try_new(vec!["z".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".into()]).ok()?;
-                assert_eq!(
-                    ContextStore::from_entries([(id2, over)]),
-                    Err(ContextStoreError::ByteLimitExceeded {
-                        id: id2,
-                        actual: MAX_CONTEXT_TOTAL_BYTES + 1,
-                        max: MAX_CONTEXT_TOTAL_BYTES,
-                    })
-                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -1126,11 +1150,6 @@ mod context_store {
         fn covers_all_validation_and_capacity_errors_on_single_vec_monomorphization() {
             let checked = (|| -> Option<()> {
                 let ok_ctx = Context::try_new(vec![MeasuredItem { tag: 1, bytes: 1 }]).ok()?;
-                let huge_ctx = Context::try_new(vec![MeasuredItem {
-                    tag: 2,
-                    bytes: MAX_CONTEXT_TOTAL_BYTES + 1,
-                }])
-                .ok()?;
 
                 let dup_id_vec = vec![
                     (ContextId::const_new::<1>(), ok_ctx.clone()),
@@ -1139,12 +1158,6 @@ mod context_store {
                 assert!(matches!(
                     ContextStore::from_entries(dup_id_vec),
                     Err(ContextStoreError::DuplicateId(_))
-                ));
-
-                let byte_err_vec = vec![(ContextId::const_new::<1>(), huge_ctx)];
-                assert!(matches!(
-                    ContextStore::from_entries(byte_err_vec),
-                    Err(ContextStoreError::ByteLimitExceeded { .. })
                 ));
 
                 let dup_ctx_vec = vec![
@@ -1278,21 +1291,6 @@ mod context_store {
                         Some(id10)
                     ),
                     Err(ContextStoreError::DuplicateContext { existing: id1, duplicate: id2 })
-                );
-
-                // ByteLimitExceeded fails closed.
-                let huge = Context::try_new(vec![MeasuredItem {
-                    tag: 9,
-                    bytes: MAX_CONTEXT_TOTAL_BYTES + 1,
-                }])
-                .ok()?;
-                assert_eq!(
-                    ContextStore::from_entries_with_next_id([(id1, huge)], Some(id10)),
-                    Err(ContextStoreError::ByteLimitExceeded {
-                        id: id1,
-                        actual: MAX_CONTEXT_TOTAL_BYTES + 1,
-                        max: MAX_CONTEXT_TOTAL_BYTES,
-                    })
                 );
 
                 // CapacityExceeded fails closed.
@@ -1516,20 +1514,13 @@ mod context_item_bytes {
 mod context_store_error {
     mod display {
         mod fmt {
-            use super::super::super::{ContextId, ContextStoreError, MAX_CONTEXT_TOTAL_BYTES};
+            use super::super::super::ContextStoreError;
             use alloc::string::ToString;
 
             #[test]
-            fn formats_capacity_and_byte_limit_exceeded_variants() {
+            fn formats_capacity_exceeded_variant() {
                 let cap_err = ContextStoreError::CapacityExceeded { count: 65_538, max: 65_537 };
                 assert!(cap_err.to_string().contains("exceeds maximum 65537"));
-
-                let byte_err = ContextStoreError::ByteLimitExceeded {
-                    id: ContextId::const_new::<7>(),
-                    actual: MAX_CONTEXT_TOTAL_BYTES + 1,
-                    max: MAX_CONTEXT_TOTAL_BYTES,
-                };
-                assert!(byte_err.to_string().contains("context 7 payload size"));
             }
         }
     }

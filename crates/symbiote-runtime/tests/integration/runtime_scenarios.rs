@@ -5642,33 +5642,13 @@ mod durable_persistence_scenarios {
         let checked = (|| -> Option<()> {
             let tag = GuardTag::const_new::<1>();
             let wf_one = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
-            let oversized =
-                Context::try_new(vec!["z".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".to_owned()]).ok()?;
 
-            // 1. start_session rejects > MAX_CONTEXT_TOTAL_BYTES identically in memory and on disk.
-            let dir_start = TempSessionDir::new("rt25-start-oversized").ok()?;
-            let mut mem_start = make_rt25_mem_coord(Capacity::const_new::<2>());
-            let mut file_start = make_rt25_file_coord(&dir_start, Capacity::const_new::<2>())?;
+            // 1. Oversized Context (> MAX_CONTEXT_TOTAL_BYTES) is rejected by construction
+            //    before either in-memory or file-backed start_session can accept it.
             assert_eq!(
-                mem_start.start_session(
-                    SessionId::const_new::<1>(),
-                    wf_one.clone(),
-                    oversized.clone(),
-                    tag,
-                ),
-                Err(RuntimeError::Context(ContextError::ByteLimitExceeded))
+                Context::try_new(vec!["z".repeat(MAX_CONTEXT_TOTAL_BYTES), "!".to_owned()]),
+                Err(ContextError::ByteLimitExceeded)
             );
-            assert_eq!(
-                file_start.start_session(
-                    SessionId::const_new::<1>(),
-                    wf_one.clone(),
-                    oversized,
-                    tag,
-                ),
-                Err(RuntimeError::Context(ContextError::ByteLimitExceeded))
-            );
-            assert_eq!(file_start.store().load_snapshot().ok()?.accepted.len(), 0);
-            assert!(file_start.contexts().is_empty());
 
             // 2. WorkerReport::Succeeded exceeding MAX_CONTEXT_TOTAL_BYTES retires cleanly with ValidationRejected.
             let dir_succ = TempSessionDir::new("rt25-succeeded-oversized").ok()?;

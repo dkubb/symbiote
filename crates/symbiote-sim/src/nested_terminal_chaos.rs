@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
 };
-use symbiote_context::{Context, ContextStore};
+use symbiote_context::ContextStore;
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, ExecutionView, Fact, JobId, JobPhase, ROOT_SCOPE_ID, ScopeDrainState,
@@ -348,7 +348,7 @@ impl NestedTerminalChaosScenario {
             |workflow| {
                 let catalog = Self::build_catalog();
                 let worker = Self::build_worker(seed, profile);
-                let initial_context = Context::singleton("goal".to_owned());
+                let initial_context = sim_context!("goal");
 
                 let mut coord = Coordinator::new(
                     FaultyEventLogStore::new(

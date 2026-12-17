@@ -2530,7 +2530,7 @@ fn is_succeeded_report_already_persisted<Item: Clone + Eq + Hash + ContextItemBy
                 let Ok(input) = derive_input(job, contexts) else {
                     return false;
                 };
-                let Ok(expected_ctx) = input.context().extend_checked_bytes(context_delta) else {
+                let Ok(expected_ctx) = input.context().extend(context_delta) else {
                     return false;
                 };
                 contexts.get(*output_context_id) == Some(&expected_ctx)
@@ -3295,7 +3295,7 @@ where
         }
         Err(err) => return Err(RuntimeError::Kernel(err)),
     };
-    let Ok(extended) = input.context().extend_checked_bytes(context_delta) else {
+    let Ok(extended) = input.context().extend(context_delta) else {
         return Ok((Command::ReportFailure { job, reason: FailureKind::ValidationRejected }, None));
     };
     let output_context_id = match contexts

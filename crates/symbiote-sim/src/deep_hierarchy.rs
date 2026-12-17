@@ -4,7 +4,6 @@ use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
     sequence,
 };
-use symbiote_context::Context;
 use symbiote_kernel::CapabilityId;
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::ExpansionProposal;
@@ -270,7 +269,7 @@ impl DeepHierarchyScenario {
             .and_then(|workflow| {
                 let catalog = Self::build_catalog();
                 let worker = Self::build_worker(seed, profile);
-                let initial_context = Context::singleton("goal".to_owned());
+                let initial_context = sim_context!("goal");
                 DemoScenario::new()
                     .with_capacity(self.capacity)
                     .with_confluence_trials(self.confluence_trials)

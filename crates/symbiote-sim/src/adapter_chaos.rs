@@ -17,7 +17,7 @@ use symbiote_adapter_llm::{
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
 };
-use symbiote_context::{Context, ContextStore, MAX_CONTEXT_ITEMS};
+use symbiote_context::{ContextStore, MAX_CONTEXT_ITEMS};
 use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
@@ -712,7 +712,7 @@ where
     let AdapterLoopConfig { seed, rng_seed, profile, max_ticks } = cfg;
     let catalog = build_adapter_chaos_catalog();
     let capacity = Capacity::const_new::<4>();
-    let initial_context = Context::singleton("goal".to_owned());
+    let initial_context = sim_context!("goal");
     let delayed_worker = DelayedSharedWorker::new(
         shared.clone(),
         rng_seed ^ 0x2545_f491_4f6c_dd1d,

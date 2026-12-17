@@ -106,7 +106,13 @@ pub struct JobDeadlineTarget {
 /// Submitted atomic `Job` payload delivered from `Coordinator` to [`WorkerPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(
+    feature = "serde",
+    serde(
+        deny_unknown_fields,
+        bound(deserialize = "Item: serde::Deserialize<'de> + symbiote_context::ContextItemBytes")
+    )
+)]
 pub struct DispatchedJob<Item> {
     /// Materialized `JobId`.
     pub job_id: JobId,

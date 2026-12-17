@@ -360,7 +360,7 @@ impl DemoScenario {
             |workflow| {
                 let catalog = Self::build_catalog();
                 let worker = Self::build_worker(seeds.schedule_sim_seed(), profile);
-                let initial_context = Context::singleton("goal".to_owned());
+                let initial_context = sim_context!("goal");
                 self.run_custom_with_seeds(
                     seed,
                     seeds,
@@ -866,7 +866,7 @@ pub(crate) fn run_concurrent_splice_overflow_with_trials(
                 .register_capability(CAP_INLINE_CHECK, CapabilityBehavior::ok("splice-router"))
                 .register_capability(CAP_REMEDIATE, CapabilityBehavior::ok("splice-take"));
 
-            let initial_context = Context::singleton("goal".to_owned());
+            let initial_context = sim_context!("goal");
             DemoScenario::new().with_confluence_trials(confluence_trials).run_custom(
                 SimSeed(seed),
                 profile,

@@ -26,16 +26,48 @@ use vstd::prelude::{Seq, View, int, nat, old};
 mod verus_proofs;
 
 verin::verus! {
-    /// Maximum item count permitted inside one [`Context`].
+    /// Expected realistic worst-case (`1x`) item count inside one [`Context`] (`128`).
+    ///
+    /// Hard ceiling [`MAX_CONTEXT_ITEMS`] (`256`) is sized at `2x` this watermark.
+    pub const EXPECTED_MAX_CONTEXT_ITEMS: usize = 128;
+
+    /// Maximum item count permitted inside one [`Context`] (`256`, `2x`
+    /// [`EXPECTED_MAX_CONTEXT_ITEMS`]).
     pub const MAX_CONTEXT_ITEMS: usize = 256;
 
-    /// Maximum distinct [`Context`] entries permitted inside one [`ContextStore`].
+    /// Expected realistic worst-case (`1x`) distinct [`Context`] entries inside one
+    /// [`ContextStore`] (`32_769`: `1` initial context plus `32_768` events).
+    pub const EXPECTED_MAX_CONTEXT_STORE_ENTRIES: usize = 32_769;
+
+    /// Maximum distinct [`Context`] entries permitted inside one [`ContextStore`]
+    /// (`65_537`: `1` initial context plus `65_536` events).
     pub const MAX_CONTEXT_STORE_ENTRIES: usize = 65_537;
 
+    /// Expected realistic worst-case (`1x`) total raw item payload bytes inside one
+    /// [`Context`] (`1 MiB`).
+    ///
+    /// Hard ceiling [`MAX_CONTEXT_TOTAL_BYTES`] (`2 MiB`) is sized at `2x` this
+    /// watermark so soft-limit telemetry warns before refusal.
+    pub const EXPECTED_MAX_CONTEXT_TOTAL_BYTES: usize = 1024 * 1024;
+
     /// Maximum total raw item payload bytes permitted inside one [`Context`]
-    /// (`2 MiB`, bounded so worst-case `6x` JSON escaping stays under `16 MiB`).
+    /// (`2 MiB`, `2x` [`EXPECTED_MAX_CONTEXT_TOTAL_BYTES`], bounded so worst-case
+    /// `6x` JSON escaping stays under `16 MiB`).
     pub const MAX_CONTEXT_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 }
+
+const _: () = assert!(
+    MAX_CONTEXT_ITEMS == EXPECTED_MAX_CONTEXT_ITEMS * 2,
+    "MAX_CONTEXT_ITEMS must equal 2x EXPECTED_MAX_CONTEXT_ITEMS"
+);
+const _: () = assert!(
+    MAX_CONTEXT_TOTAL_BYTES == EXPECTED_MAX_CONTEXT_TOTAL_BYTES * 2,
+    "MAX_CONTEXT_TOTAL_BYTES must equal 2x EXPECTED_MAX_CONTEXT_TOTAL_BYTES"
+);
+const _: () = assert!(
+    MAX_CONTEXT_STORE_ENTRIES == (EXPECTED_MAX_CONTEXT_STORE_ENTRIES - 1) * 2 + 1,
+    "MAX_CONTEXT_STORE_ENTRIES must equal 1 + 2x expected event-derived entries"
+);
 
 /// Immutable identifier that references a [`Context`] value.
 ///
@@ -97,12 +129,76 @@ pub enum ContextError {
 impl Error for ContextError {}
 
 verin::verus! {
+    /// Static UTF-8 string slice validated against [`MAX_CONTEXT_TOTAL_BYTES`]
+    /// (`0..=2 MiB`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct BoundedStaticStr {
+        value: &'static str,
+    }
+
+    impl BoundedStaticStr {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            vstd::utf8::encode_utf8(self.value@).len() <= MAX_CONTEXT_TOTAL_BYTES
+        }
+
+        /// Specification accessor for the validated UTF-8 byte length.
+        pub closed spec fn spec_byte_len(self) -> nat {
+            vstd::utf8::encode_utf8(self.value@).len()
+        }
+
+        /// Empty validated static string (`0` bytes).
+        #[inline]
+        #[must_use]
+        pub const fn empty() -> (out: Self)
+            ensures
+                out.spec_byte_len() == 0,
+        {
+            proof {
+                vstd::prelude::reveal_strlit("");
+            }
+            Self { value: "" }
+        }
+
+        /// Validate `value` against [`MAX_CONTEXT_TOTAL_BYTES`] (`2 MiB`).
+        #[inline]
+        #[must_use]
+        pub const fn try_new(value: &'static str) -> (out: Option<Self>)
+            ensures
+                (vstd::utf8::encode_utf8(value@).len() <= MAX_CONTEXT_TOTAL_BYTES) <==> out is Some,
+                out matches Some(s) ==> s.spec_byte_len() == vstd::utf8::encode_utf8(value@).len(),
+        {
+            let bytes = value.as_bytes();
+            if bytes.len() > MAX_CONTEXT_TOTAL_BYTES {
+                return None;
+            }
+            Some(Self { value })
+        }
+
+        /// Borrow the validated static string slice (`len <= MAX_CONTEXT_TOTAL_BYTES`).
+        #[inline]
+        #[must_use]
+        pub const fn as_str(self) -> (out: &'static str)
+            ensures
+                vstd::utf8::encode_utf8(out@).len() == self.spec_byte_len(),
+                vstd::utf8::encode_utf8(out@).len() <= MAX_CONTEXT_TOTAL_BYTES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.value
+        }
+    }
+
     /// Immutable, bounded sequence of context items.
     ///
-    /// Every [`Context`] holds at most [`MAX_CONTEXT_ITEMS`] items.
-    #[derive(Debug, PartialEq, Eq, Hash)]
+    /// Every [`Context`] holds at most [`MAX_CONTEXT_ITEMS`] (`256`) items and at
+    /// most [`MAX_CONTEXT_TOTAL_BYTES`] (`2 MiB`) total raw payload bytes by
+    /// construction.
+    #[derive(Debug)]
     pub struct Context<Item> {
         items: Vec<Item>,
+        total_bytes: usize,
     }
 
     #[cfg(all(feature = "verus", verus_keep_ghost))]
@@ -115,59 +211,80 @@ verin::verus! {
     }
 
     impl<Item> Context<Item> {
-        /// Structural invariant enforcing `self.items@.len() <= MAX_CONTEXT_ITEMS`.
+        /// Structural invariant enforcing both `self.items@.len() <= MAX_CONTEXT_ITEMS`
+        /// and `self.total_bytes <= MAX_CONTEXT_TOTAL_BYTES`.
         #[verifier::type_invariant]
         closed spec fn inv(self) -> bool {
             self.items@.len() <= MAX_CONTEXT_ITEMS
+                && self.total_bytes <= MAX_CONTEXT_TOTAL_BYTES
         }
 
-        /// Returns an empty [`Context`] with zero items.
+        /// Specification accessor for the verified total raw item payload bytes.
+        pub closed spec fn spec_total_bytes(self) -> nat {
+            self.total_bytes as nat
+        }
+
+        /// Returns an empty [`Context`] with zero items and zero payload bytes.
         #[inline]
         #[must_use]
         pub fn empty() -> (out: Self)
             ensures
                 out@.len() == 0,
+                out.spec_total_bytes() == 0,
         {
-            Self { items: Vec::new() }
+            Self { items: Vec::new(), total_bytes: 0 }
         }
 
-        /// Returns a [`Context`] containing a single `item`.
+        /// Verified internal constructor enforcing both [`MAX_CONTEXT_ITEMS`]
+        /// and [`MAX_CONTEXT_TOTAL_BYTES`] for pre-accumulated `total_bytes`.
+        #[inline]
+        pub(crate) fn from_verified_parts(
+            items: Vec<Item>,
+            total_bytes: usize,
+        ) -> (out: Result<Self, ContextError>)
+            ensures
+                out matches Ok(ctx) ==> (
+                    ctx@ == items@
+                    && items@.len() <= MAX_CONTEXT_ITEMS
+                    && ctx.spec_total_bytes() == total_bytes as nat
+                    && total_bytes <= MAX_CONTEXT_TOTAL_BYTES
+                ),
+                out matches Err(ContextError::LimitExceeded) ==> items@.len() > MAX_CONTEXT_ITEMS,
+                out matches Err(ContextError::ByteLimitExceeded) ==> (
+                    items@.len() <= MAX_CONTEXT_ITEMS && total_bytes > MAX_CONTEXT_TOTAL_BYTES
+                ),
+                out matches Err(err) ==> (
+                    err == ContextError::LimitExceeded || err == ContextError::ByteLimitExceeded
+                ),
+        {
+            if items.len() > MAX_CONTEXT_ITEMS {
+                return Err(ContextError::LimitExceeded);
+            }
+            if total_bytes > MAX_CONTEXT_TOTAL_BYTES {
+                return Err(ContextError::ByteLimitExceeded);
+            }
+            Ok(Self { items, total_bytes })
+        }
+
+        /// Verified internal constructor for a single item whose byte size is
+        /// already proven `<= MAX_CONTEXT_TOTAL_BYTES`.
         #[inline]
         #[must_use]
         #[expect(
             clippy::vec_init_then_push,
             reason = "Verus verifies Vec::with_capacity + push directly without vec! macro expansion"
         )]
-        pub fn singleton(item: Item) -> (out: Self)
+        pub(crate) fn from_bounded_singleton(item: Item, total_bytes: usize) -> (out: Self)
+            requires
+                total_bytes <= MAX_CONTEXT_TOTAL_BYTES,
             ensures
                 out@.len() == 1,
                 out@[0] == item,
+                out.spec_total_bytes() == total_bytes as nat,
         {
             let mut items = Vec::with_capacity(1);
             items.push(item);
-            Self { items }
-        }
-
-        /// Constructs a [`Context`] when `items.len() <= MAX_CONTEXT_ITEMS`.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`ContextError::LimitExceeded`] when `items` contains more
-        /// than [`MAX_CONTEXT_ITEMS`] items.
-        #[inline]
-        pub fn try_new(items: Vec<Item>) -> (out: Result<Self, ContextError>)
-            ensures
-                out matches Ok(ctx) ==> (
-                    ctx@ == items@ && items@.len() <= MAX_CONTEXT_ITEMS
-                ),
-                out matches Err(err) ==> (
-                    err == ContextError::LimitExceeded && items@.len() > MAX_CONTEXT_ITEMS
-                ),
-        {
-            if items.len() > MAX_CONTEXT_ITEMS {
-                return Err(ContextError::LimitExceeded);
-            }
-            Ok(Self { items })
+            Self { items, total_bytes }
         }
 
         /// Returns the immutable slice of items in this [`Context`].
@@ -207,13 +324,44 @@ verin::verus! {
         {
             self.items.is_empty()
         }
+
+        /// Returns the verified total raw payload bytes across all items in this
+        /// [`Context`] (`0..=MAX_CONTEXT_TOTAL_BYTES`).
+        #[inline]
+        #[must_use]
+        pub const fn total_payload_bytes(&self) -> (out: usize)
+            ensures
+                out as nat == self.spec_total_bytes(),
+                out <= MAX_CONTEXT_TOTAL_BYTES,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.total_bytes
+        }
+    }
+}
+
+impl<Item: PartialEq> PartialEq for Context<Item> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
+}
+
+impl<Item: Eq> Eq for Context<Item> {}
+
+impl<Item: Hash> Hash for Context<Item> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.items.hash(state);
     }
 }
 
 impl<Item: Clone> Clone for Context<Item> {
     #[inline]
     fn clone(&self) -> Self {
-        Self { items: self.items.clone() }
+        Self { items: self.items.clone(), total_bytes: self.total_bytes }
     }
 }
 
@@ -224,25 +372,14 @@ impl<Item> Default for Context<Item> {
     }
 }
 
-impl<Item: Clone> Context<Item> {
-    /// Returns a new [`Context`] containing this context's items followed by `suffix`.
-    ///
-    /// This method does not mutate `self` and does not allocate when the combined
-    /// length exceeds [`MAX_CONTEXT_ITEMS`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ContextError::LimitExceeded`] when `self.len() + suffix.len()`
-    /// exceeds [`MAX_CONTEXT_ITEMS`].
-    pub fn extend(&self, suffix: &[Item]) -> Result<Self, ContextError> {
-        let remaining = MAX_CONTEXT_ITEMS - self.items.len();
-        if suffix.len() > remaining {
-            return Err(ContextError::LimitExceeded);
-        }
-        let mut combined = Vec::with_capacity(self.items.len() + suffix.len());
-        combined.extend_from_slice(&self.items);
-        combined.extend_from_slice(suffix);
-        Ok(Self { items: combined })
+impl Context<alloc::string::String> {
+    /// Construct a single-item [`Context<alloc::string::String>`] from a
+    /// pre-validated [`BoundedStaticStr`] (`len <= MAX_CONTEXT_TOTAL_BYTES`).
+    #[inline]
+    #[must_use]
+    pub fn from_static_str(label: BoundedStaticStr) -> Self {
+        let s = label.as_str();
+        Self::from_bounded_singleton(alloc::string::ToString::to_string(s), s.len())
     }
 }
 
@@ -686,51 +823,100 @@ pub fn check_slices_byte_limit<Item: ContextItemBytes>(
     checked_slices_byte_limit_streaming(slices, ContextItemBytes::context_item_bytes)
 }
 
-impl<Item: ContextItemBytes> Context<Item> {
-    /// Return the saturating sum of raw payload bytes across all items in this [`Context`].
-    #[must_use]
-    pub fn total_payload_bytes(&self) -> usize {
-        self.items.iter().fold(0usize, |acc, item| acc.saturating_add(item.context_item_bytes()))
+#[inline]
+const fn check_item_count(len: usize) -> Result<(), ContextError> {
+    if len > MAX_CONTEXT_ITEMS {
+        return Err(ContextError::LimitExceeded);
     }
+    Ok(())
+}
 
-    /// Validate that total item payload bytes do not exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+#[inline]
+const fn check_singleton_bytes(total_bytes: usize) -> Result<usize, ContextError> {
+    if total_bytes > MAX_CONTEXT_TOTAL_BYTES {
+        return Err(ContextError::ByteLimitExceeded);
+    }
+    Ok(total_bytes)
+}
+
+#[cfg(feature = "serde")]
+#[inline]
+fn check_next_deserialized_item(
+    current_len: usize,
+    bytes: &mut PayloadByteAccumulator,
+    item_bytes: usize,
+) -> Result<(), &'static str> {
+    if current_len == MAX_CONTEXT_ITEMS {
+        return Err("context item count exceeds MAX_CONTEXT_ITEMS");
+    }
+    bytes
+        .add_item_bytes(item_bytes)
+        .map_err(|_| "context payload size exceeds MAX_CONTEXT_TOTAL_BYTES")
+}
+
+impl<Item: ContextItemBytes> Context<Item> {
+    /// Constructs a [`Context`] when `items.len() <= MAX_CONTEXT_ITEMS` and
+    /// total raw item payload bytes do not exceed [`MAX_CONTEXT_TOTAL_BYTES`].
     ///
     /// # Errors
     ///
-    /// Returns [`ContextError::ByteLimitExceeded`] when the combined payload
-    /// byte count exceeds [`MAX_CONTEXT_TOTAL_BYTES`].
-    pub fn check_byte_limit(&self) -> Result<usize, ContextError> {
-        check_slices_byte_limit(&[self.items.as_slice()])
+    /// Returns [`ContextError::LimitExceeded`] when `items` contains more than
+    /// [`MAX_CONTEXT_ITEMS`] items, or [`ContextError::ByteLimitExceeded`] when
+    /// combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    #[inline]
+    pub fn try_new(items: Vec<Item>) -> Result<Self, ContextError> {
+        check_item_count(items.len())?;
+        let total_bytes = check_slices_byte_limit(&[items.as_slice()])?;
+        Ok(Self { items, total_bytes })
+    }
+
+    /// Constructs a [`Context`] containing a single `item` when its raw payload
+    /// byte size does not exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::ByteLimitExceeded`] when `item` exceeds
+    /// [`MAX_CONTEXT_TOTAL_BYTES`].
+    #[inline]
+    pub fn try_singleton(item: Item) -> Result<Self, ContextError> {
+        let total_bytes = check_singleton_bytes(item.context_item_bytes())?;
+        Ok(Self::from_bounded_singleton(item, total_bytes))
     }
 }
 
 impl<Item: Clone + ContextItemBytes> Context<Item> {
     /// Returns a new [`Context`] containing this context's items followed by
-    /// `suffix`, checking both [`MAX_CONTEXT_ITEMS`] and
+    /// `suffix`, enforcing both [`MAX_CONTEXT_ITEMS`] and
     /// [`MAX_CONTEXT_TOTAL_BYTES`] on borrowed items before cloning.
+    ///
+    /// This method does not mutate `self` and does not allocate when either
+    /// bound would be exceeded.
     ///
     /// # Errors
     ///
     /// Returns [`ContextError::LimitExceeded`] when `self.len() + suffix.len()`
     /// exceeds [`MAX_CONTEXT_ITEMS`], or [`ContextError::ByteLimitExceeded`]
     /// when combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
-    pub fn extend_checked_bytes(&self, suffix: &[Item]) -> Result<Self, ContextError> {
+    pub fn extend(&self, suffix: &[Item]) -> Result<Self, ContextError> {
         let remaining = MAX_CONTEXT_ITEMS - self.items.len();
         if suffix.len() > remaining {
             return Err(ContextError::LimitExceeded);
         }
-        let _ = check_slices_byte_limit(&[self.items.as_slice(), suffix])?;
+        let total_bytes = check_slices_byte_limit(&[self.items.as_slice(), suffix])?;
         let mut combined = Vec::with_capacity(self.items.len() + suffix.len());
         combined.extend_from_slice(&self.items);
         combined.extend_from_slice(suffix);
-        Ok(Self { items: combined })
+        Ok(Self { items: combined, total_bytes })
     }
 }
 
 impl<Item: Clone + PartialEq + Eq + ContextItemBytes> Context<Item> {
-    /// Joins contexts in declared input-port order, checking both
+    /// Joins contexts in declared input-port order, enforcing both
     /// [`MAX_CONTEXT_ITEMS`] and [`MAX_CONTEXT_TOTAL_BYTES`] on borrowed slices
     /// before cloning any item.
+    ///
+    /// This method emits the longest common prefix once and then appends each
+    /// input suffix in the exact order of `inputs_in_port_order`.
     ///
     /// # Errors
     ///
@@ -738,7 +924,7 @@ impl<Item: Clone + PartialEq + Eq + ContextItemBytes> Context<Item> {
     /// [`ContextError::LimitExceeded`] when combined item count exceeds
     /// [`MAX_CONTEXT_ITEMS`], or [`ContextError::ByteLimitExceeded`] when
     /// combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
-    pub fn join_checked_bytes(inputs_in_port_order: &[&Self]) -> Result<Self, ContextError> {
+    pub fn join(inputs_in_port_order: &[&Self]) -> Result<Self, ContextError> {
         let Some((first, _)) = inputs_in_port_order.split_first() else {
             return Err(ContextError::EmptyJoin);
         };
@@ -756,49 +942,13 @@ impl<Item: Clone + PartialEq + Eq + ContextItemBytes> Context<Item> {
             total_len += suffix.len();
             parts.push(suffix);
         }
-        let _ = check_slices_byte_limit(&parts)?;
+        let total_bytes = check_slices_byte_limit(&parts)?;
 
         let mut joined = Vec::with_capacity(total_len);
         for part in parts {
             joined.extend_from_slice(part);
         }
-        Ok(Self { items: joined })
-    }
-}
-
-impl<Item: Clone + PartialEq + Eq> Context<Item> {
-    /// Joins contexts in declared input-port order.
-    ///
-    /// This method emits the longest common prefix once and then appends each
-    /// input suffix in the exact order of `inputs_in_port_order`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ContextError::EmptyJoin`] when `inputs_in_port_order` is empty.
-    /// Returns [`ContextError::LimitExceeded`] when the combined item count
-    /// exceeds [`MAX_CONTEXT_ITEMS`], without allocating an oversized vector.
-    pub fn join(inputs_in_port_order: &[&Self]) -> Result<Self, ContextError> {
-        let Some((first, _)) = inputs_in_port_order.split_first() else {
-            return Err(ContextError::EmptyJoin);
-        };
-        let slices: Vec<&[Item]> = inputs_in_port_order.iter().map(|ctx| ctx.items()).collect();
-        let prefix_len = common_prefix_len(&slices);
-
-        let mut total_len = prefix_len;
-        for slice in &slices {
-            let suffix_len = slice.len() - prefix_len;
-            if suffix_len > MAX_CONTEXT_ITEMS - total_len {
-                return Err(ContextError::LimitExceeded);
-            }
-            total_len += suffix_len;
-        }
-
-        let mut joined = Vec::with_capacity(total_len);
-        joined.extend_from_slice(&first.items()[..prefix_len]);
-        for slice in &slices {
-            joined.extend_from_slice(&slice[prefix_len..]);
-        }
-        Ok(Self { items: joined })
+        Ok(Self { items: joined, total_bytes })
     }
 }
 
@@ -896,15 +1046,6 @@ pub enum ContextStoreError {
         /// Maximum permitted entry count.
         max: usize,
     },
-    /// Snapshot contained a [`Context`] whose payload exceeded [`MAX_CONTEXT_TOTAL_BYTES`].
-    ByteLimitExceeded {
-        /// [`ContextId`] of the oversized entry.
-        id: ContextId,
-        /// Observed payload byte count.
-        actual: usize,
-        /// Maximum permitted payload byte count.
-        max: usize,
-    },
 }
 
 impl core::fmt::Display for ContextStoreError {
@@ -919,9 +1060,6 @@ impl core::fmt::Display for ContextStoreError {
             }
             Self::CapacityExceeded { count, max } => {
                 write!(f, "context store entry count {count} exceeds maximum {max}")
-            }
-            Self::ByteLimitExceeded { id, actual, max } => {
-                write!(f, "context {id} payload size {actual} bytes exceeds maximum {max}")
             }
         }
     }
@@ -1193,24 +1331,34 @@ impl<Item> ContextStore<Item> {
     /// cannot break bijection:
     ///
     /// ```compile_fail,E0277
-    /// use symbiote_context::{Context, ContextStore};
+    /// use symbiote_context::{Context, ContextItemBytes, ContextStore};
     ///
-    /// let mut store = ContextStore::<f64>::new();
-    /// let ctx = Context::try_new(vec![f64::NAN]).unwrap();
+    /// #[derive(PartialEq)]
+    /// struct NonEqFloat(f64);
+    ///
+    /// impl ContextItemBytes for NonEqFloat {
+    ///     fn context_item_bytes(&self) -> usize {
+    ///         core::mem::size_of::<f64>()
+    ///     }
+    ///     fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+    ///         sink(&self.0.to_le_bytes());
+    ///     }
+    /// }
+    ///
+    /// let mut store = ContextStore::<NonEqFloat>::new();
+    /// let ctx = Context::try_new(vec![NonEqFloat(f64::NAN)]).unwrap();
     /// let _ = store.intern(ctx);
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`ContextError::ByteLimitExceeded`] when `context` exceeds
-    /// [`MAX_CONTEXT_TOTAL_BYTES`].
     /// Returns [`ContextError::StoreCapacityExceeded`] when `context` is not
     /// present and the store already holds [`MAX_CONTEXT_STORE_ENTRIES`] entries.
     /// Returns [`ContextError::LimitExceeded`] when `context` is not present
     /// and the [`ContextId`] range is exhausted.
     pub fn intern(&mut self, context: Context<Item>) -> Result<ContextId, ContextError>
     where
-        Item: Eq + Hash + ContextItemBytes,
+        Item: Eq + Hash,
     {
         let Ok(outcome) =
             self.intern_with_persist(context, |_, _| Ok::<(), core::convert::Infallible>(()));
@@ -1221,15 +1369,12 @@ impl<Item> ContextStore<Item> {
     /// with the next deterministic `(ContextId, &Context<Item>)` before
     /// committing `context` into this store.
     ///
-    /// When `context` exceeds [`MAX_CONTEXT_TOTAL_BYTES`] or is already
-    /// interned, `persist` is not called.
+    /// When `context` is already interned, `persist` is not called.
     /// When `persist` returns `Err(err)`, the store remains unchanged.
     ///
     /// # Errors
     ///
     /// Returns `Err(err)` when `persist` fails. Returns
-    /// `Ok(Err(ContextError::ByteLimitExceeded))` when `context` exceeds
-    /// [`MAX_CONTEXT_TOTAL_BYTES`]. Returns
     /// `Ok(Err(ContextError::StoreCapacityExceeded))` when `context` is not
     /// present and the store already holds [`MAX_CONTEXT_STORE_ENTRIES`] entries.
     /// Returns `Ok(Err(ContextError::LimitExceeded))` when `context` is not
@@ -1240,11 +1385,8 @@ impl<Item> ContextStore<Item> {
         persist: impl FnOnce(ContextId, &Context<Item>) -> Result<(), E>,
     ) -> Result<Result<ContextId, ContextError>, E>
     where
-        Item: Eq + Hash + ContextItemBytes,
+        Item: Eq + Hash,
     {
-        if let Err(err) = context.check_byte_limit() {
-            return Ok(Err(err));
-        }
         let hash = hash_context(&context);
         if let Some(existing) = self.by_hash.bucket(hash).iter().copied().find_map(|slot| {
             let entry = &self.storage[slot];
@@ -1287,9 +1429,21 @@ impl<Item> ContextStore<Item> {
     /// cannot bypass duplicate-context checks:
     ///
     /// ```compile_fail,E0277
-    /// use symbiote_context::{Context, ContextId, ContextStore};
+    /// use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
     ///
-    /// let ctx = Context::try_new(vec![f64::NAN]).unwrap();
+    /// #[derive(Clone, PartialEq)]
+    /// struct NonEqFloat(f64);
+    ///
+    /// impl ContextItemBytes for NonEqFloat {
+    ///     fn context_item_bytes(&self) -> usize {
+    ///         core::mem::size_of::<f64>()
+    ///     }
+    ///     fn feed_canonical_bytes(&self, sink: &mut dyn FnMut(&[u8])) {
+    ///         sink(&self.0.to_le_bytes());
+    ///     }
+    /// }
+    ///
+    /// let ctx = Context::try_new(vec![NonEqFloat(f64::NAN)]).unwrap();
     /// let _ = ContextStore::from_entries([
     ///     (ContextId::const_new::<1>(), ctx.clone()),
     ///     (ContextId::const_new::<2>(), ctx),
@@ -1300,16 +1454,14 @@ impl<Item> ContextStore<Item> {
     ///
     /// Returns [`ContextStoreError::DuplicateId`] when `entries` contains two
     /// pairs with the same [`ContextId`], [`ContextStoreError::DuplicateContext`]
-    /// when two distinct [`ContextId`]s map to equal [`Context`] values,
+    /// when two distinct [`ContextId`]s map to equal [`Context`] values, or
     /// [`ContextStoreError::CapacityExceeded`] when more than
-    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied, or
-    /// [`ContextStoreError::ByteLimitExceeded`] when any entry exceeds
-    /// [`MAX_CONTEXT_TOTAL_BYTES`].
+    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied.
     pub fn from_entries(
         entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
     ) -> Result<Self, ContextStoreError>
     where
-        Item: Eq + Hash + ContextItemBytes,
+        Item: Eq + Hash,
     {
         let (map, storage, by_hash) = collect_unique_entries(entries)?;
         let next_id =
@@ -1331,9 +1483,7 @@ impl<Item> ContextStore<Item> {
     /// pairs with the same [`ContextId`], [`ContextStoreError::DuplicateContext`]
     /// when two distinct [`ContextId`]s map to equal [`Context`] values,
     /// [`ContextStoreError::CapacityExceeded`] when more than
-    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied,
-    /// [`ContextStoreError::ByteLimitExceeded`] when any entry exceeds
-    /// [`MAX_CONTEXT_TOTAL_BYTES`], or
+    /// [`MAX_CONTEXT_STORE_ENTRIES`] entries are supplied, or
     /// [`ContextStoreError::NextIdNotPastMax`] when `next_id` is `Some(candidate)`
     /// with `candidate <= max_id`.
     pub fn from_entries_with_next_id(
@@ -1341,7 +1491,7 @@ impl<Item> ContextStore<Item> {
         next_id: Option<ContextId>,
     ) -> Result<Self, ContextStoreError>
     where
-        Item: Eq + Hash + ContextItemBytes,
+        Item: Eq + Hash,
     {
         let (map, storage, by_hash) = collect_unique_entries(entries)?;
         if let (Some(&max_id), Some(candidate)) = (map.keys().next_back(), next_id)
@@ -1356,7 +1506,7 @@ impl<Item> ContextStore<Item> {
 type CollectedEntries<Item> =
     (BTreeMap<ContextId, usize>, Vec<StoredContext<Item>>, HashBucketTable);
 
-fn collect_unique_entries<Item: Eq + Hash + ContextItemBytes>(
+fn collect_unique_entries<Item: Eq + Hash>(
     entries: impl IntoIterator<Item = (ContextId, Context<Item>)>,
 ) -> Result<CollectedEntries<Item>, ContextStoreError> {
     let mut map: BTreeMap<ContextId, usize> = BTreeMap::new();
@@ -1365,13 +1515,6 @@ fn collect_unique_entries<Item: Eq + Hash + ContextItemBytes>(
     for (id, ctx) in entries {
         if map.contains_key(&id) {
             return Err(ContextStoreError::DuplicateId(id));
-        }
-        if ctx.check_byte_limit().is_err() {
-            return Err(ContextStoreError::ByteLimitExceeded {
-                id,
-                actual: ctx.total_payload_bytes(),
-                max: MAX_CONTEXT_TOTAL_BYTES,
-            });
         }
         let hash = hash_context(&ctx);
         if let Some(existing) = by_hash.bucket(hash).iter().copied().find_map(|slot| {
@@ -1429,11 +1572,15 @@ impl<Item: serde::Serialize> serde::Serialize for Context<Item> {
 }
 
 #[cfg(feature = "serde")]
-impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for Context<Item> {
+impl<'de, Item: serde::Deserialize<'de> + ContextItemBytes> serde::Deserialize<'de>
+    for Context<Item>
+{
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct BoundedItemsVisitor<Item>(core::marker::PhantomData<Item>);
 
-        impl<'de, Item: serde::Deserialize<'de>> serde::de::Visitor<'de> for BoundedItemsVisitor<Item> {
+        impl<'de, Item: serde::Deserialize<'de> + ContextItemBytes> serde::de::Visitor<'de>
+            for BoundedItemsVisitor<Item>
+        {
             type Value = Context<Item>;
 
             fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1446,15 +1593,17 @@ impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for Context<Ite
             ) -> Result<Self::Value, A::Error> {
                 let cap = seq.size_hint().unwrap_or(0).min(MAX_CONTEXT_ITEMS);
                 let mut items = Vec::with_capacity(cap);
+                let mut bytes = PayloadByteAccumulator::new();
                 while let Some(item) = seq.next_element::<Item>()? {
-                    if items.len() == MAX_CONTEXT_ITEMS {
-                        return Err(serde::de::Error::custom(
-                            "context item count exceeds MAX_CONTEXT_ITEMS",
-                        ));
-                    }
+                    check_next_deserialized_item(
+                        items.len(),
+                        &mut bytes,
+                        item.context_item_bytes(),
+                    )
+                    .map_err(serde::de::Error::custom)?;
                     items.push(item);
                 }
-                Ok(Context { items })
+                Ok(Context { items, total_bytes: bytes.total() })
             }
         }
 
@@ -1473,6 +1622,9 @@ struct EffectiveInputWireRef<'a, Cap, Item> {
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 #[serde(rename = "EffectiveInput", deny_unknown_fields)]
+#[serde(bound(
+    deserialize = "Cap: serde::Deserialize<'de>, Item: serde::Deserialize<'de> + ContextItemBytes"
+))]
 struct EffectiveInputWire<Cap, Item> {
     capability: Cap,
     context: Context<Item>,
@@ -1487,8 +1639,8 @@ impl<Cap: serde::Serialize, Item: serde::Serialize> serde::Serialize for Effecti
 }
 
 #[cfg(feature = "serde")]
-impl<'de, Cap: serde::Deserialize<'de>, Item: serde::Deserialize<'de>> serde::Deserialize<'de>
-    for EffectiveInput<Cap, Item>
+impl<'de, Cap: serde::Deserialize<'de>, Item: serde::Deserialize<'de> + ContextItemBytes>
+    serde::Deserialize<'de> for EffectiveInput<Cap, Item>
 {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = EffectiveInputWire::<Cap, Item>::deserialize(deserializer)?;
@@ -1512,7 +1664,7 @@ const _: () = {
 #[cfg(feature = "proptest")]
 impl<Item> proptest::arbitrary::Arbitrary for Context<Item>
 where
-    Item: proptest::arbitrary::Arbitrary + 'static,
+    Item: proptest::arbitrary::Arbitrary + ContextItemBytes + 'static,
     Item::Strategy: 'static,
 {
     type Parameters = Item::Parameters;
@@ -1525,7 +1677,16 @@ where
             proptest::arbitrary::any_with::<Item>(args),
             0..=MAX_CONTEXT_ITEMS,
         )
-        .prop_map(|items| Self { items })
+        .prop_map(|raw_items| {
+            let mut items = Vec::with_capacity(raw_items.len());
+            let mut acc = PayloadByteAccumulator::new();
+            for item in raw_items {
+                if acc.add_item_bytes(item.context_item_bytes()).is_ok() {
+                    items.push(item);
+                }
+            }
+            Self { items, total_bytes: acc.total() }
+        })
         .boxed()
     }
 }
@@ -1535,7 +1696,7 @@ impl<Cap, Item> proptest::arbitrary::Arbitrary for EffectiveInput<Cap, Item>
 where
     Cap: proptest::arbitrary::Arbitrary + 'static,
     Cap::Strategy: 'static,
-    Item: proptest::arbitrary::Arbitrary + 'static,
+    Item: proptest::arbitrary::Arbitrary + ContextItemBytes + 'static,
     Item::Strategy: 'static,
 {
     type Parameters = (Cap::Parameters, Item::Parameters);

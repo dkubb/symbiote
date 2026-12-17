@@ -5001,32 +5001,33 @@ mod file_context_log {
             let exact =
                 Context::try_new(vec!["x".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES)])
                     .ok()?;
-            let oversized = Context::try_new(vec![
-                "x".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES),
-                "y".to_owned(),
-            ])
-            .ok()?;
-
-            assert_eq!(durable.intern(exact.clone()), Ok(Ok(ContextId::const_new::<1>())));
-            let size_after_exact = fs::metadata(durable.log().path()).ok()?.len();
-
             assert_eq!(
-                durable.intern(oversized.clone()),
-                Ok(Err(symbiote_context::ContextError::ByteLimitExceeded))
+                Context::try_new(vec![
+                    "x".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES),
+                    "y".to_owned(),
+                ]),
+                Err(symbiote_context::ContextError::ByteLimitExceeded)
             );
+
+            assert_eq!(durable.intern(exact), Ok(Ok(ContextId::const_new::<1>())));
+            let size_after_exact = fs::metadata(durable.log().path()).ok()?.len();
             assert_eq!(durable.len(), 1);
             assert_eq!(fs::metadata(durable.log().path()).ok()?.len(), size_after_exact);
 
-            let (mut log, _) = durable.into_parts();
-            assert_eq!(
-                log.persist_context(ContextId::const_new::<2>(), &oversized),
-                Err(StoreError::RecordTooLarge {
-                    actual: symbiote_context::MAX_CONTEXT_TOTAL_BYTES + 1,
-                    limit: symbiote_context::MAX_CONTEXT_TOTAL_BYTES,
-                })
+            // A corrupted on-disk JSONL entry exceeding MAX_CONTEXT_TOTAL_BYTES is rejected
+            // during deserialization by Context's construction invariant.
+            let over_line = format!(
+                "{{\"kind\":\"entry\",\"id\":2,\"context\":[\"{}\",\"y\"]}}\n",
+                "x".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES)
             );
-            assert_eq!(log.len(), 1);
-            assert_eq!(fs::metadata(log.path()).ok()?.len(), size_after_exact);
+            let parsed = parse_context_log_reader::<_, String>(
+                Cursor::new(over_line.as_bytes()),
+                Path::new(CONTEXT_LOG_FILE_NAME),
+                over_line.len() + 64,
+                crate::MAX_CONTEXT_LOG_ENTRIES,
+                crate::MAX_CONTEXT_LOG_ENTRIES * 2,
+            );
+            assert!(matches!(parsed, Err(StoreError::Backend(_))));
             Some(())
         })();
         assert_eq!(checked, Some(()));

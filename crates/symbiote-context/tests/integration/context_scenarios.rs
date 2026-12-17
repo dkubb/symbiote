@@ -330,30 +330,17 @@ fn ctx_019_context_store_enforces_max_context_total_bytes() {
         assert_eq!(id, ContextId::const_new::<1>());
         assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
 
-        let oversized =
-            Context::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES), "b".into()]).ok()?;
-        let mut persist_called = false;
-        let interned = store.intern_with_persist(oversized.clone(), |_, _| {
-            persist_called = true;
-            Ok::<(), ()>(())
-        });
-        assert_eq!(interned, Ok(Err(ContextError::ByteLimitExceeded)));
-        assert!(!persist_called);
+        // Oversized contexts are rejected at construction, extend, and join.
+        assert_eq!(
+            Context::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES), "b".into()]),
+            Err(ContextError::ByteLimitExceeded)
+        );
+        assert_eq!(exact.extend(&["b".into()]), Err(ContextError::ByteLimitExceeded));
+        let half_a = Context::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)]).ok()?;
+        let half_b = Context::try_new(vec!["b".repeat(MAX_CONTEXT_TOTAL_BYTES / 2 + 1)]).ok()?;
+        assert_eq!(Context::join(&[&half_a, &half_b]), Err(ContextError::ByteLimitExceeded));
         assert_eq!(store.len(), 1);
         assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
-
-        let restore_err = ContextStore::from_entries([(ContextId::const_new::<1>(), oversized)]);
-        assert_eq!(
-            restore_err,
-            Err(ContextStoreError::ByteLimitExceeded {
-                id: ContextId::const_new::<1>(),
-                actual: MAX_CONTEXT_TOTAL_BYTES + 1,
-                max: MAX_CONTEXT_TOTAL_BYTES,
-            })
-        );
-        if let Err(display_err) = restore_err {
-            assert!(display_err.to_string().contains("payload size"));
-        }
         Some(())
     })();
     assert_eq!(checked, Some(()));

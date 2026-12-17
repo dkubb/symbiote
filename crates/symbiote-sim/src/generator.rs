@@ -10,7 +10,7 @@ use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, composite_step,
     fan_out_join, guarded_branch, sequence, with_terminal_branch,
 };
-use symbiote_context::{Context, ContextId, ContextStore};
+use symbiote_context::{ContextId, ContextStore};
 use symbiote_kernel::{CapabilityId, Fact, KernelToken, SessionId};
 use symbiote_petri::{
     FireError, GuardTag, InputPort, MAX_OUTPUT_PLACES, Marking, PlaceId, Transition, TransitionId,
@@ -1069,7 +1069,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
         SchedulerPolicy::new(capacity, ranker.clone()),
         ContextStore::new(),
     );
-    let init_ctx = Context::singleton("gen-root".to_owned());
+    let init_ctx = sim_context!("gen-root");
     let mut counters = GenLoopCounters::default();
     start_session_with_retries(
         &mut coord,

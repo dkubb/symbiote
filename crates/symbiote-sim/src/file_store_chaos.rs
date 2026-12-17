@@ -240,7 +240,7 @@ fn run_disk_backed_demo(
         context_log,
         artifacts,
     );
-    let init = Context::singleton("goal".to_owned());
+    let init = sim_context!("goal");
     drop(
         coord
             .start_session(SessionId::const_new::<1>(), workflow, init, GuardTag::const_new::<1>())
@@ -363,7 +363,7 @@ fn run_in_memory_twin(
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         ContextStore::new(),
     );
-    let init = Context::singleton("goal".to_owned());
+    let init = sim_context!("goal");
     drop(
         coord
             .start_session(SessionId::const_new::<1>(), workflow, init, GuardTag::const_new::<1>())

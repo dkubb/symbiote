@@ -8,6 +8,21 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+/// Construct a single-item `Context<String>` from a compile-time-verified
+/// `&'static str` literal without introducing runtime failure branches.
+macro_rules! sim_context {
+    ($lit:literal) => {{
+        const BOUNDED: symbiote_context::BoundedStaticStr = {
+            assert!($lit.len() <= symbiote_context::MAX_CONTEXT_TOTAL_BYTES);
+            match symbiote_context::BoundedStaticStr::try_new($lit) {
+                Some(value) => value,
+                None => symbiote_context::BoundedStaticStr::empty(),
+            }
+        };
+        symbiote_context::Context::from_static_str(BOUNDED)
+    }};
+}
+
 #[cfg(feature = "adapters")]
 mod adapter_chaos;
 mod boundary_chaos;

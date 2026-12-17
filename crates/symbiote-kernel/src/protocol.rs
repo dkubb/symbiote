@@ -801,6 +801,12 @@ pub struct ReadyTransition {
 /// Derived child-scope entry `Context` and outcome `GuardTag` for a ready composite `Transition`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    serde(bound(
+        deserialize = "Item: serde::Deserialize<'de> + symbiote_context::ContextItemBytes"
+    ))
+)]
 pub struct CompositeEntryInput<Item> {
     /// Joined `Context` derived strictly from `PortKind::Dependency` input tokens.
     pub context: Context<Item>,

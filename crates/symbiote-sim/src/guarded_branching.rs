@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use symbiote_atlas::{InMemoryPatternCatalog, guarded_branch};
-use symbiote_context::{Context, ContextStore};
+use symbiote_context::ContextStore;
 use symbiote_event_log::EventId;
 use symbiote_kernel::{
     CapabilityId, ExecutionView, Fact, JobId, JobPhase, SessionId, UnmatchedDataToken,
@@ -315,7 +315,7 @@ impl GuardedBranchingScenario {
             |workflow| {
                 let catalog = InMemoryPatternCatalog::new();
                 let worker = Self::build_worker(seed, profile, selection);
-                let initial_context = Context::singleton("goal".to_owned());
+                let initial_context = sim_context!("goal");
                 let policy = SchedulerPolicy::new(self.capacity, CausalFifoRanker);
                 let store = FaultyEventLogStore::new(
                     SimSeed(seed.as_u64() ^ 0xbb67_ae85_84ca_a73b),

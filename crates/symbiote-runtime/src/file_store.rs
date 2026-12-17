@@ -917,12 +917,6 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
     ) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
         self.ensure_line_capacity()?;
-        if context.check_byte_limit().is_err() {
-            return Err(StoreError::RecordTooLarge {
-                actual: context.total_payload_bytes(),
-                limit: MAX_CONTEXT_TOTAL_BYTES,
-            });
-        }
         if self.persisted_entries.contains_key(&id) {
             return Err(StoreError::Backend(format!(
                 "context id {id} is already persisted in `{}`",

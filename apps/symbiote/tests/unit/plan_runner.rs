@@ -3671,37 +3671,15 @@ tasks:
             ));
             assert!(!bindings_path.exists());
 
-            // 2. Both the production fresh-state guard and full fresh startup helper reject an
-            //    oversized initial Context without creating logs or plan_bindings.json.
-            let fresh_store = symbiote_context::ContextStore::<String>::new();
-            let oversized = symbiote_context::Context::try_new(vec![
-                "x".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES + 1),
-            ])
-            .ok()?;
-            assert!(matches!(
-                super::super::validate_fresh_state_under_guard(
-                    &state_dir,
-                    &state_path,
-                    &empty_snap,
-                    &fresh_store,
-                    &oversized,
-                ),
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Context(
-                    symbiote_context::ContextError::ByteLimitExceeded
-                )))
-            ));
-            assert!(matches!(
-                super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
-                    &state_dir,
-                    &encoded,
-                    &oversized,
-                    |_| Ok(()),
-                    |_| Ok(()),
-                ),
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Context(
-                    symbiote_context::ContextError::ByteLimitExceeded
-                )))
-            ));
+            // 2. Oversized initial Context (> MAX_CONTEXT_TOTAL_BYTES) is rejected by construction
+            //    before startup can even open logs or write plan_bindings.json.
+            let _ = &encoded;
+            assert_eq!(
+                symbiote_context::Context::try_new(vec![
+                    "x".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES + 1),
+                ]),
+                Err(symbiote_context::ContextError::ByteLimitExceeded)
+            );
             assert!(!bindings_path.exists());
             assert!(!state_path.join("event_log.jsonl").exists());
             assert!(!state_path.join("contexts.jsonl").exists());

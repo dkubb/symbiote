@@ -6,9 +6,7 @@ use std::io::{BufRead, Read};
 use std::path::Path;
 
 use symbiote_atlas::{PatternId, PatternVersion};
-use symbiote_context::{
-    Context, ContextId, ContextItemBytes, ContextStore, MAX_CONTEXT_TOTAL_BYTES,
-};
+use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, EventCapacity, EventId, EventLog};
 use symbiote_kernel::{Fact, JobId};
 use symbiote_petri::GuardTag;
@@ -576,14 +574,18 @@ impl<'de> serde::Deserialize<'de> for ContextLogKind {
     }
 }
 
-impl<'de, Item: serde::Deserialize<'de>> serde::Deserialize<'de> for ContextLogLine<Item> {
+impl<'de, Item: serde::Deserialize<'de> + ContextItemBytes> serde::Deserialize<'de>
+    for ContextLogLine<Item>
+{
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         struct LineVisitor<Item>(core::marker::PhantomData<Item>);
 
-        impl<'de, Item: serde::Deserialize<'de>> serde::de::Visitor<'de> for LineVisitor<Item> {
+        impl<'de, Item: serde::Deserialize<'de> + ContextItemBytes> serde::de::Visitor<'de>
+            for LineVisitor<Item>
+        {
             type Value = ContextLogLine<Item>;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -794,17 +796,6 @@ fn parse_context_log_reader_with_policy_dyn<
                 if entries.len() >= max_entries {
                     return Err(StoreError::Backend(format!(
                         "context log `{}` entry count exceeds maximum {max_entries}",
-                        path.display()
-                    )));
-                }
-                if context.check_byte_limit().is_err() {
-                    let err = symbiote_context::ContextStoreError::ByteLimitExceeded {
-                        id,
-                        actual: context.total_payload_bytes(),
-                        max: MAX_CONTEXT_TOTAL_BYTES,
-                    };
-                    return Err(StoreError::Backend(format!(
-                        "invalid context log `{}` line {line_num}: {err}",
                         path.display()
                     )));
                 }

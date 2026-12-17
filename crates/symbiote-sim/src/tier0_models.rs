@@ -1215,8 +1215,7 @@ impl FuzzDriver {
 pub fn run_kernel_targeted_fuzz(seed: u64) -> Result<KernelTargetedReport, SimError> {
     let mut rng = SimRng::from_u64(seed ^ 0x4528_21e6_38d0_1377);
     let mut contexts: ContextStore<String> = ContextStore::new();
-    let setup = build_targeted_kernel_workflow()
-        .zip(contexts.intern(Context::singleton("root".to_owned())).ok());
+    let setup = build_targeted_kernel_workflow().zip(contexts.intern(sim_context!("root")).ok());
 
     let mut drv = FuzzDriver {
         state: ExecutionState::new(),

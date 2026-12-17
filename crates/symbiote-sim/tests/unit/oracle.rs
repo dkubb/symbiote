@@ -901,7 +901,7 @@ mod check_store_parity {
                 .start_session(
                     SessionId::const_new::<1>(),
                     wf,
-                    Context::singleton("init".to_owned()),
+                    sim_context!("init"),
                     GuardTag::const_new::<1>(),
                 )
                 .ok()?,
@@ -4082,7 +4082,7 @@ mod verify_producer_provenance {
 
 mod strict_default_oracles {
     use symbiote_atlas::sequence;
-    use symbiote_context::{Context, ContextId, ContextStore};
+    use symbiote_context::{ContextId, ContextStore};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, Fact, JobId, JobPhase, ROOT_SCOPE_ID, RevisionId,
         SessionId,
@@ -4215,7 +4215,7 @@ mod strict_default_oracles {
     fn stranded_job_and_worker_ownership_negative_controls_fail_closed() {
         let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok();
         let mut contexts = ContextStore::new();
-        let init_ctx = contexts.intern(Context::singleton("init".to_owned())).ok();
+        let init_ctx = contexts.intern(sim_context!("init")).ok();
         let eid = |seq: u64| symbiote_event_log::EventId::try_new(1, seq).ok();
         if let (Some(wf), Some(ctx_id), Some(e1), Some(e2), Some(e3), Some(e4), Some(e5)) =
             (wf, init_ctx, eid(1), eid(2), eid(3), eid(4), eid(5))

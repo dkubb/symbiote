@@ -13,7 +13,7 @@ use symbiote_atlas::{
     builtin_sdlc_patterns, composite_step, fan_out_join, guarded_branch,
     register_builtin_sdlc_patterns, sequence, with_terminal_branch,
 };
-use symbiote_context::{Context, ContextStore};
+use symbiote_context::ContextStore;
 use symbiote_kernel::SessionId;
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_plan::{
@@ -466,7 +466,7 @@ fn execute_compiled_plan_exact(
         &mut coord,
         SessionId::const_new::<1>(),
         compiled.workflow().clone(),
-        Context::singleton("plan-init".to_owned()),
+        sim_context!("plan-init"),
         GuardTag::const_new::<1>(),
         capacity,
         &mut store_faults,

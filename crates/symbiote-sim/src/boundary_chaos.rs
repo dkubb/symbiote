@@ -212,7 +212,7 @@ impl BoundarySpliceRaceScenario {
             Self::build_workflow(ceiling).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
         let catalog = InMemoryPatternCatalog::new();
         let worker = build_splice_race_worker(ceiling, seed, profile)?;
-        let initial_context = Context::singleton("goal".to_owned());
+        let initial_context = sim_context!("goal");
 
         let mut coord = Coordinator::new(
             FaultyEventLogStore::new(
@@ -518,7 +518,7 @@ impl BoundaryLoopAndRetryChaosScenario {
             Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
         let catalog = InMemoryPatternCatalog::new();
         let worker = AdversarialLoopWorker::new(seed, profile);
-        let initial_context = Context::singleton("goal".to_owned());
+        let initial_context = sim_context!("goal");
 
         let mut coord = Coordinator::new(
             FaultyEventLogStore::new(
@@ -827,7 +827,7 @@ impl BoundaryContextJoinScenario {
         let catalog = InMemoryPatternCatalog::new();
         let worker = build_context_join_worker(seed, profile);
 
-        let initial_context = Context::singleton("goal".to_owned());
+        let initial_context = sim_context!("goal");
         let mut coord = Coordinator::new(
             FaultyEventLogStore::new(
                 SimSeed(seed.as_u64() ^ 0x5c4b_91a2_37de_f041),
@@ -1105,7 +1105,7 @@ impl BoundaryCompositeOverflowScenario {
             Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
         let catalog = InMemoryPatternCatalog::new();
         let worker = build_composite_overflow_worker(seed, profile)?;
-        let initial_context = Context::singleton("goal".to_owned());
+        let initial_context = sim_context!("goal");
 
         let mut coord = Coordinator::new(
             FaultyEventLogStore::new(

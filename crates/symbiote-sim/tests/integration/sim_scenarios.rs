@@ -1175,15 +1175,17 @@ fn sim_20_verify_capacity_retention_until_confirmed_stop() {
 
     let job_1 = JobId::const_new::<1>();
     let job_2 = JobId::const_new::<2>();
-    let make_job = |job_id: JobId, tag: &str| DispatchedJob {
-        job_id,
-        scope: ROOT_SCOPE_ID,
-        transition: TransitionId::const_new::<1>(),
-        input: EffectiveInput::new(
-            CapabilityId::const_new::<1>(),
-            Context::singleton(tag.to_owned()),
-        ),
-        deadline_epoch_ms: None,
+    let make_job = |job_id: JobId, tag: &'static str| {
+        let bounded = symbiote_context::BoundedStaticStr::try_new(tag);
+        assert!(bounded.is_some());
+        let ctx = bounded.map_or_else(Context::empty, Context::from_static_str);
+        DispatchedJob {
+            job_id,
+            scope: ROOT_SCOPE_ID,
+            transition: TransitionId::const_new::<1>(),
+            input: EffectiveInput::new(CapabilityId::const_new::<1>(), ctx),
+            deadline_epoch_ms: None,
+        }
     };
 
     assert_eq!(worker.dispatch(make_job(job_1, "stuck-job")), Ok(()));

@@ -394,7 +394,7 @@ mod boundary_loop_and_retry_chaos_scenario {
                     .start_session(
                         symbiote_kernel::SessionId::const_new::<1>(),
                         wf,
-                        Context::singleton("goal".to_owned()),
+                        sim_context!("goal"),
                         symbiote_petri::GuardTag::const_new::<1>(),
                     )
                     .is_ok()

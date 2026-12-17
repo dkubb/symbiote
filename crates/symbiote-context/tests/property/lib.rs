@@ -86,26 +86,30 @@ mod check_slices_byte_limit {
 mod context {
     use super::*;
 
-    mod singleton {
+    mod try_singleton {
         use super::*;
 
         proptest! {
             #[test]
-            fn always_holds_single_item(item in any::<u64>()) {
-                let ctx = Context::singleton(item);
-                prop_assert_eq!(ctx.len(), 1);
-                prop_assert!(!ctx.is_empty());
-                prop_assert_eq!(ctx.items(), &[item]);
+            fn always_holds_single_bounded_item(item in any::<u64>()) {
+                let res = Context::try_singleton(item);
+                prop_assert!(res.is_ok());
+                if let Ok(ctx) = res {
+                    prop_assert_eq!(ctx.len(), 1);
+                    prop_assert!(!ctx.is_empty());
+                    prop_assert_eq!(ctx.items(), &[item]);
+                    prop_assert_eq!(ctx.total_payload_bytes(), core::mem::size_of::<u64>());
+                }
             }
         }
     }
 
-    mod extend_checked_bytes {
+    mod extend {
         use super::*;
 
         proptest! {
             #[test]
-            fn matches_extend_and_byte_limit_contract(
+            fn enforces_byte_limit_contract_by_construction(
                 base_sizes in prop::collection::vec(0usize..=MAX_CONTEXT_TOTAL_BYTES / 2, 0..=8),
                 suffix_sizes in prop::collection::vec(0usize..=MAX_CONTEXT_TOTAL_BYTES / 2, 0..=8),
             ) {
@@ -119,9 +123,15 @@ mod context {
                         .chain(suffix_sizes.iter())
                         .map(|&n| u128::try_from(n).unwrap_or(0))
                         .sum();
-                    let res = base.extend_checked_bytes(&suffix_items);
+                    let res = base.extend(&suffix_items);
                     if sum <= u128::try_from(MAX_CONTEXT_TOTAL_BYTES).unwrap_or(0) {
-                        prop_assert_eq!(res, base.extend(&suffix_items));
+                        prop_assert!(res.is_ok());
+                        if let Ok(ctx) = res {
+                            prop_assert_eq!(
+                                ctx.total_payload_bytes(),
+                                usize::try_from(sum).unwrap_or(0)
+                            );
+                        }
                     } else {
                         prop_assert_eq!(res, Err(ContextError::ByteLimitExceeded));
                     }
@@ -137,7 +147,7 @@ mod context {
                 prop_assert!(base.is_ok());
                 if let Ok(base) = base {
                     let suffix = vec![2u8; suffix_len];
-                    let res = base.extend_checked_bytes(&suffix);
+                    let res = base.extend(&suffix);
                     if base_len + suffix_len <= MAX_CONTEXT_ITEMS {
                         prop_assert_eq!(res.map(|c| c.len()), Ok(base_len + suffix_len));
                     } else {
@@ -148,12 +158,12 @@ mod context {
         }
     }
 
-    mod join_checked_bytes {
+    mod join {
         use super::*;
 
         proptest! {
             #[test]
-            fn matches_join_and_byte_limit_contract(
+            fn enforces_byte_limit_contract_on_joined_contexts(
                 raw_inputs in prop::collection::vec(
                     prop::collection::vec(
                         prop_oneof![
@@ -175,12 +185,13 @@ mod context {
                     })
                     .collect();
                 let refs: Vec<&Context<PropSyntheticBytes>> = contexts.iter().collect();
-                let checked = Context::join_checked_bytes(&refs);
-                let plain = Context::join(&refs);
-                match plain {
-                    Ok(ctx) if ctx.check_byte_limit().is_ok() => prop_assert_eq!(checked, Ok(ctx)),
-                    Ok(_) => prop_assert_eq!(checked, Err(ContextError::ByteLimitExceeded)),
-                    Err(err) => prop_assert_eq!(checked, Err(err)),
+                let joined = Context::join(&refs);
+                if let Ok(ctx) = joined {
+                    prop_assert!(ctx.len() <= MAX_CONTEXT_ITEMS);
+                    prop_assert!(ctx.total_payload_bytes() <= MAX_CONTEXT_TOTAL_BYTES);
+                    let expected_bytes: usize =
+                        ctx.items().iter().map(ContextItemBytes::context_item_bytes).sum();
+                    prop_assert_eq!(ctx.total_payload_bytes(), expected_bytes);
                 }
             }
 
@@ -195,7 +206,7 @@ mod context {
                 );
                 prop_assert!(left.is_ok() && right.is_ok());
                 if let (Ok(left), Ok(right)) = (left, right) {
-                    let res = Context::join_checked_bytes(&[&left, &right]);
+                    let res = Context::join(&[&left, &right]);
                     if left_len + right_len <= MAX_CONTEXT_ITEMS {
                         prop_assert_eq!(res.map(|c| c.len()), Ok(left_len + right_len));
                     } else {
@@ -207,26 +218,6 @@ mod context {
     }
 
     mod total_payload_bytes {
-        use super::*;
-
-        proptest! {
-            #[test]
-            fn matches_saturating_sum_of_item_bytes(
-                sizes in prop::collection::vec(0usize..=MAX_CONTEXT_TOTAL_BYTES, 0..=16),
-            ) {
-                let expected = sizes.iter().copied().fold(0usize, usize::saturating_add);
-                let items: Vec<PropSyntheticBytes> =
-                    sizes.into_iter().map(PropSyntheticBytes).collect();
-                let ctx = Context::try_new(items);
-                prop_assert!(ctx.is_ok());
-                if let Ok(ctx) = ctx {
-                    prop_assert_eq!(ctx.total_payload_bytes(), expected);
-                }
-            }
-        }
-    }
-
-    mod check_byte_limit {
         use super::*;
 
         proptest! {
@@ -244,21 +235,18 @@ mod context {
                 let exact_sum: u128 = sizes.iter().map(|&n| u128::try_from(n).unwrap_or(0)).sum();
                 let items: Vec<PropSyntheticBytes> =
                     sizes.into_iter().map(PropSyntheticBytes).collect();
-                let ctx = Context::try_new(items);
-                prop_assert!(ctx.is_ok());
-                if let Ok(ctx) = ctx {
-                    let max_u128 = u128::try_from(MAX_CONTEXT_TOTAL_BYTES).unwrap_or(0);
-                    if exact_sum <= max_u128 {
+                let res = Context::try_new(items);
+                let max_u128 = u128::try_from(MAX_CONTEXT_TOTAL_BYTES).unwrap_or(0);
+                if exact_sum <= max_u128 {
+                    prop_assert!(res.is_ok());
+                    if let Ok(ctx) = res {
                         prop_assert_eq!(
-                            ctx.check_byte_limit(),
-                            Ok(usize::try_from(exact_sum).unwrap_or(0))
-                        );
-                    } else {
-                        prop_assert_eq!(
-                            ctx.check_byte_limit(),
-                            Err(ContextError::ByteLimitExceeded)
+                            ctx.total_payload_bytes(),
+                            usize::try_from(exact_sum).unwrap_or(0)
                         );
                     }
+                } else {
+                    prop_assert_eq!(res, Err(ContextError::ByteLimitExceeded));
                 }
             }
         }
@@ -317,17 +305,16 @@ mod context_store {
                 let mut store = ContextStore::new();
                 for size in sizes {
                     let ctx = Context::try_new(vec![PropSyntheticBytes(size)]);
-                    prop_assert!(ctx.is_ok());
-                    if let Ok(ctx) = ctx {
-                        let res = store.intern(ctx.clone());
-                        if size <= MAX_CONTEXT_TOTAL_BYTES {
+                    if size <= MAX_CONTEXT_TOTAL_BYTES {
+                        prop_assert!(ctx.is_ok());
+                        if let Ok(ctx) = ctx {
+                            let res = store.intern(ctx.clone());
                             prop_assert!(res.is_ok());
                             prop_assert_eq!(store.intern(ctx.clone()), res);
                             prop_assert_eq!(store.find_id(&ctx), res.ok());
-                        } else {
-                            prop_assert_eq!(res, Err(ContextError::ByteLimitExceeded));
-                            prop_assert_eq!(store.find_id(&ctx), None);
                         }
+                    } else {
+                        prop_assert_eq!(ctx, Err(ContextError::ByteLimitExceeded));
                     }
                 }
             }
@@ -379,6 +366,10 @@ mod context_store {
                 let mut store = ContextStore::<PropSyntheticBytes>::new();
                 for size in sizes {
                     let ctx = Context::try_new(vec![PropSyntheticBytes(size)]);
+                    if size > MAX_CONTEXT_TOTAL_BYTES {
+                        prop_assert_eq!(ctx, Err(ContextError::ByteLimitExceeded));
+                        continue;
+                    }
                     prop_assert!(ctx.is_ok());
                     if let Ok(ctx) = ctx {
                         let already = store.find_id(&ctx);
@@ -389,12 +380,7 @@ mod context_store {
                             called = true;
                             if fail_persist { Err("persist-err") } else { Ok(()) }
                         });
-                        if size > MAX_CONTEXT_TOTAL_BYTES {
-                            prop_assert_eq!(res, Ok(Err(ContextError::ByteLimitExceeded)));
-                            prop_assert!(!called);
-                            prop_assert_eq!(store.len(), len_before);
-                            prop_assert_eq!(store.next_id(), next_before);
-                        } else if let Some(existing) = already {
+                        if let Some(existing) = already {
                             prop_assert_eq!(res, Ok(Ok(existing)));
                             prop_assert!(!called);
                             prop_assert_eq!(store.len(), len_before);
@@ -583,70 +569,54 @@ mod context_store {
             }
 
             #[test]
-            fn enforces_duplicate_byte_limit_and_collision_contracts_with_explicit_watermark(
+            fn enforces_duplicate_and_collision_contracts_with_explicit_watermark(
                 raw_ids in prop::collection::vec(1_u64..=32, 1..=6),
                 raw_vals in prop::collection::vec(0_u8..8, 1..=6),
-                oversize_first in any::<bool>(),
                 watermark_offset in 0_u64..=4,
             ) {
                 let count = raw_ids.len().min(raw_vals.len());
                 let max_id = raw_ids[..count].iter().copied().max().unwrap_or(1);
                 let watermark = ContextId::try_from_u64(max_id + watermark_offset);
 
-                if oversize_first {
-                    let Some(id) = ContextId::try_from_u64(raw_ids[0]) else {
+                let mut entries = Vec::with_capacity(count);
+                let mut seen_ids = alloc::collections::BTreeSet::new();
+                let mut seen_vals = alloc::collections::BTreeSet::new();
+                let mut dup_id = None;
+                let mut dup_val = false;
+                for i in 0..count {
+                    let Some(id) = ContextId::try_from_u64(raw_ids[i]) else {
                         return Err(TestCaseError::fail("invalid id"));
                     };
-                    let Ok(huge) =
-                        Context::try_new(vec![PropSyntheticBytes(MAX_CONTEXT_TOTAL_BYTES + 1)])
-                    else {
-                        return Err(TestCaseError::fail("invalid huge context"));
+                    let Ok(ctx) = Context::try_new(vec![PropCollidingByte(raw_vals[i])]) else {
+                        return Err(TestCaseError::fail("invalid colliding ctx"));
                     };
-                    let res = ContextStore::from_entries_with_next_id([(id, huge)], watermark);
-                    let is_byte_err =
-                        matches!(res, Err(ContextStoreError::ByteLimitExceeded { .. }));
-                    prop_assert!(is_byte_err);
-                } else {
-                    let mut entries = Vec::with_capacity(count);
-                    let mut seen_ids = alloc::collections::BTreeSet::new();
-                    let mut seen_vals = alloc::collections::BTreeSet::new();
-                    let mut dup_id = None;
-                    let mut dup_val = false;
-                    for i in 0..count {
-                        let Some(id) = ContextId::try_from_u64(raw_ids[i]) else {
-                            return Err(TestCaseError::fail("invalid id"));
-                        };
-                        let Ok(ctx) = Context::try_new(vec![PropCollidingByte(raw_vals[i])]) else {
-                            return Err(TestCaseError::fail("invalid colliding ctx"));
-                        };
-                        if dup_id.is_none() && !dup_val {
-                            if !seen_ids.insert(id) {
-                                dup_id = Some(id);
-                            } else if !seen_vals.insert(raw_vals[i]) {
-                                dup_val = true;
-                            }
+                    if dup_id.is_none() && !dup_val {
+                        if !seen_ids.insert(id) {
+                            dup_id = Some(id);
+                        } else if !seen_vals.insert(raw_vals[i]) {
+                            dup_val = true;
                         }
-                        entries.push((id, ctx));
                     }
-                    let res = ContextStore::from_entries_with_next_id(entries.clone(), watermark);
-                    if let Some(id) = dup_id {
-                        prop_assert_eq!(res, Err(ContextStoreError::DuplicateId(id)));
-                    } else if dup_val {
-                        let is_dup_ctx =
-                            matches!(res, Err(ContextStoreError::DuplicateContext { .. }));
-                        prop_assert!(is_dup_ctx);
-                    } else if watermark_offset == 0 {
-                        let is_bad_wm =
-                            matches!(res, Err(ContextStoreError::NextIdNotPastMax { .. }));
-                        prop_assert!(is_bad_wm);
-                    } else {
-                        let Ok(store) = res else {
-                            return Err(TestCaseError::fail("expected valid store"));
-                        };
-                        prop_assert_eq!(store.next_id(), watermark);
-                        for (id, ctx) in &entries {
-                            prop_assert_eq!(store.find_id(ctx), Some(*id));
-                        }
+                    entries.push((id, ctx));
+                }
+                let res = ContextStore::from_entries_with_next_id(entries.clone(), watermark);
+                if let Some(id) = dup_id {
+                    prop_assert_eq!(res, Err(ContextStoreError::DuplicateId(id)));
+                } else if dup_val {
+                    let is_dup_ctx =
+                        matches!(res, Err(ContextStoreError::DuplicateContext { .. }));
+                    prop_assert!(is_dup_ctx);
+                } else if watermark_offset == 0 {
+                    let is_bad_wm =
+                        matches!(res, Err(ContextStoreError::NextIdNotPastMax { .. }));
+                    prop_assert!(is_bad_wm);
+                } else {
+                    let Ok(store) = res else {
+                        return Err(TestCaseError::fail("expected valid store"));
+                    };
+                    prop_assert_eq!(store.next_id(), watermark);
+                    for (id, ctx) in &entries {
+                        prop_assert_eq!(store.find_id(ctx), Some(*id));
                     }
                 }
             }

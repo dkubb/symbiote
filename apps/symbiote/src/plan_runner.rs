@@ -306,9 +306,6 @@ fn open_fresh_persistent_logs_and_bindings_dyn(
     before_commit: &mut dyn FnMut(&Path) -> Result<(), AppError>,
     sync_bindings_dir: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
 ) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError> {
-    initial_context
-        .check_byte_limit()
-        .map_err(|err| AppError::Runtime(RuntimeError::Context(err)))?;
     validate_fresh_state_readonly(state_dir)?;
     before_open();
     let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir)?;

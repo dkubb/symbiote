@@ -544,7 +544,7 @@ fn run_ordered_cancel_token_session(
         let started = coord.start_session(
             SessionId::const_new::<701>(),
             wf,
-            Context::singleton("init".to_owned()),
+            sim_context!("init"),
             GuardTag::const_new::<1>(),
         );
         record_check(failure, started.is_ok(), "ordered_start_session");
@@ -749,7 +749,7 @@ fn build_foreign_bound_worker(
             .start_session(
                 SessionId::const_new::<802>(),
                 wf,
-                Context::singleton("foreign".to_owned()),
+                sim_context!("foreign"),
                 GuardTag::const_new::<1>(),
             )
             .is_ok()
@@ -803,7 +803,7 @@ pub fn run_coordinator_misuse_and_runtime_faults_track(
                 .start_session(
                     SessionId::const_new::<801>(),
                     wf.clone(),
-                    Context::singleton("init".to_owned()),
+                    sim_context!("init"),
                     GuardTag::const_new::<1>(),
                 )
                 .is_ok(),

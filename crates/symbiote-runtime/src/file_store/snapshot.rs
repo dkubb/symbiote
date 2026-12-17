@@ -20,14 +20,20 @@ use super::wire::{check_json_nesting_depth, probe_store_format_version};
 use super::{MAX_CONTEXTS_FILE_BYTES, MAX_JSON_NESTING_DEPTH};
 
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "Item: serde::Deserialize<'de> + ContextItemBytes")
+)]
 pub(super) struct ContextEntryWire<Item> {
     id: ContextId,
     context: Context<Item>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "Item: serde::Deserialize<'de> + ContextItemBytes")
+)]
 pub(super) struct ContextStoreSnapshotWire<Item> {
     #[serde(default = "FormatVersion::legacy_v0")]
     pub(super) format_version: FormatVersion,

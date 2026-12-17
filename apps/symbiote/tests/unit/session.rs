@@ -1532,3 +1532,38 @@ mod execute_session_with_worker {
         assert!(serde_json::from_str::<crate::CliExitCode>("123").is_err());
     }
 }
+
+mod derive_final_context {
+    use super::*;
+
+    #[test]
+    fn rejects_joined_exit_contexts_exceeding_max_context_total_bytes() {
+        let mut join_store = ContextStore::new();
+        let half_len = symbiote_context::MAX_CONTEXT_TOTAL_BYTES / 2 + 1;
+        let left_ctx = symbiote_context::Context::try_new(vec!["a".repeat(half_len)]).ok();
+        let right_ctx = symbiote_context::Context::try_new(vec!["b".repeat(half_len)]).ok();
+        assert!(left_ctx.is_some() && right_ctx.is_some());
+        if let (Some(left_ctx), Some(right_ctx), Some(e1), Some(e2)) = (
+            left_ctx,
+            right_ctx,
+            symbiote_event_log::EventId::try_new(1, 1).ok(),
+            symbiote_event_log::EventId::try_new(1, 2).ok(),
+        ) {
+            let left_id = join_store.intern(left_ctx).ok();
+            let right_id = join_store.intern(right_ctx).ok();
+            assert!(left_id.is_some() && right_id.is_some());
+            if let (Some(left_id), Some(right_id)) = (left_id, right_id) {
+                let exit_tokens = [
+                    symbiote_kernel::KernelToken::new(e1, left_id, GuardTag::const_new::<1>()),
+                    symbiote_kernel::KernelToken::new(e2, right_id, GuardTag::const_new::<1>()),
+                ];
+                assert!(matches!(
+                    super::super::derive_final_context(&join_store, &exit_tokens),
+                    Err(AppError::Runtime(symbiote_runtime::RuntimeError::Context(
+                        symbiote_context::ContextError::ByteLimitExceeded
+                    )))
+                ));
+            }
+        }
+    }
+}
