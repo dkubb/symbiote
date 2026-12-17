@@ -1120,10 +1120,14 @@ mod context_store {
 
         #[test]
         fn covers_all_validation_and_capacity_errors_on_single_vec_monomorphization() {
-            let ok_ctx = Context::try_new(vec![MeasuredItem { tag: 1, bytes: 1 }]);
-            let huge_ctx =
-                Context::try_new(vec![MeasuredItem { tag: 2, bytes: MAX_CONTEXT_TOTAL_BYTES + 1 }]);
-            let checked = ok_ctx.ok().zip(huge_ctx.ok()).map(|(ok_ctx, huge_ctx)| {
+            let checked = (|| -> Option<()> {
+                let ok_ctx = Context::try_new(vec![MeasuredItem { tag: 1, bytes: 1 }]).ok()?;
+                let huge_ctx = Context::try_new(vec![MeasuredItem {
+                    tag: 2,
+                    bytes: MAX_CONTEXT_TOTAL_BYTES + 1,
+                }])
+                .ok()?;
+
                 let dup_id_vec = vec![
                     (ContextId::const_new::<1>(), ok_ctx.clone()),
                     (ContextId::const_new::<1>(), ok_ctx.clone()),
@@ -1150,19 +1154,52 @@ mod context_store {
 
                 let mut entries = measured_entries(crate::MAX_CONTEXT_STORE_ENTRIES);
                 assert!(ContextStore::from_entries(entries.clone()).is_ok());
-                if let Ok(extra_ctx) =
-                    Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }])
-                    && let Ok(extra_id) = ContextId::try_new(
-                        u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).unwrap_or(1),
-                    )
-                {
-                    entries.push((extra_id, extra_ctx));
-                    assert!(matches!(
-                        ContextStore::from_entries(entries),
-                        Err(ContextStoreError::CapacityExceeded { .. })
-                    ));
-                }
-            });
+                let extra_ctx =
+                    Context::try_new(vec![MeasuredItem { tag: u32::MAX, bytes: 1 }]).ok()?;
+                let extra_id =
+                    ContextId::try_new(u64::try_from(crate::MAX_CONTEXT_STORE_ENTRIES + 1).ok()?)
+                        .ok()?;
+                entries.push((extra_id, extra_ctx));
+                assert!(matches!(
+                    ContextStore::from_entries(entries),
+                    Err(ContextStoreError::CapacityExceeded { .. })
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn computes_exact_next_id_boundaries_and_resolves_hash_collisions() {
+            let checked = (|| -> Option<()> {
+                let empty: ContextStore<CollidingByte> =
+                    ContextStore::from_entries(Vec::new()).ok()?;
+                assert_eq!(empty.next_id(), Some(ContextId::const_new::<1>()));
+
+                let a = Context::try_new(vec![CollidingByte(1)]).ok()?;
+                let b = Context::try_new(vec![CollidingByte(2)]).ok()?;
+                let max_id = ContextId::const_new::<9_223_372_036_854_775_807>();
+                let at_max = ContextStore::from_entries([
+                    (ContextId::const_new::<4>(), a.clone()),
+                    (max_id, b.clone()),
+                ])
+                .ok()?;
+                assert_eq!(at_max.next_id(), None);
+                assert_eq!(at_max.find_id(&a), Some(ContextId::const_new::<4>()));
+                assert_eq!(at_max.find_id(&b), Some(max_id));
+
+                assert_eq!(
+                    ContextStore::from_entries([
+                        (ContextId::const_new::<4>(), a.clone()),
+                        (ContextId::const_new::<9>(), a),
+                    ]),
+                    Err(ContextStoreError::DuplicateContext {
+                        existing: ContextId::const_new::<4>(),
+                        duplicate: ContextId::const_new::<9>(),
+                    })
+                );
+                Some(())
+            })();
             assert_eq!(checked, Some(()));
         }
     }

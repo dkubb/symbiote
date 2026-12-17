@@ -501,6 +501,53 @@ mod context_store {
                     }
                 }
             }
+
+            #[test]
+            fn handles_hash_collisions_empty_and_max_id_next_id_boundaries(
+                raw_vals in prop::collection::vec(0_u8..12, 0..=8),
+                use_max_id in any::<bool>(),
+            ) {
+                let mut entries = Vec::with_capacity(raw_vals.len());
+                let mut seen_vals = alloc::collections::BTreeSet::new();
+                let mut has_dup = false;
+                for (idx, &v) in raw_vals.iter().enumerate() {
+                    let raw_id = if use_max_id && idx + 1 == raw_vals.len() {
+                        9_223_372_036_854_775_807_u64
+                    } else {
+                        u64::try_from(idx + 1).unwrap_or(1)
+                    };
+                    let Ok(id) = ContextId::try_new(raw_id) else {
+                        return Err(TestCaseError::fail("invalid id"));
+                    };
+                    let Ok(ctx) = Context::try_new(vec![PropCollidingByte(v)]) else {
+                        return Err(TestCaseError::fail("invalid colliding ctx"));
+                    };
+                    if !seen_vals.insert(v) {
+                        has_dup = true;
+                    }
+                    entries.push((id, ctx));
+                }
+                let res = ContextStore::from_entries(entries.clone());
+                if has_dup {
+                    let is_dup = matches!(res, Err(ContextStoreError::DuplicateContext { .. }));
+                    prop_assert!(is_dup);
+                } else {
+                    let Ok(store) = res else {
+                        return Err(TestCaseError::fail("expected valid colliding store"));
+                    };
+                    let expected_next = if entries.is_empty() {
+                        Some(ContextId::const_new::<1>())
+                    } else if use_max_id {
+                        None
+                    } else {
+                        ContextId::try_new(u64::try_from(entries.len() + 1).unwrap_or(1)).ok()
+                    };
+                    prop_assert_eq!(store.next_id(), expected_next);
+                    for (id, ctx) in &entries {
+                        prop_assert_eq!(store.find_id(ctx), Some(*id));
+                    }
+                }
+            }
         }
     }
 
