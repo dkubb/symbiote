@@ -1314,3 +1314,34 @@ mod sim_cgroup_v2_fs {
         assert_eq!(fs.leaf_count(), 0);
     }
 }
+
+mod sim_soft_limit_observer {
+    use symbiote_runtime::{
+        BoundedResourceKind, SoftLimitCrossing, SoftLimitObserver, observe_resource_soft_limit,
+    };
+
+    use crate::SimSoftLimitObserver;
+
+    #[test]
+    fn records_deterministically_across_bounded_resources() {
+        let mut obs = SimSoftLimitObserver::new();
+        assert!(obs.is_empty());
+        assert_eq!(obs.len(), 0);
+        assert_eq!(obs.get(BoundedResourceKind::TransitionOutputs), None);
+        assert_eq!(obs.crossings(), Vec::new());
+
+        observe_resource_soft_limit(&mut obs, BoundedResourceKind::TransitionOutputs, 33);
+        assert!(!obs.is_empty());
+        assert_eq!(obs.len(), 1);
+        assert_eq!(
+            obs.get(BoundedResourceKind::TransitionOutputs).map(SoftLimitCrossing::observed),
+            Some(33)
+        );
+        if let Some(c) = SoftLimitCrossing::check(BoundedResourceKind::ContextTotalBytes, 1_048_577)
+        {
+            obs.observe_soft_limit(c);
+        }
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs.crossings().len(), 2);
+    }
+}

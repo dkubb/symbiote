@@ -36,9 +36,11 @@ use symbiote_kernel::{
     CreatedJobSummary, EpochMillis, ExecutionView, JobId, RevisionId, ScopeInstanceId,
 };
 use symbiote_runtime::{
-    ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, ClockPort,
-    ContextStoreSink, DeterministicEnv, EnvError, InMemoryArtifactStore, ManualClock,
-    ManualTempIdPort, MonotonicInstant, RuntimeEnv, StoreError, TempIdPort,
+    ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError,
+    BoundedResourceKind, ClockPort, ContextStoreSink, DeterministicEnv, EnvError,
+    InMemoryArtifactStore, ManualClock, ManualTempIdPort, MonotonicInstant,
+    RecordingSoftLimitObserver, RuntimeEnv, SoftLimitCrossing, SoftLimitObserver, StoreError,
+    TempIdPort,
 };
 use symbiote_scheduler::Ranker;
 
@@ -1062,6 +1064,56 @@ impl CgroupV2Fs for SimCgroupV2Fs {
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "cgroup.kill is write-only"))
             }
         }
+    }
+}
+
+/// Deterministic virtual [`SoftLimitObserver`] recording every `1x` soft-limit
+/// crossing observed during DST runs without performing real-world I/O.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SimSoftLimitObserver {
+    inner: RecordingSoftLimitObserver,
+}
+
+impl SimSoftLimitObserver {
+    /// Construct an empty [`SimSoftLimitObserver`].
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { inner: RecordingSoftLimitObserver::new() }
+    }
+
+    /// Return `true` when no soft-limit crossings have been observed.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Return the number of distinct bounded resources that crossed their `1x` soft limit.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Look up the highest observed crossing for `resource`, if any.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, resource: BoundedResourceKind) -> Option<SoftLimitCrossing> {
+        self.inner.get(resource)
+    }
+
+    /// Return all recorded crossings in deterministic [`BoundedResourceKind`] order.
+    #[must_use]
+    pub fn crossings(&self) -> Vec<SoftLimitCrossing> {
+        self.inner.crossings()
+    }
+}
+
+impl SoftLimitObserver for SimSoftLimitObserver {
+    #[inline]
+    fn observe_soft_limit(&mut self, crossing: SoftLimitCrossing) {
+        self.inner.observe_soft_limit(crossing);
     }
 }
 

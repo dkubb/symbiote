@@ -865,9 +865,11 @@ mod context_store {
         fn allocates_deduplicates_and_rejects_byte_and_id_overflows() {
             let checked = (|| -> Option<()> {
                 let mut store = ContextStore::<alloc::string::String>::new();
+                assert_eq!(store.max_payload_bytes(), 0);
                 assert_eq!(store.next_id(), Some(ContextId::const_new::<1>()));
                 let c1 = Context::try_new(vec!["alpha".into()]).ok()?;
                 let id1 = store.intern(c1.clone()).ok()?;
+                assert_eq!(store.max_payload_bytes(), 5);
                 assert_eq!(id1, ContextId::const_new::<1>());
                 assert_eq!(store.next_id(), Some(ContextId::const_new::<2>()));
                 assert_eq!(store.intern(c1), Ok(id1));

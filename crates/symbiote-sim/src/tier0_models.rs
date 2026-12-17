@@ -1287,6 +1287,83 @@ pub fn run_kernel_targeted_fuzz(seed: u64) -> Result<KernelTargetedReport, SimEr
     })
 }
 
+/// Compile-time and construction-time graduation witness for Tier 0 cap-parity
+/// oracles graduated into Verus-verified domain types (`EventCapacity`,
+/// `RejectedIdSet`, `Context`, `TransitionOutputs`, shared derived caps, and
+/// `BoundedResourceKind` 1x/2x soft-limit observability).
+///
+/// Retained per `spec/PREFERENCES.md` so any regression in compile-time cap
+/// parity or construction-time refusal fails immediately without carrying
+/// redundant brute-force runtime checks.
+#[must_use]
+pub fn verify_graduated_tier0_cap_parity_witnesses() -> bool {
+    const _: () = {
+        assert!(
+            symbiote_event_log::EventCapacity::EXPECTED_WORST_CASE.as_usize() * 2
+                == symbiote_event_log::EventCapacity::MAX.as_usize()
+        );
+        assert!(
+            symbiote_runtime::MAX_REJECTED_EVENTS
+                == symbiote_event_log::EventCapacity::MAX.as_usize()
+        );
+        assert!(
+            symbiote_runtime::MAX_REPORT_CURSOR_RECORDS
+                == symbiote_event_log::EventCapacity::MAX.as_usize()
+        );
+        assert!(
+            symbiote_context::MAX_CONTEXT_STORE_ENTRIES
+                == symbiote_event_log::EventCapacity::MAX.as_usize() + 1
+        );
+        assert!(
+            symbiote_context::EXPECTED_MAX_CONTEXT_TOTAL_BYTES * 2
+                == symbiote_context::MAX_CONTEXT_TOTAL_BYTES
+        );
+        assert!(
+            symbiote_petri::EXPECTED_MAX_OUTPUT_PLACES * 2 == symbiote_petri::MAX_OUTPUT_PLACES
+        );
+    };
+
+    let cap_rejects_zero = EventCapacity::try_from_usize(0).is_none();
+    let cap_rejects_over =
+        EventCapacity::try_from_usize(EventCapacity::MAX.as_usize() + 1).is_none();
+    let mut rejected_set = symbiote_event_log::RejectedIdSet::new(EventCapacity::const_new::<1>());
+    let rejected_full_typed =
+        EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok()).is_some_and(|(e1, e2)| {
+            all_true(&[
+                rejected_set.try_insert(e1) == Ok(true),
+                rejected_set.try_insert(e1) == Ok(false),
+                rejected_set.try_insert(e2).is_err(),
+            ])
+        });
+    let context_rejects_over_2mib = Context::try_new(vec![
+        "a".repeat(symbiote_context::MAX_CONTEXT_TOTAL_BYTES),
+        "b".to_owned(),
+    ]) == Err(ContextError::ByteLimitExceeded);
+    let outputs_reject_over_64 =
+        symbiote_petri::TransitionOutputs::try_new(vec![
+            PlaceId::const_new::<1>();
+            MAX_OUTPUT_PLACES + 1
+        ])
+        .is_err();
+
+    let mut observer = crate::ports::SimSoftLimitObserver::new();
+    for &kind in symbiote_runtime::BoundedResourceKind::members() {
+        let soft = usize::try_from(kind.expected_worst_case()).unwrap_or(0);
+        symbiote_runtime::observe_resource_soft_limit(&mut observer, kind, soft + 1);
+    }
+    let soft_limits_observed =
+        observer.len() == symbiote_runtime::BoundedResourceKind::members().len();
+
+    all_true(&[
+        cap_rejects_zero,
+        cap_rejects_over,
+        rejected_full_typed,
+        context_rejects_over_2mib,
+        outputs_reject_over_64,
+        soft_limits_observed,
+    ])
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/tier0_models.rs"]
 mod tests;

@@ -1309,6 +1309,14 @@ impl<Item> ContextStore<Item> {
         self.entries.get(&id).map(|&slot| &self.storage[slot].context)
     }
 
+    /// Returns the maximum verified payload byte length among all interned
+    /// [`Context`] values in this store (`0` when empty).
+    #[inline]
+    #[must_use]
+    pub fn max_payload_bytes(&self) -> usize {
+        self.storage.iter().map(|entry| entry.context.total_payload_bytes()).max().unwrap_or(0)
+    }
+
     /// Finds the deterministic [`ContextId`] assigned to a stored [`Context`]
     /// equal to `context` via expected `O(1)` hash-bucket lookup and exact
     /// equality verification.

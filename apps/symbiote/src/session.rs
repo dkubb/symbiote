@@ -917,6 +917,7 @@ fn summarize_completed_session(
     exit_tokens: &[KernelToken],
     snapshot: Result<EventLogSnapshot, StoreError>,
 ) -> Result<SessionSummary, AppError> {
+    log_execution_soft_limits(view, contexts, &mut std::io::stderr());
     let snapshot = snapshot.map_err(RuntimeError::Store)?;
     let splices_admitted = snapshot
         .accepted
@@ -938,6 +939,30 @@ fn summarize_completed_session(
         final_context,
         scope_rollup,
     })
+}
+
+pub(crate) fn write_soft_limit_warnings(
+    crossings: &[symbiote_runtime::SoftLimitCrossing],
+    sink: &mut dyn std::io::Write,
+) {
+    for crossing in crossings {
+        drop(writeln!(sink, "symbiote: warning: {crossing}"));
+    }
+}
+
+pub(crate) fn log_execution_soft_limits(
+    view: ExecutionView<'_>,
+    contexts: &ContextStore<String>,
+    sink: &mut dyn std::io::Write,
+) {
+    let mut observer = symbiote_runtime::RecordingSoftLimitObserver::new();
+    symbiote_runtime::observe_execution_soft_limits(
+        &mut observer,
+        view,
+        contexts.len(),
+        contexts.max_payload_bytes(),
+    );
+    write_soft_limit_warnings(&observer.crossings(), sink);
 }
 
 pub(crate) fn derive_final_context(

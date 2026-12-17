@@ -1,11 +1,11 @@
 //! Steppable `Runtime` `Coordinator` and injectable effect ports for Symbiote.
 //!
-//! This Tier 2 crate defines Verus-verified runtime domain types, seven
+//! This Tier 2 crate defines Verus-verified runtime domain types, eight
 //! injectable Sans-I/O effect ports (`EventLogStore`, `ContextStoreSink`,
-//! `WorkerPort`, `RuntimeEnv`, `ClockPort`, `TempIdPort`, and `ArtifactStore`)
-//! plus re-exported `PatternCatalog`, a deterministic steppable `Coordinator`
-//! with zero Tokio, network, or filesystem I/O, and optional `serde`-gated
-//! durable on-disk persistence stores.
+//! `WorkerPort`, `RuntimeEnv`, `ClockPort`, `TempIdPort`, `ArtifactStore`, and
+//! `SoftLimitObserver`) plus re-exported `PatternCatalog`, a deterministic
+//! steppable `Coordinator` with zero Tokio, network, or filesystem I/O, and
+//! optional `serde`-gated durable on-disk persistence stores.
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +20,7 @@ mod file_store;
 #[cfg(feature = "serde")]
 mod format_version;
 mod producer;
+mod soft_limit;
 mod temp_id;
 mod worker;
 
@@ -65,6 +66,11 @@ pub use crate::format_version::{FormatVersionProbeError, probe_json_format_versi
 pub use crate::producer::{
     ProducerDescriptor, ProducerDescriptorDecodeError, ProducerDescriptorLookup,
     ProducerPatternRef, ProducerProvenance, ProviderName, ProviderNameError, RecordedProducer,
+};
+pub use crate::soft_limit::{
+    BoundedResourceKind, NoopSoftLimitObserver, RecordingSoftLimitObserver, SoftLimitCrossing,
+    SoftLimitObserver, observe_custom_soft_limit, observe_execution_soft_limits,
+    observe_resource_soft_limit,
 };
 pub use crate::temp_id::{ManualTempIdPort, OsTempIdPort, TempIdPort};
 pub use crate::worker::{

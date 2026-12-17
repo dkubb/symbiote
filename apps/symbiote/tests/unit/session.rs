@@ -1567,3 +1567,25 @@ mod derive_final_context {
         }
     }
 }
+
+mod write_soft_limit_warnings {
+    #[test]
+    fn formats_soft_limit_crossings_and_stays_silent_when_empty() {
+        let mut empty_buf = Vec::new();
+        super::super::write_soft_limit_warnings(&[], &mut empty_buf);
+        assert_eq!(empty_buf, Vec::<u8>::new());
+
+        let crossing = symbiote_runtime::SoftLimitCrossing::check(
+            symbiote_runtime::BoundedResourceKind::TransitionOutputs,
+            33,
+        );
+        assert!(crossing.is_some());
+        if let Some(crossing) = crossing {
+            let mut buf = Vec::new();
+            super::super::write_soft_limit_warnings(&[crossing], &mut buf);
+            let rendered = String::from_utf8_lossy(&buf);
+            assert!(rendered.contains("symbiote: warning:"));
+            assert!(rendered.contains("transition_outputs"));
+        }
+    }
+}

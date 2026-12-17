@@ -969,6 +969,7 @@ fn build_plan_run_summary(
         .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
         .count();
 
+    crate::session::log_execution_soft_limits(view, contexts, &mut std::io::stderr());
     let final_context = derive_final_context(contexts, exit_tokens)?;
     let scope_rollup: ScopeRollupList = crate::session::checked_scope_rollup(view.scope_rollup())?;
     let ticks = checked_event_count("ticks", progress_ticks)?;

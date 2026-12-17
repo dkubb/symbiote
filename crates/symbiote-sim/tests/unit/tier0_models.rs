@@ -1,6 +1,7 @@
 use super::{
     ModelEvent, RefEventLog, RefVerdict, run_kernel_targeted_fuzz, run_tier0_context_model,
     run_tier0_event_log_model, run_tier0_petri_model, run_tier0_scheduler_model, verdict_matches,
+    verify_graduated_tier0_cap_parity_witnesses,
 };
 use crate::rng::SimSeed;
 
@@ -110,5 +111,14 @@ mod run_kernel_targeted_fuzz {
                 assert_eq!(rep.confluence_trials_passed, 6);
             }
         }
+    }
+}
+
+mod verify_graduated_tier0_cap_parity_witnesses {
+    use super::*;
+
+    #[test]
+    fn confirms_all_graduated_tier0_cap_and_soft_limit_witnesses() {
+        assert!(verify_graduated_tier0_cap_parity_witnesses());
     }
 }

@@ -318,9 +318,21 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
     },
     ExemptPortImplementation {
         crate_name: "symbiote-runtime",
+        type_name: "NoopSoftLimitObserver",
+        port_trait: "SoftLimitObserver",
+        rationale: "pure no-op `SoftLimitObserver` performing no I/O",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
         type_name: "OrderedWorkerPort",
         port_trait: "WorkerPort",
         rationale: "deterministic forwarding wrapper enforcing ordered dispatch over an inner `WorkerPort`",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "RecordingSoftLimitObserver",
+        port_trait: "SoftLimitObserver",
+        rationale: "pure bounded in-memory `SoftLimitObserver` performing no I/O",
     },
     ExemptPortImplementation {
         crate_name: "symbiote-scheduler",

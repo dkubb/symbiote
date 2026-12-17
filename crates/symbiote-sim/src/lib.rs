@@ -147,7 +147,8 @@ pub use crate::plan_chaos::{
     PlanChaosReport, generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos,
 };
 pub use crate::ports::{
-    SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker, SimTempIdPort,
+    SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker, SimSoftLimitObserver,
+    SimTempIdPort,
 };
 #[cfg(feature = "adapters")]
 pub use crate::ports::{
@@ -188,5 +189,6 @@ pub use crate::tier0_models::{
     ContextModelReport, EventLogModelReport, KernelTargetedReport, PetriModelReport,
     SchedulerModelReport, run_kernel_targeted_fuzz, run_tier0_context_model,
     run_tier0_event_log_model, run_tier0_petri_model, run_tier0_scheduler_model,
+    verify_graduated_tier0_cap_parity_witnesses,
 };
 pub use crate::worker::{CancelRaceMode, CapabilityBehavior, SimWorker};

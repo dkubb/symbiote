@@ -919,6 +919,17 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
         &self.contexts
     }
 
+    /// Observe all bounded Tier 0 resource usages against their `1x` expected
+    /// worst-case soft limits and report any crossings to `observer`.
+    pub fn observe_soft_limits(&self, observer: &mut dyn crate::SoftLimitObserver) {
+        crate::observe_execution_soft_limits(
+            observer,
+            self.view(),
+            self.contexts.len(),
+            self.contexts.max_payload_bytes(),
+        );
+    }
+
     /// Borrow the injected [`ContextStoreSink`].
     #[inline]
     #[must_use]
