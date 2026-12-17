@@ -21,7 +21,7 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 use crate::fault::{FaultProfile, Percent};
 use crate::oracle::{OracleError, verify_producer_provenance, verify_replay_confluence};
 use crate::ports::SimArtifactStore;
-use crate::rng::{SimRng, SimSeed};
+use crate::rng::{SimRng, SimSeed, SimulationSeedTriple};
 use crate::store::{
     FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
     step_sim_worker_or_halt, step_tick_with_store_parity, verify_recovered_coord,
@@ -124,6 +124,8 @@ impl core::error::Error for SimError {}
 pub struct SimReport {
     /// Seed used to initialize the simulation world.
     pub seed: SimSeed,
+    /// Independent `(workflow_seed, schedule_seed, fault_seed)` triple driving this session.
+    pub seed_triple: SimulationSeedTriple,
     /// Total [`Coordinator::tick`] calls executed.
     pub ticks: usize,
     /// Total accepted `Fact`s persisted in `EventLogStore`.
@@ -325,12 +327,45 @@ impl DemoScenario {
     /// Returns [`SimError`] if runtime execution, step invariants, tick budget,
     /// or replay confluence fail.
     pub fn run(&self, seed: SimSeed, profile: FaultProfile) -> Result<SimReport, SimError> {
+        let seeds = SimulationSeedTriple::from_single_seed(seed.as_u64());
+        self.run_with_explicit_seed_and_triple(seed, seeds, profile)
+    }
+
+    /// Execute the hierarchical splice demo using an explicit [`SimulationSeedTriple`]
+    /// separating schedule/delivery (`schedule_seed`) from store/crash faults (`fault_seed`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimError`] if runtime execution, step invariants, tick budget,
+    /// or replay confluence fail.
+    pub fn run_with_seeds(
+        &self,
+        seeds: SimulationSeedTriple,
+        profile: FaultProfile,
+    ) -> Result<SimReport, SimError> {
+        self.run_with_explicit_seed_and_triple(seeds.workflow_sim_seed(), seeds, profile)
+    }
+
+    fn run_with_explicit_seed_and_triple(
+        &self,
+        seed: SimSeed,
+        seeds: SimulationSeedTriple,
+        profile: FaultProfile,
+    ) -> Result<SimReport, SimError> {
         Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
             |workflow| {
                 let catalog = Self::build_catalog();
-                let worker = Self::build_worker(seed, profile);
+                let worker = Self::build_worker(seeds.schedule_sim_seed(), profile);
                 let initial_context = Context::singleton("goal".to_owned());
-                self.run_custom(seed, profile, workflow, &catalog, worker, initial_context)
+                self.run_custom_with_seeds(
+                    seed,
+                    seeds,
+                    profile,
+                    workflow,
+                    &catalog,
+                    worker,
+                    initial_context,
+                )
             },
         )
     }
@@ -351,13 +386,29 @@ impl DemoScenario {
         worker: SimWorker,
         initial_context: Context<String>,
     ) -> Result<SimReport, SimError> {
+        let seeds = SimulationSeedTriple::from_single_seed(seed.as_u64());
+        self.run_custom_with_seeds(seed, seeds, profile, workflow, catalog, worker, initial_context)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal driver carries explicit seed triple")]
+    fn run_custom_with_seeds(
+        &self,
+        seed: SimSeed,
+        seeds: SimulationSeedTriple,
+        profile: FaultProfile,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        worker: SimWorker,
+        initial_context: Context<String>,
+    ) -> Result<SimReport, SimError> {
+        let fault_raw = seeds.fault_sim_seed().as_u64();
         let policy = SchedulerPolicy::new(self.capacity, CausalFifoRanker);
         let store = FaultyEventLogStore::new(
-            SimSeed(seed.as_u64() ^ 0x6a09_e667_f3bc_c908),
+            SimSeed(fault_raw ^ 0x6a09_e667_f3bc_c908),
             profile.store_fault_pct,
         );
         let artifacts =
-            SimArtifactStore::new(SimSeed(seed.as_u64() ^ 0xbb67_ae85_84ca_a73b), Percent::ZERO);
+            SimArtifactStore::new(SimSeed(fault_raw ^ 0xbb67_ae85_84ca_a73b), Percent::ZERO);
         let mut coord = Coordinator::new(
             store,
             catalog.clone(),
@@ -378,7 +429,7 @@ impl DemoScenario {
             &mut store_faults_recovered,
         )?;
 
-        let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x9e37_79b9_7f4a_7c15);
+        let mut driver_rng = SimRng::from_u64(fault_raw ^ 0x9e37_79b9_7f4a_7c15);
         let mut ticks = 0usize;
         let mut crashes_recovered = 0usize;
 
@@ -397,6 +448,7 @@ impl DemoScenario {
                 TickOutcome::Completed(exit_tokens) => {
                     return self.finalize_report(
                         seed,
+                        seeds,
                         ticks,
                         crashes_recovered,
                         store_faults_recovered,
@@ -487,9 +539,11 @@ impl DemoScenario {
         verify_recovered_coord(recovered, self.capacity)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal report assembly carries seed triple")]
     fn finalize_report<S: EventLogStore, A: ArtifactStore>(
         &self,
         seed: SimSeed,
+        seed_triple: SimulationSeedTriple,
         ticks: usize,
         crashes_recovered: usize,
         store_faults_recovered: usize,
@@ -511,7 +565,7 @@ impl DemoScenario {
             .and_then(|snapshot| {
                 verify_replay_confluence(
                     &snapshot,
-                    seed.as_u64() ^ 0x51a7_c0de_cafe_beef,
+                    seed_triple.fault_sim_seed().as_u64() ^ 0x51a7_c0de_cafe_beef,
                     self.confluence_trials,
                 )
                 .map_err(SimError::Oracle)
@@ -550,6 +604,7 @@ impl DemoScenario {
 
                     SimReport {
                         seed,
+                        seed_triple,
                         ticks,
                         accepted_events: snapshot.accepted.len(),
                         rejected_events: snapshot.rejected.len(),
@@ -602,6 +657,19 @@ pub fn run_hierarchical_splice_demo(
     profile: FaultProfile,
 ) -> Result<SimReport, SimError> {
     DemoScenario::new().run(SimSeed(seed), profile)
+}
+
+/// Run the hierarchical dynamic-splice simulation demo with an explicit
+/// [`SimulationSeedTriple`] separating workflow, schedule, and fault streams.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if execution, step invariants, or replay confluence fail.
+pub fn run_hierarchical_splice_demo_with_seeds(
+    seeds: SimulationSeedTriple,
+    profile: FaultProfile,
+) -> Result<SimReport, SimError> {
+    DemoScenario::new().run_with_seeds(seeds, profile)
 }
 
 /// Execute [`run_hierarchical_splice_demo`] across `count` consecutive seeds starting at `start_seed`.

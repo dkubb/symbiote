@@ -217,3 +217,13 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       Then every secret-shaped variable reaches a child only when declared in explicit opt-in secrets
       And sibling providers stay isolated for both secret-shaped and custom declared secret names while codex isolates CODEX_HOME from agy
       And collection bounds fail closed during construction and streaming JSON deserialization while real child environments match the model with zero secret leaks
+
+  Rule: Independent three-seed separation isolates workflow, schedule, and fault streams with per-dimension shrinking
+
+    @SIM-23 @DST
+    Scenario: Three-seed simulation triples isolate workflow topology, schedule policy, and fault streams and shrink each dimension independently
+      Given an explicit three-seed simulation triple with distinct workflow, schedule, and fault seeds
+      When generated worlds and hierarchical splice simulations execute while varying one seed dimension at a time and shrinking failing triples
+      Then varying only the fault seed preserves the generated WorkflowNet topology and scheduler policy identically while changing injected faults
+      And varying only the schedule seed preserves the generated WorkflowNet topology identically while independently exploring scheduling policies
+      And per-dimension shrinking converges monotonically to the exact minimal failing three-seed triple with structured reporting in simulation and sweep reports

@@ -1363,3 +1363,73 @@ fn sim_22_child_env_isolation_chaos_verifies_policy_and_real_child_env() {
         }
     }
 }
+
+/// Bound to `spec/features/sim.feature` (`@SIM-23`).
+#[test]
+fn sim_23_three_seed_separation_isolates_workflow_schedule_and_fault_dimensions() {
+    use symbiote_sim::{
+        SeedDimension, SimulationSeedTriple, generate_world_with_seeds,
+        run_generated_workflow_chaos_with_seeds, run_hierarchical_splice_demo_with_seeds,
+    };
+
+    let base = SimulationSeedTriple::new(17, 29, 43);
+    let alt_fault = base.with_dimension(SeedDimension::Fault, 999);
+    let alt_schedule = base.with_dimension(SeedDimension::Schedule, 777);
+
+    let world_base = generate_world_with_seeds(base);
+    let world_alt_fault = generate_world_with_seeds(alt_fault);
+    let world_alt_schedule = generate_world_with_seeds(alt_schedule);
+    assert!(world_base.is_some());
+    assert!(world_alt_fault.is_some());
+    assert!(world_alt_schedule.is_some());
+    if let (Some(wb), Some(wf), Some(ws)) = (world_base, world_alt_fault, world_alt_schedule) {
+        // Varying only fault_seed keeps topology and scheduling policy identical.
+        assert_eq!(wb.workflow, wf.workflow);
+        assert_eq!(wb.capacity, wf.capacity);
+        assert_eq!(wb.ranker, wf.ranker);
+        assert_eq!(wb.variable_latency, wf.variable_latency);
+        assert_eq!(wf.seed_triple, alt_fault);
+
+        // Varying only schedule_seed keeps topology and fault profile identical.
+        assert_eq!(wb.workflow, ws.workflow);
+        assert_eq!(wb.profile, ws.profile);
+        assert_eq!(wb.hostile_report_pct, ws.hostile_report_pct);
+        assert_eq!(ws.seed_triple, alt_schedule);
+    }
+
+    // Run generated chaos and hierarchical demo with explicit 3-seed triples.
+    let gen_a = run_generated_workflow_chaos_with_seeds(base);
+    let gen_b = run_generated_workflow_chaos_with_seeds(alt_fault);
+    assert!(gen_a.is_ok(), "base 3-seed generated chaos failed: {gen_a:?}");
+    assert!(gen_b.is_ok(), "alt-fault 3-seed generated chaos failed: {gen_b:?}");
+    if let (Ok(ra), Ok(rb)) = (gen_a, gen_b) {
+        assert_eq!(ra.seed_triple, base);
+        assert_eq!(rb.seed_triple, alt_fault);
+        assert_eq!(ra.final_context_items, rb.final_context_items);
+    }
+
+    let demo = run_hierarchical_splice_demo_with_seeds(base, FaultProfile::chaos());
+    assert!(demo.is_ok(), "3-seed demo failed: {demo:?}");
+    if let Ok(rep) = demo {
+        assert_eq!(rep.seed_triple, base);
+        assert_eq!(rep.final_context_items, canonical_context());
+    }
+
+    // Independent per-dimension shrinking converges monotonically to exact minimal triple.
+    let shrunk = SimulationSeedTriple::new(4096, 2048, 1024).shrink_failing(|t| {
+        *t.workflow_seed() >= 13 && *t.schedule_seed() >= 7 && *t.fault_seed() >= 5
+    });
+    assert_eq!(shrunk, SimulationSeedTriple::new(13, 7, 5));
+
+    #[cfg(all(feature = "adapters", feature = "file-store"))]
+    {
+        use symbiote_sim::run_continuous_sweep_with_seeds;
+
+        let sweep = run_continuous_sweep_with_seeds(base, 1, 2, FaultProfile::chaos());
+        assert!(sweep.is_ok(), "3-seed continuous sweep failed: {sweep:?}");
+        if let Ok(metrics) = sweep {
+            assert_eq!(metrics.start_seed_triple, base);
+            assert_eq!(metrics.seed_count, 1);
+        }
+    }
+}

@@ -86,7 +86,8 @@ pub use crate::fault::{arb_fault_profile_bimodal, arb_percent_bimodal};
 pub use crate::file_store_chaos::{FileStoreChaosReport, run_file_store_chaos};
 pub use crate::generator::{
     GEN_CAPACITIES, GEN_DIRECT_EXIT_PATTERN, GEN_TERMINAL_SPLICE_PATTERN, GeneratedChaosReport,
-    GeneratedWorld, compose_serial, generate_world, run_generated_workflow_chaos,
+    GeneratedWorld, compose_serial, generate_world, generate_world_with_seeds,
+    run_generated_workflow_chaos, run_generated_workflow_chaos_with_seeds,
 };
 #[cfg(any(test, feature = "proptest"))]
 pub use crate::generator::{arb_capacity, arb_generated_world, arb_ranker_kind, arb_workflow_net};
@@ -131,12 +132,12 @@ pub use crate::process_control_chaos::{
     EXPECTED_PROCESS_CONTROL_CONTEXT, ProcessControlChaosReport, SetsidContainmentReport,
     build_process_control_workflow, run_process_control_chaos, run_setsid_containment_chaos,
 };
-pub use crate::rng::{SimRng, SimSeed};
+pub use crate::rng::{SeedDimension, SimRng, SimSeed, SimulationSeedTriple};
 pub use crate::scenario::{
     CAP_AUDIT, CAP_CODE, CAP_DRAFT, CAP_INLINE_CHECK, CAP_INTEGRATE, CAP_PLAN, CAP_REMEDIATE,
     CAP_SHIP, CAP_TELEMETRY, CAP_TESTS, CAP_VERIFY, DemoScenario, EXPECTED_DEMO_CONTEXT,
     REMEDIATION_PATTERN_NAME, SimError, SimReport, run_concurrent_splice_overflow_chaos,
-    run_hierarchical_splice_demo, run_seed_sweep,
+    run_hierarchical_splice_demo, run_hierarchical_splice_demo_with_seeds, run_seed_sweep,
 };
 pub use crate::scheduler_stress::{
     CAP_SCHED_B1, CAP_SCHED_B2, CAP_SCHED_B3, CAP_SCHED_B4, CAP_SCHED_JOIN, CAP_SCHED_START,
@@ -144,5 +145,7 @@ pub use crate::scheduler_stress::{
     STRESS_CAPACITIES, SchedulerStressScenario, run_scheduler_stress_scenario,
 };
 pub use crate::store::FaultyEventLogStore;
-pub use crate::sweep::{ContinuousSweepMetrics, run_continuous_sweep};
+pub use crate::sweep::{
+    ContinuousSweepMetrics, run_continuous_sweep, run_continuous_sweep_with_seeds,
+};
 pub use crate::worker::{CancelRaceMode, CapabilityBehavior, SimWorker};

@@ -18,7 +18,7 @@ use crate::guarded_branching::{
 use crate::nested_terminal_chaos::{EXPECTED_NESTED_TERMINAL_CONTEXT, NestedTerminalChaosScenario};
 use crate::oracle::OracleError;
 use crate::plan_chaos::run_plan_to_petri_chaos;
-use crate::rng::SimSeed;
+use crate::rng::{SimSeed, SimulationSeedTriple};
 use crate::scenario::{
     DemoScenario, EXPECTED_DEMO_CONTEXT, SimError, run_concurrent_splice_overflow_with_trials,
 };
@@ -41,6 +41,8 @@ use crate::file_store_chaos::run_file_store_chaos;
 pub struct ContinuousSweepMetrics {
     /// Starting seed for the consecutive sweep range.
     pub start_seed: SimSeed,
+    /// Starting independent 3-seed triple for the sweep range.
+    pub start_seed_triple: SimulationSeedTriple,
     /// Number of consecutive seeds executed per scenario track.
     pub seed_count: u64,
     /// Number of randomized causal linearizations checked per session.
@@ -90,9 +92,25 @@ pub struct ContinuousSweepMetrics {
 }
 
 impl ContinuousSweepMetrics {
+    #[cfg(test)]
     const fn empty(start_seed: SimSeed, seed_count: u64, confluence_trials_per_run: usize) -> Self {
+        Self::empty_with_seeds(
+            start_seed,
+            SimulationSeedTriple::from_single_seed(start_seed.as_u64()),
+            seed_count,
+            confluence_trials_per_run,
+        )
+    }
+
+    const fn empty_with_seeds(
+        start_seed: SimSeed,
+        start_seed_triple: SimulationSeedTriple,
+        seed_count: u64,
+        confluence_trials_per_run: usize,
+    ) -> Self {
         Self {
             start_seed,
+            start_seed_triple,
             seed_count,
             confluence_trials_per_run,
             total_sessions: 0,
@@ -403,6 +421,47 @@ pub fn run_continuous_sweep(
     confluence_trials: usize,
     profile: FaultProfile,
 ) -> Result<ContinuousSweepMetrics, SimError> {
+    let start_triple = SimulationSeedTriple::from_single_seed(start_seed);
+    run_continuous_sweep_internal(
+        SimSeed(start_seed),
+        start_triple,
+        seed_count,
+        confluence_trials,
+        profile,
+        false,
+    )
+}
+
+/// Execute every DST scenario across `seed_count` consecutive [`SimulationSeedTriple`]
+/// steps starting at `start_seeds`.
+///
+/// # Errors
+///
+/// Returns the first [`SimError`] encountered on any seed or scenario invariant check.
+pub fn run_continuous_sweep_with_seeds(
+    start_seeds: SimulationSeedTriple,
+    seed_count: u64,
+    confluence_trials: usize,
+    profile: FaultProfile,
+) -> Result<ContinuousSweepMetrics, SimError> {
+    run_continuous_sweep_internal(
+        start_seeds.workflow_sim_seed(),
+        start_seeds,
+        seed_count,
+        confluence_trials,
+        profile,
+        true,
+    )
+}
+
+fn run_continuous_sweep_internal(
+    start_seed: SimSeed,
+    start_triple: SimulationSeedTriple,
+    seed_count: u64,
+    confluence_trials: usize,
+    profile: FaultProfile,
+    use_explicit_triple: bool,
+) -> Result<ContinuousSweepMetrics, SimError> {
     let demo = DemoScenario::new().with_confluence_trials(confluence_trials);
     let deep = DeepHierarchyScenario::new().with_confluence_trials(confluence_trials);
     let guarded = GuardedBranchingScenario::new().with_confluence_trials(confluence_trials);
@@ -417,15 +476,29 @@ pub fn run_continuous_sweep(
     let expected_sched: Vec<String> =
         EXPECTED_SCHEDULER_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
 
-    let mut metrics =
-        ContinuousSweepMetrics::empty(SimSeed(start_seed), seed_count, confluence_trials);
+    let mut metrics = ContinuousSweepMetrics::empty_with_seeds(
+        start_seed,
+        start_triple,
+        seed_count,
+        confluence_trials,
+    );
 
     (0..seed_count)
         .try_for_each(|offset| {
-            let raw_seed = start_seed.wrapping_add(offset);
+            let raw_seed = start_seed.as_u64().wrapping_add(offset);
             let seed = SimSeed(raw_seed);
+            let step_triple = if use_explicit_triple {
+                start_triple.advance(offset)
+            } else {
+                SimulationSeedTriple::from_single_seed(raw_seed)
+            };
 
-            demo.run(seed, profile)
+            let demo_res = if use_explicit_triple {
+                demo.run_with_seeds(step_triple, profile)
+            } else {
+                demo.run(seed, profile)
+            };
+            demo_res
                 .and_then(|rep| check_and_record_demo(&rep, &expected_demo, &mut metrics))
                 .and_then(|()| deep.run(seed, profile))
                 .and_then(|rep| check_and_record_deep(&rep, &expected_deep, &mut metrics))
@@ -440,7 +513,14 @@ pub fn run_continuous_sweep(
                     check_and_record_scheduler(&diff.runs, &expected_sched, &mut metrics)
                 })
                 .and_then(|()| {
-                    run_expanded_chaos_tracks(seed, confluence_trials, profile, &mut metrics)
+                    run_expanded_chaos_tracks(
+                        seed,
+                        step_triple,
+                        use_explicit_triple,
+                        confluence_trials,
+                        profile,
+                        &mut metrics,
+                    )
                 })
                 .and_then(|()| {
                     #[cfg(feature = "file-store")]
@@ -477,6 +557,8 @@ const fn record_sim_report(rep: &crate::scenario::SimReport, metrics: &mut Conti
 
 fn run_expanded_chaos_tracks(
     seed: SimSeed,
+    step_triple: SimulationSeedTriple,
+    use_explicit_triple: bool,
     confluence_trials: usize,
     profile: FaultProfile,
     metrics: &mut ContinuousSweepMetrics,
@@ -519,14 +601,21 @@ fn run_expanded_chaos_tracks(
                 .run(seed, profile)
         })
         .and_then(|rep| check_and_record_composite_overflow(&rep, &expected_ovf, metrics))
-        .and_then(|()| run_generated_chaos_track(seed, metrics))
+        .and_then(|()| run_generated_chaos_track(seed, step_triple, use_explicit_triple, metrics))
 }
 
 fn run_generated_chaos_track(
     seed: SimSeed,
+    step_triple: SimulationSeedTriple,
+    use_explicit_triple: bool,
     metrics: &mut ContinuousSweepMetrics,
 ) -> Result<(), SimError> {
-    run_generated_workflow_chaos(seed.as_u64())
+    let gen_res = if use_explicit_triple {
+        crate::generator::run_generated_workflow_chaos_with_seeds(step_triple)
+    } else {
+        run_generated_workflow_chaos(seed.as_u64())
+    };
+    gen_res
         .and_then(|rep| check_and_record_generated(&rep, metrics))
         .and_then(|()| run_plan_to_petri_chaos(seed.as_u64()))
         .and_then(|rep| check_and_record_plan(&rep, metrics))

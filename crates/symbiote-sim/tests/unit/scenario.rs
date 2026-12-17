@@ -157,7 +157,15 @@ mod demo_scenario {
             SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
             ContextStore::new(),
         );
-        let res = DemoScenario::new().finalize_report(SimSeed(1), 1, 0, 0, &coord, &[]);
+        let res = DemoScenario::new().finalize_report(
+            SimSeed(1),
+            crate::rng::SimulationSeedTriple::from_single_seed(1),
+            1,
+            0,
+            0,
+            &coord,
+            &[],
+        );
         assert_eq!(
             res,
             Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(

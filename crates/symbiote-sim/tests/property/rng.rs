@@ -1,6 +1,60 @@
 use proptest::prelude::*;
 
-use super::{SimRng, SimSeed};
+use super::{SeedDimension, SimRng, SimSeed, SimulationSeedTriple};
+
+mod simulation_seed_triple {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn single_seed_derivation_and_dimension_updates_preserve_isolation(
+            raw in any::<u64>(),
+            w in any::<u64>(),
+            s in any::<u64>(),
+            f in any::<u64>(),
+            replacement in any::<u64>(),
+        ) {
+            let derived = SimulationSeedTriple::from_single_seed(raw);
+            prop_assert_eq!(derived, SimulationSeedTriple::from(SimSeed(raw)));
+
+            let triple = SimulationSeedTriple::new(w, s, f);
+            for &dim in SeedDimension::members() {
+                let updated = triple.with_dimension(dim, replacement);
+                prop_assert_eq!(updated.dimension_value(dim), replacement);
+                for &other in SeedDimension::members() {
+                    if other != dim {
+                        prop_assert_eq!(updated.dimension_value(other), triple.dimension_value(other));
+                    }
+                }
+                if let Some(next) = triple.shrink_step(dim) {
+                    prop_assert!(triple.dimension_value(dim) > 0);
+                    prop_assert!(next.strictly_dominates_smaller(triple));
+                } else {
+                    prop_assert_eq!(triple.dimension_value(dim), 0);
+                }
+            }
+            for cand in triple.shrink_candidates() {
+                prop_assert!(cand.strictly_dominates_smaller(triple));
+            }
+        }
+
+        #[test]
+        fn shrink_failing_converges_to_exact_thresholds(
+            tw in 0u64..=128,
+            ts in 0u64..=128,
+            tf in 0u64..=128,
+            dw in 0u64..=256,
+            ds in 0u64..=256,
+            df in 0u64..=256,
+        ) {
+            let start = SimulationSeedTriple::new(tw + dw, ts + ds, tf + df);
+            let shrunk = start.shrink_failing(|t| {
+                *t.workflow_seed() >= tw && *t.schedule_seed() >= ts && *t.fault_seed() >= tf
+            });
+            prop_assert_eq!(shrunk, SimulationSeedTriple::new(tw, ts, tf));
+        }
+    }
+}
 
 mod sim_seed {
     use super::*;

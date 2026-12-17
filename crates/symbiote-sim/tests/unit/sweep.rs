@@ -102,6 +102,7 @@ mod run_continuous_sweep {
     ) -> SimReport {
         SimReport {
             seed: SimSeed(1),
+            seed_triple: crate::rng::SimulationSeedTriple::from_single_seed(1),
             ticks: 1,
             accepted_events: 1,
             rejected_events: 0,

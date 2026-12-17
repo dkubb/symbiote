@@ -1,4 +1,138 @@
-use super::{SimRng, SimSeed};
+use super::{SeedDimension, SimRng, SimSeed, SimulationSeedTriple};
+
+mod seed_dimension {
+    use super::*;
+
+    #[test]
+    fn parses_all_wire_names_and_rejects_unknown() {
+        for &dim in SeedDimension::members() {
+            assert_eq!(SeedDimension::parse(dim.as_str()), Ok(dim));
+        }
+        assert_eq!(SeedDimension::parse("workflow"), Ok(SeedDimension::Workflow));
+        assert_eq!(SeedDimension::parse("schedule"), Ok(SeedDimension::Schedule));
+        assert_eq!(SeedDimension::parse("fault"), Ok(SeedDimension::Fault));
+        assert!(SeedDimension::parse("unknown").is_err());
+    }
+}
+
+mod simulation_seed_triple {
+    use super::*;
+
+    #[test]
+    fn constructs_derives_formats_and_isolates_dimensions() {
+        let explicit = SimulationSeedTriple::new(11, 22, 33);
+        assert_eq!(*explicit.workflow_seed(), 11);
+        assert_eq!(*explicit.schedule_seed(), 22);
+        assert_eq!(*explicit.fault_seed(), 33);
+        assert_eq!(explicit.workflow_sim_seed(), SimSeed(11));
+        assert_eq!(explicit.schedule_sim_seed(), SimSeed(22));
+        assert_eq!(explicit.fault_sim_seed(), SimSeed(33));
+        assert_eq!(explicit.workflow_rng().state(), 11);
+        assert_eq!(explicit.schedule_rng().state(), 22);
+        assert_eq!(explicit.fault_rng().state(), 33);
+        assert_eq!(explicit.to_string(), "(workflow=11, schedule=22, fault=33)");
+
+        let derived = SimulationSeedTriple::from_single_seed(42);
+        assert_eq!(derived, SimulationSeedTriple::from(SimSeed(42)));
+        assert_ne!(derived.workflow_seed(), derived.schedule_seed());
+        assert_ne!(derived.schedule_seed(), derived.fault_seed());
+        assert_ne!(derived.workflow_seed(), derived.fault_seed());
+
+        let advanced = explicit.advance(5);
+        assert_eq!(advanced, SimulationSeedTriple::new(16, 27, 38));
+
+        assert_eq!(explicit.dimension_value(SeedDimension::Workflow), 11);
+        assert_eq!(explicit.dimension_value(SeedDimension::Schedule), 22);
+        assert_eq!(explicit.dimension_value(SeedDimension::Fault), 33);
+
+        assert_eq!(
+            explicit.with_dimension(SeedDimension::Workflow, 99),
+            SimulationSeedTriple::new(99, 22, 33)
+        );
+        assert_eq!(
+            explicit.with_dimension(SeedDimension::Schedule, 88),
+            SimulationSeedTriple::new(11, 88, 33)
+        );
+        assert_eq!(
+            explicit.with_dimension(SeedDimension::Fault, 77),
+            SimulationSeedTriple::new(11, 22, 77)
+        );
+    }
+
+    mod shrink_step {
+        use super::*;
+
+        #[test]
+        fn halves_nonzero_dimension_and_returns_none_at_zero() {
+            let zero = SimulationSeedTriple::new(0, 0, 0);
+            for &dim in SeedDimension::members() {
+                assert_eq!(zero.shrink_step(dim), None);
+            }
+            let triple = SimulationSeedTriple::new(10, 1, 7);
+            assert_eq!(
+                triple.shrink_step(SeedDimension::Workflow),
+                Some(SimulationSeedTriple::new(5, 1, 7))
+            );
+            assert_eq!(
+                triple.shrink_step(SeedDimension::Schedule),
+                Some(SimulationSeedTriple::new(10, 0, 7))
+            );
+            assert_eq!(
+                triple.shrink_step(SeedDimension::Fault),
+                Some(SimulationSeedTriple::new(10, 1, 3))
+            );
+            assert!(SimulationSeedTriple::new(5, 1, 7).strictly_dominates_smaller(triple));
+            assert!(SimulationSeedTriple::new(10, 0, 7).strictly_dominates_smaller(triple));
+            assert!(SimulationSeedTriple::new(10, 1, 3).strictly_dominates_smaller(triple));
+            assert!(!triple.strictly_dominates_smaller(triple));
+            assert!(!SimulationSeedTriple::new(11, 0, 0).strictly_dominates_smaller(triple));
+        }
+    }
+
+    mod shrink_candidates {
+        use super::*;
+
+        #[test]
+        fn generates_per_dimension_strictly_smaller_candidates() {
+            assert_eq!(
+                SimulationSeedTriple::new(0, 0, 0).shrink_candidates(),
+                Vec::<SimulationSeedTriple>::new()
+            );
+
+            let one = SimulationSeedTriple::new(1, 0, 4);
+            let cands = one.shrink_candidates();
+            assert_eq!(
+                cands,
+                vec![
+                    SimulationSeedTriple::new(0, 0, 4),
+                    SimulationSeedTriple::new(1, 0, 0),
+                    SimulationSeedTriple::new(1, 0, 2),
+                ]
+            );
+            for cand in cands {
+                assert!(cand.strictly_dominates_smaller(one));
+            }
+        }
+    }
+
+    mod shrink_failing {
+        use super::*;
+
+        #[test]
+        fn independently_minimizes_each_dimension_to_exact_failure_threshold() {
+            let initial = SimulationSeedTriple::new(1000, 500, 250);
+            let min_workflow_and_fault =
+                initial.shrink_failing(|t| *t.workflow_seed() >= 37 && *t.fault_seed() >= 19);
+            assert_eq!(min_workflow_and_fault, SimulationSeedTriple::new(37, 0, 19));
+
+            let already_zero = SimulationSeedTriple::new(0, 0, 0).shrink_failing(|_| true);
+            assert_eq!(already_zero, SimulationSeedTriple::new(0, 0, 0));
+
+            let zero_fails = initial.shrink_failing(|_| true);
+            assert_eq!(zero_fails, SimulationSeedTriple::new(0, 0, 0));
+        }
+    }
+}
 
 mod sim_seed {
     use super::*;

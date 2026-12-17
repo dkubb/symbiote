@@ -23,7 +23,7 @@ use symbiote_scheduler::{
 
 use crate::fault::{FaultProfile, Percent};
 use crate::oracle::verify_replay_confluence_with_contexts;
-use crate::rng::{SimRng, SimSeed};
+use crate::rng::{SimRng, SimSeed, SimulationSeedTriple};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::scheduler_stress::RankerKind;
 use crate::store::{
@@ -65,6 +65,8 @@ const MAX_PLACE_BUDGET: usize = 140;
 pub struct GeneratedWorld {
     /// Seed used to generate this world.
     pub seed: SimSeed,
+    /// Independent `(workflow_seed, schedule_seed, fault_seed)` triple driving this world.
+    pub seed_triple: SimulationSeedTriple,
     /// Constructively valid root [`WorkflowNet`].
     pub workflow: WorkflowNet<CapabilityId, GuardTag>,
     /// Multi-version [`InMemoryPatternCatalog`] (`v1..=v3`) for dynamic splices.
@@ -96,6 +98,8 @@ pub struct GeneratedWorld {
 pub struct GeneratedChaosReport {
     /// Seed that generated and drove this simulation world.
     pub seed: SimSeed,
+    /// Independent `(workflow_seed, schedule_seed, fault_seed)` triple driving this world.
+    pub seed_triple: SimulationSeedTriple,
     /// Scheduler [`Capacity`] exercised by the chaos run.
     pub capacity: Capacity,
     /// Scheduler [`RankerKind`] exercised by the chaos run.
@@ -809,24 +813,44 @@ fn build_high_fanout_splice_child(
 /// Deterministically construct a complete randomized [`GeneratedWorld`] from `seed`.
 #[must_use]
 pub fn generate_world(seed: u64) -> Option<GeneratedWorld> {
-    let sim_seed = SimSeed(seed);
-    let mut st = WorldGenState::new(sim_seed);
+    let seeds = SimulationSeedTriple::from_single_seed(seed);
+    generate_world_with_seed_and_triple(SimSeed(seed), seeds)
+}
+
+/// Deterministically construct a complete randomized [`GeneratedWorld`] from an
+/// explicit [`SimulationSeedTriple`] separating workflow topology (`workflow_seed`),
+/// scheduling/delivery policy (`schedule_seed`), and fault profile (`fault_seed`).
+#[must_use]
+pub fn generate_world_with_seeds(seeds: SimulationSeedTriple) -> Option<GeneratedWorld> {
+    generate_world_with_seed_and_triple(seeds.workflow_sim_seed(), seeds)
+}
+
+fn generate_world_with_seed_and_triple(
+    sim_seed: SimSeed,
+    seeds: SimulationSeedTriple,
+) -> Option<GeneratedWorld> {
+    let mut st = WorldGenState::new(seeds.workflow_sim_seed());
     let max_depth = st.rng.next_usize_below(4);
     let workflow = st.gen_workflow(0, max_depth)?;
     let catalog = st.build_catalog_and_wire_splices();
-    let profile = FaultProfile::sample_bimodal(&mut st.rng);
-    let capacity = GEN_CAPACITIES[st.rng.next_usize_below(GEN_CAPACITIES.len())];
-    let ranker = if st.rng.chance_percent(50) {
+
+    let mut sched_rng = seeds.schedule_rng();
+    let capacity = GEN_CAPACITIES[sched_rng.next_usize_below(GEN_CAPACITIES.len())];
+    let ranker = if sched_rng.chance_percent(50) {
         RankerKind::CausalFifo
     } else {
         RankerKind::CapabilityPriority
     };
-    let variable_latency = st.rng.chance_percent(65);
-    let hostile_report_pct = Percent::sample_bimodal(&mut st.rng);
+    let variable_latency = sched_rng.chance_percent(65);
+
+    let mut fault_rng = seeds.fault_rng();
+    let profile = FaultProfile::sample_bimodal(&mut fault_rng);
+    let hostile_report_pct = Percent::sample_bimodal(&mut fault_rng);
     let stage_count = workflow.net().transitions().len();
 
     Some(GeneratedWorld {
         seed: sim_seed,
+        seed_triple: seeds,
         workflow,
         catalog,
         behaviors: st.behaviors,
@@ -1027,10 +1051,11 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
     clean: bool,
     max_ticks: usize,
 ) -> Result<GenRunMetrics, SimError> {
-    let seed = world.seed.as_u64();
+    let sched_seed = world.seed_triple.schedule_sim_seed().as_u64();
+    let fault_seed = world.seed_triple.fault_sim_seed().as_u64();
     let fault_pct = if clean { Percent::ZERO } else { world.profile.store_fault_pct };
-    let store = FaultyEventLogStore::new(SimSeed(seed ^ 0xa54f_f53a_5f1d_36f1), fault_pct);
-    let worker = configure_worker(world, seed ^ 0x9e37_79b9_7f4a_7c15, clean);
+    let store = FaultyEventLogStore::new(SimSeed(fault_seed ^ 0xa54f_f53a_5f1d_36f1), fault_pct);
+    let worker = configure_worker(world, sched_seed ^ 0x9e37_79b9_7f4a_7c15, clean);
     let mut coord = Coordinator::new(
         store,
         world.catalog.clone(),
@@ -1051,7 +1076,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
         &mut counters.store_faults_recovered,
     )?;
 
-    let mut rng = SimRng::from_u64(seed ^ 0xbf58_476d_1ce4_e5b9);
+    let mut rng = SimRng::from_u64(fault_seed ^ 0xbf58_476d_1ce4_e5b9);
     while counters.ticks < max_ticks {
         let Some(outcome) = step_tick_with_store_parity(
             &mut coord,
@@ -1074,7 +1099,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
 
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
-                return finalize_generated_run(&coord, &exit_tokens, seed, clean, &counters);
+                return finalize_generated_run(&coord, &exit_tokens, fault_seed, clean, &counters);
             }
             TickOutcome::Progressed(accepted) => {
                 handle_progressed_fact(
@@ -1086,7 +1111,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
                     &mut rng,
                     &mut counters.store_faults_recovered,
                 )?;
-                maybe_check_mid_flight_confluence(&coord, seed, clean, &mut counters)?;
+                maybe_check_mid_flight_confluence(&coord, fault_seed, clean, &mut counters)?;
             }
             TickOutcome::ReportRefused { .. } => {
                 counters.reports_refused += 1;
@@ -1301,17 +1326,37 @@ fn verify_petri_fire_semantics(wf: &WorkflowNet<CapabilityId, GuardTag>) -> bool
 /// checking, replay confluence, or differential policy equivalence fails.
 pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, SimError> {
     let world = generate_world(seed).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    run_generated_world(&world)
+}
+
+/// Generate and execute a randomized [`GeneratedWorld`] driven by an explicit
+/// [`SimulationSeedTriple`], isolating workflow topology, schedule policy, and
+/// fault injection into independent RNG streams.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if world generation, runtime execution, invariant
+/// checking, replay confluence, or differential policy equivalence fails.
+pub fn run_generated_workflow_chaos_with_seeds(
+    seeds: SimulationSeedTriple,
+) -> Result<GeneratedChaosReport, SimError> {
+    let world =
+        generate_world_with_seeds(seeds).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+    run_generated_world(&world)
+}
+
+fn run_generated_world(world: &GeneratedWorld) -> Result<GeneratedChaosReport, SimError> {
     ensure_oracle(verify_petri_fire_semantics(&world.workflow), "petri_fire_semantics")?;
     let chaos_metrics = match world.ranker {
         RankerKind::CausalFifo => execute_generated_with_ranker(
-            &world,
+            world,
             world.capacity,
             &CausalFifoRanker,
             false,
             MAX_GEN_TICKS,
         )?,
         RankerKind::CapabilityPriority => execute_generated_with_ranker(
-            &world,
+            world,
             world.capacity,
             &CapabilityPriorityRanker,
             false,
@@ -1327,14 +1372,14 @@ pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, S
     let alt_capacity = GEN_CAPACITIES[alt_cap_idx];
     let ref_metrics = match world.ranker {
         RankerKind::CausalFifo => execute_generated_with_ranker(
-            &world,
+            world,
             alt_capacity,
             &CapabilityPriorityRanker,
             true,
             MAX_GEN_TICKS,
         )?,
         RankerKind::CapabilityPriority => execute_generated_with_ranker(
-            &world,
+            world,
             alt_capacity,
             &CausalFifoRanker,
             true,
@@ -1349,6 +1394,7 @@ pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, S
 
     Ok(GeneratedChaosReport {
         seed: world.seed,
+        seed_triple: world.seed_triple,
         capacity: world.capacity,
         ranker: world.ranker,
         profile: world.profile,
