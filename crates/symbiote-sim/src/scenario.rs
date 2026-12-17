@@ -330,7 +330,8 @@ impl DemoScenario {
     /// Returns [`SimError`] if runtime execution, step invariants, tick budget,
     /// or replay confluence fail.
     pub fn run(&self, seed: SimSeed, profile: FaultProfile) -> Result<SimReport, SimError> {
-        let seeds = SimulationSeedTriple::from_single_seed(seed.as_u64());
+        let raw = seed.as_u64();
+        let seeds = SimulationSeedTriple::new(raw, raw, raw);
         self.run_with_explicit_seed_and_triple(seed, seeds, profile)
     }
 
@@ -389,7 +390,8 @@ impl DemoScenario {
         worker: SimWorker,
         initial_context: Context<String>,
     ) -> Result<SimReport, SimError> {
-        let seeds = SimulationSeedTriple::from_single_seed(seed.as_u64());
+        let raw = seed.as_u64();
+        let seeds = SimulationSeedTriple::new(raw, raw, raw);
         self.run_custom_with_seeds(seed, seeds, profile, workflow, catalog, worker, initial_context)
     }
 
