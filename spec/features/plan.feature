@@ -77,9 +77,9 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
     Scenario: Compiled budget validation rejects missing task transitions and structurally impossible count tuples
       Given compiled budget counts within Place, Transition, and synthetic fork or join bounds
       When compiled budget validation checks each count tuple
-      Then tuples satisfying task presence and compiled WorkflowNet place and transition lower bounds succeed
+      Then tuples satisfying task presence and compiled WorkflowNet place and transition lower and upper bounds succeed
       And tuples with zero remaining PlanTask Transitions fail closed with a missing-task rejection
-      And tuples violating compiled WorkflowNet place or transition lower bounds fail closed with an inconsistent-counts rejection
+      And tuples violating compiled WorkflowNet place or transition lower and upper bounds fail closed with an inconsistent-counts rejection
 
   Rule: Declared dependency edges stay Dependency ports to preserve ancestor data across dynamic splices
 
