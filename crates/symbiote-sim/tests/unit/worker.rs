@@ -941,7 +941,7 @@ mod sim_worker {
                             }
                         }
                         TickKind::Completed => break,
-                        _ => return None,
+                        TickKind::Blocked | TickKind::Stuck | TickKind::Idle => return None,
                     }
                 }
                 assert!(saw_refusal);

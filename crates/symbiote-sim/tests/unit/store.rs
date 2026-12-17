@@ -581,7 +581,11 @@ mod faulty_event_log_store {
                 .push_back(WorkerReport::RetryEvidence { job: j1, evidence });
             let evidence_ev = match fresh.tick().ok()? {
                 TickOutcome::Progressed(acc) => acc.id(),
-                _ => return None,
+                TickOutcome::ReportRefused { .. }
+                | TickOutcome::Completed(_)
+                | TickOutcome::Blocked(_)
+                | TickOutcome::Stuck(_)
+                | TickOutcome::Idle => return None,
             };
             assert!(fresh.retry_job(j1, evidence_ev).is_ok());
 
@@ -599,7 +603,9 @@ mod faulty_event_log_store {
                         let _ = fresh.worker_mut().inner.step_delivery();
                     }
                     TickOutcome::Progressed(_) => {}
-                    _ => return None,
+                    TickOutcome::ReportRefused { .. }
+                    | TickOutcome::Stuck(_)
+                    | TickOutcome::Idle => return None,
                 }
                 assert_eq!(check_step_invariants(&fresh.view(), capacity), Ok(()));
                 assert_eq!(check_store_parity(&fresh.view(), fresh.store()), Ok(()));

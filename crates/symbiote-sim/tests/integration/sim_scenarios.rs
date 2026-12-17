@@ -145,12 +145,29 @@ fn sim_03_in_doubt_reconciliation_guarded_retry_and_late_notification_isolation(
                         saw_reconciled_or_retried = true;
                     }
                     Fact::LateNotificationRecorded { .. } => saw_late = true,
-                    _ => {}
+                    Fact::SessionStarted { .. }
+                    | Fact::JobCreated { .. }
+                    | Fact::CompositeEntered { .. }
+                    | Fact::CompositeEntryRejected { .. }
+                    | Fact::CompositeExited { .. }
+                    | Fact::JobSubmitted { .. }
+                    | Fact::JobRunning { .. }
+                    | Fact::JobRetried { .. }
+                    | Fact::CancelRequested { .. }
+                    | Fact::CancelAcknowledged { .. }
+                    | Fact::JobSucceeded { .. }
+                    | Fact::JobFailed { .. }
+                    | Fact::JobCancelled { .. }
+                    | Fact::SpliceAdmitted { .. }
+                    | Fact::SpliceRejected { .. } => {}
                 },
                 Ok(TickOutcome::Blocked(_)) => {
                     let _ = coord.worker_mut().step_delivery();
                 }
-                _ => {}
+                Ok(
+                    TickOutcome::ReportRefused { .. } | TickOutcome::Stuck(_) | TickOutcome::Idle,
+                )
+                | Err(_) => {}
             }
         }
         assert!(saw_in_doubt);
