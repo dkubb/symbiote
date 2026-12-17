@@ -31,10 +31,9 @@ locally; CI runs `cargo xtask` directly without `just`):
     `cargo xtask coverage`, `cargo xtask doc-build`, `cargo xtask deny`,
     `cargo xtask rti`.
 - **Opt-in / scheduled deep checks:** `cargo xtask rti-all`,
-    `cargo xtask dst-cov`, `cargo xtask dst-mutants`,
-    `cargo xtask primitive-audit`;
-    `cargo xtask dst` — planned (`T-DST-GEN-AND-ORACLE-HARDENING`). Never wire
-    heavy fuzzing or mutation sweeps into `cargo xtask ci`.
+    `cargo xtask dst`, `cargo xtask dst-cov`, `cargo xtask dst-mutants`,
+    `cargo xtask primitive-audit`. Never wire heavy fuzzing or mutation sweeps
+    into `cargo xtask ci`.
 
 ## Non-Negotiable Repository Invariants
 
