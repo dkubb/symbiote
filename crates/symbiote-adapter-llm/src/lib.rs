@@ -6,11 +6,19 @@
 
 #![forbid(unsafe_code)]
 
+mod accounting;
 mod config;
 mod gateway;
+mod sse;
 mod transport;
 mod worker;
 
+pub use crate::accounting::{
+    CostMicros, MAX_COST_MICROS, MAX_MICROS_PER_MILLION_TOKENS, MAX_TOKEN_COUNT,
+    MAX_TOOL_DEFINITIONS, MicrosPerMillionTokens, TokenCount, TokenPricing, TokenUsage,
+    TokenUsageError, ToolCall, ToolCallDto, ToolCallError, ToolCallId, ToolDefinition,
+    ToolDefinitions, ToolDefinitionsError, ToolDescription, ToolName, parse_tool_call_dto,
+};
 pub use crate::config::{
     BearerToken, BearerTokenError, DEFAULT_TIMEOUT_SECS, EndpointUrl, EndpointUrlError, HttpScheme,
     HttpSchemeError, ModelName, OpenResponsesConfig, OpenResponsesConfigError, SystemInstructions,
@@ -21,6 +29,7 @@ pub use crate::gateway::{
     ResponsesRequestDto, ResponsesResponseDto, TextConfigDto, TextFormatDto,
     build_responses_request, extract_output_text,
 };
+pub use crate::sse::{MAX_SSE_EVENTS, SseEvent, SseParseError, parse_sse_events};
 pub use crate::transport::{
     BoxedSpawnedHttpRequest, CurlHttpTransport, CurlSpawnedRequest, FakeHttpTransport, HttpBody,
     HttpHeader, HttpHeaderName, HttpHeaderNameError, HttpHeaderPlainValue, HttpHeaderValue,
