@@ -1,8 +1,9 @@
-Feature: OpenResponses HTTP provider adapter for Symbiote
-  The symbiote-adapter-llm crate drives OpenResponses /responses endpoints as
-  WorkerPort providers behind an injectable HTTP transport seam with validated
-  configuration, 1:1 Gateway DTOs, and fail-closed Anti-Corruption Layer
-  validation.
+Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
+  The symbiote-adapter-llm crate drives OpenResponses /responses and Gemini
+  generateContent / streamGenerateContent endpoints as WorkerPort providers
+  behind an injectable HTTP transport seam with validated configuration, 1:1
+  Gateway DTOs, SSE streaming, tool-calling, prompt caching, fine-grained
+  token/cost accounting, and fail-closed Anti-Corruption Layer validation.
 
   Rule: Coordinator executes OpenResponses Sessions with dynamic pattern-reference Splices
 
@@ -118,3 +119,64 @@ Feature: OpenResponses HTTP provider adapter for Symbiote
       Then curl receives proxy and CA bundle environment variables
       And curl does not receive CODEX_HOME or declared provider secrets
       And transport errors never leak proxy credentials or bearer tokens
+
+  Rule: OpenResponses WorkerPort decodes SSE streams with prompt caching and fine-grained token/cost accounting
+
+    @ALLM-13
+    Scenario: Coordinator drives a streaming OpenResponses Session with prompt cache key and tracks token usage and cost
+      Given a Coordinator wired with an OpenResponses WorkerPort configured for SSE streaming, a prompt cache key, and TokenPricing over an injectable HTTP transport
+      When the HTTP transport returns OpenResponses SSE frames containing text deltas and a final response.completed payload with cached input and reasoning token usage
+      Then every recorded HTTP exchange sets stream true and includes prompt_cache_key
+      And Coordinator completes the Session with the accumulated Context
+      And the OpenResponses WorkerPort records cached input tokens, reasoning tokens, and discounted micro-dollar cost totals
+
+  Rule: OpenResponses WorkerPort validates structured function_call tool-calling outputs through the Anti-Corruption Layer
+
+    @ALLM-14
+    Scenario: Coordinator executes an OpenResponses Session driven by a structured tool call and records validated tool calls
+      Given a Coordinator wired with an OpenResponses WorkerPort configured with declared tool definitions over an injectable HTTP transport
+      When the HTTP transport returns a completed OpenResponses response containing validated function_call items including the structured provider response tool call
+      Then the outbound HTTP exchange includes the declared function tool schemas
+      And Coordinator completes the Session using the validated structured tool-call payload
+      And the OpenResponses WorkerPort retains the validated tool calls with parsed JSON object arguments
+
+  Rule: Native Gemini WorkerPort executes generateContent Sessions with prompt caching, JSON schema output, Splices, and token/cost accounting
+
+    @ALLM-15
+    Scenario: Coordinator drives a native Gemini Session with cachedContent, structured JSON schema output, and a dynamic Splice
+      Given a Coordinator wired with an EventLogStore, PatternCatalog, a Gemini WorkerPort configured with cachedContent and TokenPricing over an injectable HTTP transport, RuntimeEnv, Scheduler policy, and ContextStore
+      And a registered Pattern in PatternCatalog for dynamic expansion
+      When the HTTP transport returns Gemini generateContent payloads with usageMetadata including cachedContentTokenCount and thoughtsTokenCount proposing a pattern-reference Splice followed by completion
+      Then every recorded HTTP exchange targets the normalized models/<model>:generateContent URL with x-goog-api-key header, cachedContent, responseMimeType "application/json", and responseSchema
+      And Coordinator admits the Splice under a strictly greater Revision and completes the Session with the accumulated Context
+      And the Gemini WorkerPort accumulates cached input tokens, reasoning tokens, and micro-dollar cost totals
+
+  Rule: Native Gemini WorkerPort decodes streamGenerateContent SSE frames and functionCall tool calls
+
+    @ALLM-16
+    Scenario: Coordinator executes a streaming Gemini Session with functionCall tool-calling output
+      Given a Coordinator wired with a Gemini WorkerPort configured for SSE streaming and declared function declarations over an injectable HTTP transport
+      When the HTTP transport returns streamGenerateContent SSE chunks merging incremental text/tool parts and usageMetadata across events
+      Then every recorded HTTP exchange targets models/<model>:streamGenerateContent?alt=sse with functionDeclarations
+      And Coordinator completes the Session from the decoded streaming functionCall payload
+      And the Gemini WorkerPort retains the validated Gemini tool calls and accumulated token usage
+
+  Rule: Native Gemini credentials stay redacted, isolated to curl stdin, and forbidden on plaintext non-loopback endpoints
+
+    @ALLM-17
+    Scenario: Gemini API keys are redacted in debug output, passed via curl stdin x-goog-api-key header, and rejected on plaintext remote endpoints
+      Given a Gemini configuration with an API key and a curl HTTP transport over an injectable process runner
+      When debug formatting renders the configuration and HTTP exchange, curl sends a JSON POST, and a caller pairs an API key with a plaintext non-loopback endpoint
+      Then debug output contains "<redacted>" and omits the raw API key
+      And curl receives x-goog-api-key strictly on stdin via -K - without exposing the key in the request URL or process argv
+      And pairing a Gemini API key with a plaintext non-loopback HTTP endpoint fails closed
+
+  Rule: Concurrent Gemini WorkerPort executes parallel Jobs and supports direct cooperative HTTP cancellation
+
+    @ALLM-18
+    Scenario: Coordinator cancels one in-flight concurrent Gemini Job while a concurrent sibling Gemini Job succeeds
+      Given a parallel WorkflowNet with two ready atomic Transitions and a Coordinator with capacity 2
+      And a concurrent Gemini WorkerPort backed by an injectable HTTP transport spawner with one held exchange and one completing exchange
+      When Coordinator requests cancellation on the held Gemini Job while both Jobs are Running
+      Then the concurrent Gemini WorkerPort cancels the held HTTP handle directly without spawning external CLI binaries and emits cancel acknowledgement and cancelled failure reports
+      And Coordinator transitions the cancelled Job to Cancelled while the concurrent sibling Gemini Job finishes as Succeeded with recorded token usage

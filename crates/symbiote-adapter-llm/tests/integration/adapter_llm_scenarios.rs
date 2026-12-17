@@ -15,11 +15,13 @@ use symbiote_adapter_cli::{
     SecretEnvVarName, SharedProcessRunner, StdProcessRunner,
 };
 use symbiote_adapter_llm::{
-    BearerToken, ConcurrentOpenResponsesWorkerPort, CurlHttpTransport, EndpointUrl,
-    FakeHttpTransport, HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpResponse,
-    HttpResponseBody, HttpStatusCode, HttpTransport, HttpTransportSpawner, ModelName,
-    OpenResponsesConfig, OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME,
-    SpawnedHttpRequest, SystemInstructions, TimeoutSecs, TransportError,
+    BearerToken, ConcurrentGeminiWorkerPort, ConcurrentOpenResponsesWorkerPort, CostMicros,
+    CurlHttpTransport, EndpointUrl, FakeHttpTransport, GeminiApiKey, GeminiCachedContentName,
+    GeminiConfig, GeminiWorkerPort, HttpBody, HttpHeader, HttpHeaders, HttpRequest, HttpResponse,
+    HttpResponseBody, HttpStatusCode, HttpTransport, HttpTransportSpawner, MicrosPerMillionTokens,
+    ModelName, OpenResponsesConfig, OpenResponsesWorkerPort, PROVIDER_RESPONSE_SCHEMA_NAME,
+    PromptCacheKey, SpawnedHttpRequest, SystemInstructions, TimeoutSecs, TokenCount, TokenPricing,
+    ToolDefinition, ToolDefinitions, ToolDescription, ToolName, TransportError,
 };
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
@@ -1573,6 +1575,613 @@ fn shared_http_transport_executes_request_with_production_instant_anchor() {
             };
             let resp = shared.post_json(&req);
             assert_eq!(resp.as_ref().map(|r| r.body.as_str()), Ok(r#"{"ok":true}"#));
+        });
+    assert_eq!(checked, Some(()));
+}
+
+fn default_gemini_config() -> Option<GeminiConfig> {
+    EndpointUrl::from_str("https://generativelanguage.googleapis.com/v1beta/")
+        .ok()
+        .zip(ModelName::from_str("gemini-2.5-pro").ok())
+        .zip(GeminiApiKey::from_str("AIza-scenario-secret-key").ok())
+        .zip(SystemInstructions::from_str("Return strict Symbiote JSON.").ok())
+        .and_then(|(((url, model), key), instructions)| {
+            GeminiConfig::new(url, model)
+                .with_api_key(key)
+                .ok()
+                .map(|cfg| cfg.with_instructions(instructions))
+        })
+}
+
+fn sample_pricing() -> TokenPricing {
+    TokenPricing::new(
+        MicrosPerMillionTokens::const_new::<2_000_000>(),
+        MicrosPerMillionTokens::const_new::<500_000>(),
+        MicrosPerMillionTokens::const_new::<10_000_000>(),
+    )
+}
+
+fn sample_tool_definitions() -> Option<ToolDefinitions> {
+    let inspect = ToolDefinition::new(
+        ToolName::from_str("inspect_context").ok()?,
+        ToolDescription::from_str("Inspect context entries.").ok()?,
+        json!({"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}),
+        true,
+    );
+    let provider_tool = ToolDefinition::new(
+        ToolName::from_str(PROVIDER_RESPONSE_SCHEMA_NAME).ok()?,
+        ToolDescription::from_str("Emit the structured provider response.").ok()?,
+        json!({"type": "object", "properties": {"outcome": {"type": "integer"}}, "required": ["outcome"]}),
+        true,
+    );
+    ToolDefinitions::try_new(vec![inspect, provider_tool]).ok()
+}
+
+fn drive_any_until_quiescent<W: symbiote_runtime::WorkerPort<String>>(
+    coord: &mut Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >,
+    max_ticks: usize,
+) -> Option<TickOutcome> {
+    for _ in 0..max_ticks {
+        let outcome = coord.tick().ok()?;
+        match outcome {
+            TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
+            terminal => return Some(terminal),
+        }
+    }
+    None
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-13`).
+#[test]
+fn allm_13_open_responses_sse_streaming_prompt_cache_and_token_cost_accounting() {
+    let checked = default_config()
+        .zip(PromptCacheKey::from_str("symbiote-stream-cache-v1").ok())
+        .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+        .zip(Context::try_new(vec!["goal:stream".to_owned()]).ok())
+        .and_then(|(((base_cfg, cache_key), wf), initial_ctx)| {
+            let cfg = base_cfg
+                .with_prompt_cache_key(cache_key)
+                .with_streaming(true)
+                .with_pricing(sample_pricing());
+            let completed = json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_sse_13",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": r#"{"outcome":1,"context_delta":["streamed_ok"]}"#}]
+                    }],
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "input_tokens_details": {"cached_tokens": 600},
+                        "output_tokens": 200,
+                        "output_tokens_details": {"reasoning_tokens": 50}
+                    }
+                }
+            });
+            let sse = format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"{{\\\"outcome\\\":1\"}}\n\nevent: response.completed\ndata: {completed}\n\ndata: [DONE]\n\n"
+            );
+            let mut transport = FakeHttpTransport::new();
+            transport.push_json_ok(response_body(sse)?);
+
+            let mut coord =
+                build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<13>(),
+                        wf,
+                        initial_ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            let TickOutcome::Completed(exit_tokens) = drive_until_quiescent(&mut coord, 16)? else {
+                return None;
+            };
+            let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+            assert_eq!(final_ctx.items(), &["goal:stream", "streamed_ok"]);
+
+            let recorded = coord.worker().transport().recorded();
+            assert_eq!(recorded.len(), 1);
+            let wire: serde_json::Value = serde_json::from_str(recorded[0].body.as_str()).ok()?;
+            assert_eq!(wire.get("stream").and_then(serde_json::Value::as_bool), Some(true));
+            assert_eq!(
+                wire.get("prompt_cache_key").and_then(serde_json::Value::as_str),
+                Some("symbiote-stream-cache-v1")
+            );
+
+            let usage = coord.worker().last_usage()?;
+            assert_eq!(usage.input_tokens(), TokenCount::const_new::<1_000>());
+            assert_eq!(usage.cached_input_tokens(), TokenCount::const_new::<600>());
+            assert_eq!(usage.output_tokens(), TokenCount::const_new::<200>());
+            assert_eq!(usage.reasoning_tokens(), TokenCount::const_new::<50>());
+            assert_eq!(coord.worker().total_usage(), usage);
+            // 400 uncached * 2 + 600 cached * 0.5 + 200 out * 10 = 800 + 300 + 2000 = 3100 micros.
+            assert_eq!(coord.worker().last_cost(), Some(CostMicros::const_new::<3_100>()));
+            assert_eq!(coord.worker().total_cost(), CostMicros::const_new::<3_100>());
+            Some(())
+        });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-14`).
+#[test]
+fn allm_14_open_responses_structured_tool_call_execution_and_validation() {
+    let checked = default_config()
+        .zip(sample_tool_definitions())
+        .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+        .zip(Context::try_new(vec!["goal:tool".to_owned()]).ok())
+        .and_then(|(((base_cfg, tools), wf), initial_ctx)| {
+            let cfg = base_cfg.with_tools(tools);
+            let body = json!({
+                "id": "resp_tool_14",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "call_id": "call_aux_1",
+                        "name": "inspect_context",
+                        "status": "completed",
+                        "arguments": "{\"key\":\"goal:tool\"}"
+                    },
+                    {
+                        "type": "function_call",
+                        "call_id": "call_resp_2",
+                        "name": PROVIDER_RESPONSE_SCHEMA_NAME,
+                        "status": "completed",
+                        "arguments": "{\"outcome\":1,\"context_delta\":[\"tool_driven\"]}"
+                    }
+                ]
+            })
+            .to_string();
+            let mut transport = FakeHttpTransport::new();
+            transport.push_json_ok(response_body(body)?);
+
+            let mut coord =
+                build_coordinator(cfg, transport, InMemoryPatternCatalog::new(), Vec::new());
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<14>(),
+                        wf,
+                        initial_ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            let TickOutcome::Completed(exit_tokens) = drive_until_quiescent(&mut coord, 16)? else {
+                return None;
+            };
+            let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+            assert_eq!(final_ctx.items(), &["goal:tool", "tool_driven"]);
+
+            let wire: serde_json::Value =
+                serde_json::from_str(coord.worker().transport().recorded()[0].body.as_str())
+                    .ok()?;
+            assert_eq!(
+                wire.pointer("/tools/0/type").and_then(serde_json::Value::as_str),
+                Some("function")
+            );
+            assert_eq!(
+                wire.pointer("/tools/0/name").and_then(serde_json::Value::as_str),
+                Some("inspect_context")
+            );
+            assert_eq!(coord.worker().last_tool_calls().len(), 2);
+            assert_eq!(coord.worker().last_tool_calls()[0].name.as_str(), "inspect_context");
+            assert_eq!(coord.worker().last_tool_calls()[0].arguments, json!({"key": "goal:tool"}));
+            Some(())
+        });
+    assert_eq!(checked, Some(()));
+}
+
+fn gemini_text_response_json(
+    text: &str,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    candidates_tokens: u64,
+    thoughts_tokens: u64,
+) -> String {
+    json!({
+        "candidates": [{
+            "content": { "role": "model", "parts": [{"text": text}] },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {
+            "promptTokenCount": prompt_tokens,
+            "cachedContentTokenCount": cached_tokens,
+            "candidatesTokenCount": candidates_tokens,
+            "thoughtsTokenCount": thoughts_tokens
+        }
+    })
+    .to_string()
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-15`).
+#[test]
+fn allm_15_native_gemini_generate_content_session_with_cache_splice_and_accounting() {
+    let checked = default_gemini_config()
+        .zip(GeminiCachedContentName::try_new("cachedContents/symbiote-15".to_owned()).ok())
+        .zip(PatternId::try_new("core/gemini_verify".to_owned()).ok())
+        .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+        .zip(single_step_workflow(CapabilityId::const_new::<2>()))
+        .zip(Context::try_new(vec!["goal:gemini".to_owned()]).ok())
+        .and_then(|(((((base_cfg, cached), pattern_id), root_wf), child_wf), initial_ctx)| {
+            let cfg = base_cfg.with_cached_content(cached).with_pricing(sample_pricing());
+            let mut catalog = InMemoryPatternCatalog::new();
+            catalog
+                .register(Pattern::new(pattern_id.clone(), PatternVersion::const_new::<1>(), child_wf))
+                .ok()?;
+
+            let step1 = gemini_text_response_json(
+                r#"{"outcome":1,"context_delta":["gem_plan"],"expansion":{"PatternRef":{"id":"core/gemini_verify","version":1}}}"#,
+                1_000,
+                800,
+                100,
+                50,
+            );
+            let step2 = gemini_text_response_json(
+                r#"{"outcome":1,"context_delta":["gem_done"],"expansion":null}"#,
+                500,
+                200,
+                50,
+                0,
+            );
+
+            let mut transport = FakeHttpTransport::new();
+            transport.push_json_ok(response_body(step1)?);
+            transport.push_json_ok(response_body(step2)?);
+
+            let worker = GeminiWorkerPort::new(cfg, transport, vec![pattern_id]);
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                catalog,
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<15>(),
+                        root_wf,
+                        initial_ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            let TickOutcome::Completed(exit_tokens) = drive_any_until_quiescent(&mut coord, 32)? else {
+                return None;
+            };
+            let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+            assert_eq!(final_ctx.items(), &["goal:gemini", "gem_plan", "gem_done"]);
+
+            let spliced = coord.view().event_log().accepted().iter().any(|accepted| {
+                matches!(
+                    accepted.payload(),
+                    Fact::SpliceAdmitted { new_revision, .. } if *new_revision > RevisionId::const_new::<1>()
+                )
+            });
+            assert!(spliced);
+
+            let recorded = coord.worker().transport().recorded();
+            assert_eq!(recorded.len(), 2);
+            for req in recorded {
+                assert_eq!(
+                    req.url.as_str(),
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+                );
+                assert!(req.headers.iter().any(|h| h.name.as_str() == "x-goog-api-key"));
+                let wire: serde_json::Value = serde_json::from_str(req.body.as_str()).ok()?;
+                assert_eq!(
+                    wire.get("cachedContent").and_then(serde_json::Value::as_str),
+                    Some("cachedContents/symbiote-15")
+                );
+                assert_eq!(
+                    wire.pointer("/generationConfig/responseMimeType")
+                        .and_then(serde_json::Value::as_str),
+                    Some("application/json")
+                );
+                assert!(wire.pointer("/generationConfig/responseSchema").is_some());
+            }
+
+            let totals = coord.worker().total_usage();
+            assert_eq!(totals.input_tokens(), TokenCount::const_new::<1_500>());
+            assert_eq!(totals.cached_input_tokens(), TokenCount::const_new::<1_000>());
+            assert_eq!(totals.output_tokens(), TokenCount::const_new::<200>());
+            assert_eq!(totals.reasoning_tokens(), TokenCount::const_new::<50>());
+            assert!(coord.worker().total_cost() > CostMicros::ZERO);
+            Some(())
+        });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-16`).
+#[test]
+fn allm_16_native_gemini_sse_streaming_and_function_call_execution() {
+    let checked = default_gemini_config()
+        .zip(sample_tool_definitions())
+        .zip(single_step_workflow(CapabilityId::const_new::<1>()))
+        .zip(Context::try_new(vec!["goal:gem-sse".to_owned()]).ok())
+        .and_then(|(((base_cfg, tools), wf), initial_ctx)| {
+            let cfg = base_cfg.with_streaming(true).with_tools(tools).with_pricing(sample_pricing());
+            let chunk1 = json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "id": "fc_1",
+                                "name": "inspect_context",
+                                "args": {"key": "goal:gem-sse"}
+                            }
+                        }]
+                    }
+                }]
+            });
+            let chunk2 = json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "id": "fc_2",
+                                "name": PROVIDER_RESPONSE_SCHEMA_NAME,
+                                "args": {"outcome": 1, "context_delta": ["gem_stream_tool"]}
+                            }
+                        }]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 400,
+                    "cachedContentTokenCount": 100,
+                    "candidatesTokenCount": 80
+                }
+            });
+            let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\n");
+            let mut transport = FakeHttpTransport::new();
+            transport.push_json_ok(response_body(sse)?);
+
+            let worker = GeminiWorkerPort::new(cfg, transport, Vec::new());
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<16>(),
+                        wf,
+                        initial_ctx,
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            let TickOutcome::Completed(exit_tokens) = drive_any_until_quiescent(&mut coord, 16)? else {
+                return None;
+            };
+            let final_ctx = coord.contexts().get(*exit_tokens[0].data())?;
+            assert_eq!(final_ctx.items(), &["goal:gem-sse", "gem_stream_tool"]);
+
+            let recorded = coord.worker().transport().recorded();
+            assert_eq!(
+                recorded[0].url.as_str(),
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+            );
+            let wire: serde_json::Value = serde_json::from_str(recorded[0].body.as_str()).ok()?;
+            assert_eq!(
+                wire.pointer("/tools/0/functionDeclarations/0/name")
+                    .and_then(serde_json::Value::as_str),
+                Some("inspect_context")
+            );
+            assert_eq!(coord.worker().last_tool_calls().len(), 2);
+            assert_eq!(
+                coord.worker().last_usage().map(symbiote_adapter_llm::TokenUsage::cached_input_tokens),
+                Some(TokenCount::const_new::<100>())
+            );
+            Some(())
+        });
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-17`).
+#[test]
+fn allm_17_gemini_api_key_redacted_isolated_in_curl_stdin_and_rejected_on_plaintext_remote() {
+    let checked = default_gemini_config().and_then(|cfg| {
+        let cfg_debug = format!("{cfg:?}");
+        assert!(cfg_debug.contains("GeminiApiKey(<redacted>)"));
+        assert!(!cfg_debug.contains("AIza-scenario-secret-key"));
+
+        let url = cfg.validate_endpoint().ok()?;
+        assert!(!url.as_str().contains("AIza-scenario-secret-key"));
+        let key = cfg.api_key()?.clone();
+        let headers = HttpHeaders::for_gemini_json_request(Some(key.clone()));
+        let body =
+            HttpBody::from_str(r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#).ok()?;
+        let req = HttpRequest { url, headers, body, timeout_secs: cfg.timeout_secs };
+        let req_debug = format!("{req:?}");
+        assert!(req_debug.contains("<redacted>"));
+        assert!(!req_debug.contains("AIza-scenario-secret-key"));
+
+        let mut runner = FakeProcessRunner::new();
+        runner.push_stdout("{\"candidates\":[]}\n200");
+        let mut transport = CurlHttpTransport::new(runner);
+        assert_eq!(
+            transport.post_json(&req),
+            Ok(HttpResponse {
+                status_code: HttpStatusCode::OK,
+                body: response_body("{\"candidates\":[]}")?,
+            })
+        );
+
+        let spec = &transport.runner().recorded()[0];
+        assert_eq!(spec.program.as_str(), "curl");
+        assert!(spec.args.contains(&"-K".to_owned()));
+        assert!(spec.args.contains(&"-".to_owned()));
+        assert!(!spec.args.iter().any(|arg| arg.contains("AIza-scenario-secret-key")));
+        assert!(!spec.args.iter().any(|arg| arg.contains("x-goog-api-key")));
+        assert!(spec.stdin.contains("header = \"x-goog-api-key: AIza-scenario-secret-key\""));
+
+        let remote_http = EndpointUrl::from_str("http://api.example.com/v1beta").ok()?;
+        let model = ModelName::from_str("gemini-2.5-pro").ok()?;
+        assert!(GeminiConfig::new(remote_http, model).with_api_key(key).is_err());
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
+}
+
+struct GeminiCancelScenarioSpawner {
+    held_cancelled: Arc<AtomicBool>,
+    sibling_ready: Arc<AtomicBool>,
+}
+
+impl HttpTransportSpawner for GeminiCancelScenarioSpawner {
+    type Handle = ControllableHttpHandle;
+
+    fn spawn_post_json(&mut self, request: &HttpRequest) -> Result<Self::Handle, TransportError> {
+        let body = request.body.as_str();
+        if body.contains("CapabilityId: 1\\n") {
+            let resp_body = HttpResponseBody::try_new(
+                json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": r#"{"outcome":1,"context_delta":[]}"#}]
+                        },
+                        "finishReason": "STOP"
+                    }]
+                })
+                .to_string(),
+            )
+            .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+            return Ok(ControllableHttpHandle {
+                ready: Arc::new(AtomicBool::new(true)),
+                response: Some(HttpResponse { status_code: HttpStatusCode::OK, body: resp_body }),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        if body.contains("CapabilityId: 2\\n") {
+            return Ok(ControllableHttpHandle {
+                ready: Arc::new(AtomicBool::new(false)),
+                response: None,
+                cancelled: Arc::clone(&self.held_cancelled),
+            });
+        }
+        let resp_body = HttpResponseBody::try_new(
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": r#"{"outcome":1,"context_delta":["gemini-sibling"]}"#}]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 300,
+                    "cachedContentTokenCount": 150,
+                    "candidatesTokenCount": 40
+                }
+            })
+            .to_string(),
+        )
+        .map_err(|err| TransportError::InvalidResponse(err.to_string()))?;
+        Ok(ControllableHttpHandle {
+            ready: Arc::clone(&self.sibling_ready),
+            response: Some(HttpResponse { status_code: HttpStatusCode::OK, body: resp_body }),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+
+/// Bound to `spec/features/adapter-llm.feature` (`@ALLM-18`).
+#[test]
+fn allm_18_concurrent_gemini_worker_cancels_in_flight_job_while_sibling_succeeds() {
+    let checked = default_gemini_config()
+        .zip(
+            fan_out_join(
+                CapabilityId::const_new::<1>(),
+                vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                CapabilityId::const_new::<4>(),
+            )
+            .ok(),
+        )
+        .and_then(|(base_cfg, workflow)| {
+            let cfg = base_cfg.with_pricing(sample_pricing());
+            let held_cancelled = Arc::new(AtomicBool::new(false));
+            let sibling_ready = Arc::new(AtomicBool::new(false));
+            let spawner = GeminiCancelScenarioSpawner {
+                held_cancelled: Arc::clone(&held_cancelled),
+                sibling_ready: Arc::clone(&sibling_ready),
+            };
+
+            let worker = ConcurrentGeminiWorkerPort::new(cfg, spawner, Vec::new());
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        SessionId::const_new::<18>(),
+                        workflow,
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+
+            let blocked = drive_until_blocked(&mut coord, 32)?;
+            assert!(matches!(
+                blocked,
+                TickOutcome::Blocked(counts) if counts.admitted().as_usize() == 2
+            ));
+            assert_eq!(coord.worker().in_flight_count(), 2);
+
+            let held_job = JobId::const_new::<2>();
+            let sibling_job = JobId::const_new::<3>();
+            drop(coord.request_cancel(held_job).ok()?);
+            drop(drive_until_blocked(&mut coord, 16)?);
+            assert!(held_cancelled.load(Ordering::Acquire));
+            assert_eq!(coord.view().job(held_job).map(|r| r.phase), Some(JobPhase::Cancelled));
+
+            sibling_ready.store(true, Ordering::Release);
+            let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
+            assert_eq!(terminal, TickOutcome::Idle);
+            assert_eq!(coord.view().job(sibling_job).map(|r| r.phase), Some(JobPhase::Succeeded));
+            assert_eq!(
+                coord
+                    .worker()
+                    .last_usage()
+                    .map(symbiote_adapter_llm::TokenUsage::cached_input_tokens),
+                Some(TokenCount::const_new::<150>())
+            );
+            assert!(coord.worker().total_cost() > CostMicros::ZERO);
+            Some(())
         });
     assert_eq!(checked, Some(()));
 }
