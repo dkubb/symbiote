@@ -3623,6 +3623,202 @@ mod session_persistence {
 
         #[cfg(unix)]
         #[test]
+        fn dir_anchor_lock_serializes_concurrent_publication() {
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let checked = (|| -> Option<()> {
+                let d = TempSessionDir::new("dir-anchor-lock-serializes").ok()?;
+                fs::create_dir_all(d.path()).ok()?;
+
+                // 1. Holding an exclusive OS lock on the directory blocks concurrent publication
+                //    until released, proving directory-entry serialization across anchors.
+                let holder = File::open(d.path()).ok()?;
+                holder.lock().ok()?;
+                let target_path = d.path().join("serialized.jsonl");
+                let thread_target = target_path.clone();
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let res = LockedFile::create_new_locked_with_hook(
+                        &thread_target,
+                        "create event log",
+                        |_| {
+                            let _ = entered_tx.send(());
+                        },
+                    );
+                    let _ = done_tx.send(res.is_ok());
+                });
+                assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+                assert_eq!(
+                    done_rx.recv_timeout(Duration::from_millis(50)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                assert!(!target_path.exists());
+                drop(holder);
+                assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+                assert!(handle.join().is_ok());
+                assert!(target_path.is_file());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn dir_anchor_lock_surfaces_errors_across_publication_and_rollback() {
+            use super::super::super::{
+                DirAnchor, remove_path, rollback_published_log_error, rollback_single_event_error,
+            };
+
+            let checked = (|| -> Option<()> {
+                let d = TempSessionDir::new("dir-anchor-lock-errors").ok()?;
+                fs::create_dir_all(d.path()).ok()?;
+
+                // Cover lock_exclusive error propagation across publication & rollback helpers.
+                let anchor = DirAnchor::open(d.path()).ok()?;
+                let mut rm = remove_path;
+                let mut sd = DirAnchor::sync_all;
+
+                let lock_err_path = d.path().join("lock_err.jsonl");
+                anchor.arm_lock_error();
+                assert!(matches!(
+                    LockedFile::create_new_locked_in_dir(
+                        &anchor,
+                        d.path(),
+                        &lock_err_path,
+                        "create event log",
+                    ),
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("injected directory lock failure")
+                ));
+                assert!(!lock_err_path.exists());
+
+                // Clean up leftover temp file from lock failure before proceeding.
+                for entry in fs::read_dir(d.path()).ok()?.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(".lock_err.jsonl.tmp.") {
+                        fs::remove_file(entry.path()).ok()?;
+                    }
+                }
+
+                // Lock failure during temp cleanup on file-lock error in create_new_locked_in_dir.
+                let cleanup_lock_path = d.path().join("cleanup_lock.jsonl");
+                anchor.arm_lock_error();
+                assert!(matches!(
+                    LockedFile::create_new_locked_in_dir_result_with_ops(
+                        &anchor,
+                        d.path(),
+                        &cleanup_lock_path,
+                        "create event log",
+                        &mut |_| {},
+                        &mut |_, _| Err(StoreError::Backend("file lock denied".to_owned())),
+                        &mut super::super::super::hard_link_path,
+                        &mut rm,
+                    ),
+                    Err(super::super::super::CreateLockedError::Fatal(StoreError::Backend(ref msg)))
+                        if msg.contains("file lock denied")
+                            && msg.contains("injected directory lock failure")
+                ));
+
+                let single_path = d.path().join("single_lock_err.jsonl");
+                let single_file = File::create(&single_path).ok()?;
+                anchor.arm_lock_error();
+                assert!(matches!(
+                    rollback_single_event_error(
+                        &anchor,
+                        d.path(),
+                        &single_file,
+                        &single_path,
+                        StoreError::Backend("primary".to_owned()),
+                        &mut rm,
+                        &mut sd,
+                    ),
+                    StoreError::Backend(ref msg)
+                        if msg.contains("primary")
+                            && msg.contains("injected directory lock failure")
+                ));
+
+                anchor.arm_lock_error();
+                assert!(matches!(
+                    rollback_published_log_error(
+                        &anchor,
+                        d.path(),
+                        &single_file,
+                        &single_path,
+                        StoreError::Backend("pub primary".to_owned()),
+                        &mut rm,
+                        &mut sd,
+                    ),
+                    StoreError::Backend(ref msg)
+                        if msg.contains("pub primary")
+                            && msg.contains("injected directory lock failure")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn dir_anchor_lock_surfaces_errors_during_finalize_and_pair_rollback() {
+            use super::super::super::{
+                DirAnchor, MaterializedLogPair, PathIdentityCheck,
+                finalize_published_locked_file_with, remove_path,
+            };
+
+            let checked = (|| -> Option<()> {
+                let d = TempSessionDir::new("dir-anchor-lock-pair-errors").ok()?;
+                fs::create_dir_all(d.path()).ok()?;
+                let anchor = DirAnchor::open(d.path()).ok()?;
+                let mut rm = remove_path;
+                let mut sd = DirAnchor::sync_all;
+
+                let fin_path = d.path().join("fin_lock_err.jsonl");
+                let fin_locked = LockedFile::create_new_locked(&fin_path, "create fin").ok()?;
+                anchor.arm_lock_error();
+                assert!(matches!(
+                    finalize_published_locked_file_with(
+                        &anchor,
+                        d.path(),
+                        fin_locked,
+                        Ok(()),
+                        Ok(PathIdentityCheck::Matches),
+                        &fin_path,
+                        "create fin",
+                        &mut rm,
+                        &mut sd,
+                    ),
+                    Err(StoreError::Backend(ref msg))
+                        if msg.contains("injected directory lock failure")
+                ));
+
+                let ev_path = d.path().join("pair_ev.jsonl");
+                let ctx_path = d.path().join("pair_ctx.jsonl");
+                let pair = MaterializedLogPair {
+                    event_file: LockedFile::create_new_locked(&ev_path, "create ev").ok()?,
+                    context_file: LockedFile::create_new_locked(&ctx_path, "create ctx").ok()?,
+                    created_event: true,
+                    created_context: true,
+                };
+                anchor.arm_lock_error();
+                assert!(matches!(
+                    pair.rollback_created_with(
+                        &anchor,
+                        d.path(),
+                        &ev_path,
+                        &ctx_path,
+                        &mut rm,
+                        &mut sd,
+                    ),
+                    Err(ref msg) if msg.contains("injected directory lock failure")
+                ));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn dir_anchor_sync_all_syncs_retained_handle_and_maps_errors() {
             use super::super::super::DirAnchor;
 

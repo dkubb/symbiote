@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::event_store::StoreError;
 
 use super::platform::{
-    DirAnchor, PathIdentityCheck, ensure_locked_file_still_at_path,
-    finalize_published_locked_file_with, locked_file_matches_path, locked_file_path_identity,
+    DirAnchor, DirLockGuard, PathIdentityCheck, ensure_locked_file_still_at_path,
+    finalize_published_locked_file_locked, locked_file_matches_path, locked_file_path_identity,
     sync_dir,
 };
 use super::snapshot::next_temp_path;
@@ -72,7 +72,8 @@ pub(super) fn remove_owned_locked_file_with(
     remove_owned_locked_file_for_check(locked_file_path_identity(file, path), path, remove_fn)
 }
 
-pub(super) fn remove_owned_locked_file_in_dir_with(
+pub(super) fn remove_owned_locked_file_in_dir_locked(
+    _dir_lock: &DirLockGuard<'_>,
     dir_anchor: &DirAnchor,
     dir: &Path,
     file: &File,
@@ -83,6 +84,17 @@ pub(super) fn remove_owned_locked_file_in_dir_with(
         return Err(StoreError::Backend(format!("{err}; refused to unlink logs")));
     }
     remove_owned_locked_file_with(file, path, remove_fn)
+}
+
+pub(super) fn remove_owned_locked_file_in_dir_with(
+    dir_anchor: &DirAnchor,
+    dir: &Path,
+    file: &File,
+    path: &Path,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<bool, StoreError> {
+    let dir_lock = dir_anchor.lock_exclusive(dir)?;
+    remove_owned_locked_file_in_dir_locked(&dir_lock, dir_anchor, dir, file, path, remove_fn)
 }
 
 pub(super) fn canonicalize_session_dir(dir: &Path) -> Result<PathBuf, StoreError> {
@@ -185,10 +197,12 @@ impl MaterializedLogPair {
         if !self.created_event && !self.created_context {
             return Ok(());
         }
+        let dir_lock = dir_anchor.lock_exclusive(dir).map_err(|err| err.to_string())?;
         let mut failures = Vec::new();
         let mut unlinked_any = false;
         if self.created_event {
-            match remove_owned_locked_file_in_dir_with(
+            match remove_owned_locked_file_in_dir_locked(
+                &dir_lock,
                 dir_anchor,
                 dir,
                 self.event_file.as_file(),
@@ -200,7 +214,8 @@ impl MaterializedLogPair {
             }
         }
         if self.created_context {
-            match remove_owned_locked_file_in_dir_with(
+            match remove_owned_locked_file_in_dir_locked(
+                &dir_lock,
                 dir_anchor,
                 dir,
                 self.context_file.as_file(),
@@ -250,6 +265,15 @@ pub(super) fn rollback_single_event_error(
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> StoreError {
+    let _dir_lock = match dir_anchor.lock_exclusive(dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return StoreError::Backend(format!(
+                "{primary}; failed to roll back newly created event log `{}`: {err}",
+                event_path.display()
+            ));
+        }
+    };
     if let Err(err) = dir_anchor.ensure_matches(dir) {
         return StoreError::Backend(format!(
             "{primary}; failed to roll back newly created event log `{}`: {err}",
@@ -272,7 +296,12 @@ pub(super) fn rollback_single_event_error(
     }
 }
 
-pub(super) fn rollback_published_log_error(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threads held DirLockGuard witness with anchor, path, and callbacks"
+)]
+pub(super) fn rollback_published_log_error_locked(
+    _dir_lock: &DirLockGuard<'_>,
     dir_anchor: &DirAnchor,
     dir: &Path,
     file: &File,
@@ -298,6 +327,37 @@ pub(super) fn rollback_published_log_error(
         Ok(false) => primary,
         Err(rollback_err) => StoreError::Backend(format!("{primary}; {rollback_err}")),
     }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn rollback_published_log_error(
+    dir_anchor: &DirAnchor,
+    dir: &Path,
+    file: &File,
+    path: &Path,
+    primary: StoreError,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+) -> StoreError {
+    let dir_lock = match dir_anchor.lock_exclusive(dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return StoreError::Backend(format!(
+                "{primary}; refused to roll back newly created log `{}`: {err}",
+                path.display()
+            ));
+        }
+    };
+    rollback_published_log_error_locked(
+        &dir_lock,
+        dir_anchor,
+        dir,
+        file,
+        path,
+        primary,
+        remove_fn,
+        sync_dir_fn,
+    )
 }
 
 pub(super) struct PairMaterializeSpec<'a> {
@@ -434,6 +494,7 @@ impl LockedFile {
         }
         let locked = Self(file);
         before_publish(&tmp_path);
+        let dir_lock = dir_anchor.lock_exclusive(parent_dir).map_err(CreateLockedError::Fatal)?;
         dir_anchor.ensure_matches(parent_dir).map_err(CreateLockedError::Fatal)?;
         ensure_locked_file_still_at_path(locked.as_file(), &tmp_path).map_err(|err| {
             CreateLockedError::Fatal(StoreError::Backend(format!(
@@ -442,19 +503,43 @@ impl LockedFile {
             )))
         })?;
         let link_res = link_fn(&tmp_path, path);
-        let unlink_res = remove_owned_locked_file_in_dir_with(
+        let unlink_res = remove_owned_locked_file_in_dir_locked(
+            &dir_lock,
             dir_anchor,
             parent_dir,
             locked.as_file(),
             &tmp_path,
             remove_fn,
         );
+        Self::finish_created_locked_file_locked(
+            &dir_lock, dir_anchor, parent_dir, locked, path, &tmp_path, op, link_res, unlink_res,
+            remove_fn,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper threads directory lock guard, anchor, paths, and link/unlink outcomes"
+    )]
+    fn finish_created_locked_file_locked(
+        dir_lock: &DirLockGuard<'_>,
+        dir_anchor: &DirAnchor,
+        parent_dir: &Path,
+        locked: Self,
+        path: &Path,
+        tmp_path: &Path,
+        op: &str,
+        link_res: io::Result<()>,
+        unlink_res: Result<bool, StoreError>,
+        remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> Result<Self, CreateLockedError> {
         match (link_res, unlink_res) {
             (Ok(()), Ok(_)) => {
                 let dir_check = dir_anchor.ensure_matches(parent_dir);
                 let file_check = locked_file_path_identity(locked.as_file(), path);
                 let mut sync_fn = DirAnchor::sync_all;
-                finalize_published_locked_file_with(
+                finalize_published_locked_file_locked(
+                    dir_lock,
                     dir_anchor,
                     parent_dir,
                     locked,
@@ -473,7 +558,8 @@ impl LockedFile {
                     tmp_path.display()
                 ));
                 let mut sync_fn = DirAnchor::sync_all;
-                Err(CreateLockedError::Fatal(rollback_published_log_error(
+                Err(CreateLockedError::Fatal(rollback_published_log_error_locked(
+                    dir_lock,
                     dir_anchor,
                     parent_dir,
                     locked.as_file(),

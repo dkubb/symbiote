@@ -27,7 +27,7 @@ use crate::session::AppError;
 use crate::status::{OpenReadOnlyRegularError, open_readonly_regular_file};
 
 use super::platform::{
-    PlanDirAnchor, PlanFileIdentity, PlanIdentityOutcome, PlanPathIdentityCheck,
+    PlanDirAnchor, PlanDirLockGuard, PlanFileIdentity, PlanIdentityOutcome, PlanPathIdentityCheck,
     classify_plan_dir_and_file_identity, create_temp_plan_bindings_file,
 };
 use super::types::CompiledStepList;
@@ -530,9 +530,10 @@ pub(super) fn remove_plan_path(path: &Path) -> io::Result<()> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper coordinates anchor, paths, checks, and cleanup callback"
+    reason = "internal helper coordinates held dir lock, anchor, paths, checks, and cleanup callback"
 )]
-pub(super) fn verify_temp_plan_file_with_recovery(
+fn verify_temp_plan_file_with_recovery_locked(
+    dir_lock: &PlanDirLockGuard<'_>,
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     file_identity: PlanFileIdentity,
@@ -547,7 +548,8 @@ pub(super) fn verify_temp_plan_file_with_recovery(
         #[cfg(unix)]
         PlanIdentityOutcome::Unowned(err) => Err(err),
         PlanIdentityOutcome::MetadataError(primary) => {
-            match remove_owned_plan_file_with(
+            match remove_owned_plan_file_locked(
+                dir_lock,
                 dir_anchor,
                 state_dir,
                 file_identity,
@@ -567,11 +569,41 @@ pub(super) fn verify_temp_plan_file_with_recovery(
     }
 }
 
+#[cfg(all(test, unix))]
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper coordinates anchor, paths, checks, and rollback callbacks"
+    reason = "test wrapper acquires dir lock before delegating to locked temp recovery helper"
 )]
-pub(super) fn verify_published_plan_target_with_recovery(
+pub(super) fn verify_temp_plan_file_with_recovery(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    tmp_path: &Path,
+    operation: &'static str,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<(), AppError> {
+    let dir_lock = dir_anchor.lock_exclusive(state_dir)?;
+    verify_temp_plan_file_with_recovery_locked(
+        &dir_lock,
+        dir_anchor,
+        state_dir,
+        file_identity,
+        dir_check,
+        file_check,
+        tmp_path,
+        operation,
+        remove_fn,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates held dir lock, anchor, paths, checks, and rollback callbacks"
+)]
+fn verify_published_plan_target_with_recovery_locked(
+    dir_lock: &PlanDirLockGuard<'_>,
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     file_identity: PlanFileIdentity,
@@ -587,7 +619,8 @@ pub(super) fn verify_published_plan_target_with_recovery(
         #[cfg(unix)]
         PlanIdentityOutcome::Unowned(err) => Err(err),
         PlanIdentityOutcome::MetadataError(primary) => {
-            match rollback_owned_plan_file_with_sync(
+            match rollback_owned_plan_file_with_sync_locked(
+                dir_lock,
                 dir_anchor,
                 state_dir,
                 file_identity,
@@ -606,6 +639,37 @@ pub(super) fn verify_published_plan_target_with_recovery(
             }
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test wrapper acquires dir lock before delegating to locked target recovery helper"
+)]
+pub(super) fn verify_published_plan_target_with_recovery(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    dir_check: Result<PlanPathIdentityCheck, AppError>,
+    file_check: Result<PlanPathIdentityCheck, AppError>,
+    target_path: &Path,
+    operation: &'static str,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let dir_lock = dir_anchor.lock_exclusive(state_dir)?;
+    verify_published_plan_target_with_recovery_locked(
+        &dir_lock,
+        dir_anchor,
+        state_dir,
+        file_identity,
+        dir_check,
+        file_check,
+        target_path,
+        operation,
+        remove_fn,
+        sync_dir_fn,
+    )
 }
 
 pub(super) fn remove_owned_plan_file_for_check(
@@ -641,7 +705,8 @@ pub(super) fn remove_owned_plan_file_for_check(
     }
 }
 
-pub(super) fn remove_owned_plan_file_with(
+fn remove_owned_plan_file_locked(
+    _dir_lock: &PlanDirLockGuard<'_>,
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
     file_identity: PlanFileIdentity,
@@ -656,6 +721,41 @@ pub(super) fn remove_owned_plan_file_with(
     )
 }
 
+pub(super) fn remove_owned_plan_file_with(
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    path: &Path,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<bool, String> {
+    let dir_lock = dir_anchor.lock_exclusive(state_dir).map_err(|err| err.to_string())?;
+    remove_owned_plan_file_locked(&dir_lock, dir_anchor, state_dir, file_identity, path, remove_fn)
+}
+
+fn rollback_owned_plan_file_with_sync_locked(
+    dir_lock: &PlanDirLockGuard<'_>,
+    dir_anchor: &PlanDirAnchor,
+    state_dir: &Path,
+    file_identity: PlanFileIdentity,
+    path: &Path,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+) -> Result<(), String> {
+    let removed = remove_owned_plan_file_locked(
+        dir_lock,
+        dir_anchor,
+        state_dir,
+        file_identity,
+        path,
+        remove_fn,
+    )?;
+    if removed {
+        sync_dir_fn(dir_anchor, state_dir)
+            .map_err(|err| format!("sync directory after rollback: {err}"))?;
+    }
+    Ok(())
+}
+
 pub(super) fn rollback_owned_plan_file_with_sync(
     dir_anchor: &PlanDirAnchor,
     state_dir: &Path,
@@ -664,13 +764,16 @@ pub(super) fn rollback_owned_plan_file_with_sync(
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     sync_dir_fn: &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
 ) -> Result<(), String> {
-    let removed =
-        remove_owned_plan_file_with(dir_anchor, state_dir, file_identity, path, remove_fn)?;
-    if removed {
-        sync_dir_fn(dir_anchor, state_dir)
-            .map_err(|err| format!("sync directory after rollback: {err}"))?;
-    }
-    Ok(())
+    let dir_lock = dir_anchor.lock_exclusive(state_dir).map_err(|err| err.to_string())?;
+    rollback_owned_plan_file_with_sync_locked(
+        &dir_lock,
+        dir_anchor,
+        state_dir,
+        file_identity,
+        path,
+        remove_fn,
+        sync_dir_fn,
+    )
 }
 
 pub(super) fn remove_plan_file_ignoring_not_found_dyn(
@@ -759,9 +862,10 @@ impl PublishedPlanBindings {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper coordinates anchor, paths, link results, and rollback ops"
+    reason = "internal helper coordinates held dir lock, anchor, paths, link results, and rollback ops"
 )]
-pub(super) fn finalize_plan_bindings_link_with_ops(
+fn finalize_plan_bindings_link_with_ops_locked(
+    dir_lock: &PlanDirLockGuard<'_>,
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
     tmp_identity: PlanFileIdentity,
@@ -774,7 +878,8 @@ pub(super) fn finalize_plan_bindings_link_with_ops(
 ) -> Result<(), AppError> {
     match (link_res, unlink_res) {
         (Ok(()), Ok(_)) => {
-            verify_published_plan_target_with_recovery(
+            verify_published_plan_target_with_recovery_locked(
+                dir_lock,
                 dir_anchor,
                 state_dir,
                 tmp_identity,
@@ -786,7 +891,8 @@ pub(super) fn finalize_plan_bindings_link_with_ops(
                 sync_dir,
             )?;
             match sync_dir(dir_anchor, state_dir) {
-                Ok(()) => verify_published_plan_target_with_recovery(
+                Ok(()) => verify_published_plan_target_with_recovery_locked(
+                    dir_lock,
                     dir_anchor,
                     state_dir,
                     tmp_identity,
@@ -797,7 +903,8 @@ pub(super) fn finalize_plan_bindings_link_with_ops(
                     remove,
                     sync_dir,
                 ),
-                Err(sync_err) => match rollback_owned_plan_file_with_sync(
+                Err(sync_err) => match rollback_owned_plan_file_with_sync_locked(
+                    dir_lock,
                     dir_anchor,
                     state_dir,
                     tmp_identity,
@@ -817,7 +924,8 @@ pub(super) fn finalize_plan_bindings_link_with_ops(
             }
         }
         (Ok(()), Err(unlink_err)) => {
-            let detail = match rollback_owned_plan_file_with_sync(
+            let detail = match rollback_owned_plan_file_with_sync_locked(
+                dir_lock,
                 dir_anchor,
                 state_dir,
                 tmp_identity,
@@ -886,7 +994,16 @@ fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
         return Err(write_err);
     }
     before_publish(&tmp_path);
-    if let Err(err) = verify_temp_plan_file_with_recovery(
+    let dir_lock = match dir_anchor.lock_exclusive(state_dir) {
+        Ok(lock) => lock,
+        Err(lock_err) => {
+            #[cfg(unix)]
+            drop(tmp_file);
+            return Err(lock_err);
+        }
+    };
+    if let Err(err) = verify_temp_plan_file_with_recovery_locked(
+        &dir_lock,
         dir_anchor,
         state_dir,
         tmp_identity,
@@ -901,9 +1018,16 @@ fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
         return Err(err);
     }
     let link_res = fs::hard_link(&tmp_path, &target_path);
-    let unlink_res =
-        remove_owned_plan_file_with(dir_anchor, state_dir, tmp_identity, &tmp_path, remove);
-    let res = finalize_plan_bindings_link_with_ops(
+    let unlink_res = remove_owned_plan_file_locked(
+        &dir_lock,
+        dir_anchor,
+        state_dir,
+        tmp_identity,
+        &tmp_path,
+        remove,
+    );
+    let res = finalize_plan_bindings_link_with_ops_locked(
+        &dir_lock,
         state_dir,
         dir_anchor,
         tmp_identity,

@@ -51,17 +51,19 @@ pub(crate) use self::resume::restore_rejected_ids;
 #[cfg(test)]
 use self::bindings::{
     MAX_PLAN_BINDINGS_BYTES, PersistedRunConfig, PlanBindingsSaveOps, SessionRunConfig,
-    decode_plan_bindings_bytes, remove_owned_plan_file_for_check,
-    remove_plan_file_ignoring_not_found_with, rollback_owned_plan_file_with_sync,
-    save_plan_bindings, save_plan_bindings_bytes_with_anchor_and_ops,
-    save_plan_bindings_bytes_with_ops, save_plan_bindings_with_dir_sync,
-    verify_published_plan_target_with_recovery, verify_temp_plan_file_with_recovery,
-    write_and_sync_plan_file,
+    decode_plan_bindings_bytes, remove_plan_file_ignoring_not_found_with, save_plan_bindings,
+    save_plan_bindings_bytes_with_anchor_and_ops, save_plan_bindings_bytes_with_ops,
+    save_plan_bindings_with_dir_sync, write_and_sync_plan_file,
 };
 use self::bindings::{
     PersistedPlanBindings, PublishedPlanBindings, SerializedPlanBindings,
     build_persisted_plan_bindings, remove_plan_path,
     save_plan_bindings_bytes_with_anchor_and_dir_sync,
+};
+#[cfg(all(test, unix))]
+use self::bindings::{
+    remove_owned_plan_file_for_check, rollback_owned_plan_file_with_sync,
+    verify_published_plan_target_with_recovery, verify_temp_plan_file_with_recovery,
 };
 #[cfg(test)]
 use self::execution::{

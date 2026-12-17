@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::event_store::StoreError;
 
-use super::locking::{LockedFile, io_backend_error, rollback_published_log_error};
+use super::locking::{LockedFile, io_backend_error, rollback_published_log_error_locked};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathIdentityCheck {
@@ -64,7 +64,8 @@ pub(super) fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool,
     clippy::too_many_arguments,
     reason = "internal helper coordinates anchor, paths, checks, and rollback callbacks"
 )]
-pub(super) fn finalize_published_locked_file_with(
+pub(super) fn finalize_published_locked_file_locked(
+    dir_lock: &DirLockGuard<'_>,
     dir_anchor: &DirAnchor,
     parent_dir: &Path,
     locked: LockedFile,
@@ -76,7 +77,8 @@ pub(super) fn finalize_published_locked_file_with(
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> Result<LockedFile, StoreError> {
     if let Err(err) = dir_check {
-        return Err(rollback_published_log_error(
+        return Err(rollback_published_log_error_locked(
+            dir_lock,
             dir_anchor,
             parent_dir,
             locked.as_file(),
@@ -94,7 +96,8 @@ pub(super) fn finalize_published_locked_file_with(
                 path.display()
             )))
         }
-        Err(err) => Err(rollback_published_log_error(
+        Err(err) => Err(rollback_published_log_error_locked(
+            dir_lock,
             dir_anchor,
             parent_dir,
             locked.as_file(),
@@ -111,7 +114,8 @@ pub(super) fn finalize_published_locked_file_with(
     clippy::too_many_arguments,
     reason = "matches Unix helper signature for cross-platform callers"
 )]
-pub(super) fn finalize_published_locked_file_with(
+pub(super) fn finalize_published_locked_file_locked(
+    dir_lock: &DirLockGuard<'_>,
     dir_anchor: &DirAnchor,
     parent_dir: &Path,
     locked: LockedFile,
@@ -123,7 +127,8 @@ pub(super) fn finalize_published_locked_file_with(
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> Result<LockedFile, StoreError> {
     if let Err(err) = dir_check {
-        return Err(rollback_published_log_error(
+        return Err(rollback_published_log_error_locked(
+            dir_lock,
             dir_anchor,
             parent_dir,
             locked.as_file(),
@@ -135,7 +140,8 @@ pub(super) fn finalize_published_locked_file_with(
     }
     match file_check {
         Ok(PathIdentityCheck::Matches) => Ok(locked),
-        Err(err) => Err(rollback_published_log_error(
+        Err(err) => Err(rollback_published_log_error_locked(
+            dir_lock,
             dir_anchor,
             parent_dir,
             locked.as_file(),
@@ -145,6 +151,37 @@ pub(super) fn finalize_published_locked_file_with(
             sync_dir_fn,
         )),
     }
+}
+
+#[cfg(all(test, unix))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test wrapper acquires DirLockGuard before delegating to locked helper"
+)]
+pub(super) fn finalize_published_locked_file_with(
+    dir_anchor: &DirAnchor,
+    parent_dir: &Path,
+    locked: LockedFile,
+    dir_check: Result<(), StoreError>,
+    file_check: Result<PathIdentityCheck, StoreError>,
+    path: &Path,
+    op: &str,
+    remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+) -> Result<LockedFile, StoreError> {
+    let dir_lock = dir_anchor.lock_exclusive(parent_dir)?;
+    finalize_published_locked_file_locked(
+        &dir_lock,
+        dir_anchor,
+        parent_dir,
+        locked,
+        dir_check,
+        file_check,
+        path,
+        op,
+        remove_fn,
+        sync_dir_fn,
+    )
 }
 
 #[cfg(unix)]
@@ -205,11 +242,30 @@ pub(super) fn dir_identity_check(
 }
 
 #[cfg(unix)]
+pub(super) struct DirLockGuard<'a> {
+    handle: &'a File,
+}
+
+#[cfg(unix)]
+impl Drop for DirLockGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.handle.unlock());
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) struct DirLockGuard<'a> {
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+#[cfg(unix)]
 #[derive(Debug)]
 pub(super) struct DirAnchor {
     handle: File,
     dev: u64,
     ino: u64,
+    #[cfg(test)]
+    fail_next_lock: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(unix)]
@@ -225,7 +281,18 @@ impl DirAnchor {
             open_fn(dir).map_err(|err| io_backend_error("open session directory", dir, &err))?;
         let meta = meta_fn(&handle)
             .map_err(|err| io_backend_error("inspect session directory", dir, &err))?;
-        Ok(Self { handle, dev: meta.dev(), ino: meta.ino() })
+        Ok(Self {
+            handle,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            #[cfg(test)]
+            fail_next_lock: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_lock_error(&self) {
+        self.fail_next_lock.store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(test)]
@@ -243,6 +310,26 @@ impl DirAnchor {
 
     pub(super) fn open(dir: &Path) -> Result<Self, StoreError> {
         Self::open_with_dyn(dir, &mut |p| File::open(p), &mut File::metadata)
+    }
+
+    fn lock_exclusive_with_dyn(
+        &self,
+        dir: &Path,
+        lock_fn: &mut dyn FnMut(&File) -> io::Result<()>,
+    ) -> Result<DirLockGuard<'_>, StoreError> {
+        lock_fn(&self.handle)
+            .map_err(|err| io_backend_error("lock session directory", dir, &err))?;
+        Ok(DirLockGuard { handle: &self.handle })
+    }
+
+    pub(super) fn lock_exclusive(&self, dir: &Path) -> Result<DirLockGuard<'_>, StoreError> {
+        #[cfg(test)]
+        if self.fail_next_lock.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return self.lock_exclusive_with_dyn(dir, &mut |_| {
+                Err(io::Error::other("injected directory lock failure"))
+            });
+        }
+        self.lock_exclusive_with_dyn(dir, &mut File::lock)
     }
 
     pub(super) fn ensure_matches(&self, dir: &Path) -> Result<(), StoreError> {
@@ -281,6 +368,10 @@ pub(super) struct DirAnchor;
 impl DirAnchor {
     pub(super) const fn open(_dir: &Path) -> Result<Self, StoreError> {
         Ok(Self)
+    }
+
+    pub(super) const fn lock_exclusive(&self, _dir: &Path) -> Result<DirLockGuard<'_>, StoreError> {
+        Ok(DirLockGuard { _marker: core::marker::PhantomData })
     }
 
     pub(super) const fn ensure_matches(&self, _dir: &Path) -> Result<(), StoreError> {

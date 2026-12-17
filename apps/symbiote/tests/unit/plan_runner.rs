@@ -5195,6 +5195,242 @@ tasks:
 
     #[cfg(unix)]
     #[test]
+    fn plan_dir_anchor_lock_serializes_bindings_publication_and_surfaces_lock_errors() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("plan-dir-lock-serializes").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path.clone());
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+
+            // 1. Holding exclusive OS lock on state directory blocks bindings publication until
+            //    released, proving directory-entry serialization across handles.
+            let dir = tmp.path.join("state");
+            fs::create_dir(&dir).ok()?;
+            let holder = fs::File::open(&dir).ok()?;
+            holder.lock().ok()?;
+            let thread_dir = dir.clone();
+            let thread_bindings = bindings.clone();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let res = super::super::PlanDirAnchor::open(&thread_dir).and_then(|anchor| {
+                    let encoded_inner =
+                        super::super::SerializedPlanBindings::try_encode(&thread_bindings)?;
+                    super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                        &thread_dir,
+                        &anchor,
+                        &encoded_inner,
+                        |_| {
+                            let _ = entered_tx.send(());
+                        },
+                        super::super::PlanBindingsSaveOps {
+                            write_and_sync: super::super::write_and_sync_plan_file,
+                            sync_dir: super::super::PlanDirAnchor::sync_all,
+                            remove: super::super::remove_plan_path,
+                        },
+                    )
+                    .map(|_| ())
+                });
+                let _ = done_tx.send(res.is_ok());
+            });
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+            assert_eq!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert!(!dir.join("plan_bindings.json").exists());
+            drop(holder);
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+            assert!(handle.join().is_ok());
+            assert!(dir.join("plan_bindings.json").is_file());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_dir_anchor_lock_surfaces_save_and_helper_lock_errors() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("plan-dir-lock-err").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path.clone());
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let bindings = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let encoded = super::super::SerializedPlanBindings::try_encode(&bindings).ok()?;
+
+            // Cover lock_exclusive error branches across save, rollback, and recovery helpers.
+            let err_dir = tmp.path.join("lock-err-state");
+            fs::create_dir(&err_dir).ok()?;
+            let anchor = super::super::PlanDirAnchor::open(&err_dir).ok()?;
+
+            // Publish lock failure in save_plan_bindings_bytes_with_anchor_and_ops.
+            let mut captured_tmp: Option<PathBuf> = None;
+            anchor.arm_lock_error();
+            assert!(matches!(
+                super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &err_dir,
+                    &anchor,
+                    &encoded,
+                    |tmp_path| {
+                        captured_tmp = Some(tmp_path.to_path_buf());
+                    },
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: super::super::write_and_sync_plan_file,
+                        sync_dir: super::super::PlanDirAnchor::sync_all,
+                        remove: super::super::remove_plan_path,
+                    },
+                ),
+                Err(AppError::Io { operation: "lock plan state directory", ref detail })
+                    if detail.contains("injected plan directory lock failure")
+            ));
+            if let Some(tmp_path) = captured_tmp {
+                drop(fs::remove_file(tmp_path));
+            }
+
+            // Write-failure temp cleanup lock failure.
+            anchor.arm_lock_error();
+            assert!(matches!(
+                super::super::save_plan_bindings_bytes_with_anchor_and_ops(
+                    &err_dir,
+                    &anchor,
+                    &encoded,
+                    |_| {},
+                    super::super::PlanBindingsSaveOps {
+                        write_and_sync: |_: &mut fs::File, _: &[u8]| {
+                            Err(io::Error::other("write fail"))
+                        },
+                        sync_dir: super::super::PlanDirAnchor::sync_all,
+                        remove: super::super::remove_plan_path,
+                    },
+                ),
+                Err(AppError::Io { operation: "write temporary plan bindings file", ref detail })
+                    if detail.contains("write fail")
+                        && detail.contains("injected plan directory lock failure")
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_dir_anchor_lock_surfaces_helper_lock_errors() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("plan-dir-helper-lock-err").ok()?;
+            let err_dir = tmp.path.join("lock-err-state");
+            fs::create_dir(&err_dir).ok()?;
+            let anchor = super::super::PlanDirAnchor::open(&err_dir).ok()?;
+            let mut rm = super::super::remove_plan_path;
+            let mut sd = super::super::PlanDirAnchor::sync_all;
+
+            // Helper lock-error branches: cleanup_uninspected, rollback, verify_temp, verify_pub.
+            let probe_path = err_dir.join("probe.tmp");
+            let (probe_file, probe_id) =
+                super::super::create_temp_plan_bindings_file(&anchor, &err_dir, &probe_path, &mut rm)
+                    .ok()?;
+            let primary = AppError::Io {
+                operation: "inspect temporary plan bindings file",
+                detail: "primary".to_owned(),
+            };
+            anchor.arm_lock_error();
+            assert!(matches!(
+                super::super::cleanup_uninspected_temp_plan_file_for_meta(
+                    &anchor,
+                    &err_dir,
+                    &probe_path,
+                    Ok(probe_id),
+                    fs::symlink_metadata(&probe_path),
+                    primary,
+                    &mut rm,
+                ),
+                AppError::Io { ref detail, .. }
+                    if detail.contains("primary")
+                        && detail.contains("injected plan directory lock failure")
+            ));
+            anchor.arm_lock_error();
+            assert!(matches!(
+                super::super::rollback_owned_plan_file_with_sync(
+                    &anchor,
+                    &err_dir,
+                    probe_id,
+                    &probe_path,
+                    &mut rm,
+                    &mut sd,
+                ),
+                Err(ref msg) if msg.contains("injected plan directory lock failure")
+            ));
+            anchor.arm_lock_error();
+            assert!(matches!(
+                super::super::verify_temp_plan_file_with_recovery(
+                    &anchor,
+                    &err_dir,
+                    probe_id,
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    &probe_path,
+                    "op",
+                    &mut rm,
+                ),
+                Err(AppError::Io { operation: "lock plan state directory", .. })
+            ));
+            anchor.arm_lock_error();
+            assert!(matches!(
+                super::super::verify_published_plan_target_with_recovery(
+                    &anchor,
+                    &err_dir,
+                    probe_id,
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    Ok(super::super::PlanPathIdentityCheck::Matches),
+                    &probe_path,
+                    "op",
+                    &mut rm,
+                    &mut sd,
+                ),
+                Err(AppError::Io { operation: "lock plan state directory", .. })
+            ));
+            drop(probe_file);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn covers_uninspected_temp_plan_file_cleanup_branches() {
         let checked = (|| -> Option<()> {
             let tmp = TempPlanDir::new("plan-uninspected-tmp-cleanup").ok()?;

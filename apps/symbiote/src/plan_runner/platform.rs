@@ -35,11 +35,30 @@ pub(super) fn plan_path_identity_check(
 }
 
 #[cfg(unix)]
+pub(super) struct PlanDirLockGuard<'a> {
+    handle: &'a File,
+}
+
+#[cfg(unix)]
+impl Drop for PlanDirLockGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.handle.unlock());
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) struct PlanDirLockGuard<'a> {
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+#[cfg(unix)]
 #[derive(Debug)]
 pub(super) struct PlanDirAnchor {
     handle: File,
     dev: u64,
     ino: u64,
+    #[cfg(test)]
+    fail_next_lock: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(unix)]
@@ -63,11 +82,44 @@ impl PlanDirAnchor {
             operation: "inspect plan state directory",
             detail: format!("`{}`: {err}", dir.display()),
         })?;
-        Ok(Self { handle, dev: meta.dev(), ino: meta.ino() })
+        Ok(Self {
+            handle,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            #[cfg(test)]
+            fail_next_lock: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_lock_error(&self) {
+        self.fail_next_lock.store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn open(dir: &Path) -> Result<Self, AppError> {
         Self::open_with(dir, File::open, File::metadata)
+    }
+
+    fn lock_exclusive_with_dyn(
+        &self,
+        dir: &Path,
+        lock_fn: &mut dyn FnMut(&File) -> io::Result<()>,
+    ) -> Result<PlanDirLockGuard<'_>, AppError> {
+        lock_fn(&self.handle).map_err(|err| AppError::Io {
+            operation: "lock plan state directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })?;
+        Ok(PlanDirLockGuard { handle: &self.handle })
+    }
+
+    pub(super) fn lock_exclusive(&self, dir: &Path) -> Result<PlanDirLockGuard<'_>, AppError> {
+        #[cfg(test)]
+        if self.fail_next_lock.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return self.lock_exclusive_with_dyn(dir, &mut |_| {
+                Err(io::Error::other("injected plan directory lock failure"))
+            });
+        }
+        self.lock_exclusive_with_dyn(dir, &mut File::lock)
     }
 
     pub(super) fn check_path(&self, dir: &Path) -> Result<PlanPathIdentityCheck, AppError> {
@@ -106,6 +158,13 @@ pub(super) struct PlanDirAnchor;
 impl PlanDirAnchor {
     pub(super) const fn open(_dir: &Path) -> Result<Self, AppError> {
         Ok(Self)
+    }
+
+    pub(super) const fn lock_exclusive(
+        &self,
+        _dir: &Path,
+    ) -> Result<PlanDirLockGuard<'_>, AppError> {
+        Ok(PlanDirLockGuard { _marker: core::marker::PhantomData })
     }
 
     pub(super) const fn check_path(&self, _dir: &Path) -> Result<PlanPathIdentityCheck, AppError> {
@@ -252,6 +311,18 @@ where
                 operation: "inspect temporary plan bindings file",
                 detail: format!(
                     "{primary}; refused to remove temporary file `{}` because descriptor identity could not be verified: {retry_err}",
+                    tmp_path.display()
+                ),
+            };
+        }
+    };
+    let _dir_lock = match dir_anchor.lock_exclusive(state_dir) {
+        Ok(lock) => lock,
+        Err(lock_err) => {
+            return AppError::Io {
+                operation: "inspect temporary plan bindings file",
+                detail: format!(
+                    "{primary}; failed to remove temporary file `{}`: {lock_err}",
                     tmp_path.display()
                 ),
             };

@@ -41,18 +41,20 @@ use self::locking::{
 use self::locking::{
     canonicalize_and_anchor_dir_with, ensure_dir_durable_with, hard_link_path,
     remove_file_ignoring_not_found_with, remove_owned_locked_file_for_check,
-    rollback_published_log_error, rollback_single_event_error,
+    rollback_single_event_error,
 };
+#[cfg(all(test, unix))]
+use self::locking::{CreateLockedError, rollback_published_log_error};
 use self::platform::{
     DirAnchor, OpenReadOnlyRegularError, ensure_locked_file_still_at_path,
     open_readonly_regular_file, sync_dir,
 };
 #[cfg(test)]
-use self::platform::{PathIdentityCheck, finalize_published_locked_file_with};
+use self::platform::PathIdentityCheck;
 #[cfg(all(test, unix))]
 use self::platform::{
     dir_identity_check, ensure_dir_identity_matches, ensure_locked_file_still_at_path_for_check,
-    locked_file_identity_check,
+    finalize_published_locked_file_with, locked_file_identity_check,
 };
 #[cfg(test)]
 use self::snapshot::{
