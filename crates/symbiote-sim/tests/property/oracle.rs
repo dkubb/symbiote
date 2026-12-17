@@ -804,28 +804,44 @@ mod verify_replay_confluence_with_contexts {
 }
 
 mod check_store_parity {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
+    use symbiote_atlas::sequence;
     use symbiote_event_log::{Accepted, EventId};
     use symbiote_kernel::{ExecutionState, Fact};
-    use symbiote_runtime::{EventLogSnapshot, EventLogStore, StoreError};
+    use symbiote_runtime::{
+        AcceptedReportMetadata, EventLogSnapshot, EventLogStore, JobReportCursor, JobReportSeq,
+        StoreError, WorkerReportDigest,
+    };
 
     use super::super::check_store_parity;
     use super::*;
 
-    struct SnapshotStub(EventLogSnapshot);
+    struct SnapshotStub {
+        snapshot: EventLogSnapshot,
+        metadata: BTreeMap<EventId, AcceptedReportMetadata>,
+        cursors: BTreeMap<JobId, JobReportCursor>,
+    }
 
     impl EventLogStore for SnapshotStub {
         fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-            Ok(self.0.clone())
+            Ok(self.snapshot.clone())
         }
 
         fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
             Ok(())
         }
 
+        fn accepted_report_metadata(&self, event_id: EventId) -> Option<AcceptedReportMetadata> {
+            self.metadata.get(&event_id).cloned()
+        }
+
         fn persist_rejected(&mut self, _id: EventId, _reason: &str) -> Result<(), StoreError> {
             Ok(())
+        }
+
+        fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
+            self.cursors.clone()
         }
     }
 
@@ -849,14 +865,93 @@ mod check_store_parity {
                 .collect();
             let snap_set: BTreeSet<EventId> = snap_rejected.iter().copied().collect();
             let no_dups = snap_set.len() == snap_rejected.len();
-            let store = SnapshotStub(EventLogSnapshot {
-                accepted: Vec::new(),
-                rejected: snap_rejected,
-            });
+            let store = SnapshotStub {
+                snapshot: EventLogSnapshot {
+                    accepted: Vec::new(),
+                    rejected: snap_rejected,
+                },
+                metadata: BTreeMap::new(),
+                cursors: BTreeMap::new(),
+            };
             prop_assert_eq!(
                 check_store_parity(&state.view(), &store).is_ok(),
                 no_dups && snap_set == live_set
             );
+        }
+
+        #[test]
+        fn enforces_worker_report_metadata_and_monotonic_cursor_bounds(
+            include_metadata in any::<bool>(),
+            meta_cursor_raw in 2u64..=6,
+            persisted_cursor_raw in 1u64..=7,
+        ) {
+            let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) else {
+                return Err(TestCaseError::fail("failed to build workflow"));
+            };
+            let j1 = JobId::const_new::<1>();
+            let mut state = ExecutionState::new();
+            let steps = [
+                (1u16, 1u64, Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ContextId::const_new::<1>(),
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    run_salt: None,
+                }),
+                (1, 2, Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: j1,
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                }),
+                (1, 3, Command::SubmitJob {
+                    job: j1,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                }),
+                (2, 1, Command::MarkRunning { job: j1 }),
+            ];
+            for (p, s, cmd) in steps {
+                let Ok(eid) = EventId::try_new(p, s) else {
+                    return Err(TestCaseError::fail("invalid EventId"));
+                };
+                prop_assert!(state.apply(Proposal::new(eid, cmd)).is_ok());
+            }
+            let Ok(worker_ev) = EventId::try_new(2, 1) else {
+                return Err(TestCaseError::fail("invalid worker EventId"));
+            };
+            let Ok(meta_seq) = JobReportSeq::try_new(meta_cursor_raw) else {
+                return Err(TestCaseError::fail("invalid meta seq"));
+            };
+            let Ok(persisted_seq) = JobReportSeq::try_new(persisted_cursor_raw) else {
+                return Err(TestCaseError::fail("invalid persisted seq"));
+            };
+            let mut metadata = BTreeMap::new();
+            if include_metadata {
+                drop(metadata.insert(
+                    worker_ev,
+                    AcceptedReportMetadata {
+                        report_digest: Some(WorkerReportDigest::from_u128(1)),
+                        expansion_identity: None,
+                        resolved_pattern: None,
+                        succeeded_outcome: None,
+                        job_report_cursor: Some((j1, JobReportCursor::Next(meta_seq))),
+                    },
+                ));
+            }
+            let mut cursors = BTreeMap::new();
+            let _ = cursors.insert(j1, JobReportCursor::Next(persisted_seq));
+            let store = SnapshotStub {
+                snapshot: EventLogSnapshot {
+                    accepted: state.view().event_log().accepted().to_vec(),
+                    rejected: Vec::new(),
+                },
+                metadata,
+                cursors,
+            };
+            let expected_ok =
+                include_metadata && persisted_cursor_raw >= meta_cursor_raw && persisted_cursor_raw >= 2;
+            prop_assert_eq!(check_store_parity(&state.view(), &store).is_ok(), expected_ok);
         }
     }
 }

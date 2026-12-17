@@ -684,24 +684,104 @@ mod check_ranked_prefix {
 }
 
 mod check_store_parity {
+    use std::collections::BTreeMap;
+
+    use symbiote_atlas::{InMemoryPatternCatalog, PatternId, PatternVersion};
     use symbiote_event_log::Accepted;
     use symbiote_kernel::Fact;
+    use symbiote_runtime::{
+        AcceptedReportMetadata, Coordinator, DeterministicEnv, DispatchedJob,
+        ExpansionProposalIdentity, JobReportCursor, JobReportSeq, OrderedWorkerPort,
+        ProducerProvenance, SequencedWorkerReport, TickOutcome, WORKER_PRODUCER, WorkerError,
+        WorkerPort, WorkerReport, WorkerReportDigest,
+    };
+    use symbiote_scheduler::{CausalFifoRanker, SchedulerPolicy};
 
     use super::*;
 
-    struct StaticSnapshotStore(Result<EventLogSnapshot, StoreError>);
+    struct StaticSnapshotStore {
+        snapshot: Result<EventLogSnapshot, StoreError>,
+        metadata: BTreeMap<EventId, AcceptedReportMetadata>,
+        cursors: BTreeMap<JobId, JobReportCursor>,
+    }
+
+    impl StaticSnapshotStore {
+        fn ok(snapshot: EventLogSnapshot) -> Self {
+            Self { snapshot: Ok(snapshot), metadata: BTreeMap::new(), cursors: BTreeMap::new() }
+        }
+
+        fn err(error: StoreError) -> Self {
+            Self { snapshot: Err(error), metadata: BTreeMap::new(), cursors: BTreeMap::new() }
+        }
+    }
 
     impl EventLogStore for StaticSnapshotStore {
         fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-            self.0.clone()
+            self.snapshot.clone()
         }
 
         fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
             Ok(())
         }
 
+        fn accepted_report_metadata(&self, event_id: EventId) -> Option<AcceptedReportMetadata> {
+            self.metadata.get(&event_id).cloned()
+        }
+
         fn persist_rejected(&mut self, _id: EventId, _reason: &str) -> Result<(), StoreError> {
             Ok(())
+        }
+
+        fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
+            self.cursors.clone()
+        }
+    }
+
+    fn metadata_for_accepted_worker_fact(
+        accepted: &Accepted<Fact>,
+        next_seq_by_job: &mut BTreeMap<JobId, u64>,
+    ) -> AcceptedReportMetadata {
+        if accepted.id().producer() != WORKER_PRODUCER.as_inner() {
+            return AcceptedReportMetadata::default();
+        }
+        let Some((job, outcome, expansion)) = (match accepted.payload() {
+            Fact::JobSucceeded { job, outcome, proposed_expansion, .. } => {
+                let exp_id = if proposed_expansion.is_some() {
+                    ExpansionProposalIdentity::Inline
+                } else {
+                    ExpansionProposalIdentity::None
+                };
+                Some((*job, Some(*outcome), Some(exp_id)))
+            }
+            Fact::JobRunning { job, .. }
+            | Fact::JobInDoubt { job, .. }
+            | Fact::RetryEvidenceRecorded { job, .. }
+            | Fact::CancelAcknowledged { job, .. }
+            | Fact::JobFailed { job, .. }
+            | Fact::JobCancelled { job, .. }
+            | Fact::LateNotificationRecorded { job, .. } => Some((*job, None, None)),
+            Fact::SessionStarted { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => None,
+        }) else {
+            return AcceptedReportMetadata::default();
+        };
+        let entry = next_seq_by_job.entry(job).or_insert(1);
+        let seq = JobReportSeq::try_new(*entry).ok();
+        *entry += 1;
+        AcceptedReportMetadata {
+            report_digest: Some(WorkerReportDigest::from_u128(u128::from(*accepted.id().seq()))),
+            expansion_identity: expansion,
+            resolved_pattern: None,
+            succeeded_outcome: outcome,
+            job_report_cursor: seq.map(|s| (job, JobReportCursor::after_consumed(s))),
         }
     }
 
@@ -711,14 +791,18 @@ mod check_store_parity {
             .zip(EventId::try_new(2, 99).ok())
             .zip(EventId::try_new(2, 100).ok())
             .map(|((mut state, rej_a), rej_b)| {
-                // Add two rejected EventIds to live state.
                 assert!(state.restore_rejected(rej_a).is_ok());
                 assert!(state.restore_rejected(rej_b).is_ok());
 
-                // Build matching InMemoryEventLogStore (with rejected IDs in reverse order).
                 let mut store = InMemoryEventLogStore::new();
+                let mut metadata = BTreeMap::new();
+                let mut next_seq_by_job = BTreeMap::new();
                 for accepted in state.view().event_log().accepted() {
-                    assert_eq!(store.persist_accepted(accepted), Ok(()));
+                    let meta = metadata_for_accepted_worker_fact(accepted, &mut next_seq_by_job);
+                    assert_eq!(store.persist_accepted_with_metadata(accepted, &meta), Ok(()));
+                    if !meta.is_empty() {
+                        drop(metadata.insert(accepted.id(), meta));
+                    }
                 }
                 assert_eq!(store.persist_rejected(rej_b, "late"), Ok(()));
                 assert_eq!(store.persist_rejected(rej_a, "stale"), Ok(()));
@@ -726,57 +810,486 @@ mod check_store_parity {
                 assert_eq!(check_store_parity(&state.view(), &store), Ok(()));
                 assert_eq!(InvariantOracle::check_store_parity(&state.view(), &store), Ok(()));
 
-                // Load failure surfaces as StoreLoadFailed.
                 let load_err = StoreError::Backend("disk offline".to_owned());
-                let failing = StaticSnapshotStore(Err(load_err.clone()));
+                let failing = StaticSnapshotStore::err(load_err.clone());
                 assert_eq!(
                     check_store_parity(&state.view(), &failing),
                     Err(OracleError::StoreLoadFailed(load_err))
                 );
 
-                // Accepted divergence surfaces as StoreSnapshotMismatch { detail: "accepted" }.
                 let base_snap = store.load_snapshot();
                 assert!(base_snap.is_ok());
                 if let Ok(base_snap) = base_snap {
-                    // Exact snapshot parity passes with StaticSnapshotStore too.
-                    assert_eq!(
-                        check_store_parity(
-                            &state.view(),
-                            &StaticSnapshotStore(Ok(base_snap.clone()))
-                        ),
-                        Ok(())
-                    );
+                    let matching_static = StaticSnapshotStore {
+                        snapshot: Ok(base_snap.clone()),
+                        metadata,
+                        cursors: store.job_report_cursors(),
+                    };
+                    assert_eq!(check_store_parity(&state.view(), &matching_static), Ok(()));
 
                     let mut missing_accepted = base_snap.clone();
                     drop(missing_accepted.accepted.pop());
                     assert_eq!(
                         check_store_parity(
                             &state.view(),
-                            &StaticSnapshotStore(Ok(missing_accepted))
+                            &StaticSnapshotStore::ok(missing_accepted)
                         ),
                         Err(OracleError::StoreSnapshotMismatch { detail: "accepted" })
                     );
 
-                    // Duplicate rejected ID surfaces as StoreSnapshotMismatch { detail: "rejected_duplicates" }.
                     let mut dup_rejected = base_snap.clone();
                     dup_rejected.rejected.push(rej_a);
                     assert_eq!(
-                        check_store_parity(&state.view(), &StaticSnapshotStore(Ok(dup_rejected))),
+                        check_store_parity(&state.view(), &StaticSnapshotStore::ok(dup_rejected)),
                         Err(OracleError::StoreSnapshotMismatch { detail: "rejected_duplicates" })
                     );
 
-                    // Missing rejected ID surfaces as StoreSnapshotMismatch { detail: "rejected" }.
                     let mut missing_rejected = base_snap;
                     let _ = missing_rejected.rejected.pop();
                     assert_eq!(
                         check_store_parity(
                             &state.view(),
-                            &StaticSnapshotStore(Ok(missing_rejected))
+                            &StaticSnapshotStore::ok(missing_rejected)
                         ),
                         Err(OracleError::StoreSnapshotMismatch { detail: "rejected" })
                     );
                 }
             });
+        assert_eq!(checked, Some(()));
+    }
+
+    struct SequencedSingleJobWorker;
+
+    impl WorkerPort<String> for SequencedSingleJobWorker {
+        fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn producer_provenance(&self, _job: &DispatchedJob<String>) -> ProducerProvenance {
+            ProducerProvenance::Synthetic
+        }
+        fn send_cancel(&mut self, _job: JobId) {}
+        fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            None
+        }
+    }
+
+    type SequencedCoord = Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        OrderedWorkerPort<SequencedSingleJobWorker, String>,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >;
+
+    fn run_sequenced_single_job_coord() -> Option<(SequencedCoord, EventLogSnapshot)> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let worker = OrderedWorkerPort::new(SequencedSingleJobWorker);
+        let j1 = JobId::const_new::<1>();
+        let s1 = JobReportSeq::try_new(1).ok()?;
+        let s2 = JobReportSeq::try_new(2).ok()?;
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(
+            coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    wf,
+                    Context::singleton("init".to_owned()),
+                    GuardTag::const_new::<1>(),
+                )
+                .ok()?,
+        );
+        drop(coord.tick().ok()?);
+        drop(coord.tick().ok()?);
+        assert!(
+            coord
+                .worker_mut()
+                .enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: s1,
+                    report: WorkerReport::Started { job: j1 },
+                })
+                .is_ok()
+        );
+        assert!(
+            coord
+                .worker_mut()
+                .enqueue_sequenced_report(SequencedWorkerReport {
+                    seq: s2,
+                    report: WorkerReport::Succeeded {
+                        job: j1,
+                        outcome: GuardTag::const_new::<1>(),
+                        context_delta: vec!["done".to_owned()],
+                        expansion: None,
+                    },
+                })
+                .is_ok()
+        );
+        for _ in 0..16 {
+            let outcome = coord.tick().ok()?;
+            assert_eq!(check_store_parity(&coord.view(), coord.store()), Ok(()));
+            if matches!(outcome, TickOutcome::Completed(_)) {
+                break;
+            }
+        }
+        let snap = coord.store().load_snapshot().ok()?;
+        Some((coord, snap))
+    }
+
+    #[test]
+    fn negative_controls_reject_dropped_or_regressed_metadata_and_sequenced_cursors() {
+        let checked = run_sequenced_single_job_coord().and_then(|(coord, snap)| {
+            let j1 = JobId::const_new::<1>();
+            let s2 = JobReportSeq::try_new(2).ok()?;
+            let mut all_meta = BTreeMap::new();
+            for ev in &snap.accepted {
+                if let Some(meta) = coord.store().accepted_report_metadata(ev.id()) {
+                    drop(all_meta.insert(ev.id(), meta));
+                }
+            }
+            let all_cursors = coord.store().job_report_cursors();
+            assert!(!all_meta.is_empty());
+            assert_eq!(
+                all_cursors.get(&j1),
+                Some(&JobReportCursor::Next(JobReportSeq::try_new(3).ok()?))
+            );
+
+            let dropped_meta = StaticSnapshotStore {
+                snapshot: Ok(snap.clone()),
+                metadata: BTreeMap::new(),
+                cursors: all_cursors.clone(),
+            };
+            assert_eq!(
+                check_store_parity(&coord.view(), &dropped_meta),
+                Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" })
+            );
+
+            let dropped_cursors = StaticSnapshotStore {
+                snapshot: Ok(snap.clone()),
+                metadata: all_meta.clone(),
+                cursors: BTreeMap::new(),
+            };
+            assert_eq!(
+                check_store_parity(&coord.view(), &dropped_cursors),
+                Err(OracleError::StoreSnapshotMismatch { detail: "job_report_cursors" })
+            );
+
+            let mut regressed_cursors = BTreeMap::new();
+            let _ = regressed_cursors.insert(j1, JobReportCursor::Next(s2));
+            let regressed_store = StaticSnapshotStore {
+                snapshot: Ok(snap.clone()),
+                metadata: all_meta.clone(),
+                cursors: regressed_cursors.clone(),
+            };
+            assert_eq!(
+                check_store_parity(&coord.view(), &regressed_store),
+                Err(OracleError::StoreSnapshotMismatch { detail: "job_report_cursors" })
+            );
+
+            let unsequenced_meta: BTreeMap<EventId, AcceptedReportMetadata> = all_meta
+                .iter()
+                .map(|(&id, meta)| {
+                    let mut stripped = meta.clone();
+                    stripped.job_report_cursor = None;
+                    (id, stripped)
+                })
+                .collect();
+            let stale_cursor_store = StaticSnapshotStore {
+                snapshot: Ok(snap.clone()),
+                metadata: unsequenced_meta,
+                cursors: regressed_cursors,
+            };
+            assert_eq!(
+                check_store_parity(&coord.view(), &stale_cursor_store),
+                Err(OracleError::StoreSnapshotMismatch { detail: "job_report_cursors" })
+            );
+
+            let coord_ev = snap
+                .accepted
+                .iter()
+                .find(|ev| ev.id().producer() != WORKER_PRODUCER.as_inner())?
+                .id();
+            let mut stray_meta = all_meta;
+            drop(stray_meta.insert(
+                coord_ev,
+                AcceptedReportMetadata {
+                    report_digest: Some(WorkerReportDigest::from_u128(55)),
+                    ..AcceptedReportMetadata::default()
+                },
+            ));
+            let stray_store = StaticSnapshotStore {
+                snapshot: Ok(snap),
+                metadata: stray_meta,
+                cursors: all_cursors,
+            };
+            assert_eq!(
+                check_store_parity(&coord.view(), &stray_store),
+                Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" })
+            );
+            Some(())
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    fn build_multi_kind_worker_state()
+    -> Option<(ExecutionState, EventLogSnapshot, BTreeMap<EventId, AcceptedReportMetadata>)> {
+        let wf = fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![
+                CapabilityId::const_new::<2>(),
+                CapabilityId::const_new::<3>(),
+                CapabilityId::const_new::<4>(),
+            ],
+            CapabilityId::const_new::<5>(),
+        )
+        .ok()?;
+        let expansion = sequence(vec![CapabilityId::const_new::<9>()]).ok()?;
+        let ctx = ContextId::const_new::<1>();
+        let tag = GuardTag::const_new::<1>();
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        let j3 = JobId::const_new::<3>();
+        let j4 = JobId::const_new::<4>();
+        let state = apply_seq(vec![
+            (
+                1,
+                1,
+                Command::StartSession {
+                    session: SessionId::const_new::<1>(),
+                    workflow: wf,
+                    initial_context_id: ctx,
+                    entry_outcome: tag,
+                    run_salt: None,
+                },
+            ),
+            (1, 2, create_cmd(ROOT_SCOPE_ID, j1, TransitionId::const_new::<1>(), vec![0])),
+            (1, 3, submit_cmd(j1)),
+            (2, 1, Command::MarkRunning { job: j1 }),
+            (2, 2, succeed_cmd(j1, ctx, tag, None)),
+            (1, 4, create_cmd(ROOT_SCOPE_ID, j2, TransitionId::const_new::<2>(), vec![0])),
+            (1, 5, submit_cmd(j2)),
+            (2, 3, Command::MarkRunning { job: j2 }),
+            (2, 4, succeed_cmd(j2, ctx, tag, Some(expansion))),
+            (1, 6, create_cmd(ROOT_SCOPE_ID, j3, TransitionId::const_new::<3>(), vec![0])),
+            (1, 7, submit_cmd(j3)),
+            (2, 5, Command::MarkRunning { job: j3 }),
+            (2, 6, Command::ReportFailure { job: j3, reason: FailureKind::ValidationRejected }),
+            (1, 8, create_cmd(ROOT_SCOPE_ID, j4, TransitionId::const_new::<4>(), vec![0])),
+            (1, 9, submit_cmd(j4)),
+            (1, 10, Command::MarkInDoubt { job: j4 }),
+            (2, 7, Command::ReportFailure { job: j4, reason: FailureKind::TimedOut }),
+        ])?;
+        let snap = EventLogSnapshot {
+            accepted: state.view().event_log().accepted().to_vec(),
+            rejected: Vec::new(),
+        };
+        let pat_id = PatternId::try_new("pat-a".to_owned()).ok()?;
+        let v1 = PatternVersion::const_new::<1>();
+        let digest = Some(WorkerReportDigest::from_u128(7));
+        let mut base_meta = BTreeMap::new();
+        for seq in [1u64, 3, 5, 7] {
+            drop(base_meta.insert(
+                EventId::try_new(2, seq).ok()?,
+                AcceptedReportMetadata {
+                    report_digest: digest,
+                    ..AcceptedReportMetadata::default()
+                },
+            ));
+        }
+        drop(base_meta.insert(
+            EventId::try_new(2, 2).ok()?,
+            AcceptedReportMetadata {
+                report_digest: digest,
+                expansion_identity: Some(ExpansionProposalIdentity::None),
+                resolved_pattern: None,
+                succeeded_outcome: Some(tag),
+                job_report_cursor: None,
+            },
+        ));
+        drop(base_meta.insert(
+            EventId::try_new(2, 4).ok()?,
+            AcceptedReportMetadata {
+                report_digest: digest,
+                expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                    id: pat_id.clone(),
+                    version: Some(v1),
+                }),
+                resolved_pattern: Some((pat_id.clone(), v1)),
+                succeeded_outcome: Some(tag),
+                job_report_cursor: None,
+            },
+        ));
+        drop(base_meta.insert(
+            EventId::try_new(2, 6).ok()?,
+            AcceptedReportMetadata {
+                report_digest: digest,
+                expansion_identity: Some(ExpansionProposalIdentity::PatternRef {
+                    id: pat_id.clone(),
+                    version: None,
+                }),
+                resolved_pattern: Some((pat_id, v1)),
+                succeeded_outcome: Some(tag),
+                job_report_cursor: None,
+            },
+        ));
+        Some((state, snap, base_meta))
+    }
+
+    #[test]
+    fn negative_controls_reject_inconsistent_metadata_fields_across_fact_kinds() {
+        let checked = build_multi_kind_worker_state().and_then(|(state, snap, base_meta)| {
+            let other_tag = GuardTag::const_new::<2>();
+            let j2 = JobId::const_new::<2>();
+            let ev_run = EventId::try_new(2, 1).ok()?;
+            let ev_succ = EventId::try_new(2, 4).ok()?;
+            let pat_id = PatternId::try_new("pat-a".to_owned()).ok()?;
+            let pat_other = PatternId::try_new("pat-b".to_owned()).ok()?;
+            let v1 = PatternVersion::const_new::<1>();
+            let v2 = PatternVersion::const_new::<2>();
+            let digest = Some(WorkerReportDigest::from_u128(7));
+
+            let base_store = StaticSnapshotStore {
+                snapshot: Ok(snap.clone()),
+                metadata: base_meta.clone(),
+                cursors: BTreeMap::new(),
+            };
+            assert_eq!(StateFingerprint::from_view(&state.view()).pending_expansions.len(), 1);
+            assert_eq!(check_store_parity(&state.view(), &base_store), Ok(()));
+
+            let assert_meta_rejected = |ev_id: EventId, mutated: AcceptedReportMetadata| {
+                let mut meta = base_meta.clone();
+                drop(meta.insert(ev_id, mutated));
+                let store = StaticSnapshotStore {
+                    snapshot: Ok(snap.clone()),
+                    metadata: meta,
+                    cursors: BTreeMap::new(),
+                };
+                assert_eq!(
+                    check_store_parity(&state.view(), &store),
+                    Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" })
+                );
+            };
+
+            let succ_base = base_meta.get(&ev_succ)?.clone();
+            assert_meta_rejected(ev_run, AcceptedReportMetadata::default());
+            assert_meta_rejected(
+                ev_run,
+                AcceptedReportMetadata {
+                    report_digest: digest,
+                    job_report_cursor: Some((j2, JobReportCursor::INITIAL)),
+                    ..AcceptedReportMetadata::default()
+                },
+            );
+            assert_meta_rejected(
+                ev_succ,
+                AcceptedReportMetadata { succeeded_outcome: Some(other_tag), ..succ_base.clone() },
+            );
+            assert_meta_rejected(
+                ev_succ,
+                AcceptedReportMetadata {
+                    expansion_identity: Some(ExpansionProposalIdentity::None),
+                    resolved_pattern: None,
+                    ..succ_base.clone()
+                },
+            );
+            assert_meta_rejected(
+                ev_succ,
+                AcceptedReportMetadata {
+                    resolved_pattern: Some((pat_id.clone(), v2)),
+                    ..succ_base.clone()
+                },
+            );
+            assert_meta_rejected(
+                ev_succ,
+                AcceptedReportMetadata {
+                    resolved_pattern: Some((pat_other, v1)),
+                    ..succ_base.clone()
+                },
+            );
+            assert_meta_rejected(
+                ev_succ,
+                AcceptedReportMetadata {
+                    expansion_identity: Some(ExpansionProposalIdentity::Inline),
+                    resolved_pattern: Some((pat_id, v1)),
+                    ..succ_base
+                },
+            );
+            Some(())
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn negative_controls_reject_inconsistent_failure_and_other_worker_metadata() {
+        let checked = build_multi_kind_worker_state().and_then(|(state, snap, base_meta)| {
+            let tag = GuardTag::const_new::<1>();
+            let ev_val_rej = EventId::try_new(2, 6).ok()?;
+            let ev_timeout = EventId::try_new(2, 7).ok()?;
+            let pat_id = PatternId::try_new("pat-a".to_owned()).ok()?;
+            let v1 = PatternVersion::const_new::<1>();
+            let digest = Some(WorkerReportDigest::from_u128(7));
+            for (ev_id, mutated) in [
+                (
+                    ev_val_rej,
+                    AcceptedReportMetadata {
+                        report_digest: digest,
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        ..AcceptedReportMetadata::default()
+                    },
+                ),
+                (
+                    ev_val_rej,
+                    AcceptedReportMetadata {
+                        report_digest: digest,
+                        resolved_pattern: Some((pat_id.clone(), v1)),
+                        ..AcceptedReportMetadata::default()
+                    },
+                ),
+                (
+                    ev_timeout,
+                    AcceptedReportMetadata {
+                        report_digest: digest,
+                        succeeded_outcome: Some(tag),
+                        ..AcceptedReportMetadata::default()
+                    },
+                ),
+                (
+                    ev_timeout,
+                    AcceptedReportMetadata {
+                        report_digest: digest,
+                        expansion_identity: Some(ExpansionProposalIdentity::None),
+                        ..AcceptedReportMetadata::default()
+                    },
+                ),
+                (
+                    ev_timeout,
+                    AcceptedReportMetadata {
+                        report_digest: digest,
+                        resolved_pattern: Some((pat_id, v1)),
+                        ..AcceptedReportMetadata::default()
+                    },
+                ),
+            ] {
+                let mut meta = base_meta.clone();
+                drop(meta.insert(ev_id, mutated));
+                let store = StaticSnapshotStore {
+                    snapshot: Ok(snap.clone()),
+                    metadata: meta,
+                    cursors: BTreeMap::new(),
+                };
+                assert_eq!(
+                    check_store_parity(&state.view(), &store),
+                    Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" })
+                );
+            }
+            Some(())
+        });
         assert_eq!(checked, Some(()));
     }
 }

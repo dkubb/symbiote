@@ -4,18 +4,20 @@ use core::fmt;
 use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 
+use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, CausalDepth, CausalRecord, EventId};
 use symbiote_kernel::{
     ArtifactDigest, CapabilityId, CreatedJobSummary, ExecutionState, ExecutionView, Fact,
-    INITIAL_REVISION_ID, JobId, JobRecord, KernelError, KernelToken, ReadyTransition,
+    FailureKind, INITIAL_REVISION_ID, JobId, JobRecord, KernelError, KernelToken, ReadyTransition,
     RetrySafetyEvidence, RevisionId, ScopeInstanceId, ScopeRollup, SessionId,
     SessionLateNotificationCount, SessionRunSalt, SpliceAdmissibility, UnmatchedDataToken,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{
-    ArtifactLookup, ArtifactStore, EventLogSnapshot, EventLogStore, ProducerDescriptor,
-    ProducerDescriptorLookup, StoreError,
+    AcceptedReportMetadata, ArtifactLookup, ArtifactStore, EventLogSnapshot, EventLogStore,
+    ExpansionProposalIdentity, JobReportCursor, JobReportSeq, ProducerDescriptor,
+    ProducerDescriptorLookup, StoreError, WORKER_PRODUCER,
 };
 use symbiote_scheduler::{Capacity, Ranker, SchedulerPolicy};
 
@@ -44,7 +46,8 @@ pub enum OracleError {
     StoreLoadFailed(StoreError),
     /// Persisted [`EventLogSnapshot`] diverged from the live [`ExecutionView`] event log.
     StoreSnapshotMismatch {
-        /// Description of the differing store-parity surface (`accepted`, `rejected`, or `rejected_duplicates`).
+        /// Description of the differing store-parity surface (`accepted`, `rejected`,
+        /// `rejected_duplicates`, `accepted_report_metadata`, or `job_report_cursors`).
         detail: &'static str,
     },
     /// Submitted `JobId` batch violated the independent ranked-prefix admission contract.
@@ -743,17 +746,134 @@ pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash + ContextItem
     })
 }
 
+enum WorkerReportFactKind {
+    JobSucceeded { job: JobId, outcome: GuardTag, has_proposed_expansion: bool },
+    ValidationRejected { job: JobId },
+    OtherWorkerReport { job: JobId },
+}
+
+impl WorkerReportFactKind {
+    const fn job(&self) -> JobId {
+        match self {
+            Self::JobSucceeded { job, .. }
+            | Self::ValidationRejected { job }
+            | Self::OtherWorkerReport { job } => *job,
+        }
+    }
+}
+
+const fn classify_worker_report_fact(fact: &Fact) -> Option<WorkerReportFactKind> {
+    match fact {
+        Fact::JobSucceeded { job, outcome, proposed_expansion, .. } => {
+            Some(WorkerReportFactKind::JobSucceeded {
+                job: *job,
+                outcome: *outcome,
+                has_proposed_expansion: proposed_expansion.is_some(),
+            })
+        }
+        Fact::JobFailed { job, reason: FailureKind::ValidationRejected, .. } => {
+            Some(WorkerReportFactKind::ValidationRejected { job: *job })
+        }
+        Fact::JobRunning { job, .. }
+        | Fact::JobInDoubt { job, .. }
+        | Fact::RetryEvidenceRecorded { job, .. }
+        | Fact::CancelAcknowledged { job, .. }
+        | Fact::JobFailed {
+            job,
+            reason: FailureKind::CapabilityError | FailureKind::TimedOut | FailureKind::Cancelled,
+            ..
+        }
+        | Fact::JobCancelled { job, .. }
+        | Fact::LateNotificationRecorded { job, .. } => {
+            Some(WorkerReportFactKind::OtherWorkerReport { job: *job })
+        }
+        Fact::SessionStarted { .. }
+        | Fact::JobCreated { .. }
+        | Fact::CompositeEntered { .. }
+        | Fact::CompositeEntryRejected { .. }
+        | Fact::CompositeExited { .. }
+        | Fact::JobSubmitted { .. }
+        | Fact::JobRetried { .. }
+        | Fact::CancelRequested { .. }
+        | Fact::SpliceAdmitted { .. }
+        | Fact::SpliceRejected { .. } => None,
+    }
+}
+
+fn is_resolved_pattern_compatible(
+    expansion_identity: Option<&ExpansionProposalIdentity>,
+    resolved_pattern: Option<&(PatternId, PatternVersion)>,
+) -> bool {
+    let Some((resolved_id, resolved_ver)) = resolved_pattern else {
+        return true;
+    };
+    match expansion_identity {
+        Some(ExpansionProposalIdentity::PatternRef { id, version }) => {
+            id == resolved_id && version.is_none_or(|ver| ver == *resolved_ver)
+        }
+        Some(ExpansionProposalIdentity::None | ExpansionProposalIdentity::Inline) | None => false,
+    }
+}
+
+fn is_worker_report_metadata_consistent(
+    kind: &WorkerReportFactKind,
+    meta: &AcceptedReportMetadata,
+) -> bool {
+    if meta.report_digest.is_none()
+        || meta.job_report_cursor.is_some_and(|(cursor_job, _)| cursor_job != kind.job())
+    {
+        return false;
+    }
+    match kind {
+        WorkerReportFactKind::JobSucceeded { outcome, has_proposed_expansion, .. } => {
+            let outcome_ok = meta.succeeded_outcome == Some(*outcome);
+            let expansion_ok =
+                meta.expansion_identity.as_ref().is_some_and(|exp_id| match exp_id {
+                    ExpansionProposalIdentity::None => !*has_proposed_expansion,
+                    ExpansionProposalIdentity::Inline
+                    | ExpansionProposalIdentity::PatternRef { .. } => *has_proposed_expansion,
+                });
+            outcome_ok
+                && expansion_ok
+                && is_resolved_pattern_compatible(
+                    meta.expansion_identity.as_ref(),
+                    meta.resolved_pattern.as_ref(),
+                )
+        }
+        WorkerReportFactKind::ValidationRejected { .. } => {
+            meta.expansion_identity.is_some() == meta.succeeded_outcome.is_some()
+                && is_resolved_pattern_compatible(
+                    meta.expansion_identity.as_ref(),
+                    meta.resolved_pattern.as_ref(),
+                )
+        }
+        WorkerReportFactKind::OtherWorkerReport { .. } => {
+            meta.expansion_identity.is_none()
+                && meta.resolved_pattern.is_none()
+                && meta.succeeded_outcome.is_none()
+        }
+    }
+}
+
 /// Verify that `store.load_snapshot()` succeeds and matches the live `view`
-/// across both accepted `Fact` sequence and permanently rejected `EventId` set.
+/// across accepted `Fact` sequence, permanently rejected `EventId` set,
+/// persisted worker-report metadata, and sequenced worker report cursors.
 ///
 /// # Errors
 ///
 /// Returns [`OracleError::StoreLoadFailed`] when `store.load_snapshot()` fails,
-/// or [`OracleError::StoreSnapshotMismatch`] when the loaded snapshot diverges
-/// from `view.event_log()`.
+/// or [`OracleError::StoreSnapshotMismatch`] when the persisted snapshot,
+/// report metadata, or job report cursors diverge from `view.event_log()`.
 pub fn check_store_parity(
     view: &ExecutionView<'_>,
     store: &impl EventLogStore,
+) -> Result<(), OracleError> {
+    check_store_parity_dyn(*view, store)
+}
+
+fn check_store_parity_dyn(
+    view: ExecutionView<'_>,
+    store: &dyn EventLogStore,
 ) -> Result<(), OracleError> {
     let snapshot = store.load_snapshot().map_err(OracleError::StoreLoadFailed)?;
     if snapshot.accepted.as_slice() != view.event_log().accepted() {
@@ -765,6 +885,44 @@ pub fn check_store_parity(
     }
     if &rejected_set != view.event_log().rejected() {
         return Err(OracleError::StoreSnapshotMismatch { detail: "rejected" });
+    }
+    let persisted_cursors = store.job_report_cursors();
+    let mut worker_report_counts: BTreeMap<JobId, u64> = BTreeMap::new();
+    for ev in view.event_log().accepted() {
+        let metadata = store.accepted_report_metadata(ev.id());
+        if let Some(kind) = classify_worker_report_fact(ev.payload())
+            && ev.id().producer() == WORKER_PRODUCER.as_inner()
+        {
+            let Some(meta) = metadata else {
+                return Err(OracleError::StoreSnapshotMismatch {
+                    detail: "accepted_report_metadata",
+                });
+            };
+            if !is_worker_report_metadata_consistent(&kind, &meta) {
+                return Err(OracleError::StoreSnapshotMismatch {
+                    detail: "accepted_report_metadata",
+                });
+            }
+            if let Some((cursor_job, next_cursor)) = meta.job_report_cursor
+                && persisted_cursors
+                    .get(&cursor_job)
+                    .is_none_or(|&persisted| persisted < next_cursor)
+            {
+                return Err(OracleError::StoreSnapshotMismatch { detail: "job_report_cursors" });
+            }
+            let count = worker_report_counts.entry(kind.job()).or_insert(0);
+            *count = count.saturating_add(1);
+        } else if metadata.is_some() {
+            return Err(OracleError::StoreSnapshotMismatch { detail: "accepted_report_metadata" });
+        }
+    }
+    for (&job, &persisted_cursor) in &persisted_cursors {
+        let accepted_reports = worker_report_counts.get(&job).copied().unwrap_or(0);
+        let min_expected = JobReportSeq::try_new(accepted_reports.saturating_add(1))
+            .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
+        if persisted_cursor < min_expected {
+            return Err(OracleError::StoreSnapshotMismatch { detail: "job_report_cursors" });
+        }
     }
     Ok(())
 }

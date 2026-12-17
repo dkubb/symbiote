@@ -504,9 +504,7 @@ mod faulty_event_log_store {
 
         let mut failing_store =
             FaultyEventLogStore::new(SimSeed(23), Percent::HUNDRED).with_max_consecutive_faults(1);
-        for ev in before.store().inner().accepted() {
-            failing_store.inner.persist_accepted(ev).ok()?;
-        }
+        failing_store.inner = before.store().inner().clone();
         let mut failing_coord = Coordinator::recover(
             failing_store,
             InMemoryPatternCatalog::new(),
