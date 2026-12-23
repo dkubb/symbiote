@@ -366,11 +366,13 @@ const _: () = assert!(
     "PromptText byte bound must fit within MAX_COMMAND_STDIN_BYTES"
 );
 
-/// Maximum captured byte length permitted per child output stream (`4 MiB`).
-///
-/// Prevents an unbounded child writing infinite `stdout` or `stderr` from
-/// causing unbounded buffer allocation while draining background pipes.
-pub const MAX_PROCESS_OUTPUT_BYTES: usize = 4_194_304;
+verin::verus! {
+    /// Maximum captured byte length permitted per child output stream (`4 MiB`).
+    ///
+    /// Prevents an unbounded child writing infinite `stdout` or `stderr` from
+    /// causing unbounded buffer allocation while draining background pipes.
+    pub const MAX_PROCESS_OUTPUT_BYTES: usize = 4_194_304;
+}
 
 #[verin::domain(normalize(trim_ascii), bytes(1..=256), printable_line)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1162,7 +1162,7 @@ mod child_output_sender {
             tx.finish();
             let mut slot = stream.into_slot();
             assert_eq!(slot.poll("stdout"), Ok(true));
-            assert_eq!(slot.take_bytes(), b"hello");
+            assert_eq!(slot.into_bytes(), b"hello");
 
             let (dropped_tx, dropped_stream) = ChildOutputStream::paired();
             drop(dropped_stream);
@@ -1179,7 +1179,59 @@ mod child_output_sender {
             tx.finish();
             let mut slot = stream.into_slot();
             assert_eq!(slot.poll("stdout"), Ok(true));
-            assert_eq!(slot.take_bytes(), Vec::<u8>::new());
+            assert_eq!(slot.into_bytes(), Vec::<u8>::new());
+        }
+
+        /// The reader of a pipe stops by itself. Then what came before stays, up to the limit.
+        #[test]
+        fn pipe_that_goes_over_the_limit_fails_and_keeps_the_output_up_to_the_limit() {
+            use super::super::super::{OutputStreamSlot, read_bounded_stream_chunks};
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pipe = vec![b'a'; MAX_PROCESS_OUTPUT_BYTES + 1];
+            read_bounded_stream_chunks(pipe.as_slice(), MAX_PROCESS_OUTPUT_BYTES, &tx);
+            let mut slot = OutputStreamSlot::pending(rx);
+            for _ in 0..2 {
+                let polled = slot.poll("stdout").map_err(|error| error.to_string());
+                assert!(polled.is_err_and(|error| error.contains("exceeded")));
+                assert_eq!(slot.observed_bytes(), MAX_PROCESS_OUTPUT_BYTES);
+            }
+        }
+
+        #[test]
+        fn output_at_the_limit_is_kept_and_one_more_byte_fails_the_stream() {
+            let (tx, stream) = ChildOutputStream::paired();
+            let mut slot = stream.into_slot();
+            assert!(tx.send_bytes(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES - 1]));
+            assert!(tx.send_bytes(b"b".to_vec()));
+            assert_eq!(slot.poll("stdout"), Ok(false));
+            assert_eq!(slot.observed_bytes(), MAX_PROCESS_OUTPUT_BYTES);
+
+            assert!(tx.send_bytes(b"c".to_vec()));
+            tx.finish();
+
+            for _ in 0..2 {
+                assert!(matches!(slot.poll("stdout"), Err(ProcessError::IoFailed(_))));
+                assert_eq!(slot.observed_bytes(), 0);
+            }
+        }
+
+        #[test]
+        fn ready_ok_over_the_limit_fails_and_reading_into_bytes_returns_partial() {
+            use super::super::super::OutputStreamSlot;
+
+            let mut oversized =
+                OutputStreamSlot::ready_ok(vec![b'x'; MAX_PROCESS_OUTPUT_BYTES + 1]);
+            let polled = oversized.poll("stdout").map_err(|error| error.to_string());
+            assert!(polled.is_err_and(|error| error.contains("exceeded")));
+            assert_eq!(oversized.observed_bytes(), 0);
+            assert_eq!(oversized.into_bytes(), Vec::<u8>::new());
+
+            let (tx, stream) = ChildOutputStream::paired();
+            let mut reading = stream.into_slot();
+            assert!(tx.send_bytes(b"part".to_vec()));
+            assert_eq!(reading.poll("stdout"), Ok(false));
+            assert_eq!(reading.into_bytes(), b"part");
         }
     }
 
@@ -1195,6 +1247,28 @@ mod child_output_sender {
                 err_slot.poll("stderr"),
                 Err(ProcessError::IoFailed(ref detail)) if detail.contains("stream failed")
             ));
+        }
+
+        #[test]
+        fn keeps_the_output_before_the_failure_and_reports_it_at_each_poll() {
+            let failed = std::io::Error::other("stream failed");
+            let disconnected = "stdout stream thread disconnected";
+            for (error, detail) in [(Some(failed), "stream failed"), (None, disconnected)] {
+                let (tx, stream) = ChildOutputStream::paired();
+                let mut slot = stream.into_slot();
+                assert!(tx.send_bytes(b"kept".to_vec()));
+                if let Some(error) = error {
+                    tx.fail(error);
+                } else {
+                    drop(tx);
+                }
+
+                for _ in 0..2 {
+                    assert_eq!(slot.poll("stdout"), Err(ProcessError::IoFailed(detail.to_owned())));
+                    assert_eq!(slot.observed_bytes(), 4);
+                }
+                assert_eq!(slot.into_bytes(), b"kept");
+            }
         }
     }
 }
@@ -1216,7 +1290,7 @@ mod child_output_stream {
                     assert!(Instant::now() < deadline, "timed out reading cursor stream");
                     thread::sleep(Duration::from_millis(1));
                 }
-                assert_eq!(slot.take_bytes(), b"cursor");
+                assert_eq!(slot.into_bytes(), b"cursor");
             }
         }
     }
@@ -1234,7 +1308,7 @@ mod child_output_stream {
             assert!(format!("{exact_ready:?}").contains("has_error: false"));
             let mut exact_ready_slot = exact_ready.into_slot();
             assert_eq!(exact_ready_slot.poll("stdout"), Ok(true));
-            assert_eq!(exact_ready_slot.take_bytes().len(), MAX_PROCESS_OUTPUT_BYTES);
+            assert_eq!(exact_ready_slot.into_bytes().len(), MAX_PROCESS_OUTPUT_BYTES);
 
             // Oversized ready stream fails closed without retaining oversized bytes.
             let over_ready = ChildOutputStream::ready(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES + 1]);
@@ -5468,7 +5542,7 @@ mod std_process_runner {
             read_bounded_stream_chunks(reader, 16, &tx);
             let mut slot = OutputStreamSlot::pending(rx);
             assert_eq!(slot.poll("stdout"), Ok(true));
-            assert_eq!(slot.take_bytes(), b"hi");
+            assert_eq!(slot.into_bytes(), b"hi");
 
             // Non-interrupted I/O error surfaces through OutputStreamSlot::poll.
             let (tx_err, rx_err) = mpsc::channel::<StreamChunk>();

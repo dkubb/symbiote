@@ -4,6 +4,7 @@
 //! child-process execution ([`StdProcessRunner`]) with zero `unsafe` code and
 //! zero async runtime dependencies.
 
+mod bounded_output;
 mod containment;
 mod lifecycle;
 mod ports;

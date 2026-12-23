@@ -763,7 +763,7 @@ mod child_output_sender {
                 tx.finish();
                 let mut slot = stream.into_slot();
                 prop_assert_eq!(slot.poll("stdout"), Ok(true));
-                prop_assert_eq!(slot.take_bytes(), expected);
+                prop_assert_eq!(slot.into_bytes(), expected);
             }
         }
     }
@@ -779,7 +779,7 @@ mod child_output_sender {
                 tx.finish();
                 let mut slot = stream.into_slot();
                 prop_assert_eq!(slot.poll("stdout"), Ok(true));
-                prop_assert_eq!(slot.take_bytes(), bytes);
+                prop_assert_eq!(slot.into_bytes(), bytes);
             }
         }
     }
@@ -866,7 +866,7 @@ mod child_output_stream {
                 tx.finish();
                 let mut slot = stream.into_slot();
                 prop_assert_eq!(slot.poll("stdout"), Ok(true));
-                prop_assert_eq!(slot.take_bytes(), bytes);
+                prop_assert_eq!(slot.into_bytes(), bytes);
             }
         }
     }

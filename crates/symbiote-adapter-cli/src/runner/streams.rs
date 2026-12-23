@@ -7,6 +7,7 @@ use std::thread;
 
 #[cfg(doc)]
 use super::StdProcessRunner;
+use super::bounded_output::{BoundedOutput, OutputLimitExceeded};
 use super::containment::{ProcessError, StdinDeliveryState};
 use super::types::MAX_PROCESS_OUTPUT_BYTES;
 
@@ -89,75 +90,86 @@ pub(super) enum StreamSlot<T> {
     Ready(io::Result<T>),
 }
 
-pub(super) struct OutputStreamSlot {
-    rx: Option<mpsc::Receiver<StreamChunk>>,
-    bytes: Vec<u8>,
-    error: Option<String>,
+/// One output stream of a child process, and how far it was read.
+pub(super) enum OutputStreamSlot {
+    /// More output may come.
+    Reading { rx: mpsc::Receiver<StreamChunk>, kept: BoundedOutput },
+    /// The end of the stream was seen.
+    Complete(BoundedOutput),
+    /// The output is not complete, and never will be.
+    Failed { detail: String, kept: BoundedOutput },
 }
 
 impl OutputStreamSlot {
     pub(super) const fn pending(rx: mpsc::Receiver<StreamChunk>) -> Self {
-        Self { rx: Some(rx), bytes: Vec::new(), error: None }
+        Self::Reading { rx, kept: BoundedOutput::new() }
     }
 
     pub(super) fn ready_ok(bytes: Vec<u8>) -> Self {
-        if bytes.len() > MAX_PROCESS_OUTPUT_BYTES {
-            return Self::ready_err(output_limit_exceeded_detail(MAX_PROCESS_OUTPUT_BYTES));
-        }
-        Self { rx: None, bytes, error: None }
+        BoundedOutput::try_new(bytes)
+            .map_or_else(|OutputLimitExceeded| Self::over_limit(), Self::Complete)
     }
 
     pub(super) const fn ready_err(detail: String) -> Self {
-        Self { rx: None, bytes: Vec::new(), error: Some(detail) }
+        Self::Failed { detail, kept: BoundedOutput::new() }
     }
 
+    fn over_limit() -> Self {
+        Self::ready_err(output_limit_exceeded_detail(MAX_PROCESS_OUTPUT_BYTES))
+    }
+
+    /// Take in what the stream sent by now. Returns `true` once the output is complete.
+    ///
+    /// A failure is a state, so each later call reports it again.
     pub(super) fn poll(&mut self, stream_name: &str) -> Result<bool, ProcessError> {
-        if let Some(detail) = &self.error {
-            return Err(ProcessError::IoFailed(detail.clone()));
-        }
-        let Some(rx) = self.rx.as_ref() else {
-            return Ok(true);
-        };
         loop {
-            match rx.try_recv() {
-                Ok(StreamChunk::Data(chunk)) => {
-                    if self.bytes.len().saturating_add(chunk.len()) > MAX_PROCESS_OUTPUT_BYTES {
-                        let detail = output_limit_exceeded_detail(MAX_PROCESS_OUTPUT_BYTES);
-                        self.rx = None;
-                        self.bytes.clear();
-                        self.error = Some(detail.clone());
-                        return Err(ProcessError::IoFailed(detail));
+            let next = match self {
+                Self::Reading { rx, kept } => match rx.try_recv() {
+                    Ok(StreamChunk::Data(chunk)) => {
+                        match core::mem::take(kept).with_chunk(&chunk) {
+                            Ok(longer) => {
+                                *kept = longer;
+                                continue;
+                            }
+                            Err(OutputLimitExceeded) => Self::over_limit(),
+                        }
                     }
-                    self.bytes.extend_from_slice(&chunk);
+                    Ok(StreamChunk::Eof) => Self::Complete(core::mem::take(kept)),
+                    Ok(StreamChunk::Err(err)) => {
+                        Self::Failed { detail: err.to_string(), kept: core::mem::take(kept) }
+                    }
+                    Err(TryRecvError::Empty) => return Ok(false),
+                    Err(TryRecvError::Disconnected) => Self::Failed {
+                        detail: format!("{stream_name} stream thread disconnected"),
+                        kept: core::mem::take(kept),
+                    },
+                },
+                Self::Complete(_) => return Ok(true),
+                Self::Failed { detail, .. } => {
+                    return Err(ProcessError::IoFailed(detail.clone()));
                 }
-                Ok(StreamChunk::Eof) => {
-                    self.rx = None;
-                    return Ok(true);
-                }
-                Ok(StreamChunk::Err(err)) => {
-                    let detail = err.to_string();
-                    self.rx = None;
-                    self.error = Some(detail.clone());
-                    return Err(ProcessError::IoFailed(detail));
-                }
-                Err(TryRecvError::Empty) => return Ok(false),
-                Err(TryRecvError::Disconnected) => {
-                    self.rx = None;
-                    let detail = format!("{stream_name} stream thread disconnected");
-                    self.error = Some(detail.clone());
-                    return Err(ProcessError::IoFailed(detail));
-                }
+            };
+            *self = next;
+        }
+    }
+
+    const fn kept(&self) -> &BoundedOutput {
+        match self {
+            Self::Reading { kept, .. } | Self::Complete(kept) | Self::Failed { kept, .. } => kept,
+        }
+    }
+
+    /// Return the bytes that are kept by now, in any state.
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Reading { kept, .. } | Self::Complete(kept) | Self::Failed { kept, .. } => {
+                kept.into_bytes()
             }
         }
     }
 
-    pub(super) fn take_bytes(&mut self) -> Vec<u8> {
-        self.rx = None;
-        core::mem::take(&mut self.bytes)
-    }
-
     pub(super) const fn observed_bytes(&self) -> usize {
-        self.bytes.len()
+        self.kept().len()
     }
 }
 
@@ -244,8 +256,8 @@ impl StreamSlots {
 
     pub(super) fn take_ready_outputs(&mut self) -> (Vec<u8>, Vec<u8>) {
         self.stdin = None;
-        let stdout = self.stdout.take().map_or_else(Vec::new, |mut slot| slot.take_bytes());
-        let stderr = self.stderr.take().map_or_else(Vec::new, |mut slot| slot.take_bytes());
+        let stdout = self.stdout.take().map_or_else(Vec::new, OutputStreamSlot::into_bytes);
+        let stderr = self.stderr.take().map_or_else(Vec::new, OutputStreamSlot::into_bytes);
         (stdout, stderr)
     }
 
@@ -332,9 +344,9 @@ pub struct ChildOutputStream(OutputStreamSlot);
 impl fmt::Debug for ChildOutputStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChildOutputStream")
-            .field("pending", &self.0.rx.is_some())
-            .field("buffered_bytes", &self.0.bytes.len())
-            .field("has_error", &self.0.error.is_some())
+            .field("pending", &matches!(self.0, OutputStreamSlot::Reading { .. }))
+            .field("buffered_bytes", &self.0.observed_bytes())
+            .field("has_error", &matches!(self.0, OutputStreamSlot::Failed { .. }))
             .finish()
     }
 }
