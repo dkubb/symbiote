@@ -46,18 +46,189 @@ impl fmt::Display for ExtraCliArgsError {
 
 impl core::error::Error for ExtraCliArgsError {}
 
-fn is_reserved_schema_flag(arg: &str) -> bool {
-    arg == "--json-schema"
-        || arg.starts_with("--json-schema=")
-        || arg == "--output-schema"
-        || arg.starts_with("--output-schema=")
+/// Every option that Symbiote itself passes to a provider CLI.
+///
+/// Commands are built from these members and [`ExtraCliArgs`] refuses each of them, so a
+/// new member is reserved as soon as it exists.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum BuiltInOption {
+    /// Sandbox switch of `agy` and sandbox mode of `codex`.
+    #[verin(wire = "--sandbox")]
+    Sandbox,
+    /// Execution mode of `agy`.
+    #[verin(wire = "--mode")]
+    Mode,
+    /// Model of either provider.
+    #[verin(wire = "--model")]
+    Model,
+    /// Prompt of `agy`.
+    #[verin(wire = "--print")]
+    Print,
+    /// Output format of `agy`.
+    #[verin(wire = "--output-format")]
+    OutputFormat,
+    /// Output format of `codex`.
+    #[verin(wire = "--json")]
+    Json,
+    /// Colour of the output of `codex`.
+    #[verin(wire = "--color")]
+    Color,
+    /// Response schema of `agy`.
+    #[verin(wire = "--json-schema")]
+    JsonSchema,
+    /// Response schema file of `codex`.
+    #[verin(wire = "--output-schema")]
+    OutputSchema,
+    /// Switch that keeps `codex` from storing its session.
+    #[verin(wire = "--ephemeral")]
+    Ephemeral,
+}
+
+impl BuiltInOption {
+    const fn reserved_for(self) -> ReservedFor {
+        match self {
+            Self::Sandbox | Self::Mode => ReservedFor::ExecutionMode,
+            Self::Model => ReservedFor::Model,
+            Self::Print => ReservedFor::Prompt,
+            Self::OutputFormat
+            | Self::Json
+            | Self::Color
+            | Self::JsonSchema
+            | Self::OutputSchema
+            | Self::Ephemeral => ReservedFor::Output,
+        }
+    }
+}
+
+/// What Symbiote sets or records itself, so that no extra argument may set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReservedFor {
+    ExecutionMode,
+    WorkingDir,
+    Model,
+    Instructions,
+    Prompt,
+    Output,
+    Several,
+}
+
+impl ReservedFor {
+    const fn advice(self) -> &'static str {
+        match self {
+            Self::ExecutionMode => {
+                "only `CliProviderConfig.execution_mode` sets what a worker may do"
+            }
+            Self::WorkingDir => "only `CliProviderConfig.working_dir` gives a worker a directory",
+            Self::Model => "set `CliProviderConfig.model` instead, which is recorded",
+            Self::Instructions => "set the instructions of the task route instead",
+            Self::Prompt => "Symbiote sends and records the prompt itself",
+            Self::Output => "Symbiote sets the output and its schema itself",
+            Self::Several => "only the fields of `CliProviderConfig` set these",
+        }
+    }
+
+    /// Classify the long name of an option that does what a built-in one does.
+    fn from_alias(name: &str) -> Option<Self> {
+        match name {
+            "full-auto" | "yolo" | "ask-for-approval" | "approve-for-me" | "approval-mode"
+            | "permission-mode" | "ignore-rules" | "trust" | "bypass-hook-trust" => {
+                Some(Self::ExecutionMode)
+            }
+            "cd" | "cwd" | "working-dir" | "add-dir" | "worktree" => Some(Self::WorkingDir),
+            "profile" | "oss" | "local-provider" => Some(Self::Model),
+            "prompt" | "prompt-interactive" | "input-format" => Some(Self::Prompt),
+            "output-last-message" | "experimental-json" => Some(Self::Output),
+            "settings" => Some(Self::Several),
+            _ => name.starts_with("dangerously-").then_some(Self::ExecutionMode),
+        }
+    }
+
+    /// Classify a `key=value` of codex `--config`. The key may be a quoted or dotted TOML key.
+    fn from_config(setting: &str) -> Option<Self> {
+        let path = setting.split('=').next().unwrap_or_default();
+        let key = path.split('.').next().unwrap_or_default();
+        let key = key.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+        match key {
+            "model" | "model_provider" | "model_providers" | "profile" | "profiles" => {
+                Some(Self::Model)
+            }
+            "approval_policy" | "default_permissions" | "permissions" | "projects" => {
+                Some(Self::ExecutionMode)
+            }
+            _ if key.starts_with("sandbox") => Some(Self::ExecutionMode),
+            _ => path.contains("instructions").then_some(Self::Instructions),
+        }
+    }
+
+    /// Classify an option with one dash and its short name first.
+    fn from_short(rest: &str) -> Option<Self> {
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some('s' | 'a') => Some(Self::ExecutionMode),
+            Some('C') => Some(Self::WorkingDir),
+            Some('m' | 'p') => Some(Self::Model),
+            Some('o') => Some(Self::Output),
+            Some('c') => {
+                let setting = chars.as_str();
+                Self::from_config(setting.strip_prefix('=').unwrap_or(setting))
+            }
+            _ => None,
+        }
+    }
+
+    /// Classify `arg`, given the option before it that may still take it as its value.
+    fn classify(open_option: Option<&str>, arg: &str) -> Option<Self> {
+        if open_option.is_some_and(is_config_option)
+            && let Some(reserved) = Self::from_config(arg)
+        {
+            return Some(reserved);
+        }
+        let Some(rest) = arg.strip_prefix('-') else {
+            // A word that is no value of an option is the prompt.
+            return open_option.is_none().then_some(Self::Prompt);
+        };
+        // Some CLIs also take a long name after one dash.
+        let option = rest.strip_prefix('-').unwrap_or(rest);
+        if option.is_empty() {
+            // `-` reads the prompt from stdin and `--` makes a prompt of what follows.
+            return Some(Self::Prompt);
+        }
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        BuiltInOption::parse(&format!("--{name}"))
+            .ok()
+            .map(BuiltInOption::reserved_for)
+            .or_else(|| Self::from_alias(name))
+            .or_else(|| if name == "config" { Self::from_config(value) } else { None })
+            .or_else(|| if rest == option { Self::from_short(rest) } else { None })
+    }
+}
+
+/// Return whether `option` is `--config` of codex without its value, also with one dash.
+fn is_config_option(option: &str) -> bool {
+    matches!(option, "-c" | "-config" | "--config")
+}
+
+/// Return whether `option` is known to take no value, so that a word after it is a prompt.
+fn is_switch(option: &str) -> bool {
+    matches!(option, "--skip-git-repo-check" | "--ignore-user-config" | "--strict-config")
+}
+
+/// Return the option that may take the argument after `arg` as its value.
+fn option_left_open<'a>(open_option: Option<&'a str>, arg: &'a str) -> Option<&'a str> {
+    if !arg.starts_with('-') {
+        // Some options take several values, but `--config` takes one.
+        return open_option.filter(|&option| !is_config_option(option));
+    }
+    (!arg.contains('=') && !is_switch(arg)).then_some(arg)
 }
 
 /// Bounded sequence of validated extra CLI arguments (`0..=64` entries).
 ///
-/// Reserves `--json-schema`, `--json-schema=*`, `--output-schema`, and
-/// `--output-schema=*` so caller-supplied arguments cannot override Symbiote's
-/// enforced structured output schema.
+/// Refuses each option that Symbiote passes itself, and a list of others that set the same
+/// things: the sandbox, the execution and approval mode, the working directory, the model,
+/// the instructions, the prompt, and the output with its schema. The list is not complete:
+/// `-i` is a prompt for `agy` but an image for `codex`, so it stays valid.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ExtraCliArgs {
     items: Vec<CliArg>,
@@ -71,25 +242,29 @@ impl ExtraCliArgs {
         Self { items: Vec::new() }
     }
 
-    /// Validate `args` against [`MAX_EXTRA_CLI_ARGS`] and reserved schema flags
-    /// and construct [`ExtraCliArgs`].
+    /// Validate `args` against [`MAX_EXTRA_CLI_ARGS`] and the settings that Symbiote
+    /// reserves, and construct [`ExtraCliArgs`].
     ///
     /// # Errors
     ///
-    /// Returns [`ExtraCliArgsError`] if `args.len() > MAX_EXTRA_CLI_ARGS` or if
-    /// any entry uses `--json-schema`, `--json-schema=*`, `--output-schema`, or
-    /// `--output-schema=*`.
+    /// Returns [`ExtraCliArgsError`] if `args.len() > MAX_EXTRA_CLI_ARGS` or if any entry
+    /// is an option that Symbiote passes, is on the list of [`ExtraCliArgs`], or is a word
+    /// that can only be a prompt.
     pub fn try_new(args: Vec<CliArg>) -> Result<Self, ExtraCliArgsError> {
         let items = ValidExtraCliArgs::try_new(args)
             .map_err(|err| ExtraCliArgsError(err.to_string()))?
             .into_inner();
-        for arg in &items {
-            if is_reserved_schema_flag(arg.as_str()) {
+        let mut open_option = None;
+        for (index, arg) in items.iter().enumerate() {
+            if let Some(reserved) = ReservedFor::classify(open_option, arg.as_str()) {
+                // The argument may hold a secret, so the error only counts to it.
                 return Err(ExtraCliArgsError(format!(
-                    "extra CLI argument `{}` is reserved for Symbiote schema enforcement",
-                    arg.as_str()
+                    "extra CLI argument {} is reserved: {}",
+                    index + 1,
+                    reserved.advice()
                 )));
             }
+            open_option = option_left_open(open_option, arg.as_str());
         }
         Ok(Self { items })
     }
@@ -217,7 +392,7 @@ pub struct CliProviderConfig {
     pub program: ProgramName,
     /// Sandbox execution mode (`read-only` by default; `workspace-write` opt-in).
     pub execution_mode: CliExecutionMode,
-    /// Bounded provider-specific CLI arguments appended before instruction delivery.
+    /// Bounded provider-specific CLI arguments, passed after the argument that gives the prompt.
     pub extra_args: ExtraCliArgs,
     /// Optional validated model identifier passed via `--model`.
     pub model: Option<ModelName>,
@@ -446,6 +621,9 @@ impl core::error::Error for CliGatewayError {}
 ///   [`CliExecutionMode::ReadOnly`] or `--sandbox workspace-write` under
 ///   [`CliExecutionMode::WorkspaceWrite`] with `-` so instructions stream via
 ///   `stdin` without shell or `ARG_MAX` limits.
+///
+/// [`CliProviderConfig::extra_args`] come last, so an extra option that takes a value can't take
+/// one of Symbiote's own arguments.
 #[must_use]
 pub fn build_command_spec(config: &CliProviderConfig, prompt: &PromptText) -> CommandSpec {
     build_command_spec_with_output_schema(config, prompt, None)
@@ -473,11 +651,17 @@ pub fn build_command_spec_with_output_schema(
             };
             (
                 CommandArgs::from_provider_parts(
-                    ["--sandbox", "--output-format", "json", "--mode", mode_arg],
-                    Some(("--json-schema", provider_response_json_schema().to_string())),
+                    [
+                        BuiltInOption::Sandbox.as_str(),
+                        BuiltInOption::OutputFormat.as_str(),
+                        "json",
+                        BuiltInOption::Mode.as_str(),
+                        mode_arg,
+                    ],
+                    Some((BuiltInOption::JsonSchema, provider_response_json_schema().to_string())),
                     config.model.as_ref(),
+                    format!("{}={}", BuiltInOption::Print.as_str(), prompt.as_str()),
                     &config.extra_args,
-                    format!("--print={}", prompt.as_str()),
                 ),
                 CommandStdin::empty(),
             )
@@ -487,15 +671,23 @@ pub fn build_command_spec_with_output_schema(
                 CliExecutionMode::ReadOnly => "read-only",
                 CliExecutionMode::WorkspaceWrite => "workspace-write",
             };
-            let schema_flag =
-                output_schema_path.map(|path| ("--output-schema", path.as_str().to_owned()));
+            let schema_flag = output_schema_path
+                .map(|path| (BuiltInOption::OutputSchema, path.as_str().to_owned()));
             (
                 CommandArgs::from_provider_parts(
-                    ["exec", "--json", "--ephemeral", "--sandbox", sandbox_arg, "--color", "never"],
+                    [
+                        "exec",
+                        BuiltInOption::Json.as_str(),
+                        BuiltInOption::Ephemeral.as_str(),
+                        BuiltInOption::Sandbox.as_str(),
+                        sandbox_arg,
+                        BuiltInOption::Color.as_str(),
+                        "never",
+                    ],
                     schema_flag,
                     config.model.as_ref(),
-                    &config.extra_args,
                     "-".to_owned(),
+                    &config.extra_args,
                 ),
                 CommandStdin::from(prompt),
             )

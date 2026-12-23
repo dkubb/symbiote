@@ -576,17 +576,20 @@ impl CommandArgs {
     }
 
     /// Construct [`CommandArgs`] from fixed provider prefix flags, an optional
-    /// schema flag pair, an optional validated model, bounded
-    /// [`crate::provider::ExtraCliArgs`], and one tail argument.
+    /// schema flag pair, an optional validated model, the argument that gives the prompt, and
+    /// bounded [`crate::provider::ExtraCliArgs`].
+    ///
+    /// The extra arguments come last. An option among them that takes a value can then take
+    /// nothing that Symbiote passes.
     ///
     /// The maximum argument count is verified at compile time against [`MAX_COMMAND_ARGS`].
     #[must_use]
     pub(crate) fn from_provider_parts<const PREFIX: usize>(
         prefix: [&'static str; PREFIX],
-        schema_flag: Option<(&'static str, String)>,
+        schema_flag: Option<(crate::provider::BuiltInOption, String)>,
         model: Option<&symbiote_provider_contract::ModelName>,
+        prompt: String,
         extra: &crate::provider::ExtraCliArgs,
-        tail: String,
     ) -> Self {
         const {
             assert!(
@@ -597,15 +600,15 @@ impl CommandArgs {
         let mut items = Vec::with_capacity(PREFIX + 4 + extra.len() + 1);
         items.extend(prefix.into_iter().map(str::to_owned));
         if let Some((flag, schema)) = schema_flag {
-            items.push(flag.to_owned());
+            items.push(flag.as_str().to_owned());
             items.push(schema);
         }
         if let Some(model_name) = model {
-            items.push("--model".to_owned());
+            items.push(crate::provider::BuiltInOption::Model.as_str().to_owned());
             items.push(model_name.as_str().to_owned());
         }
+        items.push(prompt);
         items.extend(extra.iter().map(|arg| arg.as_str().to_owned()));
-        items.push(tail);
         Self { items }
     }
 

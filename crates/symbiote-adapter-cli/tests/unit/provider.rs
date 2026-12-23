@@ -6,8 +6,8 @@ use symbiote_provider_contract::{
 use verin::ClosedSet;
 
 use super::{
-    CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
-    MAX_EXTRA_CLI_ARGS, build_command_spec, build_command_spec_with_output_schema,
+    BuiltInOption, CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind,
+    ExtraCliArgs, MAX_EXTRA_CLI_ARGS, build_command_spec, build_command_spec_with_output_schema,
     extract_cli_assistant_text,
 };
 use crate::env_policy::{
@@ -48,6 +48,244 @@ mod extra_cli_args {
 
     mod try_new {
         use super::*;
+
+        fn extra_args(args: &[&str]) -> Result<ExtraCliArgs, String> {
+            let args = args.iter().map(|arg| CliArg::from_str(arg).map_err(|e| e.to_string()));
+            ExtraCliArgs::try_new(args.collect::<Result<_, _>>()?).map_err(|e| e.to_string())
+        }
+
+        #[test]
+        fn refuses_every_argument_that_chooses_a_model() {
+            let refused: &[&[&str]] = &[
+                &["--model", "x"],
+                &["--model=x"],
+                &["-m", "x"],
+                &["-mx"],
+                &["-m=x"],
+                &["-model=x"],
+                &["--profile", "x"],
+                &["--profile=x"],
+                &["-p", "x"],
+                &["-px"],
+                &["--oss"],
+                &["--local-provider=ollama"],
+                &["--local-provider", "ollama"],
+                &["-c", "model=x"],
+                &["-cmodel=x"],
+                &["-c=model=x"],
+                &["--config", "model=x"],
+                &["--config=model=x"],
+                &["-c", " \"model\" = 'x'"],
+                &["-c", "model_provider=x"],
+                &["-c", "model_providers.x.base_url='u'"],
+                &["-c", "profile=x"],
+                &["-c", "profiles.x.model='y'"],
+                &["--verbose", "-c", "model=x"],
+            ];
+            let third = extra_args(&["--verbose", "-c", "model=x"]).expect_err("reserved");
+            assert!(third.starts_with("extra CLI argument 3 "), "{third}");
+            for args in refused {
+                let error = extra_args(args).err().unwrap_or_default();
+                assert!(error.contains("`CliProviderConfig.model`"), "{args:?}: {error}");
+                let wire = serde_json::json!({
+                    "provider": "codex", "program": "codex", "extra_args": args,
+                });
+                let decoded = serde_json::from_str::<CliProviderConfig>(&wire.to_string());
+                let error =
+                    decoded.map(drop).map_err(|err| err.to_string()).err().unwrap_or_default();
+                assert!(error.contains("`CliProviderConfig.model`"), "{args:?}: {error}");
+            }
+        }
+
+        #[test]
+        fn accepts_arguments_that_only_look_like_a_model_choice() {
+            let accepted: &[&[&str]] = &[
+                &["--print-timeout", "2m"],
+                &["--model-note"],
+                &["--profiler"],
+                &["-c", "model_reasoning_effort=high"],
+                &["--config=model_verbosity=low"],
+                &["-c"],
+                &["--note", "model=x"],
+            ];
+            for args in accepted {
+                let extra = extra_args(args).unwrap_or_default();
+                let kept: Vec<&str> = extra.iter().map(CliArg::as_str).collect();
+                assert_eq!(kept, *args);
+            }
+            let accepted_sequence = ["-c", "model_reasoning_effort=high", "--note", "model=x"];
+            assert!(extra_args(&accepted_sequence).is_ok());
+            for args in [
+                &["-c", "model_providers.x.key=secret"][..],
+                &["-msecret"],
+                &["-C/secret"],
+                &["--profile=secret"],
+                &["secret prompt"],
+            ] {
+                let error = extra_args(args).expect_err("reserved");
+                assert!(!error.contains("secret"), "{error}");
+            }
+        }
+
+        /// A new option of a built command that is not a `BuiltInOption` fails this test.
+        #[test]
+        fn every_option_of_a_built_command_is_refused_as_an_extra_argument() {
+            let prompt = PromptText::from_str("hi").expect("prompt");
+            let schema = CliArg::from_str("/tmp/schema.json").expect("path");
+            let advice = |name: &str| match name {
+                "--sandbox" | "--mode" => "`CliProviderConfig.execution_mode`",
+                "--model" => "`CliProviderConfig.model`",
+                "--print" => "sends and records the prompt",
+                _ => "sets the output and its schema",
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            for provider in CliProviderKind::members() {
+                for mode in CliExecutionMode::members() {
+                    for (model, schema) in [
+                        (None, None),
+                        (None, Some(&schema)),
+                        (Some("m"), None),
+                        (Some("m"), Some(&schema)),
+                    ] {
+                        let mut config =
+                            CliProviderConfig::new(*provider).with_execution_mode(*mode);
+                        config.model = model.and_then(|name| ModelName::from_str(name).ok());
+                        let spec = build_command_spec_with_output_schema(&config, &prompt, schema);
+                        let options = spec.args.iter().filter(|arg| arg.starts_with("--"));
+                        seen.extend(
+                            options.filter_map(|arg| arg.split('=').next().map(str::to_owned)),
+                        );
+                        let short = |arg: &String| arg.starts_with('-') && !arg.starts_with("--");
+                        assert!(spec.args.iter().all(|arg| !short(arg) || arg == "-"));
+                    }
+                }
+            }
+            for name in &seen {
+                let attached = format!("{name}=v");
+                for args in [
+                    &[name.as_str()][..],
+                    &[&name[1..]],
+                    &[name.as_str(), "v"],
+                    &[attached.as_str()],
+                    &[&name[1..], "v"],
+                    &[&attached[1..]],
+                    &["--verbose", name.as_str()],
+                ] {
+                    let error = extra_args(args).err().unwrap_or_default();
+                    assert!(error.contains(advice(name)), "{args:?}: {error}");
+                }
+            }
+            let members: std::collections::BTreeSet<String> =
+                BuiltInOption::members().iter().map(|option| option.as_str().to_owned()).collect();
+            assert_eq!(seen, members);
+        }
+
+        #[test]
+        fn built_in_options_round_trip_wire_and_closed_set_api() {
+            for (idx, &option) in BuiltInOption::members().iter().enumerate() {
+                assert_eq!(option.index(), idx);
+                assert_eq!(*option.refined_index().as_inner(), idx);
+                assert_eq!(BuiltInOption::verus_from_index(idx), Some(option));
+                assert_eq!(
+                    BuiltInOption::verus_parse_bytes(option.as_str().as_bytes()),
+                    Some(option)
+                );
+                assert_eq!(BuiltInOption::parse(option.as_str()), Ok(option));
+                assert_eq!(BuiltInOption::from_str(option.as_str()), Ok(option));
+                assert_eq!(option.to_string(), option.as_str());
+                let encoded = serde_json::to_string(&option).unwrap_or_default();
+                assert_eq!(encoded, format!("\"{}\"", option.as_str()));
+                assert_eq!(serde_json::from_str::<BuiltInOption>(&encoded).ok(), Some(option));
+            }
+            assert_eq!(BuiltInOption::verus_from_index(BuiltInOption::members().len()), None);
+            assert_eq!(BuiltInOption::verus_parse_bytes(b"--verbose"), None);
+            assert!(BuiltInOption::parse("--verbose").is_err());
+            assert!(BuiltInOption::from_str("--verbose").is_err());
+            assert!(schemars::schema_for!(BuiltInOption).as_object().is_some());
+            for other in ["\"--verbose\"", "\"sandbox\"", "123"] {
+                assert!(serde_json::from_str::<BuiltInOption>(other).is_err(), "{other}");
+            }
+        }
+
+        #[test]
+        fn refuses_other_ways_to_set_what_symbiote_sets() {
+            let mode = "`CliProviderConfig.execution_mode`";
+            let directory = "`CliProviderConfig.working_dir`";
+            let prompt = "sends and records the prompt";
+            let output = "sets the output and its schema";
+            let refused: &[(&[&str], &str)] = &[
+                (&["-s", "danger-full-access"], mode),
+                (&["-sdanger-full-access"], mode),
+                (&["-a", "never"], mode),
+                (&["--ask-for-approval=never"], mode),
+                (&["--approval-mode", "yolo"], mode),
+                (&["--permission-mode", "x"], mode),
+                (&["--full-auto"], mode),
+                (&["--approve-for-me"], mode),
+                (&["--yolo"], mode),
+                (&["--dangerously-bypass-approvals-and-sandbox"], mode),
+                (&["--dangerously-skip-permissions"], mode),
+                (&["-c", "sandbox_mode=\"danger-full-access\""], mode),
+                (&["--config=sandbox_workspace_write.network_access=true"], mode),
+                (&["-capproval_policy=never"], mode),
+                (&["-c", "x.instructions=y"], "instructions"),
+                (&["-config", "sandbox_mode=x"], mode),
+                (&["-config=sandbox_mode=x"], mode),
+                (&["--config", "default_permissions=x"], mode),
+                (&["-c", "permissions.x=1"], mode),
+                (&["-c", "projects.\"/x\".trust_level=\"trusted\""], mode),
+                (&["-C", "/elsewhere"], directory),
+                (&["-C/elsewhere"], directory),
+                (&["--cd", "/elsewhere"], directory),
+                (&["--cwd=/elsewhere"], directory),
+                (&["--working-dir", "/elsewhere"], directory),
+                (&["--add-dir", "/elsewhere"], directory),
+                (&["-c", "developer_instructions=x"], "instructions of the task route"),
+                (&["-c", "model_instructions_file=x"], "instructions of the task route"),
+                (&["--prompt", "x"], prompt),
+                (&["--prompt-interactive=x"], prompt),
+                (&["--input-format=stream-json"], prompt),
+                (&["--settings", "{}"], "fields of `CliProviderConfig`"),
+                (&["-o", "result.txt"], output),
+                (&["-oresult.txt"], output),
+                (&["--output-last-message=result.txt"], output),
+                (&["--output-last-message", "result.txt"], output),
+                (&["--experimental-json"], output),
+                (&["--ignore-rules"], mode),
+                (&["--trust"], mode),
+                (&["--bypass-hook-trust"], mode),
+                (&["--worktree"], directory),
+                (&["-"], prompt),
+                (&["--verbose", "--", "x"], prompt),
+                (&["other prompt"], prompt),
+                (&["-c", "model_reasoning_effort=high", "other prompt"], prompt),
+                (&["--color-scheme=x", "other prompt"], prompt),
+            ];
+            for (args, setting) in refused {
+                let error = extra_args(args).err().unwrap_or_default();
+                assert!(error.contains(setting), "{args:?}: {error}");
+            }
+        }
+
+        #[test]
+        fn refuses_a_word_after_an_option_that_takes_no_value() {
+            for switch in ["--skip-git-repo-check", "--ignore-user-config", "--strict-config"] {
+                assert!(extra_args(&[switch]).is_ok());
+                let error = extra_args(&[switch, "other instructions", "-x"]).expect_err("prompt");
+                assert!(error.starts_with("extra CLI argument 2 "), "{error}");
+                assert!(error.contains("sends and records the prompt"), "{error}");
+            }
+        }
+
+        /// A word after an unknown option without `=` may be its value, so it isn't refused.
+        #[test]
+        fn accepts_a_word_that_may_be_the_value_of_an_option() {
+            for args in [&["--note", "other prompt"][..], &["--image", "a.png", "b.png"]] {
+                let extra = extra_args(args).unwrap_or_default();
+                let kept: Vec<&str> = extra.iter().map(CliArg::as_str).collect();
+                assert_eq!(kept, *args);
+            }
+        }
 
         #[test]
         fn rejects_reserved_schema_flags_in_constructor_and_serde() {
@@ -544,9 +782,9 @@ mod build_command_spec {
                         expected_schema.as_str(),
                         "--model",
                         "gemini-3.1-pro",
+                        "--print=--leading-dash prompt",
                         "--print-timeout",
                         "2m",
-                        "--print=--leading-dash prompt",
                     ]
                 );
                 assert_eq!(agy_spec.stdin.as_str(), "");
@@ -573,8 +811,8 @@ mod build_command_spec {
                         "never",
                         "--model",
                         "gpt-5.4",
-                        "--skip-git-repo-check",
                         "-",
+                        "--skip-git-repo-check",
                     ]
                 );
                 assert_eq!(codex_spec.stdin.as_str(), "structured prompt");
@@ -638,6 +876,28 @@ mod build_command_spec {
             assert_eq!(codex_write_spec.stdin.as_str(), "hi");
         });
         assert_eq!(checked, Some(()));
+    }
+
+    /// Nothing of Symbiote's own comes after an extra option that might take it as a value.
+    #[test]
+    fn extra_arguments_follow_the_whole_command_without_them() {
+        let prompt = PromptText::from_str("hi").expect("prompt");
+        let extra = ["--note", "-x"].map(|arg| CliArg::from_str(arg).expect("argument"));
+        for (provider, prompt_argument, stdin) in
+            [(CliProviderKind::Agy, "--print=hi", ""), (CliProviderKind::Codex, "-", "hi")]
+        {
+            let mut config = CliProviderConfig::new(provider);
+            let plain = build_command_spec(&config, &prompt);
+            config.extra_args = ExtraCliArgs::try_new(extra.to_vec()).expect("extra arguments");
+
+            let spec = build_command_spec(&config, &prompt);
+
+            let (own, last) = spec.args.split_at(plain.args.len());
+            assert_eq!(own, plain.args.as_slice());
+            assert_eq!(own.last().map(String::as_str), Some(prompt_argument));
+            assert_eq!(last, ["--note", "-x"]);
+            assert_eq!(spec.stdin.as_str(), stdin);
+        }
     }
 
     #[test]

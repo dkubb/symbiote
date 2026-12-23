@@ -3884,3 +3884,32 @@ fn acli_24_liveness_timeout_and_shared_build_cache() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-06`).
+#[test]
+fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
+    use symbiote_adapter_cli::{CliArg, ExtraCliArgs, build_command_spec};
+
+    let prompt: symbiote_provider_contract::PromptText = "hi".parse().expect("prompt");
+    let mut passed_on: Vec<Vec<String>> = Vec::new();
+    for (mut config, extra) in [
+        (CliProviderConfig::codex(), vec!["--model", "other-model"]),
+        (CliProviderConfig::codex(), vec!["--sandbox", "danger-full-access"]),
+        (CliProviderConfig::codex(), vec!["-s", "workspace-write"]),
+        (CliProviderConfig::codex(), vec!["-c", "sandbox_mode=\"danger-full-access\""]),
+        (CliProviderConfig::codex(), vec!["--dangerously-bypass-approvals-and-sandbox"]),
+        (CliProviderConfig::codex(), vec!["--cd", "/elsewhere"]),
+        (CliProviderConfig::agy(), vec!["--mode", "auto"]),
+        (CliProviderConfig::agy(), vec!["--sandbox=false"]),
+        (CliProviderConfig::agy(), vec!["--output-format", "text"]),
+        (CliProviderConfig::agy(), vec!["--print=other prompt"]),
+    ] {
+        let args = extra.iter().map(|arg| arg.parse::<CliArg>().expect("arg")).collect();
+        if let Ok(list) = ExtraCliArgs::try_new(args) {
+            config.extra_args = list;
+            let spec = build_command_spec(&config, &prompt);
+            passed_on.push(spec.args.iter().filter(|arg| !arg.starts_with('{')).cloned().collect());
+        }
+    }
+    assert_eq!(passed_on, Vec::<Vec<String>>::new(), "passed on");
+}
