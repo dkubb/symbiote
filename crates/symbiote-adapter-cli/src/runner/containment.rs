@@ -770,6 +770,9 @@ pub enum ProcessError {
         /// Diagnostic failure detail.
         detail: String,
     },
+    /// Nothing was started, because too many earlier runs can't be confirmed as stopped. It can be
+    /// tried again when some of them have ended.
+    TooManyOrphans,
     /// Writing to standard input or waiting for output failed.
     IoFailed(String),
     /// Child process exceeded its bounded wall-clock timeout and was terminated.
@@ -802,6 +805,10 @@ impl fmt::Display for ProcessError {
             Self::UnconfirmedTermination(detail) => {
                 write!(f, "unconfirmed process termination: {detail}")
             }
+            Self::TooManyOrphans => write!(
+                f,
+                "no process was started: too many earlier ones can't be confirmed as stopped"
+            ),
             Self::IncompleteOutput(detail) => write!(f, "process output is incomplete: {detail}"),
             Self::NoScriptedResponse => write!(f, "no scripted process response remaining"),
             Self::RunnerPanicked => {

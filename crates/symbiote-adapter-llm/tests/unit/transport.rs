@@ -354,6 +354,13 @@ mod transport_error {
             TransportError::IoFailed("curl process output is incomplete".to_owned())
         );
         assert_eq!(
+            map_process_error(&ProcessError::TooManyOrphans),
+            TransportError::IoFailed(
+                "no process was started: too many earlier ones can't be confirmed as stopped"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
             map_process_error(&ProcessError::NoScriptedResponse),
             TransportError::IoFailed("curl runner had no scripted response".to_owned())
         );

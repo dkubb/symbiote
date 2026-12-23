@@ -965,6 +965,7 @@ pub(crate) fn log_execution_soft_limits(
         contexts.len(),
         contexts.max_payload_bytes(),
     );
+    symbiote_adapter_cli::observe_orphans(&mut observer);
     write_soft_limit_warnings(&observer.crossings(), sink);
 }
 

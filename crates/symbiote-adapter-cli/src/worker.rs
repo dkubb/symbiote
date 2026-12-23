@@ -536,6 +536,9 @@ fn make_summary_detail(raw: &str) -> Option<CliFailureSummary> {
 fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
     let (kind, detail) = match err {
         ProcessError::SpawnFailed { .. } => (CliFailureKind::SpawnFailed, None),
+        ProcessError::TooManyOrphans => {
+            (CliFailureKind::SpawnFailed, make_summary_detail(&err.to_string()))
+        }
         ProcessError::TimedOut { .. } => (CliFailureKind::TimedOut, None),
         ProcessError::RunnerPanicked => {
             (CliFailureKind::PollFailed, make_summary_detail("process runner panicked"))

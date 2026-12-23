@@ -64,6 +64,10 @@ name = "whole_output"
 path = "tests/integration/whole_output.rs"
 
 [[test]]
+name = "orphan_limit"
+path = "tests/integration/orphan_limit.rs"
+
+[[test]]
 name = "late_cancel"
 path = "tests/integration/late_cancel.rs"
 

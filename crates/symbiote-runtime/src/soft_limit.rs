@@ -37,6 +37,11 @@ pub enum BoundedResourceKind {
     /// Output `PlaceId`s declared on a single `Transition` (`1x = 32`, `2x = 64`).
     #[verin(wire = "transition_outputs")]
     TransitionOutputs,
+    /// Runs of a worker that nobody holds any more and whose stop is not confirmed
+    /// (`1x = 1_024`, `2x = 2_048`). One session runs at most 1024 jobs at a time, and each can
+    /// leave one such run.
+    #[verin(wire = "unconfirmed_runs")]
+    UnconfirmedRuns,
 }
 
 verin::verus! {
@@ -48,6 +53,7 @@ verin::verus! {
                 Self::ContextTotalBytes => 1_048_576,
                 Self::ContextStoreEntries => 32_769,
                 Self::TransitionOutputs => 32,
+                Self::UnconfirmedRuns => 1_024,
             }
         }
 
@@ -58,6 +64,7 @@ verin::verus! {
                 Self::ContextTotalBytes => 2_097_152,
                 Self::ContextStoreEntries => 65_537,
                 Self::TransitionOutputs => 64,
+                Self::UnconfirmedRuns => 2_048,
             }
         }
 
@@ -75,6 +82,7 @@ verin::verus! {
                 Self::ContextTotalBytes => 1_048_576,
                 Self::ContextStoreEntries => 32_769,
                 Self::TransitionOutputs => 32,
+                Self::UnconfirmedRuns => 1_024,
             }
         }
 
@@ -91,6 +99,7 @@ verin::verus! {
                 Self::ContextTotalBytes => 2_097_152,
                 Self::ContextStoreEntries => 65_537,
                 Self::TransitionOutputs => 64,
+                Self::UnconfirmedRuns => 2_048,
             }
         }
     }
@@ -296,7 +305,7 @@ impl SoftLimitObserver for NoopSoftLimitObserver {
 }
 
 /// Bounded in-memory [`SoftLimitObserver`] retaining the highest observed
-/// [`SoftLimitCrossing`] for each [`BoundedResourceKind`] (at most 5 entries).
+/// [`SoftLimitCrossing`] for each [`BoundedResourceKind`] (at most 6 entries).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RecordingSoftLimitObserver {
     crossings: BTreeMap<BoundedResourceKind, SoftLimitCrossing>,
@@ -318,7 +327,7 @@ impl RecordingSoftLimitObserver {
     }
 
     /// Return the number of distinct [`BoundedResourceKind`]s that crossed
-    /// their soft limit (`0..=5`).
+    /// their soft limit (`0..=6`).
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {

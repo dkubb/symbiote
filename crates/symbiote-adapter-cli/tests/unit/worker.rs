@@ -2572,6 +2572,7 @@ mod concurrent_cli_worker_port {
                 ProcessError::NoScriptedResponse,
                 CliFailureClass::PollFailed,
             ),
+            (JobId::const_new::<5>(), ProcessError::TooManyOrphans, CliFailureClass::SpawnFailed),
             (
                 JobId::const_new::<4>(),
                 ProcessError::IncompleteOutput("stdout".to_owned()),
@@ -2628,6 +2629,9 @@ mod concurrent_cli_worker_port {
             assert_eq!(sync_diag.map(CliFailureDiagnostic::class), Some(*expected_class));
             let detail = match err {
                 ProcessError::IncompleteOutput(_) => Some("process output is incomplete"),
+                ProcessError::TooManyOrphans => Some(
+                    "no process was started: too many earlier ones can't be confirmed as stopped",
+                ),
                 _ => None,
             };
             let shown = sync_diag.and_then(CliFailureDiagnostic::detail);

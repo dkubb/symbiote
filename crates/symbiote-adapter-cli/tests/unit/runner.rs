@@ -1053,6 +1053,7 @@ mod process_error {
             ProcessError::TimedOut { timeout: CliTimeoutSecs::DEFAULT },
             ProcessError::UnconfirmedTermination("EPERM".to_owned()),
             ProcessError::IncompleteOutput("stdout".to_owned()),
+            ProcessError::TooManyOrphans,
             ProcessError::NoScriptedResponse,
             ProcessError::RunnerPanicked,
         ];

@@ -1,22 +1,34 @@
+use core::num::NonZeroU16;
 use std::io;
 use std::panic::resume_unwind;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use symbiote_runtime::ManualClock;
+use symbiote_runtime::{
+    BoundedResourceKind, ClockPort as _, ManualClock, RecordingSoftLimitObserver, SoftLimitCrossing,
+};
 
-use super::{Orphan, OrphanPool, adopt_with_spawner};
+use super::{Next, Orphan, OrphanPool, Task};
+
+type Pool = Arc<OrphanPool<Arc<ManualClock>>>;
+
+const SOFT: usize = 1_024;
+const HARD: usize = 2_048;
 
 /// What a test sees of an orphan.
 #[derive(Debug, Default)]
 struct Seen {
-    tries: AtomicUsize,
+    tries_at: Mutex<Vec<u64>>,
     drops: AtomicUsize,
 }
 
 impl Seen {
+    fn tries_at(&self) -> Vec<u64> {
+        self.tries_at.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     fn tries(&self) -> usize {
-        self.tries.load(Ordering::Acquire)
+        self.tries_at().len()
     }
 
     fn drops(&self) -> usize {
@@ -33,6 +45,7 @@ enum Panics {
 
 /// An orphan whose stop is confirmed at the nth try.
 struct Scripted {
+    clock: Arc<ManualClock>,
     seen: Arc<Seen>,
     stops_at: usize,
     panics: Panics,
@@ -40,11 +53,13 @@ struct Scripted {
 
 impl Orphan for Scripted {
     fn try_confirm_stopped(&mut self) -> bool {
-        let tries = self.seen.tries.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut tries) = self.seen.tries_at.lock() {
+            tries.push(self.clock.now().as_millis());
+        }
         if self.panics == Panics::WhenTried {
             resume_unwind(Box::new("planted panic of an orphan"));
         }
-        tries >= self.stops_at
+        self.seen.tries() >= self.stops_at
     }
 }
 
@@ -57,89 +72,228 @@ impl Drop for Scripted {
     }
 }
 
-fn scripted(stops_at: usize, panics: Panics) -> (Box<dyn Orphan>, Arc<Seen>) {
+fn pool() -> Pool {
+    OrphanPool::new(Arc::new(ManualClock::new()))
+}
+
+fn scripted(pool: &Pool, stops_at: usize, panics: Panics) -> (Box<dyn Orphan>, Arc<Seen>) {
     let seen = Arc::new(Seen::default());
-    (Box::new(Scripted { seen: Arc::clone(&seen), stops_at, panics }), seen)
+    let clock = Arc::clone(&pool.clock);
+    (Box::new(Scripted { clock, seen: Arc::clone(&seen), stops_at, panics }), seen)
 }
 
-fn pending(pool: &OrphanPool) -> usize {
-    pool.lock_queue().pending.len()
-}
-
-type Task = Box<dyn FnOnce() + Send + 'static>;
-
-#[test]
-fn orphan_stays_when_no_thread_can_start_and_the_next_adoption_ends_both() {
-    let pool = Arc::new(OrphanPool::new());
-    let clock = Arc::new(ManualClock::new());
-    let (first, first_seen) = scripted(3, Panics::Never);
-    adopt_with_spawner(&pool, first, Arc::clone(&clock), &mut |_| {
-        Err(io::ErrorKind::WouldBlock.into())
-    });
-    assert_eq!((pending(&pool), first_seen.tries(), first_seen.drops()), (1, 1, 0));
-
-    let (second, second_seen) = scripted(2, Panics::Never);
-    adopt_with_spawner(&pool, second, Arc::clone(&clock), &mut |task| {
-        task();
+/// Keep the worker in `tasks`, so that the test decides when it runs.
+fn adopt(pool: &Pool, stops_at: usize, panics: Panics, tasks: &mut Vec<Task>) -> Arc<Seen> {
+    let (orphan, seen) = scripted(pool, stops_at, panics);
+    pool.adopt(orphan, &mut |task| {
+        tasks.push(task);
         Ok(())
     });
-    assert_eq!((first_seen.tries(), first_seen.drops()), (3, 1));
-    assert_eq!((second_seen.tries(), second_seen.drops()), (2, 1));
-    assert_eq!(pending(&pool), 0);
-    assert_eq!(clock.sleep_count(), 1);
+    seen
+}
+
+fn orphans(pool: &Pool) -> usize {
+    pool.lock_queue().orphans()
+}
+
+/// Do what the worker does, for as long as the clock stands still.
+fn try_all_that_are_due(pool: &Pool) {
+    for _ in 0..=orphans(pool) {
+        let Next::Try(kept) = pool.next() else {
+            return;
+        };
+        pool.try_to_end(kept);
+    }
+    let more = matches!(pool.next(), Next::Try(_));
+    assert!(!more, "an orphan is tried again without a pause");
+}
+
+fn no_thread(_: Task) -> io::Result<()> {
+    Err(io::ErrorKind::WouldBlock.into())
+}
+
+#[test]
+fn pause_doubles_after_each_try_up_to_ten_seconds() {
+    let pool = pool();
+    let mut tasks = Vec::new();
+    let seen = adopt(&pool, 14, Panics::Never, &mut tasks);
+    tasks.drain(..).for_each(|task| task());
+    let tries = seen.tries_at();
+    let pauses: Vec<u64> = tries.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(
+        pauses,
+        [10, 20, 40, 80, 160, 320, 640, 1_280, 2_560, 5_120, 10_000, 10_000, 10_000]
+    );
+    assert_eq!((tries.first(), seen.drops(), orphans(&pool)), (Some(&0), 1, 0));
+}
+
+#[test]
+fn new_orphan_is_tried_soon_though_an_old_one_has_a_long_pause() {
+    let pool = pool();
+    let mut tasks = Vec::new();
+    let old = adopt(&pool, usize::MAX, Panics::Never, &mut tasks);
+    // Enough steps for 12 tries with their pauses, of at most 100 ms each.
+    for _ in 0..1_000 {
+        if old.tries() == 12 {
+            break;
+        }
+        match pool.next() {
+            Next::Try(kept) => pool.try_to_end(kept),
+            Next::Wait(pause) => pool.clock.sleep(pause),
+            Next::Nothing => break,
+        }
+    }
+    assert_eq!(old.tries(), 12);
+    let Next::Wait(pause) = pool.next() else {
+        return assert_eq!(orphans(&pool), 0, "the old one has a pause");
+    };
+    assert_eq!(pause.as_millis(), 100);
+    let new = adopt(&pool, 1, Panics::Never, &mut tasks);
+    try_all_that_are_due(&pool);
+    assert_eq!((old.tries(), new.tries(), new.drops()), (12, 1, 1));
+}
+
+#[test]
+fn orphan_that_has_been_due_the_longest_is_tried_first() {
+    let pool = pool();
+    let mut tasks = Vec::new();
+    let waits = adopt(&pool, 2, Panics::Never, &mut tasks);
+    try_all_that_are_due(&pool);
+    // It is due again at 10 ms. The other one is adopted later and is due at once.
+    let _ = pool.clock.advance_millis(1);
+    let new = adopt(&pool, 1, Panics::Never, &mut tasks);
+    let _ = pool.clock.advance_millis(10);
+    if let Next::Try(kept) = pool.next() {
+        assert_eq!(orphans(&pool), 2, "the one that is tried counts");
+        pool.try_to_end(kept);
+    }
+    assert_eq!((waits.tries(), new.tries(), orphans(&pool)), (1, 1, 1));
+}
+
+#[test]
+fn orphans_stay_without_a_thread_and_the_next_adoption_or_run_starts_one() {
+    for by_a_run in [false, true] {
+        let pool = pool();
+        let (orphan, first) = scripted(&pool, 3, Panics::Never);
+        pool.adopt(orphan, &mut no_thread);
+        assert_eq!((orphans(&pool), first.drops()), (1, 0));
+        let mut tasks = Vec::new();
+        if by_a_run {
+            assert!(pool.admits_new_run(&mut |task| {
+                tasks.push(task);
+                Ok(())
+            }));
+        } else {
+            let _seen = adopt(&pool, 2, Panics::Never, &mut tasks);
+        }
+        assert_eq!(tasks.len(), 1);
+        tasks.drain(..).for_each(|task| task());
+        assert_eq!((first.drops(), orphans(&pool)), (1, 0));
+    }
 }
 
 #[test]
 fn second_orphan_starts_no_second_worker_and_a_later_one_starts_a_new_one() {
-    let pool = Arc::new(OrphanPool::new());
-    let clock = Arc::new(ManualClock::new());
-    let mut tasks: Vec<Task> = Vec::new();
+    let pool = pool();
+    let mut tasks = Vec::new();
     for _ in 0..2 {
-        let (orphan, _) = scripted(1, Panics::Never);
-        adopt_with_spawner(&pool, orphan, Arc::clone(&clock), &mut |task| {
-            tasks.push(task);
-            Ok(())
-        });
+        let _seen = adopt(&pool, 1, Panics::Never, &mut tasks);
     }
-    assert_eq!((tasks.len(), pending(&pool)), (1, 2));
+    assert_eq!((tasks.len(), orphans(&pool)), (1, 2));
     tasks.drain(..).for_each(|task| task());
-    assert_eq!(pending(&pool), 0);
-
-    let (orphan, _) = scripted(1, Panics::Never);
-    adopt_with_spawner(&pool, orphan, clock, &mut |task| {
-        tasks.push(task);
-        Ok(())
-    });
+    assert_eq!(orphans(&pool), 0);
+    // Nobody needs a worker now, so a run starts none.
+    assert!(pool.admits_new_run(&mut no_thread));
+    assert!(!pool.lock_queue().worker_running);
+    let _seen = adopt(&pool, 1, Panics::Never, &mut tasks);
     assert_eq!(tasks.len(), 1);
 }
 
 #[test]
 fn panic_of_one_orphan_keeps_it_and_does_not_lose_the_others_of_the_round() {
-    let pool = OrphanPool::new();
-    let (panics, panics_seen) = scripted(1, Panics::WhenTried);
-    let (stops, stops_seen) = scripted(1, Panics::Never);
-    let (runs, runs_seen) = scripted(3, Panics::Never);
-    pool.lock_queue().pending.extend([panics, stops, runs]);
-    for _ in 0..2 {
-        assert!(pool.try_all(false));
-    }
-    assert_eq!((panics_seen.tries(), panics_seen.drops()), (2, 0));
-    assert_eq!((stops_seen.tries(), stops_seen.drops()), (1, 1));
-    assert_eq!((runs_seen.tries(), runs_seen.drops()), (2, 0));
-    assert_eq!(pending(&pool), 2);
+    let pool = pool();
+    let mut tasks = Vec::new();
+    let panics = adopt(&pool, 1, Panics::WhenTried, &mut tasks);
+    let stops = adopt(&pool, 1, Panics::Never, &mut tasks);
+    let runs = adopt(&pool, 3, Panics::Never, &mut tasks);
+    try_all_that_are_due(&pool);
+    let _ = pool.clock.advance_millis(10);
+    try_all_that_are_due(&pool);
+    assert_eq!((panics.tries(), panics.drops()), (2, 0));
+    assert_eq!((stops.tries(), stops.drops()), (1, 1));
+    assert_eq!((runs.tries(), runs.drops()), (2, 0));
+    assert_eq!(orphans(&pool), 2);
 }
 
 #[test]
 fn panic_in_the_destructor_of_a_stopped_orphan_does_not_stop_the_worker() {
-    let pool = OrphanPool::new();
-    let (panics, panics_seen) = scripted(1, Panics::WhenDropped);
-    let (stops, stops_seen) = scripted(1, Panics::Never);
-    {
-        let mut queue = pool.lock_queue();
-        queue.pending.extend([panics, stops]);
-        queue.worker_running = true;
-    }
-    assert!(!pool.try_all(false));
-    assert_eq!((panics_seen.drops(), stops_seen.tries(), stops_seen.drops()), (1, 1, 1));
+    let pool = pool();
+    let mut tasks = Vec::new();
+    let panics = adopt(&pool, 1, Panics::WhenDropped, &mut tasks);
+    let stops = adopt(&pool, 1, Panics::Never, &mut tasks);
+    tasks.drain(..).for_each(|task| task());
+    assert_eq!((panics.drops(), stops.tries(), stops.drops()), (1, 1, 1));
+    assert_eq!(orphans(&pool), 0);
     assert!(!pool.lock_queue().worker_running);
+}
+
+#[test]
+fn new_runs_are_refused_at_the_hard_limit_until_one_orphan_has_ended() {
+    let pool = pool();
+    let mut tasks = Vec::new();
+    for _ in 1..HARD {
+        let _seen = adopt(&pool, 2, Panics::Never, &mut tasks);
+    }
+    assert!(pool.admits_new_run(&mut no_thread));
+    let last = adopt(&pool, 2, Panics::Never, &mut tasks);
+    assert!(!pool.admits_new_run(&mut no_thread));
+    // All of them still run, and none is given up.
+    try_all_that_are_due(&pool);
+    assert_eq!((orphans(&pool), last.drops()), (HARD, 0));
+    assert!(!pool.admits_new_run(&mut no_thread));
+
+    let _ = pool.clock.advance_millis(10);
+    if let Next::Try(kept) = pool.next() {
+        assert!(!pool.admits_new_run(&mut no_thread), "its end isn't confirmed yet");
+        pool.try_to_end(kept);
+    }
+    assert_eq!(orphans(&pool), HARD - 1);
+    assert!(pool.admits_new_run(&mut no_thread));
+}
+
+#[test]
+fn most_orphans_are_reported_above_the_soft_limit_also_when_they_have_ended() {
+    let pool = pool();
+    let reported = || {
+        let mut observer = RecordingSoftLimitObserver::new();
+        pool.observe(&mut observer);
+        observer.get(BoundedResourceKind::UnconfirmedRuns).map(SoftLimitCrossing::observed)
+    };
+    let mut tasks = Vec::new();
+    for _ in 0..SOFT {
+        let _seen = adopt(&pool, 1, Panics::Never, &mut tasks);
+    }
+    assert_eq!(reported(), None);
+    let _seen = adopt(&pool, 1, Panics::Never, &mut tasks);
+    assert_eq!(reported(), Some(1_025));
+    tasks.drain(..).for_each(|task| task());
+    assert_eq!((orphans(&pool), reported()), (0, Some(1_025)));
+    let _later = adopt(&pool, 1, Panics::Never, &mut tasks);
+    assert_eq!((orphans(&pool), reported()), (1, Some(1_025)));
+    // Runs that had started before can leave more than the hard limit.
+    for _ in 0..HARD {
+        let _seen = adopt(&pool, 1, Panics::Never, &mut tasks);
+    }
+    assert_eq!((orphans(&pool), reported()), (HARD + 1, Some(2_048)));
+}
+
+/// The soft limit is what all jobs of one session can leave.
+#[test]
+fn limits_follow_from_the_most_jobs_of_one_session() {
+    let jobs = |most: u16| {
+        NonZeroU16::new(most).map(|most| symbiote_scheduler::Capacity::try_new(most).is_ok())
+    };
+    assert_eq!((jobs(1_024), jobs(1_025)), (Some(true), Some(false)));
+    let kind = BoundedResourceKind::UnconfirmedRuns;
+    assert_eq!((kind.expected_worst_case(), kind.hard_ceiling()), (1_024, 2 * 1_024));
 }

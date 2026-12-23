@@ -32,7 +32,7 @@ use crate::cgroup::{
     prepare_os_cgroup_leaf,
 };
 use crate::env_policy::ChildEnvPolicy;
-use crate::orphans::{Orphan, adopt_orphan};
+use crate::orphans::{Orphan, admits_new_run, adopt_orphan};
 use crate::unwinding::without_unwinding;
 
 pub use self::containment::{
@@ -262,6 +262,14 @@ impl ManagedChildPort for OsManagedChild {
             return leaf.cleanup_leaf().map_err(crate::cgroup::CgroupV2Error::into_io_error);
         }
         Ok(())
+    }
+}
+
+fn admit_new_run() -> Result<(), ProcessFailure> {
+    if admits_new_run() {
+        Ok(())
+    } else {
+        Err(ProcessFailure::from_error(ProcessError::TooManyOrphans))
     }
 }
 
@@ -881,10 +889,12 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> StdProcessRun
     ) -> Result<StdSpawnedProcess<C, P::Child>, ProcessFailure> {
         let deadline = self.clock.now().saturating_add_millis(budget_ms);
         let clock = self.clock.clone();
-        let child = self.control.spawn_child(spec, env_policy).map_err(|err| {
-            ProcessFailure::from_error(ProcessError::SpawnFailed {
-                program: spec.program.as_str().to_owned(),
-                detail: err.to_string(),
+        let child = admit_new_run().and_then(|()| {
+            self.control.spawn_child(spec, env_policy).map_err(|err| {
+                ProcessFailure::from_error(ProcessError::SpawnFailed {
+                    program: spec.program.as_str().to_owned(),
+                    detail: err.to_string(),
+                })
             })
         })?;
         // From here on the handle owns the child, so that a panic can't lose it.

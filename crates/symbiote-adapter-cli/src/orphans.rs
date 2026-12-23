@@ -1,20 +1,89 @@
 //! Runs that nobody holds any more, but whose stop is not confirmed.
 //!
 //! The adapters for CLI tools and for HTTP give them to one pool. A thread there tries again to
-//! end them, and drops one only when its stop is confirmed.
+//! end them, and drops one only when its stop is confirmed. The pause between two tries of an
+//! orphan grows up to a limit. No orphan is ever given up. Instead, no new run is started while
+//! there are too many of them.
 
 use core::time::Duration;
-use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use symbiote_runtime::ClockPort;
+use symbiote_runtime::{
+    BoundedResourceKind, ClockPort, MonotonicInstant, SoftLimitObserver, SystemClock,
+    observe_resource_soft_limit,
+};
 
 use crate::runner::system_clock;
 use crate::unwinding::without_unwinding;
 
-const TRY_AGAIN_AFTER_MS: u64 = 10;
+/// The longest sleep of the worker, because a new orphan is due at once.
+const LOOK_EVERY_MS: u64 = 100;
+
+verin::verus! {
+    /// The pause after the first try that failed.
+    const FIRST_PAUSE_MS: u64 = 10;
+
+    /// The longest pause between two tries.
+    const LONGEST_PAUSE_MS: u64 = 10_000;
+
+    /// The pause after the next try of an orphan that fails.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct RetryPause(u64);
+
+    impl RetryPause {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            FIRST_PAUSE_MS <= self.0 <= LONGEST_PAUSE_MS
+        }
+
+        closed spec fn spec_millis(self) -> u64 {
+            self.0
+        }
+
+        const fn first() -> (out: Self)
+            ensures
+                out.spec_millis() == FIRST_PAUSE_MS,
+        {
+            Self(FIRST_PAUSE_MS)
+        }
+
+        /// Twice as long, up to the longest pause.
+        const fn next(self) -> (out: Self)
+            ensures
+                self.spec_millis() * 2 <= LONGEST_PAUSE_MS ==> out.spec_millis()
+                    == self.spec_millis() * 2,
+                self.spec_millis() * 2 > LONGEST_PAUSE_MS ==> out.spec_millis() == LONGEST_PAUSE_MS,
+                out.spec_millis() >= self.spec_millis(),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            let twice = self.0 * 2;
+            Self(if twice > LONGEST_PAUSE_MS { LONGEST_PAUSE_MS } else { twice })
+        }
+
+        const fn as_millis(self) -> (out: u64)
+            ensures
+                out == self.spec_millis(),
+                FIRST_PAUSE_MS <= out <= LONGEST_PAUSE_MS,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.0
+        }
+    }
+
+    /// Return `true` if no new run may start while there are so many orphans.
+    const fn are_too_many(orphans: usize) -> (out: bool)
+        ensures
+            out <==> orphans >= BoundedResourceKind::UnconfirmedRuns.spec_hard_ceiling(),
+    {
+        orphans >= BoundedResourceKind::UnconfirmedRuns.hard_ceiling() as usize
+    }
+}
 
 /// A run that nobody holds any more, but that may still go on.
 pub trait Orphan: Send {
@@ -22,80 +91,157 @@ pub trait Orphan: Send {
     fn try_confirm_stopped(&mut self) -> bool;
 }
 
+struct Kept {
+    orphan: Box<dyn Orphan>,
+    due: MonotonicInstant,
+    pause: RetryPause,
+}
+
+#[derive(Default)]
 struct Queue {
-    pending: VecDeque<Box<dyn Orphan>>,
+    waiting: Vec<Kept>,
+    /// The worker has one orphan in its hands, which is not in `waiting`.
+    one_is_tried: bool,
     worker_running: bool,
+    /// The most orphans that there were at any time.
+    peak: usize,
 }
 
-struct OrphanPool {
+impl Queue {
+    fn orphans(&self) -> usize {
+        self.waiting.len() + usize::from(self.one_is_tried)
+    }
+}
+
+/// What the worker does next.
+enum Next {
+    Try(Kept),
+    Wait(Duration),
+    Nothing,
+}
+
+type Task = Box<dyn FnOnce() + Send + 'static>;
+type StartWorker<'a> = &'a mut dyn FnMut(Task) -> io::Result<()>;
+
+struct OrphanPool<Clk> {
     queue: Mutex<Queue>,
+    clock: Clk,
 }
 
-impl OrphanPool {
-    const fn new() -> Self {
-        Self { queue: Mutex::new(Queue { pending: VecDeque::new(), worker_running: false }) }
+impl<Clk: ClockPort + 'static> OrphanPool<Clk> {
+    fn new(clock: Clk) -> Arc<Self> {
+        Arc::new(Self { queue: Mutex::default(), clock })
     }
 
     fn lock_queue(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Try each orphan once. Returns `true` if some are left.
-    fn try_all(&self, worker_ends: bool) -> bool {
-        let batch = core::mem::take(&mut self.lock_queue().pending);
-        let mut remaining = VecDeque::new();
-        for mut orphan in batch {
-            // The orphan is injected. If it panics, it is kept, and the others get their turn.
-            if without_unwinding(|| orphan.try_confirm_stopped()).unwrap_or(false) {
-                let _dropped = without_unwinding(move || drop(orphan));
-            } else {
-                remaining.push_back(orphan);
-            }
+    fn adopt(self: &Arc<Self>, orphan: Box<dyn Orphan>, start_worker: StartWorker<'_>) {
+        let due = self.clock.now();
+        {
+            let mut queue = self.lock_queue();
+            queue.waiting.push(Kept { orphan, due, pause: RetryPause::first() });
+            queue.peak = queue.peak.max(queue.orphans());
         }
-        let mut queue = self.lock_queue();
-        queue.pending.append(&mut remaining);
-        let some_left = !queue.pending.is_empty();
-        if worker_ends || !some_left {
-            queue.worker_running = false;
-        }
-        some_left
+        self.keep_worker(start_worker);
     }
 
-    fn run_worker(&self, clock: &impl ClockPort) {
-        while self.try_all(false) {
-            clock.sleep(Duration::from_millis(TRY_AGAIN_AFTER_MS));
+    /// Start a worker if there are orphans and no worker.
+    ///
+    /// If that fails, all orphans stay. The next adoption and the next run try it again.
+    fn keep_worker(self: &Arc<Self>, start_worker: StartWorker<'_>) {
+        {
+            let mut queue = self.lock_queue();
+            if queue.worker_running || queue.waiting.is_empty() {
+                return;
+            }
+            queue.worker_running = true;
         }
+        let pool = Arc::clone(self);
+        if start_worker(Box::new(move || pool.run_worker())).is_err() {
+            self.lock_queue().worker_running = false;
+        }
+    }
+
+    fn admits_new_run(self: &Arc<Self>, start_worker: StartWorker<'_>) -> bool {
+        // Without a worker the number of orphans would never go down again.
+        self.keep_worker(start_worker);
+        !are_too_many(self.lock_queue().orphans())
+    }
+
+    fn run_worker(&self) {
+        loop {
+            match self.next() {
+                Next::Try(kept) => self.try_to_end(kept),
+                Next::Wait(pause) => self.clock.sleep(pause),
+                Next::Nothing => return,
+            }
+        }
+    }
+
+    /// Take the orphan that has been due the longest.
+    fn next(&self) -> Next {
+        let now = self.clock.now();
+        let mut queue = self.lock_queue();
+        let first = queue.waiting.iter().enumerate().min_by_key(|(_, kept)| kept.due);
+        let Some((at, due)) = first.map(|(at, kept)| (at, kept.due)) else {
+            queue.worker_running = false;
+            return Next::Nothing;
+        };
+        if now.has_reached(due) {
+            queue.one_is_tried = true;
+            return Next::Try(queue.waiting.swap_remove(at));
+        }
+        let pause = due.saturating_duration_since(now).min(LOOK_EVERY_MS);
+        Next::Wait(Duration::from_millis(pause))
+    }
+
+    fn try_to_end(&self, mut kept: Kept) {
+        // The orphan is injected. If it panics, it is kept, and the others get their turn.
+        let ended = without_unwinding(|| kept.orphan.try_confirm_stopped()).unwrap_or(false);
+        if ended {
+            let _dropped = without_unwinding(move || drop(kept));
+            self.lock_queue().one_is_tried = false;
+            return;
+        }
+        kept.due = self.clock.now().saturating_add_millis(kept.pause.as_millis());
+        kept.pause = kept.pause.next();
+        let mut queue = self.lock_queue();
+        queue.waiting.push(kept);
+        queue.one_is_tried = false;
+    }
+
+    fn observe(&self, observer: &mut dyn SoftLimitObserver) {
+        let most = BoundedResourceKind::UnconfirmedRuns.hard_ceiling() as usize;
+        let peak = self.lock_queue().peak;
+        // Runs that had started before the limit was reached can still leave orphans.
+        observe_resource_soft_limit(observer, BoundedResourceKind::UnconfirmedRuns, peak.min(most));
     }
 }
 
-static ORPHANS: LazyLock<Arc<OrphanPool>> = LazyLock::new(|| Arc::new(OrphanPool::new()));
+static ORPHANS: LazyLock<Arc<OrphanPool<SystemClock>>> =
+    LazyLock::new(|| OrphanPool::new(system_clock()));
+
+fn start_worker(task: Task) -> io::Result<()> {
+    thread::Builder::new().name("symbiote-orphans".to_owned()).spawn(task).map(drop)
+}
 
 /// Give a run to the pool of this process, which tries to end it until that is confirmed.
 pub fn adopt_orphan(orphan: Box<dyn Orphan>) {
-    adopt_with_spawner(&ORPHANS, orphan, system_clock(), &mut |task| {
-        thread::Builder::new().name("symbiote-orphans".to_owned()).spawn(task).map(drop)
-    });
+    ORPHANS.adopt(orphan, &mut start_worker);
 }
 
-fn adopt_with_spawner<Clk: ClockPort + 'static>(
-    pool: &Arc<OrphanPool>,
-    orphan: Box<dyn Orphan>,
-    clock: Clk,
-    spawn_worker: &mut dyn FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
-) {
-    {
-        let mut queue = pool.lock_queue();
-        queue.pending.push_back(orphan);
-        if queue.worker_running {
-            return;
-        }
-        queue.worker_running = true;
-    }
-    let worker_pool = Arc::clone(pool);
-    if spawn_worker(Box::new(move || worker_pool.run_worker(&clock))).is_err() {
-        // All orphans stay in the pool, and the next adoption starts a worker.
-        let _ = pool.try_all(true);
-    }
+/// Return `false` while this process has too many orphans to start another run.
+pub(crate) fn admits_new_run() -> bool {
+    ORPHANS.admits_new_run(&mut start_worker)
+}
+
+/// Report to `observer` if this process ever had more orphans than one session can leave.
+///
+/// The number is the most that there were, and at most the hard limit.
+pub fn observe_orphans(observer: &mut dyn SoftLimitObserver) {
+    ORPHANS.observe(observer);
 }
 
 #[cfg(test)]

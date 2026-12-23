@@ -33,6 +33,7 @@ impl ProcessError {
     pub(super) const fn confirms_stop(&self) -> bool {
         match self {
             Self::SpawnFailed { .. }
+            | Self::TooManyOrphans
             | Self::IoFailed(_)
             | Self::TimedOut { .. }
             | Self::IncompleteOutput(_)

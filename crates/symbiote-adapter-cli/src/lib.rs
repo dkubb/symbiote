@@ -40,7 +40,7 @@ pub use crate::env_policy::{
     NETWORK_PROXY_ENV_VARS, OperationalEnvProfile, OperationalEnvVarName,
     OperationalEnvVarNameError, SecretEnvVarName, SharedBuildCacheMode, SharedBuildCacheModeError,
 };
-pub use crate::orphans::{Orphan, adopt_orphan};
+pub use crate::orphans::{Orphan, adopt_orphan, observe_orphans};
 pub use crate::provider::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
     ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, build_command_spec,

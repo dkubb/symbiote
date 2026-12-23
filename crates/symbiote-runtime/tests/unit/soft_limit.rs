@@ -25,6 +25,7 @@ mod bounded_resource_kind {
                 BoundedResourceKind::ContextTotalBytes,
                 BoundedResourceKind::ContextStoreEntries,
                 BoundedResourceKind::TransitionOutputs,
+                BoundedResourceKind::UnconfirmedRuns,
             ]
         );
         for &kind in BoundedResourceKind::members() {
