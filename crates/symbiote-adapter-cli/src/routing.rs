@@ -19,6 +19,7 @@ use symbiote_provider_contract::{
 };
 use symbiote_runtime::DispatchedJob;
 
+use crate::answer_rule::AnswerRule;
 use crate::runner::WorkingDir;
 
 /// Maximum number of scoped task routes permitted in [`CapabilityTaskRouter`].
@@ -109,6 +110,7 @@ impl core::error::Error for TaskRouteError {}
 pub struct CliTaskRoute {
     instructions: Option<PromptText>,
     working_dir: Option<WorkingDir>,
+    answer_rule: AnswerRule,
 }
 
 impl CliTaskRoute {
@@ -116,21 +118,21 @@ impl CliTaskRoute {
     #[inline]
     #[must_use]
     pub const fn new(instructions: Option<PromptText>, working_dir: Option<WorkingDir>) -> Self {
-        Self { instructions, working_dir }
+        Self { instructions, working_dir, answer_rule: AnswerRule::AnyOutcome }
     }
 
     /// Construct a [`CliTaskRoute`] supplying custom validated task instructions.
     #[inline]
     #[must_use]
     pub const fn with_instructions(instructions: PromptText) -> Self {
-        Self { instructions: Some(instructions), working_dir: None }
+        Self::new(Some(instructions), None)
     }
 
     /// Construct a [`CliTaskRoute`] overriding only the child process [`WorkingDir`].
     #[inline]
     #[must_use]
     pub const fn with_working_dir(working_dir: WorkingDir) -> Self {
-        Self { instructions: None, working_dir: Some(working_dir) }
+        Self::new(None, Some(working_dir))
     }
 
     /// Attach or replace the per-task [`WorkingDir`] override.
@@ -139,6 +141,21 @@ impl CliTaskRoute {
     pub fn with_working_dir_override(mut self, working_dir: WorkingDir) -> Self {
         self.working_dir = Some(working_dir);
         self
+    }
+
+    /// Configure the [`AnswerRule`] enforced on the provider response and appended to the prompt.
+    #[inline]
+    #[must_use]
+    pub const fn with_answer_rule(mut self, answer_rule: AnswerRule) -> Self {
+        self.answer_rule = answer_rule;
+        self
+    }
+
+    /// Return the configured [`AnswerRule`] for this route.
+    #[inline]
+    #[must_use]
+    pub const fn answer_rule(&self) -> AnswerRule {
+        self.answer_rule
     }
 
     /// Return the optional custom task instructions for this capability.

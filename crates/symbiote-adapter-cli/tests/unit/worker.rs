@@ -1328,6 +1328,18 @@ mod cli_worker_port {
                 TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>()),
                 TaskRoute::Cli(CliTaskRoute::new(None, None)),
             ));
+            drop(
+                router.insert(
+                    TaskRouteKey::root(
+                        TransitionId::const_new::<1>(),
+                        CapabilityId::const_new::<2>(),
+                    ),
+                    TaskRoute::Cli(
+                        CliTaskRoute::new(None, None)
+                            .with_answer_rule(crate::AnswerRule::DoneOrNotDone),
+                    ),
+                ),
+            );
             let mut config = CliProviderConfig::agy();
             config.timeout_secs = CliTimeoutSecs::const_new::<1>();
             CliWorkerPort::with_clock(
@@ -1337,6 +1349,61 @@ mod cli_worker_port {
                 Vec::new(),
             )
             .with_task_router(router)
+        }
+
+        #[test]
+        fn covers_sync_worker_matrix_second_ask_paths() {
+            use std::collections::VecDeque;
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
+
+            use crate::runner::{ConfirmedTermination, ProcessError, ProcessStopStatus};
+
+            let origin = EpochMillis::from_millis(20_000);
+            let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+            let refused_stdout = serde_json::json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 9, "context_delta": ["bad"] }
+            })
+            .to_string();
+            let ok_stdout = serde_json::json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["good"] }
+            })
+            .to_string();
+            let confirmed_stop = ProcessStopStatus::ConfirmedStopped(
+                ConfirmedTermination::from_threaded_worker_exit(),
+            );
+            let steps = VecDeque::from([
+                SyncCliStep::OkSome { advance_ms: 100, stdout: refused_stdout.clone() },
+                SyncCliStep::OkSome { advance_ms: 100, stdout: ok_stdout },
+                SyncCliStep::OkSome { advance_ms: 100, stdout: refused_stdout },
+                SyncCliStep::Unconfirmed {
+                    advance_ms: 0,
+                    err: ProcessError::UnconfirmedTermination("busy".to_owned()),
+                    statuses: Some(Arc::new(Mutex::new(VecDeque::from([confirmed_stop])))),
+                },
+            ]);
+            let mut port = build_sync_matrix_port(&clock, steps);
+            let rule_cap = CapabilityId::const_new::<2>();
+
+            let j1 = JobId::const_new::<101>();
+            assert_eq!(port.dispatch(make_job(j1, rule_cap, vec!["a"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+            assert!(matches!(
+                port.poll_report(),
+                Some(WorkerReport::Succeeded { job, .. }) if job == j1
+            ));
+
+            let j2 = JobId::const_new::<102>();
+            assert_eq!(port.dispatch(make_job(j2, rule_cap, vec!["b"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+            assert_eq!(port.poll_report(), None);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j2, reason: FailureKind::CapabilityError })
+            );
         }
 
         #[test]
@@ -1586,25 +1653,25 @@ mod cli_worker_port {
         fn prepare_cli_job_maps_codex_schema_creation_error_to_poll_failed_diagnostic() {
             use std::io;
 
-            use super::super::super::{ResolvedCliRoute, prepare_cli_job_with_route_and_schema};
+            use super::super::super::{RenderedCliJob, prepare_cli_job};
 
             let config = CliProviderConfig::codex();
-            let job = DispatchedJob {
-                job_id: JobId::const_new::<7>(),
-                scope: ROOT_SCOPE_ID,
-                transition: TransitionId::const_new::<1>(),
-                input: EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty()),
-                deadline_epoch_ms: None,
-            };
-            let result = prepare_cli_job_with_route_and_schema(
-                &config,
-                &[],
-                &ResolvedCliRoute::Cli(None),
-                &job,
-                &[],
-                &mut || Err(io::Error::other("disk-full")),
-            );
-            assert_eq!(result.err().map(|diag| diag.class()), Some(CliFailureClass::PollFailed));
+            let prompt = PromptText::try_new("hi".to_owned()).ok();
+            let checked = prompt.map(|prompt| {
+                let rendered = RenderedCliJob::Prompt {
+                    prompt,
+                    instructions: None,
+                    working_dir: None,
+                    answer_rule: crate::AnswerRule::AnyOutcome,
+                };
+                let result =
+                    prepare_cli_job(&config, rendered, &mut || Err(io::Error::other("disk-full")));
+                assert_eq!(
+                    result.err().map(|diag| diag.class()),
+                    Some(CliFailureClass::PollFailed)
+                );
+            });
+            assert_eq!(checked, Some(()));
         }
 
         #[test]
@@ -5921,6 +5988,12 @@ mod concurrent_cli_worker_port {
             TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<1>()),
             TaskRoute::Cli(CliTaskRoute::new(None, None)),
         ));
+        drop(router.insert(
+            TaskRouteKey::root(TransitionId::const_new::<1>(), CapabilityId::const_new::<2>()),
+            TaskRoute::Cli(
+                CliTaskRoute::new(None, None).with_answer_rule(crate::AnswerRule::DoneOrNotDone),
+            ),
+        ));
         let mut config = CliProviderConfig::agy();
         config.timeout_secs = CliTimeoutSecs::const_new::<1>();
         ConcurrentCliWorkerPort::with_clock(
@@ -5951,6 +6024,145 @@ mod concurrent_cli_worker_port {
         port.spawner_mut().steps.push_back(SpawnStep::Handle(MatrixCliHandle(
             std::sync::Arc::new(std::sync::Mutex::new(st)),
         )));
+    }
+
+    #[test]
+    fn covers_concurrent_worker_matrix_second_ask_paths() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+
+        use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
+
+        use crate::runner::ProcessError;
+
+        let origin = EpochMillis::from_millis(50_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let mut port = build_concurrent_matrix_port(&clock);
+        let rule_cap = CapabilityId::const_new::<2>();
+        let refused_output = crate::runner::ProcessOutput::new(
+            crate::runner::ProcessExit::SUCCESS,
+            serde_json::json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 9, "context_delta": ["bad"], "expansion": null }
+            })
+            .to_string(),
+            "",
+        );
+
+        let j1 = test_job_id(201);
+        push_matrix_handle(
+            &mut port,
+            MatrixHandleState {
+                clock: Arc::clone(&clock),
+                waits: VecDeque::from([(0, Ok(Some(refused_output.clone())))]),
+                kills: VecDeque::new(),
+                stops: VecDeque::new(),
+            },
+        );
+        push_matrix_handle(
+            &mut port,
+            MatrixHandleState {
+                clock: Arc::clone(&clock),
+                waits: VecDeque::from([(0, Ok(Some(matrix_ok_output())))]),
+                kills: VecDeque::new(),
+                stops: VecDeque::new(),
+            },
+        );
+        assert_eq!(port.dispatch(make_job(j1, rule_cap, vec!["a"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
+        assert_eq!(port.poll_report(), None);
+        assert!(matches!(
+            port.poll_report(),
+            Some(WorkerReport::Succeeded { job, .. }) if job == j1
+        ));
+
+        let j2 = test_job_id(202);
+        push_matrix_handle(
+            &mut port,
+            MatrixHandleState {
+                clock: Arc::clone(&clock),
+                waits: VecDeque::from([(0, Ok(Some(refused_output)))]),
+                kills: VecDeque::new(),
+                stops: VecDeque::new(),
+            },
+        );
+        port.spawner_mut()
+            .steps
+            .push_back(SpawnStep::Terminal(ProcessError::IoFailed("enoent".to_owned())));
+        assert_eq!(port.dispatch(make_job(j2, rule_cap, vec!["b"])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job: j2, reason: FailureKind::CapabilityError })
+        );
+    }
+
+    #[test]
+    fn covers_concurrent_worker_matrix_liveness_timeout_paths() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+
+        use symbiote_runtime::{EpochMillis, ManualClock, MonotonicInstant};
+
+        use crate::runner::ProcessError;
+
+        let origin = EpochMillis::from_millis(50_000);
+        let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
+        let rule_cap = CapabilityId::const_new::<2>();
+        let live_cfg = CliProviderConfig::agy()
+            .with_timeout_secs(CliTimeoutSecs::const_new::<5>())
+            .with_liveness_timeout_secs(Some(crate::runner::LivenessTimeoutSecs::const_new::<1>()));
+        let mut live_router = CapabilityTaskRouter::new();
+        drop(live_router.insert(
+            TaskRouteKey::root(TransitionId::const_new::<1>(), rule_cap),
+            TaskRoute::Cli(
+                CliTaskRoute::new(None, None).with_answer_rule(crate::AnswerRule::DoneOrNotDone),
+            ),
+        ));
+        let mut live_port = ConcurrentCliWorkerPort::with_clock(
+            live_cfg,
+            MatrixCliSpawner { steps: VecDeque::new() },
+            Arc::clone(&clock),
+            Vec::new(),
+        )
+        .with_task_router(live_router);
+
+        let j3 = test_job_id(203);
+        push_matrix_handle(
+            &mut live_port,
+            MatrixHandleState {
+                clock: Arc::clone(&clock),
+                waits: VecDeque::from([(0, Ok(None))]),
+                kills: VecDeque::from([Ok(())]),
+                stops: VecDeque::new(),
+            },
+        );
+        assert_eq!(live_port.dispatch(make_job(j3, rule_cap, vec!["l1"])), Ok(()));
+        assert_eq!(live_port.poll_report(), Some(WorkerReport::Started { job: j3 }));
+        let _ = clock.advance_millis(1_000);
+        assert_eq!(
+            live_port.poll_report(),
+            Some(WorkerReport::Failed { job: j3, reason: FailureKind::TimedOut })
+        );
+
+        let j4 = test_job_id(204);
+        push_matrix_handle(
+            &mut live_port,
+            MatrixHandleState {
+                clock: Arc::clone(&clock),
+                waits: VecDeque::from([(0, Ok(None))]),
+                kills: VecDeque::from([Err(ProcessError::IoFailed("busy".to_owned())), Ok(())]),
+                stops: VecDeque::new(),
+            },
+        );
+        assert_eq!(live_port.dispatch(make_job(j4, rule_cap, vec!["l2"])), Ok(()));
+        assert_eq!(live_port.poll_report(), Some(WorkerReport::Started { job: j4 }));
+        let _ = clock.advance_millis(1_000);
+        assert_eq!(live_port.poll_report(), None);
+        assert_eq!(
+            live_port.poll_report(),
+            Some(WorkerReport::Failed { job: j4, reason: FailureKind::TimedOut })
+        );
     }
 
     #[test]
@@ -6758,3 +6970,6 @@ mod concurrent_cli_worker_port {
         );
     }
 }
+
+#[path = "worker_second_ask.rs"]
+mod second_ask;

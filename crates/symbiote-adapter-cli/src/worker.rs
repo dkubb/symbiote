@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use symbiote_atlas::PatternId;
 use symbiote_context::Context;
 use symbiote_kernel::{FailureKind, JobId};
-use symbiote_provider_contract::{PromptText, parse_provider_response};
+use symbiote_provider_contract::{ParseError, PromptText, parse_provider_response};
 use symbiote_runtime::{
     CancelSignal, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, JobReportCursor,
     JobReportSeq, JobReportSequencer, MonotonicInstant, OrderedWorkerPort, OsTempIdPort,
@@ -18,6 +18,7 @@ use symbiote_runtime::{
     verify_worker_session_binding,
 };
 
+use crate::answer_rule::{AnswerJudgement, AnswerRule, RefusedAnswer};
 use crate::provider::{
     CliArg, CliGatewayError, CliProviderConfig, CliProviderKind,
     build_command_spec_with_output_schema, extract_cli_assistant_text,
@@ -26,10 +27,11 @@ use crate::routing::{
     CapabilityTaskRouter, CliTaskRoute, SyntheticOutcome, TaskRoute, TaskRouteKey,
     UnroutedJobPolicy, render_routed_job_prompt_for_profile,
 };
+use crate::run_limits::CliRunLimits;
 use crate::runner::{
     BoxedSpawnedProcess, CliTimeoutSecs, CommandSpec, FailedProcessExit, LivenessTimeoutSecs,
     ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner,
-    ProcessStopStatus, SpawnedProcess, ThreadedProcessSpawner,
+    ProcessStopStatus, SpawnedProcess, ThreadedProcessSpawner, WorkingDir,
 };
 
 /// Maximum UTF-8 byte length permitted in [`CliFailureSummary`] (`1024`).
@@ -947,6 +949,65 @@ fn resolve_cli_route(
     }
 }
 
+#[derive(Debug)]
+enum RenderedCliJob {
+    Synthetic(SyntheticOutcome),
+    Prompt {
+        prompt: PromptText,
+        instructions: Option<PromptText>,
+        working_dir: Option<WorkingDir>,
+        answer_rule: AnswerRule,
+    },
+    Refused(CliFailureDiagnostic),
+}
+
+impl RenderedCliJob {
+    const fn answer_rule(&self) -> AnswerRule {
+        match self {
+            Self::Prompt { answer_rule, .. } => *answer_rule,
+            Self::Synthetic(_) | Self::Refused(_) => AnswerRule::AnyOutcome,
+        }
+    }
+
+    /// Return the first-attempt prompt state if this job's [`AnswerRule`] can refuse an outcome.
+    fn first_ask(&self) -> Option<FirstAsk> {
+        match self {
+            Self::Prompt {
+                prompt, working_dir, answer_rule: AnswerRule::DoneOrNotDone, ..
+            } => Some(FirstAsk { prompt: prompt.clone(), working_dir: working_dir.clone() }),
+            Self::Prompt { answer_rule: AnswerRule::AnyOutcome, .. }
+            | Self::Synthetic(_)
+            | Self::Refused(_) => None,
+        }
+    }
+}
+
+/// First prompt state of a `Job`, consumed to build at most one correction retry.
+#[derive(Debug)]
+struct FirstAsk {
+    prompt: PromptText,
+    working_dir: Option<WorkingDir>,
+}
+
+impl FirstAsk {
+    /// Build the one-time correction attempt after `refused`, or `None` if it exceeds prompt bounds.
+    fn again(self, refused: &RefusedAnswer) -> Option<RenderedCliJob> {
+        Some(RenderedCliJob::Prompt {
+            prompt: refused.correct(&self.prompt)?,
+            instructions: None,
+            working_dir: self.working_dir,
+            answer_rule: AnswerRule::DoneOrNotDone,
+        })
+    }
+}
+
+/// Provider wire format and outcome validation policy for translating process output.
+#[derive(Debug, Clone, Copy)]
+struct AnswerFormat {
+    provider: CliProviderKind,
+    rule: AnswerRule,
+}
+
 enum PreparedCliJob {
     Synthetic(SyntheticOutcome),
     Command { spec: CommandSpec, schema_file: Option<CodexSchemaTempFile> },
@@ -993,51 +1054,69 @@ fn append_steering_guidance(mut rendered: String, steering: &[SteeringGuidance])
     rendered
 }
 
-fn prepare_cli_job_with_route<T: TempIdPort>(
+fn render_steered_prompt(
     config: &CliProviderConfig,
     catalog_ids: &[PatternId],
-    route: &ResolvedCliRoute,
+    instructions: Option<&PromptText>,
     job: &DispatchedJob<String>,
+    answer_rule: AnswerRule,
     steering: &[SteeringGuidance],
-    temp_id: &T,
-) -> Result<PreparedCliJob, CliFailureDiagnostic> {
-    prepare_cli_job_with_route_and_schema(config, catalog_ids, route, job, steering, &mut || {
-        CodexSchemaTempFile::create_with_temp_id(temp_id)
-    })
+) -> String {
+    let profile = config.provider.schema_profile();
+    let mut prompt = render_routed_job_prompt_for_profile(job, catalog_ids, instructions, profile);
+    answer_rule.append_to(&mut prompt);
+    append_steering_guidance(prompt, steering)
 }
 
-fn prepare_cli_job_with_route_and_schema(
+fn render_cli_job_with_route(
     config: &CliProviderConfig,
     catalog_ids: &[PatternId],
     route: &ResolvedCliRoute,
     job: &DispatchedJob<String>,
     steering: &[SteeringGuidance],
+) -> RenderedCliJob {
+    let refused = |kind| RenderedCliJob::Refused(CliFailureDiagnostic::from_kind(kind, None));
+    let (instructions, working_dir, answer_rule) = match route {
+        ResolvedCliRoute::Synthetic(outcome) => return RenderedCliJob::Synthetic(outcome.clone()),
+        ResolvedCliRoute::Cli(Some(cli_route)) => {
+            (cli_route.instructions(), cli_route.working_dir().cloned(), cli_route.answer_rule())
+        }
+        ResolvedCliRoute::Cli(None) => (None, None, AnswerRule::AnyOutcome),
+        ResolvedCliRoute::UnroutedFailClosed => return refused(CliFailureKind::UnroutedJob),
+    };
+    let rendered =
+        render_steered_prompt(config, catalog_ids, instructions, job, answer_rule, steering);
+    PromptText::try_new(rendered).map_or_else(
+        |_| refused(CliFailureKind::PromptTooLarge),
+        |prompt| RenderedCliJob::Prompt {
+            prompt,
+            instructions: instructions.cloned(),
+            working_dir,
+            answer_rule,
+        },
+    )
+}
+
+fn render_cli_job(
+    config: &CliProviderConfig,
+    catalog_ids: &[PatternId],
+    task_router: &CapabilityTaskRouter,
+    job: &DispatchedJob<String>,
+    steering: &[SteeringGuidance],
+) -> RenderedCliJob {
+    let route = resolve_cli_route(task_router, job);
+    render_cli_job_with_route(config, catalog_ids, &route, job, steering)
+}
+
+fn prepare_cli_job(
+    config: &CliProviderConfig,
+    rendered: RenderedCliJob,
     create_schema: &mut dyn FnMut() -> io::Result<CodexSchemaTempFile>,
 ) -> Result<PreparedCliJob, CliFailureDiagnostic> {
-    let (instructions, working_dir_override) = match route {
-        ResolvedCliRoute::Synthetic(outcome) => {
-            return Ok(PreparedCliJob::Synthetic(outcome.clone()));
-        }
-        ResolvedCliRoute::Cli(Some(cli_route)) => {
-            (cli_route.instructions(), cli_route.working_dir())
-        }
-        ResolvedCliRoute::Cli(None) => (None, None),
-        ResolvedCliRoute::UnroutedFailClosed => {
-            return Err(CliFailureDiagnostic::from_kind(CliFailureKind::UnroutedJob, None));
-        }
-    };
-
-    let rendered = append_steering_guidance(
-        render_routed_job_prompt_for_profile(
-            job,
-            catalog_ids,
-            instructions,
-            config.provider.schema_profile(),
-        ),
-        steering,
-    );
-    let Ok(prompt) = PromptText::try_new(rendered) else {
-        return Err(CliFailureDiagnostic::from_kind(CliFailureKind::PromptTooLarge, None));
+    let (prompt, working_dir) = match rendered {
+        RenderedCliJob::Synthetic(outcome) => return Ok(PreparedCliJob::Synthetic(outcome)),
+        RenderedCliJob::Prompt { prompt, working_dir, .. } => (prompt, working_dir),
+        RenderedCliJob::Refused(diagnostic) => return Err(diagnostic),
     };
 
     let schema_file = match config.provider {
@@ -1052,22 +1131,10 @@ fn prepare_cli_job_with_route_and_schema(
         &prompt,
         schema_file.as_ref().map(CodexSchemaTempFile::arg),
     );
-    if let Some(dir) = working_dir_override {
-        spec.working_dir = Some(dir.clone());
+    if let Some(dir) = working_dir {
+        spec.working_dir = Some(dir);
     }
     Ok(PreparedCliJob::Command { spec, schema_file })
-}
-
-fn prepare_cli_job<T: TempIdPort>(
-    config: &CliProviderConfig,
-    catalog_ids: &[PatternId],
-    task_router: &CapabilityTaskRouter,
-    job: &DispatchedJob<String>,
-    steering: &[SteeringGuidance],
-    temp_id: &T,
-) -> Result<PreparedCliJob, CliFailureDiagnostic> {
-    let route = resolve_cli_route(task_router, job);
-    prepare_cli_job_with_route(config, catalog_ids, &route, job, steering, temp_id)
 }
 
 fn build_cli_producer_provenance(
@@ -1076,26 +1143,15 @@ fn build_cli_producer_provenance(
     task_router: &CapabilityTaskRouter,
     job: &DispatchedJob<String>,
 ) -> ProducerProvenance {
-    let route = resolve_cli_route(task_router, job);
-    let instructions = match &route {
-        ResolvedCliRoute::Synthetic(_) | ResolvedCliRoute::UnroutedFailClosed => {
-            return ProducerProvenance::Synthetic;
-        }
-        ResolvedCliRoute::Cli(Some(cli_route)) => cli_route.instructions(),
-        ResolvedCliRoute::Cli(None) => None,
+    let RenderedCliJob::Prompt { prompt, instructions, .. } =
+        render_cli_job(config, catalog_ids, task_router, job, &[])
+    else {
+        return ProducerProvenance::Synthetic;
     };
     ProviderName::try_new(config.provider.as_str().to_owned()).map_or(
         ProducerProvenance::Synthetic,
         |provider| {
-            let Ok(prompt) = PromptText::try_new(render_routed_job_prompt_for_profile(
-                job,
-                catalog_ids,
-                instructions,
-                config.provider.schema_profile(),
-            )) else {
-                return ProducerProvenance::Synthetic;
-            };
-            let standing_instructions = instructions.map(|text| text.as_str().as_bytes().to_vec());
+            let standing_instructions = instructions.map(|text| text.into_inner().into_bytes());
             ProducerProvenance::Recorded(RecordedProducer::new(
                 provider,
                 config.model.clone(),
@@ -1116,53 +1172,80 @@ fn synthetic_report(job_id: JobId, synthetic: &SyntheticOutcome) -> WorkerReport
 }
 
 fn translate_cli_output(
-    provider: CliProviderKind,
+    format: AnswerFormat,
     job_id: JobId,
     output: &ProcessOutput,
-) -> (WorkerReport<String>, Option<CliFailureDiagnostic>) {
+) -> CompletedCliJob {
     if let Some(failed_exit) = output.exit.into_failed() {
         let detail = make_summary_detail(&failed_exit.to_string());
         let diag = CliFailureDiagnostic::process_exit(failed_exit, detail);
-        return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
+        return CompletedCliJob::failed(job_id, diag);
     }
 
-    let assistant_text = match extract_cli_assistant_text(provider, &output.stdout) {
+    let assistant_text = match extract_cli_assistant_text(format.provider, &output.stdout) {
         Ok(text) => text,
         Err(CliGatewayError::ProviderReportedError(_)) => {
             let diag = CliFailureDiagnostic::from_kind(CliFailureKind::ProviderError, None);
-            return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
+            return CompletedCliJob::failed(job_id, diag);
         }
         Err(CliGatewayError::EmptyOutput) => {
             let diag = CliFailureDiagnostic::from_kind(CliFailureKind::EmptyOutput, None);
-            return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
+            return CompletedCliJob::failed(job_id, diag);
         }
         Err(CliGatewayError::MalformedProviderOutput(detail)) => {
             let diag = CliFailureDiagnostic::from_kind(
                 CliFailureKind::MalformedOutput,
                 make_summary_detail(&detail),
             );
-            return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
+            return CompletedCliJob::failed(job_id, diag);
         }
         Err(CliGatewayError::MissingAssistantText) => {
             let diag = CliFailureDiagnostic::from_kind(CliFailureKind::MissingAssistantText, None);
-            return (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag));
+            return CompletedCliJob::failed(job_id, diag);
         }
     };
 
-    match parse_provider_response(&assistant_text) {
-        Ok(parsed) => (
-            WorkerReport::Succeeded {
+    let parsed = parse_provider_response(&assistant_text);
+    let outcome = match &parsed {
+        Ok(answer) => Some(answer.outcome.as_u16()),
+        Err(ParseError::InvalidOutcome(raw)) => Some(*raw),
+        Err(_) => None,
+    };
+    if let Some(outcome) = outcome {
+        let detail = make_summary_detail(&format!("the provider answered `outcome` {outcome}"));
+        match format.rule.judge(outcome) {
+            AnswerJudgement::Accepted => {}
+            AnswerJudgement::NotDone => {
+                let diag = CliFailureDiagnostic::from_kind(CliFailureKind::ProviderError, detail);
+                return CompletedCliJob::failed(job_id, diag);
+            }
+            AnswerJudgement::Refused => {
+                let diag =
+                    CliFailureDiagnostic::from_kind(CliFailureKind::ValidationRejected, detail);
+                let refused = Some(RefusedAnswer { outcome, text: assistant_text });
+                return CompletedCliJob { refused, ..CompletedCliJob::failed(job_id, diag) };
+            }
+        }
+    }
+
+    match parsed {
+        Ok(parsed) => CompletedCliJob {
+            job_id,
+            report: WorkerReport::Succeeded {
                 job: job_id,
                 outcome: parsed.outcome,
                 context_delta: parsed.context_delta.items().to_vec(),
                 expansion: parsed.expansion,
             },
-            None,
-        ),
+            follow_up: None,
+            diagnostic: None,
+            telemetry: None,
+            refused: None,
+        },
         Err(err) => {
             let detail = make_summary_detail(&err.redacted_summary());
             let diag = CliFailureDiagnostic::from_kind(CliFailureKind::ValidationRejected, detail);
-            (WorkerReport::Failed { job: job_id, reason: diag.reason() }, Some(diag))
+            CompletedCliJob::failed(job_id, diag)
         }
     }
 }
@@ -1175,10 +1258,6 @@ fn effective_cli_timeout(
         Some(cap) if cap < config_timeout => cap,
         _ => config_timeout,
     }
-}
-
-fn timeout_secs_for_remaining_ms(remaining_ms: u64, ceiling: CliTimeoutSecs) -> CliTimeoutSecs {
-    crate::runner::timeout_secs_for_budget_ms(remaining_ms, Some(ceiling))
 }
 
 struct UnconfirmedProcessSlot(Option<BoxedSpawnedProcess>);
@@ -1502,95 +1581,80 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
         )
     }
 
-    fn prepare_routed_job(
-        &self,
-        job: &DispatchedJob<String>,
-        route: &ResolvedCliRoute,
-        steering: &[SteeringGuidance],
-    ) -> Result<PreparedCliJob, CliFailureDiagnostic> {
-        prepare_cli_job_with_route(
-            &self.config,
-            &self.catalog_ids,
-            route,
-            job,
-            steering,
-            &self.temp_id,
-        )
-    }
-
     fn execute_job(
         &mut self,
         job: &DispatchedJob<String>,
         route: &ResolvedCliRoute,
     ) -> Option<WorkerReport<String>> {
         let steering = self.pending_steering.remove(&job.job_id).unwrap_or_default();
-        let (spec, schema_file) = match self.prepare_routed_job(job, route, &steering) {
+        let rendered =
+            render_cli_job_with_route(&self.config, &self.catalog_ids, route, job, &steering);
+        let first_ask = rendered.first_ask();
+        let (mut done, limits) =
+            self.run_once(job.job_id, job.deadline_epoch_ms, rendered, None)?;
+        let again = first_ask.zip(done.refused.as_ref()).and_then(|(ask, no)| ask.again(no));
+        if let Some(again) = again {
+            (done, _) = self.run_once(job.job_id, job.deadline_epoch_ms, again, limits)?;
+        }
+        if let Some(diag) = done.diagnostic {
+            self.failure_diagnostics.record(job.job_id, diag);
+        }
+        Some(done.report)
+    }
+
+    fn run_once(
+        &mut self,
+        job_id: JobId,
+        deadline_epoch_ms: Option<EpochMillis>,
+        rendered: RenderedCliJob,
+        first: Option<CliRunLimits>,
+    ) -> Option<(CompletedCliJob, Option<CliRunLimits>)> {
+        let failed = |diag| Some((CompletedCliJob::failed(job_id, diag), None));
+        let format = AnswerFormat { provider: self.config.provider, rule: rendered.answer_rule() };
+        let prepared = prepare_cli_job(&self.config, rendered, &mut || {
+            CodexSchemaTempFile::create_with_temp_id(&self.temp_id)
+        });
+        let (spec, schema_file) = match prepared {
             Ok(PreparedCliJob::Synthetic(outcome)) => {
-                return Some(synthetic_report(job.job_id, &outcome));
+                return Some((CompletedCliJob::synthetic(job_id, &outcome), None));
             }
             Ok(PreparedCliJob::Command { spec, schema_file }) => (spec, schema_file),
-            Err(diag) => {
-                let reason = diag.reason();
-                self.failure_diagnostics.record(job.job_id, diag);
-                return Some(WorkerReport::Failed { job: job.job_id, reason });
-            }
+            Err(diag) => return failed(diag),
         };
 
-        let effective_timeout =
-            effective_cli_timeout(self.config.timeout_secs, self.runner.max_timeout());
-        let start_mono = self.clock.now();
-        let (run_timeout, budget_ms, live_deadline) = match job.deadline_epoch_ms {
-            Some(deadline_epoch) => {
-                let now_epoch = self.clock.now_epoch_millis();
-                if now_epoch.has_reached(deadline_epoch) {
-                    self.failure_diagnostics.record(
-                        job.job_id,
-                        CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
-                    );
-                    return Some(WorkerReport::Failed {
-                        job: job.job_id,
-                        reason: FailureKind::TimedOut,
-                    });
-                }
-                let remaining_ms = deadline_epoch
-                    .as_millis()
-                    .saturating_sub(now_epoch.as_millis())
-                    .min(effective_timeout.as_millis());
-                let run_timeout = timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-                let live_deadline = start_mono.saturating_add_millis(remaining_ms);
-                (run_timeout, Some(remaining_ms), live_deadline)
-            }
-            None => (
-                effective_timeout,
-                None,
-                start_mono.saturating_add_millis(effective_timeout.as_millis()),
-            ),
+        let limits = if let Some(first) = first {
+            first.second_run(deadline_epoch_ms, &self.clock)
+        } else {
+            let timeout =
+                effective_cli_timeout(self.config.timeout_secs, self.runner.max_timeout());
+            CliRunLimits::starting_now(timeout, deadline_epoch_ms, &self.clock)
+        };
+        let Some(limits) = limits else {
+            return failed(CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None));
         };
 
-        let run_result = self.run_spec_with_policy(&spec, run_timeout, budget_ms);
+        let run_result = self.run_spec_with_policy(&spec, limits.timeout(), limits.budget_ms());
         let output = match run_result {
             Ok(Some(output)) => output,
             Ok(None) => {
-                let diag = diagnostic_from_process_error(&ProcessError::IoFailed(
+                return failed(diagnostic_from_process_error(&ProcessError::IoFailed(
                     "process completed without captured output".to_owned(),
-                ));
-                let reason = diag.reason();
-                self.failure_diagnostics.record(job.job_id, diag);
-                return Some(WorkerReport::Failed { job: job.job_id, reason });
+                )));
             }
             Err(failure) => match split_process_failure(failure) {
                 Err((err, unconfirmed_stop)) => {
-                    let expired = self.clock.now().has_reached(live_deadline)
-                        || job.deadline_epoch_ms.is_some_and(|deadline| {
-                            self.clock.now_epoch_millis().has_reached(deadline)
-                        });
+                    let (expired, _) = check_deadline_expired(
+                        limits.live_deadline(),
+                        deadline_epoch_ms,
+                        &self.clock,
+                    );
                     let diagnostic = if expired {
                         CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)
                     } else {
                         diagnostic_from_process_error(&err)
                     };
                     drop(self.unconfirmed_stops.insert(
-                        job.job_id,
+                        job_id,
                         UnconfirmedCliStop {
                             handle: UnconfirmedProcessSlot(unconfirmed_stop),
                             diagnostic,
@@ -1599,32 +1663,17 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
                     ));
                     return None;
                 }
-                Ok(err) => {
-                    let diag = diagnostic_from_process_error(&err);
-                    let reason = diag.reason();
-                    self.failure_diagnostics.record(job.job_id, diag);
-                    return Some(WorkerReport::Failed { job: job.job_id, reason });
-                }
+                Ok(err) => return failed(diagnostic_from_process_error(&err)),
             },
         };
 
-        let expired_after_run = self.clock.now().has_reached(live_deadline)
-            || job
-                .deadline_epoch_ms
-                .is_some_and(|deadline| self.clock.now_epoch_millis().has_reached(deadline));
+        let (expired_after_run, _) =
+            check_deadline_expired(limits.live_deadline(), deadline_epoch_ms, &self.clock);
         if expired_after_run {
-            self.failure_diagnostics.record(
-                job.job_id,
-                CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
-            );
-            return Some(WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut });
+            return failed(CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None));
         }
 
-        let (report, diagnostic) = translate_cli_output(self.config.provider, job.job_id, &output);
-        if let Some(diag) = diagnostic {
-            self.failure_diagnostics.record(job.job_id, diag);
-        }
-        Some(report)
+        Some((translate_cli_output(format, job_id, &output), Some(limits)))
     }
 
     fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
@@ -1839,47 +1888,27 @@ impl StopReason {
                 }),
                 diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None)),
                 telemetry: None,
+                refused: None,
             },
-            Self::Cancelled(CancelSignal::FenceRetired) => CompletedCliJob {
+            Self::Cancelled(CancelSignal::FenceRetired) => CompletedCliJob::failed(
                 job_id,
-                report: WorkerReport::Failed { job: job_id, reason: FailureKind::Cancelled },
-                follow_up: None,
-                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None)),
-                telemetry: None,
-            },
-            Self::TimedOut => CompletedCliJob {
+                CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None),
+            ),
+            Self::TimedOut => CompletedCliJob::failed(
                 job_id,
-                report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
-                follow_up: None,
-                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)),
-                telemetry: None,
-            },
+                CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
+            ),
             Self::LivenessTimedOut { timeout } => {
                 let detail = make_summary_detail(&format!(
                     "local CLI subprocess produced no activity for {}s",
                     timeout.as_u16()
                 ));
-                CompletedCliJob {
+                CompletedCliJob::failed(
                     job_id,
-                    report: WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut },
-                    follow_up: None,
-                    diagnostic: Some(CliFailureDiagnostic::from_kind(
-                        CliFailureKind::LivenessTimedOut,
-                        detail,
-                    )),
-                    telemetry: None,
-                }
+                    CliFailureDiagnostic::from_kind(CliFailureKind::LivenessTimedOut, detail),
+                )
             }
-            Self::PollFailure(diag) => {
-                let failure_reason = diag.reason();
-                CompletedCliJob {
-                    job_id,
-                    report: WorkerReport::Failed { job: job_id, reason: failure_reason },
-                    follow_up: None,
-                    diagnostic: Some(diag),
-                    telemetry: None,
-                }
-            }
+            Self::PollFailure(diag) => CompletedCliJob::failed(job_id, diag),
         }
     }
 }
@@ -1898,6 +1927,31 @@ struct CompletedCliJob {
     follow_up: Option<WorkerReport<String>>,
     diagnostic: Option<CliFailureDiagnostic>,
     telemetry: Option<WorkerProgressTelemetry>,
+    refused: Option<RefusedAnswer>,
+}
+
+impl CompletedCliJob {
+    fn synthetic(job_id: JobId, outcome: &SyntheticOutcome) -> Self {
+        Self {
+            job_id,
+            report: synthetic_report(job_id, outcome),
+            follow_up: None,
+            diagnostic: None,
+            telemetry: None,
+            refused: None,
+        }
+    }
+
+    const fn failed(job_id: JobId, diagnostic: CliFailureDiagnostic) -> Self {
+        Self {
+            job_id,
+            report: WorkerReport::Failed { job: job_id, reason: diagnostic.reason() },
+            follow_up: None,
+            diagnostic: Some(diagnostic),
+            telemetry: None,
+            refused: None,
+        }
+    }
 }
 
 fn record_observed_bytes(
@@ -1955,7 +2009,7 @@ fn build_telemetry_snapshot(
 
 fn finish_running_exit(
     job_id: JobId,
-    provider: CliProviderKind,
+    format: AnswerFormat,
     output: &ProcessOutput,
     after_expired: bool,
     finish_now: MonotonicInstant,
@@ -1968,8 +2022,7 @@ fn finish_running_exit(
     if after_expired {
         return StopReason::TimedOut.into_confirmed_completion(job_id);
     }
-    let (report, diagnostic) = translate_cli_output(provider, job_id, output);
-    CompletedCliJob { job_id, report, follow_up: None, diagnostic, telemetry: None }
+    translate_cli_output(format, job_id, output)
 }
 
 fn finish_running_poll_error(
@@ -1980,14 +2033,7 @@ fn finish_running_poll_error(
     let is_timeout = matches!(err, ProcessError::TimedOut { .. });
     let diag = diagnostic_from_process_error(err);
     if kill_succeeded {
-        let reason = diag.reason();
-        Ok(CompletedCliJob {
-            job_id,
-            report: WorkerReport::Failed { job: job_id, reason },
-            follow_up: None,
-            diagnostic: Some(diag),
-            telemetry: None,
-        })
+        Ok(CompletedCliJob::failed(job_id, diag))
     } else if is_timeout {
         Err(StopReason::TimedOut)
     } else {
@@ -2005,7 +2051,33 @@ struct LiveProcess<H> {
     liveness_timeout: Option<LivenessTimeoutSecs>,
     deadline: MonotonicInstant,
     deadline_epoch_ms: Option<EpochMillis>,
+    limits: CliRunLimits,
+    answer_rule: AnswerRule,
+    first_ask: Option<FirstAsk>,
     _schema_file: Option<Box<dyn core::any::Any + Send>>,
+}
+
+/// Parameters for a one-time correction retry carried over from the first attempt.
+struct SecondAsk {
+    rendered: RenderedCliJob,
+    first_limits: CliRunLimits,
+    first_started_at: MonotonicInstant,
+    deadline_epoch_ms: Option<EpochMillis>,
+}
+
+impl<H> LiveProcess<H> {
+    /// Return a second ask after `refused` only when this process was still running its first attempt.
+    fn into_second_ask(self, refused: &RefusedAnswer) -> Option<SecondAsk> {
+        let LiveProcessState::Running = self.state else {
+            return None;
+        };
+        Some(SecondAsk {
+            rendered: self.first_ask?.again(refused)?,
+            first_limits: self.limits,
+            first_started_at: self.started_at,
+            deadline_epoch_ms: self.deadline_epoch_ms,
+        })
+    }
 }
 
 impl<H: SpawnedProcess> LiveProcess<H> {
@@ -2057,16 +2129,16 @@ impl<H: SpawnedProcess> LiveProcess<H> {
     fn poll_step<C: ClockPort>(
         &mut self,
         job_id: JobId,
-        provider: CliProviderKind,
+        format: AnswerFormat,
         clock: &C,
     ) -> Option<CompletedCliJob> {
         let outcome = match &mut self.state {
-            LiveProcessState::Running => self.poll_running(job_id, provider, clock),
+            LiveProcessState::Running => self.poll_running(job_id, format, clock),
             LiveProcessState::Stopping { reason, attempts_remaining } => {
                 let outcome = Self::poll_stopping(
                     &mut self.handle,
                     job_id,
-                    provider,
+                    format,
                     reason,
                     attempts_remaining,
                     clock,
@@ -2082,7 +2154,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             LiveProcessState::UnconfirmedStop { reason } => Self::poll_unconfirmed_stop(
                 &mut self.handle,
                 job_id,
-                provider,
+                format,
                 reason,
                 clock,
                 self.deadline,
@@ -2095,7 +2167,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
     fn poll_running<C: ClockPort>(
         &mut self,
         job_id: JobId,
-        provider: CliProviderKind,
+        format: AnswerFormat,
         clock: &C,
     ) -> Option<(CompletedCliJob, MonotonicInstant)> {
         let (expired, poll_now) = Self::check_expired(self.deadline, self.deadline_epoch_ms, clock);
@@ -2116,7 +2188,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                     Self::check_expired(self.deadline, self.deadline_epoch_ms, clock);
                 let completed = finish_running_exit(
                     job_id,
-                    provider,
+                    format,
                     &output,
                     after_expired,
                     finish_now,
@@ -2167,7 +2239,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
     fn poll_stopping<C: ClockPort>(
         handle: &mut H,
         job_id: JobId,
-        provider: CliProviderKind,
+        format: AnswerFormat,
         reason: &StopReason,
         attempts_remaining: &mut u16,
         clock: &C,
@@ -2188,7 +2260,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
                 return Some(Self::complete_after_confirmed_exit(
                     job_id,
-                    provider,
+                    format,
                     reason,
                     &output,
                     clock,
@@ -2215,7 +2287,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
     fn poll_unconfirmed_stop<C: ClockPort>(
         handle: &mut H,
         job_id: JobId,
-        provider: CliProviderKind,
+        format: AnswerFormat,
         reason: &StopReason,
         clock: &C,
         deadline: MonotonicInstant,
@@ -2225,7 +2297,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
                 Some(Self::complete_after_confirmed_exit(
                     job_id,
-                    provider,
+                    format,
                     reason,
                     &output,
                     clock,
@@ -2271,7 +2343,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
     fn complete_after_confirmed_exit<C: ClockPort>(
         job_id: JobId,
-        provider: CliProviderKind,
+        format: AnswerFormat,
         reason: &StopReason,
         output: &ProcessOutput,
         clock: &C,
@@ -2284,8 +2356,7 @@ impl<H: SpawnedProcess> LiveProcess<H> {
                 let completed = if expired {
                     StopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
-                    let (report, diagnostic) = translate_cli_output(provider, job_id, output);
-                    CompletedCliJob { job_id, report, follow_up: None, diagnostic, telemetry: None }
+                    translate_cli_output(format, job_id, output)
                 };
                 (completed, now)
             }
@@ -2536,20 +2607,24 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
     fn build_live_process(
         &self,
         handle: S::Handle,
-        start_mono: MonotonicInstant,
-        live_deadline: MonotonicInstant,
+        limits: CliRunLimits,
         deadline_epoch_ms: Option<EpochMillis>,
+        answer_rule: AnswerRule,
+        first_ask: Option<FirstAsk>,
         schema_file: Option<Box<dyn core::any::Any + Send>>,
     ) -> LiveProcess<S::Handle> {
         LiveProcess {
             handle,
             state: LiveProcessState::Running,
-            started_at: start_mono,
-            last_activity_at: start_mono,
+            started_at: limits.started_at(),
+            last_activity_at: limits.started_at(),
             last_observed_bytes: 0,
             liveness_timeout: self.config.liveness_timeout_secs,
-            deadline: live_deadline,
+            deadline: limits.live_deadline(),
             deadline_epoch_ms,
+            limits,
+            answer_rule,
+            first_ask,
             _schema_file: schema_file,
         }
     }
@@ -2563,9 +2638,88 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
         );
     }
 
+    fn start(
+        &mut self,
+        rendered: RenderedCliJob,
+        first_ask: Option<FirstAsk>,
+        deadline_epoch_ms: Option<EpochMillis>,
+        first: Option<CliRunLimits>,
+    ) -> Result<InFlightCliJob<S::Handle>, CliFailureDiagnostic>
+    where
+        C: ClockPort,
+        T: TempIdPort,
+    {
+        let answer_rule = rendered.answer_rule();
+        let prepared = prepare_cli_job(&self.config, rendered, &mut || {
+            CodexSchemaTempFile::create_with_temp_id(&self.temp_id)
+        })?;
+        let (spec, schema_file) = match prepared {
+            PreparedCliJob::Synthetic(outcome) => return Ok(InFlightCliJob::Synthetic(outcome)),
+            PreparedCliJob::Command { spec, schema_file } => (spec, schema_file),
+        };
+        let limits = if let Some(first) = first {
+            first.second_run(deadline_epoch_ms, &self.clock)
+        } else {
+            let timeout =
+                effective_cli_timeout(self.config.timeout_secs, self.spawner.max_timeout());
+            CliRunLimits::starting_now(timeout, deadline_epoch_ms, &self.clock)
+        };
+        let limits = limits
+            .ok_or_else(|| CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None))?;
+
+        let spawn_result = self.spawner.spawn_with_env_policy(
+            &spec,
+            &self.config.env_policy,
+            Some(limits.timeout()),
+            limits.budget_ms(),
+        );
+        match spawn_result {
+            Ok(mut handle) => {
+                let retained_schema =
+                    schema_file.and_then(|file| handle.retain_resource(Box::new(file)));
+                Ok(InFlightCliJob::Process(self.build_live_process(
+                    handle,
+                    limits,
+                    deadline_epoch_ms,
+                    answer_rule,
+                    first_ask,
+                    retained_schema,
+                )))
+            }
+            Err(failure) => match split_process_failure(failure) {
+                Err((err, unconfirmed_stop)) => {
+                    let diagnostic = diagnostic_from_process_error(&err);
+                    Ok(InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
+                        handle: UnconfirmedProcessSlot(unconfirmed_stop),
+                        diagnostic,
+                        _schema_file: schema_file,
+                    }))
+                }
+                Ok(err) => Err(diagnostic_from_process_error(&err)),
+            },
+        }
+    }
+
+    fn start_second_ask(
+        &mut self,
+        second: SecondAsk,
+    ) -> Result<InFlightCliJob<S::Handle>, CliFailureDiagnostic>
+    where
+        C: ClockPort,
+        T: TempIdPort,
+    {
+        let mut job =
+            self.start(second.rendered, None, second.deadline_epoch_ms, Some(second.first_limits))?;
+        if let InFlightCliJob::Process(live) = &mut job {
+            live.started_at = second.first_started_at;
+        }
+        Ok(job)
+    }
+
     fn poll_next_report_raw(&mut self) -> Option<WorkerReport<String>>
     where
         C: ClockPort,
+        T: TempIdPort,
     {
         if let Some(report) = self.reports.pop_front() {
             return Some(report);
@@ -2574,25 +2728,17 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
         let mut completed: Option<(JobId, CompletedCliJob)> = None;
         for (&job_id, in_flight_job) in &mut self.in_flight {
             let maybe_done = match in_flight_job {
-                InFlightCliJob::Synthetic(outcome) => Some(CompletedCliJob {
-                    job_id,
-                    report: synthetic_report(job_id, outcome),
-                    follow_up: None,
-                    diagnostic: None,
-                    telemetry: None,
-                }),
+                InFlightCliJob::Synthetic(outcome) => {
+                    Some(CompletedCliJob::synthetic(job_id, outcome))
+                }
                 InFlightCliJob::Process(live) => {
-                    live.poll_step(job_id, self.config.provider, &self.clock)
+                    let format =
+                        AnswerFormat { provider: self.config.provider, rule: live.answer_rule };
+                    live.poll_step(job_id, format, &self.clock)
                 }
-                InFlightCliJob::UnconfirmedInitStop(stop) => {
-                    stop.poll_confirmed(job_id).map(|(report, diag)| CompletedCliJob {
-                        job_id,
-                        report,
-                        follow_up: None,
-                        diagnostic: Some(diag),
-                        telemetry: None,
-                    })
-                }
+                InFlightCliJob::UnconfirmedInitStop(stop) => stop
+                    .poll_confirmed(job_id)
+                    .map(|(_, diag)| CompletedCliJob::failed(job_id, diag)),
             };
             if let Some(done) = maybe_done {
                 completed = Some((job_id, done));
@@ -2600,8 +2746,23 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
             }
         }
 
-        let (job_id, done) = completed?;
-        drop(self.in_flight.remove(&job_id));
+        let (job_id, mut done) = completed?;
+        let second = match (self.in_flight.remove(&job_id), done.refused.as_ref()) {
+            (Some(InFlightCliJob::Process(live)), Some(refused)) => live.into_second_ask(refused),
+            _ => None,
+        };
+        if let Some(second) = second {
+            match self.start_second_ask(second) {
+                Ok(job) => {
+                    drop(self.in_flight.insert(job_id, job));
+                    return None;
+                }
+                Err(diag) => {
+                    let telemetry = done.telemetry;
+                    done = CompletedCliJob { telemetry, ..CompletedCliJob::failed(job_id, diag) };
+                }
+            }
+        }
         self.enqueue_completed_job(done);
         self.reports.pop_front()
     }
@@ -2631,97 +2792,16 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
 
         self.report_latch.register_job(job.job_id);
         let steering = self.pending_steering.remove(&job.job_id).unwrap_or_default();
-        let in_flight_job = match prepare_cli_job(
-            &self.config,
-            &self.catalog_ids,
-            &self.task_router,
-            &job,
-            &steering,
-            &self.temp_id,
-        ) {
-            Ok(PreparedCliJob::Synthetic(outcome)) => InFlightCliJob::Synthetic(outcome),
-            Ok(PreparedCliJob::Command { spec, schema_file }) => {
-                let effective_timeout =
-                    effective_cli_timeout(self.config.timeout_secs, self.spawner.max_timeout());
-                let start_mono = self.clock.now();
-                let (spawn_timeout, budget_ms, live_deadline) = match job.deadline_epoch_ms {
-                    Some(deadline_epoch) => {
-                        let now_epoch = self.clock.now_epoch_millis();
-                        if now_epoch.has_reached(deadline_epoch) {
-                            self.failure_diagnostics.record(
-                                job.job_id,
-                                CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
-                            );
-                            self.reports.push_back(WorkerReport::Failed {
-                                job: job.job_id,
-                                reason: FailureKind::TimedOut,
-                            });
-                            return Ok(());
-                        }
-                        let remaining_ms = deadline_epoch
-                            .as_millis()
-                            .saturating_sub(now_epoch.as_millis())
-                            .min(effective_timeout.as_millis());
-                        let spawn_timeout =
-                            timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-                        let live_deadline = start_mono.saturating_add_millis(remaining_ms);
-                        (spawn_timeout, Some(remaining_ms), live_deadline)
-                    }
-                    None => (
-                        effective_timeout,
-                        None,
-                        start_mono.saturating_add_millis(effective_timeout.as_millis()),
-                    ),
-                };
-
-                let spawn_result = self.spawner.spawn_with_env_policy(
-                    &spec,
-                    &self.config.env_policy,
-                    Some(spawn_timeout),
-                    budget_ms,
-                );
-                match spawn_result {
-                    Ok(mut handle) => {
-                        let retained_schema =
-                            schema_file.and_then(|file| handle.retain_resource(Box::new(file)));
-                        InFlightCliJob::Process(self.build_live_process(
-                            handle,
-                            start_mono,
-                            live_deadline,
-                            job.deadline_epoch_ms,
-                            retained_schema,
-                        ))
-                    }
-                    Err(failure) => match split_process_failure(failure) {
-                        Err((err, unconfirmed_stop)) => {
-                            let diagnostic = diagnostic_from_process_error(&err);
-                            InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
-                                handle: UnconfirmedProcessSlot(unconfirmed_stop),
-                                diagnostic,
-                                _schema_file: schema_file,
-                            })
-                        }
-                        Ok(err) => {
-                            let diag = diagnostic_from_process_error(&err);
-                            let reason = diag.reason();
-                            self.failure_diagnostics.record(job.job_id, diag);
-                            self.reports
-                                .push_back(WorkerReport::Failed { job: job.job_id, reason });
-                            return Ok(());
-                        }
-                    },
-                }
+        let rendered =
+            render_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job, &steering);
+        let first_ask = rendered.first_ask();
+        match self.start(rendered, first_ask, job.deadline_epoch_ms, None) {
+            Ok(in_flight_job) => {
+                self.reports.push_back(WorkerReport::Started { job: job.job_id });
+                drop(self.in_flight.insert(job.job_id, in_flight_job));
             }
-            Err(diag) => {
-                let reason = diag.reason();
-                self.failure_diagnostics.record(job.job_id, diag);
-                self.reports.push_back(WorkerReport::Failed { job: job.job_id, reason });
-                return Ok(());
-            }
-        };
-
-        self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        drop(self.in_flight.insert(job.job_id, in_flight_job));
+            Err(diag) => self.enqueue_completed_job(CompletedCliJob::failed(job.job_id, diag)),
+        }
         Ok(())
     }
 

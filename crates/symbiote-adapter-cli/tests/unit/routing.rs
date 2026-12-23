@@ -88,6 +88,10 @@ mod cli_task_route {
                 let both = CliTaskRoute::new(Some(instr.clone()), Some(dir2.clone()));
                 assert_eq!(both.instructions(), Some(&instr));
                 assert_eq!(both.working_dir(), Some(&dir2));
+                assert_eq!(both.answer_rule(), crate::AnswerRule::AnyOutcome);
+
+                let strict = both.with_answer_rule(crate::AnswerRule::DoneOrNotDone);
+                assert_eq!(strict.answer_rule(), crate::AnswerRule::DoneOrNotDone);
             });
         assert_eq!(checked, Some(()));
     }

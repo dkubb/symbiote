@@ -6,10 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+mod answer_rule;
 mod cgroup;
 mod env_policy;
 mod provider;
 mod routing;
+mod run_limits;
 mod runner;
 mod worker;
 
@@ -20,6 +22,7 @@ pub use symbiote_provider_contract::{
     render_job_prompt_for_profile,
 };
 
+pub use crate::answer_rule::AnswerRule;
 pub use crate::cgroup::{
     CgroupAttachmentTiming, CgroupControlFile, CgroupLeafName, CgroupLeafNameError,
     CgroupLeafState, CgroupProcsState, CgroupV2Error, CgroupV2Fs, CgroupV2Leaf, CgroupV2Root,
