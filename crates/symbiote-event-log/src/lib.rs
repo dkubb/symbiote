@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod causal_index;
 mod log;
 #[cfg(verus_keep_ghost)]
 mod proofs;

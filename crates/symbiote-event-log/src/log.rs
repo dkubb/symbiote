@@ -1,11 +1,12 @@
 //! Append-only causal `EventLog` and sealed `Accepted` wrapper.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, View, int};
 
+use crate::causal_index::{CausalIndex, CauseRefusal, ResolvedCauses};
 use crate::{CausalDepth, CausalRecord, EventCapacity, EventId, Proposal, Refusal};
 
 /// Default maximum number of accepted events held in one [`EventLog`] (`65_536`),
@@ -282,6 +283,23 @@ verin::verus! {
         rejected_len < max_rejected
     }
 
+    /// Specification of the depth of an event whose direct causes have `cause_depths`.
+    pub open spec fn spec_is_next_depth(out: CausalDepth, cause_depths: Seq<CausalDepth>) -> bool {
+        (cause_depths.len() == 0 ==> out@ == 0)
+            && ((cause_depths.len() > 0
+                && forall|i: int|
+                    0 <= i < cause_depths.len() ==> (#[trigger] cause_depths[i])@ < 65_535)
+                ==> (
+                    (forall|i: int|
+                        0 <= i < cause_depths.len() ==> (#[trigger] cause_depths[i])@ < out@)
+                    && (exists|i: int|
+                        0 <= i < cause_depths.len() && out@ == (#[trigger] cause_depths[i])@ + 1)
+                ))
+            && ((exists|i: int|
+                0 <= i < cause_depths.len() && (#[trigger] cause_depths[i])@ == 65_535)
+                ==> out@ == 65_535)
+    }
+
     /// Compute the next [`CausalDepth`] for a proposal admitted while
     /// `accepted.len() < EventCapacity::MAX`, saturating at [`CausalDepth::MAX`]
     /// only if a caller supplies a cause already at `65_535` (proven impossible
@@ -290,19 +308,7 @@ verin::verus! {
     #[must_use]
     pub(crate) fn compute_next_depth_bounded(cause_depths: &[CausalDepth]) -> (out: CausalDepth)
         ensures
-            cause_depths@.len() == 0 ==> out@ == 0,
-            (cause_depths@.len() > 0
-                && forall|i: int|
-                    0 <= i < cause_depths@.len() ==> (#[trigger] cause_depths@[i])@ < 65_535)
-                ==> (
-                    (forall|i: int|
-                        0 <= i < cause_depths@.len() ==> (#[trigger] cause_depths@[i])@ < out@)
-                    && (exists|i: int|
-                        0 <= i < cause_depths@.len() && out@ == (#[trigger] cause_depths@[i])@ + 1)
-                ),
-            (exists|i: int|
-                0 <= i < cause_depths@.len() && (#[trigger] cause_depths@[i])@ == 65_535)
-                ==> out@ == 65_535,
+            spec_is_next_depth(out, cause_depths@),
     {
         match compute_next_depth(cause_depths) {
             Some(depth) => depth,
@@ -534,6 +540,15 @@ verin::verus! {
         }
     }
 
+    /// Specification test that `clock` holds no event of the producer of `id` with the same
+    /// or a larger sequence number.
+    pub open spec fn spec_precedes(clock: CausalClock, id: EventId) -> bool {
+        match clock.spec_lookup(id.spec_producer()) {
+            Some(ancestor) => ancestor.spec_seq() < id.spec_seq(),
+            None => true,
+        }
+    }
+
     /// Verify same-producer causal monotonicity for `proposed` against one cause's
     /// [`CausalClock`].
     ///
@@ -545,10 +560,7 @@ verin::verus! {
         proposed: EventId,
     ) -> (out: Result<(), EventId>)
         ensures
-            out is Ok <==> match clock.spec_lookup(proposed.spec_producer()) {
-                Some(anc) => anc.spec_seq() < proposed.spec_seq(),
-                None => true,
-            },
+            out is Ok <==> spec_precedes(*clock, proposed),
             out matches Err(anc) ==> (
                 clock.spec_lookup(proposed.spec_producer()) == Some(anc)
                 && anc.spec_producer() == proposed.spec_producer()
@@ -927,6 +939,39 @@ verin::verus! {
         CausalClock { entries: out }
     }
 
+    /// Specification of the merge of `cause_clocks` with the new event `id`: every other
+    /// producer maps to its highest-sequence ancestor across all of the clocks.
+    pub open spec fn spec_is_merged_clock(
+        out: CausalClock,
+        cause_clocks: Seq<&CausalClock>,
+        id: EventId,
+    ) -> bool {
+        out.spec_lookup(id.spec_producer()) == Some(id)
+            && forall|p: u16|
+                p != id.spec_producer() ==> (
+                    ((#[trigger] out.spec_lookup(p)) is Some
+                        <==> exists|c: int|
+                            0 <= c && c < cause_clocks.len()
+                                && (#[trigger] cause_clocks[c]).spec_lookup(p) is Some)
+                    && (match out.spec_lookup(p) {
+                        Some(best) => (
+                            best.spec_producer() == p
+                            && (forall|c: int|
+                                0 <= c && c < cause_clocks.len()
+                                    ==> match (#[trigger] cause_clocks[c]).spec_lookup(p)
+                                    {
+                                        Some(ev) => ev.spec_seq() <= best.spec_seq(),
+                                        None => true,
+                                    })
+                            && (exists|c: int|
+                                0 <= c && c < cause_clocks.len()
+                                    && (#[trigger] cause_clocks[c]).spec_lookup(p) == Some(best))
+                        ),
+                        None => true,
+                    })
+                )
+    }
+
     /// Merge all direct-cause [`CausalClock`]s in `cause_clocks` and insert `id`,
     /// proving that every non-`id` producer maps to the exact maximum-sequence ancestor
     /// across the direct causes and `id.producer()` maps to `id`.
@@ -935,30 +980,7 @@ verin::verus! {
         id: EventId,
     ) -> (out: CausalClock)
         ensures
-            out.spec_lookup(id.spec_producer()) == Some(id),
-            forall|p: u16|
-                p != id.spec_producer() ==> (
-                    ((#[trigger] out.spec_lookup(p)) is Some
-                        <==> exists|c: int|
-                            0 <= c && c < cause_clocks@.len()
-                                && (#[trigger] cause_clocks@[c]).spec_lookup(p) is Some)
-                    && (match out.spec_lookup(p) {
-                        Some(best) => (
-                            best.spec_producer() == p
-                            && (forall|c: int|
-                                0 <= c && c < cause_clocks@.len()
-                                    ==> match (#[trigger] cause_clocks@[c]).spec_lookup(p)
-                                    {
-                                        Some(ev) => ev.spec_seq() <= best.spec_seq(),
-                                        None => true,
-                                    })
-                            && (exists|c: int|
-                                0 <= c && c < cause_clocks@.len()
-                                    && (#[trigger] cause_clocks@[c]).spec_lookup(p) == Some(best))
-                        ),
-                        None => true,
-                    })
-                ),
+            spec_is_merged_clock(out, cause_clocks@, id),
     {
         let mut acc = CausalClock::empty();
         let mut idx: usize = 0;
@@ -1197,8 +1219,7 @@ impl RejectedIdSet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventLog<E> {
     accepted: Vec<Accepted<E>>,
-    accepted_index: BTreeMap<EventId, usize>,
-    causal_clocks: Vec<CausalClock>,
+    causal_index: CausalIndex,
     rejected: RejectedIdSet,
     max_events: EventCapacity,
 }
@@ -1230,8 +1251,7 @@ impl<E> EventLog<E> {
     pub const fn with_limits(max_events: EventCapacity, max_rejected: EventCapacity) -> Self {
         Self {
             accepted: Vec::new(),
-            accepted_index: BTreeMap::new(),
-            causal_clocks: Vec::new(),
+            causal_index: CausalIndex::new(),
             rejected: RejectedIdSet::new(max_rejected),
             max_events,
         }
@@ -1263,14 +1283,14 @@ impl<E> EventLog<E> {
     #[inline]
     #[must_use]
     pub fn get(&self, id: EventId) -> Option<&Accepted<E>> {
-        self.accepted_index.get(&id).and_then(|&idx| self.accepted.get(idx))
+        self.causal_index.position(id).and_then(|idx| self.accepted.get(idx))
     }
 
     /// Return `true` when `id` exists in the accepted history.
     #[inline]
     #[must_use]
     pub fn contains_accepted(&self, id: EventId) -> bool {
-        self.accepted_index.contains_key(&id)
+        self.causal_index.position(id).is_some()
     }
 
     /// Return `true` when `id` was permanently consumed by a refusal.
@@ -1327,7 +1347,7 @@ impl<E> EventLog<E> {
         }
         let mut seen = BTreeSet::new();
         for &id in ids {
-            let Some(&idx) = self.accepted_index.get(&id) else {
+            let Some(idx) = self.causal_index.position(id) else {
                 return false;
             };
             if seen.contains(&id) {
@@ -1395,7 +1415,7 @@ impl<E> EventLog<E> {
     {
         let Proposal { id, payload, diagnostic: _ } = proposal;
         match self.check_causal(id, &payload) {
-            Ok((clock, depth)) => {
+            Ok(causes) => {
                 if let Err(domain_err) = domain_check(self, &payload) {
                     let Ok(slot) = self.rejected.try_reserve_fresh(id) else {
                         return Ok(Err(Refusal::CapacityExceeded));
@@ -1406,9 +1426,9 @@ impl<E> EventLog<E> {
                     return Ok(Err(refusal));
                 }
 
-                let accepted = Accepted::new(id, payload, depth);
+                let accepted = Accepted::new(id, payload, causes.depth());
                 persist(Ok(&accepted))?;
-                self.commit_prepared_accepted(accepted.clone(), clock);
+                self.commit_prepared_accepted(accepted.clone(), causes);
                 Ok(Ok(accepted))
             }
             Err(refusal) => {
@@ -1441,9 +1461,9 @@ impl<E> EventLog<E> {
         E: CausalRecord + Clone,
     {
         match self.check_causal(id, &payload) {
-            Ok((clock, depth)) => {
-                let accepted = Accepted::new(id, payload, depth);
-                self.commit_prepared_accepted(accepted.clone(), clock);
+            Ok(causes) => {
+                let accepted = Accepted::new(id, payload, causes.depth());
+                self.commit_prepared_accepted(accepted.clone(), causes);
                 Ok(accepted)
             }
             Err(refusal) => {
@@ -1468,7 +1488,7 @@ impl<E> EventLog<E> {
         &mut self,
         id: EventId,
     ) -> Result<(), Refusal<core::convert::Infallible>> {
-        if self.accepted_index.contains_key(&id) {
+        if self.contains_accepted(id) {
             return Err(Refusal::RepeatedAcceptedId(id));
         }
         self.rejected.try_insert(id).map(|_| ()).map_err(|_| Refusal::CapacityExceeded)
@@ -1490,7 +1510,7 @@ impl<E> EventLog<E> {
         &mut self,
         id: EventId,
     ) -> Result<RejectedIdSlot<'_>, Refusal<core::convert::Infallible>> {
-        if self.accepted_index.contains_key(&id) {
+        if self.contains_accepted(id) {
             return Err(Refusal::RepeatedAcceptedId(id));
         }
         if self.rejected.contains(id) {
@@ -1508,15 +1528,11 @@ impl<E> EventLog<E> {
         }
     }
 
-    fn check_causal<D>(
-        &self,
-        id: EventId,
-        payload: &E,
-    ) -> Result<(CausalClock, CausalDepth), Refusal<D>>
+    fn check_causal<D>(&self, id: EventId, payload: &E) -> Result<ResolvedCauses, Refusal<D>>
     where
         E: CausalRecord,
     {
-        if self.accepted_index.contains_key(&id) {
+        if self.contains_accepted(id) {
             return Err(Refusal::RepeatedAcceptedId(id));
         }
         if self.rejected.contains(id) {
@@ -1526,36 +1542,17 @@ impl<E> EventLog<E> {
             return Err(Refusal::CapacityExceeded);
         }
 
-        let causes = payload.causes();
-        let mut cause_clocks = Vec::with_capacity(causes.len());
-        let mut cause_depths = Vec::with_capacity(causes.len());
-
-        for &cause_id in causes {
-            let Some(&cause_idx) = self.accepted_index.get(&cause_id) else {
-                return Err(Refusal::MissingCause(cause_id));
-            };
-
-            let cause_clock = &self.causal_clocks[cause_idx];
-            if let Err(ancestor) = check_causal_clock_monotonic(cause_clock, id) {
-                return Err(Refusal::NonMonotonicProducerCause { proposed: id, cause: ancestor });
+        self.causal_index.resolve(id, payload.causes()).map_err(|refusal| match refusal {
+            CauseRefusal::Missing(cause) => Refusal::MissingCause(cause),
+            CauseRefusal::NonMonotonic(cause) => {
+                Refusal::NonMonotonicProducerCause { proposed: id, cause }
             }
-
-            cause_clocks.push(cause_clock);
-            cause_depths.push(self.accepted[cause_idx].depth());
-        }
-
-        let clock = merge_causal_clock(&cause_clocks, id);
-        let depth = compute_next_depth_bounded(&cause_depths);
-
-        Ok((clock, depth))
+        })
     }
 
-    fn commit_prepared_accepted(&mut self, accepted: Accepted<E>, clock: CausalClock) {
-        let id = accepted.id();
-        let next_idx = self.accepted.len();
+    fn commit_prepared_accepted(&mut self, accepted: Accepted<E>, causes: ResolvedCauses) {
+        self.causal_index.insert(self.accepted.len(), causes);
         self.accepted.push(accepted);
-        self.accepted_index.insert(id, next_idx);
-        self.causal_clocks.push(clock);
     }
 }
 
