@@ -991,8 +991,10 @@ fn reap_joined_worker(
     exited_tx: &mpsc::SyncSender<()>,
 ) {
     if let Ok(worker) = handle_rx.recv() {
-        drop(worker.join());
+        let joined = worker.join();
         let _ = exited_tx.send(());
+        // What a panic carries is dropped here, and that may panic as well.
+        let _dropped = without_unwinding(move || drop(joined));
     }
 }
 

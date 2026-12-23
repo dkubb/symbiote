@@ -25,7 +25,7 @@ use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, FailedTries,
     MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, Orphan, ProcessError, ProcessExit,
     ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
-    SpawnedProcess, adopt_orphan,
+    SpawnedProcess, adopt_orphan, without_unwinding,
 };
 use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 
@@ -2107,8 +2107,10 @@ fn reap_joined_http_worker(
     exited_tx: &mpsc::SyncSender<()>,
 ) {
     if let Ok(worker) = handle_rx.recv() {
-        drop(worker.join());
+        let joined = worker.join();
         let _ = exited_tx.send(());
+        // What a panic carries is dropped here, and that may panic as well.
+        let _dropped = without_unwinding(move || drop(joined));
     }
 }
 

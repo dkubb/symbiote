@@ -4481,3 +4481,34 @@ mod orphaned_exchange {
         }
     }
 }
+
+/// The end is told first. Then what the panic carries is dropped, which may panic as well.
+#[test]
+fn http_worker_is_reaped_though_the_payload_of_its_panic_panics() {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::sync::mpsc;
+
+    /// Notes whether the end was told before this is dropped, and then panics.
+    struct PanicsWhenDropped {
+        exited_rx: mpsc::Receiver<()>,
+        was_told_tx: mpsc::Sender<bool>,
+    }
+
+    impl Drop for PanicsWhenDropped {
+        fn drop(&mut self) {
+            let _ = self.was_told_tx.send(self.exited_rx.try_recv().is_ok());
+            resume_unwind(Box::new("planted panic of a payload"));
+        }
+    }
+
+    let (handle_tx, handle_rx) = mpsc::channel();
+    let (exited_tx, exited_rx) = mpsc::sync_channel(1);
+    let (was_told_tx, was_told_rx) = mpsc::channel();
+    let payload = PanicsWhenDropped { exited_rx, was_told_tx };
+    let worker = std::thread::spawn(move || resume_unwind(Box::new(payload)));
+    assert!(handle_tx.send(worker).is_ok());
+    let reaped =
+        catch_unwind(AssertUnwindSafe(|| super::reap_joined_http_worker(&handle_rx, &exited_tx)));
+    assert!(reaped.is_ok());
+    assert_eq!(was_told_rx.try_recv(), Ok(true));
+}

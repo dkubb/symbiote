@@ -66,6 +66,7 @@ pub use crate::runner::{
     StdinDeliveryState, TerminationProofBasis, ThreadedProcessHandle, ThreadedProcessSpawner,
     WorkingDir, ZeroExitCodeError,
 };
+pub use crate::unwinding::without_unwinding;
 pub use crate::worker::{
     CliFailureClass, CliFailureDiagnostic, CliFailureDiagnosticError, CliFailureSummary,
     CliFailureSummaryError, CliWorkerPort, ConcurrentCliWorkerPort, MAX_FAILURE_SUMMARY_BYTES,

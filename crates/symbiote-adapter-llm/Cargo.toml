@@ -52,6 +52,10 @@ name = "adapter_llm_scenarios"
 path = "tests/integration/adapter_llm_scenarios.rs"
 
 [[test]]
+name = "panicking_payload"
+path = "tests/integration/panicking_payload.rs"
+
+[[test]]
 name = "late_cancel"
 path = "tests/integration/late_cancel.rs"
 

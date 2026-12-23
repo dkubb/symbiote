@@ -68,6 +68,10 @@ name = "orphan_limit"
 path = "tests/integration/orphan_limit.rs"
 
 [[test]]
+name = "panicking_payload"
+path = "tests/integration/panicking_payload.rs"
+
+[[test]]
 name = "late_cancel"
 path = "tests/integration/late_cancel.rs"
 
