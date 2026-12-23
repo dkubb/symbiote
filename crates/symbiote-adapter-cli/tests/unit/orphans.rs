@@ -1,14 +1,15 @@
 use core::num::NonZeroU16;
 use std::io;
-use std::panic::resume_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use symbiote_runtime::{
     BoundedResourceKind, ClockPort as _, ManualClock, RecordingSoftLimitObserver, SoftLimitCrossing,
 };
 
-use super::{FailedTries, Next, Orphan, OrphanPool, Task};
+use super::{FailedTries, LastStop, Next, Orphan, OrphanPool, Task};
 
 type Pool = Arc<OrphanPool<Arc<ManualClock>>>;
 
@@ -303,4 +304,58 @@ fn limits_follow_from_the_most_jobs_of_one_session() {
     assert_eq!((jobs(1_024), jobs(1_025)), (Some(true), Some(false)));
     let kind = BoundedResourceKind::UnconfirmedRuns;
     assert_eq!((kind.expected_worst_case(), kind.hard_ceiling()), (1_024, 2 * 1_024));
+}
+
+/// A handle that counts what is done with it.
+struct Handle {
+    needs_cleanup: fn() -> bool,
+    tries: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Orphan for Handle {
+    fn try_confirm_stopped(&mut self, _: FailedTries) -> bool {
+        let _ = self.tries.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    fn needs_cleanup(&self) -> bool {
+        (self.needs_cleanup)()
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.drops.fetch_add(1, Ordering::AcqRel);
+        resume_unwind(Box::new("planted panic of a destructor"));
+    }
+}
+
+/// If the handle can't say whether its run still needs cleanup, it is treated as if it does.
+#[test]
+fn last_handle_goes_to_the_pool_unless_its_run_has_stopped() {
+    let panics = || resume_unwind(Box::new("planted panic of a question"));
+    for (needs_cleanup, has_stopped, expected_tries) in [
+        ((|| true) as fn() -> bool, false, 1),
+        (panics, false, 1),
+        (|| false, false, 0),
+        (|| true, true, 0),
+    ] {
+        let (tries, drops) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let handle = Handle { needs_cleanup, tries: Arc::clone(&tries), drops: Arc::clone(&drops) };
+        let mut last = LastStop::new(Some(handle));
+        let dropped = catch_unwind(AssertUnwindSafe(move || {
+            if has_stopped {
+                last.drop_stopped();
+            }
+            drop(last);
+        }));
+        assert!(dropped.is_ok());
+        let started = Instant::now();
+        while drops.load(Ordering::Acquire) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "the handle is never dropped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(tries.load(Ordering::Acquire), expected_tries);
+    }
 }

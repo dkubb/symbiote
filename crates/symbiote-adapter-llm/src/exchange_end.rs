@@ -1,5 +1,7 @@
 //! What the end of a transport call proves about the exchange that it may have started.
 
+use symbiote_adapter_cli::LastStop;
+
 use crate::transport::{
     BoxedSpawnedHttpRequest, HttpResponse, HttpStopStatus, SpawnedHttpRequest as _, TransportError,
     TransportFailure,
@@ -56,7 +58,7 @@ impl ExchangeStopped {
 #[derive(Debug)]
 pub(crate) struct UnconfirmedExchange {
     pub(crate) error: TransportError,
-    pub(crate) stop_handle: Option<BoxedSpawnedHttpRequest>,
+    pub(crate) stop_handle: LastStop<BoxedSpawnedHttpRequest>,
 }
 
 impl TransportError {
@@ -87,9 +89,11 @@ impl TransportFailure {
     ) -> Result<(TransportError, ExchangeStopped), UnconfirmedExchange> {
         match self {
             Self::Terminal(error) if error.confirms_stop() => Ok((error, ExchangeStopped(()))),
-            Self::Terminal(error) => Err(UnconfirmedExchange { error, stop_handle: None }),
+            Self::Terminal(error) => {
+                Err(UnconfirmedExchange { error, stop_handle: LastStop::new(None) })
+            }
             Self::Unconfirmed { error, stop_handle } => {
-                Err(UnconfirmedExchange { error, stop_handle })
+                Err(UnconfirmedExchange { error, stop_handle: LastStop::new(stop_handle) })
             }
         }
     }
@@ -120,7 +124,7 @@ impl ExchangeEnd {
     pub(crate) const fn panicked() -> Self {
         Self::Unconfirmed(UnconfirmedExchange {
             error: TransportError::TransportPanicked,
-            stop_handle: None,
+            stop_handle: LastStop::new(None),
         })
     }
 

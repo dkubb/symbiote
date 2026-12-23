@@ -32,7 +32,7 @@ use crate::cgroup::{
     prepare_os_cgroup_leaf,
 };
 use crate::env_policy::ChildEnvPolicy;
-use crate::orphans::{FailedTries, Orphan, admits_new_run, adopt_orphan};
+use crate::orphans::{FailedTries, LastStop, Orphan, admits_new_run, adopt_orphan};
 use crate::unwinding::without_unwinding;
 
 pub use self::containment::{
@@ -110,6 +110,10 @@ impl Orphan for BoxedSpawnedProcess {
         };
         status.is_confirmed()
     }
+
+    fn needs_cleanup(&self) -> bool {
+        self.adopt_orphan_on_drop()
+    }
 }
 
 impl<C: ManagedChildPort + Send> Orphan for ManagedProcess<C, SystemClock> {
@@ -127,11 +131,7 @@ fn adopt_failure_stop_handle(failure: ProcessFailure) -> ProcessError {
     match failure {
         ProcessFailure::Terminal(error) => error,
         ProcessFailure::Unconfirmed { error, stop_handle } => {
-            if let Some(handle) = stop_handle
-                && handle.adopt_orphan_on_drop()
-            {
-                adopt_orphan(Box::new(handle));
-            }
+            drop(LastStop::new(stop_handle));
             error
         }
     }
@@ -1028,7 +1028,7 @@ enum ThreadedStopState {
     },
     Unconfirmed {
         error: Option<ProcessError>,
-        stop: Option<BoxedSpawnedProcess>,
+        stop: LastStop<BoxedSpawnedProcess>,
         resource: RunResource,
     },
 }
@@ -1108,7 +1108,9 @@ impl ThreadedProcessHandle {
         if !self.absorb_end() {
             return ProcessStopStatus::StillRunning;
         }
-        if let ThreadedStopState::Unconfirmed { stop: Some(stop), .. } = &mut self.state {
+        if let ThreadedStopState::Unconfirmed { stop: held, .. } = &mut self.state
+            && let Some(stop) = held.as_mut()
+        {
             let status = if after_kill_exhaustion {
                 stop.poll_stop_status_after_kill_exhaustion()
             } else {
@@ -1117,6 +1119,7 @@ impl ThreadedProcessHandle {
             let Some(witness) = status.termination() else {
                 return status;
             };
+            held.drop_stopped();
             self.state =
                 ThreadedStopState::Stopped { witness, result: status.into_output().map(Ok) };
         }
@@ -1168,10 +1171,10 @@ impl SpawnedProcess for ThreadedProcessHandle {
                     .to_owned(),
             ));
         }
-        let ThreadedStopState::Unconfirmed { stop, .. } = &mut self.state else {
+        let ThreadedStopState::Unconfirmed { stop: held, .. } = &mut self.state else {
             return Ok(());
         };
-        let Some(stop) = stop else {
+        let Some(stop) = held.as_mut() else {
             return Err(ProcessError::UnconfirmedTermination(
                 "process termination remains unconfirmed without a stop handle".to_owned(),
             ));
@@ -1183,6 +1186,7 @@ impl SpawnedProcess for ThreadedProcessHandle {
                 "stop handle did not confirm termination after kill".to_owned(),
             ));
         };
+        held.drop_stopped();
         self.state = ThreadedStopState::Stopped { witness, result: status.into_output().map(Ok) };
         Ok(())
     }

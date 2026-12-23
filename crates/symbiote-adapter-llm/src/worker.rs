@@ -5,7 +5,7 @@
 use core::num::NonZeroU8;
 use std::collections::{BTreeMap, VecDeque};
 
-use symbiote_adapter_cli::{RunVerdict, StoppedRun};
+use symbiote_adapter_cli::{LastStop, RunVerdict, StoppedRun};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_provider_contract::{
@@ -513,14 +513,6 @@ verin::verus! {
     }
 }
 
-struct UnconfirmedHttpSlot(Option<BoxedSpawnedHttpRequest>);
-
-impl core::fmt::Debug for UnconfirmedHttpSlot {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("UnconfirmedHttpSlot").field(&self.0.is_some()).finish()
-    }
-}
-
 /// Return whether either time limit of a `Job` has passed on `clock`.
 fn is_expired(
     deadline: MonotonicInstant,
@@ -534,7 +526,7 @@ fn is_expired(
 
 #[derive(Debug)]
 struct UnconfirmedHttpStop {
-    handle: UnconfirmedHttpSlot,
+    handle: LastStop<BoxedSpawnedHttpRequest>,
     reason: FailureKind,
 }
 
@@ -543,7 +535,7 @@ impl UnconfirmedHttpStop {
     /// `Job` has been reached by now, it is kept as timed out, whatever the error says.
     fn after_failed_exchange(
         error: &TransportError,
-        handle: Option<BoxedSpawnedHttpRequest>,
+        handle: LastStop<BoxedSpawnedHttpRequest>,
         deadline: MonotonicInstant,
         deadline_epoch_ms: Option<EpochMillis>,
         clock: &dyn ClockPort,
@@ -553,13 +545,14 @@ impl UnconfirmedHttpStop {
         } else {
             map_transport_error(error)
         };
-        Self { handle: UnconfirmedHttpSlot(handle), reason }
+        Self { handle, reason }
     }
 
     fn poll_confirmed(&mut self, job_id: JobId) -> Option<WorkerReport<String>> {
-        let handle = self.handle.0.as_mut()?;
+        let handle = self.handle.as_mut()?;
         match handle.poll_stop_status_after_cancel_exhaustion() {
             HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
+                self.handle.drop_stopped();
                 Some(WorkerReport::Failed { job: job_id, reason: self.reason })
             }
             HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => None,

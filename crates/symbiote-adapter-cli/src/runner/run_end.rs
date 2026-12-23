@@ -1,5 +1,7 @@
 //! What the end of a runner call proves about the process that it may have started.
 
+use crate::orphans::LastStop;
+
 use super::{BoxedSpawnedProcess, ProcessError, ProcessFailure, ProcessOutput};
 
 verin::verus! {
@@ -23,7 +25,7 @@ impl RunStopped {
 #[derive(Debug)]
 pub(crate) struct UnconfirmedRun {
     pub(crate) error: ProcessError,
-    pub(crate) stop_handle: Option<BoxedSpawnedProcess>,
+    pub(crate) stop_handle: LastStop<BoxedSpawnedProcess>,
 }
 
 impl ProcessError {
@@ -52,8 +54,12 @@ impl ProcessFailure {
     pub(crate) fn confirm_stop(self) -> Result<(ProcessError, RunStopped), UnconfirmedRun> {
         match self {
             Self::Terminal(error) if error.confirms_stop() => Ok((error, RunStopped(()))),
-            Self::Terminal(error) => Err(UnconfirmedRun { error, stop_handle: None }),
-            Self::Unconfirmed { error, stop_handle } => Err(UnconfirmedRun { error, stop_handle }),
+            Self::Terminal(error) => {
+                Err(UnconfirmedRun { error, stop_handle: LastStop::new(None) })
+            }
+            Self::Unconfirmed { error, stop_handle } => {
+                Err(UnconfirmedRun { error, stop_handle: LastStop::new(stop_handle) })
+            }
         }
     }
 }
@@ -81,7 +87,10 @@ impl RunEnd {
 
     /// Return the end of a call that never returned.
     pub(super) const fn panicked() -> Self {
-        Self::Unconfirmed(UnconfirmedRun { error: ProcessError::RunnerPanicked, stop_handle: None })
+        Self::Unconfirmed(UnconfirmedRun {
+            error: ProcessError::RunnerPanicked,
+            stop_handle: LastStop::new(None),
+        })
     }
 
     /// Drop the result of a call whose cancel came before its thread had looked at the result, but

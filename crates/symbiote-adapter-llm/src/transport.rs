@@ -23,9 +23,9 @@ use std::thread;
 
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, FailedTries,
-    MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, Orphan, ProcessError, ProcessExit,
+    LastStop, MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, Orphan, ProcessError, ProcessExit,
     ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
-    SpawnedProcess, adopt_orphan, without_unwinding,
+    SpawnedProcess, without_unwinding,
 };
 use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 
@@ -980,9 +980,7 @@ fn adopt_transport_failure_stop_handle(failure: TransportFailure) -> TransportEr
     match failure {
         TransportFailure::Terminal(error) => error,
         TransportFailure::Unconfirmed { error, stop_handle } => {
-            if let Some(handle) = stop_handle {
-                adopt_orphan(Box::new(handle));
-            }
+            drop(LastStop::new(stop_handle));
             error
         }
     }
@@ -2133,7 +2131,7 @@ fn reap_joined_http_worker_with_signal(
 enum ThreadedHttpStopState {
     Running,
     Stopped(ExchangeStopped, Option<Result<HttpResponse, TransportError>>),
-    Unconfirmed { error: Option<TransportError>, stop: Option<BoxedSpawnedHttpRequest> },
+    Unconfirmed { error: Option<TransportError>, stop: LastStop<BoxedSpawnedHttpRequest> },
 }
 
 impl ThreadedHttpStopState {
@@ -2211,14 +2209,19 @@ impl ThreadedHttpHandle {
         if !self.absorb_end() {
             return HttpStopStatus::StillRunning;
         }
-        if let ThreadedHttpStopState::Unconfirmed { stop: Some(stop), .. } = &mut self.state {
+        if let ThreadedHttpStopState::Unconfirmed { stop: held, .. } = &mut self.state
+            && let Some(stop) = held.as_mut()
+        {
             let asked = if after_cancel_exhaustion {
                 ExchangeStopped::by_status_after_cancel_exhaustion(stop)
             } else {
                 ExchangeStopped::by_status(stop)
             };
             match asked {
-                Ok(stopped) => self.state = ThreadedHttpStopState::of_stop(stopped),
+                Ok(stopped) => {
+                    held.drop_stopped();
+                    self.state = ThreadedHttpStopState::of_stop(stopped);
+                }
                 Err(status) => return status,
             }
         }
@@ -2268,15 +2271,17 @@ impl SpawnedHttpRequest for ThreadedHttpHandle {
                     .to_owned(),
             ));
         }
-        let ThreadedHttpStopState::Unconfirmed { stop, .. } = &mut self.state else {
+        let ThreadedHttpStopState::Unconfirmed { stop: held, .. } = &mut self.state else {
             return Ok(());
         };
-        let Some(stop) = stop else {
+        let Some(stop) = held.as_mut() else {
             return Err(TransportError::UnconfirmedTermination(
                 "HTTP exchange termination remains unconfirmed without a stop handle".to_owned(),
             ));
         };
-        self.state = ThreadedHttpStopState::of_stop(ExchangeStopped::by_cancel(stop)?);
+        let stopped = ExchangeStopped::by_cancel(stop)?;
+        held.drop_stopped();
+        self.state = ThreadedHttpStopState::of_stop(stopped);
         Ok(())
     }
 

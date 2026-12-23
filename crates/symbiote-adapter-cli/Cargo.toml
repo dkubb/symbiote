@@ -72,6 +72,10 @@ name = "panicking_payload"
 path = "tests/integration/panicking_payload.rs"
 
 [[test]]
+name = "lost_stop_handle"
+path = "tests/integration/lost_stop_handle.rs"
+
+[[test]]
 name = "late_cancel"
 path = "tests/integration/late_cancel.rs"
 

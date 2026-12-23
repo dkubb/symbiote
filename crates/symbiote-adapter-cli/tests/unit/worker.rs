@@ -1415,9 +1415,8 @@ mod cli_worker_port {
 
             use super::super::super::{
                 CliFailureKind, CodexSchemaTempFile, SchemaSweepCursor, UnconfirmedCliStop,
-                UnconfirmedProcessSlot, effective_cli_timeout, is_ascii_digits,
-                parse_codex_schema_dir_pid, sweep_stale_schema_dirs_with_cursor,
-                try_remove_stale_schema_dir,
+                effective_cli_timeout, is_ascii_digits, parse_codex_schema_dir_pid,
+                sweep_stale_schema_dirs_with_cursor, try_remove_stale_schema_dir,
             };
 
             static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1482,10 +1481,8 @@ mod cli_worker_port {
                 drop(fs::remove_dir_all(&root));
             }
 
-            let slot_none = UnconfirmedProcessSlot(None);
-            assert!(format!("{slot_none:?}").contains("false"));
             let mut stop_none = UnconfirmedCliStop {
-                handle: slot_none,
+                handle: crate::LastStop::new(None),
                 diagnostic: CliFailureDiagnostic::from_kind(CliFailureKind::PollFailed, None),
                 _schema_file: None,
             };

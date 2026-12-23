@@ -110,6 +110,55 @@ pub trait Orphan: Send {
     /// After [`FailedTries::Many`] it must ask in the way that is meant for exhausted kills. Some
     /// runs can only be confirmed in that way.
     fn try_confirm_stopped(&mut self, failed: FailedTries) -> bool;
+
+    /// Return `false` if it may simply be dropped, as a simulated run that has no real process.
+    fn needs_cleanup(&self) -> bool {
+        true
+    }
+}
+
+/// The only stop handle of a run that may still go on.
+///
+/// If it is dropped before its run has stopped, the handle goes to the pool. So it can't get lost,
+/// such as in a channel that nobody reads any more, or in a worker that is dropped.
+#[derive(Debug)]
+pub struct LastStop<H: Orphan + 'static>(Option<H>);
+
+impl<H: Orphan + 'static> LastStop<H> {
+    /// Hold `stop`, if the run left one.
+    pub const fn new(stop: Option<H>) -> Self {
+        Self(stop)
+    }
+
+    /// Borrow the handle to ask it.
+    pub const fn as_ref(&self) -> Option<&H> {
+        self.0.as_ref()
+    }
+
+    /// Borrow the handle to use it.
+    pub const fn as_mut(&mut self) -> Option<&mut H> {
+        self.0.as_mut()
+    }
+
+    /// Drop the handle, because its run has stopped.
+    pub fn drop_stopped(&mut self) {
+        let stop = self.0.take();
+        // The run has stopped, also if the injected destructor panics.
+        let _dropped = without_unwinding(move || drop(stop));
+    }
+}
+
+impl<H: Orphan + 'static> Drop for LastStop<H> {
+    fn drop(&mut self) {
+        // The handle is injected, and this may run while a panic unwinds.
+        if let Some(stop) = self.0.take() {
+            if without_unwinding(|| stop.needs_cleanup()).unwrap_or(true) {
+                adopt_orphan(Box::new(stop));
+            } else {
+                let _dropped = without_unwinding(move || drop(stop));
+            }
+        }
+    }
 }
 
 struct Kept {

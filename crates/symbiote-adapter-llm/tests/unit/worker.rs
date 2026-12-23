@@ -566,13 +566,11 @@ mod open_responses_worker_port {
     fn sync_worker_matrix_covers_execute_cancel_ownership_and_retention() {
         use symbiote_runtime::{EpochMillis, WorkerRetentionState};
 
-        use super::super::{StoppingCancelAttempts, UnconfirmedHttpSlot};
+        use super::super::StoppingCancelAttempts;
 
         assert!(StoppingCancelAttempts::from_str("1").is_ok());
         assert!(StoppingCancelAttempts::from_str("0").is_err());
         assert!(StoppingCancelAttempts::from_str("nope").is_err());
-        let empty_slot = UnconfirmedHttpSlot(None);
-        assert!(format!("{empty_slot:?}").contains("false"));
 
         let checked = sample_config(false).zip(sync_ok_http_response()).map(|(cfg, resp)| {
             let clock = Arc::new(ManualClock::at_epoch(

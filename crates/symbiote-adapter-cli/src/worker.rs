@@ -19,6 +19,7 @@ use symbiote_runtime::{
 };
 
 use crate::answer_rule::{AnswerJudgement, AnswerRule, RefusedAnswer};
+use crate::orphans::LastStop;
 use crate::provider::{
     CliArg, CliGatewayError, CliProviderConfig, CliProviderKind,
     build_command_spec_with_output_schema, extract_cli_assistant_text,
@@ -1253,17 +1254,9 @@ fn effective_cli_timeout(
     }
 }
 
-struct UnconfirmedProcessSlot(Option<BoxedSpawnedProcess>);
-
-impl core::fmt::Debug for UnconfirmedProcessSlot {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("UnconfirmedProcessSlot").field(&self.0.is_some()).finish()
-    }
-}
-
 #[derive(Debug)]
 struct UnconfirmedCliStop {
-    handle: UnconfirmedProcessSlot,
+    handle: LastStop<BoxedSpawnedProcess>,
     diagnostic: CliFailureDiagnostic,
     _schema_file: Option<CodexSchemaTempFile>,
 }
@@ -1273,7 +1266,7 @@ impl UnconfirmedCliStop {
     /// `Job` has been reached by now, it is kept as timed out, whatever the error says.
     fn after_failed_run(
         error: &ProcessError,
-        handle: Option<BoxedSpawnedProcess>,
+        handle: LastStop<BoxedSpawnedProcess>,
         schema_file: Option<CodexSchemaTempFile>,
         deadline: MonotonicInstant,
         deadline_epoch_ms: Option<EpochMillis>,
@@ -1285,17 +1278,18 @@ impl UnconfirmedCliStop {
         } else {
             diagnostic_from_process_error(error)
         };
-        Self { handle: UnconfirmedProcessSlot(handle), diagnostic, _schema_file: schema_file }
+        Self { handle, diagnostic, _schema_file: schema_file }
     }
 
     fn poll_confirmed(
         &mut self,
         job_id: JobId,
     ) -> Option<(WorkerReport<String>, CliFailureDiagnostic)> {
-        let handle = self.handle.0.as_mut()?;
+        let handle = self.handle.as_mut()?;
         match handle.poll_stop_status_after_kill_exhaustion() {
             ProcessStopStatus::ConfirmedStopped(_)
             | ProcessStopStatus::ConfirmedWithOutput { .. } => {
+                self.handle.drop_stopped();
                 let diag = self.diagnostic.clone();
                 let report = WorkerReport::Failed { job: job_id, reason: diag.reason() };
                 Some((report, diag))
