@@ -1392,6 +1392,17 @@ struct LiveExchange<H> {
 }
 
 impl<H: SpawnedHttpRequest> LiveExchange<H> {
+    /// Cancel the exchange, and return the response if it had already finished.
+    fn cancel_and_take_response(handle: &mut H) -> Result<Option<HttpResponse>, TransportError> {
+        handle.cancel()?;
+        Ok(match handle.poll_stop_status() {
+            HttpStopStatus::ConfirmedWithResponse(response) => Some(response),
+            HttpStopStatus::ConfirmedStopped
+            | HttpStopStatus::StillRunning
+            | HttpStopStatus::Inconclusive => None,
+        })
+    }
+
     fn poll_step<C: ClockPort, P: NativeProviderConfig>(
         &mut self,
         job_id: JobId,
@@ -1465,11 +1476,11 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         clock: &C,
         config: &P,
     ) -> Option<CompletedHttpJob> {
-        if self.handle.cancel().is_ok() {
+        if let Ok(response) = Self::cancel_and_take_response(&mut self.handle) {
             return Some(Self::complete_after_confirmed_stop(
                 job_id,
                 reason,
-                None,
+                response.as_ref(),
                 clock,
                 config,
                 self.deadline,
@@ -1847,7 +1858,7 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
         let InFlightHttpJob::Exchange(live) = in_flight_job else {
             return;
         };
-        let effective_signal = match live.state {
+        let (effective_signal, response) = match live.state {
             LiveExchangeState::Stopping {
                 reason: HttpStopReason::PollFailure(_) | HttpStopReason::TimedOut,
                 ..
@@ -1859,7 +1870,7 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
             } => {
                 *held = merge_cancel_signal(Some(*held), signal);
                 let merged = *held;
-                if live.handle.cancel().is_err() {
+                let Ok(response) = LiveExchange::cancel_and_take_response(&mut live.handle) else {
                     if let Some(next) = attempts_remaining.decrement() {
                         *attempts_remaining = next;
                     } else {
@@ -1868,30 +1879,31 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
                         };
                     }
                     return;
-                }
-                merged
+                };
+                (merged, response)
             }
             LiveExchangeState::Running => {
-                if live.handle.cancel().is_err() {
+                let Ok(response) = LiveExchange::cancel_and_take_response(&mut live.handle) else {
                     live.state = LiveExchangeState::Stopping {
                         reason: HttpStopReason::Cancelled(signal),
                         attempts_remaining: StoppingCancelAttempts::MAX,
                     };
                     return;
-                }
-                signal
+                };
+                (signal, response)
             }
         };
         let done = LiveExchange::<S::Handle>::complete_after_confirmed_stop(
             job,
             HttpStopReason::Cancelled(effective_signal),
-            None,
+            response.as_ref(),
             &self.clock,
             &self.config,
             live.deadline,
             live.deadline_epoch_ms,
         );
         drop(self.in_flight.remove(&job));
+        self.usage.record_optional(done.accounting.as_ref());
         self.reports.push_back(done.report);
         if let Some(follow_up) = done.follow_up {
             self.reports.push_back(follow_up);

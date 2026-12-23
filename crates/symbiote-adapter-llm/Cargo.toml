@@ -48,6 +48,10 @@ name = "adapter_llm_scenarios"
 path = "tests/integration/adapter_llm_scenarios.rs"
 
 [[test]]
+name = "late_cancel"
+path = "tests/integration/late_cancel.rs"
+
+[[test]]
 name = "unconfirmed_stop"
 path = "tests/integration/unconfirmed_stop.rs"
 

@@ -15,20 +15,26 @@ use crate::transport::{
 pub(crate) struct ExchangeStopped(());
 
 impl ExchangeStopped {
-    /// Ask `stop` whether its exchange has stopped, and return what it says if it has not.
-    pub(crate) fn by_status(stop: &mut BoxedSpawnedHttpRequest) -> Result<Self, HttpStopStatus> {
+    /// Ask `stop` whether its exchange has stopped.
+    ///
+    /// Returns the response too, if the status has one, or the status if it doesn't confirm a stop.
+    pub(crate) fn by_status(
+        stop: &mut BoxedSpawnedHttpRequest,
+    ) -> Result<(Self, Option<HttpResponse>), HttpStopStatus> {
         Self::of_status(stop.poll_stop_status())
     }
 
     /// As [`Self::by_status`], after the last attempt to cancel the exchange.
     pub(crate) fn by_status_after_cancel_exhaustion(
         stop: &mut BoxedSpawnedHttpRequest,
-    ) -> Result<Self, HttpStopStatus> {
+    ) -> Result<(Self, Option<HttpResponse>), HttpStopStatus> {
         Self::of_status(stop.poll_stop_status_after_cancel_exhaustion())
     }
 
     /// Cancel the exchange behind `stop`, and then ask whether it has stopped.
-    pub(crate) fn by_cancel(stop: &mut BoxedSpawnedHttpRequest) -> Result<Self, TransportError> {
+    pub(crate) fn by_cancel(
+        stop: &mut BoxedSpawnedHttpRequest,
+    ) -> Result<(Self, Option<HttpResponse>), TransportError> {
         stop.cancel()?;
         Self::by_status(stop).map_err(|_| {
             TransportError::UnconfirmedTermination(
@@ -37,11 +43,10 @@ impl ExchangeStopped {
         })
     }
 
-    fn of_status(status: HttpStopStatus) -> Result<Self, HttpStopStatus> {
+    fn of_status(status: HttpStopStatus) -> Result<(Self, Option<HttpResponse>), HttpStopStatus> {
         match status {
-            HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
-                Ok(Self(()))
-            }
+            HttpStopStatus::ConfirmedStopped => Ok((Self(()), None)),
+            HttpStopStatus::ConfirmedWithResponse(response) => Ok((Self(()), Some(response))),
             HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => Err(status),
         }
     }
@@ -119,7 +124,8 @@ impl ExchangeEnd {
         })
     }
 
-    /// Drop the result of a cancelled call, but keep what is known about its exchange.
+    /// Drop the result of a call whose cancel came before its thread had looked at the result, but
+    /// keep what is known about its exchange. A cancel that comes later must not use this.
     pub(crate) fn without_result(self) -> Self {
         match self {
             Self::Stopped(stopped, _) => Self::Stopped(stopped, None),
