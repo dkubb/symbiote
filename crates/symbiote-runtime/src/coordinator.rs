@@ -108,14 +108,15 @@ mod persisted {
     use core::hash::Hash;
 
     use symbiote_context::{ContextItemBytes, ContextStore, EffectiveInput};
-    use symbiote_event_log::{Accepted, EventId, Proposal, Refusal};
+    use symbiote_event_log::{Accepted, EventId, Proposal};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, ExecutionView, Fact, JobId, KernelError,
     };
 
-    use crate::coordinator::RuntimeError;
-    use crate::domain::JobReportCursor;
+    use crate::coordinator::{ReportRefusalReason, RuntimeError, next_cursor_for};
+    use crate::domain::JobReportSeq;
     use crate::event_store::{AcceptedReportMetadata, EventLogStore};
+    use crate::worker::WorkerReport;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum FreshStoreCheck {
@@ -189,9 +190,24 @@ mod persisted {
         }
     }
 
+    /// Permission to let the worker forget one report.
+    ///
+    /// Only [`PersistedState`] gives one, after the store took what is kept of the report.
+    /// Three cases store nothing. A refusal for an [`EventId`] that the log already knows is
+    /// final without a record. A report without a sequence number has no cursor, so when it
+    /// is dropped, or is found in the log, there is nothing left to write.
+    #[must_use]
+    pub(super) struct Settled(());
+
     pub(super) enum PersistedOutcome {
-        Accepted(Accepted<Fact>),
-        Refused { id: EventId, refusal: Refusal<KernelError> },
+        Accepted(Accepted<Fact>, Settled),
+        Refused {
+            id: EventId,
+            reason: ReportRefusalReason,
+            settled: Settled,
+        },
+        /// The log has no room for the event or its refusal, so nothing was stored.
+        CapacityExceeded,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -327,22 +343,31 @@ mod persisted {
                 })
                 .map_err(|err| (err, origin))
                 .map(|outcome| match outcome {
-                    Ok(accepted) => PersistedOutcome::Accepted(accepted),
-                    Err(refusal) => PersistedOutcome::Refused { id: event_id, refusal },
+                    Ok(accepted) => PersistedOutcome::Accepted(accepted, Settled(())),
+                    Err(refusal) => match ReportRefusalReason::try_from_refusal(refusal) {
+                        Some(reason) => {
+                            PersistedOutcome::Refused { id: event_id, reason, settled: Settled(()) }
+                        }
+                        None => PersistedOutcome::CapacityExceeded,
+                    },
                 })
         }
 
-        pub(super) fn persist_job_report_cursor(
+        /// Settle a report that adds no event, by storing that its sequence number is used.
+        pub(super) fn settle_without_event<Item>(
             &mut self,
-            job: JobId,
-            cursor: JobReportCursor,
-        ) -> Result<(), RuntimeError> {
-            self.store.persist_job_report_cursor(job, cursor).map_err(RuntimeError::Store)
+            report: &WorkerReport<Item>,
+            seq: Option<JobReportSeq>,
+        ) -> Result<Settled, RuntimeError> {
+            if let Some((job, cursor)) = next_cursor_for(report, seq) {
+                self.store.persist_job_report_cursor(job, cursor).map_err(RuntimeError::Store)?;
+            }
+            Ok(Settled(()))
         }
     }
 }
 
-use persisted::{PersistErrorOrigin, PersistedOutcome, PersistedState};
+use persisted::{PersistErrorOrigin, PersistedOutcome, PersistedState, Settled};
 
 /// Canonical [`ProducerId`] used by [`Coordinator`] for coordinator-originated proposals.
 pub const COORDINATOR_PRODUCER: ProducerId = ProducerId::const_new::<1>();
@@ -567,6 +592,21 @@ impl ReportRefusalReason {
             }
             Refusal::DomainRejected(err) => Some(Self::DomainRejected(err)),
             Refusal::CapacityExceeded => None,
+        }
+    }
+
+    /// Convert this typed refusal reason back into a kernel [`Refusal<KernelError>`].
+    #[inline]
+    #[must_use]
+    pub fn into_refusal(self) -> Refusal<KernelError> {
+        match self {
+            Self::RepeatedAcceptedId(id) => Refusal::RepeatedAcceptedId(id),
+            Self::RepeatedRejectedId(id) => Refusal::RepeatedRejectedId(id),
+            Self::MissingCause(id) => Refusal::MissingCause(id),
+            Self::NonMonotonicProducerCause { proposed, cause } => {
+                Refusal::NonMonotonicProducerCause { proposed, cause }
+            }
+            Self::DomainRejected(err) => Refusal::DomainRejected(err),
         }
     }
 
@@ -1674,12 +1714,12 @@ where
                     Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
                 self.persisted.apply_and_persist(proposal, &self.contexts).and_then(|outcome| {
                     match outcome {
-                        PersistedOutcome::Accepted(accepted) => Ok(accepted),
-                        PersistedOutcome::Refused {
-                            refusal: Refusal::CapacityExceeded, ..
-                        } => Err(RuntimeError::EventLogCapacityExceeded),
-                        PersistedOutcome::Refused { id, refusal } => {
-                            Err(RuntimeError::Refused { id, refusal })
+                        PersistedOutcome::Accepted(accepted, _) => Ok(accepted),
+                        PersistedOutcome::CapacityExceeded => {
+                            Err(RuntimeError::EventLogCapacityExceeded)
+                        }
+                        PersistedOutcome::Refused { id, reason, .. } => {
+                            Err(RuntimeError::Refused { id, refusal: reason.into_refusal() })
                         }
                     }
                 })
@@ -1996,8 +2036,8 @@ where
         pending: &mut PendingWorkerReport<Item>,
     ) -> Result<SettledReport, RuntimeError> {
         if is_capped_droppable_report(self.persisted.view(), &pending.report) {
-            persist_consumed_cursor(&mut self.persisted, &pending.report, pending.seq)?;
-            self.acknowledge_pending_report(pending);
+            let settled = self.persisted.settle_without_event(&pending.report, pending.seq)?;
+            self.acknowledge_pending_report(pending, settled);
             return Ok(SettledReport::Dropped);
         }
         self.ensure_event_log_capacity()?;
@@ -2047,16 +2087,20 @@ where
         result
     }
 
-    fn acknowledge_pending_report(&mut self, completed: &PendingWorkerReport<Item>) {
-        match self.worker.unacknowledged_report().map(normalize_worker_report) {
-            None => self.worker.acknowledge_report(completed.report.job_id()),
-            Some(ref unacked)
-                if unacked == &completed.report
-                    && self.worker.unacknowledged_report_seq() == completed.seq =>
-            {
-                self.worker.acknowledge_report(completed.report.job_id());
-            }
-            Some(_) => {}
+    fn acknowledge_pending_report(
+        &mut self,
+        completed: &PendingWorkerReport<Item>,
+        settled: Settled,
+    ) {
+        let holds_another =
+            self.worker.unacknowledged_report().map(normalize_worker_report).is_some_and(
+                |unacked| {
+                    unacked != completed.report
+                        || self.worker.unacknowledged_report_seq() != completed.seq
+                },
+            );
+        if !holds_another {
+            acknowledge(&mut self.worker, &completed.report, settled);
         }
         if let Some((job, cursor)) = next_cursor_for(&completed.report, completed.seq) {
             self.worker.restore_job_report_cursor(job, cursor);
@@ -2077,7 +2121,7 @@ where
         self.persisted
             .apply_and_persist_with_origin(proposal, &self.contexts, Some(&metadata))
             .and_then(|outcome| match outcome {
-                PersistedOutcome::Accepted(accepted) => {
+                PersistedOutcome::Accepted(accepted, settled) => {
                     match accepted.payload() {
                         Fact::CancelAcknowledged { job, .. } | Fact::JobRunning { job, .. } => {
                             if matches!(accepted.payload(), Fact::CancelAcknowledged { .. }) {
@@ -2104,7 +2148,7 @@ where
                     }
                     drop(self.persisted_report_metadata.insert(accepted.id(), metadata));
                     drop(self.persisted_reports.insert(accepted.id(), pending.report.clone()));
-                    self.acknowledge_pending_report(pending);
+                    self.acknowledge_pending_report(pending, settled);
                     if pending.worker_mutated
                         && let Fact::JobSucceeded { job, .. }
                         | Fact::JobFailed { job, .. }
@@ -2114,16 +2158,12 @@ where
                     }
                     Ok(TickOutcome::Progressed(accepted))
                 }
-                PersistedOutcome::Refused { id, refusal } => {
-                    match ReportRefusalReason::try_from_refusal(refusal) {
-                        Some(reason) => {
-                            self.acknowledge_pending_report(pending);
-                            Ok(TickOutcome::ReportRefused { id, reason })
-                        }
-                        None => {
-                            Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
-                        }
-                    }
+                PersistedOutcome::CapacityExceeded => {
+                    Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
+                }
+                PersistedOutcome::Refused { id, reason, settled } => {
+                    self.acknowledge_pending_report(pending, settled);
+                    Ok(TickOutcome::ReportRefused { id, reason })
                 }
             })
     }
@@ -2137,13 +2177,14 @@ where
             Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
         self.persisted.apply_and_persist_with_origin(proposal, &self.contexts, None).and_then(
             |outcome| match outcome {
-                PersistedOutcome::Accepted(accepted) => Ok(accepted),
-                PersistedOutcome::Refused { refusal: Refusal::CapacityExceeded, .. } => {
+                PersistedOutcome::Accepted(accepted, _) => Ok(accepted),
+                PersistedOutcome::CapacityExceeded => {
                     Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
                 }
-                PersistedOutcome::Refused { id, refusal } => {
-                    Err((RuntimeError::Refused { id, refusal }, PersistErrorOrigin::Other))
-                }
+                PersistedOutcome::Refused { id, reason, .. } => Err((
+                    RuntimeError::Refused { id, refusal: reason.into_refusal() },
+                    PersistErrorOrigin::Other,
+                )),
             },
         )
     }
@@ -2632,22 +2673,21 @@ fn has_retry_evidence_in_current_in_doubt(
     })
 }
 
+/// Let `worker` forget `report`. This is the only call of [`WorkerPort::acknowledge_report`]
+/// by the coordinator, and `settled` shows that the report was dealt with before.
+fn acknowledge<Item, W: WorkerPort<Item>>(
+    worker: &mut W,
+    report: &WorkerReport<Item>,
+    _settled: Settled,
+) {
+    worker.acknowledge_report(report.job_id());
+}
+
 fn next_cursor_for<Item>(
     report: &WorkerReport<Item>,
     seq: Option<JobReportSeq>,
 ) -> Option<(JobId, JobReportCursor)> {
     seq.map(|s| (report.job_id(), JobReportCursor::after_consumed(s)))
-}
-
-fn persist_consumed_cursor<Item, S: EventLogStore>(
-    persisted: &mut PersistedState<S>,
-    report: &WorkerReport<Item>,
-    seq: Option<JobReportSeq>,
-) -> Result<(), RuntimeError> {
-    if let Some((job, cursor)) = next_cursor_for(report, seq) {
-        persisted.persist_job_report_cursor(job, cursor)?;
-    }
-    Ok(())
 }
 
 fn build_accepted_report_metadata<Item: ContextItemBytes>(
@@ -2983,8 +3023,8 @@ fn reconcile_persisted_unacknowledged_report<
             seq,
         });
     };
-    persist_consumed_cursor(persisted, &report, seq)?;
-    worker.acknowledge_report(report.job_id());
+    let settled = persisted.settle_without_event(&report, seq)?;
+    acknowledge(worker, &report, settled);
     Ok(outcome)
 }
 

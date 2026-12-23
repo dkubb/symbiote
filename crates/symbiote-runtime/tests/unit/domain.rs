@@ -1217,11 +1217,13 @@ mod report_refusal_reason {
                 ];
                 for (refusal, expected_kind) in cases {
                     let expected_text = refusal.to_string();
+                    let expected_refusal = refusal.clone();
                     let converted = ReportRefusalReason::try_from_refusal(refusal);
                     assert!(converted.is_some());
                     if let Some(reason) = converted {
                         assert_eq!(reason.kind(), expected_kind);
                         assert_eq!(reason.to_string(), expected_text);
+                        assert_eq!(reason.into_refusal(), expected_refusal);
                     }
                 }
             }
