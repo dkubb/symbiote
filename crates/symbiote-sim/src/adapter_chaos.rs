@@ -22,8 +22,8 @@ use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, Coordinator,
-    DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, TickKind, TickOutcome,
-    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, SteeringGuidance,
+    TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -136,6 +136,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
         self.0.borrow_mut().dispatch(job)
     }
 
+    fn dispatch_with_guidance(
+        &mut self,
+        job: DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> Result<(), WorkerError> {
+        self.0.borrow_mut().dispatch_with_guidance(job, guidance)
+    }
+
     fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
         self.0.borrow_mut().send_cancel(job, signal);
     }
@@ -239,6 +247,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedWorker<W> {
     ) -> symbiote_runtime::ProducerProvenance {
         self.0.borrow().producer_provenance(job)
     }
+
+    fn steered_producer_provenance(
+        &self,
+        job: &DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> symbiote_runtime::ProducerProvenance {
+        self.0.borrow().steered_producer_provenance(job, guidance)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +305,14 @@ impl<W> DelayedSharedWorker<W> {
 impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         self.inner.dispatch(job)
+    }
+
+    fn dispatch_with_guidance(
+        &mut self,
+        job: DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> Result<(), WorkerError> {
+        self.inner.dispatch_with_guidance(job, guidance)
     }
 
     fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
@@ -438,6 +462,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
         job: &DispatchedJob<String>,
     ) -> symbiote_runtime::ProducerProvenance {
         self.inner.producer_provenance(job)
+    }
+
+    fn steered_producer_provenance(
+        &self,
+        job: &DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> symbiote_runtime::ProducerProvenance {
+        self.inner.steered_producer_provenance(job, guidance)
     }
 }
 

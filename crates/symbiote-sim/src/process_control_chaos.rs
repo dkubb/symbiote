@@ -30,8 +30,8 @@ use symbiote_context::ContextStore;
 use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, TickKind, TickOutcome,
-    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore, SteeringGuidance,
+    TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -368,6 +368,14 @@ impl ProcessControlStagingPort {
 
 impl WorkerPort<String> for ProcessControlStagingPort {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.dispatch_with_guidance(job, &[])
+    }
+
+    fn dispatch_with_guidance(
+        &mut self,
+        job: DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> Result<(), WorkerError> {
         let mut guard = self.0.borrow_mut();
         let polls = 1 + guard.rng.next_usize_below(2);
         let script = match guard.mode {
@@ -416,7 +424,7 @@ impl WorkerPort<String> for ProcessControlStagingPort {
             }
         };
         guard.worker.spawner_mut().control_mut().push_child(script);
-        guard.worker.dispatch(job)
+        guard.worker.dispatch_with_guidance(job, guidance)
     }
 
     fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
@@ -521,6 +529,14 @@ impl WorkerPort<String> for ProcessControlStagingPort {
         job: &DispatchedJob<String>,
     ) -> symbiote_runtime::ProducerProvenance {
         self.0.borrow().worker.producer_provenance(job)
+    }
+
+    fn steered_producer_provenance(
+        &self,
+        job: &DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> symbiote_runtime::ProducerProvenance {
+        self.0.borrow().worker.steered_producer_provenance(job, guidance)
     }
 }
 

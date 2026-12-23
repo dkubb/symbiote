@@ -753,3 +753,12 @@ mod run_llm_adapter_chaos {
         }
     }
 }
+
+#[test]
+fn shared_and_delayed_wrappers_pass_guidance_on() {
+    use super::{DelayedSharedWorker, SharedWorker};
+    use crate::guidance::assert_passes_guidance_on;
+
+    assert_passes_guidance_on(SharedWorker::new);
+    assert_passes_guidance_on(|probe| DelayedSharedWorker::new(SharedWorker::new(probe), 1, true));
+}

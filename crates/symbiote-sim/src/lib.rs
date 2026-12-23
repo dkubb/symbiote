@@ -36,6 +36,10 @@ mod fault;
 mod file_store_chaos;
 mod generator;
 mod guarded_branching;
+#[cfg(test)]
+#[cfg(feature = "adapters")]
+#[path = "../tests/unit/guidance.rs"]
+mod guidance;
 mod nested_terminal_chaos;
 mod oracle;
 mod plan_atlas_tracks;

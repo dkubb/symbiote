@@ -32,7 +32,8 @@ use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
     ClockPort as _, Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore,
-    SystemClock, TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    SteeringGuidance, SystemClock, TickKind, TickOutcome, WorkerError, WorkerJobOwnership,
+    WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -212,6 +213,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
         self.0.borrow_mut().dispatch(job)
     }
 
+    fn dispatch_with_guidance(
+        &mut self,
+        job: DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> Result<(), WorkerError> {
+        self.0.borrow_mut().dispatch_with_guidance(job, guidance)
+    }
+
     fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
         self.0.borrow_mut().send_cancel(job, signal);
     }
@@ -314,6 +323,14 @@ impl<W: WorkerPort<String>> WorkerPort<String> for SharedPort<W> {
         job: &DispatchedJob<String>,
     ) -> symbiote_runtime::ProducerProvenance {
         self.0.borrow().producer_provenance(job)
+    }
+
+    fn steered_producer_provenance(
+        &self,
+        job: &DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> symbiote_runtime::ProducerProvenance {
+        self.0.borrow().steered_producer_provenance(job, guidance)
     }
 }
 

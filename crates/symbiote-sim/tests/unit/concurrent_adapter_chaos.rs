@@ -300,3 +300,8 @@ mod run_concurrent_llm_adapter_chaos {
         }
     }
 }
+
+#[test]
+fn shared_port_passes_guidance_on() {
+    crate::guidance::assert_passes_guidance_on(super::SharedPort::new);
+}

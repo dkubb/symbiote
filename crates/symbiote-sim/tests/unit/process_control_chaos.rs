@@ -225,3 +225,66 @@ mod run_clock_deadline_and_stop_contract_track {
         }
     }
 }
+
+#[test]
+fn staging_port_sends_and_records_the_guidance() {
+    use std::sync::Arc;
+
+    use symbiote_adapter_cli::{
+        CliProviderConfig, CliTimeoutSecs, ConcurrentCliWorkerPort, StdProcessRunner,
+    };
+    use symbiote_runtime::{ProducerProvenance, WorkerPort as _};
+
+    use crate::guidance::{hint, job};
+    use crate::ports::{SimClock, SimProcessControlPort};
+    use crate::rng::SimRng;
+
+    let clock = Arc::new(SimClock::new());
+    let runner = StdProcessRunner::with_clock_control_and_timeout(
+        Arc::clone(&clock),
+        SimProcessControlPort::new(),
+        CliTimeoutSecs::const_new::<1>(),
+    );
+    let worker =
+        ConcurrentCliWorkerPort::with_clock(CliProviderConfig::codex(), runner, clock, Vec::new());
+    let mut port = super::ProcessControlStagingPort::new(
+        worker,
+        SimRng::from_u64(1),
+        super::StagingMode::StandardFaults,
+    );
+    let checked = hint("keep the public API").map(|entry| {
+        let guidance = [entry];
+
+        let provenance = port.steered_producer_provenance(&job(), &guidance);
+        assert!(port.dispatch_with_guidance(job(), &guidance).is_ok());
+        for _ in 0..4 {
+            let _report = port.poll_report();
+        }
+
+        let specs = port.0.borrow().worker.spawner().control().recorded_specs();
+        let sent = specs.first().map_or_default(|spec| spec.stdin.as_str().to_owned());
+        assert!(sent.contains("keep the public API"), "{sent:?}");
+        assert!(matches!(
+            provenance,
+            ProducerProvenance::Recorded(recorded) if recorded.prompt() == sent.as_bytes()
+        ));
+
+        let plain_job = symbiote_runtime::DispatchedJob {
+            job_id: symbiote_kernel::JobId::const_new::<2>(),
+            ..job()
+        };
+        let plain_provenance = port.producer_provenance(&plain_job);
+        assert!(port.dispatch(plain_job).is_ok());
+        for _ in 0..4 {
+            let _report = port.poll_report();
+        }
+        let specs = port.0.borrow().worker.spawner().control().recorded_specs();
+        let plain_sent = specs.get(1).map_or_default(|spec| spec.stdin.as_str().to_owned());
+        assert!(!plain_sent.contains("keep the public API"), "{plain_sent:?}");
+        assert!(matches!(
+            plain_provenance,
+            ProducerProvenance::Recorded(recorded) if recorded.prompt() == plain_sent.as_bytes()
+        ));
+    });
+    assert_eq!(checked, Some(()));
+}
