@@ -1285,6 +1285,7 @@ where
             &contexts,
             &empty_metadata,
             &empty_reports,
+            &pending_reports,
             &mut worker,
         ) {
             Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq }) => {
@@ -1941,6 +1942,7 @@ where
             &self.contexts,
             &self.persisted_report_metadata,
             &self.persisted_reports,
+            &self.pending_reports,
             &mut self.worker,
         )? {
             UnackedReconcileOutcome::DroppedCapped => 1,
@@ -2643,26 +2645,6 @@ fn last_phase_transition_for_job(
     last
 }
 
-fn has_retry_evidence_in_current_in_doubt(
-    accepted: &[Accepted<Fact>],
-    target_job: JobId,
-    target_evidence: RetrySafetyEvidence,
-) -> bool {
-    let Some(in_doubt_idx) = accepted
-        .iter()
-        .rposition(|ev| matches!(ev.payload(), Fact::JobInDoubt { job, .. } if *job == target_job))
-    else {
-        return false;
-    };
-    accepted[in_doubt_idx + 1..].iter().any(|ev| {
-        matches!(
-            ev.payload(),
-            Fact::RetryEvidenceRecorded { job, evidence, .. }
-                if *job == target_job && *evidence == target_evidence
-        )
-    })
-}
-
 /// Let `worker` forget `report`. This is the only call of [`WorkerPort::acknowledge_report`]
 /// by the coordinator, and `settled` shows that the report was dealt with before.
 fn acknowledge<Item, W: WorkerPort<Item>>(
@@ -2925,8 +2907,16 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
                     == Some((JobPhase::InDoubt, JobPhase::Running))
         }
         WorkerReport::RetryEvidence { job, evidence } => {
-            view.job(*job).is_some_and(|rec| rec.phase() == JobPhase::InDoubt)
-                && has_retry_evidence_in_current_in_doubt(accepted, *job, *evidence)
+            // A held unsequenced report does not identify which doubt episode it answered.
+            // If the job already has equal recorded evidence from any doubt, treat the held
+            // report as already recorded so stale evidence cannot authorize a later doubt.
+            accepted.iter().any(|event| {
+                matches!(
+                    event.payload(),
+                    Fact::RetryEvidenceRecorded { job: j, evidence: e, .. }
+                        if j == job && e == evidence
+                )
+            })
         }
         WorkerReport::InDoubt { .. } | WorkerReport::LateNotification { .. } => false,
     }
@@ -2981,15 +2971,21 @@ fn reconcile_persisted_unacknowledged_report<
     contexts: &ContextStore<Item>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
     in_memory_reports: &BTreeMap<EventId, WorkerReport<Item>>,
+    pending_reports: &VecDeque<PendingWorkerReport<Item>>,
     worker: &mut W,
 ) -> Result<UnackedReconcileOutcome<Item>, RuntimeError> {
     let Some(report) = worker.unacknowledged_report() else {
         return Ok(UnackedReconcileOutcome::None);
     };
     let seq = worker.unacknowledged_report_seq();
+    let waits_in_queue = seq.is_none()
+        && matches!(report, WorkerReport::RetryEvidence { .. })
+        && pending_reports.iter().any(|pending| pending.seq.is_none() && pending.report == report);
     let held = if let Some(seq) = seq {
         let stored = persisted.store().job_report_cursors().get(&report.job_id()).copied();
         HeldReport::Sequenced { seq, stored }
+    } else if waits_in_queue {
+        HeldReport::WaitsInQueue
     } else {
         HeldReport::Unsequenced {
             recorded: is_unacknowledged_report_already_persisted(
@@ -3003,6 +2999,7 @@ fn reconcile_persisted_unacknowledged_report<
         }
     };
     let outcome = match held.fate(is_capped_droppable_report(persisted.view(), &report)) {
+        HeldReportFate::LeaveHeld => return Ok(UnackedReconcileOutcome::None),
         HeldReportFate::Queue => {
             return Ok(UnackedReconcileOutcome::RetainedUnresolved {
                 report: normalize_worker_report(report),

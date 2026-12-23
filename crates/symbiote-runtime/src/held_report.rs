@@ -13,6 +13,8 @@ verin::verus! {
             /// Cursor that the store holds for the `Job`.
             stored: Option<JobReportCursor>,
         },
+        /// The report has no number, and an equal report waits in the queue to be stored.
+        WaitsInQueue,
         /// The report has no number.
         Unsequenced {
             /// Whether the log holds an event that counts as the result of this report.
@@ -23,6 +25,8 @@ verin::verus! {
     /// What becomes of a report that a worker holds.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum HeldReportFate {
+        /// The worker keeps it, because it already waits in the queue to be stored.
+        LeaveHeld,
         /// The worker may forget it, because it was processed before.
         ForgetProcessed,
         /// The worker may forget it, because it may be dropped.
@@ -40,6 +44,7 @@ verin::verus! {
             match self {
                 Self::Sequenced { seq, stored } => stored matches Some(cursor)
                     && cursor.spec_is_consumed(seq),
+                Self::WaitsInQueue => false,
                 Self::Unsequenced { recorded } => recorded,
             }
         }
@@ -48,11 +53,15 @@ verin::verus! {
         /// a cap is reached, or it is evidence for a `Job` whose cancellation was asked for.
         pub(crate) const fn fate(self, capped: bool) -> (out: HeldReportFate)
             ensures
+                out is LeaveHeld <==> self is WaitsInQueue,
                 out is ForgetProcessed <==> self.spec_processed(),
-                out is ForgetCapped <==> capped && !self.spec_processed(),
-                out is Queue <==> !capped && !self.spec_processed(),
+                out is ForgetCapped <==> capped && !self.spec_processed()
+                    && !(self is WaitsInQueue),
+                out is Queue <==> !capped && !self.spec_processed()
+                    && !(self is WaitsInQueue),
         {
             let processed = match self {
+                Self::WaitsInQueue => return HeldReportFate::LeaveHeld,
                 Self::Sequenced { seq, stored: Some(cursor) } => cursor.is_consumed(seq),
                 Self::Sequenced { stored: None, .. } => false,
                 Self::Unsequenced { recorded } => recorded,

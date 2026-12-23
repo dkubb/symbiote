@@ -6710,7 +6710,7 @@ pub(in crate::coordinator) mod coordinator {
         }
 
         #[test]
-        fn has_retry_evidence_in_current_in_doubt_checks_job_and_evidence_match() {
+        fn held_retry_evidence_matches_job_evidence_across_earlier_and_current_doubts() {
             let checked = (|| -> Option<()> {
                 let tag = GuardTag::const_new::<1>();
                 let j1 = JobId::const_new::<1>();
@@ -6766,30 +6766,113 @@ pub(in crate::coordinator) mod coordinator {
                 }
                 let ev_a = RetrySafetyEvidence::typed_semantics(witness_a);
                 let ev_b = RetrySafetyEvidence::explicit_policy(witness_b);
-                assert!(!crate::coordinator::has_retry_evidence_in_current_in_doubt(
-                    coord.view().event_log().accepted(),
-                    j2,
-                    ev_a,
-                ));
+                let check = |c: &Coordinator<
+                    String,
+                    InMemoryEventLogStore,
+                    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+                    MockWorker,
+                    DeterministicEnv,
+                >,
+                             job: JobId,
+                             evidence: RetrySafetyEvidence| {
+                    crate::coordinator::is_unacknowledged_report_already_persisted(
+                        &c.persisted,
+                        &c.catalog,
+                        &c.contexts,
+                        &c.persisted_report_metadata,
+                        &c.persisted_reports,
+                        &WorkerReport::RetryEvidence { job, evidence },
+                    )
+                };
+                assert!(!check(&coord, j2, ev_a));
                 assert!(coord.mark_in_doubt(j2).is_ok());
                 assert!(coord.mark_in_doubt(j3).is_ok());
                 assert!(coord.record_retry_evidence(j3, ev_a).is_ok());
-                assert!(!crate::coordinator::has_retry_evidence_in_current_in_doubt(
-                    coord.view().event_log().accepted(),
-                    j2,
-                    ev_a,
-                ));
+                assert!(!check(&coord, j2, ev_a));
                 assert!(coord.record_retry_evidence(j2, ev_b).is_ok());
-                assert!(!crate::coordinator::has_retry_evidence_in_current_in_doubt(
-                    coord.view().event_log().accepted(),
-                    j2,
-                    ev_a,
-                ));
-                assert!(crate::coordinator::has_retry_evidence_in_current_in_doubt(
-                    coord.view().event_log().accepted(),
-                    j2,
-                    ev_b,
-                ));
+                assert!(!check(&coord, j2, ev_a));
+                assert!(check(&coord, j2, ev_b));
+
+                // Reconcile j2 and enter a second doubt: held unsequenced ev_b still counts as
+                // already recorded so recovery/swap never re-admits stale evidence into doubt 2.
+                coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j2 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert!(coord.mark_in_doubt(j2).is_ok());
+                assert!(check(&coord, j2, ev_b));
+                assert!(!check(&coord, j2, ev_a));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn held_repeat_of_earlier_doubt_evidence_is_acknowledged_while_queued_new_evidence_persists()
+         {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<7>());
+
+                let mut coord = Coordinator::new(
+                    CountdownFailStore { inner: InMemoryEventLogStore::new(), fail_on_accept: 0 },
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<91>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let _ = coord.worker_mut().in_flight.remove(&j1);
+                assert!(coord.mark_in_doubt(j1).is_ok());
+                assert!(coord.record_retry_evidence(j1, ev).is_ok());
+                coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert!(coord.mark_in_doubt(j1).is_ok());
+
+                // Recover with a retained worker holding the stale unsequenced evidence from doubt 1.
+                let mut stale_worker = DurableMockWorker::default();
+                let binding = coord.session_binding()?;
+                assert!(stale_worker.bind_session(binding).is_ok());
+                stale_worker.unacked = Some(WorkerReport::RetryEvidence { job: j1, evidence: ev });
+
+                let before_len = coord.view().event_log().accepted().len();
+                let recovered = Coordinator::recover(
+                    CountdownFailStore { inner: coord.store().inner.clone(), fail_on_accept: 0 },
+                    InMemoryPatternCatalog::new(),
+                    stale_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                // Recovery acknowledged the stale held evidence without adding any event.
+                assert_eq!(recovered.worker().unacknowledged_report(), None);
+                assert_eq!(recovered.view().event_log().accepted().len(), before_len);
+                assert_eq!(recovered.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
+
+                // A newly polled equal evidence report whose write fails transiently stays held
+                // on the worker across `worker_mut()` until the store succeeds.
+                let mut live = recovered;
+                live.worker_mut()
+                    .reports
+                    .push_back(WorkerReport::RetryEvidence { job: j1, evidence: ev });
+                live.store_mut().fail_on_accept = 1;
+                assert!(matches!(live.tick(), Err(RuntimeError::Store(_))));
+                assert_eq!(
+                    live.worker().unacknowledged_report(),
+                    Some(WorkerReport::RetryEvidence { job: j1, evidence: ev })
+                );
+                let _ = live.worker_mut();
+                assert_eq!(live.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(live.worker().unacknowledged_report(), None);
+                assert_eq!(live.view().event_log().accepted().len(), before_len + 1);
                 Some(())
             })();
             assert_eq!(checked, Some(()));
