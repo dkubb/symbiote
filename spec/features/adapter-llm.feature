@@ -159,6 +159,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       When the HTTP transport returns streamGenerateContent SSE chunks merging incremental text/tool parts and usageMetadata across events
       Then every recorded HTTP exchange targets models/<model>:streamGenerateContent?alt=sse with functionDeclarations
       And Coordinator completes the Session from the decoded streaming functionCall payload
+      And a stream whose last chunk of model output is not covered by a STOP finish reason fails closed as an incomplete stream, while a usage-only chunk after STOP is accepted
       And the Gemini WorkerPort retains the validated Gemini tool calls and accumulated token usage
 
   Rule: Native Gemini credentials stay redacted, isolated to curl stdin, and forbidden on plaintext non-loopback endpoints

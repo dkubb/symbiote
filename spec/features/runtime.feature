@@ -384,6 +384,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And attempting to inject guidance beyond the bounded queue capacity fails closed with a typed SteeringError
       When the operator resumes admissions and ticks the Coordinator
       Then the second Job is submitted and dispatched with the exact queued SteeringGuidance delivered in FIFO order and the queue clears on dispatch
+      And Coordinator requests producer provenance with the exact queued SteeringGuidance before submission so recorded prompt artifacts match steered outbound prompts
       And the WorkflowNet completes cleanly with zero refused events
 
     @RT-37

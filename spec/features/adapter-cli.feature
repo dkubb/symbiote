@@ -60,6 +60,8 @@ Feature: Local CLI provider adapter for agy and codex
       When command building formats instruction text starting with a leading hyphen
       Then agy uses --sandbox --output-format json with --mode plan in read-only mode, --mode auto in workspace-write mode, --json-schema carrying the provider response JSON Schema, --print= attachment, and empty stdin
       And codex uses exec --json --ephemeral with --sandbox read-only in read-only mode, --sandbox workspace-write in workspace-write mode, and stdin delivery
+      And every option that Symbiote passes, and the listed other extra CLI arguments that set the sandbox, execution or approval mode, working directory, model, instructions, prompt, or output of either provider are refused with an error that says what Symbiote controls and names a setting to use instead if there is one
+      And extra CLI arguments come after every argument that Symbiote passes, so that an option among them cannot take the instruction text as its value
 
   Rule: Shared structured response schema and instruction rendering remain closed and deterministic
 
