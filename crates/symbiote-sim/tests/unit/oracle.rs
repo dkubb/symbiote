@@ -1440,6 +1440,7 @@ mod check_fingerprint_match {
             jobs: BTreeMap::new(),
             late_notifications: BTreeMap::new(),
             retry_evidence_events: BTreeMap::new(),
+            current_retry_evidence: BTreeMap::new(),
             steering_state: symbiote_kernel::CoordinatorSteeringState::Running,
             pending_guidance: Vec::new(),
             job_consumed_guidance: BTreeMap::new(),
@@ -1569,6 +1570,14 @@ mod check_fingerprint_match {
                     RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
                 );
                 drop(fp.retry_evidence_events.insert(JobId::const_new::<1>(), inner));
+            });
+            assert_field_mismatch(&base, "current_retry_evidence", |fp| {
+                let mut inner = BTreeMap::new();
+                let _ = inner.insert(
+                    eid,
+                    RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
+                );
+                drop(fp.current_retry_evidence.insert(JobId::const_new::<1>(), inner));
             });
         });
         assert_eq!(checked, Some(()));
@@ -1829,6 +1838,16 @@ mod check_step_invariants {
             assert_fp_defect("retry_evidence_events", |m| {
                 drop(m.retry_evidence_events.remove(&JobId::const_new::<1>()));
             });
+            assert_fp_defect("current_retry_evidence", |m| {
+                let job = JobId::const_new::<1>();
+                let mut inner = BTreeMap::new();
+                if let Some((&ev_id, &ev)) =
+                    m.retry_evidence_events.get(&job).and_then(|map| map.iter().next())
+                {
+                    let _ = inner.insert(ev_id, ev);
+                }
+                drop(m.current_retry_evidence.insert(job, inner));
+            });
             assert_fp_defect("run_salt", |m| m.run_salt = None);
             assert_fp_defect("highest_revision", |m| m.highest_revision = INITIAL_REVISION_ID);
             assert_fp_defect("session_late_notification_count", |m| {
@@ -1839,7 +1858,7 @@ mod check_step_invariants {
             });
 
             let mut bad_retry_counts = retry_counts.clone();
-            let _ = bad_retry_counts.insert(j1, 0);
+            let _ = bad_retry_counts.insert(j1, 1);
             assert_eq!(
                 verify_view_projection_against_facts(
                     accepted,
@@ -1862,6 +1881,85 @@ mod check_step_invariants {
                 Err(OracleError::StateMismatch { field: "late_notification_count" })
             );
         });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn tracks_current_retry_evidence_separately_from_historical_evidence_across_doubts() {
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let mut state = ExecutionState::new();
+            let ev = |n| EventId::try_new(1, n).ok();
+            let j1 = JobId::const_new::<1>();
+            let e_first = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+            let e_second = RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<2>());
+
+            drop(
+                state
+                    .apply(Proposal::new(
+                        ev(1)?,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        ev(2)?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        ev(3)?,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(state.apply(Proposal::new(ev(4)?, Command::MarkInDoubt { job: j1 })).ok()?);
+            let ev1 = state
+                .apply(Proposal::new(
+                    ev(5)?,
+                    Command::RecordRetryEvidence { job: j1, evidence: e_first },
+                ))
+                .ok()?
+                .id();
+            drop(state.apply(Proposal::new(ev(6)?, Command::ReconcileRunning { job: j1 })).ok()?);
+            drop(state.apply(Proposal::new(ev(7)?, Command::MarkInDoubt { job: j1 })).ok()?);
+            let ev2 = state
+                .apply(Proposal::new(
+                    ev(8)?,
+                    Command::RecordRetryEvidence { job: j1, evidence: e_second },
+                ))
+                .ok()?
+                .id();
+
+            let view = state.view();
+            assert_eq!(check_step_invariants(&view, Capacity::const_new::<1>()), Ok(()));
+            let fp = StateFingerprint::from_view(&view);
+            assert_eq!(fp.retry_evidence_events.get(&j1)?.len(), 2);
+            assert_eq!(fp.retry_evidence_events.get(&j1)?.get(&ev1), Some(&e_first));
+            assert_eq!(fp.current_retry_evidence.get(&j1)?.len(), 1);
+            assert_eq!(fp.current_retry_evidence.get(&j1)?.get(&ev2), Some(&e_second));
+            Some(())
+        })();
         assert_eq!(checked, Some(()));
     }
 }

@@ -116,7 +116,7 @@ pub enum Command {
         superseded: JobId,
         /// Fresh replacement `JobId` created in `JobPhase::Created`.
         replacement: JobId,
-        /// Accepted `EventId` of the prior `RetryEvidenceRecorded` fact for `superseded`.
+        /// Accepted `EventId` of a `RetryEvidenceRecorded` fact in the current doubt of `superseded`.
         evidence_event: EventId,
     },
     /// Issue a cooperative cancellation signal on a `Submitted` or `Running` `Job`.
@@ -516,14 +516,14 @@ pub enum KernelError {
         /// Rejected [`FailureKind`].
         reason: FailureKind,
     },
-    /// `RetryJob` cited an `EventId` that is not an accepted `RetryEvidenceRecorded` fact for `job`.
+    /// `RetryJob` cited an `EventId` that did not record evidence in the current doubt of `job`.
     RetryEvidenceNotFound {
         /// Superseded `JobId`.
         job: JobId,
         /// Missing or mismatched evidence `EventId`.
         evidence_event: EventId,
     },
-    /// `RecordRetryEvidence` exceeded the bounded per-job cap (`MAX_RETRY_EVIDENCE_PER_JOB`).
+    /// `RecordRetryEvidence` exceeded the per-doubt cap (`MAX_RETRY_EVIDENCE_PER_JOB`).
     RetryEvidenceLimitExceeded {
         /// Target `JobId`.
         job: JobId,
@@ -788,7 +788,11 @@ fn fmt_retry_evidence_not_found(
     job: JobId,
     evidence_event: EventId,
 ) -> fmt::Result {
-    write!(f, "accepted retry safety evidence {evidence_event} not found for job {}", job.as_u64())
+    write!(
+        f,
+        "retry safety evidence {evidence_event} not found in the current doubt of job {}",
+        job.as_u64()
+    )
 }
 
 fn fmt_pending_expansion_not_found(

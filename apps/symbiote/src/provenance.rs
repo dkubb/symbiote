@@ -63,8 +63,8 @@ impl ProvenanceFormatVersion {
 
 verin::verus! {
     /// Maximum number of reconciliation rationale records retained per `Job`
-    /// (`MAX_RETRY_EVIDENCE_PER_JOB` explicit-policy retry witnesses plus one
-    /// cancellation reconciliation = `17`).
+    /// (`MAX_RETRY_EVIDENCE_PER_JOB` explicit-policy retry witnesses in one doubt plus one
+    /// cancellation reconciliation = `17`). A retry or cancellation terminates a `Job`.
     pub const MAX_RECONCILE_PROVENANCE_PER_JOB: usize = 17;
 
     impl ProvenanceFormatVersion {

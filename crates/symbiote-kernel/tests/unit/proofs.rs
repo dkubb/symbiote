@@ -790,3 +790,44 @@ mod check_steering_guidance_queue_allowed {
         assert!(!check_steering_guidance_queue_allowed(MAX_PENDING_STEERING_GUIDANCE + 1));
     }
 }
+
+mod job_doubt {
+    use symbiote_event_log::EventId;
+
+    use super::super::JobDoubt;
+    use crate::domain::{JobLifecycle, RetryEvidenceCount};
+
+    #[test]
+    fn tracks_current_doubt_evidence_and_saturates_count_at_cap() {
+        let checked = (|| -> Option<()> {
+            let mut doubt = JobDoubt::none();
+            assert_eq!(doubt.evidence(), []);
+            assert_eq!(doubt.evidence_count(), RetryEvidenceCount::const_new::<0>());
+            let e1 = EventId::try_new(1, 1).ok()?;
+            let e2 = EventId::try_new(1, 2).ok()?;
+            // Recording outside an active doubt is a no-op.
+            doubt.record_evidence(e1);
+            assert_eq!(doubt.evidence(), []);
+            assert!(!doubt.has_evidence(e1));
+
+            doubt.enter_lifecycle(JobLifecycle::InDoubt {
+                in_doubt_event: e1,
+                cancel_request: None,
+            });
+            for seq in 2..=18u64 {
+                doubt.record_evidence(EventId::try_new(1, seq).ok()?);
+            }
+            assert_eq!(doubt.evidence().len(), 17);
+            assert_eq!(doubt.evidence_count(), RetryEvidenceCount::MAX);
+            assert!(doubt.has_evidence(e2));
+            assert!(!doubt.has_evidence(EventId::try_new(1, 99).ok()?));
+
+            doubt.enter_lifecycle(JobLifecycle::Running { cancel_request: None });
+            assert_eq!(doubt.evidence(), []);
+            assert_eq!(doubt.evidence_count(), RetryEvidenceCount::const_new::<0>());
+            assert!(!doubt.has_evidence(e2));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

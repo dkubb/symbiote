@@ -2912,6 +2912,29 @@ verin::verus! {
         }
     }
 
+    /// Specification of how many records count against the cap of one doubt episode.
+    pub(crate) open spec fn spec_evidence_count(
+        doubt: Option<(EventId, Seq<EventId>)>,
+    ) -> int {
+        match doubt {
+            Some((_, evidence)) => if evidence.len() < 16 { evidence.len() as int } else { 16 },
+            None => 0,
+        }
+    }
+
+    /// Prove that the per-doubt cap never leaves a doubt without evidence: a fresh doubt
+    /// starts at count zero, and any doubt at the cap already holds evidence.
+    pub(crate) proof fn lemma_a_doubt_has_room_or_evidence(
+        doubt: Option<(EventId, Seq<EventId>)>,
+        event: EventId,
+    )
+        ensures
+            spec_evidence_count(spec_doubt_step(doubt, DoubtStep::Enter(event))) == 0,
+            spec_evidence_count(doubt) >= 16 ==> (doubt matches Some((_, evidence))
+                && evidence.len() > 0),
+    {
+    }
+
     /// Active doubt episode of one `Job` together with the retry evidence recorded in it.
     ///
     /// Entering any non-`InDoubt` lifecycle state clears the current doubt, and entering
@@ -2994,6 +3017,65 @@ verin::verus! {
                     none
                 }
             }
+        }
+
+        /// Count the evidence of the current doubt episode, saturating at [`RetryEvidenceCount::MAX`].
+        #[must_use]
+        pub(crate) fn evidence_count(&self) -> (out: RetryEvidenceCount)
+            ensures
+                out@ == spec_evidence_count(self.spec_current()),
+        {
+            let mut count = RetryEvidenceCount::const_new::<0>();
+            let evidence = self.evidence();
+            let mut idx: usize = 0;
+            while idx < evidence.len()
+                invariant
+                    idx <= evidence@.len(),
+                    evidence@ == (match self.spec_current() {
+                        Some((_, current)) => current,
+                        None => Seq::empty(),
+                    }),
+                    count@ == if idx < 16 { idx as int } else { 16 },
+                decreases evidence@.len() - idx,
+            {
+                let Some(next) = count.increment() else {
+                    return count;
+                };
+                count = next;
+                idx += 1;
+            }
+            count
+        }
+
+        /// Return `true` when `id` recorded evidence in the current doubt episode.
+        #[must_use]
+        pub(crate) fn has_evidence(&self, id: EventId) -> (out: bool)
+            ensures
+                out <==> (self.spec_current() matches Some((_, evidence)) && exists|i: int|
+                    0 <= i < evidence.len() && spec_event_ids_match(#[trigger] evidence[i], id)),
+        {
+            let evidence = self.evidence();
+            let mut idx: usize = 0;
+            while idx < evidence.len()
+                invariant
+                    idx <= evidence@.len(),
+                    evidence@ == (match self.spec_current() {
+                        Some((_, current)) => current,
+                        None => Seq::empty(),
+                    }),
+                    forall|i: int|
+                        0 <= i < idx ==> !spec_event_ids_match(#[trigger] evidence@[i], id),
+                decreases evidence@.len() - idx,
+            {
+                if event_ids_match(evidence[idx], id) {
+                    proof {
+                        assert(spec_event_ids_match(evidence@[idx as int], id));
+                    }
+                    return true;
+                }
+                idx += 1;
+            }
+            false
         }
     }
 }

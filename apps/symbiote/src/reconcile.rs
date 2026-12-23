@@ -394,16 +394,6 @@ fn find_matching_evidence_for_current_in_doubt(
         .find(|&event| view.retry_evidence(job_id, event) == Some(&expected_safety))
 }
 
-fn count_recorded_retry_evidence(view: ExecutionView<'_>, job_id: JobId) -> usize {
-    view.event_log()
-        .accepted()
-        .iter()
-        .filter(|event| {
-            matches!(event.payload(), Fact::RetryEvidenceRecorded { job, .. } if *job == job_id)
-        })
-        .count()
-}
-
 fn validate_retry_evidence_headroom(
     view: ExecutionView<'_>,
     session_id: SessionId,
@@ -420,7 +410,7 @@ fn validate_retry_evidence_headroom(
         let witness = derive_retry_witness_id(session_id, job_id, evidence);
         let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
         if find_matching_evidence_for_current_in_doubt(view, job_id, expected_safety).is_none()
-            && count_recorded_retry_evidence(view, job_id) >= MAX_RETRY_EVIDENCE_PER_JOB
+            && view.retry_evidence_count(job_id).is_some_and(|count| !count.can_record())
         {
             return Err(AppError::Runtime(RuntimeError::Kernel(
                 KernelError::RetryEvidenceLimitExceeded {
@@ -519,6 +509,18 @@ fn validate_reconcile_event_snapshot(
     Ok((state, session_id))
 }
 
+fn validate_reconcile_targets_and_capacity(
+    view: ExecutionView<'_>,
+    session_id: SessionId,
+    options: &ReconcileOptions,
+    max_events: EventCapacity,
+) -> Result<Vec<JobId>, AppError> {
+    let targets = select_target_jobs(view, options.target)?;
+    validate_retry_evidence_headroom(view, session_id, &targets, &options.evidence)?;
+    validate_reconcile_capacity(view, session_id, &targets, &options.evidence, max_events)?;
+    Ok(targets)
+}
+
 fn validate_reconcile_contexts_and_targets(
     options: &ReconcileOptions,
     state: &ExecutionState,
@@ -534,9 +536,7 @@ fn validate_reconcile_contexts_and_targets(
     let state_dir_path = Path::new(options.state_dir.as_str());
     drop(crate::plan_runner::load_persisted_status_plan(state_dir_path)?);
     drop(load_provenance_index_readonly(state_dir_path)?);
-    let targets = select_target_jobs(state.view(), options.target)?;
-    validate_retry_evidence_headroom(state.view(), session_id, &targets, &options.evidence)?;
-    validate_reconcile_capacity(state.view(), session_id, &targets, &options.evidence, max_events)?;
+    drop(validate_reconcile_targets_and_capacity(state.view(), session_id, options, max_events)?);
     Ok(())
 }
 
@@ -585,9 +585,7 @@ fn validate_reconcile_readonly(
         .map_err(RuntimeError::Store)?;
     drop(crate::plan_runner::load_persisted_status_plan(dir)?);
     drop(load_provenance_index_readonly(dir)?);
-    let targets = select_target_jobs(view, options.target)?;
-    validate_retry_evidence_headroom(view, session_id, &targets, &options.evidence)?;
-    validate_reconcile_capacity(view, session_id, &targets, &options.evidence, max_events)?;
+    drop(validate_reconcile_targets_and_capacity(view, session_id, options, max_events)?);
     Ok(())
 }
 
@@ -678,9 +676,8 @@ fn reconcile_session_jobs_with_max_events(
     )?;
 
     let session_id = require_reconcile_session_id(coord.view())?;
-    let targets = select_target_jobs(coord.view(), options.target)?;
-    validate_retry_evidence_headroom(coord.view(), session_id, &targets, &options.evidence)?;
-    validate_reconcile_capacity(coord.view(), session_id, &targets, &options.evidence, max_events)?;
+    let targets =
+        validate_reconcile_targets_and_capacity(coord.view(), session_id, options, max_events)?;
     let canonical_dir = coord.store().dir().to_path_buf();
     drop(DurableProvenanceIndex::load(&canonical_dir)?);
     let mut artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;

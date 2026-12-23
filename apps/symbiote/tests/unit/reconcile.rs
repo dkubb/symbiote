@@ -1731,4 +1731,203 @@ mod reconcile_rationale_provenance {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn reconcile_succeeds_in_second_doubt_after_exhausting_budget_in_first_doubt() {
+        use symbiote_kernel::{MAX_RETRY_EVIDENCE_PER_JOB, RetrySafetyEvidence, RetryWitnessId};
+        use symbiote_runtime::WorkerReport;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("second-doubt-budget").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let j2 = JobId::const_new::<2>();
+            {
+                let p = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let (store, ctx_log, ctxs) = p.open_session_logs::<String>().ok()?;
+                let mut coord = Coordinator::recover_with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                )
+                .ok()?;
+                for idx in 1..=u64::try_from(MAX_RETRY_EVIDENCE_PER_JOB).ok()? {
+                    let ev =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(idx)?);
+                    drop(coord.record_retry_evidence(j2, ev).ok()?);
+                }
+            }
+
+            // While doubt 1 is at 16 evidence records, reconcile refuses new evidence fail-closed.
+            let ev = ReconcileEvidence::from_str("confirmed worker dead in second doubt").ok()?;
+            assert!(matches!(
+                reconcile_session_jobs(&ReconcileOptions {
+                    state_dir: state_dir.clone(),
+                    target: ReconcileTarget::Job(j2),
+                    evidence: ev.clone(),
+                    format: OutputFormat::Json,
+                }),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
+                    symbiote_kernel::KernelError::RetryEvidenceLimitExceeded { job, .. }
+                ))) if job == j2
+            ));
+
+            // Reconciling back to Running and entering doubt 2 resets the per-doubt budget.
+            {
+                let p = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let (store, ctx_log, ctxs) = p.open_session_logs::<String>().ok()?;
+                let mut coord = Coordinator::recover_with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                )
+                .ok()?;
+                coord.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j2 });
+                drop(coord.tick().ok()?);
+                assert_eq!(coord.view().job(j2)?.phase(), symbiote_kernel::JobPhase::Running);
+                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j2 });
+                drop(coord.tick().ok()?);
+                assert_eq!(coord.view().job(j2)?.phase(), symbiote_kernel::JobPhase::InDoubt);
+            }
+
+            let out = reconcile_session_jobs(&ReconcileOptions {
+                state_dir,
+                target: ReconcileTarget::Job(j2),
+                evidence: ev,
+                format: OutputFormat::Json,
+            })
+            .ok()?;
+            assert_eq!(out.reconciled_jobs.len(), 1);
+            assert!(matches!(
+                out.reconciled_jobs[0].resolution,
+                ReconcileResolution::Retried { .. }
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn validate_reconcile_snapshot_rejects_unstarted_corrupt_missing_exhausted_and_tight_capacity()
+    {
+        use symbiote_context::ContextStore;
+        use symbiote_event_log::{EventCapacity, EventId};
+        use symbiote_kernel::{MAX_RETRY_EVIDENCE_PER_JOB, RetrySafetyEvidence, RetryWitnessId};
+        use symbiote_runtime::{EventLogSnapshot, EventLogStore as _};
+
+        use crate::reconcile::validate_reconcile_snapshot;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("validate-snapshot-errors").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let ev = ReconcileEvidence::from_str("operator validation check").ok()?;
+            let opts = |target| ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target,
+                evidence: ev.clone(),
+                format: OutputFormat::Json,
+            };
+            let j2 = JobId::const_new::<2>();
+            let j3 = JobId::const_new::<3>();
+
+            // 1. Unstarted snapshot (non-empty via rejected ID, zero accepted events).
+            let unstarted = EventLogSnapshot {
+                accepted: Vec::new(),
+                rejected: vec![EventId::try_new(1, 1).ok()?],
+            };
+            assert!(matches!(
+                validate_reconcile_snapshot(
+                    &opts(ReconcileTarget::All),
+                    &unstarted,
+                    &ContextStore::new(),
+                    EventCapacity::MAX,
+                ),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            // Fill j2's current doubt episode with 16 retry evidence records.
+            {
+                let p = SessionPersistence::open(state_dir.as_str()).ok()?;
+                let (store, ctx_log, ctxs) = p.open_session_logs::<String>().ok()?;
+                let mut coord = Coordinator::recover_with_context_sink(
+                    store,
+                    InMemoryPatternCatalog::new(),
+                    ScriptedWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                )
+                .ok()?;
+                for idx in 1..=u64::try_from(MAX_RETRY_EVIDENCE_PER_JOB).ok()? {
+                    let safety =
+                        RetrySafetyEvidence::typed_semantics(RetryWitnessId::try_from_u64(idx)?);
+                    drop(coord.record_retry_evidence(j2, safety).ok()?);
+                }
+            }
+            let p = SessionPersistence::open(state_dir.as_str()).ok()?;
+            let (store, _ctx_log, ctxs) = p.open_session_logs::<String>().ok()?;
+            let snapshot = store.load_snapshot().ok()?;
+            drop(store);
+
+            // 2. Unknown target job rejected inside locked validation.
+            assert!(matches!(
+                validate_reconcile_snapshot(
+                    &opts(ReconcileTarget::Job(JobId::const_new::<9999>())),
+                    &snapshot,
+                    &ctxs,
+                    EventCapacity::MAX,
+                ),
+                Err(AppError::InvalidConfig { field: "job", .. })
+            ));
+
+            // 3. Exhausted current-doubt retry evidence headroom rejected inside locked validation.
+            assert!(matches!(
+                validate_reconcile_snapshot(
+                    &opts(ReconcileTarget::Job(j2)),
+                    &snapshot,
+                    &ctxs,
+                    EventCapacity::MAX,
+                ),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(
+                    symbiote_kernel::KernelError::RetryEvidenceLimitExceeded { job, .. }
+                ))) if job == j2
+            ));
+
+            // 4. Tight event capacity rejected for j3 (which still has retry headroom).
+            assert!(matches!(
+                validate_reconcile_snapshot(
+                    &opts(ReconcileTarget::Job(j3)),
+                    &snapshot,
+                    &ctxs,
+                    EventCapacity::const_new::<1>(),
+                ),
+                Err(AppError::Runtime(symbiote_runtime::RuntimeError::EventLogCapacityExceeded))
+            ));
+
+            // 5. Corrupt provenance log rejected inside locked validation.
+            fs::write(tmp.path.join("provenance.jsonl"), "{not-valid-json\n").ok()?;
+            assert!(
+                validate_reconcile_snapshot(
+                    &opts(ReconcileTarget::Job(j3)),
+                    &snapshot,
+                    &ctxs,
+                    EventCapacity::MAX,
+                )
+                .is_err()
+            );
+
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

@@ -207,8 +207,11 @@ pub struct StateFingerprint {
     /// Recorded late-notification `EventId`s per `JobId` as exposed by [`ExecutionView::late_notifications`].
     pub late_notifications: BTreeMap<JobId, Vec<EventId>>,
     /// Recorded retry-safety evidence per `JobId` (`EventId -> RetrySafetyEvidence`)
-    /// governing which `EventId`s authorize `Command::RetryJob`.
+    /// across the `Job`'s history.
     pub retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
+    /// Recorded retry-safety evidence for each `Job`'s current `InDoubt` episode,
+    /// governing which `EventId`s authorize a live `Command::RetryJob`.
+    pub current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
     /// Active durable [`CoordinatorSteeringState`] reconstructed from steering facts.
     pub steering_state: CoordinatorSteeringState,
     /// Ordered FIFO queue of unconsumed [`SteeringGuidance`] entries awaiting submission.
@@ -292,6 +295,7 @@ impl StateFingerprint {
                 | Fact::SteeringGuidanceQueued { .. } => {}
             }
         }
+        let current_retry_evidence = collect_current_retry_evidence(*view, jobs.keys().copied());
         let job_consumed_guidance = collect_job_consumed_guidance(*view, jobs.keys().copied());
         Self {
             session_id: view.session_id(),
@@ -315,11 +319,32 @@ impl StateFingerprint {
             jobs,
             late_notifications,
             retry_evidence_events,
+            current_retry_evidence,
             steering_state: view.steering_state(),
             pending_guidance: view.pending_guidance().to_vec(),
             job_consumed_guidance,
         }
     }
+}
+
+fn collect_current_retry_evidence(
+    view: ExecutionView<'_>,
+    jobs: impl Iterator<Item = JobId>,
+) -> BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> {
+    let mut out = BTreeMap::new();
+    for job_id in jobs {
+        let entries: BTreeMap<EventId, RetrySafetyEvidence> = view
+            .current_retry_evidence(job_id)
+            .iter()
+            .filter_map(|&event_id| {
+                view.retry_evidence(job_id, event_id).copied().map(|ev| (event_id, ev))
+            })
+            .collect();
+        if !entries.is_empty() {
+            drop(out.insert(job_id, entries));
+        }
+    }
+    out
 }
 
 fn collect_job_consumed_guidance(
@@ -565,6 +590,9 @@ pub fn check_fingerprint_match(
     }
     if expected.retry_evidence_events != actual.retry_evidence_events {
         return Err(OracleError::StateMismatch { field: "retry_evidence_events" });
+    }
+    if expected.current_retry_evidence != actual.current_retry_evidence {
+        return Err(OracleError::StateMismatch { field: "current_retry_evidence" });
     }
     if expected.steering_state != actual.steering_state {
         return Err(OracleError::StateMismatch { field: "steering_state" });
@@ -976,6 +1004,7 @@ struct FactDerivedProjection {
     late_notifications: BTreeMap<JobId, Vec<EventId>>,
     session_late_notification_count: usize,
     retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
+    current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
     steering_state: CoordinatorSteeringState,
     pending_guidance: Vec<SteeringGuidance>,
     job_consumed_guidance: BTreeMap<JobId, Vec<SteeringGuidance>>,
@@ -988,6 +1017,8 @@ impl FactDerivedProjection {
         let mut late_notifications: BTreeMap<JobId, Vec<EventId>> = BTreeMap::new();
         let mut session_late_notification_count = 0usize;
         let mut retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> =
+            BTreeMap::new();
+        let mut current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> =
             BTreeMap::new();
         let mut steering_state = CoordinatorSteeringState::Running;
         let mut pending_guidance: Vec<SteeringGuidance> = Vec::new();
@@ -1009,6 +1040,21 @@ impl FactDerivedProjection {
                         .entry(*job)
                         .or_default()
                         .insert(event.id(), *evidence);
+                    let _ = current_retry_evidence
+                        .entry(*job)
+                        .or_default()
+                        .insert(event.id(), *evidence);
+                }
+                Fact::JobInDoubt { job, .. }
+                | Fact::JobRunning { job, .. }
+                | Fact::JobSucceeded { job, .. }
+                | Fact::JobFailed { job, .. }
+                | Fact::JobCancelled { job, .. }
+                | Fact::CancelAcknowledged { job, .. } => {
+                    drop(current_retry_evidence.remove(job));
+                }
+                Fact::JobRetried { superseded, .. } => {
+                    drop(current_retry_evidence.remove(superseded));
                 }
                 Fact::AdmissionsPaused { .. } => {
                     steering_state = CoordinatorSteeringState::Paused;
@@ -1028,14 +1074,7 @@ impl FactDerivedProjection {
                 | Fact::CompositeEntryRejected { .. }
                 | Fact::CompositeExited { .. }
                 | Fact::JobSubmitted { consumed_guidance_count: None, .. }
-                | Fact::JobRunning { .. }
-                | Fact::JobInDoubt { .. }
-                | Fact::JobRetried { .. }
                 | Fact::CancelRequested { .. }
-                | Fact::CancelAcknowledged { .. }
-                | Fact::JobSucceeded { .. }
-                | Fact::JobFailed { .. }
-                | Fact::JobCancelled { .. }
                 | Fact::SpliceRejected { .. } => {}
             }
         }
@@ -1048,6 +1087,7 @@ impl FactDerivedProjection {
             late_notifications,
             session_late_notification_count,
             retry_evidence_events,
+            current_retry_evidence,
             steering_state,
             pending_guidance,
             job_consumed_guidance,
@@ -1087,10 +1127,13 @@ fn verify_view_projection_against_facts(
     if fp.retry_evidence_events != expected.retry_evidence_events {
         return Err(OracleError::StateMismatch { field: "retry_evidence_events" });
     }
+    if fp.current_retry_evidence != expected.current_retry_evidence {
+        return Err(OracleError::StateMismatch { field: "current_retry_evidence" });
+    }
     let expected_retry_counts: BTreeMap<JobId, usize> = fp
         .jobs
         .keys()
-        .map(|&job| (job, expected.retry_evidence_events.get(&job).map_or(0, BTreeMap::len)))
+        .map(|&job| (job, expected.current_retry_evidence.get(&job).map_or(0, BTreeMap::len)))
         .collect();
     if retry_counts != &expected_retry_counts {
         return Err(OracleError::StateMismatch { field: "retry_evidence_count" });

@@ -6930,5 +6930,225 @@ pub(super) mod execution_view {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        fn setup_single_in_doubt_job(session_num: u64) -> Option<(ExecutionState, u64)> {
+            let mut state = ExecutionState::new();
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let tr = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok()?;
+            let wf = WorkflowNet::try_new(
+                PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                p1,
+                p2,
+                Vec::new(),
+            )
+            .ok()?;
+            let j1 = JobId::const_new::<1>();
+            let mut seq = 0u64;
+            let mut step = |cmd: Command| {
+                seq += 1;
+                state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()
+            };
+            step(Command::StartSession {
+                session: SessionId::try_from_u64(session_num)?,
+                workflow: wf,
+                initial_context_id: ContextId::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(),
+                run_salt: None,
+            })?;
+            step(Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: j1,
+                transition: TransitionId::const_new::<1>(),
+                selected_indices: vec![0],
+            })?;
+            step(Command::SubmitJob {
+                job: j1,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+            })?;
+            step(Command::MarkInDoubt { job: j1 })?;
+            Some((state, seq))
+        }
+
+        #[test]
+        fn live_retry_refuses_earlier_doubt_evidence_and_resets_per_doubt_budget() {
+            use crate::{JobPhase, MAX_RETRY_EVIDENCE_PER_JOB, RetryEvidenceCount};
+
+            let checked = (|| -> Option<()> {
+                let (mut state, mut seq) = setup_single_in_doubt_job(702)?;
+                let mut next_id = || {
+                    seq += 1;
+                    EventId::try_new(1, seq).ok()
+                };
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+
+                let mut first_doubt_first_ev = None;
+                for _ in 0..MAX_RETRY_EVIDENCE_PER_JOB {
+                    let acc = state
+                        .apply(Proposal::new(
+                            next_id()?,
+                            Command::RecordRetryEvidence { job: j1, evidence: ev },
+                        ))
+                        .ok()?;
+                    if first_doubt_first_ev.is_none() {
+                        first_doubt_first_ev = Some(acc.id());
+                    }
+                }
+                let old_ev = first_doubt_first_ev?;
+                assert_eq!(state.view().retry_evidence_count(j1), Some(RetryEvidenceCount::MAX));
+                assert_eq!(
+                    state.apply(Proposal::new(
+                        next_id()?,
+                        Command::RecordRetryEvidence { job: j1, evidence: ev },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::RetryEvidenceLimitExceeded {
+                        job: j1,
+                        max: MAX_RETRY_EVIDENCE_PER_JOB,
+                    }))
+                );
+
+                // Returning to Running clears current-doubt evidence and resets the budget.
+                drop(
+                    state
+                        .apply(Proposal::new(next_id()?, Command::ReconcileRunning { job: j1 }))
+                        .ok()?,
+                );
+                assert_eq!(
+                    state.view().retry_evidence_count(j1),
+                    Some(RetryEvidenceCount::const_new::<0>())
+                );
+                drop(
+                    state
+                        .apply(Proposal::new(next_id()?, Command::MarkInDoubt { job: j1 }))
+                        .ok()?,
+                );
+
+                // Live RetryJob refuses evidence recorded in the earlier doubt episode.
+                assert_eq!(
+                    state.apply(Proposal::new(
+                        next_id()?,
+                        Command::RetryJob {
+                            superseded: j1,
+                            replacement: j2,
+                            evidence_event: old_ev,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::RetryEvidenceNotFound {
+                        job: j1,
+                        evidence_event: old_ev,
+                    }))
+                );
+
+                // Second doubt gets a full fresh 16-record budget and authorizes retry.
+                let mut latest_ev = old_ev;
+                for _ in 0..MAX_RETRY_EVIDENCE_PER_JOB {
+                    latest_ev = state
+                        .apply(Proposal::new(
+                            next_id()?,
+                            Command::RecordRetryEvidence { job: j1, evidence: ev },
+                        ))
+                        .ok()?
+                        .id();
+                }
+                assert_eq!(
+                    state.apply(Proposal::new(
+                        next_id()?,
+                        Command::RecordRetryEvidence { job: j1, evidence: ev },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::RetryEvidenceLimitExceeded {
+                        job: j1,
+                        max: MAX_RETRY_EVIDENCE_PER_JOB,
+                    }))
+                );
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            next_id()?,
+                            Command::RetryJob {
+                                superseded: j1,
+                                replacement: j2,
+                                evidence_event: latest_ev,
+                            },
+                        ))
+                        .ok()?,
+                );
+                let replayed = ExecutionState::replay(state.event_log().accepted()).ok()?;
+                assert_eq!(replayed.view().job(j1)?.phase(), JobPhase::Retried);
+                assert_eq!(replayed.view().job(j2)?.phase(), JobPhase::Created);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn replay_accepts_historical_retry_citing_earlier_doubt() {
+            use symbiote_event_log::EventLog;
+
+            use crate::JobPhase;
+
+            let checked = (|| -> Option<()> {
+                let (mut state, mut seq) = setup_single_in_doubt_job(703)?;
+                let mut next_id = || {
+                    seq += 1;
+                    EventId::try_new(1, seq).ok()
+                };
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+
+                let old_ev = state
+                    .apply(Proposal::new(
+                        next_id()?,
+                        Command::RecordRetryEvidence { job: j1, evidence: ev },
+                    ))
+                    .ok()?
+                    .id();
+                drop(
+                    state
+                        .apply(Proposal::new(next_id()?, Command::ReconcileRunning { job: j1 }))
+                        .ok()?,
+                );
+                let doubt2 = state
+                    .apply(Proposal::new(next_id()?, Command::MarkInDoubt { job: j1 }))
+                    .ok()?
+                    .id();
+
+                // Construct a historical log whose JobRetried references `old_ev` from doubt 1.
+                let mut historical_log = EventLog::new();
+                for acc in state.event_log().accepted() {
+                    drop(historical_log.restore_accepted(acc.id(), acc.payload().clone()).ok()?);
+                }
+                drop(
+                    historical_log
+                        .admit(
+                            Proposal::new(
+                                EventId::try_new(2, 1).ok()?,
+                                Fact::JobRetried {
+                                    superseded: j1,
+                                    replacement: j2,
+                                    evidence_event: old_ev,
+                                    causes: vec![old_ev, doubt2],
+                                },
+                            ),
+                            |_, _| Ok::<(), ()>(()),
+                        )
+                        .ok()?,
+                );
+                let replayed = ExecutionState::replay(historical_log.accepted()).ok()?;
+                assert_eq!(replayed.view().job(j1)?.phase(), JobPhase::Retried);
+                assert_eq!(replayed.view().job(j2)?.phase(), JobPhase::Created);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }

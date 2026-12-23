@@ -390,10 +390,13 @@ impl SessionLateNotificationCount {
     pub const MAX: Self = Self::const_new::<512>();
 }
 
-/// Maximum accepted `Fact::RetryEvidenceRecorded` facts retained per `InDoubt` `Job`.
+/// Maximum accepted `Fact::RetryEvidenceRecorded` facts permitted in one doubt episode of a `Job`.
+///
+/// Entering a new doubt resets the per-doubt budget to zero because evidence from an earlier
+/// doubt cannot authorize a later retry. `EventLog` capacity bounds total events across doubts.
 pub const MAX_RETRY_EVIDENCE_PER_JOB: usize = 16;
 
-/// Bounded count of accepted retry-safety evidence records for one `Job` in `0..=16`.
+/// Bounded count of accepted retry-safety evidence records in the current doubt of one `Job` in `0..=16`.
 #[verin::domain(0..=16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RetryEvidenceCount(u8);
@@ -402,7 +405,7 @@ impl RetryEvidenceCount {
     /// Zero recorded retry-safety evidence attestations.
     pub const ZERO: Self = Self::const_new::<0>();
 
-    /// Maximum permitted retry-safety evidence attestations per `Job` (`16`).
+    /// Maximum permitted retry-safety evidence attestations in one doubt of a `Job` (`16`).
     pub const MAX: Self = Self::const_new::<16>();
 }
 

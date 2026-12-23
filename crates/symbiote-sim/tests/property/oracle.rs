@@ -397,6 +397,7 @@ mod check_fingerprint_match {
             jobs: BTreeMap::new(),
             late_notifications,
             retry_evidence_events: BTreeMap::new(),
+            current_retry_evidence: BTreeMap::new(),
             steering_state: symbiote_kernel::CoordinatorSteeringState::Running,
             pending_guidance: Vec::new(),
             job_consumed_guidance: BTreeMap::new(),

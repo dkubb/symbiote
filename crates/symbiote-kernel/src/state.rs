@@ -283,7 +283,6 @@ struct JobState {
     record: JobRecord,
     latest_event: EventId,
     doubt: JobDoubt,
-    retry_evidence_count: RetryEvidenceCount,
     late_notifications: SortedEventIds,
     late_notification_count: LateNotificationCount,
     consumed_guidance: Vec<SteeringGuidance>,
@@ -439,7 +438,6 @@ enum TransitionEffect {
     UpdatePhase(UpdatePhaseEffect),
     RecordRetryEvidence {
         job: JobId,
-        next_count: RetryEvidenceCount,
     },
     RetryJob {
         superseded: JobId,
@@ -965,7 +963,7 @@ impl ExecutionState {
                 self.validate_record_retry_evidence(event_id, job, evidence, mode)
             }
             Command::RetryJob { superseded, replacement, evidence_event } => {
-                self.validate_retry_job(event_id, superseded, replacement, evidence_event)
+                self.validate_retry_job(event_id, superseded, replacement, evidence_event, mode)
             }
             Command::RequestCancel { job } => self.validate_request_cancel(event_id, job),
             Command::AcknowledgeCancel { job, cancel_event } => {
@@ -1363,32 +1361,27 @@ impl ExecutionState {
                 phase: job_state.record.phase(),
             });
         };
-        let next_count = match mode {
-            ValidationMode::Live => {
-                let Some(next_count) = check_retry_evidence_allowed(
-                    job_state.record.lifecycle,
-                    job_state.retry_evidence_count,
-                ) else {
-                    if cancel_request.is_some() {
-                        return Err(KernelError::CancelRequestedForbidsRetry(job));
-                    }
-                    return Err(KernelError::RetryEvidenceLimitExceeded {
-                        job,
-                        max: MAX_RETRY_EVIDENCE_PER_JOB,
-                    });
-                };
-                next_count
+        if matches!(mode, ValidationMode::Live)
+            && check_retry_evidence_allowed(
+                job_state.record.lifecycle,
+                job_state.doubt.evidence_count(),
+            )
+            .is_none()
+        {
+            if cancel_request.is_some() {
+                return Err(KernelError::CancelRequestedForbidsRetry(job));
             }
-            ValidationMode::Replay => {
-                job_state.retry_evidence_count.increment().unwrap_or(RetryEvidenceCount::MAX)
-            }
-        };
+            return Err(KernelError::RetryEvidenceLimitExceeded {
+                job,
+                max: MAX_RETRY_EVIDENCE_PER_JOB,
+            });
+        }
         let causes = dedup_causes(&[in_doubt_event, job_state.latest_event]);
         let fact = Fact::RetryEvidenceRecorded { job, evidence, causes };
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RecordRetryEvidence { job, next_count },
+            effect: TransitionEffect::RecordRetryEvidence { job },
         })
     }
 
@@ -1398,6 +1391,7 @@ impl ExecutionState {
         superseded: JobId,
         replacement: JobId,
         evidence_event: EventId,
+        mode: ValidationMode,
     ) -> Result<WitnessedTransition, KernelError> {
         let Some(job_state) = self.jobs.get(&superseded) else {
             return Err(KernelError::UnknownJob(superseded));
@@ -1412,7 +1406,14 @@ impl ExecutionState {
                 phase: job_state.record.phase(),
             });
         };
-        let has_evidence = self.view().retry_evidence(superseded, evidence_event).is_some();
+        let has_evidence = match mode {
+            ValidationMode::Live => job_state.doubt.has_evidence(evidence_event),
+            // Logs persisted before evidence was scoped to its doubt may cite evidence from
+            // an earlier doubt; replay accepts them so historical logs remain readable.
+            ValidationMode::Replay => {
+                self.view().retry_evidence(superseded, evidence_event).is_some()
+            }
+        };
         if check_phase_transition(job_state.record.lifecycle, has_evidence, LifecycleAction::Retry)
             .is_none()
         {
@@ -2191,10 +2192,9 @@ impl ExecutionState {
             TransitionEffect::UpdatePhase(eff) => {
                 self.apply_update_phase(event_id, eff);
             }
-            TransitionEffect::RecordRetryEvidence { job, next_count } => {
+            TransitionEffect::RecordRetryEvidence { job } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     job_state.doubt.record_evidence(event_id);
-                    job_state.retry_evidence_count = next_count;
                     job_state.latest_event = event_id;
                 });
             }
@@ -2404,7 +2404,6 @@ impl ExecutionState {
                 record,
                 latest_event: event_id,
                 doubt: JobDoubt::none(),
-                retry_evidence_count: RetryEvidenceCount::ZERO,
                 late_notifications: SortedEventIds::default(),
                 late_notification_count: LateNotificationCount::ZERO,
                 consumed_guidance: Vec::new(),
@@ -2995,11 +2994,13 @@ impl<'a> ExecutionView<'a> {
         self.state.session_late_notification_count
     }
 
-    /// Return the bounded [`RetryEvidenceCount`] recorded for `job`, or `None` if unknown.
+    /// Return the bounded [`RetryEvidenceCount`] recorded in the current doubt of `job`,
+    /// or `None` if unknown. Returns `0` when `job` is not `InDoubt`, and saturates at
+    /// [`RetryEvidenceCount::MAX`] if a replayed log holds more.
     #[inline]
     #[must_use]
     pub fn retry_evidence_count(&self, job: JobId) -> Option<RetryEvidenceCount> {
-        self.state.jobs.get(&job).map(|j| j.retry_evidence_count)
+        self.state.jobs.get(&job).map(|j| j.doubt.evidence_count())
     }
 
     /// Borrow the recorded [`RetrySafetyEvidence`] for `job` at `evidence_event`, if present.
