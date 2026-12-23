@@ -231,8 +231,7 @@ fn a_cancelled_job_is_neither_done_nor_asked_again_after_a_refused_answer() {
     let checked = cancel_signal().map(|signal| {
         let mut worker = started(&[Some(9), Some(1)], AnswerRule::DoneOrNotDone);
         worker.send_cancel(JOB, signal);
-        assert!(matches!(worker.poll_report(), Some(WorkerReport::CancelAcknowledged { .. })));
-        assert_eq!(worker.poll_report(), Some(failed(FailureKind::Cancelled)));
+        assert_eq!(worker.poll_report(), Some(failed(FailureKind::ValidationRejected)));
         assert_eq!((worker.spawner().prompts.len(), worker.in_flight_count()), (1, 0));
     });
     assert_eq!(checked, Some(()));

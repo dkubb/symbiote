@@ -3382,8 +3382,16 @@ mod std_process_runner {
                     thread::sleep(Duration::from_millis(50));
                     assert_eq!(handle.try_wait(), Ok(None));
                     let kill_started = Instant::now();
-                    assert_eq!(handle.kill(), Ok(()));
-                    assert!(kill_started.elapsed() < Duration::from_millis(250));
+                    let mut killed = handle.kill();
+                    assert!(kill_started.elapsed() < Duration::from_secs(10));
+                    // If the leader had ended by itself, the end of its output is waited for. It
+                    // comes soon after the grandchild is dead.
+                    while killed.is_err() && kill_started.elapsed() < Duration::from_secs(10) {
+                        thread::sleep(Duration::from_millis(1));
+                        killed = handle.kill();
+                    }
+                    assert_eq!(killed, Ok(()));
+                    assert!(handle.poll_stop_status().is_confirmed());
                     assert!(handle.try_wait().is_err());
                 }
             });
@@ -3761,7 +3769,11 @@ mod std_process_runner {
 
             let reap_calls = Arc::new(AtomicUsize::new(0));
             let child = FakeManagedChild::new(
-                vec![Ok(LeaderPollStatus::Running), Ok(LeaderPollStatus::ExitedUnreaped)],
+                vec![
+                    Ok(LeaderPollStatus::Running),
+                    Ok(LeaderPollStatus::Running),
+                    Ok(LeaderPollStatus::ExitedUnreaped),
+                ],
                 vec![Ok(Some(ProcessExit::SUCCESS))],
                 vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM")), Ok(())],
                 Arc::clone(&reap_calls),
@@ -3798,6 +3810,179 @@ mod std_process_runner {
                 )))
             );
             assert!(!managed.is_active());
+        }
+
+        mod output_at_a_kill {
+            use std::sync::atomic::AtomicUsize;
+
+            use super::super::super::super::{
+                LeaderPollStatus, ManagedProcess, OutputStreamSlot, ProcessStopStatus, StreamSlots,
+            };
+            use super::*;
+
+            const OUTPUT: &str = "answer";
+
+            /// A child that the first question finds in the state `first`, and that exits with 0.
+            fn child_with(
+                first: LeaderPollStatus,
+                stdout: OutputStreamSlot,
+            ) -> ManagedProcess<FakeManagedChild, ManualClock> {
+                let child = FakeManagedChild::new(
+                    vec![Ok(first), Ok(LeaderPollStatus::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Ok(())],
+                    Arc::new(AtomicUsize::new(0)),
+                );
+                let mut managed = managed_for_test(child);
+                managed.streams = StreamSlots { stdin: None, stdout: Some(stdout), stderr: None };
+                managed
+            }
+
+            fn answer() -> OutputStreamSlot {
+                OutputStreamSlot::ready_ok(OUTPUT.as_bytes().to_vec())
+            }
+
+            #[test]
+            fn counts_once_if_the_child_had_ended_by_itself() {
+                for killed_first in [true, false] {
+                    let mut managed = child_with(LeaderPollStatus::ExitedUnreaped, answer());
+                    if killed_first {
+                        assert_eq!(managed.kill(), Ok(()));
+                    }
+                    let output = managed.poll_stop_status().into_output();
+                    assert_eq!(output.map(|output| output.stdout), Some(OUTPUT.to_owned()));
+                    let again = managed.poll_stop_status();
+                    assert!(matches!(again, ProcessStopStatus::ConfirmedStopped(_)));
+                    assert!(managed.try_wait().is_err());
+                }
+            }
+
+            /// The port doesn't say which signal it sends, so this child may have caught it.
+            #[test]
+            fn does_not_count_if_the_child_ended_after_the_kill() {
+                let mut managed = child_with(LeaderPollStatus::Running, answer());
+                assert_eq!(managed.kill(), Ok(()));
+                let status = managed.poll_stop_status();
+                assert!(matches!(status, ProcessStopStatus::ConfirmedStopped(_)));
+                assert!(managed.try_wait().is_err());
+            }
+
+            #[test]
+            fn does_not_count_after_the_time_limit() {
+                let mut managed = child_with(LeaderPollStatus::ExitedUnreaped, answer());
+                let _ = managed.clock.advance_millis(60_000);
+                assert_eq!(managed.kill(), Ok(()));
+                let status = managed.poll_stop_status();
+                assert!(matches!(status, ProcessStopStatus::ConfirmedStopped(_)));
+            }
+
+            #[test]
+            fn stays_an_error_if_it_was_too_much() {
+                let too_much = OutputStreamSlot::ready_ok(vec![b'a'; MAX_PROCESS_OUTPUT_BYTES + 1]);
+                let mut managed = child_with(LeaderPollStatus::ExitedUnreaped, too_much);
+                assert_eq!(managed.kill(), Ok(()));
+                let status = managed.poll_stop_status();
+                assert!(matches!(status, ProcessStopStatus::ConfirmedStopped(_)));
+                let error = managed.try_wait().err().map(|error| error.to_string());
+                assert!(error.is_some_and(|error| error.contains("exceeded")));
+            }
+
+            /// Nobody knows whether the kill that failed had reached the child.
+            #[test]
+            fn does_not_count_if_the_child_ended_after_a_kill_that_failed() {
+                let (_tx, stream) = ChildOutputStream::paired();
+                let child = FakeManagedChild::new(
+                    vec![Ok(LeaderPollStatus::Running), Ok(LeaderPollStatus::ExitedUnreaped)],
+                    vec![Ok(Some(ProcessExit::SUCCESS))],
+                    vec![Err(std::io::ErrorKind::PermissionDenied.into()), Ok(())],
+                    Arc::new(AtomicUsize::new(0)),
+                );
+                let mut managed = managed_for_test(child);
+                managed.streams =
+                    StreamSlots { stdin: None, stdout: Some(stream.into_slot()), stderr: None };
+                assert!(managed.kill().is_err());
+                assert_eq!(managed.try_wait(), Ok(None));
+                assert_eq!(managed.kill(), Ok(()));
+                let status = managed.poll_stop_status();
+                assert!(matches!(status, ProcessStopStatus::ConfirmedStopped(_)));
+            }
+
+            /// The state of a child that had ended by itself, and the sender of its output.
+            fn waits_for_output(
+                at_ms: u64,
+                killed: bool,
+            ) -> (crate::ChildOutputSender, ManagedProcess<FakeManagedChild, ManualClock>)
+            {
+                let (tx, stream) = ChildOutputStream::paired();
+                let mut managed = child_with(LeaderPollStatus::ExitedUnreaped, stream.into_slot());
+                let _ = managed.clock.advance_millis(at_ms);
+                if killed {
+                    assert!(managed.kill().is_err());
+                }
+                assert_eq!(managed.try_wait(), Ok(None));
+                (tx, managed)
+            }
+
+            /// The limit is at 60 s. The exit is seen 10 ms before it.
+            #[test]
+            fn is_not_waited_for_after_the_time_limit() {
+                for killed in [false, true] {
+                    let (tx, mut managed) = waits_for_output(59_990, killed);
+                    let _ = managed.clock.advance_millis(9);
+                    assert_eq!(managed.try_wait(), Ok(None));
+                    assert!(tx.send_bytes(OUTPUT.as_bytes().to_vec()));
+                    tx.finish();
+                    let output = managed.try_wait().ok().flatten();
+                    assert_eq!(output.map(|output| output.stdout), Some(OUTPUT.to_owned()));
+
+                    let (tx, mut managed) = waits_for_output(59_990, killed);
+                    let _ = managed.clock.advance_millis(10);
+                    // It is complete, but too late.
+                    assert!(tx.send_bytes(OUTPUT.as_bytes().to_vec()));
+                    tx.finish();
+                    if killed {
+                        assert_eq!(managed.kill(), Ok(()));
+                        let status = managed.poll_stop_status();
+                        assert!(matches!(status, ProcessStopStatus::ConfirmedStopped(_)));
+                    }
+                    assert!(matches!(managed.try_wait(), Err(ProcessError::TimedOut { .. })));
+                }
+            }
+
+            /// A kill doesn't give the output more time than the poll before it.
+            #[test]
+            fn is_waited_for_from_the_first_sight_of_the_exit() {
+                let grace_ms = super::super::super::super::POST_EXIT_STREAM_DRAIN_GRACE_MS;
+                for arrives_in_time in [true, false] {
+                    let (tx, mut managed) = waits_for_output(5, false);
+                    let _ = managed.clock.advance_millis(grace_ms - 1);
+                    assert!(managed.kill().is_err());
+                    if arrives_in_time {
+                        assert!(tx.send_bytes(OUTPUT.as_bytes().to_vec()));
+                        tx.finish();
+                    } else {
+                        let _ = managed.clock.advance_millis(1);
+                    }
+                    assert_eq!(managed.kill(), Ok(()));
+                    let output = managed.poll_stop_status().into_output();
+                    let expected = arrives_in_time.then(|| OUTPUT.to_owned());
+                    assert_eq!(output.map(|output| output.stdout), expected);
+                    assert!(managed.try_wait().is_err());
+                }
+            }
+
+            #[test]
+            fn is_waited_for_by_a_poll_too() {
+                let (tx, stream) = ChildOutputStream::paired();
+                let mut managed = child_with(LeaderPollStatus::ExitedUnreaped, stream.into_slot());
+                assert!(managed.kill().is_err());
+                assert!(!managed.is_active());
+                assert_eq!(managed.try_wait(), Ok(None));
+                assert!(tx.send_bytes(OUTPUT.as_bytes().to_vec()));
+                tx.finish();
+                let output = managed.try_wait().ok().flatten();
+                assert_eq!(output.map(|output| output.stdout), Some(OUTPUT.to_owned()));
+            }
         }
 
         #[test]
@@ -4318,7 +4503,7 @@ mod std_process_runner {
             let reaps_direct = Arc::new(AtomicUsize::new(0));
             let kills_direct = Arc::new(AtomicUsize::new(0));
             let direct_child = FakeManagedChild::new(
-                vec![Ok(LeaderPollStatus::ExitedUnreaped)],
+                vec![Ok(LeaderPollStatus::ExitedUnreaped), Ok(LeaderPollStatus::ExitedUnreaped)],
                 vec![Ok(Some(ProcessExit::Signaled))],
                 vec![Err(io::Error::new(io::ErrorKind::WouldBlock, "EAGAIN")), Ok(())],
                 Arc::clone(&reaps_direct),
@@ -4411,6 +4596,7 @@ mod std_process_runner {
             wait_outcomes.push(Ok(Some(ProcessExit::SUCCESS)));
             let poll_pending_child = FakeManagedChild::new(
                 vec![
+                    Ok(LeaderPollStatus::Running),
                     Ok(LeaderPollStatus::ExitedUnreaped),
                     Ok(LeaderPollStatus::ExitedUnreaped),
                     Ok(LeaderPollStatus::ExitedUnreaped),
@@ -4549,7 +4735,7 @@ mod std_process_runner {
 
             use super::super::super::{
                 ActiveChild, LeaderPollStatus, ManagedProcess, OutputStreamSlot,
-                POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamChunk, StreamSlots,
+                POST_EXIT_STREAM_DRAIN_GRACE_MS, ProcessStopStatus, StreamChunk, StreamSlots,
             };
 
             let (_tx, rx) = mpsc::channel::<StreamChunk>();
@@ -4585,9 +4771,17 @@ mod std_process_runner {
 
             // Cancellation during Draining kills the process group while PGID is
             // still pinned and reaps the leader cleanly.
-            assert_eq!(managed.kill(), Ok(()));
+            assert!(managed.kill().is_err());
             assert_eq!(reap_calls.load(Ordering::Acquire), 1);
             assert!(!managed.is_active());
+
+            // The end of the output never comes, so it is given up after its time.
+            assert_eq!(managed.poll_stop_status(), ProcessStopStatus::Inconclusive);
+            let _ = managed.clock.advance_millis(POST_EXIT_STREAM_DRAIN_GRACE_MS - 1);
+            assert!(managed.kill().is_err());
+            let _ = managed.clock.advance_millis(1);
+            assert_eq!(managed.kill(), Ok(()));
+            assert!(matches!(managed.poll_stop_status(), ProcessStopStatus::ConfirmedStopped(_)));
         }
 
         #[test]
@@ -5801,6 +5995,7 @@ mod std_process_runner {
                     child: child_fully,
                     exited_at: Some(MonotonicInstant::ZERO),
                     reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
+                    leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
                 }),
                 streams: StreamSlots::empty(),
                 clock: ManualClock::new(),
@@ -5819,6 +6014,7 @@ mod std_process_runner {
                     child: child_fully_poll,
                     exited_at: Some(MonotonicInstant::ZERO),
                     reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
+                    leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
                 }),
                 streams: StreamSlots::empty(),
                 clock: ManualClock::new(),
@@ -5869,6 +6065,7 @@ mod std_process_runner {
             super::super::super::ActiveChild {
                 child,
                 reap_state: super::super::super::ChildReapState::GroupKillSentUnreaped,
+                leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
                 exited_at: None,
             }
         }
@@ -6530,6 +6727,65 @@ mod std_process_runner {
             assert_eq!(checked, Some(()));
         }
 
+        /// A later time would give the output more than its own.
+        #[test]
+        fn first_sight_of_the_exit_stays() {
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::{ManualClock, MonotonicInstant};
+
+            use super::super::super::{LeaderPollStatus, ManagedLifecycle, StreamSlots};
+
+            let clock = Arc::new(ManualClock::new());
+            let mut state = MatrixChildState::new(Arc::clone(&clock));
+            for _ in 0..2 {
+                state.leader_polls.push_back((5, Ok(LeaderPollStatus::ExitedUnreaped)));
+            }
+            let child = MatrixManagedChild(Arc::new(Mutex::new(state)));
+            let mut managed = make_managed(child, StreamSlots::empty(), Arc::clone(&clock), 500);
+            let mut seen = Vec::new();
+            if let ManagedLifecycle::Active(active) = &mut managed.lifecycle {
+                for _ in 0..2 {
+                    seen.push(active.poll_leader_exit(&clock).ok().flatten());
+                }
+            }
+            assert_eq!(seen, [Some(MonotonicInstant::from_millis(5)); 2]);
+        }
+
+        /// The same child, whose output comes after it was killed, and whose exit is seen too late.
+        #[test]
+        fn output_is_taken_after_a_kill_but_not_after_the_time_limit() {
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::ManualClock;
+
+            use super::super::super::{LeaderPollStatus, StreamSlots};
+
+            let start = |exit_after_ms: u64| {
+                let clock = Arc::new(ManualClock::new());
+                let mut state = MatrixChildState::new(Arc::clone(&clock));
+                state.leader_polls.push_back((exit_after_ms, Ok(LeaderPollStatus::ExitedUnreaped)));
+                let (tx, stream) = ChildOutputStream::paired();
+                let streams =
+                    StreamSlots { stdin: None, stdout: Some(stream.into_slot()), stderr: None };
+                let child = MatrixManagedChild(Arc::new(Mutex::new(state)));
+                (tx, make_managed(child, streams, clock, 500))
+            };
+
+            let (tx, mut managed) = start(0);
+            assert_eq!(managed.try_wait(), Ok(None));
+            assert!(managed.kill().is_err());
+            assert_eq!(managed.try_wait(), Ok(None));
+            assert!(tx.send_bytes(b"answer".to_vec()));
+            tx.finish();
+            let output = managed.try_wait().ok().flatten();
+            assert_eq!(output.map(|output| output.stdout), Some("answer".to_owned()));
+            assert!(matches!(managed.try_wait(), Err(ProcessError::IoFailed(_))));
+
+            let (_tx, mut managed) = start(500);
+            assert!(matches!(managed.try_wait(), Err(ProcessError::TimedOut { .. })));
+        }
+
         #[test]
         fn covers_managed_try_wait_stream_leader_and_post_exit_paths() {
             use std::io;
@@ -6925,6 +7181,7 @@ mod std_process_runner {
             let clock = Arc::new(ManualClock::new());
             let mut st_rv = MatrixChildState::new(Arc::clone(&clock));
             st_rv.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+            st_rv.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
             st_rv.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
             st_rv.group_kills.push_back(Ok(GroupKillOutcome::Signaled));
             st_rv.group_probes.push_back(Err(io::Error::other("enter-ragk")));
@@ -6973,6 +7230,7 @@ mod std_process_runner {
 
             for immediate in [Ok(true), Err(io::Error::other("imm-err"))] {
                 let mut st_imm = MatrixChildState::new(Arc::clone(&clock));
+                st_imm.leader_polls.push_back((0, Ok(LeaderPollStatus::Running)));
                 st_imm.group_kills.push_back(Ok(GroupKillOutcome::Signaled));
                 st_imm.group_probes.push_back(Err(io::Error::other("enter-ragk")));
                 st_imm.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
@@ -11952,7 +12210,9 @@ mod panicking_ports {
             let is_kept = match &process.lifecycle {
                 ManagedLifecycle::Active(_) => true,
                 // The panic came after the end was confirmed, so the child must have ended.
-                ManagedLifecycle::Confirmed(_) => child.finalized.load(Ordering::Acquire),
+                ManagedLifecycle::Draining { .. } | ManagedLifecycle::Confirmed { .. } => {
+                    child.finalized.load(Ordering::Acquire)
+                }
                 ManagedLifecycle::OrphanAdopted => false,
             };
             assert!(is_kept, "call {nth} of {child:?} lost the child");
@@ -12040,28 +12300,29 @@ mod panicking_ports {
 
     /// The time to wait for the output of an exited leader does not start again later.
     #[test]
-    fn output_grace_counts_from_the_stop_check_that_reaped_the_leader() {
-        let ends = [
-            |process: &mut ManagedProcess<FusedChild, ManualClock>| {
-                assert_eq!(process.poll_stop_status(), ProcessStopStatus::StillRunning);
-            },
-            |process: &mut ManagedProcess<FusedChild, ManualClock>| {
-                assert!(process.kill().is_err());
-            },
+    fn output_grace_counts_from_the_first_stop_check_that_saw_the_exit() {
+        type Process = ManagedProcess<FusedChild, ManualClock>;
+        type Row = (LeaderPollStatus, GroupProbeStatus, ChildReapState, fn(&mut Process));
+        let asks = |process: &mut Process| {
+            assert_eq!(process.poll_stop_status(), ProcessStopStatus::StillRunning);
+        };
+        let kills = |process: &mut Process| assert!(process.kill().is_err());
+        let reaped = LeaderPollStatus::Reaped(ProcessExit::SUCCESS);
+        let unreaped = LeaderPollStatus::ExitedUnreaped;
+        let restricted = GroupProbeStatus::RestrictedVisibility;
+        let rows: [Row; 3] = [
+            (reaped, restricted, ChildReapState::GroupKillSentUnreaped, asks),
+            (reaped, restricted, ChildReapState::GroupKillSentUnreaped, kills),
+            (unreaped, GroupProbeStatus::LiveMembersRemain, ChildReapState::Unreaped, asks),
         ];
-        for end in ends {
-            let mut child = FusedChild::new(
-                &Fuse::default(),
-                LeaderPollStatus::Reaped(ProcessExit::SUCCESS),
-                GroupProbeStatus::LiveMembersRemain,
-            );
-            child.group = GroupProbeStatus::RestrictedVisibility;
+        for (leader, group, reap_state, end) in rows {
+            let mut child = FusedChild::new(&Fuse::default(), leader, group);
             child.absent = false;
             let stops = Arc::clone(&child.stops);
             let (_sender, stdout) = ChildOutputStream::paired();
             let mut process = ManagedProcess {
                 lifecycle: ManagedLifecycle::Active(ActiveChild {
-                    reap_state: ChildReapState::GroupKillSentUnreaped,
+                    reap_state,
                     ..ActiveChild::running(child)
                 }),
                 streams: StreamSlots {
@@ -12078,13 +12339,11 @@ mod panicking_ports {
             };
             end(&mut process);
             stops.store(true, Ordering::Release);
-            let ended_at = process.clock.now();
-            let _ = process.clock.advance_millis(POST_EXIT_STREAM_DRAIN_GRACE_MS - 1);
+            // The exit was seen at 0. The pauses of the kill after that count too.
+            let waited = process.clock.now().as_millis();
+            assert!(waited < POST_EXIT_STREAM_DRAIN_GRACE_MS);
+            let _ = process.clock.advance_millis(POST_EXIT_STREAM_DRAIN_GRACE_MS - 1 - waited);
             assert_eq!(process.try_wait(), Ok(None));
-            assert_eq!(
-                process.clock.now().saturating_duration_since(ended_at),
-                POST_EXIT_STREAM_DRAIN_GRACE_MS - 1
-            );
             // When the grace is over, the run ends although a stream is still open.
             let _ = process.clock.advance_millis(1);
             assert!(matches!(process.try_wait(), Ok(Some(_))));
@@ -12100,9 +12359,9 @@ mod panicking_ports {
         for runs in [true, false] {
             let started = process.start_streams(|_, _| Err(std::io::Error::other("started")));
             assert_eq!(started.is_err(), runs);
-            assert_eq!(process.is_active(), runs);
+            assert_eq!(process.lifecycle.as_active().is_some(), runs);
             // A second kill finds nothing to do.
-            assert_eq!(process.kill(), Ok(()));
+            assert_eq!(process.abort(), Ok(()));
         }
     }
 

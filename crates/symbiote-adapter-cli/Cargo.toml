@@ -53,6 +53,10 @@ name = "lost_child"
 path = "tests/integration/lost_child.rs"
 
 [[test]]
+name = "finished_child"
+path = "tests/integration/finished_child.rs"
+
+[[test]]
 name = "late_cancel"
 path = "tests/integration/late_cancel.rs"
 

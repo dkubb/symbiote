@@ -5325,14 +5325,11 @@ mod concurrent_cli_worker_port {
             assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
 
             // Once the descendant exits (ESRCH), the next poll confirms stop and releases capacity.
+            // The leader had exited before the first kill, so its own empty output is the result.
             descendant_alive.store(false, Ordering::Release);
             assert_eq!(
                 port.poll_report(),
-                Some(WorkerReport::CancelAcknowledged { job, cancel_event })
-            );
-            assert_eq!(
-                port.poll_report(),
-                Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
+                Some(WorkerReport::Failed { job, reason: FailureKind::CapabilityError })
             );
             assert_eq!(port.in_flight_count(), 0);
             assert_eq!(port.retention_state(), WorkerRetentionState::Clean);

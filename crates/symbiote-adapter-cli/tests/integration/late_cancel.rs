@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
-    CliProviderConfig, CliTimeoutSecs, CommandSpec, ConcurrentCliWorkerPort, ProcessError,
-    ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus,
-    SpawnedProcess, ThreadedProcessHandle, ThreadedProcessSpawner,
+    CliFailureDiagnostic, CliProviderConfig, CliTimeoutSecs, CommandSpec, ConcurrentCliWorkerPort,
+    ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner,
+    ProcessStopStatus, SpawnedProcess, ThreadedProcessHandle, ThreadedProcessSpawner,
 };
 use symbiote_context::{Context, EffectiveInput};
 use symbiote_kernel::{CapabilityId, FailureKind, JobId, ROOT_SCOPE_ID};
@@ -20,9 +20,10 @@ const JOB: JobId = JobId::const_new::<1>();
 const LIMIT: Duration = Duration::from_secs(10);
 const RECEIPT: &str = r#"{"status":"SUCCESS","response":"{\"outcome\":1,\"context_delta\":[]}"}"#;
 
-/// Finishes at once. Each thread that runs it holds a clone of `_alive` until it has ended.
+/// Finishes at once with `output`. Each thread that runs it holds a clone of `_alive` until it has ended.
 #[derive(Debug, Clone)]
 struct Finishes {
+    output: ProcessOutput,
     _alive: Arc<()>,
 }
 
@@ -38,7 +39,7 @@ impl ProcessRunner for Finishes {
         _budget_ms: Option<u64>,
         _cancelled: Option<&AtomicBool>,
     ) -> Result<Option<ProcessOutput>, ProcessFailure> {
-        Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, RECEIPT, "")))
+        Ok(Some(self.output.clone()))
     }
 }
 
@@ -93,13 +94,22 @@ impl ProcessSpawner for Spawner {
     }
 }
 
-/// Return the reports of a run that finished before `after_the_end` was done with its worker.
-fn reports_after(
+fn answer() -> ProcessOutput {
+    ProcessOutput::new(ProcessExit::SUCCESS, RECEIPT, "")
+}
+
+/// The reports of a run, and why it failed.
+type End = (Vec<WorkerReport<String>>, Option<CliFailureDiagnostic>);
+
+/// Return the end of a run that finished with `output` before `after_the_end` was done with its
+/// worker.
+fn end_after(
+    output: ProcessOutput,
     confirmed: Confirmed,
     after_the_end: impl FnOnce(&mut dyn WorkerPort<String>, &ManualClock),
-) -> Vec<WorkerReport<String>> {
+) -> End {
     let (alive, clock) = (Arc::new(()), Arc::new(ManualClock::new()));
-    let threads = ThreadedProcessSpawner::new(Finishes { _alive: Arc::clone(&alive) });
+    let threads = ThreadedProcessSpawner::new(Finishes { output, _alive: Arc::clone(&alive) });
     let spawner = Spawner { threads, confirmed };
     let config = CliProviderConfig::agy();
     let mut port =
@@ -128,24 +138,44 @@ fn reports_after(
         reports.extend(port.poll_report());
     }
     reports.extend(core::iter::from_fn(|| port.poll_report()));
-    reports
+    let diagnostic = port.failure_diagnostic(JOB).cloned();
+    (reports, diagnostic)
 }
 
 #[test]
 fn finished_run_keeps_its_result_when_the_cancel_comes_later() {
-    let not_cancelled = reports_after(Confirmed::AtTheFirstKill, |_, _| {});
-    assert!(matches!(not_cancelled.as_slice(), [WorkerReport::Succeeded { .. }]));
+    let not_cancelled = end_after(answer(), Confirmed::AtTheFirstKill, |_, _| {});
+    assert!(matches!(not_cancelled.0.as_slice(), [WorkerReport::Succeeded { .. }]));
     for confirmed in [Confirmed::AtTheFirstKill, Confirmed::AtTheSecondKill] {
         assert_eq!(
-            reports_after(confirmed, |port, _| port.send_cancel(JOB, CancelSignal::FenceRetired)),
+            end_after(answer(), confirmed, |port, _| {
+                port.send_cancel(JOB, CancelSignal::FenceRetired);
+            }),
             not_cancelled
         );
     }
 }
 
+/// It died before the cancel could end it, so it failed. What it wrote is never an answer.
+#[test]
+fn run_that_a_signal_ended_has_failed_when_the_cancel_comes_later() {
+    for stdout in ["", RECEIPT] {
+        for confirmed in [Confirmed::AtTheFirstKill, Confirmed::AtTheSecondKill] {
+            let output = ProcessOutput::new(ProcessExit::Signaled, stdout, "");
+            let (reports, diagnostic) = end_after(output, confirmed, |port, _| {
+                port.send_cancel(JOB, CancelSignal::FenceRetired);
+            });
+            let failed = WorkerReport::Failed { job: JOB, reason: FailureKind::CapabilityError };
+            assert_eq!(reports, [failed]);
+            let exit = diagnostic.and_then(|diagnostic| diagnostic.exit());
+            assert_eq!(exit, Some(ProcessExit::Signaled));
+        }
+    }
+}
+
 #[test]
 fn finished_run_that_is_cancelled_after_its_time_limit_has_timed_out() {
-    let reports = reports_after(Confirmed::AtTheFirstKill, |port, clock| {
+    let (reports, _) = end_after(answer(), Confirmed::AtTheFirstKill, |port, clock| {
         let _ = clock.advance_millis(CliTimeoutSecs::DEFAULT.as_millis());
         port.send_cancel(JOB, CancelSignal::FenceRetired);
     });

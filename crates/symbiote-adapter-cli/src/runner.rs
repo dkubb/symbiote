@@ -125,7 +125,7 @@ impl OrphanStopHandle for BoxedSpawnedProcess {
 
 impl<C: ManagedChildPort + Send> OrphanStopHandle for ManagedProcess<C, SystemClock> {
     fn try_confirm_stopped(&mut self) -> bool {
-        self.kill().is_ok() || self.poll_stop_status().is_confirmed()
+        self.abort().is_ok() || self.poll_stop_status().is_confirmed()
     }
 }
 
@@ -926,7 +926,7 @@ impl<C: ManagedChildPort + Send + 'static, Clk: ClockPort> ManagedProcess<C, Clk
         };
         let should_adopt =
             without_unwinding(|| active.child.adopt_orphan_on_drop()).unwrap_or(true);
-        if without_unwinding(|| self.kill().is_ok()).unwrap_or(false) {
+        if without_unwinding(|| self.abort().is_ok()).unwrap_or(false) {
             return;
         }
         self.streams.clear();

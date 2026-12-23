@@ -7,10 +7,10 @@ use std::thread;
 
 use symbiote_runtime::{ClockPort, MonotonicInstant};
 
-use super::containment::{ConfirmedTermination, ProcessError, ProcessOutput};
+use super::containment::{ConfirmedTermination, ProcessError, ProcessOutput, StdinDeliveryState};
 use super::ports::{ManagedChildPort, ProcessStopStatus};
 use super::process_group::{GroupKillOutcome, GroupProbeStatus, LeaderPollStatus};
-use super::streams::{StdinPoll, StreamSlots};
+use super::streams::{StdinPoll, StreamPollStatus, StreamSlots};
 use super::types::{CliTimeoutSecs, ProcessExit};
 
 pub(super) fn execute_group_kill<C: ManagedChildPort>(child: &mut C) -> io::Result<()> {
@@ -48,6 +48,42 @@ pub(super) enum ChildReapState {
     FullyReaped(ProcessExit),
 }
 
+verin::verus! {
+    /// Return until when the rest of the output of a leader that has exited is waited for.
+    ///
+    /// A poll and a kill both ask this, so neither can wait longer than the other. It counts from
+    /// the first time that the exit was seen, and is never later than the time limit.
+    const fn output_wait_ends_at(
+        exited_at: MonotonicInstant,
+        grace_ms: u64,
+        deadline: MonotonicInstant,
+    ) -> (out: MonotonicInstant)
+        ensures
+            out.spec_millis() <= deadline.spec_millis(),
+            out.spec_millis() <= exited_at.spec_millis() + grace_ms,
+            out == deadline || out.spec_millis() == exited_at.spec_millis() + grace_ms,
+    {
+        let grace_ends_at = exited_at.saturating_add_millis(grace_ms);
+        if grace_ends_at.has_reached(deadline) { deadline } else { grace_ends_at }
+    }
+}
+
+/// Whether the leader ended by itself. Only then its output may count as an answer.
+///
+/// The first thing that is known stays. After our first signal the exit of a child doesn't count
+/// any more, also if it is 0. A real child can't catch our `KILL`, but one of its descendants may be
+/// hit first. Then the leader could see a closed pipe and exit with 0, with an output that we cut
+/// off. And a [`ManagedChildPort`] doesn't say which signal it sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeaderEnd {
+    /// It was not seen to exit, and got no signal from us.
+    Unknown,
+    /// It was seen to have exited before we sent a signal.
+    ByItself,
+    /// We sent a signal before that, or tried to.
+    Signalled,
+}
+
 /// A child process that may still run, with all that is known about its end.
 ///
 /// The child never leaves this struct while a port or the clock is called: these are injected
@@ -56,19 +92,50 @@ pub(super) enum ChildReapState {
 pub(super) struct ActiveChild<C> {
     pub(super) child: C,
     pub(super) reap_state: ChildReapState,
+    pub(super) leader_end: LeaderEnd,
     /// When the leader was first seen to have exited, from which the time for its output counts.
     pub(super) exited_at: Option<MonotonicInstant>,
 }
 
 impl<C> ActiveChild<C> {
     pub(super) const fn running(child: C) -> Self {
-        Self { child, reap_state: ChildReapState::Unreaped, exited_at: None }
+        Self {
+            child,
+            reap_state: ChildReapState::Unreaped,
+            leader_end: LeaderEnd::Unknown,
+            exited_at: None,
+        }
     }
 }
 
 impl<C: ManagedChildPort> ActiveChild<C> {
-    /// Return `true` if the leader has exited, and keep its exit if it was also reaped.
-    fn poll_leader_exit(&mut self) -> io::Result<bool> {
+    /// Return when the leader was first seen to have exited, or `None` while it runs. Its exit is
+    /// kept if it was also reaped.
+    pub(super) fn poll_leader_exit<Clk: ClockPort>(
+        &mut self,
+        clock: &Clk,
+    ) -> io::Result<Option<MonotonicInstant>> {
+        if !self.probe_leader_exit()? {
+            return Ok(None);
+        }
+        Ok(Some(self.note_exit(clock)))
+    }
+
+    /// Note that the leader was seen to have exited, and return when that was seen first.
+    fn note_exit<Clk: ClockPort>(&mut self, clock: &Clk) -> MonotonicInstant {
+        if self.leader_end == LeaderEnd::Unknown {
+            self.leader_end = LeaderEnd::ByItself;
+        }
+        self.first_seen_exit(clock)
+    }
+
+    /// Return when the exit of the leader was first seen. The first time stays, because a later one
+    /// would give the output more than its time.
+    fn first_seen_exit<Clk: ClockPort>(&mut self, clock: &Clk) -> MonotonicInstant {
+        *self.exited_at.get_or_insert_with(|| clock.now())
+    }
+
+    fn probe_leader_exit(&mut self) -> io::Result<bool> {
         let reaped = match self.reap_state {
             ChildReapState::Unreaped => ChildReapState::LeaderReapedUnkilled,
             ChildReapState::GroupKillSentUnreaped => ChildReapState::LeaderReapedAfterGroupKill,
@@ -92,8 +159,21 @@ impl<C: ManagedChildPort> ActiveChild<C> {
             ChildReapState::Unreaped | ChildReapState::GroupKillSentUnreaped
         );
         if reaped {
-            // The first time stays. A later one would give the output more than its time.
-            let _first = self.exited_at.get_or_insert_with(|| clock.now());
+            let _seen = self.first_seen_exit(clock);
+        }
+    }
+
+    /// Return the exit of a leader that ended by itself and was reaped.
+    const fn own_exit(&self) -> Option<ProcessExit> {
+        match (self.leader_end, self.reap_state) {
+            (
+                LeaderEnd::ByItself | LeaderEnd::Unknown,
+                ChildReapState::LeaderReapedUnkilled(exit)
+                | ChildReapState::LeaderReapedAfterGroupKill(exit)
+                | ChildReapState::LeaderReapedAwaitingGroup(exit)
+                | ChildReapState::FullyReaped(exit),
+            ) => Some(exit),
+            _ => None,
         }
     }
 
@@ -108,6 +188,9 @@ impl<C: ManagedChildPort> ActiveChild<C> {
                 Ok(()) => Ok((exit, witness)),
                 Err(err) => Err(ProcessError::IoFailed(err.to_string())),
             };
+        }
+        if self.leader_end == LeaderEnd::Unknown {
+            self.leader_end = LeaderEnd::Signalled;
         }
         reap_after_group_kill(&mut self.child, &mut self.reap_state, clock)
     }
@@ -172,7 +255,18 @@ fn probe_reaped_leader_stop<C: ManagedChildPort>(
 
 pub(super) enum ManagedLifecycle<C> {
     Active(ActiveChild<C>),
-    Confirmed(ConfirmedTermination),
+    /// Nothing is left running. The leader had ended by itself, and the end of its output has not
+    /// arrived yet. It is waited for until `until`, which is never after the time limit.
+    Draining {
+        witness: ConfirmedTermination,
+        exit: ProcessExit,
+        until: MonotonicInstant,
+    },
+    /// Nothing is left running. The result stays here until it is given away.
+    Confirmed {
+        witness: ConfirmedTermination,
+        result: Option<Result<ProcessOutput, ProcessError>>,
+    },
     /// `Drop` took the child out, for the orphan reaper if the child allows that.
     OrphanAdopted,
 }
@@ -185,7 +279,7 @@ impl<C> ManagedLifecycle<C> {
     pub(super) const fn as_active(&self) -> Option<&ActiveChild<C>> {
         match self {
             Self::Active(active) => Some(active),
-            Self::Confirmed(_) | Self::OrphanAdopted => None,
+            Self::Draining { .. } | Self::Confirmed { .. } | Self::OrphanAdopted => None,
         }
     }
 }
@@ -225,8 +319,9 @@ impl<C, Clk> ManagedProcess<C, Clk> {
     }
 }
 
-fn poll_active_stop_status<C: ManagedChildPort>(
+fn poll_active_stop_status<C: ManagedChildPort, Clk: ClockPort>(
     active: &mut ActiveChild<C>,
+    clock: &Clk,
     allow_reap_without_group_kill: bool,
 ) -> ProcessStopStatus {
     let ActiveChild { child, reap_state, .. } = active;
@@ -246,7 +341,14 @@ fn poll_active_stop_status<C: ManagedChildPort>(
         ChildReapState::Unreaped | ChildReapState::GroupKillSentUnreaped => {
             let can_reap_restricted = allow_reap_without_group_kill
                 || matches!(*reap_state, ChildReapState::GroupKillSentUnreaped);
-            match child.poll_leader_state() {
+            let leader = child.poll_leader_state();
+            // The time of the output runs from now on, also if the leader can't be reaped yet. If it
+            // was reaped just now, that is kept first, because the clock may panic.
+            if matches!(leader, Ok(LeaderPollStatus::ExitedUnreaped)) {
+                let _seen = active.note_exit(clock);
+            }
+            let ActiveChild { child, reap_state, .. } = active;
+            match leader {
                 Ok(LeaderPollStatus::Running) => ProcessStopStatus::StillRunning,
                 Ok(LeaderPollStatus::ExitedUnreaped) => match child.probe_group_stopped() {
                     Ok(GroupProbeStatus::NoLiveMembers) => match child.try_wait_exit() {
@@ -286,37 +388,107 @@ fn poll_active_stop_status<C: ManagedChildPort>(
 }
 
 impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
-    fn try_abort_active(&mut self) -> Result<(), ProcessError> {
+    /// Kill the child, and drop its output.
+    pub(super) fn abort(&mut self) -> Result<(), ProcessError> {
         if let ManagedLifecycle::Active(active) = &mut self.lifecycle {
-            match active.terminate(&self.clock) {
-                Ok((_, witness)) => self.lifecycle = ManagedLifecycle::Confirmed(witness),
-                Err(err) => {
-                    active.note_reaped_exit(&self.clock);
-                    return Err(err);
-                }
-            }
+            let (_, witness) = active.terminate(&self.clock).inspect_err(|_| {
+                active.note_reaped_exit(&self.clock);
+            })?;
+            self.lifecycle = ManagedLifecycle::Confirmed { witness, result: None };
         }
         self.streams.clear();
         Ok(())
     }
 
+    /// Go on from a child that has stopped. Its output is kept only if it ended by itself.
+    fn leave_active(&mut self, witness: ConfirmedTermination) {
+        let (own_exit, deadline) = (
+            self.lifecycle
+                .as_active()
+                .and_then(|active| Some((active.own_exit()?, active.exited_at))),
+            self.deadline,
+        );
+        let Some((exit, seen)) = own_exit else {
+            self.lifecycle = ManagedLifecycle::Confirmed { witness, result: None };
+            self.streams.clear();
+            return;
+        };
+        let exited_at = seen.unwrap_or_else(|| self.clock.now());
+        let until = output_wait_ends_at(exited_at, self.post_exit_grace_ms, deadline);
+        self.lifecycle = ManagedLifecycle::Draining { witness, exit, until };
+    }
+
+    /// Take in the rest of the output, without waiting. Returns `false` while more may come.
+    ///
+    /// At the time limit the result is that it was reached, also if the output is complete. An
+    /// output that has not ended when its own time is over is dropped: it may be only a part of an
+    /// answer.
+    fn drain(&mut self) -> bool {
+        let ManagedLifecycle::Draining { witness, exit, until } = self.lifecycle else {
+            return true;
+        };
+        let polled = self.streams.poll_all();
+        let now = self.clock.now();
+        let result = match polled {
+            _ if now.has_reached(self.deadline) => {
+                Some(Err(ProcessError::TimedOut { timeout: self.timeout }))
+            }
+            Ok(StreamPollStatus { stdin: StdinPoll::Resolved(stdin), outputs_ready: true }) => {
+                Some(Ok(self.take_output(exit, witness, stdin)))
+            }
+            Ok(_) if !now.has_reached(until) => return false,
+            Ok(_) => None,
+            Err(err) => Some(Err(err)),
+        };
+        self.streams.clear();
+        self.lifecycle = ManagedLifecycle::Confirmed { witness, result };
+        true
+    }
+
+    fn take_output(
+        &mut self,
+        exit: ProcessExit,
+        witness: ConfirmedTermination,
+        stdin_delivery: StdinDeliveryState,
+    ) -> ProcessOutput {
+        let (stdout_bytes, stderr_bytes) = self.streams.take_ready_outputs();
+        ProcessOutput::new(
+            exit,
+            String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        )
+        .with_stdin_delivery(stdin_delivery)
+        .with_containment_tier(witness.containment_tier())
+    }
+
     fn abort_on_timeout(&mut self) -> ProcessError {
-        match self.try_abort_active() {
+        match self.abort() {
             Ok(()) => ProcessError::TimedOut { timeout: self.timeout },
             Err(kill_err) => kill_err,
         }
     }
 
     fn abort_on_stream_error(&mut self, err: ProcessError) -> ProcessError {
-        if let Err(abort_err) = self.try_abort_active() {
+        if let Err(abort_err) = self.abort() {
             return ProcessError::IoFailed(format!("{err}; cleanup failed: {abort_err}"));
         }
         err
     }
 
     pub(super) fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        let ManagedLifecycle::Active(active) = &mut self.lifecycle else {
-            return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+        if !self.drain() {
+            return Ok(None);
+        }
+        let active = match &mut self.lifecycle {
+            ManagedLifecycle::Active(active) => active,
+            ManagedLifecycle::Confirmed { result, .. } if result.is_some() => {
+                return result.take().transpose();
+            }
+            ManagedLifecycle::Draining { .. }
+            | ManagedLifecycle::Confirmed { .. }
+            | ManagedLifecycle::OrphanAdopted => {
+                return Err(ProcessError::IoFailed("process handle already completed".to_owned()));
+            }
         };
 
         if self.clock.now().has_reached(self.deadline) {
@@ -336,18 +508,20 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 || self.last_leader_probe.is_none_or(|last| {
                     now.saturating_duration_since(last) >= self.leader_probe_interval_ms
                 });
-            let exited = should_probe && {
+            let exited = if should_probe {
                 self.last_leader_probe = Some(now);
-                active.poll_leader_exit().map_err(|err| ProcessError::IoFailed(err.to_string()))?
+                active
+                    .poll_leader_exit(&self.clock)
+                    .map_err(|err| ProcessError::IoFailed(err.to_string()))?
+            } else {
+                None
             };
-            if !exited {
+            let Some(exited_at) = exited else {
                 if self.clock.now().has_reached(self.deadline) {
                     return Err(self.abort_on_timeout());
                 }
                 return Ok(None);
-            }
-            let exited_at = self.clock.now();
-            active.exited_at = Some(exited_at);
+            };
             if !stream_status.all_ready() {
                 stream_status = match self.streams.poll_all() {
                     Ok(status) => status,
@@ -361,16 +535,15 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
             return Err(self.abort_on_timeout());
         }
 
-        if !stream_status.all_ready()
-            && self.clock.now().saturating_duration_since(exited_at) < self.post_exit_grace_ms
-        {
+        let wait_ends_at = output_wait_ends_at(exited_at, self.post_exit_grace_ms, self.deadline);
+        if !stream_status.all_ready() && !self.clock.now().has_reached(wait_ends_at) {
             return Ok(None);
         }
 
         // Terminate any lingering descendants while the zombie leader still pins its PGID,
         // then reap the leader so neither descendants nor blocked reader threads survive.
         let (exit, witness) = active.terminate(&self.clock)?;
-        self.lifecycle = ManagedLifecycle::Confirmed(witness);
+        self.lifecycle = ManagedLifecycle::Confirmed { witness, result: None };
         if self.clock.now().has_reached(self.deadline) {
             self.streams.clear();
             return Err(ProcessError::TimedOut { timeout: self.timeout });
@@ -381,21 +554,32 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 "stdin write did not complete before post-exit drain deadline".to_owned(),
             ));
         };
-        let (stdout_bytes, stderr_bytes) = self.streams.take_ready_outputs();
-
-        Ok(Some(
-            ProcessOutput::new(
-                exit,
-                String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                String::from_utf8_lossy(&stderr_bytes).into_owned(),
-            )
-            .with_stdin_delivery(stdin_delivery)
-            .with_containment_tier(witness.containment_tier()),
-        ))
+        Ok(Some(self.take_output(exit, witness, stdin_delivery)))
     }
 
+    /// Kill what is left of the child. If the leader had ended by itself before that, its output
+    /// is kept for the next question about the stop.
+    ///
+    /// This doesn't wait for the end of that output. While it is missing, the kill is an error,
+    /// though nothing is left running, so that the caller asks again.
     pub(super) fn kill(&mut self) -> Result<(), ProcessError> {
-        self.try_abort_active()
+        if let ManagedLifecycle::Active(active) = &mut self.lifecycle {
+            if active.leader_end == LeaderEnd::Unknown {
+                // If this can't be known, the output must not count. The kill goes on.
+                drop(active.poll_leader_exit(&self.clock));
+            }
+            let (_, witness) = active.terminate(&self.clock).inspect_err(|_| {
+                active.note_reaped_exit(&self.clock);
+            })?;
+            self.leave_active(witness);
+        }
+        if self.drain() {
+            Ok(())
+        } else {
+            Err(ProcessError::IoFailed(
+                "the process has ended, but the end of its output has not arrived yet".to_owned(),
+            ))
+        }
     }
 
     pub(super) fn poll_stop_status(&mut self) -> ProcessStopStatus {
@@ -410,21 +594,30 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         &mut self,
         allow_reap_without_group_kill: bool,
     ) -> ProcessStopStatus {
-        let active = match &mut self.lifecycle {
-            ManagedLifecycle::Active(active) => active,
-            ManagedLifecycle::Confirmed(witness) => {
-                return ProcessStopStatus::ConfirmedStopped(*witness);
+        if let ManagedLifecycle::Active(active) = &mut self.lifecycle {
+            match poll_active_stop_status(active, &self.clock, allow_reap_without_group_kill) {
+                ProcessStopStatus::ConfirmedStopped(witness) => self.leave_active(witness),
+                status => {
+                    active.note_reaped_exit(&self.clock);
+                    return status;
+                }
             }
-            ManagedLifecycle::OrphanAdopted => return ProcessStopStatus::Inconclusive,
-        };
-        let status = poll_active_stop_status(active, allow_reap_without_group_kill);
-        if let ProcessStopStatus::ConfirmedStopped(witness) = status {
-            self.lifecycle = ManagedLifecycle::Confirmed(witness);
-            self.streams.clear();
-        } else {
-            active.note_reaped_exit(&self.clock);
         }
-        status
+        let _ended = self.drain();
+        match &mut self.lifecycle {
+            // The status has no place for an error. It stays for `try_wait`.
+            ManagedLifecycle::Confirmed { witness, result } => {
+                match result.take_if(|result| result.is_ok()) {
+                    Some(Ok(output)) => {
+                        ProcessStopStatus::ConfirmedWithOutput { output, termination: *witness }
+                    }
+                    Some(Err(_)) | None => ProcessStopStatus::ConfirmedStopped(*witness),
+                }
+            }
+            ManagedLifecycle::Draining { .. }
+            | ManagedLifecycle::Active(_)
+            | ManagedLifecycle::OrphanAdopted => ProcessStopStatus::Inconclusive,
+        }
     }
 }
 
@@ -556,16 +749,17 @@ pub(super) fn confirm_managed_abort<C: ManagedChildPort, Clk: ClockPort>(
         if !managed.is_active() {
             return Ok(());
         }
-        match managed.kill() {
+        match managed.abort() {
             Ok(()) => return Ok(()),
             Err(err) => {
-                if managed.poll_stop_status().is_confirmed() {
+                let _status = managed.poll_stop_status();
+                if managed.is_active() && attempt == MAX_SYNC_CLEANUP_RETRIES {
+                    let _status = managed.poll_stop_status_after_kill_exhaustion();
+                }
+                if !managed.is_active() {
                     return Ok(());
                 }
                 if attempt == MAX_SYNC_CLEANUP_RETRIES {
-                    if managed.poll_stop_status_after_kill_exhaustion().is_confirmed() {
-                        return Ok(());
-                    }
                     return Err(format!("cleanup retries exhausted: {err}"));
                 }
                 managed.clock.sleep(Duration::from_millis(BOUNDED_REAP_SLEEP_MS));

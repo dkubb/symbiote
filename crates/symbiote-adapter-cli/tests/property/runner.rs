@@ -1763,8 +1763,7 @@ mod std_process_runner {
 
         use super::super::super::{
             CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, MAX_CLI_TIMEOUT_SECS,
-            ProcessError, ProcessFailure, ProcessSpawner, ProgramName, SpawnedProcess as _,
-            StdProcessRunner,
+            ProcessError, ProcessFailure, ProcessSpawner, ProgramName, StdProcessRunner,
         };
 
         fn echo_spec(token: &str) -> Option<CommandSpec> {
@@ -1806,7 +1805,7 @@ mod std_process_runner {
                         let spawned = spawner.spawn(&spec);
                         prop_assert!(spawned.is_ok());
                         if let Ok(mut handle) = spawned {
-                            prop_assert_eq!(handle.kill(), Ok(()));
+                            prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
                         }
                     }
                 }
@@ -1827,7 +1826,7 @@ mod std_process_runner {
                             spawner.spawn_with_timeout(&spec, CliTimeoutSecs::const_new::<5>());
                         prop_assert!(spawned.is_ok());
                         if let Ok(mut handle) = spawned {
-                            prop_assert_eq!(handle.kill(), Ok(()));
+                            prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
                         }
                     }
                 }
@@ -1974,11 +1973,11 @@ mod std_spawned_process {
                 #[test]
                 fn returns_none_while_sleep_is_running(_seed in any::<u8>()) {
                     let mut spawner = StdProcessRunner::new();
-                    if let Some(spec) = sleep_spec()
-                        && let Ok(mut handle) = spawner.spawn(&spec)
-                    {
+                    let handle = sleep_spec().and_then(|spec| spawner.spawn(&spec).ok());
+                    prop_assert!(handle.is_some());
+                    if let Some(mut handle) = handle {
                         prop_assert_eq!(handle.try_wait(), Ok(None));
-                        prop_assert_eq!(handle.kill(), Ok(()));
+                        prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
                     }
                 }
             }
@@ -1993,10 +1992,10 @@ mod std_spawned_process {
                 #[test]
                 fn terminates_and_is_idempotent(_seed in any::<u8>()) {
                     let mut spawner = StdProcessRunner::new();
-                    if let Some(spec) = sleep_spec()
-                        && let Ok(mut handle) = spawner.spawn(&spec)
-                    {
-                        prop_assert_eq!(handle.kill(), Ok(()));
+                    let handle = sleep_spec().and_then(|spec| spawner.spawn(&spec).ok());
+                    prop_assert!(handle.is_some());
+                    if let Some(mut handle) = handle {
+                        prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
                         prop_assert_eq!(handle.kill(), Ok(()));
                     }
                 }
@@ -2012,10 +2011,10 @@ mod std_spawned_process {
                 #[test]
                 fn confirms_stop_after_kill(_seed in any::<u8>()) {
                     let mut spawner = StdProcessRunner::new();
-                    if let Some(spec) = sleep_spec()
-                        && let Ok(mut handle) = spawner.spawn(&spec)
-                    {
-                        prop_assert_eq!(handle.kill(), Ok(()));
+                    let handle = sleep_spec().and_then(|spec| spawner.spawn(&spec).ok());
+                    prop_assert!(handle.is_some());
+                    if let Some(mut handle) = handle {
+                        prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
                         prop_assert!(handle.poll_stop_status().is_confirmed());
                     }
                 }
@@ -2172,11 +2171,11 @@ mod std_spawned_process {
                 #[test]
                 fn returns_true_for_os_spawned_child(_seed in any::<u8>()) {
                     let mut spawner = StdProcessRunner::new();
-                    if let Some(spec) = sleep_spec()
-                        && let Ok(mut handle) = spawner.spawn(&spec)
-                    {
+                    let handle = sleep_spec().and_then(|spec| spawner.spawn(&spec).ok());
+                    prop_assert!(handle.is_some());
+                    if let Some(mut handle) = handle {
                         prop_assert!(handle.adopt_orphan_on_drop());
-                        prop_assert_eq!(handle.kill(), Ok(()));
+                        prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
                     }
                 }
             }
@@ -2428,7 +2427,7 @@ mod threaded_process_handle {
                             prop_assert!(std::time::Instant::now() < deadline);
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
-                        prop_assert_eq!(handle.kill(), Ok(()));
+                        prop_assert!(crate::runner::proptests::is_killed_in_time(&mut handle));
                     }
                 }
 
@@ -4092,4 +4091,18 @@ mod liveness_policy {
             }
         }
     }
+}
+
+/// Kill as the worker does: a child that ends at this very moment can refuse the first signal, and
+/// the end of its output can take as long as the product waits for it.
+#[cfg(unix)]
+fn is_killed_in_time(handle: &mut impl crate::SpawnedProcess) -> bool {
+    let started = std::time::Instant::now();
+    while handle.kill().is_err() {
+        if started.elapsed() >= std::time::Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
 }
