@@ -1,5 +1,6 @@
 //! Durable on-disk persistence implementations for `Session` crash recovery.
 
+mod append_log;
 mod artifact;
 mod locking;
 mod platform;
@@ -31,21 +32,22 @@ use crate::event_store::{
     StoreError, bound_rejected_reason, validate_accepted_report_metadata, validate_rejected_cursor,
 };
 use crate::report_cursors::ReportCursors;
-use crate::sync_probe::{Synced, truncate_and_sync_file, write_and_sync_file};
+use crate::sync_probe::{Synced, truncate_and_sync_file};
 
 pub use self::artifact::{ARTIFACTS_DIR_NAME, FileArtifactStore};
 pub use self::snapshot::{load_context_store, save_context_store, save_context_store_with_temp_id};
 
-use self::locking::{
-    AppendRollbackError, LockedFile, MaterializedLogPair, PairMaterializeOps, PairMaterializeSpec,
-    append_file_bytes, append_with_rollback, canonicalize_and_anchor_dir,
-    ensure_existing_session_dir, ensure_session_dir, io_store_error, remove_path,
-};
+use self::append_log::AppendLog;
 #[cfg(all(test, unix))]
 use self::locking::{
     CreateLockedError, canonicalize_and_anchor_dir_with, remove_owned_locked_file_for_check,
     remove_temp_after_link_with_checks, rollback_published_log_error, rollback_single_event_error,
     verify_temp_locked_file_with_recovery,
+};
+use self::locking::{
+    LockedFile, MaterializedLogPair, PairMaterializeOps, PairMaterializeSpec,
+    canonicalize_and_anchor_dir, ensure_existing_session_dir, ensure_session_dir, io_store_error,
+    remove_path,
 };
 #[cfg(test)]
 use self::locking::{ensure_dir_durable_with, hard_link_path, remove_file_ignoring_not_found_with};
@@ -148,10 +150,7 @@ fn truncate_torn_log_tail(file: &mut File, committed_len: u64) -> Result<(), Sto
 #[derive(Debug)]
 pub struct FileEventLogStore {
     dir: PathBuf,
-    path: PathBuf,
-    file: LockedFile,
-    committed_len: u64,
-    poisoned: bool,
+    log: AppendLog,
     max_line_bytes: usize,
     events: EventLedger,
     accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
@@ -241,10 +240,7 @@ impl FileEventLogStore {
     ) -> Self {
         Self {
             dir,
-            path,
-            file,
-            committed_len: replayed.committed_len,
-            poisoned: false,
+            log: AppendLog::new(StoreKind::EventLog, path, file, replayed.committed_len),
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
             events: replayed.events,
             accepted_metadata: replayed.accepted_metadata,
@@ -327,48 +323,6 @@ impl FileEventLogStore {
         Ok((replayed.events.snapshot(), replayed.tail_health))
     }
 
-    const fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
-        if self.poisoned {
-            return Err(StoreError::Poisoned(StoreKind::EventLog));
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn append_with_op(
-        &mut self,
-        expected_len: usize,
-        mut write_op: impl FnMut(&mut File) -> io::Result<Synced>,
-    ) -> Result<(), StoreError> {
-        self.append_with_op_dyn(expected_len, &mut write_op)
-    }
-
-    #[cfg(test)]
-    fn append_with_op_dyn(
-        &mut self,
-        expected_len: usize,
-        write_op: &mut dyn FnMut(&mut File) -> io::Result<Synced>,
-    ) -> Result<(), StoreError> {
-        match append_with_rollback(
-            self.file.as_file_mut(),
-            self.committed_len,
-            StoreKind::EventLog,
-            write_op,
-        ) {
-            Ok(()) => {
-                self.committed_len = self
-                    .committed_len
-                    .saturating_add(u64::try_from(expected_len).unwrap_or(u64::MAX));
-                Ok(())
-            }
-            Err(AppendRollbackError::RolledBack(err)) => Err(err),
-            Err(AppendRollbackError::Poisoned(err)) => {
-                self.poisoned = true;
-                Err(err)
-            }
-        }
-    }
-
     /// Borrow the owning `Session` directory path.
     #[inline]
     #[must_use]
@@ -380,7 +334,7 @@ impl FileEventLogStore {
     #[inline]
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.log.path()
     }
 
     /// Borrow all durably persisted [`Accepted`] [`Fact`]s in append order.
@@ -408,7 +362,7 @@ impl FileEventLogStore {
     #[inline]
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.log.is_poisoned()
     }
 }
 
@@ -426,16 +380,14 @@ impl EventLogStore for FileEventLogStore {
         event: &Accepted<Fact>,
         metadata: &AcceptedReportMetadata,
     ) -> Result<(), StoreError> {
-        self.ensure_not_poisoned()?;
+        self.log.ensure_writable()?;
         validate_accepted_report_metadata(event, metadata).map_err(StoreError::InvalidRecord)?;
         let id = event.id();
         if self.events.contains(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
         let max_line_bytes = self.max_line_bytes;
-        let file = &mut self.file;
-        let committed_len = &mut self.committed_len;
-        let poisoned = &mut self.poisoned;
+        let log = &mut self.log;
         drop(self.events.admit(
             id,
             event.payload().clone(),
@@ -454,7 +406,7 @@ impl EventLogStore for FileEventLogStore {
                     },
                     max_line_bytes,
                 )?;
-                append_file_bytes(file, committed_len, poisoned, StoreKind::EventLog, &line)
+                log.append(&line)
             },
         )?);
         if !metadata.is_empty() {
@@ -480,7 +432,7 @@ impl EventLogStore for FileEventLogStore {
         reason: &str,
         cursor: Option<(JobId, JobReportCursor)>,
     ) -> Result<(), StoreError> {
-        self.ensure_not_poisoned()?;
+        self.log.ensure_writable()?;
         validate_rejected_cursor(id, cursor).map_err(StoreError::InvalidRecord)?;
         match self.events.rejected_entry(id)? {
             RejectedEntry::AlreadyAccepted => return Err(StoreError::DuplicateEvent(id)),
@@ -497,13 +449,7 @@ impl EventLogStore for FileEventLogStore {
                     self.max_line_bytes,
                 )?;
                 let slot = fresh.reserve(bounded_reason)?;
-                append_file_bytes(
-                    &mut self.file,
-                    &mut self.committed_len,
-                    &mut self.poisoned,
-                    StoreKind::EventLog,
-                    &line,
-                )?;
+                self.log.append(&line)?;
                 slot.commit();
             }
         }
@@ -518,7 +464,7 @@ impl EventLogStore for FileEventLogStore {
         job: JobId,
         next_expected: JobReportCursor,
     ) -> Result<(), StoreError> {
-        self.ensure_not_poisoned()?;
+        self.log.ensure_writable()?;
         if self.report_cursors.covers(job, next_expected) {
             return Ok(());
         }
@@ -536,12 +482,8 @@ impl EventLogStore for FileEventLogStore {
             },
             self.max_line_bytes,
         )?;
-        let file = &mut self.file;
-        let committed_len = &mut self.committed_len;
-        let poisoned = &mut self.poisoned;
-        slot.commit_after(|| {
-            append_file_bytes(file, committed_len, poisoned, StoreKind::EventLog, &line)
-        })
+        let log = &mut self.log;
+        slot.commit_after(|| log.append(&line))
     }
 
     fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
@@ -559,11 +501,8 @@ impl EventLogStore for FileEventLogStore {
 #[derive(Debug)]
 pub struct FileContextLog<Item = String> {
     dir: PathBuf,
-    path: PathBuf,
-    file: LockedFile,
-    committed_len: u64,
+    log: AppendLog,
     line_count: usize,
-    poisoned: bool,
     max_line_bytes: usize,
     max_entries: usize,
     max_lines: usize,
@@ -654,11 +593,8 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
         (
             Self {
                 dir,
-                path,
-                file,
-                committed_len: replayed.committed_len,
+                log: AppendLog::new(StoreKind::ContextLog, path, file, replayed.committed_len),
                 line_count: replayed.line_count,
-                poisoned: false,
                 max_line_bytes: MAX_CONTEXT_LOG_LINE_BYTES,
                 max_entries: MAX_CONTEXT_LOG_ENTRIES,
                 max_lines: MAX_CONTEXT_LOG_LINES,
@@ -738,13 +674,6 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
 }
 
 impl<Item> FileContextLog<Item> {
-    const fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
-        if self.poisoned {
-            return Err(StoreError::Poisoned(StoreKind::ContextLog));
-        }
-        Ok(())
-    }
-
     const fn ensure_line_capacity(&self) -> Result<(), StoreError> {
         if self.line_count >= self.max_lines {
             return Err(StoreError::CapacityExceeded {
@@ -755,38 +684,10 @@ impl<Item> FileContextLog<Item> {
         Ok(())
     }
 
-    fn append_with_op(
-        &mut self,
-        expected_len: usize,
-        mut write_op: impl FnMut(&mut File) -> io::Result<Synced>,
-    ) -> Result<(), StoreError> {
-        self.append_with_op_dyn(expected_len, &mut write_op)
-    }
-
-    fn append_with_op_dyn(
-        &mut self,
-        expected_len: usize,
-        write_op: &mut dyn FnMut(&mut File) -> io::Result<Synced>,
-    ) -> Result<(), StoreError> {
-        match append_with_rollback(
-            self.file.as_file_mut(),
-            self.committed_len,
-            StoreKind::ContextLog,
-            write_op,
-        ) {
-            Ok(()) => {
-                self.committed_len = self
-                    .committed_len
-                    .saturating_add(u64::try_from(expected_len).unwrap_or(u64::MAX));
-                self.line_count = self.line_count.saturating_add(1);
-                Ok(())
-            }
-            Err(AppendRollbackError::RolledBack(err)) => Err(err),
-            Err(AppendRollbackError::Poisoned(err)) => {
-                self.poisoned = true;
-                Err(err)
-            }
-        }
+    fn append(&mut self, line: &[u8]) -> Result<(), StoreError> {
+        self.log.append(line)?;
+        self.line_count = self.line_count.saturating_add(1);
+        Ok(())
     }
 
     /// Durably record an explicit `next_id` allocation watermark in `contexts.jsonl`.
@@ -796,13 +697,13 @@ impl<Item> FileContextLog<Item> {
     /// Returns [`StoreError`] when the log is poisoned, at its line cap, exceeds
     /// the line byte budget, or disk persistence fails.
     pub fn persist_watermark(&mut self, next_id: Option<ContextId>) -> Result<(), StoreError> {
-        self.ensure_not_poisoned()?;
+        self.log.ensure_writable()?;
         self.ensure_line_capacity()?;
         let line = encode_jsonl_line(
             &ContextLogLineRef::<()>::Watermark { format_version: FormatVersion::CURRENT, next_id },
             self.max_line_bytes,
         )?;
-        self.append_with_op(line.len(), |file| write_and_sync_file(file, &line))
+        self.append(&line)
     }
 
     /// Borrow the owning `Session` directory path.
@@ -816,7 +717,7 @@ impl<Item> FileContextLog<Item> {
     #[inline]
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.log.path()
     }
 
     /// Return the number of distinct [`ContextId`] entries durably persisted in this log.
@@ -837,7 +738,7 @@ impl<Item> FileContextLog<Item> {
     #[inline]
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.log.is_poisoned()
     }
 }
 
@@ -849,7 +750,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
         id: ContextId,
         context: &Context<Item>,
     ) -> Result<(), StoreError> {
-        self.ensure_not_poisoned()?;
+        self.log.ensure_writable()?;
         self.ensure_line_capacity()?;
         if self.persisted_entries.contains_key(&id) {
             return Err(StoreError::ContextIntegrity(
@@ -893,7 +794,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
                 return Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripDecodeFailed));
             }
         }
-        self.append_with_op(line.len(), |file| write_and_sync_file(file, &line))?;
+        self.append(&line)?;
         drop(self.persisted_entries.insert(id, context.clone()));
         self.persisted_index.entry(hash).or_default().push(id);
         Ok(())
@@ -904,7 +805,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
         id: ContextId,
         context: &Context<Item>,
     ) -> Result<(), StoreError> {
-        self.ensure_not_poisoned()?;
+        self.log.ensure_writable()?;
         match self.persisted_entries.get(&id) {
             Some(existing) if existing == context => Ok(()),
             Some(_) => {

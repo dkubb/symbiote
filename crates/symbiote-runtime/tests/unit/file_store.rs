@@ -461,7 +461,7 @@ mod file_event_log_store {
                     let first = JobReportCursor::Next(JobReportSeq::INITIAL);
                     assert_eq!(store.persist_job_report_cursor(job, first), Ok(()));
                     let path = dir.path().join(EVENT_LOG_FILE_NAME);
-                    store.file = LockedFile(File::open(&path).ok()?);
+                    store.log.replace_file(LockedFile::unchecked(File::open(&path).ok()?));
                     let before = store.report_cursors.clone();
 
                     let moved = store.persist_job_report_cursor(job, JobReportCursor::Exhausted);
@@ -529,10 +529,11 @@ mod file_event_log_store {
                     let poison_dir = base.path().join("poison-event");
                     let mut ev_store = FileEventLogStore::open(&poison_dir).ok()?;
                     let ro_ev = File::open(poison_dir.join(EVENT_LOG_FILE_NAME)).ok()?;
-                    ev_store.file = LockedFile(ro_ev);
+                    ev_store.log.replace_file(LockedFile::unchecked(ro_ev));
                     assert!(
                         ev_store
-                            .append_with_op(4, |f| {
+                            .log
+                            .append_by(4, |f| {
                                 crate::sync_probe::write_and_sync_file(f, b"fail")
                             })
                             .is_err()
@@ -1515,7 +1516,7 @@ mod file_event_log_store {
             fail_store.max_line_bytes = super::super::MAX_EVENT_LOG_LINE_BYTES;
             assert_eq!(fail_store.persist_accepted(&ev1), Ok(()));
             let len_after_ev1 = fs::metadata(&ro_path).ok()?.len();
-            let partial_res = fail_store.append_with_op(16, |file| {
+            let partial_res = fail_store.log.append_by(16, |file| {
                 use std::io::Write as _;
                 file.write_all(b"{\"partial\":true")?;
                 Err(std::io::Error::other("simulated sync_data failure"))
@@ -1533,14 +1534,63 @@ mod file_event_log_store {
             // Failed write + failed rollback (read-only handle) poisons the store permanently.
             let poison_dir = TempSessionDir::new("poison-store").ok()?;
             let mut poison_store = FileEventLogStore::open(poison_dir.path()).ok()?;
-            poison_store.file =
-                LockedFile(File::open(poison_dir.path().join(EVENT_LOG_FILE_NAME)).ok()?);
+            poison_store.log.replace_file(LockedFile::unchecked(
+                File::open(poison_dir.path().join(EVENT_LOG_FILE_NAME)).ok()?,
+            ));
             let poisoned = Err(StoreError::Poisoned(StoreKind::EventLog));
             assert_eq!(poison_store.persist_accepted(&ev1), poisoned);
             assert!(poison_store.is_poisoned());
             assert_eq!(poison_store.accepted(), []);
             assert_eq!(poison_store.persist_accepted(&ev1), poisoned);
             assert_eq!(poison_store.persist_rejected(rej_id, "after poison"), poisoned);
+            assert_eq!(poison_store.log.append(b"line\n"), poisoned);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn every_failed_write_is_cut_back_to_the_same_durable_end() {
+        let checked = (|| -> Option<()> {
+            let (event, _) = sample_two_accepted()?;
+            let dir = TempSessionDir::new("cut-back").ok()?;
+            let mut store = FileEventLogStore::open(dir.path()).ok()?;
+            assert_eq!(store.persist_accepted(&event), Ok(()));
+            let path = dir.path().join(EVENT_LOG_FILE_NAME);
+            let durable = fs::read(&path).ok()?;
+            for _ in 0..2 {
+                let failed = store.log.append_by(16, |file| {
+                    use std::io::Write as _;
+                    file.write_all(b"{\"partial\":true")?;
+                    Err(std::io::Error::other("simulated sync_data failure"))
+                });
+                assert_eq!(failed, Err(io_err(StoreIoOp::WriteFile, StoreIoErrorKind::Other)));
+                assert!(!store.is_poisoned());
+                assert_eq!(fs::read(&path).ok()?, durable);
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn poisoned_event_log_store_refuses_already_stored_idempotent_requests() {
+        let checked = (|| -> Option<()> {
+            let (event, _) = sample_two_accepted()?;
+            let rejected = EventId::try_new(2, 9).ok()?;
+            let cursor = (JobId::const_new::<1>(), crate::JobReportCursor::Exhausted);
+            let dir = TempSessionDir::new("poison-repeat").ok()?;
+            let mut store = FileEventLogStore::open(dir.path()).ok()?;
+            assert_eq!(store.persist_rejected(rejected, "refused"), Ok(()));
+            assert_eq!(store.persist_job_report_cursor(cursor.0, cursor.1), Ok(()));
+
+            let path = dir.path().join(EVENT_LOG_FILE_NAME);
+            store.log.replace_file(LockedFile::unchecked(File::open(&path).ok()?));
+            let poisoned = Err(StoreError::Poisoned(StoreKind::EventLog));
+            assert_eq!(store.persist_accepted(&event), poisoned);
+            assert!(store.is_poisoned());
+            assert_eq!(store.persist_rejected(rejected, "refused"), poisoned);
+            assert_eq!(store.persist_job_report_cursor(cursor.0, cursor.1), poisoned);
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -1851,7 +1901,7 @@ mod file_event_log_store {
         let checked = (|| -> Option<()> {
             let dir = TempSessionDir::new("event-log-dup-fd-unlock").ok()?;
             let store = FileEventLogStore::open(dir.path()).ok()?;
-            let dup_fd = store.file.as_file().try_clone().ok()?;
+            let dup_fd = store.log.as_file().try_clone().ok()?;
             drop(store);
             let reopened = FileEventLogStore::open(dir.path());
             assert!(reopened.is_ok(), "reopen failed while dup fd lived: {reopened:?}");
@@ -4765,7 +4815,7 @@ mod file_context_log {
             // Simulated partial write + sync failure rolls back cleanly without poisoning.
             let len_before = fs::metadata(log.path()).ok()?.len();
             assert_eq!(
-                log.append_with_op(12, |f| {
+                log.log.append_by(12, |f| {
                     use std::io::Write as _;
                     f.write_all(b"{\"partial\":")?;
                     Err(std::io::Error::other("sync fail"))
@@ -4777,7 +4827,7 @@ mod file_context_log {
 
             // Failed write + failed rollback poisons the context log permanently.
             let log_path = log.path().to_path_buf();
-            log.file = LockedFile(File::open(&log_path).ok()?);
+            log.log.replace_file(LockedFile::unchecked(File::open(&log_path).ok()?));
             assert_eq!(
                 log.persist_watermark(Some(ContextId::const_new::<9>())),
                 Err(StoreError::Poisoned(StoreKind::ContextLog))
@@ -5324,7 +5374,7 @@ mod file_context_log {
         let checked = (|| -> Option<()> {
             let dir = TempSessionDir::new("context-log-dup-fd-unlock").ok()?;
             let (log, _store) = FileContextLog::<String>::open(dir.path()).ok()?;
-            let dup_fd = log.file.as_file().try_clone().ok()?;
+            let dup_fd = log.log.as_file().try_clone().ok()?;
             drop(log);
             let reopened = FileContextLog::<String>::open(dir.path());
             assert!(reopened.is_ok(), "reopen failed while dup fd lived: {reopened:?}");
@@ -5472,19 +5522,22 @@ mod file_context_log {
                 let checked = (|| -> Option<()> {
                     let base = TempSessionDir::new("ctx-poison-ensure").ok()?;
                     let (mut ctx_log, _) = FileContextLog::<String>::open(base.path()).ok()?;
+                    let (id, context) = (ContextId::const_new::<1>(), Context::empty());
+                    assert_eq!(ctx_log.persist_context(id, &context), Ok(()));
+                    assert_eq!(ctx_log.ensure_persisted(id, &context), Ok(()));
                     let ro_ctx = File::open(base.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
-                    ctx_log.file = LockedFile(ro_ctx);
+                    ctx_log.log.replace_file(LockedFile::unchecked(ro_ctx));
                     assert!(
                         ctx_log
-                            .append_with_op(4, |f| {
+                            .log
+                            .append_by(4, |f| {
                                 crate::sync_probe::write_and_sync_file(f, b"fail")
                             })
                             .is_err()
                     );
-                    assert!(
-                        ctx_log
-                            .ensure_persisted(ContextId::const_new::<1>(), &Context::empty())
-                            .is_err()
+                    assert_eq!(
+                        ctx_log.ensure_persisted(id, &context),
+                        Err(StoreError::Poisoned(StoreKind::ContextLog))
                     );
                     Some(())
                 })();

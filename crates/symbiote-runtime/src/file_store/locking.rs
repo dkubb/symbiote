@@ -5,10 +5,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::domain::{
-    StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
+    StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StorePathError, StoreRollbackPhase,
 };
 use crate::event_store::StoreError;
-use crate::sync_probe::{Synced, truncate_and_sync_file, write_and_sync_file};
+use crate::sync_probe::Synced;
 
 use super::platform::{
     DirAnchor, DirLockGuard, FileIdentityOutcome, PathIdentityCheck,
@@ -17,29 +17,6 @@ use super::platform::{
     sync_dir,
 };
 use super::snapshot::next_temp_path;
-
-pub(super) fn append_file_bytes(
-    file: &mut LockedFile,
-    committed_len: &mut u64,
-    poisoned: &mut bool,
-    store_kind: StoreKind,
-    line: &[u8],
-) -> Result<(), StoreError> {
-    match append_with_rollback(file.as_file_mut(), *committed_len, store_kind, |f| {
-        write_and_sync_file(f, line)
-    }) {
-        Ok(()) => {
-            *committed_len =
-                committed_len.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-            Ok(())
-        }
-        Err(AppendRollbackError::RolledBack(err)) => Err(err),
-        Err(AppendRollbackError::Poisoned(err)) => {
-            *poisoned = true;
-            Err(err)
-        }
-    }
-}
 
 pub(super) fn io_store_error(op: StoreIoOp, err: &io::Error) -> StoreError {
     StoreError::Io { op, kind: StoreIoErrorKind::from_io_error_kind(err.kind()) }
@@ -499,9 +476,13 @@ impl CreateLockedError {
 }
 
 #[derive(Debug)]
-pub(super) struct LockedFile(pub(super) File);
+pub(super) struct LockedFile(File);
 
 impl LockedFile {
+    #[cfg(test)]
+    pub(super) const fn unchecked(file: File) -> Self {
+        Self(file)
+    }
     pub(super) fn lock_ref(file: &File, _path: &Path) -> Result<(), StoreError> {
         file.try_lock().map_err(|err| match err {
             TryLockError::WouldBlock => StoreError::LockHeld,
@@ -1091,36 +1072,4 @@ pub(super) fn ensure_existing_session_dir(dir: &Path) -> Result<(), StoreError> 
         return Err(StoreError::InvalidPath(StorePathError::DirectoryMissingOrInvalid));
     }
     Ok(())
-}
-
-pub(super) enum AppendRollbackError {
-    RolledBack(StoreError),
-    Poisoned(StoreError),
-}
-
-fn append_with_rollback_dyn(
-    file: &mut File,
-    prev_len: u64,
-    store_kind: StoreKind,
-    write_op: &mut dyn FnMut(&mut File) -> io::Result<Synced>,
-) -> Result<(), AppendRollbackError> {
-    match write_op(file) {
-        Ok(Synced { .. }) => Ok(()),
-        Err(write_err) => {
-            let original = io_store_error(StoreIoOp::WriteFile, &write_err);
-            match truncate_and_sync_file(file, prev_len) {
-                Ok(Synced { .. }) => Err(AppendRollbackError::RolledBack(original)),
-                Err(_) => Err(AppendRollbackError::Poisoned(StoreError::Poisoned(store_kind))),
-            }
-        }
-    }
-}
-
-pub(super) fn append_with_rollback(
-    file: &mut File,
-    prev_len: u64,
-    store_kind: StoreKind,
-    mut write_op: impl FnMut(&mut File) -> io::Result<Synced>,
-) -> Result<(), AppendRollbackError> {
-    append_with_rollback_dyn(file, prev_len, store_kind, &mut write_op)
 }
