@@ -2263,3 +2263,130 @@ fn allm_18_concurrent_gemini_worker_cancels_in_flight_job_while_sibling_succeeds
         });
     assert_eq!(checked, Some(()));
 }
+
+#[test]
+fn recorded_prompt_is_the_prompt_that_was_sent_after_a_catalog_change() {
+    use symbiote_kernel::ArtifactDigest;
+    use symbiote_runtime::{ProducerDescriptor, ProducerDescriptorLookup};
+
+    let mut transport = FakeHttpTransport::new();
+    for _ in 0..2 {
+        let reply = completed_response_json(r#"{"outcome":1,"context_delta":[],"expansion":null}"#);
+        transport.push_json_ok(response_body(reply).expect("body"));
+    }
+    let config = default_config().expect("config");
+    let clock = symbiote_runtime::ManualClock::new();
+    let worker = OpenResponsesWorkerPort::with_clock(config, transport, clock, vec![]);
+    let workflow = sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
+        .expect("workflow");
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    let tag = GuardTag::const_new::<1>();
+    let started = coord.start_session(SessionId::const_new::<1>(), workflow, Context::empty(), tag);
+    assert!(started.is_ok());
+    for _ in 0..8 {
+        if coord.worker().pending_count() == 1 {
+            break;
+        }
+        drop(coord.tick().expect("tick"));
+    }
+    assert_eq!(coord.worker().pending_count(), 1);
+
+    coord.worker_mut().set_catalog_ids(vec!["core/late".parse().expect("id")]);
+
+    let done = (0..32).any(|_| matches!(coord.tick(), Ok(TickOutcome::Completed(_))));
+    assert!(done);
+    let prompt = |request: &HttpRequest| {
+        let sent: serde_json::Value = serde_json::from_str(request.body.as_str()).expect("json");
+        json!({"instructions": sent["instructions"], "input": sent["input"]}).to_string()
+    };
+    let recorded = coord.worker().transport().recorded();
+    let prompts: Vec<String> = recorded.iter().map(prompt).collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains("core/late"), "{}", prompts[0]);
+    assert!(prompts[1].contains("core/late"), "{}", prompts[1]);
+    for (job, prompt) in [JobId::const_new::<1>(), JobId::const_new::<2>()].iter().zip(&prompts) {
+        let sent = ArtifactDigest::from_bytes(prompt.as_bytes()).expect("digest");
+        let record = coord.view().job(*job).expect("job");
+        let descriptor = record.producer_descriptor_id.as_ref().expect("descriptor");
+        let lookup = ProducerDescriptor::load_from(coord.artifacts(), descriptor);
+        assert!(
+            matches!(&lookup, ProducerDescriptorLookup::Available(found) if found.prompt_digest() == Some(&sent)),
+            "{lookup:?} is not the prompt that was sent, {sent:?}"
+        );
+    }
+}
+
+#[test]
+fn gemini_recorded_prompt_is_the_prompt_that_was_sent_after_a_catalog_change() {
+    use symbiote_kernel::ArtifactDigest;
+    use symbiote_runtime::{ProducerDescriptor, ProducerDescriptorLookup};
+
+    let mut transport = FakeHttpTransport::new();
+    for _ in 0..2 {
+        let reply = gemini_text_response_json(
+            r#"{"outcome":1,"context_delta":[],"expansion":null}"#,
+            100,
+            0,
+            20,
+            0,
+        );
+        transport.push_json_ok(response_body(reply).expect("body"));
+    }
+    let config = default_gemini_config().expect("config");
+    let clock = symbiote_runtime::ManualClock::new();
+    let worker = GeminiWorkerPort::with_clock(config, transport, clock, vec![]);
+    let workflow = sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
+        .expect("workflow");
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    let tag = GuardTag::const_new::<1>();
+    let started = coord.start_session(SessionId::const_new::<2>(), workflow, Context::empty(), tag);
+    assert!(started.is_ok());
+    for _ in 0..8 {
+        if coord.worker().pending_count() == 1 {
+            break;
+        }
+        drop(coord.tick().expect("tick"));
+    }
+    assert_eq!(coord.worker().pending_count(), 1);
+
+    coord.worker_mut().set_catalog_ids(vec!["core/late".parse().expect("id")]);
+
+    let done = (0..32).any(|_| matches!(coord.tick(), Ok(TickOutcome::Completed(_))));
+    assert!(done);
+    let prompt = |request: &HttpRequest| {
+        let sent: serde_json::Value = serde_json::from_str(request.body.as_str()).expect("json");
+        let sys = sent.pointer("/systemInstruction/parts/0/text").cloned().unwrap_or(json!(null));
+        let cached = sent.get("cachedContent").cloned().unwrap_or(json!(null));
+        let input = sent.pointer("/contents/0/parts/0/text").cloned().unwrap_or(json!(null));
+        json!({"systemInstruction": sys, "cachedContent": cached, "input": input}).to_string()
+    };
+    let recorded = coord.worker().transport().recorded();
+    let prompts: Vec<String> = recorded.iter().map(prompt).collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains("core/late"), "{}", prompts[0]);
+    assert!(prompts[1].contains("core/late"), "{}", prompts[1]);
+    for (job, prompt) in [JobId::const_new::<1>(), JobId::const_new::<2>()].iter().zip(&prompts) {
+        let sent = ArtifactDigest::from_bytes(prompt.as_bytes()).expect("digest");
+        let record = coord.view().job(*job).expect("job");
+        let descriptor = record.producer_descriptor_id.as_ref().expect("descriptor");
+        let lookup = ProducerDescriptor::load_from(coord.artifacts(), descriptor);
+        assert!(
+            matches!(&lookup, ProducerDescriptorLookup::Available(found) if found.prompt_digest() == Some(&sent)),
+            "{lookup:?} is not the prompt that was sent, {sent:?}"
+        );
+    }
+}

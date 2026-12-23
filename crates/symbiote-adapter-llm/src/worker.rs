@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, VecDeque};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_provider_contract::{
-    PromptText, ResponseSchemaProfile, parse_provider_response, render_job_prompt_for_profile,
+    ModelName, PromptText, ResponseSchemaProfile, parse_provider_response,
+    render_job_prompt_for_profile,
 };
 use symbiote_runtime::{
     CancelSignal, ClockPort, Context, DispatchedJob, EpochMillis, JobDeadlineTarget,
@@ -59,103 +60,37 @@ fn assemble_open_responses_http_request(
     assemble_http_request(url, headers, body_json, config.timeout_secs)
 }
 
-fn build_open_responses_http_request(
-    config: &OpenResponsesConfig,
-    catalog_ids: &[PatternId],
-    job: &DispatchedJob<String>,
-) -> Result<HttpRequest, FailureKind> {
-    let Ok(prompt) = PromptText::try_new(render_job_prompt_for_profile(
-        job,
-        catalog_ids,
-        ResponseSchemaProfile::OpenAiStrict,
-    )) else {
-        return Err(FailureKind::ValidationRejected);
-    };
-    let Ok(url) = config.base_url().responses_url() else {
-        return Err(FailureKind::CapabilityError);
-    };
-    let request_dto = build_responses_request(config, &prompt);
-    assemble_open_responses_http_request(config, url, request_dto.to_json_value().to_string())
+/// The prompt of a `Job`, rendered once, paired with the provider configuration.
+///
+/// Both producer provenance and the outbound HTTP request are derived from this single
+/// rendered prompt, and [`NativeProviderConfig::render_job`] is the sole rendering path.
+struct RenderedHttpJob<'a, P> {
+    config: &'a P,
+    prompt: String,
 }
 
-fn build_gemini_http_request(
-    config: &GeminiConfig,
-    catalog_ids: &[PatternId],
-    job: &DispatchedJob<String>,
-) -> Result<HttpRequest, FailureKind> {
-    let Ok(prompt) = PromptText::try_new(render_job_prompt_for_profile(
-        job,
-        catalog_ids,
-        ResponseSchemaProfile::Standard,
-    )) else {
-        return Err(FailureKind::ValidationRejected);
-    };
-    let Ok(url) = config.validate_endpoint() else {
-        return Err(FailureKind::CapabilityError);
-    };
-    let request_dto = build_gemini_request(config, &prompt);
-    let headers = HttpHeaders::for_gemini_json_request(config.api_key().cloned());
-    assemble_http_request(
-        url,
-        headers,
-        request_dto.to_json_value().to_string(),
-        config.timeout_secs,
-    )
+impl<P: NativeProviderConfig> RenderedHttpJob<'_, P> {
+    fn provenance(&self) -> ProducerProvenance {
+        self.config.record_prompt(&self.prompt)
+    }
+
+    fn into_request(self) -> Result<HttpRequest, FailureKind> {
+        self.config.request_prompt(self.prompt)
+    }
 }
 
-fn build_open_responses_producer_provenance(
-    config: &OpenResponsesConfig,
-    catalog_ids: &[PatternId],
-    job: &DispatchedJob<String>,
+fn record_producer(
+    provider: &str,
+    model: &ModelName,
+    instructions: Option<&SystemInstructions>,
+    outbound_prompt: &serde_json::Value,
 ) -> ProducerProvenance {
-    ProviderName::try_new("openresponses".to_owned()).map_or(
-        ProducerProvenance::Synthetic,
-        |provider| {
-            let user_prompt = render_job_prompt_for_profile(
-                job,
-                catalog_ids,
-                ResponseSchemaProfile::OpenAiStrict,
-            );
-            let standing_instructions =
-                config.instructions.as_ref().map(|text| text.as_str().as_bytes().to_vec());
-            let outbound_prompt = serde_json::json!({
-                "instructions": config.instructions.as_ref().map(SystemInstructions::as_str),
-                "input": user_prompt,
-            })
-            .to_string()
-            .into_bytes();
-            ProducerProvenance::Recorded(RecordedProducer::new(
-                provider,
-                Some(config.model.clone()),
-                standing_instructions,
-                outbound_prompt,
-            ))
-        },
-    )
-}
-
-fn build_gemini_producer_provenance(
-    config: &GeminiConfig,
-    catalog_ids: &[PatternId],
-    job: &DispatchedJob<String>,
-) -> ProducerProvenance {
-    ProviderName::try_new("gemini".to_owned()).map_or(ProducerProvenance::Synthetic, |provider| {
-        let user_prompt =
-            render_job_prompt_for_profile(job, catalog_ids, ResponseSchemaProfile::Standard);
-        let standing_instructions =
-            config.instructions.as_ref().map(|text| text.as_str().as_bytes().to_vec());
-        let outbound_prompt = serde_json::json!({
-            "systemInstruction": config.instructions.as_ref().map(SystemInstructions::as_str),
-            "cachedContent": config.cached_content.as_ref().map(GeminiCachedContentName::as_str),
-            "input": user_prompt,
-        })
-        .to_string()
-        .into_bytes();
+    ProviderName::try_new(provider.to_owned()).map_or(ProducerProvenance::Synthetic, |provider| {
         ProducerProvenance::Recorded(RecordedProducer::new(
             provider,
-            Some(config.model.clone()),
-            standing_instructions,
-            outbound_prompt,
+            Some(model.clone()),
+            instructions.map(|text| text.as_str().as_bytes().to_vec()),
+            outbound_prompt.to_string().into_bytes(),
         ))
     })
 }
@@ -304,17 +239,25 @@ const fn map_gemini_gateway_error(error: &GeminiGatewayError) -> FailureKind {
 }
 
 trait NativeProviderConfig {
+    /// Response schema profile embedded in rendered prompts for this provider.
+    const SCHEMA_PROFILE: ResponseSchemaProfile;
+
     fn timeout_secs(&self) -> TimeoutSecs;
-    fn build_http_request(
+
+    fn render_job(
         &self,
         catalog_ids: &[PatternId],
         job: &DispatchedJob<String>,
-    ) -> Result<HttpRequest, FailureKind>;
-    fn build_producer_provenance(
-        &self,
-        catalog_ids: &[PatternId],
-        job: &DispatchedJob<String>,
-    ) -> ProducerProvenance;
+    ) -> RenderedHttpJob<'_, Self>
+    where
+        Self: Sized,
+    {
+        let prompt = render_job_prompt_for_profile(job, catalog_ids, Self::SCHEMA_PROFILE);
+        RenderedHttpJob { config: self, prompt }
+    }
+
+    fn record_prompt(&self, prompt: &str) -> ProducerProvenance;
+    fn request_prompt(&self, prompt: String) -> Result<HttpRequest, FailureKind>;
     fn translate_http_response(
         &self,
         job_id: JobId,
@@ -323,24 +266,26 @@ trait NativeProviderConfig {
 }
 
 impl NativeProviderConfig for OpenResponsesConfig {
+    const SCHEMA_PROFILE: ResponseSchemaProfile = ResponseSchemaProfile::OpenAiStrict;
+
     fn timeout_secs(&self) -> TimeoutSecs {
         self.timeout_secs
     }
 
-    fn build_http_request(
-        &self,
-        catalog_ids: &[PatternId],
-        job: &DispatchedJob<String>,
-    ) -> Result<HttpRequest, FailureKind> {
-        build_open_responses_http_request(self, catalog_ids, job)
+    fn record_prompt(&self, prompt: &str) -> ProducerProvenance {
+        let instructions = self.instructions.as_ref();
+        let outbound = serde_json::json!({
+            "instructions": instructions.map(SystemInstructions::as_str),
+            "input": prompt,
+        });
+        record_producer("openresponses", &self.model, instructions, &outbound)
     }
 
-    fn build_producer_provenance(
-        &self,
-        catalog_ids: &[PatternId],
-        job: &DispatchedJob<String>,
-    ) -> ProducerProvenance {
-        build_open_responses_producer_provenance(self, catalog_ids, job)
+    fn request_prompt(&self, prompt: String) -> Result<HttpRequest, FailureKind> {
+        let prompt = PromptText::try_new(prompt).map_err(|_| FailureKind::ValidationRejected)?;
+        let url = self.base_url().responses_url().map_err(|_| FailureKind::CapabilityError)?;
+        let request_dto = build_responses_request(self, &prompt);
+        assemble_open_responses_http_request(self, url, request_dto.to_json_value().to_string())
     }
 
     fn translate_http_response(
@@ -412,24 +357,33 @@ impl NativeProviderConfig for OpenResponsesConfig {
 }
 
 impl NativeProviderConfig for GeminiConfig {
+    const SCHEMA_PROFILE: ResponseSchemaProfile = ResponseSchemaProfile::Standard;
+
     fn timeout_secs(&self) -> TimeoutSecs {
         self.timeout_secs
     }
 
-    fn build_http_request(
-        &self,
-        catalog_ids: &[PatternId],
-        job: &DispatchedJob<String>,
-    ) -> Result<HttpRequest, FailureKind> {
-        build_gemini_http_request(self, catalog_ids, job)
+    fn record_prompt(&self, prompt: &str) -> ProducerProvenance {
+        let instructions = self.instructions.as_ref();
+        let outbound = serde_json::json!({
+            "systemInstruction": instructions.map(SystemInstructions::as_str),
+            "cachedContent": self.cached_content.as_ref().map(GeminiCachedContentName::as_str),
+            "input": prompt,
+        });
+        record_producer("gemini", &self.model, instructions, &outbound)
     }
 
-    fn build_producer_provenance(
-        &self,
-        catalog_ids: &[PatternId],
-        job: &DispatchedJob<String>,
-    ) -> ProducerProvenance {
-        build_gemini_producer_provenance(self, catalog_ids, job)
+    fn request_prompt(&self, prompt: String) -> Result<HttpRequest, FailureKind> {
+        let prompt = PromptText::try_new(prompt).map_err(|_| FailureKind::ValidationRejected)?;
+        let url = self.validate_endpoint().map_err(|_| FailureKind::CapabilityError)?;
+        let request_dto = build_gemini_request(self, &prompt);
+        let headers = HttpHeaders::for_gemini_json_request(self.api_key().cloned());
+        assemble_http_request(
+            url,
+            headers,
+            request_dto.to_json_value().to_string(),
+            self.timeout_secs,
+        )
     }
 
     fn translate_http_response(
@@ -613,7 +567,10 @@ const fn merge_cancel_signal(
 
 #[derive(Debug)]
 struct PendingHttpJob {
-    job: DispatchedJob<String>,
+    job_id: JobId,
+    deadline_epoch_ms: Option<EpochMillis>,
+    /// The finished request, so the sent prompt matches what was recorded at dispatch.
+    request: Result<HttpRequest, FailureKind>,
     cancel_state: PendingCancelState,
 }
 
@@ -792,7 +749,8 @@ impl<T, C, P> OpenResponsesWorkerPort<T, C, P> {
         &self.catalog_ids
     }
 
-    /// Replace the advertised `PatternId` list included in subsequent requests.
+    /// Replace the advertised `PatternId` list included in the requests of jobs dispatched
+    /// from now on. Jobs that already wait keep the list they were dispatched with.
     pub fn set_catalog_ids(&mut self, catalog_ids: Vec<PatternId>) {
         self.catalog_ids = catalog_ids;
     }
@@ -841,25 +799,27 @@ impl<T, C, P> OpenResponsesWorkerPort<T, C, P> {
 }
 
 impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
-    fn execute_job(&mut self, job: &DispatchedJob<String>) -> Option<WorkerReport<String>>
+    fn execute_job(
+        &mut self,
+        job_id: JobId,
+        deadline_epoch_ms: Option<EpochMillis>,
+        request: Result<HttpRequest, FailureKind>,
+    ) -> Option<WorkerReport<String>>
     where
         P: NativeProviderConfig,
     {
-        let mut request = match self.config.build_http_request(&self.catalog_ids, job) {
+        let mut request = match request {
             Ok(req) => req,
-            Err(reason) => return Some(WorkerReport::Failed { job: job.job_id, reason }),
+            Err(reason) => return Some(WorkerReport::Failed { job: job_id, reason }),
         };
 
         let effective_timeout =
             effective_http_timeout(self.config.timeout_secs(), self.transport.max_timeout_secs());
         let start_mono = self.clock.now();
-        let (budget_ms, live_deadline) = if let Some(deadline_epoch) = job.deadline_epoch_ms {
+        let (budget_ms, live_deadline) = if let Some(deadline_epoch) = deadline_epoch_ms {
             let now_epoch = self.clock.now_epoch_millis();
             if now_epoch.has_reached(deadline_epoch) {
-                return Some(WorkerReport::Failed {
-                    job: job.job_id,
-                    reason: FailureKind::TimedOut,
-                });
+                return Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut });
             }
             let remaining_ms = deadline_epoch
                 .as_millis()
@@ -879,20 +839,20 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
             Ok(Some(resp)) => resp,
             Ok(None) => {
                 return Some(WorkerReport::Failed {
-                    job: job.job_id,
+                    job: job_id,
                     reason: FailureKind::CapabilityError,
                 });
             }
             Err(failure) => match split_transport_failure(failure) {
                 Err((err, unconfirmed_stop)) => {
                     let expired = self.clock.now().has_reached(live_deadline)
-                        || job.deadline_epoch_ms.is_some_and(|deadline| {
+                        || deadline_epoch_ms.is_some_and(|deadline| {
                             self.clock.now_epoch_millis().has_reached(deadline)
                         });
                     let reason =
                         if expired { FailureKind::TimedOut } else { map_transport_error(&err) };
                     drop(self.unconfirmed_stops.insert(
-                        job.job_id,
+                        job_id,
                         UnconfirmedHttpStop {
                             handle: UnconfirmedHttpSlot(unconfirmed_stop),
                             reason,
@@ -902,7 +862,7 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
                 }
                 Ok(err) => {
                     return Some(WorkerReport::Failed {
-                        job: job.job_id,
+                        job: job_id,
                         reason: map_transport_error(&err),
                     });
                 }
@@ -910,14 +870,13 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
         };
 
         let expired_after_call = self.clock.now().has_reached(live_deadline)
-            || job
-                .deadline_epoch_ms
+            || deadline_epoch_ms
                 .is_some_and(|deadline| self.clock.now_epoch_millis().has_reached(deadline));
         if expired_after_call {
-            return Some(WorkerReport::Failed { job: job.job_id, reason: FailureKind::TimedOut });
+            return Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut });
         }
 
-        let translated = self.config.translate_http_response(job.job_id, &response);
+        let translated = self.config.translate_http_response(job_id, &response);
         self.usage.record_optional(translated.accounting.as_ref());
         Some(translated.report)
     }
@@ -935,15 +894,24 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
         Some(report)
     }
 
-    fn dispatch_impl(&mut self, job: DispatchedJob<String>) {
+    fn dispatch_impl(&mut self, job: &DispatchedJob<String>)
+    where
+        P: NativeProviderConfig,
+    {
+        let request = self.config.render_job(&self.catalog_ids, job).into_request();
         self.report_latch.register_job(job.job_id);
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        self.pending.push_back(PendingHttpJob { job, cancel_state: PendingCancelState::Active });
+        self.pending.push_back(PendingHttpJob {
+            job_id: job.job_id,
+            deadline_epoch_ms: job.deadline_epoch_ms,
+            request,
+            cancel_state: PendingCancelState::Active,
+        });
     }
 
     fn send_cancel_impl(&mut self, job: JobId, signal: CancelSignal) {
         for entry in &mut self.pending {
-            if entry.job.job_id == job {
+            if entry.job_id == job {
                 let existing = match entry.cancel_state {
                     PendingCancelState::Active => None,
                     PendingCancelState::Cancelled(sig) => Some(sig),
@@ -970,19 +938,18 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
             return match signal {
                 CancelSignal::Requested(cancel_event) => {
                     self.reports.push_back(WorkerReport::Failed {
-                        job: entry.job.job_id,
+                        job: entry.job_id,
                         reason: FailureKind::Cancelled,
                     });
-                    Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id, cancel_event })
+                    Some(WorkerReport::CancelAcknowledged { job: entry.job_id, cancel_event })
                 }
-                CancelSignal::FenceRetired => Some(WorkerReport::Failed {
-                    job: entry.job.job_id,
-                    reason: FailureKind::Cancelled,
-                }),
+                CancelSignal::FenceRetired => {
+                    Some(WorkerReport::Failed { job: entry.job_id, reason: FailureKind::Cancelled })
+                }
             };
         }
 
-        self.execute_job(&entry.job)
+        self.execute_job(entry.job_id, entry.deadline_epoch_ms, entry.request)
     }
 
     fn poll_report_impl(&mut self) -> Option<WorkerReport<String>>
@@ -1034,7 +1001,7 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
     fn job_ownership_impl(&self, job: JobId) -> WorkerJobOwnership {
         if self.report_latch.owns_job(job)
             || self.reports.iter().any(|report| report.job_id() == job)
-            || self.pending.iter().any(|entry| entry.job.job_id == job)
+            || self.pending.iter().any(|entry| entry.job_id == job)
             || self.unconfirmed_stops.contains_key(&job)
         {
             WorkerJobOwnership::Owned
@@ -1098,7 +1065,7 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
     for OpenResponsesWorkerPort<T, C, OpenResponsesConfig>
 {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
-        self.dispatch_impl(job);
+        self.dispatch_impl(&job);
         Ok(())
     }
 
@@ -1175,7 +1142,7 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        self.config.build_producer_provenance(&self.catalog_ids, job)
+        self.config.render_job(&self.catalog_ids, job).provenance()
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -1193,7 +1160,7 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
     for OpenResponsesWorkerPort<T, C, GeminiConfig>
 {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
-        self.dispatch_impl(job);
+        self.dispatch_impl(&job);
         Ok(())
     }
 
@@ -1270,7 +1237,7 @@ impl<T: HttpTransport, C: ClockPort> WorkerPort<String>
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        self.config.build_producer_provenance(&self.catalog_ids, job)
+        self.config.render_job(&self.catalog_ids, job).provenance()
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -1724,7 +1691,8 @@ impl<S: HttpTransportSpawner, C, P> ConcurrentOpenResponsesWorkerPort<S, C, P> {
         &self.catalog_ids
     }
 
-    /// Replace the advertised `PatternId` list included in subsequent exchanges.
+    /// Replace the advertised `PatternId` list included in the requests of jobs dispatched
+    /// from now on.
     pub fn set_catalog_ids(&mut self, catalog_ids: Vec<PatternId>) {
         self.catalog_ids = catalog_ids;
     }
@@ -1796,7 +1764,7 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
         }
 
         self.report_latch.register_job(job.job_id);
-        let exchange = match self.config.build_http_request(&self.catalog_ids, job) {
+        let exchange = match self.config.render_job(&self.catalog_ids, job).into_request() {
             Ok(mut request) => {
                 let effective_timeout = effective_http_timeout(
                     self.config.timeout_secs(),
@@ -2138,7 +2106,7 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        self.config.build_producer_provenance(&self.catalog_ids, job)
+        self.config.render_job(&self.catalog_ids, job).provenance()
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -2232,7 +2200,7 @@ impl<S: HttpTransportSpawner, C: ClockPort> WorkerPort<String>
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        self.config.build_producer_provenance(&self.catalog_ids, job)
+        self.config.render_job(&self.catalog_ids, job).provenance()
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
