@@ -22,6 +22,9 @@ confidence-threshold = 0.8
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+    { crate = "anyhow", reason = "Use typed exhaustive error enums with thiserror instead of untyped boxed errors." },
+]
 
 [sources]
 unknown-registry = "deny"
