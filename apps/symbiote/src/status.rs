@@ -171,6 +171,46 @@ impl From<LogTailHealth> for ContextLogTailHealth {
     }
 }
 
+/// Closed three-state tail-health classification for `provenance.jsonl` in `sym status`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProvenanceLogTailHealth {
+    /// Every byte in the provenance log belongs to a complete newline-terminated record.
+    #[verin(wire = "clean")]
+    Clean,
+    /// One incomplete unacknowledged trailing line without `\n` is present at EOF.
+    #[verin(wire = "torn_trailing_line")]
+    TornTrailingLine,
+    /// `provenance.jsonl` is absent on disk.
+    #[verin(wire = "missing")]
+    Missing,
+}
+
+verin::verus! {
+    impl ProvenanceLogTailHealth {
+        #[inline]
+        #[must_use]
+        const fn from_log_tail_health(health: LogTailHealth) -> (out: Self)
+            ensures
+                health == LogTailHealth::Clean <==> out == Self::Clean,
+                health == LogTailHealth::TornTrailingLine <==> out == Self::TornTrailingLine,
+                out != Self::Missing,
+        {
+            match health {
+                LogTailHealth::Clean => Self::Clean,
+                LogTailHealth::TornTrailingLine => Self::TornTrailingLine,
+            }
+        }
+    }
+}
+
+impl From<LogTailHealth> for ProvenanceLogTailHealth {
+    #[inline]
+    fn from(health: LogTailHealth) -> Self {
+        Self::from_log_tail_health(health)
+    }
+}
+
 /// Bounded diagnostic text describing a non-fatal read-only context mismatch (`1..=1024` bytes).
 #[verin::domain(normalize(trim_ascii), bytes(1..=1024))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

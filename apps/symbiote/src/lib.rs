@@ -370,8 +370,8 @@ pub use symbiote_runtime::LogTailHealth;
 
 pub use crate::status::{
     CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobProducerProvenance,
-    JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, SessionStatusSummary, StatusDiagnostic,
-    StatusDisposition, inspect_session_status,
+    JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth,
+    SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
 };
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through

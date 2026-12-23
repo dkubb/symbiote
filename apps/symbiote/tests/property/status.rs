@@ -1,6 +1,9 @@
 use proptest::prelude::*;
 
-use super::{CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, StatusDisposition};
+use super::{
+    CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, ProvenanceLogTailHealth,
+    StatusDisposition,
+};
 
 mod status_closed_sets {
     use super::*;
@@ -12,6 +15,7 @@ mod status_closed_sets {
             cancel_idx in 0usize..2,
             ctx_idx in 0usize..2,
             tail_idx in 0usize..4,
+            prov_tail_idx in 0usize..3,
         ) {
             let disp = StatusDisposition::members()[disp_idx];
             prop_assert_eq!(StatusDisposition::parse(disp.as_str()), Ok(disp));
@@ -21,6 +25,8 @@ mod status_closed_sets {
             prop_assert_eq!(ContextRecoveryStatus::parse(ctx.as_str()), Ok(ctx));
             let tail = ContextLogTailHealth::members()[tail_idx];
             prop_assert_eq!(ContextLogTailHealth::parse(tail.as_str()), Ok(tail));
+            let prov_tail = ProvenanceLogTailHealth::members()[prov_tail_idx];
+            prop_assert_eq!(ProvenanceLogTailHealth::parse(prov_tail.as_str()), Ok(prov_tail));
         }
     }
 }

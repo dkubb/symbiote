@@ -19,7 +19,8 @@ use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use super::{
     CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobStatusList,
-    MAX_STATUS_JOBS, StatusDisposition, bound_diagnostic, inspect_session_status,
+    MAX_STATUS_JOBS, ProvenanceLogTailHealth, StatusDisposition, bound_diagnostic,
+    inspect_session_status,
 };
 use crate::cli::StateDirPath;
 use crate::session::AppError;
@@ -359,6 +360,15 @@ mod inspect_session_status {
         assert_closed_set_serde(CancelRequestState::members());
         assert_closed_set_serde(ContextRecoveryStatus::members());
         assert_closed_set_serde(ContextLogTailHealth::members());
+        assert_closed_set_serde(ProvenanceLogTailHealth::members());
+        assert_eq!(
+            ProvenanceLogTailHealth::from(symbiote_runtime::LogTailHealth::Clean),
+            ProvenanceLogTailHealth::Clean
+        );
+        assert_eq!(
+            ProvenanceLogTailHealth::from(symbiote_runtime::LogTailHealth::TornTrailingLine),
+            ProvenanceLogTailHealth::TornTrailingLine
+        );
 
         assert_eq!(
             serde_json::from_str::<super::super::StatusDiagnostic>("\"mismatch\"")
