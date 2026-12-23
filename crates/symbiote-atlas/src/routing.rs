@@ -1,6 +1,7 @@
 //! Deterministic per-capability [`RoutingPolicy`] and Verus-verified [`WorkflowCostSummary`] accounting.
 
 use alloc::vec::Vec;
+#[cfg(feature = "serde")]
 use core::fmt;
 
 use symbiote_petri::{TransitionBody, WorkflowNet};
@@ -93,23 +94,12 @@ pub struct WorkflowCostSummary {
 }
 
 /// Rejection returned when summarizing a `WorkflowNet` exceeds [`WorkflowCostSummary`] capacity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum CostSummaryError {
     /// Total atomic `Transition` count across nested scopes exceeded `u16::MAX` (`65_535`).
+    #[error("workflow atomic transition count exceeds WorkflowCostSummary u16 limit")]
     TransitionCountOverflow,
 }
-
-impl fmt::Display for CostSummaryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TransitionCountOverflow => f.write_str(
-                "workflow atomic transition count exceeds WorkflowCostSummary u16 limit",
-            ),
-        }
-    }
-}
-
-impl core::error::Error for CostSummaryError {}
 
 verin::verus! {
     /// Deterministic execution target produced by resolving a [`WorkflowAction`]

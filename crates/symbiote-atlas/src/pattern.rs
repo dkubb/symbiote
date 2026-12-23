@@ -21,39 +21,19 @@ pub struct PatternJson(String);
 
 /// Error returned when serializing a [`Pattern`] into a bounded [`PatternJson`] document.
 #[cfg(feature = "serde")]
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum PatternSerializeError {
     /// Underlying JSON serialization failed.
-    Serialize(serde_json::Error),
+    #[error("failed to serialize pattern JSON: {0}")]
+    Serialize(#[source] serde_json::Error),
     /// Serialized UTF-8 JSON length exceeded [`MAX_PATTERN_JSON_BYTES`].
+    #[error("serialized pattern JSON of {actual} bytes exceeds maximum {limit} bytes")]
     ExceedsMaxBytes {
         /// Actual serialized UTF-8 byte length.
         actual: usize,
         /// Maximum permitted byte length ([`MAX_PATTERN_JSON_BYTES`]).
         limit: usize,
     },
-}
-
-#[cfg(feature = "serde")]
-impl fmt::Display for PatternSerializeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Serialize(err) => write!(f, "failed to serialize pattern JSON: {err}"),
-            Self::ExceedsMaxBytes { actual, limit } => {
-                write!(f, "serialized pattern JSON of {actual} bytes exceeds maximum {limit} bytes")
-            }
-        }
-    }
-}
-
-#[cfg(feature = "serde")]
-impl core::error::Error for PatternSerializeError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Serialize(err) => Some(err),
-            Self::ExceedsMaxBytes { .. } => None,
-        }
-    }
 }
 
 /// Named, versioned, validated externalized `WorkflowNet` stored in a `PatternCatalog`.

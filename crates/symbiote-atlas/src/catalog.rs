@@ -3,7 +3,6 @@
 use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use core::fmt;
 
 use symbiote_petri::GuardTag;
 
@@ -11,9 +10,14 @@ use crate::id::{PatternId, PatternVersion};
 use crate::pattern::Pattern;
 
 /// Rejection returned when a `PatternCatalog` operation violates catalog invariants.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CatalogError {
     /// Duplicate `(PatternId, PatternVersion)` key rejected during catalog registration.
+    #[error(
+        "duplicate catalog entry for pattern `{}` version {}",
+        .id.as_str(),
+        .version.as_inner()
+    )]
     DuplicateVersion {
         /// Conflicting `PatternId`.
         id: PatternId,
@@ -21,21 +25,6 @@ pub enum CatalogError {
         version: PatternVersion,
     },
 }
-
-impl fmt::Display for CatalogError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateVersion { id, version } => write!(
-                f,
-                "duplicate catalog entry for pattern `{}` version {}",
-                id.as_str(),
-                version.as_inner()
-            ),
-        }
-    }
-}
-
-impl core::error::Error for CatalogError {}
 
 /// Storage contract for named, versioned `Pattern` entries.
 pub trait PatternCatalog<A, G = GuardTag> {

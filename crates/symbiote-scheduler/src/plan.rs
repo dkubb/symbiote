@@ -2,7 +2,6 @@
 //! over [`symbiote_kernel::ExecutionView`].
 
 use std::collections::BTreeSet;
-use std::fmt;
 use std::ops::Deref;
 
 use symbiote_kernel::{CreatedJobSummary, ExecutionView, JobId, UnmatchedDataToken};
@@ -21,11 +20,13 @@ pub const MAX_SELECTED_BATCH: usize = 1024;
 
 /// Rejection returned when a candidate [`SelectedBatch`] violates non-emptiness,
 /// capacity bounds, or `JobId` uniqueness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SelectedBatchError {
     /// The selected batch contains zero `JobId`s.
+    #[error("selected job batch must contain at least one job")]
     Empty,
     /// The selected batch exceeds [`MAX_SELECTED_BATCH`].
+    #[error("selected job batch count {count} exceeds maximum {max}")]
     TooMany {
         /// Number of supplied `JobId`s.
         count: usize,
@@ -33,24 +34,9 @@ pub enum SelectedBatchError {
         max: usize,
     },
     /// The selected batch repeats a `JobId`.
+    #[error("selected job batch contains duplicate job {0}")]
     DuplicateJobId(JobId),
 }
-
-impl fmt::Display for SelectedBatchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => f.write_str("selected job batch must contain at least one job"),
-            Self::TooMany { count, max } => {
-                write!(f, "selected job batch count {count} exceeds maximum {max}")
-            }
-            Self::DuplicateJobId(id) => {
-                write!(f, "selected job batch contains duplicate job {id}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for SelectedBatchError {}
 
 /// Validated non-empty, duplicate-free, ordered batch of `JobId`s (`1..=1024`)
 /// selected for submission.
@@ -161,30 +147,20 @@ impl<'de> serde::Deserialize<'de> for SelectedBatch {
 
 /// Rejection returned when a candidate [`UnmatchedTokenBatch`] is empty or
 /// repeats an unmatched token slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum UnmatchedTokenBatchError {
     /// The unmatched token batch contains zero tokens.
+    #[error("stuck disposition must contain at least one unmatched token")]
     Empty,
     /// Two entries reference the same `(scope, place, token_index)` slot.
+    #[error(
+        "stuck disposition repeats unmatched token at scope {}, place {}, index {}",
+        .0.scope,
+        .0.place,
+        .0.token_index
+    )]
     DuplicateToken(UnmatchedDataToken),
 }
-
-impl fmt::Display for UnmatchedTokenBatchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => {
-                f.write_str("stuck disposition must contain at least one unmatched token")
-            }
-            Self::DuplicateToken(tok) => write!(
-                f,
-                "stuck disposition repeats unmatched token at scope {}, place {}, index {}",
-                tok.scope, tok.place, tok.token_index
-            ),
-        }
-    }
-}
-
-impl std::error::Error for UnmatchedTokenBatchError {}
 
 /// Validated non-empty, slot-unique batch of [`UnmatchedDataToken`] diagnostics
 /// backing [`SessionDisposition::Stuck`].

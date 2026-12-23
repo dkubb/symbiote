@@ -440,20 +440,40 @@ impl CausalRecord for Fact {
     }
 }
 
+struct ExpectedContextDisplay(Option<ContextId>);
+
+impl fmt::Display for ExpectedContextDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(expected) => write!(f, "expected context {}", expected.as_inner()),
+            None => f.write_str("derived dependency context"),
+        }
+    }
+}
+
 /// Typed domain rejection returned when a `Command` or replay fact violates kernel invariants.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum KernelError {
     /// A `Session` has already started in this `ExecutionState`.
+    #[error("session has already started")]
     SessionAlreadyStarted,
     /// No `Session` has started yet in this `ExecutionState`.
+    #[error("session has not started")]
     SessionNotStarted,
     /// Referenced `ScopeInstanceId` does not exist.
+    #[error("unknown scope instance {}", .0.as_u64())]
     UnknownScope(ScopeInstanceId),
     /// Proposed child `ScopeInstanceId` already exists.
+    #[error("scope instance {} already exists", .0.as_u64())]
     ScopeAlreadyExists(ScopeInstanceId),
     /// `ExitComposite` cannot target the root `ScopeInstance`.
+    #[error("cannot exit root scope via ExitComposite")]
     CannotExitRootScope,
     /// Requested `exit` token index is out of bounds for the child `ScopeInstance`.
+    #[error(
+        "exit token index {index} is out of bounds for scope {} (available {available})",
+        .scope.as_u64()
+    )]
     MissingExitToken {
         /// Target child `ScopeInstanceId`.
         scope: ScopeInstanceId,
@@ -463,14 +483,23 @@ pub enum KernelError {
         available: usize,
     },
     /// Referenced `JobId` does not exist.
+    #[error("unknown job {}", .0.as_u64())]
     UnknownJob(JobId),
     /// Proposed `JobId` already exists.
+    #[error("job {} already exists", .0.as_u64())]
     DuplicateJob(JobId),
     /// `CreateJob` targeted a non-atomic `Transition`.
+    #[error("transition {} is not atomic", .0.as_inner())]
     ExpectedAtomicTransition(TransitionId),
     /// `EnterComposite` or `RejectCompositeEntry` targeted a non-composite `Transition`.
+    #[error("transition {} is not composite", .0.as_inner())]
     ExpectedCompositeTransition(TransitionId),
     /// `EnterComposite` supplied an `entry_context_id` that does not match the derived `Dependency` `Context`.
+    #[error(
+        "composite entry context {} does not match {}",
+        .supplied.as_inner(),
+        ExpectedContextDisplay(*.expected)
+    )]
     CompositeEntryContextMismatch {
         /// Expected `ContextId` derived from consumed `Dependency` input tokens, when already interned.
         expected: Option<ContextId>,
@@ -478,6 +507,11 @@ pub enum KernelError {
         supplied: ContextId,
     },
     /// `RejectCompositeEntry` targeted a composite `Transition` whose `Dependency` `Context` join fits within bounds.
+    #[error(
+        "composite transition {} in scope {} has an admissible entry context",
+        .transition.as_inner(),
+        .scope.as_u64()
+    )]
     CompositeEntryStillAdmissible {
         /// Target enclosing `ScopeInstanceId`.
         scope: ScopeInstanceId,
@@ -485,8 +519,10 @@ pub enum KernelError {
         transition: TransitionId,
     },
     /// Petri enablement or token selection check failed.
+    #[error("petri firing error: {0}")]
     Petri(FireError),
     /// Requested lifecycle action is invalid for the current [`JobPhase`].
+    #[error("invalid lifecycle transition for job {} in phase {phase}", .job.as_u64())]
     InvalidPhaseTransition {
         /// Target `JobId`.
         job: JobId,
@@ -494,11 +530,17 @@ pub enum KernelError {
         phase: JobPhase,
     },
     /// Cooperative cancellation was already requested for this `Job`.
+    #[error("cancellation was already requested for job {}", .0.as_u64())]
     CancelAlreadyRequested(JobId),
     /// `AcknowledgeCancel` requires a prior `RequestCancel` on this `Job`.
+    #[error("cancellation has not been requested for job {}", .0.as_u64())]
     CancelNotRequested(JobId),
     /// `AcknowledgeCancel` supplied a cancellation correlation `EventId` that does not match
     /// the accepted `Fact::CancelRequested` for this `Job`.
+    #[error(
+        "cancellation token {supplied} does not match expected request {expected} for job {}",
+        .job.as_u64()
+    )]
     CancelRequestMismatch {
         /// Target `JobId`.
         job: JobId,
@@ -508,8 +550,10 @@ pub enum KernelError {
         supplied: EventId,
     },
     /// A `Job` in `JobPhase::CancelObserved` cannot transition to `JobPhase::Succeeded`.
+    #[error("observed cancellation forbids success for job {}", .0.as_u64())]
     ObservedCancellationForbidsSuccess(JobId),
     /// A `Job` in `JobPhase::CancelObserved` accepts only `Cancelled` or `TimedOut` failure reasons.
+    #[error("observed cancellation on job {} rejects failure reason {reason}", .job.as_u64())]
     InvalidObservedCancelFailure {
         /// Target `JobId`.
         job: JobId,
@@ -517,6 +561,10 @@ pub enum KernelError {
         reason: FailureKind,
     },
     /// `RetryJob` cited an `EventId` that did not record evidence in the current doubt of `job`.
+    #[error(
+        "retry safety evidence {evidence_event} not found in the current doubt of job {}",
+        .job.as_u64()
+    )]
     RetryEvidenceNotFound {
         /// Superseded `JobId`.
         job: JobId,
@@ -524,6 +572,7 @@ pub enum KernelError {
         evidence_event: EventId,
     },
     /// `RecordRetryEvidence` exceeded the per-doubt cap (`MAX_RETRY_EVIDENCE_PER_JOB`).
+    #[error("retry evidence limit ({max}) exceeded for job {}", .job.as_u64())]
     RetryEvidenceLimitExceeded {
         /// Target `JobId`.
         job: JobId,
@@ -531,8 +580,10 @@ pub enum KernelError {
         max: usize,
     },
     /// An active `CancelRequested` signal forbids retrying this `Job`.
+    #[error("active cancellation request forbids retry for job {}", .0.as_u64())]
     CancelRequestedForbidsRetry(JobId),
     /// `RecordLateNotification` requires a `Retried`, `Failed`, or `Cancelled` predecessor `Job`.
+    #[error("late notification rejected for job {} in phase {phase}", .job.as_u64())]
     LateNotificationRequiresTerminalPredecessor {
         /// Target `JobId`.
         job: JobId,
@@ -540,6 +591,7 @@ pub enum KernelError {
         phase: JobPhase,
     },
     /// `RecordLateNotification` exceeded the bounded per-job cap (`MAX_LATE_NOTIFICATIONS_PER_JOB`).
+    #[error("late notification limit ({max}) exceeded for job {}", .job.as_u64())]
     LateNotificationLimitExceeded {
         /// Target `JobId`.
         job: JobId,
@@ -547,11 +599,13 @@ pub enum KernelError {
         max: usize,
     },
     /// `RecordLateNotification` exceeded the bounded session-wide cap (`MAX_LATE_NOTIFICATIONS_PER_SESSION`).
+    #[error("session late notification limit ({max}) exceeded")]
     SessionLateNotificationLimitExceeded {
         /// Maximum permitted accepted late notifications across one `Session`.
         max: usize,
     },
     /// `AdmitSplice` cited a `source_result_event` with no pending expansion in `scope`.
+    #[error("pending expansion {source_result_event} not found in scope {}", .scope.as_u64())]
     PendingExpansionNotFound {
         /// Target `ScopeInstanceId`.
         scope: ScopeInstanceId,
@@ -559,6 +613,11 @@ pub enum KernelError {
         source_result_event: EventId,
     },
     /// `AdmitSplice` proposed a `RevisionId` that is not strictly greater than the highest used revision.
+    #[error(
+        "proposed revision {} is not strictly greater than {}",
+        .proposed.as_u64(),
+        .current.as_u64()
+    )]
     RevisionNotStrictlyIncreasing {
         /// Highest `RevisionId` already assigned in this `Session`.
         current: RevisionId,
@@ -566,8 +625,13 @@ pub enum KernelError {
         proposed: RevisionId,
     },
     /// `WorkflowNet::splice` rejected the proposed child expansion.
+    #[error("workflow splice rejected: {0}")]
     SpliceRejected(SpliceError),
     /// `RejectSplice` targeted a pending expansion that currently satisfies `WorkflowNet::splice`.
+    #[error(
+        "pending expansion {source_result_event} in scope {} is still structurally admissible",
+        .scope.as_u64()
+    )]
     SpliceStillAdmissible {
         /// Target `ScopeInstanceId`.
         scope: ScopeInstanceId,
@@ -575,8 +639,14 @@ pub enum KernelError {
         source_result_event: EventId,
     },
     /// Referenced `ContextId` is missing from the supplied `ContextStore`.
+    #[error("context {} is missing from context store", .0.as_inner())]
     MissingContext(ContextId),
     /// `ReportSuccess` supplied an `output_context_id` whose `Context` does not extend the derived input `Context`.
+    #[error(
+        "output context {} for job {} does not extend its derived input context",
+        .output_context_id.as_inner(),
+        .job.as_u64()
+    )]
     JobOutputNotMonotonic {
         /// Target `JobId`.
         job: JobId,
@@ -584,16 +654,26 @@ pub enum KernelError {
         output_context_id: ContextId,
     },
     /// `Context::join` returned a bounded context error.
+    #[error("context error: {0}")]
     Context(ContextError),
     /// Replay encountered a fact that failed causal `EventLog` verification or depth matching.
+    #[error("replay event {0} failed causal event log verification")]
     ReplayLogMismatch(EventId),
     /// Rejected `EventId` conflicts with an already accepted event in the `EventLog`.
+    #[error("event {0} conflicts with an already accepted event")]
     EventIdConflict(EventId),
     /// `EventLog` reached its maximum accepted or rejected identifier capacity.
+    #[error("event log capacity exceeded")]
     EventLogCapacityExceeded,
     /// `SubmitJob` was rejected because operator steering currently holds admissions `Paused`.
+    #[error("job submission rejected while admissions are paused")]
     AdmissionsPaused,
     /// Steering pause or resume violated the strict alternating `Running`/`Paused` transition law.
+    #[error(
+        "invalid steering transition from {} to {}",
+        .current.as_str(),
+        .target.as_str()
+    )]
     InvalidSteeringTransition {
         /// Active [`CoordinatorSteeringState`] that rejected the transition.
         current: CoordinatorSteeringState,
@@ -601,247 +681,12 @@ pub enum KernelError {
         target: CoordinatorSteeringState,
     },
     /// `QueueSteeringGuidance` exceeded the bounded pending guidance capacity (`MAX_PENDING_STEERING_GUIDANCE`).
+    #[error("steering guidance queue reached maximum capacity of {max}")]
     SteeringGuidanceQueueFull {
         /// Maximum permitted queued [`SteeringGuidance`] entries.
         max: usize,
     },
 }
-
-impl fmt::Display for KernelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SessionAlreadyStarted => f.write_str("session has already started"),
-            Self::SessionNotStarted => f.write_str("session has not started"),
-            Self::UnknownScope(id) => write!(f, "unknown scope instance {}", id.as_u64()),
-            Self::ScopeAlreadyExists(id) => {
-                write!(f, "scope instance {} already exists", id.as_u64())
-            }
-            Self::CannotExitRootScope => f.write_str("cannot exit root scope via ExitComposite"),
-            Self::MissingExitToken { scope, index, available } => {
-                fmt_missing_exit_token(f, *scope, *index, *available)
-            }
-            Self::UnknownJob(id) => write!(f, "unknown job {}", id.as_u64()),
-            Self::DuplicateJob(id) => write!(f, "job {} already exists", id.as_u64()),
-            Self::ExpectedAtomicTransition(id) => {
-                write!(f, "transition {} is not atomic", id.as_inner())
-            }
-            Self::ExpectedCompositeTransition(id) => {
-                write!(f, "transition {} is not composite", id.as_inner())
-            }
-            Self::CompositeEntryContextMismatch { expected, supplied } => {
-                fmt_composite_entry_context_mismatch(f, *expected, *supplied)
-            }
-            Self::CompositeEntryStillAdmissible { scope, transition } => {
-                fmt_composite_entry_still_admissible(f, *scope, *transition)
-            }
-            Self::Petri(err) => write!(f, "petri firing error: {err}"),
-            Self::InvalidPhaseTransition { job, phase } => {
-                write!(f, "invalid lifecycle transition for job {} in phase {phase}", job.as_u64())
-            }
-            Self::CancelAlreadyRequested(job) => {
-                write!(f, "cancellation was already requested for job {}", job.as_u64())
-            }
-            Self::CancelNotRequested(job) => {
-                write!(f, "cancellation has not been requested for job {}", job.as_u64())
-            }
-            Self::CancelRequestMismatch { job, expected, supplied } => {
-                fmt_cancel_request_mismatch(f, *job, *expected, *supplied)
-            }
-            Self::ObservedCancellationForbidsSuccess(job) => {
-                write!(f, "observed cancellation forbids success for job {}", job.as_u64())
-            }
-            Self::InvalidObservedCancelFailure { job, reason } => {
-                fmt_invalid_observed_cancel_failure(f, *job, *reason)
-            }
-            Self::RetryEvidenceNotFound { job, evidence_event } => {
-                fmt_retry_evidence_not_found(f, *job, *evidence_event)
-            }
-            Self::RetryEvidenceLimitExceeded { job, max } => {
-                write!(f, "retry evidence limit ({max}) exceeded for job {}", job.as_u64())
-            }
-            Self::CancelRequestedForbidsRetry(job) => {
-                write!(f, "active cancellation request forbids retry for job {}", job.as_u64())
-            }
-            Self::LateNotificationRequiresTerminalPredecessor { job, phase } => {
-                write!(f, "late notification rejected for job {} in phase {phase}", job.as_u64())
-            }
-            Self::LateNotificationLimitExceeded { job, max } => {
-                write!(f, "late notification limit ({max}) exceeded for job {}", job.as_u64())
-            }
-            Self::SessionLateNotificationLimitExceeded { max } => {
-                write!(f, "session late notification limit ({max}) exceeded")
-            }
-            Self::PendingExpansionNotFound { scope, source_result_event } => {
-                fmt_pending_expansion_not_found(f, *scope, *source_result_event)
-            }
-            Self::RevisionNotStrictlyIncreasing { current, proposed } => {
-                fmt_revision_not_strictly_increasing(f, *current, *proposed)
-            }
-            Self::SpliceRejected(err) => write!(f, "workflow splice rejected: {err}"),
-            Self::SpliceStillAdmissible { scope, source_result_event } => {
-                fmt_splice_still_admissible(f, *scope, *source_result_event)
-            }
-            Self::MissingContext(id) => {
-                write!(f, "context {} is missing from context store", id.as_inner())
-            }
-            Self::JobOutputNotMonotonic { job, output_context_id } => {
-                fmt_job_output_not_monotonic(f, *job, *output_context_id)
-            }
-            Self::Context(err) => write!(f, "context error: {err}"),
-            Self::ReplayLogMismatch(id) => {
-                write!(f, "replay event {id} failed causal event log verification")
-            }
-            Self::EventIdConflict(id) => {
-                write!(f, "event {id} conflicts with an already accepted event")
-            }
-            Self::EventLogCapacityExceeded => f.write_str("event log capacity exceeded"),
-            Self::AdmissionsPaused => {
-                f.write_str("job submission rejected while admissions are paused")
-            }
-            Self::InvalidSteeringTransition { current, target } => {
-                fmt_invalid_steering_transition(f, *current, *target)
-            }
-            Self::SteeringGuidanceQueueFull { max } => {
-                write!(f, "steering guidance queue reached maximum capacity of {max}")
-            }
-        }
-    }
-}
-
-fn fmt_invalid_steering_transition(
-    f: &mut fmt::Formatter<'_>,
-    current: CoordinatorSteeringState,
-    target: CoordinatorSteeringState,
-) -> fmt::Result {
-    write!(f, "invalid steering transition from {} to {}", current.as_str(), target.as_str())
-}
-
-fn fmt_cancel_request_mismatch(
-    f: &mut fmt::Formatter<'_>,
-    job: JobId,
-    expected: EventId,
-    supplied: EventId,
-) -> fmt::Result {
-    write!(
-        f,
-        "cancellation token {supplied} does not match expected request {expected} for job {}",
-        job.as_u64()
-    )
-}
-
-fn fmt_missing_exit_token(
-    f: &mut fmt::Formatter<'_>,
-    scope: ScopeInstanceId,
-    index: usize,
-    available: usize,
-) -> fmt::Result {
-    write!(
-        f,
-        "exit token index {index} is out of bounds for scope {} (available {available})",
-        scope.as_u64()
-    )
-}
-
-fn fmt_composite_entry_context_mismatch(
-    f: &mut fmt::Formatter<'_>,
-    expected: Option<ContextId>,
-    supplied: ContextId,
-) -> fmt::Result {
-    match expected {
-        Some(expected) => write!(
-            f,
-            "composite entry context {} does not match expected context {}",
-            supplied.as_inner(),
-            expected.as_inner()
-        ),
-        None => write!(
-            f,
-            "composite entry context {} does not match derived dependency context",
-            supplied.as_inner()
-        ),
-    }
-}
-
-fn fmt_composite_entry_still_admissible(
-    f: &mut fmt::Formatter<'_>,
-    scope: ScopeInstanceId,
-    transition: TransitionId,
-) -> fmt::Result {
-    write!(
-        f,
-        "composite transition {} in scope {} has an admissible entry context",
-        transition.as_inner(),
-        scope.as_u64()
-    )
-}
-
-fn fmt_invalid_observed_cancel_failure(
-    f: &mut fmt::Formatter<'_>,
-    job: JobId,
-    reason: FailureKind,
-) -> fmt::Result {
-    write!(f, "observed cancellation on job {} rejects failure reason {reason}", job.as_u64())
-}
-
-fn fmt_retry_evidence_not_found(
-    f: &mut fmt::Formatter<'_>,
-    job: JobId,
-    evidence_event: EventId,
-) -> fmt::Result {
-    write!(
-        f,
-        "retry safety evidence {evidence_event} not found in the current doubt of job {}",
-        job.as_u64()
-    )
-}
-
-fn fmt_pending_expansion_not_found(
-    f: &mut fmt::Formatter<'_>,
-    scope: ScopeInstanceId,
-    source_result_event: EventId,
-) -> fmt::Result {
-    write!(f, "pending expansion {source_result_event} not found in scope {}", scope.as_u64())
-}
-
-fn fmt_revision_not_strictly_increasing(
-    f: &mut fmt::Formatter<'_>,
-    current: RevisionId,
-    proposed: RevisionId,
-) -> fmt::Result {
-    write!(
-        f,
-        "proposed revision {} is not strictly greater than {}",
-        proposed.as_u64(),
-        current.as_u64()
-    )
-}
-
-fn fmt_splice_still_admissible(
-    f: &mut fmt::Formatter<'_>,
-    scope: ScopeInstanceId,
-    source_result_event: EventId,
-) -> fmt::Result {
-    write!(
-        f,
-        "pending expansion {source_result_event} in scope {} is still structurally admissible",
-        scope.as_u64()
-    )
-}
-
-fn fmt_job_output_not_monotonic(
-    f: &mut fmt::Formatter<'_>,
-    job: JobId,
-    output_context_id: ContextId,
-) -> fmt::Result {
-    write!(
-        f,
-        "output context {} for job {} does not extend its derived input context",
-        output_context_id.as_inner(),
-        job.as_u64()
-    )
-}
-
-impl core::error::Error for KernelError {}
 
 /// Read-only summary of a `Created` `Job` exposed for scheduling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

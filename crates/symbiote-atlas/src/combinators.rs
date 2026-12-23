@@ -3,7 +3,6 @@
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
 
 use symbiote_petri::{
     DensePlaces, GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
@@ -138,13 +137,16 @@ verin::verus! {
 }
 
 /// Rejection returned when a pure `WorkflowNet` combinator receives invalid input or exceeds bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CombinatorError {
     /// `sequence` received an empty action list.
+    #[error("sequence combinator requires at least one action")]
     EmptySteps,
     /// `fan_out_join` or `guarded_branch` received an empty branch list.
+    #[error("branching combinator requires at least one branch")]
     EmptyBranches,
     /// Combinator requires more than `MAX_PLACES` places.
+    #[error("combinator requires {required} places, exceeding maximum {max}")]
     PlaceLimitExceeded {
         /// Required `Place` count.
         required: usize,
@@ -152,6 +154,7 @@ pub enum CombinatorError {
         max: usize,
     },
     /// Combinator branch count exceeds the maximum permitted by port or transition bounds.
+    #[error("combinator branch count {count} exceeds maximum {max}")]
     BranchLimitExceeded {
         /// Supplied branch count.
         count: usize,
@@ -159,37 +162,18 @@ pub enum CombinatorError {
         max: usize,
     },
     /// `guarded_branch` received duplicate `GuardTag` values across branches.
+    #[error("guarded_branch received duplicate guard tag {}", .0.as_inner())]
     DuplicateGuard(GuardTag),
     /// Underlying `Transition` construction rejected a generated transition.
+    #[error("transition validation failed: {0}")]
     Transition(TransitionError),
     /// Underlying `PetriNet` construction rejected the generated net.
+    #[error("petri net validation failed: {0}")]
     PetriNet(PetriNetError),
     /// Underlying `WorkflowNet` construction rejected the generated workflow.
+    #[error("workflow net validation failed: {0}")]
     WorkflowNet(WorkflowNetError),
 }
-
-impl fmt::Display for CombinatorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptySteps => f.write_str("sequence combinator requires at least one action"),
-            Self::EmptyBranches => f.write_str("branching combinator requires at least one branch"),
-            Self::PlaceLimitExceeded { required, max } => {
-                write!(f, "combinator requires {required} places, exceeding maximum {max}")
-            }
-            Self::BranchLimitExceeded { count, max } => {
-                write!(f, "combinator branch count {count} exceeds maximum {max}")
-            }
-            Self::DuplicateGuard(guard) => {
-                write!(f, "guarded_branch received duplicate guard tag {}", guard.as_inner())
-            }
-            Self::Transition(err) => write!(f, "transition validation failed: {err}"),
-            Self::PetriNet(err) => write!(f, "petri net validation failed: {err}"),
-            Self::WorkflowNet(err) => write!(f, "workflow net validation failed: {err}"),
-        }
-    }
-}
-
-impl core::error::Error for CombinatorError {}
 
 fn build_workflow<A>(
     places: Vec<PlaceId>,
