@@ -147,7 +147,10 @@ mod guarded_branching_scenario {
 
         impl EventLogStore for FailingSnapshotStore {
             fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                Err(StoreError::Backend("guarded snapshot read failed".to_owned()))
+                Err(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::ReadFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Other,
+                })
             }
 
             fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
@@ -176,9 +179,10 @@ mod guarded_branching_scenario {
         );
         assert_eq!(
             res,
-            Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(
-                "guarded snapshot read failed".to_owned(),
-            ))))
+            Err(SimError::Runtime(RuntimeError::Store(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::ReadFile,
+                kind: symbiote_runtime::StoreIoErrorKind::Other,
+            })))
         );
     }
 }

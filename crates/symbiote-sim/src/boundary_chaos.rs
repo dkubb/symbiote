@@ -17,8 +17,8 @@ use symbiote_petri::{
     WorkflowNet,
 };
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, DispatchedJob, ExpansionProposal, RuntimeError, StoreError,
-    TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    Coordinator, DeterministicEnv, DispatchedJob, ExpansionProposal, RuntimeError, TickKind,
+    TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -1902,24 +1902,21 @@ fn assert_cancel_refused(
     counter: &mut usize,
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError> {
-    loop {
-        match coord.request_cancel(job) {
-            Err(RuntimeError::Store(StoreError::Backend(_))) => {
-                *store_faults_recovered += 1;
-                verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)?;
-            }
-            Err(RuntimeError::Refused { refusal, .. }) => {
-                validate_cancel_refusal(&refusal)?;
-                *counter += 1;
-                return verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle);
-            }
-            Ok(_) => {
-                return Err(SimError::Oracle(OracleError::StateMismatch {
-                    field: "invalid_cancel_unexpectedly_accepted",
-                }));
-            }
-            Err(err) => return Err(SimError::Runtime(err)),
+    match crate::store::retry_store_write(
+        coord,
+        |c| c.request_cancel(job),
+        |c| verify_coord_step_and_parity(c, capacity),
+        store_faults_recovered,
+    ) {
+        Err(SimError::Runtime(RuntimeError::Refused { refusal, .. })) => {
+            validate_cancel_refusal(&refusal)?;
+            *counter += 1;
+            verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)
         }
+        Ok(_) => Err(SimError::Oracle(OracleError::StateMismatch {
+            field: "invalid_cancel_unexpectedly_accepted",
+        })),
+        Err(err) => Err(err),
     }
 }
 

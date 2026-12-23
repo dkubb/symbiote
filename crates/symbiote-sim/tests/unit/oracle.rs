@@ -260,7 +260,10 @@ mod oracle_error {
                 OracleError::AcceptedRejectedOverlap(eid),
                 OracleError::ReplayFailed(KernelError::SessionNotStarted),
                 OracleError::StateMismatch { field: "admission_count" },
-                OracleError::StoreLoadFailed(StoreError::Backend("io failed".to_owned())),
+                OracleError::StoreLoadFailed(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::ReadFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Other,
+                }),
                 OracleError::StoreSnapshotMismatch { detail: "accepted" },
                 OracleError::RankedPrefixViolation { submitted: vec![JobId::const_new::<2>()] },
                 OracleError::ProducerProvenanceMismatch {
@@ -810,8 +813,11 @@ mod check_store_parity {
                 assert_eq!(check_store_parity(&state.view(), &store), Ok(()));
                 assert_eq!(InvariantOracle::check_store_parity(&state.view(), &store), Ok(()));
 
-                let load_err = StoreError::Backend("disk offline".to_owned());
-                let failing = StaticSnapshotStore::err(load_err.clone());
+                let load_err = StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::ReadFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Other,
+                };
+                let failing = StaticSnapshotStore::err(load_err);
                 assert_eq!(
                     check_store_parity(&state.view(), &failing),
                     Err(OracleError::StoreLoadFailed(load_err))

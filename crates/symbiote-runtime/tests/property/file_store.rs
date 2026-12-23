@@ -482,10 +482,7 @@ mod file_event_log_store {
                                 }
                             }
                         }
-                        prop_assert!(matches!(
-                            FileEventLogStore::open(dir.path()),
-                            Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                        ));
+                        prop_assert_eq!(FileEventLogStore::open(dir.path()).err(), Some(StoreError::LockHeld));
                         drop(store);
 
                         let log_path = dir.path().join(EVENT_LOG_FILE_NAME);
@@ -531,7 +528,6 @@ mod file_event_log_store {
                 let mut captured_tmp: Option<PathBuf> = None;
                 let res = super::super::super::LockedFile::create_new_locked_with_hook(
                     &target,
-                    "create event log",
                     |tmp_path| {
                         captured_tmp = Some(tmp_path.to_path_buf());
                         drop(fs::remove_file(tmp_path));
@@ -540,7 +536,7 @@ mod file_event_log_store {
                 );
                 let is_mismatch = matches!(
                     res,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
+                    Err(StoreError::IdentityLost(crate::StoreIdentityTarget::TempFile))
                 );
                 prop_assert!(is_mismatch);
                 prop_assert!(!target.exists());
@@ -561,10 +557,9 @@ mod file_event_log_store {
                 prop_assert!(fs::create_dir_all(dir.path()).is_ok());
                 let target = dir.path().join(EVENT_LOG_FILE_NAME);
                 let target_for_publish = target.clone();
-                let err_label = reason.clone();
+                let err_label = reason;
                 let res = super::super::super::LockedFile::open_or_create_locked_with_ops(
                     &target,
-                    "open prop log",
                     || {},
                     move |_| {
                         if race_competitor {
@@ -577,8 +572,13 @@ mod file_event_log_store {
                 );
                 let has_cleanup_err = matches!(
                     res,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("remove temporary log file") && msg.contains(&reason)
+                    Err(
+                        StoreError::RollbackFailed {
+                            phase: crate::StoreRollbackPhase::TempFileCleanup
+                                | crate::StoreRollbackPhase::LogRollback,
+                            ..
+                        } | StoreError::Io { op: crate::StoreIoOp::RemoveFile, .. }
+                    )
                 );
                 prop_assert!(has_cleanup_err);
             }
@@ -629,10 +629,10 @@ mod file_context_log {
                         }
                         let expected_entries = store.entries();
                         prop_assert_eq!(expected_entries.len(), expected_contexts.len());
-                        prop_assert!(matches!(
-                            FileContextLog::<String>::open(dir.path()),
-                            Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                        ));
+                        prop_assert_eq!(
+                            FileContextLog::<String>::open(dir.path()).err(),
+                            Some(StoreError::LockHeld)
+                        );
                         drop(log);
 
                         let log_path = dir.path().join(CONTEXT_LOG_FILE_NAME);
@@ -688,11 +688,14 @@ mod file_context_log {
                     return Err(TestCaseError::fail("failed to write context log"));
                 }
                 let res = FileContextLog::<String>::load_readonly(dir.path());
-                prop_assert!(matches!(
+                prop_assert_eq!(
                     res,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("line 1") && msg.contains("payload size")
-                ));
+                    Err(StoreError::CorruptLog {
+                        artifact: crate::PersistedArtifactKind::ContextLog,
+                        reason: crate::CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
             }
         }
     }
@@ -722,11 +725,14 @@ mod file_context_log {
                     return Err(TestCaseError::fail("failed to write context log"));
                 }
                 let res = FileContextLog::<String>::load_readonly_with_health(dir.path());
-                prop_assert!(matches!(
+                prop_assert_eq!(
                     res,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("line 1") && msg.contains("payload size")
-                ));
+                    Err(StoreError::CorruptLog {
+                        artifact: crate::PersistedArtifactKind::ContextLog,
+                        reason: crate::CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
             }
         }
     }
@@ -920,10 +926,10 @@ mod session_persistence {
                     return Err(TestCaseError::fail("failed to open lock holder"));
                 };
                 prop_assert!(holder.try_lock().is_ok());
-                prop_assert!(matches!(
-                    bundle.open_session_logs::<String>(),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
+                prop_assert_eq!(
+                    bundle.open_session_logs::<String>().err(),
+                    Some(StoreError::LockHeld)
+                );
                 drop(holder.unlock());
                 drop(holder);
                 prop_assert_eq!(fs::read(bundle.event_log_path()).ok(), Some(ev_before));
@@ -980,7 +986,10 @@ mod session_persistence {
                 let fresh_refused = bundle
                     .open_session_logs_with_guard::<String, StoreError, _>(|snap, ctx| {
                         if snap.is_empty() && ctx.is_empty() {
-                            Err(StoreError::Backend("refuse fresh".to_owned()))
+                            Err(StoreError::Io {
+                                op: crate::StoreIoOp::OpenFile,
+                                kind: crate::StoreIoErrorKind::PermissionDenied,
+                            })
                         } else {
                             Ok(())
                         }
@@ -1046,7 +1055,10 @@ mod session_persistence {
                         if accept_guard {
                             Ok(())
                         } else {
-                            Err(StoreError::Backend("guard denied".to_owned()))
+                            Err(StoreError::Io {
+                                op: crate::StoreIoOp::OpenFile,
+                                kind: crate::StoreIoErrorKind::PermissionDenied,
+                            })
                         }
                     },
                 );
@@ -1129,10 +1141,17 @@ mod session_persistence {
                         commit_dir = Some(canonical_dir.to_path_buf());
                         verify_logs()?;
                         if commit_ok {
-                            fs::write(canonical_dir.join("commit.marker"), b"ok")
-                                .map_err(|err| StoreError::Backend(err.to_string()))
+                            fs::write(canonical_dir.join("commit.marker"), b"ok").map_err(|err| {
+                                StoreError::Io {
+                                    op: crate::StoreIoOp::WriteFile,
+                                    kind: crate::StoreIoErrorKind::from_io_error_kind(err.kind()),
+                                }
+                            })
                         } else {
-                            Err(StoreError::Backend("simulated commit failure".to_owned()))
+                            Err(StoreError::Io {
+                                op: crate::StoreIoOp::WriteFile,
+                                kind: crate::StoreIoErrorKind::Interrupted,
+                            })
                         }
                     },
                     |()| Ok(()),
@@ -1186,13 +1205,21 @@ mod session_persistence {
                 let res = bundle
                     .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                         |_, _, _| Ok(()),
-                        |_, _| Err(StoreError::Backend("prop commit fail".to_owned())),
+                        |_, _| {
+                            Err(StoreError::Io {
+                                op: crate::StoreIoOp::WriteFile,
+                                kind: crate::StoreIoErrorKind::Interrupted,
+                            })
+                        },
                         |()| Ok(()),
                         super::super::super::PairMaterializeOps {
                             sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                 sync_calls += 1;
                                 if sync_calls == 2 && fail_rollback_sync {
-                                    Err(StoreError::Backend("prop rollback sync fail".to_owned()))
+                                    Err(StoreError::Io {
+                                        op: crate::StoreIoOp::SyncDirectory,
+                                        kind: crate::StoreIoErrorKind::TimedOut,
+                                    })
                                 } else {
                                     anchor.sync_all(d)
                                 }
@@ -1207,15 +1234,19 @@ mod session_persistence {
                 if !preseed && fail_rollback_sync {
                     let surfaced = matches!(
                         res,
-                        Err(StoreError::Backend(ref msg))
-                            if msg.contains("prop commit fail")
-                                && msg.contains("prop rollback sync fail")
+                        Err(StoreError::RollbackFailed {
+                            primary: None,
+                            phase: crate::StoreRollbackPhase::DirectorySync,
+                        })
                     );
                     prop_assert!(surfaced);
                 } else {
                     let primary_only = matches!(
                         res,
-                        Err(StoreError::Backend(ref msg)) if msg == "prop commit fail"
+                        Err(StoreError::Io {
+                            op: crate::StoreIoOp::WriteFile,
+                            kind: crate::StoreIoErrorKind::Interrupted,
+                        })
                     );
                     prop_assert!(primary_only);
                 }
@@ -1248,11 +1279,17 @@ mod session_persistence {
                     |canonical_dir, _| {
                         fs::rename(canonical_dir, &old)
                             .and_then(|()| fs::rename(&other, canonical_dir))
-                            .map_err(|err| StoreError::Backend(err.to_string()))?;
+                            .map_err(|err| StoreError::Io {
+                                op: crate::StoreIoOp::RenameFile,
+                                kind: crate::StoreIoErrorKind::from_io_error_kind(err.kind()),
+                            })?;
                         if commit_ok {
                             Ok(())
                         } else {
-                            Err(StoreError::Backend("commit failed".to_owned()))
+                            Err(StoreError::Io {
+                                op: crate::StoreIoOp::WriteFile,
+                                kind: crate::StoreIoErrorKind::Interrupted,
+                            })
                         }
                     },
                     |()| {
@@ -1263,7 +1300,10 @@ mod session_persistence {
                 prop_assert_eq!(rollback_commit_calls, usize::from(commit_ok));
                 let failed_closed = matches!(
                     res,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
+                    Err(StoreError::RollbackFailed {
+                        phase: crate::StoreRollbackPhase::DirectoryIdentityCheck,
+                        ..
+                    })
                 );
                 prop_assert!(failed_closed);
                 prop_assert_eq!(fs::read(state.join(EVENT_LOG_FILE_NAME)).ok(), Some(ev_payload));

@@ -83,6 +83,410 @@ pub enum ReportRefusalKind {
     DomainRejected,
 }
 
+/// Closed two-state retryability classification for [`crate::StoreError`] failures.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreFailureClass {
+    /// Permanent failure that cannot succeed by retrying the identical payload or operation.
+    #[verin(wire = "permanent")]
+    Permanent,
+    /// Transient contention or I/O failure where a retry may succeed.
+    #[verin(wire = "transient")]
+    Transient,
+}
+
+/// Closed fifteen-state classification of [`crate::StoreError`] variants.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreErrorKind {
+    /// Conflicting [`symbiote_event_log::EventId`] already persisted.
+    #[verin(wire = "duplicate_event")]
+    DuplicateEvent,
+    /// Serialized payload permanently exceeds the configured byte limit.
+    #[verin(wire = "record_too_large")]
+    RecordTooLarge,
+    /// Payload permanently violates encoding, metadata, nesting, or round-trip contracts.
+    #[verin(wire = "invalid_record")]
+    InvalidRecord,
+    /// Persisted artifact declared an unsupported future [`FormatVersion`].
+    #[verin(wire = "unsupported_format_version")]
+    UnsupportedFormatVersion,
+    /// Bounded persistence capacity limit was reached.
+    #[verin(wire = "capacity_exceeded")]
+    CapacityExceeded,
+    /// Store implementation does not support a required durable operation.
+    #[verin(wire = "unsupported_operation")]
+    UnsupportedOperation,
+    /// Event violated causal log admission or depth invariants.
+    #[verin(wire = "causal_violation")]
+    CausalViolation,
+    /// Context bijection or durability check failed.
+    #[verin(wire = "context_integrity")]
+    ContextIntegrity,
+    /// Persisted log or snapshot failed structural, format, or replay validation.
+    #[verin(wire = "corrupt_log")]
+    CorruptLog,
+    /// Supplied directory or file path failed pre-open validation.
+    #[verin(wire = "invalid_path")]
+    InvalidPath,
+    /// Store was poisoned after an append and its rollback both failed.
+    #[verin(wire = "poisoned")]
+    Poisoned,
+    /// Locked directory or file identity was unlinked or replaced beneath the handle.
+    #[verin(wire = "identity_lost")]
+    IdentityLost,
+    /// A primary failure triggered rollback or cleanup which also failed.
+    #[verin(wire = "rollback_failed")]
+    RollbackFailed,
+    /// Another active writer currently holds the exclusive OS file lock.
+    #[verin(wire = "lock_held")]
+    LockHeld,
+    /// Underlying OS filesystem or simulated transient I/O operation failed.
+    #[verin(wire = "io")]
+    Io,
+}
+
+/// Closed six-state classification of bounded persistence resources in [`crate::StoreError::CapacityExceeded`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreCapacityResource {
+    /// Accepted `Fact` capacity in `EventLog`.
+    #[verin(wire = "accepted_events")]
+    AcceptedEvents,
+    /// Permanently rejected `EventId` count in `EventLogStore`.
+    #[verin(wire = "rejected_events")]
+    RejectedEvents,
+    /// Cumulative UTF-8 byte budget for persisted rejected refusal reasons.
+    #[verin(wire = "rejected_reason_bytes")]
+    RejectedReasonBytes,
+    /// Standalone capped-drop report cursor count in `EventLogStore`.
+    #[verin(wire = "report_cursor_records")]
+    ReportCursorRecords,
+    /// Total JSONL line count in `contexts.jsonl`.
+    #[verin(wire = "context_log_lines")]
+    ContextLogLines,
+    /// Total `Context` count in `contexts.jsonl`.
+    #[verin(wire = "context_log_entries")]
+    ContextLogEntries,
+}
+
+/// Closed fourteen-state classification of permanent payload rejections in [`crate::StoreError::InvalidRecord`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InvalidRecordReason {
+    /// Accepted report metadata requires the worker producer identifier.
+    #[verin(wire = "metadata_requires_worker_producer")]
+    MetadataRequiresWorkerProducer,
+    /// Accepted report metadata is forbidden on non-worker `Fact` variants.
+    #[verin(wire = "metadata_on_non_worker_fact")]
+    MetadataOnNonWorkerFact,
+    /// Report cursor `JobId` disagrees with the `Fact` `JobId`.
+    #[verin(wire = "cursor_job_mismatch")]
+    CursorJobMismatch,
+    /// Recorded `succeeded_outcome` disagrees with `Fact::JobSucceeded`.
+    #[verin(wire = "outcome_mismatch")]
+    OutcomeMismatch,
+    /// Recorded `expansion_identity` presence disagrees with `Fact::JobSucceeded`.
+    #[verin(wire = "expansion_presence_mismatch")]
+    ExpansionPresenceMismatch,
+    /// Recorded `resolved_pattern` requires an accompanying expansion.
+    #[verin(wire = "resolved_pattern_without_expansion")]
+    ResolvedPatternWithoutExpansion,
+    /// Recorded `resolved_pattern` contradicts `expansion_identity`.
+    #[verin(wire = "resolved_pattern_contradicts_identity")]
+    ResolvedPatternContradictsIdentity,
+    /// `ValidationRejected` metadata must pair `expansion_identity` and `succeeded_outcome`.
+    #[verin(wire = "unpaired_validation_rejected_metadata")]
+    UnpairedValidationRejectedMetadata,
+    /// Success-only metadata fields were supplied on an incompatible `Fact`.
+    #[verin(wire = "success_metadata_on_other_fact")]
+    SuccessMetadataOnOtherFact,
+    /// Rejected report cursor requires the worker producer identifier.
+    #[verin(wire = "rejected_cursor_requires_worker_producer")]
+    RejectedCursorRequiresWorkerProducer,
+    /// Serialized JSON nesting depth exceeds the configured bound.
+    #[verin(wire = "json_nesting_depth_exceeded")]
+    JsonNestingDepthExceeded,
+    /// JSON serialization failed permanently for the supplied payload.
+    #[verin(wire = "serialization_failed")]
+    SerializationFailed,
+    /// Decoded round-trip payload did not equal the encoded `Context`.
+    #[verin(wire = "round_trip_mismatch")]
+    RoundTripMismatch,
+    /// Encoded `Context` line could not be decoded back by the context log parser.
+    #[verin(wire = "round_trip_decode_failed")]
+    RoundTripDecodeFailed,
+}
+
+/// Closed three-state classification of unsupported durable store operations.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreUnsupportedOperation {
+    /// Durable persistence of [`crate::AcceptedReportMetadata`].
+    #[verin(wire = "accepted_report_metadata")]
+    AcceptedReportMetadata,
+    /// Durable persistence of rejected report cursors.
+    #[verin(wire = "rejected_report_cursor")]
+    RejectedReportCursor,
+    /// Durable persistence of standalone per-job report cursors.
+    #[verin(wire = "job_report_cursor")]
+    JobReportCursor,
+}
+
+/// Closed five-state causal refusal classification inside [`crate::StoreCausalViolation`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreCausalRefusalKind {
+    /// Proposed `EventId` already exists in the accepted history.
+    #[verin(wire = "repeated_accepted_id")]
+    RepeatedAcceptedId,
+    /// Proposed `EventId` was permanently consumed by an earlier refusal.
+    #[verin(wire = "repeated_rejected_id")]
+    RepeatedRejectedId,
+    /// Declared causal ancestor does not exist in the accepted history.
+    #[verin(wire = "missing_cause")]
+    MissingCause,
+    /// Ancestor from the same producer has a sequence greater than or equal to the proposal.
+    #[verin(wire = "non_monotonic_producer_cause")]
+    NonMonotonicProducerCause,
+    /// Event log reached its event capacity or maximum causal depth.
+    #[verin(wire = "capacity_exceeded")]
+    CapacityExceeded,
+}
+
+/// Closed eleven-state classification of persisted log or snapshot validation failures.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CorruptLogReason {
+    /// Bytes failed JSON syntax or schema deserialization.
+    #[verin(wire = "malformed_json")]
+    MalformedJson,
+    /// Declared `format_version` field had an invalid non-integer type or value.
+    #[verin(wire = "invalid_format_version_field")]
+    InvalidFormatVersionField,
+    /// Persisted JSONL line exceeded the configured maximum byte length.
+    #[verin(wire = "line_too_large")]
+    LineTooLarge,
+    /// Persisted JSONL line lacked a terminating newline under fail-closed parsing.
+    #[verin(wire = "truncated_line")]
+    TruncatedLine,
+    /// Replayed log repeated an accepted `EventId`.
+    #[verin(wire = "duplicate_event_id")]
+    DuplicateEventId,
+    /// Replayed log repeated a rejected `EventId`.
+    #[verin(wire = "duplicate_rejected_event_id")]
+    DuplicateRejectedEventId,
+    /// Replayed event failed causal `EventLog` restoration.
+    #[verin(wire = "invalid_causal_event")]
+    InvalidCausalEvent,
+    /// Replayed event depth disagreed with restored causal depth.
+    #[verin(wire = "causal_depth_mismatch")]
+    CausalDepthMismatch,
+    /// Replayed event metadata or cursor failed structural validation.
+    #[verin(wire = "invalid_metadata")]
+    InvalidMetadata,
+    /// Replayed `ContextStore` violated bijection or `next_id` invariants.
+    #[verin(wire = "invalid_context_store")]
+    InvalidContextStore,
+    /// Persisted snapshot file exceeded the configured maximum byte length.
+    #[verin(wire = "snapshot_too_large")]
+    SnapshotTooLarge,
+}
+
+/// Closed five-state classification of pre-open path validation failures.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StorePathError {
+    /// Directory path is empty.
+    #[verin(wire = "empty_path")]
+    EmptyPath,
+    /// Target `Session` directory does not exist or is not a directory.
+    #[verin(wire = "directory_missing_or_invalid")]
+    DirectoryMissingOrInvalid,
+    /// Target artifact root exists as a non-directory filesystem object.
+    #[verin(wire = "not_a_directory")]
+    NotADirectory,
+    /// Target log or snapshot path is not a regular file.
+    #[verin(wire = "not_a_regular_file")]
+    NotARegularFile,
+    /// Target snapshot path does not end with a valid UTF-8 file name.
+    #[verin(wire = "invalid_file_name")]
+    InvalidFileName,
+}
+
+/// Closed two-state identifier of a durable append-only log store.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreKind {
+    /// Durable `EventLog` store (`event_log.jsonl`).
+    #[verin(wire = "event_log")]
+    EventLog,
+    /// Durable `Context` log store (`contexts.jsonl`).
+    #[verin(wire = "context_log")]
+    ContextLog,
+}
+
+/// Closed three-state target identifier for lost filesystem identity checks.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreIdentityTarget {
+    /// Anchored `Session` directory was removed or replaced.
+    #[verin(wire = "session_directory")]
+    SessionDirectory,
+    /// Locked durable log file was unlinked or replaced.
+    #[verin(wire = "log_file")]
+    LogFile,
+    /// Temporary file disappeared or changed identity before cleanup.
+    #[verin(wire = "temp_file")]
+    TempFile,
+}
+
+/// Closed six-state classification of the cleanup phase that failed during rollback.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreRollbackPhase {
+    /// Failed to unlink a temporary log or snapshot file.
+    #[verin(wire = "temp_file_cleanup")]
+    TempFileCleanup,
+    /// Failed to unlink a newly created log file during rollback.
+    #[verin(wire = "log_rollback")]
+    LogRollback,
+    /// Failed to sync the parent directory after unlinking rolled-back files.
+    #[verin(wire = "directory_sync")]
+    DirectorySync,
+    /// Caller commit rollback failed after post-commit verification failed.
+    #[verin(wire = "commit_rollback")]
+    CommitRollback,
+    /// Failed to acquire the exclusive directory lock needed for rollback.
+    #[verin(wire = "lock_directory")]
+    LockDirectory,
+    /// Anchored `Session` directory changed identity before rollback unlink.
+    #[verin(wire = "directory_identity_check")]
+    DirectoryIdentityCheck,
+}
+
+/// Closed sixteen-state classification of filesystem I/O operations in [`crate::StoreError::Io`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreIoOp {
+    /// Create a directory hierarchy on disk.
+    #[verin(wire = "create_directory")]
+    CreateDirectory,
+    /// Canonicalize a `Session` directory path.
+    #[verin(wire = "canonicalize_directory")]
+    CanonicalizeDirectory,
+    /// Open a directory descriptor for anchoring or syncing.
+    #[verin(wire = "open_directory")]
+    OpenDirectory,
+    /// Inspect directory metadata or traversal accessibility.
+    #[verin(wire = "inspect_directory")]
+    InspectDirectory,
+    /// Enumerate directory contents.
+    #[verin(wire = "read_directory")]
+    ReadDirectory,
+    /// Acquire an exclusive directory lock.
+    #[verin(wire = "lock_directory")]
+    LockDirectory,
+    /// Synchronize directory metadata to durable storage.
+    #[verin(wire = "sync_directory")]
+    SyncDirectory,
+    /// Open or create a durable log, snapshot, or temporary file.
+    #[verin(wire = "open_file")]
+    OpenFile,
+    /// Inspect file metadata or identity.
+    #[verin(wire = "inspect_file")]
+    InspectFile,
+    /// Acquire an exclusive OS file lock.
+    #[verin(wire = "lock_file")]
+    LockFile,
+    /// Read bytes from a durable log or snapshot file.
+    #[verin(wire = "read_file")]
+    ReadFile,
+    /// Write and sync bytes to a durable log or temporary file.
+    #[verin(wire = "write_file")]
+    WriteFile,
+    /// Truncate and sync a torn trailing log tail.
+    #[verin(wire = "truncate_file")]
+    TruncateFile,
+    /// Atomically rename a temporary snapshot into place.
+    #[verin(wire = "rename_file")]
+    RenameFile,
+    /// Remove a temporary or rolled-back file.
+    #[verin(wire = "remove_file")]
+    RemoveFile,
+    /// Publish a locked temporary log file via hard link.
+    #[verin(wire = "link_file")]
+    LinkFile,
+}
+
+/// Closed thirteen-state classification of OS I/O error kinds in [`crate::StoreError::Io`].
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoreIoErrorKind {
+    /// Target path was not found.
+    #[verin(wire = "not_found")]
+    NotFound,
+    /// Process lacked filesystem permission.
+    #[verin(wire = "permission_denied")]
+    PermissionDenied,
+    /// Target path already existed.
+    #[verin(wire = "already_exists")]
+    AlreadyExists,
+    /// Non-blocking operation would block.
+    #[verin(wire = "would_block")]
+    WouldBlock,
+    /// Operation was interrupted or transiently faulted.
+    #[verin(wire = "interrupted")]
+    Interrupted,
+    /// Operation timed out.
+    #[verin(wire = "timed_out")]
+    TimedOut,
+    /// Write returned zero bytes.
+    #[verin(wire = "write_zero")]
+    WriteZero,
+    /// Read encountered unexpected end of file.
+    #[verin(wire = "unexpected_eof")]
+    UnexpectedEof,
+    /// Filesystem or quota reported no remaining space.
+    #[verin(wire = "storage_full")]
+    StorageFull,
+    /// Path component was not a directory.
+    #[verin(wire = "not_a_directory")]
+    NotADirectory,
+    /// Target path was a directory where a file was required.
+    #[verin(wire = "is_a_directory")]
+    IsADirectory,
+    /// OS rejected an invalid parameter.
+    #[verin(wire = "invalid_input")]
+    InvalidInput,
+    /// Any other OS I/O error kind.
+    #[verin(wire = "other")]
+    Other,
+}
+
+impl StoreIoErrorKind {
+    /// Map any [`std::io::ErrorKind`] totally into [`StoreIoErrorKind`].
+    #[inline]
+    #[must_use]
+    pub const fn from_io_error_kind(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            std::io::ErrorKind::WouldBlock => Self::WouldBlock,
+            std::io::ErrorKind::Interrupted => Self::Interrupted,
+            std::io::ErrorKind::TimedOut => Self::TimedOut,
+            std::io::ErrorKind::WriteZero => Self::WriteZero,
+            std::io::ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            std::io::ErrorKind::StorageFull => Self::StorageFull,
+            std::io::ErrorKind::NotADirectory => Self::NotADirectory,
+            std::io::ErrorKind::IsADirectory => Self::IsADirectory,
+            std::io::ErrorKind::InvalidInput => Self::InvalidInput,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Closed two-state stepping mode for [`crate::Coordinator`].
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1368,6 +1772,120 @@ verin::verus! {
                 }
             }
         }
+    }
+
+    impl StoreErrorKind {
+        /// Spec classification partitioning every [`StoreErrorKind`] into
+        /// [`StoreFailureClass::Permanent`] or [`StoreFailureClass::Transient`].
+        pub open spec fn spec_failure_class(self) -> StoreFailureClass {
+            match self {
+                StoreErrorKind::LockHeld | StoreErrorKind::Io => StoreFailureClass::Transient,
+                StoreErrorKind::DuplicateEvent
+                | StoreErrorKind::RecordTooLarge
+                | StoreErrorKind::InvalidRecord
+                | StoreErrorKind::UnsupportedFormatVersion
+                | StoreErrorKind::CapacityExceeded
+                | StoreErrorKind::UnsupportedOperation
+                | StoreErrorKind::CausalViolation
+                | StoreErrorKind::ContextIntegrity
+                | StoreErrorKind::CorruptLog
+                | StoreErrorKind::InvalidPath
+                | StoreErrorKind::Poisoned
+                | StoreErrorKind::IdentityLost
+                | StoreErrorKind::RollbackFailed => StoreFailureClass::Permanent,
+            }
+        }
+
+        /// Spec predicate identifying permanent payload-level rejections.
+        pub open spec fn spec_is_permanent_record_error(self) -> bool {
+            matches!(self, StoreErrorKind::RecordTooLarge | StoreErrorKind::InvalidRecord)
+        }
+
+        /// Classify this [`StoreErrorKind`] totally into [`StoreFailureClass::Permanent`]
+        /// or [`StoreFailureClass::Transient`].
+        #[inline]
+        #[must_use]
+        pub const fn failure_class(self) -> (out: StoreFailureClass)
+            ensures
+                out == self.spec_failure_class(),
+        {
+            match self {
+                Self::LockHeld | Self::Io => StoreFailureClass::Transient,
+                Self::DuplicateEvent
+                | Self::RecordTooLarge
+                | Self::InvalidRecord
+                | Self::UnsupportedFormatVersion
+                | Self::CapacityExceeded
+                | Self::UnsupportedOperation
+                | Self::CausalViolation
+                | Self::ContextIntegrity
+                | Self::CorruptLog
+                | Self::InvalidPath
+                | Self::Poisoned
+                | Self::IdentityLost
+                | Self::RollbackFailed => StoreFailureClass::Permanent,
+            }
+        }
+
+        /// Return `true` when retrying this failure class may succeed.
+        #[inline]
+        #[must_use]
+        pub const fn is_transient(self) -> (out: bool)
+            ensures
+                out <==> (self.spec_failure_class() == StoreFailureClass::Transient),
+        {
+            matches!(self.failure_class(), StoreFailureClass::Transient)
+        }
+
+        /// Return `true` when this failure class is permanent.
+        #[inline]
+        #[must_use]
+        pub const fn is_permanent(self) -> (out: bool)
+            ensures
+                out <==> (self.spec_failure_class() == StoreFailureClass::Permanent),
+        {
+            matches!(self.failure_class(), StoreFailureClass::Permanent)
+        }
+
+        /// Return `true` when this error is a permanent payload-level rejection
+        /// (`RecordTooLarge` or `InvalidRecord`).
+        #[inline]
+        #[must_use]
+        pub const fn is_permanent_record_error(self) -> (out: bool)
+            ensures
+                out == self.spec_is_permanent_record_error(),
+                out ==> self.spec_failure_class() == StoreFailureClass::Permanent,
+        {
+            matches!(self, Self::RecordTooLarge | Self::InvalidRecord)
+        }
+    }
+
+    /// Formal proof that [`StoreErrorKind::failure_class`] partitions all fifteen store error
+    /// kinds cleanly into permanent vs transient and every permanent record error is permanent.
+    pub proof fn lemma_store_error_kind_partition(kind: StoreErrorKind)
+        ensures
+            (kind.spec_failure_class() == StoreFailureClass::Transient)
+                != (kind.spec_failure_class() == StoreFailureClass::Permanent),
+            kind.spec_is_permanent_record_error()
+                ==> kind.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::LockHeld.spec_failure_class() == StoreFailureClass::Transient,
+            StoreErrorKind::Io.spec_failure_class() == StoreFailureClass::Transient,
+            StoreErrorKind::DuplicateEvent.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::RecordTooLarge.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::InvalidRecord.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::UnsupportedFormatVersion.spec_failure_class()
+                == StoreFailureClass::Permanent,
+            StoreErrorKind::CapacityExceeded.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::UnsupportedOperation.spec_failure_class()
+                == StoreFailureClass::Permanent,
+            StoreErrorKind::CausalViolation.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::ContextIntegrity.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::CorruptLog.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::InvalidPath.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::Poisoned.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::IdentityLost.spec_failure_class() == StoreFailureClass::Permanent,
+            StoreErrorKind::RollbackFailed.spec_failure_class() == StoreFailureClass::Permanent,
+    {
     }
 
     /// Prove that [`ReportRefusalKind`] partitions into causal vs domain refusal classes.

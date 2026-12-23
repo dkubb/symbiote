@@ -20,11 +20,15 @@ use symbiote_context::{
 use symbiote_event_log::{Accepted, EventCapacity, EventId, EventLog, Proposal};
 use symbiote_kernel::{Fact, JobId};
 
-use crate::domain::{FormatVersion, JobReportCursor, LogTailHealth};
+use crate::domain::{
+    FormatVersion, InvalidRecordReason, JobReportCursor, LogTailHealth, StoreCapacityResource,
+    StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
+};
 use crate::event_store::{
     AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore,
-    MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS, StoreError, advance_cursor,
-    bound_rejected_reason, check_rejected_bounds, validate_accepted_report_metadata,
+    MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS, StoreCausalViolation,
+    StoreContextIntegrityError, StoreError, advance_cursor, bound_rejected_reason,
+    causal_refusal_kind, check_rejected_bounds, validate_accepted_report_metadata,
     validate_rejected_cursor,
 };
 
@@ -34,7 +38,7 @@ pub use self::snapshot::{load_context_store, save_context_store, save_context_st
 use self::locking::{
     AppendRollbackError, LockedFile, MaterializedLogPair, PairMaterializeOps, PairMaterializeSpec,
     append_file_bytes, append_with_rollback, canonicalize_and_anchor_dir,
-    ensure_existing_session_dir, ensure_session_dir, io_backend_error, remove_path,
+    ensure_existing_session_dir, ensure_session_dir, io_store_error, remove_path,
     truncate_and_sync_file,
 };
 #[cfg(all(test, unix))]
@@ -128,14 +132,9 @@ fn verify_standalone_log_identity(
     ensure_locked_file_still_at_path(file, lock_path)
 }
 
-fn truncate_torn_log_tail(
-    file: &mut File,
-    committed_len: u64,
-    operation: &str,
-    path: &Path,
-) -> Result<(), StoreError> {
+fn truncate_torn_log_tail(file: &mut File, committed_len: u64) -> Result<(), StoreError> {
     truncate_and_sync_file(file, committed_len)
-        .map_err(|err| io_backend_error(operation, path, &err))
+        .map_err(|err| io_store_error(StoreIoOp::TruncateFile, &err))
 }
 
 /// Durable append-only JSONL [`EventLogStore`] backed by `<session_dir>/event_log.jsonl`.
@@ -151,7 +150,7 @@ pub struct FileEventLogStore {
     path: PathBuf,
     file: LockedFile,
     committed_len: u64,
-    poisoned_reason: Option<String>,
+    poisoned: bool,
     max_line_bytes: usize,
     max_rejected_events: EventCapacity,
     max_rejected_reason_bytes: usize,
@@ -175,7 +174,7 @@ impl FileEventLogStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid, another active
+    /// Returns [`StoreError`] when `dir` is invalid, another active
     /// writer holds the lock, I/O fails, or existing log content fails validation.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_path(dir.as_ref())
@@ -208,12 +207,8 @@ impl FileEventLogStore {
         let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(&dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
         let lock_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
-        let mut file = LockedFile::open_or_create_locked_in_dir(
-            &dir_anchor,
-            &canonical_dir,
-            &lock_path,
-            "open event log",
-        )?;
+        let mut file =
+            LockedFile::open_or_create_locked_in_dir(&dir_anchor, &canonical_dir, &lock_path)?;
         sync_dir_fn(&dir_anchor, &canonical_dir)?;
         let replayed = parse_event_log_reader_with_policy(
             BufReader::new(file.as_file()),
@@ -234,12 +229,7 @@ impl FileEventLogStore {
                 file.as_file(),
                 &lock_path,
             )?;
-            truncate_torn_log_tail(
-                file.as_file_mut(),
-                replayed.committed_len,
-                "truncate incomplete trailing event log line",
-                &path,
-            )?;
+            truncate_torn_log_tail(file.as_file_mut(), replayed.committed_len)?;
         }
         verify_standalone_log_identity(&dir_anchor, &canonical_dir, file.as_file(), &lock_path)?;
 
@@ -257,7 +247,7 @@ impl FileEventLogStore {
             path,
             file,
             committed_len: replayed.committed_len,
-            poisoned_reason: None,
+            poisoned: false,
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
             max_rejected_events: EventCapacity::MAX,
             max_rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
@@ -289,7 +279,7 @@ impl FileEventLogStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid or missing,
+    /// Returns [`StoreError`] when `dir` is invalid or missing,
     /// `event_log.jsonl` does not exist or cannot be read, or any complete line
     /// fails validation.
     pub fn load_snapshot_readonly(dir: impl AsRef<Path>) -> Result<EventLogSnapshot, StoreError> {
@@ -301,7 +291,7 @@ impl FileEventLogStore {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid or missing,
+    /// Returns [`StoreError`] when `dir` is invalid or missing,
     /// `event_log.jsonl` does not exist or cannot be read, or any complete line
     /// fails validation.
     pub fn load_snapshot_readonly_with_health(
@@ -318,22 +308,18 @@ impl FileEventLogStore {
         let file = match open_readonly_regular_file(&path) {
             Ok(file) => file,
             Err(OpenReadOnlyRegularError::NotFound) => {
-                return Err(io_backend_error(
-                    "open event log read-only",
-                    &path,
-                    &io::Error::new(io::ErrorKind::NotFound, "event log does not exist"),
-                ));
+                return Err(StoreError::Io {
+                    op: StoreIoOp::OpenFile,
+                    kind: StoreIoErrorKind::NotFound,
+                });
             }
             Err(OpenReadOnlyRegularError::NonRegular) => {
-                return Err(StoreError::Backend(format!(
-                    "failed to open event log read-only `{}`: path is not a regular file",
-                    path.display()
-                )));
+                return Err(StoreError::InvalidPath(StorePathError::NotARegularFile));
             }
             Err(
                 OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err),
             ) => {
-                return Err(io_backend_error("open event log read-only", &path, &err));
+                return Err(io_store_error(StoreIoOp::OpenFile, &err));
             }
         };
         let replayed = parse_event_log_reader_with_policy(
@@ -356,9 +342,9 @@ impl FileEventLogStore {
         ))
     }
 
-    fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
-        if let Some(reason) = &self.poisoned_reason {
-            return Err(StoreError::Backend(format!("event log store is poisoned: {reason}")));
+    const fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Poisoned(StoreKind::EventLog));
         }
         Ok(())
     }
@@ -379,7 +365,7 @@ impl FileEventLogStore {
         match append_with_rollback(
             self.file.as_file_mut(),
             self.committed_len,
-            &self.path,
+            StoreKind::EventLog,
             write_op,
         ) {
             Ok(()) => {
@@ -390,7 +376,7 @@ impl FileEventLogStore {
             }
             Err(AppendRollbackError::RolledBack(err)) => Err(err),
             Err(AppendRollbackError::Poisoned(err)) => {
-                self.poisoned_reason = Some(err.to_string());
+                self.poisoned = true;
                 Err(err)
             }
         }
@@ -435,7 +421,7 @@ impl FileEventLogStore {
     #[inline]
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
-        self.poisoned_reason.is_some()
+        self.poisoned
     }
 }
 
@@ -463,22 +449,23 @@ impl EventLogStore for FileEventLogStore {
             return Err(StoreError::DuplicateEvent(id));
         }
         let expected_depth = event.depth();
-        let path = &self.path;
         let max_line_bytes = self.max_line_bytes;
         let file = &mut self.file;
         let committed_len = &mut self.committed_len;
-        let poisoned_reason = &mut self.poisoned_reason;
+        let poisoned = &mut self.poisoned;
         match self.causal_log.admit_with_persist(
             Proposal::new(id, event.payload().clone()),
             |_, _| Ok::<(), core::convert::Infallible>(()),
             |decision| match decision {
                 Ok(validated) => {
                     if validated.depth() != expected_depth {
-                        return Err(StoreError::Backend(format!(
-                            "causal depth mismatch for {id} in `{}`: expected {}, got {expected_depth}",
-                            path.display(),
-                            validated.depth(),
-                        )));
+                        return Err(StoreError::CausalViolation(
+                            StoreCausalViolation::CausalDepthMismatch {
+                                id,
+                                expected: validated.depth(),
+                                actual: expected_depth,
+                            },
+                        ));
                     }
                     let line = encode_jsonl_line(
                         &EventLogLineRef::Accepted {
@@ -492,12 +479,14 @@ impl EventLogStore for FileEventLogStore {
                         },
                         max_line_bytes,
                     )?;
-                    append_file_bytes(file, committed_len, poisoned_reason, path, &line)
+                    append_file_bytes(file, committed_len, poisoned, StoreKind::EventLog, &line)
                 }
-                Err((_, refusal)) => Err(StoreError::Backend(format!(
-                    "invalid causal event {id} in `{}`: {refusal}",
-                    path.display(),
-                ))),
+                Err((_, refusal)) => {
+                    Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                        id,
+                        kind: causal_refusal_kind(refusal),
+                    }))
+                }
             },
         )? {
             Ok(_) => {
@@ -509,10 +498,12 @@ impl EventLogStore for FileEventLogStore {
                 }
                 Ok(())
             }
-            Err(refusal) => Err(StoreError::Backend(format!(
-                "invalid causal event {id} in `{}`: {refusal}",
-                path.display(),
-            ))),
+            Err(refusal) => {
+                Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                    id,
+                    kind: causal_refusal_kind(&refusal),
+                }))
+            }
         }
     }
 
@@ -573,11 +564,10 @@ impl EventLogStore for FileEventLogStore {
             return Ok(());
         }
         if self.report_cursor_records >= self.max_report_cursor_records {
-            return Err(StoreError::Backend(format!(
-                "standalone report cursor record count exceeds maximum {} in `{}`",
-                self.max_report_cursor_records,
-                self.path.display()
-            )));
+            return Err(StoreError::CapacityExceeded {
+                resource: StoreCapacityResource::ReportCursorRecords,
+                limit: self.max_report_cursor_records,
+            });
         }
         let line = encode_jsonl_line(
             &EventLogLineRef::ReportCursor {
@@ -614,7 +604,7 @@ pub struct FileContextLog<Item = String> {
     file: LockedFile,
     committed_len: u64,
     line_count: usize,
-    poisoned_reason: Option<String>,
+    poisoned: bool,
     max_line_bytes: usize,
     max_entries: usize,
     max_lines: usize,
@@ -631,7 +621,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid, another writer holds
+    /// Returns [`StoreError`] when `dir` is invalid, another writer holds
     /// the lock, I/O fails, or existing log content fails validation.
     pub fn open(dir: impl AsRef<Path>) -> Result<(Self, ContextStore<Item>), StoreError> {
         Self::open_path(dir.as_ref())
@@ -664,12 +654,8 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
         let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(&dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
         let lock_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
-        let mut file = LockedFile::open_or_create_locked_in_dir(
-            &dir_anchor,
-            &canonical_dir,
-            &lock_path,
-            "open context log",
-        )?;
+        let mut file =
+            LockedFile::open_or_create_locked_in_dir(&dir_anchor, &canonical_dir, &lock_path)?;
         sync_dir_fn(&dir_anchor, &canonical_dir)?;
         let replayed = parse_context_log_reader_with_policy::<_, Item>(
             BufReader::new(file.as_file()),
@@ -687,12 +673,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
                 file.as_file(),
                 &lock_path,
             )?;
-            truncate_torn_log_tail(
-                file.as_file_mut(),
-                replayed.committed_len,
-                "truncate incomplete trailing context log line",
-                &path,
-            )?;
+            truncate_torn_log_tail(file.as_file_mut(), replayed.committed_len)?;
         }
         verify_standalone_log_identity(&dir_anchor, &canonical_dir, file.as_file(), &lock_path)?;
         Ok(Self::from_locked_replayed(dir, path, file, replayed))
@@ -718,7 +699,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
                 file,
                 committed_len: replayed.committed_len,
                 line_count: replayed.line_count,
-                poisoned_reason: None,
+                poisoned: false,
                 max_line_bytes: MAX_CONTEXT_LOG_LINE_BYTES,
                 max_entries: MAX_CONTEXT_LOG_ENTRIES,
                 max_lines: MAX_CONTEXT_LOG_LINES,
@@ -747,7 +728,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid or missing, I/O fails,
+    /// Returns [`StoreError`] when `dir` is invalid or missing, I/O fails,
     /// or any complete line fails validation.
     pub fn load_readonly(dir: impl AsRef<Path>) -> Result<ContextStore<Item>, StoreError> {
         Self::load_readonly_with_health(dir).map(|(store, _)| store)
@@ -758,7 +739,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid or missing, I/O fails,
+    /// Returns [`StoreError`] when `dir` is invalid or missing, I/O fails,
     /// or any complete line fails validation.
     pub fn load_readonly_with_health(
         dir: impl AsRef<Path>,
@@ -777,15 +758,12 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
                 return Ok((ContextStore::new(), LogTailHealth::Clean));
             }
             Err(OpenReadOnlyRegularError::NonRegular) => {
-                return Err(StoreError::Backend(format!(
-                    "failed to open context log read-only `{}`: path is not a regular file",
-                    path.display()
-                )));
+                return Err(StoreError::InvalidPath(StorePathError::NotARegularFile));
             }
             Err(
                 OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err),
             ) => {
-                return Err(io_backend_error("open context log read-only", &path, &err));
+                return Err(io_store_error(StoreIoOp::OpenFile, &err));
             }
         };
         let replayed = parse_context_log_reader_with_policy::<_, Item>(
@@ -801,20 +779,19 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
 }
 
 impl<Item> FileContextLog<Item> {
-    fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
-        if let Some(reason) = &self.poisoned_reason {
-            return Err(StoreError::Backend(format!("context log is poisoned: {reason}")));
+    const fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Poisoned(StoreKind::ContextLog));
         }
         Ok(())
     }
 
-    fn ensure_line_capacity(&self) -> Result<(), StoreError> {
+    const fn ensure_line_capacity(&self) -> Result<(), StoreError> {
         if self.line_count >= self.max_lines {
-            return Err(StoreError::Backend(format!(
-                "context log `{}` line count exceeds maximum {}",
-                self.path.display(),
-                self.max_lines
-            )));
+            return Err(StoreError::CapacityExceeded {
+                resource: StoreCapacityResource::ContextLogLines,
+                limit: self.max_lines,
+            });
         }
         Ok(())
     }
@@ -835,7 +812,7 @@ impl<Item> FileContextLog<Item> {
         match append_with_rollback(
             self.file.as_file_mut(),
             self.committed_len,
-            &self.path,
+            StoreKind::ContextLog,
             write_op,
         ) {
             Ok(()) => {
@@ -847,7 +824,7 @@ impl<Item> FileContextLog<Item> {
             }
             Err(AppendRollbackError::RolledBack(err)) => Err(err),
             Err(AppendRollbackError::Poisoned(err)) => {
-                self.poisoned_reason = Some(err.to_string());
+                self.poisoned = true;
                 Err(err)
             }
         }
@@ -903,7 +880,7 @@ impl<Item> FileContextLog<Item> {
     #[inline]
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
-        self.poisoned_reason.is_some()
+        self.poisoned
     }
 }
 
@@ -918,17 +895,15 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
         self.ensure_not_poisoned()?;
         self.ensure_line_capacity()?;
         if self.persisted_entries.contains_key(&id) {
-            return Err(StoreError::Backend(format!(
-                "context id {id} is already persisted in `{}`",
-                self.path.display()
-            )));
+            return Err(StoreError::ContextIntegrity(
+                StoreContextIntegrityError::DuplicateContextId(id),
+            ));
         }
         if self.persisted_entries.len() >= self.max_entries {
-            return Err(StoreError::Backend(format!(
-                "context log `{}` entry count exceeds maximum {}",
-                self.path.display(),
-                self.max_entries
-            )));
+            return Err(StoreError::CapacityExceeded {
+                resource: StoreCapacityResource::ContextLogEntries,
+                limit: self.max_entries,
+            });
         }
         let hash = self.hash_builder.hash_one(context);
         if let Some(existing) = self.persisted_index.get(&hash).and_then(|bucket| {
@@ -936,10 +911,9 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
                 self.persisted_entries.get(existing_id).is_some_and(|stored| stored == context)
             })
         }) {
-            return Err(StoreError::Backend(format!(
-                "duplicate context value already persisted under id {existing} in `{}`",
-                self.path.display()
-            )));
+            return Err(StoreError::ContextIntegrity(
+                StoreContextIntegrityError::DuplicateContextValue { existing },
+            ));
         }
         let line = encode_jsonl_line(
             &ContextLogLineRef::Entry { format_version: FormatVersion::CURRENT, id, context },
@@ -951,19 +925,15 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
                 format_version: decoded_version,
                 id: decoded_id,
                 context: decoded_ctx,
-            }) if (decoded_version, decoded_id, &decoded_ctx)
-                == (FormatVersion::CURRENT, id, context) => {}
+            }) => ensure_round_trip_matches(
+                (decoded_version, decoded_id, &decoded_ctx)
+                    == (FormatVersion::CURRENT, id, context),
+            )?,
             Ok(_) => {
-                return Err(StoreError::InvalidRecord(format!(
-                    "context entry {id} failed round-trip decode equality in `{}`",
-                    self.path.display()
-                )));
+                return Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch));
             }
-            Err(err) => {
-                return Err(StoreError::InvalidRecord(format!(
-                    "context entry {id} is not readable by context log decoder in `{}`: {err}",
-                    self.path.display()
-                )));
+            Err(_) => {
+                return Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripDecodeFailed));
             }
         }
         self.append_with_op(line.len(), |file| {
@@ -982,14 +952,12 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
         self.ensure_not_poisoned()?;
         match self.persisted_entries.get(&id) {
             Some(existing) if existing == context => Ok(()),
-            Some(_) => Err(StoreError::Backend(format!(
-                "context id {id} in memory does not match durable entry in `{}`",
-                self.path.display()
-            ))),
-            None => Err(StoreError::Backend(format!(
-                "context id {id} is not durably persisted in `{}`",
-                self.path.display()
-            ))),
+            Some(_) => {
+                Err(StoreError::ContextIntegrity(StoreContextIntegrityError::ContextMismatch(id)))
+            }
+            None => Err(StoreError::ContextIntegrity(
+                StoreContextIntegrityError::MissingDurableContext(id),
+            )),
         }
     }
 }
@@ -1176,7 +1144,7 @@ impl SessionPersistence {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is empty or cannot be created.
+    /// Returns [`StoreError`] when `dir` is empty or cannot be created.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_path(dir.as_ref())
     }
@@ -1192,7 +1160,7 @@ impl SessionPersistence {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is empty, does not exist, or is not a directory.
+    /// Returns [`StoreError`] when `dir` is empty, does not exist, or is not a directory.
     pub fn open_readonly(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_readonly_path(dir.as_ref())
     }
@@ -1344,7 +1312,7 @@ impl SessionPersistence {
     /// Returns `E` when locking, parsing, `guard`, materialization, durability
     /// sync, `commit`, or post-commit verification fails. If rolling back the
     /// committed artifact or newly created logs also fails, returns
-    /// `E::from(StoreError::Backend(...))` detailing every error.
+    /// `E::from(StoreError::RollbackFailed { .. })`.
     pub fn open_session_logs_with_commit<Item, E, G, C, RB, T>(
         &self,
         guard: G,
@@ -1400,20 +1368,25 @@ impl SessionPersistence {
             remove,
         )?;
         let verify_logs = || prepared.verify_identities();
-        let commit_res = match commit(&prepared.canonical_dir, &verify_logs) {
-            Ok(committed) => match prepared.verify_identities().map_err(E::from) {
+        let (commit_res, primary_store_kind) = match commit(&prepared.canonical_dir, &verify_logs) {
+            Ok(committed) => match prepared.verify_identities() {
                 Ok(()) => {
                     drop(committed);
-                    Ok(())
+                    (Ok(()), None)
                 }
-                Err(verify_err) => Err(match rollback_commit(committed) {
-                    Ok(()) => verify_err,
-                    Err(rb_err) => E::from(StoreError::Backend(format!(
-                        "{verify_err}; failed to roll back commit: {rb_err}"
-                    ))),
-                }),
+                Err(verify_err) => {
+                    let kind = verify_err.kind();
+                    let err = match rollback_commit(committed) {
+                        Ok(()) => E::from(verify_err),
+                        Err(_) => E::from(StoreError::RollbackFailed {
+                            primary: Some(kind),
+                            phase: StoreRollbackPhase::CommitRollback,
+                        }),
+                    };
+                    (Err(err), Some(kind))
+                }
             },
-            Err(err) => Err(err),
+            Err(err) => (Err(err), None),
         };
         if let Err(err) = commit_res {
             return Err(
@@ -1426,9 +1399,9 @@ impl SessionPersistence {
                     sync_dir,
                 ) {
                     Ok(()) => err,
-                    Err(cleanup_err) => E::from(StoreError::Backend(format!(
-                        "{err}; failed to roll back logs: {cleanup_err}"
-                    ))),
+                    Err(phase) => {
+                        E::from(StoreError::RollbackFailed { primary: primary_store_kind, phase })
+                    }
                 },
             );
         }
@@ -1529,14 +1502,12 @@ impl SessionPersistence {
             &dir_anchor,
             &canonical_dir,
             &event_path,
-            "open event log",
             &mut || {},
         )?;
         let context_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
             &dir_anchor,
             &canonical_dir,
             &context_path,
-            "open context log",
             &mut || {},
         )?;
 
@@ -1769,6 +1740,14 @@ impl SessionPersistence {
         } else {
             self.load_contexts().map(|store| (store, LogTailHealth::Clean))
         }
+    }
+}
+
+fn ensure_round_trip_matches(matches: bool) -> Result<(), StoreError> {
+    if matches {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch))
     }
 }
 

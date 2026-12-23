@@ -85,7 +85,10 @@ mod file_artifact_store {
                 for attempt in 1..=fail_count {
                     let res = store.put_with_sync_dir(&payload, &mut |_| {
                         calls += 1;
-                        Err(crate::event_store::StoreError::Backend("injected sync failure".to_owned()))
+                        Err(crate::event_store::StoreError::Io {
+                            op: crate::StoreIoOp::SyncDirectory,
+                            kind: crate::StoreIoErrorKind::Interrupted,
+                        })
                     });
                     prop_assert!(res.is_err());
                     prop_assert_eq!(calls, attempt);

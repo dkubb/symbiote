@@ -5,12 +5,19 @@ use std::collections::BTreeMap;
 
 use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{Context, ContextId};
-use symbiote_event_log::{Accepted, EventCapacity, EventId, EventLog, Proposal};
+use symbiote_event_log::{
+    Accepted, CausalDepth, EventCapacity, EventId, EventLog, Proposal, Refusal,
+};
 use symbiote_kernel::{Fact, FailureKind, JobId};
 use symbiote_petri::GuardTag;
 
 use crate::coordinator::{WORKER_PRODUCER, fact_worker_report_job};
-use crate::domain::{JobReportCursor, UnsupportedFormatVersion, WorkerReportDigest};
+use crate::domain::{
+    CorruptLogReason, InvalidRecordReason, JobReportCursor, PersistedArtifactKind,
+    StoreCapacityResource, StoreCausalRefusalKind, StoreErrorKind, StoreFailureClass,
+    StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError,
+    StoreRollbackPhase, StoreUnsupportedOperation, UnsupportedFormatVersion, WorkerReportDigest,
+};
 use crate::worker::ExpansionProposal;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one
@@ -67,16 +74,17 @@ pub(crate) fn check_rejected_bounds(
     max_bytes: usize,
 ) -> Result<usize, StoreError> {
     if current_count >= max_events.as_usize() {
-        return Err(StoreError::Backend(format!(
-            "rejected event count exceeds maximum {}",
-            max_events.as_u32()
-        )));
+        return Err(StoreError::CapacityExceeded {
+            resource: StoreCapacityResource::RejectedEvents,
+            limit: max_events.as_usize(),
+        });
     }
     let next_bytes = current_bytes.saturating_add(reason_len);
     if next_bytes > max_bytes {
-        return Err(StoreError::Backend(format!(
-            "rejected reason byte total exceeds maximum {max_bytes}"
-        )));
+        return Err(StoreError::CapacityExceeded {
+            resource: StoreCapacityResource::RejectedReasonBytes,
+            limit: max_bytes,
+        });
     }
     Ok(next_bytes)
 }
@@ -106,33 +114,205 @@ impl EventLogSnapshot {
     }
 }
 
-/// Typed persistence error returned by an [`EventLogStore`] implementation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) const fn causal_refusal_kind(
+    refusal: &Refusal<core::convert::Infallible>,
+) -> StoreCausalRefusalKind {
+    match refusal {
+        Refusal::RepeatedAcceptedId(_) => StoreCausalRefusalKind::RepeatedAcceptedId,
+        Refusal::RepeatedRejectedId(_) => StoreCausalRefusalKind::RepeatedRejectedId,
+        Refusal::MissingCause(_) => StoreCausalRefusalKind::MissingCause,
+        Refusal::NonMonotonicProducerCause { .. } => {
+            StoreCausalRefusalKind::NonMonotonicProducerCause
+        }
+        Refusal::CapacityExceeded => StoreCausalRefusalKind::CapacityExceeded,
+        Refusal::DomainRejected(never) => match *never {},
+    }
+}
+
+/// Closed causal-consistency error reported by an [`EventLogStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StoreCausalViolation {
+    /// Persisted event's [`CausalDepth`] disagreed with the replayed causal depth.
+    CausalDepthMismatch {
+        /// Event identifier whose depth disagreed.
+        id: EventId,
+        /// Expected causal depth computed by `EventLog`.
+        expected: CausalDepth,
+        /// Observed causal depth on the supplied event.
+        actual: CausalDepth,
+    },
+    /// Supplied event failed causal admission rules.
+    InvalidCausalEvent {
+        /// Rejected event identifier.
+        id: EventId,
+        /// Closed causal refusal classification.
+        kind: StoreCausalRefusalKind,
+    },
+}
+
+impl fmt::Display for StoreCausalViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CausalDepthMismatch { id, expected, actual } => {
+                write!(f, "causal depth mismatch for {id}: expected {expected}, got {actual}")
+            }
+            Self::InvalidCausalEvent { id, kind } => {
+                write!(f, "invalid causal event {id}: {}", kind.as_str())
+            }
+        }
+    }
+}
+
+/// Closed context-bijection integrity error reported by a [`ContextStoreSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StoreContextIntegrityError {
+    /// Target [`ContextId`] is already persisted in the durable context log.
+    DuplicateContextId(ContextId),
+    /// Equal [`Context`] value is already persisted under another [`ContextId`].
+    DuplicateContextValue {
+        /// Existing [`ContextId`] that already owns this [`Context`] value.
+        existing: ContextId,
+    },
+    /// In-memory [`Context`] value for [`ContextId`] does not match the durable value.
+    ContextMismatch(ContextId),
+    /// Target [`ContextId`] is missing from durable storage.
+    MissingDurableContext(ContextId),
+}
+
+impl fmt::Display for StoreContextIntegrityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateContextId(id) => write!(f, "context id {id} is already persisted"),
+            Self::DuplicateContextValue { existing } => {
+                write!(f, "duplicate context value already persisted under id {existing}")
+            }
+            Self::ContextMismatch(id) => {
+                write!(f, "context id {id} in memory does not match durable entry")
+            }
+            Self::MissingDurableContext(id) => {
+                write!(f, "context id {id} is not durably persisted")
+            }
+        }
+    }
+}
+
+/// Closed typed persistence error returned by [`EventLogStore`] and [`ContextStoreSink`].
+///
+/// Partitioned into [`StoreFailureClass::Permanent`] vs
+/// [`StoreFailureClass::Transient`] by the Verus-verified total function
+/// [`StoreErrorKind::failure_class`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StoreError {
     /// Attempted to persist an [`EventId`] that conflicts with an already persisted event.
     DuplicateEvent(EventId),
-    /// Serialized record permanently exceeds the durable store's byte budget.
+    /// Serialized payload permanently exceeds the durable store's byte budget.
     RecordTooLarge {
-        /// Actual serialized record byte length.
+        /// Actual serialized payload byte length.
         actual: usize,
-        /// Maximum permitted record byte length.
+        /// Maximum permitted payload byte length.
         limit: usize,
     },
-    /// Record permanently violates durable encoding, nesting-depth, or round-trip contracts.
-    InvalidRecord(String),
+    /// Payload permanently violates durable encoding, metadata, nesting-depth, or round-trip contracts.
+    InvalidRecord(InvalidRecordReason),
     /// Persisted on-disk artifact declared an unsupported future [`crate::FormatVersion`].
     UnsupportedFormatVersion(UnsupportedFormatVersion),
-    /// Underlying persistence adapter failed with a descriptive diagnostic message.
-    Backend(String),
+    /// Bounded persistence capacity limit was reached.
+    CapacityExceeded {
+        /// Closed bounded store resource whose cap was reached.
+        resource: StoreCapacityResource,
+        /// Maximum permitted count or byte budget.
+        limit: usize,
+    },
+    /// Store implementation does not support a required durable operation.
+    UnsupportedOperation(StoreUnsupportedOperation),
+    /// Event violated causal log admission or depth invariants.
+    CausalViolation(StoreCausalViolation),
+    /// Context bijection or durability check failed.
+    ContextIntegrity(StoreContextIntegrityError),
+    /// Persisted on-disk log or snapshot failed structural, format, or replay validation.
+    CorruptLog {
+        /// Persisted artifact that failed validation.
+        artifact: PersistedArtifactKind,
+        /// Closed corruption or replay failure classification.
+        reason: CorruptLogReason,
+        /// 1-based line number for JSONL logs, or `None` for whole-file errors.
+        line: Option<usize>,
+    },
+    /// Supplied directory or file path failed pre-open validation.
+    InvalidPath(StorePathError),
+    /// Store was poisoned after an append and its rollback both failed.
+    Poisoned(StoreKind),
+    /// Locked directory or file identity was unlinked or replaced beneath the handle.
+    IdentityLost(StoreIdentityTarget),
+    /// A primary failure triggered rollback or cleanup which also failed.
+    RollbackFailed {
+        /// Primary [`StoreErrorKind`] that triggered rollback, or `None` for caller commit errors.
+        primary: Option<StoreErrorKind>,
+        /// Closed rollback or cleanup phase that failed.
+        phase: StoreRollbackPhase,
+    },
+    /// Another active writer currently holds the exclusive OS file lock.
+    LockHeld,
+    /// Underlying OS filesystem or simulated transient I/O operation failed.
+    Io {
+        /// Closed I/O operation that failed.
+        op: StoreIoOp,
+        /// Closed OS I/O error classification.
+        kind: StoreIoErrorKind,
+    },
 }
 
 impl StoreError {
-    /// Return `true` when this error is a permanent record-level rejection that
+    /// Return the closed [`StoreErrorKind`] classification of this error.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> StoreErrorKind {
+        match self {
+            Self::DuplicateEvent(_) => StoreErrorKind::DuplicateEvent,
+            Self::RecordTooLarge { .. } => StoreErrorKind::RecordTooLarge,
+            Self::InvalidRecord(_) => StoreErrorKind::InvalidRecord,
+            Self::UnsupportedFormatVersion(_) => StoreErrorKind::UnsupportedFormatVersion,
+            Self::CapacityExceeded { .. } => StoreErrorKind::CapacityExceeded,
+            Self::UnsupportedOperation(_) => StoreErrorKind::UnsupportedOperation,
+            Self::CausalViolation(_) => StoreErrorKind::CausalViolation,
+            Self::ContextIntegrity(_) => StoreErrorKind::ContextIntegrity,
+            Self::CorruptLog { .. } => StoreErrorKind::CorruptLog,
+            Self::InvalidPath(_) => StoreErrorKind::InvalidPath,
+            Self::Poisoned(_) => StoreErrorKind::Poisoned,
+            Self::IdentityLost(_) => StoreErrorKind::IdentityLost,
+            Self::RollbackFailed { .. } => StoreErrorKind::RollbackFailed,
+            Self::LockHeld => StoreErrorKind::LockHeld,
+            Self::Io { .. } => StoreErrorKind::Io,
+        }
+    }
+
+    /// Return the Verus-verified [`StoreFailureClass`] (`Permanent` vs `Transient`).
+    #[inline]
+    #[must_use]
+    pub const fn failure_class(&self) -> StoreFailureClass {
+        self.kind().failure_class()
+    }
+
+    /// Return `true` when this error is transient and retrying may succeed.
+    #[inline]
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        self.kind().is_transient()
+    }
+
+    /// Return `true` when this error is permanent.
+    #[inline]
+    #[must_use]
+    pub const fn is_permanent(&self) -> bool {
+        self.kind().is_permanent()
+    }
+
+    /// Return `true` when this error is a permanent payload-level rejection that
     /// cannot succeed by retrying the identical payload.
     #[inline]
     #[must_use]
     pub const fn is_permanent_record_error(&self) -> bool {
-        matches!(self, Self::RecordTooLarge { .. } | Self::InvalidRecord(_))
+        self.kind().is_permanent_record_error()
     }
 }
 
@@ -143,11 +323,52 @@ impl fmt::Display for StoreError {
             Self::RecordTooLarge { actual, limit } => {
                 write!(f, "serialized record of {actual} bytes exceeds maximum {limit} bytes")
             }
-            Self::InvalidRecord(message) => {
-                write!(f, "record permanently failed store encoding validation: {message}")
+            Self::InvalidRecord(reason) => {
+                write!(
+                    f,
+                    "record permanently failed store encoding validation: {}",
+                    reason.as_str()
+                )
             }
             Self::UnsupportedFormatVersion(err) => write!(f, "{err}"),
-            Self::Backend(message) => write!(f, "event log store backend error: {message}"),
+            Self::CapacityExceeded { resource, limit } => {
+                write!(f, "store capacity exceeded for {} (limit {limit})", resource.as_str())
+            }
+            Self::UnsupportedOperation(op) => {
+                write!(f, "store does not implement durable operation {}", op.as_str())
+            }
+            Self::CausalViolation(err) => write!(f, "{err}"),
+            Self::ContextIntegrity(err) => write!(f, "{err}"),
+            Self::CorruptLog { artifact, reason, line: Some(line) } => {
+                write!(f, "corrupt `{}` line {line}: {}", artifact.as_str(), reason.as_str())
+            }
+            Self::CorruptLog { artifact, reason, line: None } => {
+                write!(f, "corrupt `{}`: {}", artifact.as_str(), reason.as_str())
+            }
+            Self::InvalidPath(reason) => {
+                write!(f, "invalid store path: {}", reason.as_str())
+            }
+            Self::Poisoned(store) => {
+                write!(f, "{} store is poisoned after failed write rollback", store.as_str())
+            }
+            Self::IdentityLost(target) => {
+                write!(f, "store filesystem identity lost for {}", target.as_str())
+            }
+            Self::RollbackFailed { primary: Some(primary), phase } => {
+                write!(
+                    f,
+                    "store {} failed and rollback phase {} also failed",
+                    primary.as_str(),
+                    phase.as_str()
+                )
+            }
+            Self::RollbackFailed { primary: None, phase } => {
+                write!(f, "commit failed and rollback phase {} also failed", phase.as_str())
+            }
+            Self::LockHeld => f.write_str("exclusive store file lock is held by another writer"),
+            Self::Io { op, kind } => {
+                write!(f, "store I/O {} failed ({})", op.as_str(), kind.as_str())
+            }
         }
     }
 }
@@ -219,10 +440,9 @@ impl AcceptedReportMetadata {
 }
 
 fn validate_resolved_pattern_consistency(
-    event_id: EventId,
     expansion_identity: Option<&ExpansionProposalIdentity>,
     resolved_pattern: Option<&(PatternId, PatternVersion)>,
-) -> Result<(), String> {
+) -> Result<(), InvalidRecordReason> {
     let Some((resolved_id, resolved_ver)) = resolved_pattern else {
         return Ok(());
     };
@@ -233,11 +453,7 @@ fn validate_resolved_pattern_consistency(
                 if id == resolved_id && version.is_none_or(|ver| ver == *resolved_ver)
         );
         if !compatible {
-            return Err(format!(
-                "accepted report resolved_pattern ({}, v{}) contradicts expansion_identity for {event_id}",
-                resolved_id.as_str(),
-                resolved_ver.as_inner(),
-            ));
+            return Err(InvalidRecordReason::ResolvedPatternContradictsIdentity);
         }
     }
     Ok(())
@@ -246,82 +462,50 @@ fn validate_resolved_pattern_consistency(
 pub(crate) fn validate_accepted_report_metadata(
     event: &Accepted<Fact>,
     metadata: &AcceptedReportMetadata,
-) -> Result<(), String> {
+) -> Result<(), InvalidRecordReason> {
     if metadata.is_empty() {
         return Ok(());
     }
     if *event.id().producer() != WORKER_PRODUCER.as_u16() {
-        return Err(format!(
-            "accepted report metadata for {} requires worker producer {}, found {}",
-            event.id(),
-            WORKER_PRODUCER.as_u16(),
-            event.id().producer()
-        ));
+        return Err(InvalidRecordReason::MetadataRequiresWorkerProducer);
     }
     let Some(fact_job) = fact_worker_report_job(event.payload()) else {
-        return Err(format!(
-            "accepted report metadata is not permitted for non-worker fact {}",
-            event.id()
-        ));
+        return Err(InvalidRecordReason::MetadataOnNonWorkerFact);
     };
     if let Some((cursor_job, _)) = metadata.job_report_cursor
         && cursor_job != fact_job
     {
-        return Err(format!(
-            "accepted report cursor job {} does not match fact job {} for {}",
-            cursor_job.as_u64(),
-            fact_job.as_u64(),
-            event.id()
-        ));
+        return Err(InvalidRecordReason::CursorJobMismatch);
     }
     match event.payload() {
         Fact::JobSucceeded { outcome, proposed_expansion, .. } => {
             if let Some(meta_outcome) = metadata.succeeded_outcome
                 && meta_outcome != *outcome
             {
-                return Err(format!(
-                    "accepted report succeeded_outcome {} does not match Fact::JobSucceeded outcome {} for {}",
-                    meta_outcome.as_inner(),
-                    outcome.as_inner(),
-                    event.id()
-                ));
+                return Err(InvalidRecordReason::OutcomeMismatch);
             }
             if let Some(exp_id) = &metadata.expansion_identity {
                 let expects_expansion = !matches!(exp_id, ExpansionProposalIdentity::None);
                 if expects_expansion != proposed_expansion.is_some() {
-                    return Err(format!(
-                        "accepted report expansion_identity does not match Fact::JobSucceeded proposed_expansion presence for {}",
-                        event.id()
-                    ));
+                    return Err(InvalidRecordReason::ExpansionPresenceMismatch);
                 }
             }
             if metadata.resolved_pattern.is_some() && proposed_expansion.is_none() {
-                return Err(format!(
-                    "accepted report resolved_pattern requires Fact::JobSucceeded proposed_expansion for {}",
-                    event.id()
-                ));
+                return Err(InvalidRecordReason::ResolvedPatternWithoutExpansion);
             }
             validate_resolved_pattern_consistency(
-                event.id(),
                 metadata.expansion_identity.as_ref(),
                 metadata.resolved_pattern.as_ref(),
             )?;
         }
         Fact::JobFailed { reason: FailureKind::ValidationRejected, .. } => {
             if metadata.expansion_identity.is_some() != metadata.succeeded_outcome.is_some() {
-                return Err(format!(
-                    "ValidationRejected report metadata must pair expansion_identity and succeeded_outcome for {}",
-                    event.id()
-                ));
+                return Err(InvalidRecordReason::UnpairedValidationRejectedMetadata);
             }
             if metadata.resolved_pattern.is_some() && metadata.expansion_identity.is_none() {
-                return Err(format!(
-                    "ValidationRejected resolved_pattern requires expansion_identity for {}",
-                    event.id()
-                ));
+                return Err(InvalidRecordReason::ResolvedPatternWithoutExpansion);
             }
             validate_resolved_pattern_consistency(
-                event.id(),
                 metadata.expansion_identity.as_ref(),
                 metadata.resolved_pattern.as_ref(),
             )?;
@@ -331,10 +515,7 @@ pub(crate) fn validate_accepted_report_metadata(
                 || metadata.resolved_pattern.is_some()
                 || metadata.succeeded_outcome.is_some()
             {
-                return Err(format!(
-                    "expansion_identity, resolved_pattern, and succeeded_outcome metadata are only valid on JobSucceeded or ValidationRejected for {}",
-                    event.id()
-                ));
+                return Err(InvalidRecordReason::SuccessMetadataOnOtherFact);
             }
         }
     }
@@ -344,13 +525,9 @@ pub(crate) fn validate_accepted_report_metadata(
 pub(crate) fn validate_rejected_cursor(
     id: EventId,
     cursor: Option<(JobId, JobReportCursor)>,
-) -> Result<(), String> {
+) -> Result<(), InvalidRecordReason> {
     if cursor.is_some() && *id.producer() != WORKER_PRODUCER.as_u16() {
-        return Err(format!(
-            "rejected report cursor for {id} requires worker producer {}, found {}",
-            WORKER_PRODUCER.as_u16(),
-            id.producer()
-        ));
+        return Err(InvalidRecordReason::RejectedCursorRequiresWorkerProducer);
     }
     Ok(())
 }
@@ -375,7 +552,7 @@ pub trait EventLogStore {
     /// originating [`AcceptedReportMetadata`].
     ///
     /// Delegates to [`Self::persist_accepted`] only when `metadata.is_empty()`;
-    /// fails closed with [`StoreError::Backend`] for non-empty metadata unless
+    /// fails closed with [`StoreError::UnsupportedOperation`] for non-empty metadata unless
     /// overridden by a durable implementation so report provenance and cursors
     /// are never silently discarded.
     ///
@@ -391,10 +568,7 @@ pub trait EventLogStore {
         if metadata.is_empty() {
             self.persist_accepted(event)
         } else {
-            Err(StoreError::Backend(
-                "event log store does not implement durable accepted report metadata persistence"
-                    .to_owned(),
-            ))
+            Err(StoreError::UnsupportedOperation(StoreUnsupportedOperation::AcceptedReportMetadata))
         }
     }
 
@@ -415,7 +589,7 @@ pub trait EventLogStore {
     /// optional consumed per-job `(JobId, next_cursor)` report cursor atomically.
     ///
     /// Delegates to [`Self::persist_rejected`] only when `cursor.is_none()`;
-    /// fails closed with [`StoreError::Backend`] when `cursor.is_some()` unless
+    /// fails closed with [`StoreError::UnsupportedOperation`] when `cursor.is_some()` unless
     /// overridden by a durable implementation so consumed sequence cursors are
     /// never silently discarded.
     ///
@@ -432,10 +606,7 @@ pub trait EventLogStore {
         if cursor.is_none() {
             self.persist_rejected(id, reason)
         } else {
-            Err(StoreError::Backend(
-                "event log store does not implement durable rejected report cursor persistence"
-                    .to_owned(),
-            ))
+            Err(StoreError::UnsupportedOperation(StoreUnsupportedOperation::RejectedReportCursor))
         }
     }
 
@@ -453,9 +624,7 @@ pub trait EventLogStore {
         _job: JobId,
         _cursor: JobReportCursor,
     ) -> Result<(), StoreError> {
-        Err(StoreError::Backend(
-            "event log store does not implement durable job report cursor persistence".to_owned(),
-        ))
+        Err(StoreError::UnsupportedOperation(StoreUnsupportedOperation::JobReportCursor))
     }
 
     /// Return all durably persisted per-job `(JobId -> next_cursor)` report cursors.
@@ -622,16 +791,22 @@ impl EventLogStore for InMemoryEventLogStore {
             |decision| match decision {
                 Ok(validated) => {
                     if validated.depth() != expected_depth {
-                        return Err(StoreError::Backend(format!(
-                            "causal depth mismatch for {id} in in-memory event log store: expected {}, got {expected_depth}",
-                            validated.depth(),
-                        )));
+                        return Err(StoreError::CausalViolation(
+                            StoreCausalViolation::CausalDepthMismatch {
+                                id,
+                                expected: validated.depth(),
+                                actual: expected_depth,
+                            },
+                        ));
                     }
                     Ok(())
                 }
-                Err((_, refusal)) => Err(StoreError::Backend(format!(
-                    "invalid causal event {id} in in-memory event log store: {refusal}",
-                ))),
+                Err((_, refusal)) => {
+                    Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                        id,
+                        kind: causal_refusal_kind(refusal),
+                    }))
+                }
             },
         )? {
             Ok(_) => {
@@ -643,9 +818,12 @@ impl EventLogStore for InMemoryEventLogStore {
                 }
                 Ok(())
             }
-            Err(refusal) => Err(StoreError::Backend(format!(
-                "invalid causal event {id} in in-memory event log store: {refusal}",
-            ))),
+            Err(refusal) => {
+                Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                    id,
+                    kind: causal_refusal_kind(&refusal),
+                }))
+            }
         }
     }
 
@@ -699,10 +877,10 @@ impl EventLogStore for InMemoryEventLogStore {
             return Ok(());
         }
         if self.report_cursor_records >= self.max_report_cursor_records {
-            return Err(StoreError::Backend(format!(
-                "standalone report cursor record count exceeds maximum {}",
-                self.max_report_cursor_records
-            )));
+            return Err(StoreError::CapacityExceeded {
+                resource: StoreCapacityResource::ReportCursorRecords,
+                limit: self.max_report_cursor_records,
+            });
         }
         self.report_cursor_records = self.report_cursor_records.saturating_add(1);
         advance_cursor(&mut self.job_report_cursors, job, cursor);

@@ -2191,7 +2191,17 @@ where
             StoreError::InvalidRecord(_) => Some(CompositeEntryRejectionReason::InvalidRecord),
             StoreError::DuplicateEvent(_)
             | StoreError::UnsupportedFormatVersion(_)
-            | StoreError::Backend(_) => None,
+            | StoreError::CapacityExceeded { .. }
+            | StoreError::UnsupportedOperation(_)
+            | StoreError::CausalViolation(_)
+            | StoreError::ContextIntegrity(_)
+            | StoreError::CorruptLog { .. }
+            | StoreError::InvalidPath(_)
+            | StoreError::Poisoned(_)
+            | StoreError::IdentityLost(_)
+            | StoreError::RollbackFailed { .. }
+            | StoreError::LockHeld
+            | StoreError::Io { .. } => None,
         }
     }
 

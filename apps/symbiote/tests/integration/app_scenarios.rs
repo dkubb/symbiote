@@ -4968,8 +4968,10 @@ fn app_30_sym_status_rejects_fifos_at_all_four_state_paths_without_blocking() {
             assert!(matches!(
                 ev_res,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("not a regular file")
+                    symbiote_runtime::StoreError::InvalidPath(
+                        symbiote_runtime::StorePathError::NotARegularFile
+                    )
+                )))
             ));
             restore_regular_file(&event_log_path, &orig_events)?;
 

@@ -19,8 +19,23 @@ use super::{
     parse_context_log_reader, parse_event_log_reader, resolve_context_target, save_context_store,
     sync_dir, write_sync_and_rename, write_temp_and_rename,
 };
-use crate::domain::LogTailHealth;
-use crate::event_store::{ContextStoreSink, EventLogSnapshot, EventLogStore, StoreError};
+use crate::domain::{
+    CorruptLogReason, InvalidRecordReason, LogTailHealth, PersistedArtifactKind,
+    StoreCapacityResource, StoreCausalRefusalKind, StoreErrorKind, StoreIdentityTarget,
+    StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
+};
+use crate::event_store::{
+    ContextStoreSink, EventLogSnapshot, EventLogStore, StoreCausalViolation,
+    StoreContextIntegrityError, StoreError,
+};
+
+const fn io_err(op: StoreIoOp, kind: StoreIoErrorKind) -> StoreError {
+    StoreError::Io { op, kind }
+}
+
+fn map_io(op: StoreIoOp) -> impl Fn(io::Error) -> StoreError {
+    move |err| StoreError::Io { op, kind: StoreIoErrorKind::from_io_error_kind(err.kind()) }
+}
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
@@ -290,10 +305,14 @@ mod file_event_log_store {
                     )
                     .ok()?;
                     fs::write(corrupt_dir.path().join(EVENT_LOG_FILE_NAME), bad_line).ok()?;
-                    assert!(matches!(
-                        FileEventLogStore::open(corrupt_dir.path()),
-                        Err(StoreError::Backend(msg)) if msg.contains("accepted report metadata")
-                    ));
+                    assert_eq!(
+                        FileEventLogStore::open(corrupt_dir.path()).err(),
+                        Some(StoreError::CorruptLog {
+                            artifact: PersistedArtifactKind::EventLog,
+                            reason: CorruptLogReason::InvalidMetadata,
+                            line: Some(1),
+                        })
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -380,10 +399,14 @@ mod file_event_log_store {
                         .ok()?;
                     bad_line.push(b'\n');
                     fs::write(tampered_dir.path().join("event_log.jsonl"), &bad_line).ok()?;
-                    assert!(matches!(
-                        FileEventLogStore::open(tampered_dir.path()),
-                        Err(StoreError::Backend(ref msg)) if msg.contains("requires worker producer")
-                    ));
+                    assert_eq!(
+                        FileEventLogStore::open(tampered_dir.path()).err(),
+                        Some(StoreError::CorruptLog {
+                            artifact: PersistedArtifactKind::EventLog,
+                            reason: CorruptLogReason::InvalidMetadata,
+                            line: Some(1),
+                        })
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -442,26 +465,34 @@ mod file_event_log_store {
                         assert_eq!(store.persist_job_report_cursor(j1, c3), Ok(()));
                         // Idempotent non-advancing call does not consume budget.
                         assert_eq!(store.persist_job_report_cursor(j1, c2), Ok(()));
-                        assert!(matches!(
+                        assert_eq!(
                             store.persist_job_report_cursor(j1, c4),
-                            Err(StoreError::Backend(msg)) if msg.contains("cursor record count")
-                        ));
+                            Err(StoreError::CapacityExceeded {
+                                resource: StoreCapacityResource::ReportCursorRecords,
+                                limit: 2,
+                            })
+                        );
                     }
                     // Replay fails closed when ReportCursor records exceed replay cap.
                     let raw = fs::read(dir.path().join(EVENT_LOG_FILE_NAME)).ok()?;
-                    assert!(matches!(
+                    assert_eq!(
                         parse_event_log_reader(
                             Cursor::new(raw),
                             Path::new("event_log.jsonl"),
                             EventLogReplayLimits {
                                 line_bytes: 1024,
-                                rejected_events: symbiote_event_log::EventCapacity::const_new::<16>(),
+                                rejected_events: symbiote_event_log::EventCapacity::const_new::<16>(
+                                ),
                                 rejected_reason_bytes: 1024,
                                 report_cursor_records: 1,
                             },
-                        ),
-                        Err(StoreError::Backend(msg)) if msg.contains("cursor record count")
-                    ));
+                        )
+                        .err(),
+                        Some(StoreError::CapacityExceeded {
+                            resource: StoreCapacityResource::ReportCursorRecords,
+                            limit: 1,
+                        })
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -579,21 +610,21 @@ mod file_event_log_store {
         fn opens_replays_truncates_torn_tail_and_rejects_lock_contention() {
             let checked = (|| -> Option<()> {
                 let dir = TempSessionDir::new("event-open-isolated").ok()?;
-                assert!(matches!(FileEventLogStore::open(""), Err(StoreError::Backend(_))));
+                assert_eq!(
+                    FileEventLogStore::open("").err(),
+                    Some(StoreError::InvalidPath(StorePathError::EmptyPath))
+                );
 
                 let blocker = TempSessionDir::new("event-open-dir-blocker").ok()?;
                 fs::create_dir_all(blocker.path().join(EVENT_LOG_FILE_NAME)).ok()?;
                 assert!(matches!(
                     FileEventLogStore::open(blocker.path()),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::Io { .. } | StoreError::InvalidPath(_))
                 ));
 
                 let (ev1, _) = sample_two_accepted()?;
                 let mut store = FileEventLogStore::open(dir.path()).ok()?;
-                assert!(matches!(
-                    FileEventLogStore::open(dir.path()),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
+                assert_eq!(FileEventLogStore::open(dir.path()).err(), Some(StoreError::LockHeld));
                 assert_eq!(store.persist_accepted(&ev1), Ok(()));
                 let log_path = store.path().to_path_buf();
                 drop(store);
@@ -612,10 +643,14 @@ mod file_event_log_store {
                 let corrupt_dir = TempSessionDir::new("event-open-corrupt").ok()?;
                 fs::create_dir_all(corrupt_dir.path()).ok()?;
                 fs::write(corrupt_dir.path().join(EVENT_LOG_FILE_NAME), b"{corrupt\n").ok()?;
-                assert!(matches!(
-                    FileEventLogStore::open(corrupt_dir.path()),
-                    Err(StoreError::Backend(_))
-                ));
+                assert_eq!(
+                    FileEventLogStore::open(corrupt_dir.path()).err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::EventLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -636,13 +671,11 @@ mod file_event_log_store {
                 // locking; Writer A unlinks it during rollback and drops its lock.
                 // Writer B detects the unlinked inode, publishes a fresh linked file,
                 // and never writes to Writer A's unreachable unlinked inode.
-                let mut writer_a =
-                    Some(LockedFile::create_new_locked(&path, "create event log").ok()?);
+                let mut writer_a = Some(LockedFile::create_new_locked(&path).ok()?);
                 let mut unlinked_probe = File::open(&path).ok()?;
                 let mut hook_ran = false;
                 let locked_b = LockedFile::open_or_create_locked_with_hooks(
                     &path,
-                    "open event log",
                     || {
                         if !hook_ran {
                             hook_ran = true;
@@ -685,70 +718,59 @@ mod file_event_log_store {
                 fs::create_dir_all(dir.path()).ok()?;
 
                 let replaced_path = dir.path().join("replaced.jsonl");
-                let mut holder_a = Some(
-                    LockedFile::create_new_locked(&replaced_path, "create replaced log").ok()?,
-                );
+                let mut holder_a = Some(LockedFile::create_new_locked(&replaced_path).ok()?);
                 let mut holder_c: Option<LockedFile> = None;
                 let mut swapped = false;
-                let res_replaced = LockedFile::try_open_existing_locked_with_hook(
-                    &replaced_path,
-                    "open replaced log",
-                    || {
+                let res_replaced =
+                    LockedFile::try_open_existing_locked_with_hook(&replaced_path, || {
                         if !swapped {
                             swapped = true;
                             drop(fs::remove_file(&replaced_path));
                             drop(holder_a.take());
-                            holder_c = LockedFile::create_new_locked(
-                                &replaced_path,
-                                "create replacement log",
-                            )
-                            .ok();
+                            holder_c = LockedFile::create_new_locked(&replaced_path).ok();
                         }
-                    },
-                );
+                    });
                 assert!(swapped);
-                assert!(matches!(
-                    res_replaced,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
+                assert_eq!(res_replaced.err(), Some(StoreError::LockHeld));
                 drop(holder_c);
 
                 let churn_path = dir.path().join("churn.jsonl");
                 fs::write(&churn_path, b"").ok()?;
-                let res_churn = LockedFile::try_open_existing_locked_with_hook(
-                    &churn_path,
-                    "open churn log",
-                    || {
-                        drop(fs::remove_file(&churn_path));
-                        if let Ok(mut f) = File::create(&churn_path) {
-                            drop(f.write_all(b""));
-                        }
-                    },
+                let res_churn = LockedFile::try_open_existing_locked_with_hook(&churn_path, || {
+                    drop(fs::remove_file(&churn_path));
+                    if let Ok(mut f) = File::create(&churn_path) {
+                        drop(f.write_all(b""));
+                    }
+                });
+                assert_eq!(
+                    res_churn.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
                 );
-                assert!(matches!(
-                    res_churn,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
-                ));
 
                 let existing_meta = fs::metadata(&churn_path).ok()?;
-                assert!(matches!(
+                assert_eq!(
                     super::super::super::locked_file_identity_check(
                         Err(io::Error::other("fd stat fail")),
                         Ok(existing_meta),
                         &churn_path,
                     ),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("verify locked file")
-                ));
+                    Err(StoreError::Io {
+                        op: StoreIoOp::InspectFile,
+                        kind: StoreIoErrorKind::Other
+                    })
+                );
                 let existing_meta2 = fs::metadata(&churn_path).ok()?;
-                assert!(matches!(
+                assert_eq!(
                     super::super::super::locked_file_identity_check(
                         Ok(existing_meta2),
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
                         &churn_path,
                     ),
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("verify locked file path")
-                ));
+                    Err(StoreError::Io {
+                        op: StoreIoOp::InspectFile,
+                        kind: StoreIoErrorKind::PermissionDenied,
+                    })
+                );
 
                 let probe_path = dir.path().join("verify_helper.jsonl");
                 assert_eq!(
@@ -759,14 +781,18 @@ mod file_event_log_store {
                     ),
                     Ok(false)
                 );
-                assert!(matches!(
+                let check_err = StoreError::Io {
+                    op: StoreIoOp::InspectFile,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
+                assert_eq!(
                     super::super::super::remove_owned_locked_file_for_check(
-                        Err(StoreError::Backend("check error".to_owned())),
+                        Err(check_err),
                         &probe_path,
                         &mut super::super::super::remove_path,
                     ),
-                    Err(StoreError::Backend(ref msg)) if msg == "check error"
-                ));
+                    Err(check_err)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -782,62 +808,68 @@ mod file_event_log_store {
                 let mut probe_rm = super::super::super::remove_path;
                 let mut probe_sync = super::super::super::DirAnchor::sync_all;
                 let probe_path = dir.path().join("verify_helper.jsonl");
-                let probe_locked =
-                    LockedFile::create_new_locked(&probe_path, "create probe").ok()?;
-                assert!(matches!(
+                let probe_locked = LockedFile::create_new_locked(&probe_path).ok()?;
+                let stat_err = StoreError::Io {
+                    op: StoreIoOp::InspectFile,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
+                assert_eq!(
                     super::super::super::finalize_published_locked_file_with(
                         &probe_anchor,
                         dir.path(),
                         probe_locked,
                         Ok(super::super::super::PathIdentityCheck::Matches),
-                        Err(StoreError::Backend("stat failure".to_owned())),
+                        Err(stat_err),
                         &probe_path,
-                        "create probe",
                         &mut probe_rm,
                         &mut probe_sync,
-                    ),
-                    Err(StoreError::Backend(ref msg)) if msg == "stat failure"
-                ));
+                    )
+                    .err(),
+                    Some(stat_err)
+                );
                 assert!(!probe_path.exists());
 
                 let probe_dir_path = dir.path().join("verify_dir_helper.jsonl");
-                let probe_dir_locked =
-                    LockedFile::create_new_locked(&probe_dir_path, "create probe dir").ok()?;
-                assert!(matches!(
+                let probe_dir_locked = LockedFile::create_new_locked(&probe_dir_path).ok()?;
+                let dir_stat_err = StoreError::Io {
+                    op: StoreIoOp::InspectDirectory,
+                    kind: StoreIoErrorKind::TimedOut,
+                };
+                assert_eq!(
                     super::super::super::finalize_published_locked_file_with(
                         &probe_anchor,
                         dir.path(),
                         probe_dir_locked,
-                        Err(StoreError::Backend("dir stat failure".to_owned())),
+                        Err(dir_stat_err),
                         Ok(super::super::super::PathIdentityCheck::Matches),
                         &probe_dir_path,
-                        "create probe dir",
                         &mut probe_rm,
                         &mut probe_sync,
-                    ),
-                    Err(StoreError::Backend(ref msg)) if msg == "dir stat failure"
-                ));
+                    )
+                    .err(),
+                    Some(dir_stat_err)
+                );
                 assert!(!probe_dir_path.exists());
 
                 let probe_fail_path = dir.path().join("verify_cleanup_fail.jsonl");
-                let probe_fail_locked =
-                    LockedFile::create_new_locked(&probe_fail_path, "create probe fail").ok()?;
-                assert!(matches!(
+                let probe_fail_locked = LockedFile::create_new_locked(&probe_fail_path).ok()?;
+                assert_eq!(
                     super::super::super::finalize_published_locked_file_with(
                         &probe_anchor,
                         dir.path(),
                         probe_fail_locked,
                         Ok(super::super::super::PathIdentityCheck::Matches),
-                        Err(StoreError::Backend("stat failure".to_owned())),
+                        Err(stat_err),
                         &probe_fail_path,
-                        "create probe fail",
                         &mut |_: &Path| Err(io::Error::other("rollback unlink denied")),
                         &mut probe_sync,
-                    ),
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("stat failure")
-                            && msg.contains("rollback unlink denied")
-                ));
+                    )
+                    .err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 assert!(probe_fail_path.is_file());
                 Some(())
             })();
@@ -856,41 +888,46 @@ mod file_event_log_store {
                 // Pre-link and post-link metadata errors clean up owned temp files cleanly.
                 let pre_tmp_path = dir.path().join("pre_meta_tmp.jsonl");
                 let pre_tmp_file = File::create(&pre_tmp_path).ok()?;
-                assert!(matches!(
+                let pre_dir_err = StoreError::Io {
+                    op: StoreIoOp::InspectDirectory,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
+                assert_eq!(
                     super::super::super::verify_temp_locked_file_with_recovery(
                         &probe_anchor,
                         dir.path(),
                         &pre_tmp_file,
-                        Err(StoreError::Backend("pre dir stat err".to_owned())),
+                        Err(pre_dir_err),
                         Ok(super::super::super::PathIdentityCheck::Matches),
                         &pre_tmp_path,
-                        "create event log",
                         &mut probe_rm,
                     ),
-                    Err(StoreError::Backend(ref msg)) if msg == "pre dir stat err"
-                ));
+                    Err(pre_dir_err)
+                );
                 assert!(!pre_tmp_path.exists());
 
                 let pre_tmp_fail_path = dir.path().join("pre_meta_fail_tmp.jsonl");
                 let pre_tmp_fail_file = File::create(&pre_tmp_fail_path).ok()?;
-                assert!(matches!(
+                let pre_file_err =
+                    StoreError::Io { op: StoreIoOp::InspectFile, kind: StoreIoErrorKind::TimedOut };
+                assert_eq!(
                     super::super::super::verify_temp_locked_file_with_recovery(
                         &probe_anchor,
                         dir.path(),
                         &pre_tmp_fail_file,
                         Ok(super::super::super::PathIdentityCheck::Matches),
-                        Err(StoreError::Backend("pre file stat err".to_owned())),
+                        Err(pre_file_err),
                         &pre_tmp_fail_path,
-                        "create event log",
                         &mut |_: &Path| Err(io::Error::other("pre unlink denied")),
                     ),
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("pre file stat err")
-                            && msg.contains("pre unlink denied")
-                ));
+                    Err(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::TempFileCleanup,
+                    })
+                );
                 assert!(pre_tmp_fail_path.is_file());
                 probe_anchor.arm_lock_error();
-                assert!(matches!(
+                assert_eq!(
                     super::super::super::verify_temp_locked_file_with_recovery(
                         &probe_anchor,
                         dir.path(),
@@ -898,12 +935,13 @@ mod file_event_log_store {
                         Ok(super::super::super::PathIdentityCheck::Matches),
                         Ok(super::super::super::PathIdentityCheck::Matches),
                         &pre_tmp_fail_path,
-                        "create event log",
                         &mut probe_rm,
                     ),
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("injected directory lock failure")
-                ));
+                    Err(StoreError::Io {
+                        op: StoreIoOp::LockDirectory,
+                        kind: StoreIoErrorKind::Other,
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -921,38 +959,45 @@ mod file_event_log_store {
                 // Post-link temp removal metadata error cleans up owned temp file and reports error.
                 let post_tmp_path = dir.path().join("post_meta_tmp.jsonl");
                 let post_tmp_file = File::create(&post_tmp_path).ok()?;
-                assert!(matches!(
+                let post_dir_err = StoreError::Io {
+                    op: StoreIoOp::InspectDirectory,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
+                assert_eq!(
                     super::super::super::remove_temp_after_link_with_checks(
                         &probe_anchor,
                         dir.path(),
                         &post_tmp_file,
-                        Err(StoreError::Backend("post dir stat err".to_owned())),
+                        Err(post_dir_err),
                         Ok(super::super::super::PathIdentityCheck::Matches),
                         &post_tmp_path,
                         &mut probe_rm,
                     ),
-                    Err(StoreError::Backend(ref msg)) if msg == "post dir stat err"
-                ));
+                    Err(post_dir_err)
+                );
                 assert!(!post_tmp_path.exists());
 
                 let post_tmp_fail_path = dir.path().join("post_meta_fail_tmp.jsonl");
                 let post_tmp_fail_file = File::create(&post_tmp_fail_path).ok()?;
-                assert!(matches!(
+                let post_file_err =
+                    StoreError::Io { op: StoreIoOp::InspectFile, kind: StoreIoErrorKind::TimedOut };
+                assert_eq!(
                     super::super::super::remove_temp_after_link_with_checks(
                         &probe_anchor,
                         dir.path(),
                         &post_tmp_fail_file,
                         Ok(super::super::super::PathIdentityCheck::Matches),
-                        Err(StoreError::Backend("post file stat err".to_owned())),
+                        Err(post_file_err),
                         &post_tmp_fail_path,
                         &mut |_: &Path| Err(io::Error::other("post unlink denied")),
                     ),
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("post file stat err")
-                            && msg.contains("post unlink denied")
-                ));
+                    Err(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::TempFileCleanup,
+                    })
+                );
                 assert!(post_tmp_fail_path.is_file());
-                assert!(matches!(
+                assert_eq!(
                     super::super::super::remove_temp_after_link_with_checks(
                         &probe_anchor,
                         dir.path(),
@@ -962,11 +1007,11 @@ mod file_event_log_store {
                         &post_tmp_fail_path,
                         &mut probe_rm,
                     ),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("refused to unlink")
-                ));
+                    Err(StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory))
+                );
                 assert!(post_tmp_fail_path.is_file());
                 probe_anchor.arm_lock_error();
-                assert!(matches!(
+                assert_eq!(
                     super::super::super::remove_temp_after_link_with_checks(
                         &probe_anchor,
                         dir.path(),
@@ -976,9 +1021,11 @@ mod file_event_log_store {
                         &post_tmp_fail_path,
                         &mut probe_rm,
                     ),
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("injected directory lock failure")
-                ));
+                    Err(StoreError::Io {
+                        op: StoreIoOp::LockDirectory,
+                        kind: StoreIoErrorKind::Other,
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -1002,22 +1049,19 @@ mod file_event_log_store {
                 fs::write(swap_other2.join(EVENT_LOG_FILE_NAME), other_existing).ok()?;
                 let swap_target2 = swap_state2.join(EVENT_LOG_FILE_NAME);
                 let mut captured_tmp_name2: Option<std::ffi::OsString> = None;
-                let res_swap2 = LockedFile::open_or_create_locked_with_hook(
-                    &swap_target2,
-                    "open event log",
-                    |tmp_path| {
+                let res_swap2 =
+                    LockedFile::open_or_create_locked_with_hook(&swap_target2, |tmp_path| {
                         if let Some(name) = tmp_path.file_name() {
                             captured_tmp_name2 = Some(name.to_os_string());
                             drop(fs::write(swap_other2.join(name), b"other-tmp-2"));
                         }
                         drop(fs::rename(&swap_state2, &swap_old2));
                         drop(fs::rename(&swap_other2, &swap_state2));
-                    },
+                    });
+                assert_eq!(
+                    res_swap2.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory))
                 );
-                assert!(matches!(
-                    res_swap2,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
-                ));
                 assert_eq!(fs::read(&swap_target2).ok().as_deref(), Some(&other_existing[..]));
                 let swap_tmp_name2 = captured_tmp_name2?;
                 assert_eq!(
@@ -1037,14 +1081,19 @@ mod file_event_log_store {
             let checked = (|| -> Option<()> {
                 // 1. Retained DirAnchor sync error fails closed cleanly.
                 let dir_sync = TempSessionDir::new("ev-standalone-sync-err").ok()?;
-                assert!(matches!(
+                let sync_err = StoreError::Io {
+                    op: StoreIoOp::SyncDirectory,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
+                assert_eq!(
                     FileEventLogStore::open_with_ops(
                         dir_sync.path(),
-                        |_, _| Err(StoreError::Backend("anchor sync failed".to_owned())),
+                        |_, _| Err(sync_err),
                         |_| {},
-                    ),
-                    Err(StoreError::Backend(ref msg)) if msg == "anchor sync failed"
-                ));
+                    )
+                    .err(),
+                    Some(sync_err)
+                );
 
                 // 2. Replacing event_log.jsonl before torn-tail truncation fails closed without
                 //    truncating the replacement file.
@@ -1065,10 +1114,10 @@ mod file_event_log_store {
                         drop(fs::write(&p, replacement));
                     },
                 );
-                assert!(matches!(
-                    res_torn,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
-                ));
+                assert_eq!(
+                    res_torn.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+                );
                 assert_eq!(fs::read(&ev_path).ok().as_deref(), Some(&replacement[..]));
 
                 // 3. Swapping the session directory before final return fails closed.
@@ -1086,10 +1135,10 @@ mod file_event_log_store {
                         drop(fs::rename(&other, canonical_dir));
                     },
                 );
-                assert!(matches!(
-                    res_swap,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
-                ));
+                assert_eq!(
+                    res_swap.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory))
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -1108,19 +1157,15 @@ mod file_event_log_store {
                 let target = dir.path().join("replaced_publish.jsonl");
                 let replacement_bytes = b"{\"kind\":\"replacement\"}\n";
                 let mut captured_tmp: Option<PathBuf> = None;
-                let res = LockedFile::create_new_locked_with_hook(
-                    &target,
-                    "create event log",
-                    |tmp_path| {
-                        captured_tmp = Some(tmp_path.to_path_buf());
-                        drop(fs::remove_file(tmp_path));
-                        drop(fs::write(tmp_path, replacement_bytes));
-                    },
+                let res = LockedFile::create_new_locked_with_hook(&target, |tmp_path| {
+                    captured_tmp = Some(tmp_path.to_path_buf());
+                    drop(fs::remove_file(tmp_path));
+                    drop(fs::write(tmp_path, replacement_bytes));
+                });
+                assert_eq!(
+                    res.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::TempFile))
                 );
-                assert!(matches!(
-                    res,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
-                ));
                 assert!(!target.exists());
                 let replaced_tmp = captured_tmp?;
                 assert_eq!(fs::read(&replaced_tmp).ok().as_deref(), Some(&replacement_bytes[..]));
@@ -1130,7 +1175,6 @@ mod file_event_log_store {
                 let target_post = dir.path().join("replaced_post_link.jsonl");
                 let res_post = LockedFile::create_new_locked_with_ops(
                     &target_post,
-                    "create event log",
                     |_| {},
                     LockedFile::lock_ref,
                     |tmp_path: &Path| {
@@ -1139,11 +1183,10 @@ mod file_event_log_store {
                         fs::write(&target_post, replacement_bytes)
                     },
                 );
-                assert!(matches!(
-                    res_post,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("published destination identity does not match")
-                ));
+                assert_eq!(
+                    res_post.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+                );
                 assert_eq!(fs::read(&target_post).ok().as_deref(), Some(&replacement_bytes[..]));
 
                 // A second writer can acquire the exclusive lock on the preserved destination.
@@ -1157,7 +1200,6 @@ mod file_event_log_store {
                 let target_rb = dir.path().join("replaced_publish_rollback.jsonl");
                 let res_rb = LockedFile::create_new_locked_with_ops(
                     &target_rb,
-                    "create event log",
                     |_| {},
                     LockedFile::lock_ref,
                     |_: &Path| {
@@ -1166,12 +1208,13 @@ mod file_event_log_store {
                         Err(io::Error::other("tmp unlink failed"))
                     },
                 );
-                assert!(matches!(
-                    res_rb,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("remove temporary log file")
-                            && msg.contains("refused to roll back replaced log")
-                ));
+                assert_eq!(
+                    res_rb.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 assert_eq!(fs::read(&target_rb).ok().as_deref(), Some(&replacement_bytes[..]));
                 Some(())
             })();
@@ -1252,10 +1295,13 @@ mod file_event_log_store {
             let dir = TempSessionDir::new("event-log-foreign-causal").ok()?;
             let mut store = FileEventLogStore::open(dir.path()).ok()?;
 
-            assert!(matches!(
+            assert_eq!(
                 store.persist_accepted(&ev2),
-                Err(StoreError::Backend(msg)) if msg.contains("invalid causal event")
-            ));
+                Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                    id: ev2.id(),
+                    kind: StoreCausalRefusalKind::MissingCause,
+                }))
+            );
             assert!(store.is_empty());
             assert_eq!(fs::metadata(store.path()).ok()?.len(), 0);
 
@@ -1341,11 +1387,11 @@ mod file_event_log_store {
 
             assert!(matches!(
                 store.persist_accepted(&foreign_depth_child),
-                Err(StoreError::Backend(msg)) if msg.contains("causal depth mismatch")
+                Err(StoreError::CausalViolation(StoreCausalViolation::CausalDepthMismatch { .. }))
             ));
             assert!(matches!(
                 store.persist_accepted(&foreign_clock_child),
-                Err(StoreError::Backend(msg)) if msg.contains("invalid causal event")
+                Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent { .. }))
             ));
             assert_eq!(store.accepted(), &[dest_root.clone(), dest_child.clone()]);
             assert_eq!(fs::metadata(store.path()).ok()?.len(), committed_bytes);
@@ -1362,54 +1408,57 @@ mod file_event_log_store {
     fn fails_closed_on_invalid_paths_and_io_errors() {
         let checked = (|| -> Option<()> {
             // Empty directory path fails closed.
-            assert!(matches!(FileEventLogStore::open(""), Err(StoreError::Backend(_))));
+            assert_eq!(
+                FileEventLogStore::open("").err(),
+                Some(StoreError::InvalidPath(StorePathError::EmptyPath))
+            );
 
             // Non-directory session path fails closed.
             let file_as_dir = TempSessionDir::new("file-as-dir").ok()?;
             fs::create_dir_all(file_as_dir.path()).ok()?;
             let blocker = file_as_dir.path().join("not_a_dir");
             fs::write(&blocker, b"file").ok()?;
-            assert!(matches!(FileEventLogStore::open(&blocker), Err(StoreError::Backend(_))));
+            assert!(matches!(FileEventLogStore::open(&blocker), Err(StoreError::Io { .. })));
 
             // Directory in place of event_log.jsonl fails open/read.
             let dir_as_log = TempSessionDir::new("dir-as-log").ok()?;
             fs::create_dir_all(dir_as_log.path().join(EVENT_LOG_FILE_NAME)).ok()?;
             assert!(matches!(
                 FileEventLogStore::open(dir_as_log.path()),
-                Err(StoreError::Backend(_))
+                Err(StoreError::Io { .. })
             ));
 
             // Second concurrent writer on the same session directory fails closed on OS lock.
             let lock_dir = TempSessionDir::new("exclusive-lock").ok()?;
             let locked = FileEventLogStore::open(lock_dir.path()).ok()?;
-            assert!(matches!(
-                FileEventLogStore::open(lock_dir.path()),
-                Err(StoreError::Backend(msg)) if msg.contains("exclusive lock")
-            ));
+            assert_eq!(FileEventLogStore::open(lock_dir.path()).err(), Some(StoreError::LockHeld));
             drop(locked);
             assert!(FileEventLogStore::open(lock_dir.path()).is_ok());
 
             // Containing directory sync succeeds on existing dir and fails closed on missing dir (Unix).
             assert_eq!(sync_dir(lock_dir.path()), Ok(()));
             #[cfg(unix)]
-            assert!(matches!(
+            assert_eq!(
                 sync_dir(&lock_dir.path().join("nonexistent-subdir")),
-                Err(StoreError::Backend(_))
-            ));
+                Err(io_err(StoreIoOp::SyncDirectory, StoreIoErrorKind::NotFound))
+            );
 
             // Read error during replay fails closed.
-            assert!(matches!(
+            assert_eq!(
                 parse_event_log_reader(
                     std::io::BufReader::new(FailingReader),
                     Path::new("event_log.jsonl"),
                     test_limits(1024),
-                ),
-                Err(StoreError::Backend(_))
-            ));
+                )
+                .err(),
+                Some(io_err(StoreIoOp::ReadFile, StoreIoErrorKind::Other))
+            );
 
             // Encoder errors (failing Serialize + size cap).
-            let bad_enc = encode_jsonl_line(&FailingSerialize, 1024);
-            assert!(matches!(bad_enc, Err(StoreError::InvalidRecord(_))));
+            assert_eq!(
+                encode_jsonl_line(&FailingSerialize, 1024),
+                Err(StoreError::InvalidRecord(InvalidRecordReason::SerializationFailed))
+            );
             assert_eq!(
                 encode_jsonl_line(&"0123456789", 4),
                 Err(StoreError::RecordTooLarge { actual: 13, limit: 4 })
@@ -1427,7 +1476,7 @@ mod file_event_log_store {
             fs::set_permissions(&ro_path, perms).ok()?;
             let open_res = FileEventLogStore::open(ro_dir.path());
             fs::set_permissions(&ro_path, orig_perms).ok()?;
-            assert!(matches!(open_res, Err(StoreError::Backend(_))));
+            assert!(matches!(open_res, Err(StoreError::Io { .. })));
 
             // Write/size failure leaves in-memory mirror unchanged and store healthy.
             let (ev1, ev2) = sample_two_accepted()?;
@@ -1435,10 +1484,8 @@ mod file_event_log_store {
             let mut fail_store = FileEventLogStore::open(ro_dir.path()).ok()?;
             assert!(!fail_store.is_poisoned());
             fail_store.max_line_bytes = 8;
-            assert!(matches!(
-                fail_store.persist_rejected(rej_id, "too-long-for-cap"),
-                Err(StoreError::RecordTooLarge { limit: 8, .. })
-            ));
+            let cap_err = fail_store.persist_rejected(rej_id, "too-long-for-cap");
+            assert!(matches!(cap_err, Err(StoreError::RecordTooLarge { limit: 8, .. })));
             assert_eq!(fail_store.rejected_reasons(), []);
             assert!(!fail_store.is_poisoned());
 
@@ -1452,35 +1499,27 @@ mod file_event_log_store {
                 file.write_all(b"{\"partial\":true")?;
                 Err(std::io::Error::other("simulated sync_data failure"))
             });
-            assert!(matches!(partial_res, Err(StoreError::Backend(_))));
+            assert_eq!(partial_res, Err(io_err(StoreIoOp::WriteFile, StoreIoErrorKind::Other)));
             assert!(!fail_store.is_poisoned());
             assert_eq!(fs::metadata(&ro_path).ok()?.len(), len_after_ev1);
             assert_eq!(fail_store.persist_accepted(&ev2), Ok(()));
             drop(fail_store);
-            let reopened = FileEventLogStore::open(ro_dir.path()).ok()?;
-            assert_eq!(reopened.accepted(), &[ev1.clone(), ev2]);
-            drop(reopened);
+            assert_eq!(
+                FileEventLogStore::open(ro_dir.path()).ok()?.accepted(),
+                &[ev1.clone(), ev2]
+            );
 
-            // Failed write + failed rollback (read-only handle) poisons the store permanently
-            // so all subsequent mutations fail closed even before duplicate checks.
+            // Failed write + failed rollback (read-only handle) poisons the store permanently.
             let poison_dir = TempSessionDir::new("poison-store").ok()?;
             let mut poison_store = FileEventLogStore::open(poison_dir.path()).ok()?;
-            let poison_path = poison_dir.path().join(EVENT_LOG_FILE_NAME);
-            poison_store.file = LockedFile(File::open(&poison_path).ok()?);
-            assert!(matches!(
-                poison_store.persist_accepted(&ev1),
-                Err(StoreError::Backend(msg)) if msg.contains("rollback")
-            ));
+            poison_store.file =
+                LockedFile(File::open(poison_dir.path().join(EVENT_LOG_FILE_NAME)).ok()?);
+            let poisoned = Err(StoreError::Poisoned(StoreKind::EventLog));
+            assert_eq!(poison_store.persist_accepted(&ev1), poisoned);
             assert!(poison_store.is_poisoned());
             assert_eq!(poison_store.accepted(), []);
-            assert!(matches!(
-                poison_store.persist_accepted(&ev1),
-                Err(StoreError::Backend(msg)) if msg.contains("poisoned")
-            ));
-            assert!(matches!(
-                poison_store.persist_rejected(rej_id, "after poison"),
-                Err(StoreError::Backend(msg)) if msg.contains("poisoned")
-            ));
+            assert_eq!(poison_store.persist_accepted(&ev1), poisoned);
+            assert_eq!(poison_store.persist_rejected(rej_id, "after poison"), poisoned);
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -1510,7 +1549,7 @@ mod file_event_log_store {
             ] {
                 assert!(matches!(
                     parse_event_log_reader(Cursor::new(raw), p, test_limits(cap)),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::CorruptLog { .. })
                 ));
             }
 
@@ -1546,53 +1585,36 @@ mod file_event_log_store {
             let ev2_line = enc_acc(&ev2)?;
             let rej_line = enc_rej(rej_id, "bad")?;
             let rej_ev1_line = enc_rej(ev1.id(), "dup")?;
+            let check_corrupt = |bytes: Vec<u8>, expected: CorruptLogReason| {
+                let err = parse_event_log_reader(Cursor::new(bytes), p, test_limits(1024 * 1024));
+                assert!(
+                    matches!(err, Err(StoreError::CorruptLog { reason, .. }) if reason == expected)
+                );
+            };
 
-            let mut dup_acc = ev1_line.clone();
-            dup_acc.extend_from_slice(&ev1_line);
-            assert!(matches!(
-                parse_event_log_reader(Cursor::new(dup_acc), p, test_limits(1024 * 1024)),
-                Err(StoreError::Backend(_))
-            ));
-
-            let mut dup_rej = rej_line.clone();
-            dup_rej.extend_from_slice(&rej_line);
-            assert!(matches!(
-                parse_event_log_reader(Cursor::new(dup_rej), p, test_limits(1024 * 1024)),
-                Err(StoreError::Backend(_))
-            ));
-
-            let mut acc_then_rej = ev1_line.clone();
-            acc_then_rej.extend_from_slice(&rej_ev1_line);
-            assert!(matches!(
-                parse_event_log_reader(Cursor::new(acc_then_rej), p, test_limits(1024 * 1024)),
-                Err(StoreError::Backend(_))
-            ));
-
-            let mut rej_then_acc = rej_ev1_line;
-            rej_then_acc.extend_from_slice(&ev1_line);
-            assert!(matches!(
-                parse_event_log_reader(Cursor::new(rej_then_acc), p, test_limits(1024 * 1024)),
-                Err(StoreError::Backend(_))
-            ));
-
-            // Missing causal ancestor (ev2 without ev1) fails closed.
-            assert!(matches!(
-                parse_event_log_reader(Cursor::new(ev2_line), p, test_limits(1024 * 1024)),
-                Err(StoreError::Backend(_))
-            ));
+            check_corrupt(
+                [ev1_line.as_slice(), ev1_line.as_slice()].concat(),
+                CorruptLogReason::DuplicateEventId,
+            );
+            check_corrupt(
+                [rej_line.as_slice(), rej_line.as_slice()].concat(),
+                CorruptLogReason::DuplicateRejectedEventId,
+            );
+            check_corrupt(
+                [ev1_line.as_slice(), rej_ev1_line.as_slice()].concat(),
+                CorruptLogReason::DuplicateRejectedEventId,
+            );
+            check_corrupt(
+                [rej_ev1_line.as_slice(), ev1_line.as_slice()].concat(),
+                CorruptLogReason::DuplicateEventId,
+            );
+            check_corrupt(ev2_line, CorruptLogReason::InvalidCausalEvent);
 
             // Tampered causal depth fails closed.
             let ev1_str = String::from_utf8(ev1_line).ok()?;
             let tampered = ev1_str.replacen(r#""depth":0"#, r#""depth":1"#, 1);
             assert_ne!(tampered, ev1_str);
-            assert!(matches!(
-                parse_event_log_reader(
-                    Cursor::new(tampered.into_bytes()),
-                    p,
-                    test_limits(1024 * 1024),
-                ),
-                Err(StoreError::Backend(_))
-            ));
+            check_corrupt(tampered.into_bytes(), CorruptLogReason::CausalDepthMismatch);
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -1628,7 +1650,7 @@ mod file_event_log_store {
             );
 
             // Replay fails closed when rejected record count exceeds max_rejected_events.
-            assert!(matches!(
+            assert_eq!(
                 parse_event_log_reader(
                     Cursor::new(two_lines.clone()),
                     p,
@@ -1638,12 +1660,16 @@ mod file_event_log_store {
                         rejected_reason_bytes: 1024,
                         report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
                     },
-                ),
-                Err(StoreError::Backend(msg)) if msg.contains("rejected event count")
-            ));
+                )
+                .err(),
+                Some(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::RejectedEvents,
+                    limit: 1,
+                })
+            );
 
             // Replay fails closed when cumulative rejected reason bytes exceed cap.
-            assert!(matches!(
+            assert_eq!(
                 parse_event_log_reader(
                     Cursor::new(two_lines),
                     p,
@@ -1653,27 +1679,37 @@ mod file_event_log_store {
                         rejected_reason_bytes: 6,
                         report_cursor_records: crate::MAX_REPORT_CURSOR_RECORDS,
                     },
-                ),
-                Err(StoreError::Backend(msg)) if msg.contains("rejected reason byte total")
-            ));
+                )
+                .err(),
+                Some(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::RejectedReasonBytes,
+                    limit: 6,
+                })
+            );
 
             // Live persist_rejected enforces both caps before writing to disk.
             let dir = TempSessionDir::new("rejected-caps").ok()?;
             let mut store = FileEventLogStore::open(dir.path()).ok()?;
             store.max_rejected_events = symbiote_event_log::EventCapacity::const_new::<1>();
             assert_eq!(store.persist_rejected(r1, "abcd"), Ok(()));
-            assert!(matches!(
+            assert_eq!(
                 store.persist_rejected(r2, "x"),
-                Err(StoreError::Backend(msg)) if msg.contains("rejected event count")
-            ));
+                Err(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::RejectedEvents,
+                    limit: 1,
+                })
+            );
             assert_eq!(store.rejected_reasons().len(), 1);
 
             store.max_rejected_events = symbiote_event_log::EventCapacity::const_new::<10>();
             store.max_rejected_reason_bytes = 6;
-            assert!(matches!(
+            assert_eq!(
                 store.persist_rejected(r2, "efgh"),
-                Err(StoreError::Backend(msg)) if msg.contains("rejected reason byte total")
-            ));
+                Err(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::RejectedReasonBytes,
+                    limit: 6,
+                })
+            );
             assert_eq!(store.rejected_reasons().len(), 1);
             Some(())
         })();
@@ -1688,14 +1724,14 @@ mod file_event_log_store {
             for _ in 0..=super::super::MAX_JSON_NESTING_DEPTH {
                 deep = serde_json::Value::Array(vec![deep]);
             }
-            assert!(matches!(
+            assert_eq!(
                 encode_jsonl_line(&deep, 64 * 1024),
-                Err(StoreError::InvalidRecord(msg)) if msg.contains("nesting depth")
-            ));
-            assert!(matches!(
+                Err(StoreError::InvalidRecord(InvalidRecordReason::JsonNestingDepthExceeded))
+            );
+            assert_eq!(
                 encode_context_snapshot(&deep, 64 * 1024),
-                Err(StoreError::InvalidRecord(msg)) if msg.contains("nesting depth")
-            ));
+                Err(StoreError::InvalidRecord(InvalidRecordReason::JsonNestingDepthExceeded))
+            );
             // Escaped braces inside strings do not count toward JSON container nesting depth.
             let escaped_braces = format!("\"\\{{{}}}\"", "[".repeat(120));
             assert!(encode_jsonl_line(&escaped_braces, 1024).is_ok());
@@ -1771,10 +1807,14 @@ mod file_event_log_store {
                 ),
             )
             .ok()?;
-            assert!(matches!(
-                FileEventLogStore::open(typo_dir.path()),
-                Err(StoreError::Backend(_))
-            ));
+            assert_eq!(
+                FileEventLogStore::open(typo_dir.path()).err(),
+                Some(StoreError::CorruptLog {
+                    artifact: PersistedArtifactKind::EventLog,
+                    reason: CorruptLogReason::MalformedJson,
+                    line: Some(1),
+                })
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -1849,14 +1889,22 @@ mod file_event_log_store {
             for _ in 0..32usize {
                 fs::write(&corrupt_event_path, b"{corrupt\n").ok()?;
                 fs::write(&corrupt_ctx_path, b"{corrupt\n").ok()?;
-                assert!(matches!(
-                    FileEventLogStore::open(corrupt_dir.path()),
-                    Err(StoreError::Backend(msg)) if msg.contains("corrupt")
-                ));
-                assert!(matches!(
-                    FileContextLog::<String>::open(corrupt_dir.path()),
-                    Err(StoreError::Backend(msg)) if msg.contains("corrupt")
-                ));
+                assert_eq!(
+                    FileEventLogStore::open(corrupt_dir.path()).err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::EventLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
+                assert_eq!(
+                    FileContextLog::<String>::open(corrupt_dir.path()).err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
                 fs::write(&corrupt_event_path, b"").ok()?;
                 fs::write(&corrupt_ctx_path, b"").ok()?;
                 assert_eq!(FileEventLogStore::open(corrupt_dir.path()).map(|_| ()), Ok(()));
@@ -1888,8 +1936,13 @@ mod file_event_log_store {
 
             let res = store.persist_accepted(&ev2_missing_cause);
             assert!(
-                matches!(res, Err(StoreError::Backend(ref msg)) if msg.contains("invalid causal event")),
-                "expected fail-closed Backend error at rejected cap, got {res:?}"
+                matches!(
+                    res,
+                    Err(StoreError::CausalViolation(
+                        StoreCausalViolation::InvalidCausalEvent { .. }
+                    ))
+                ),
+                "expected fail-closed CausalViolation error at rejected cap, got {res:?}"
             );
             assert_eq!(store.accepted(), []);
             Some(())
@@ -1911,10 +1964,14 @@ mod file_event_log_store {
             },
             super::super::TrailingLinePolicy::FailClosed,
         );
-        assert!(matches!(
-            res,
-            Err(StoreError::Backend(ref msg)) if msg.contains("truncated without trailing newline")
-        ));
+        assert_eq!(
+            res.err(),
+            Some(StoreError::CorruptLog {
+                artifact: PersistedArtifactKind::EventLog,
+                reason: CorruptLogReason::TruncatedLine,
+                line: Some(1),
+            })
+        );
     }
 
     mod load_snapshot_readonly_with_health {
@@ -1944,7 +2001,7 @@ mod file_event_log_store {
                 .ok()?;
                 assert!(matches!(
                     FileEventLogStore::load_snapshot_readonly_with_health(base.path()),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::Io { op: StoreIoOp::OpenFile, .. })
                 ));
                 Some(())
             })();
@@ -1969,7 +2026,7 @@ mod file_event_log_store {
             let ro_path = base.path().join("ro.jsonl");
             fs::write(&ro_path, b"partial").ok()?;
             let mut ro_file = File::open(&ro_path).ok()?;
-            assert!(truncate_torn_log_tail(&mut ro_file, 0, "truncate test", &ro_path).is_err());
+            assert!(truncate_torn_log_tail(&mut ro_file, 0).is_err());
 
             // Single relative nonexistent component falls back to "." existing parent.
             let rel = PathBuf::from(format!("symbiote-nonexistent-rel-dir-{}", std::process::id()));
@@ -1979,28 +2036,25 @@ mod file_event_log_store {
 
             // ensure_dir_durable_with propagates sync failure on newly created child dir.
             let child = base.path().join("sub");
-            let err = ensure_dir_durable_with(&child, "create test dir", |p| {
+            let child_sync_err = StoreError::Io {
+                op: StoreIoOp::SyncDirectory,
+                kind: StoreIoErrorKind::Interrupted,
+            };
+            let err = ensure_dir_durable_with(&child, |p| {
                 if p == child {
-                    return Err(StoreError::Backend("child sync fail".to_owned()));
+                    return Err(child_sync_err);
                 }
                 Ok(())
             });
-            assert!(matches!(
-                err,
-                Err(StoreError::Backend(ref m)) if m.contains("child sync fail")
-            ));
+            assert_eq!(err, Err(child_sync_err));
 
             // Missing parent directory fails DirAnchor::open across locking entry points.
             let missing_dir = base.path().join("no-such-dir");
             let missing_file = missing_dir.join("event_log.jsonl");
-            assert!(
-                LockedFile::try_open_existing_locked_with_hook(&missing_file, "open", || {})
-                    .is_err()
-            );
+            assert!(LockedFile::try_open_existing_locked_with_hook(&missing_file, || {}).is_err());
             assert!(
                 LockedFile::create_new_locked_result_with_ops(
                     &missing_file,
-                    "create",
                     |_| {},
                     LockedFile::lock_ref,
                     hard_link_path,
@@ -2008,9 +2062,7 @@ mod file_event_log_store {
                 )
                 .is_err()
             );
-            assert!(
-                LockedFile::open_or_create_locked_with_hook(&missing_file, "open", |_| {}).is_err()
-            );
+            assert!(LockedFile::open_or_create_locked_with_hook(&missing_file, |_| {}).is_err());
 
             // Pre-open stale DirAnchor fails ensure_matches inside try_open_existing_locked_in_dir.
             let stale_dir = base.path().join("stale-dir");
@@ -2024,7 +2076,6 @@ mod file_event_log_store {
                     &stale_anchor,
                     &stale_dir,
                     &stale_dir.join("event_log.jsonl"),
-                    "open",
                     &mut || {},
                 )
                 .is_err()
@@ -2037,7 +2088,7 @@ mod file_event_log_store {
             let raced_file = raced_dir.join("event_log.jsonl");
             fs::write(&raced_file, b"").ok()?;
             assert!(
-                LockedFile::try_open_existing_locked_with_hook(&raced_file, "open", || {
+                LockedFile::try_open_existing_locked_with_hook(&raced_file, || {
                     drop(fs::rename(&raced_dir, &raced_moved));
                     drop(fs::create_dir_all(&raced_dir));
                 })
@@ -2051,7 +2102,6 @@ mod file_event_log_store {
             let link_file = link_dir.join("event_log.jsonl");
             let link_err = LockedFile::create_new_locked_result_with_ops(
                 &link_file,
-                "create",
                 |_| {},
                 LockedFile::lock_ref,
                 |_src, _dst| {
@@ -2080,8 +2130,7 @@ mod file_event_log_store {
             let ro_dir = base.path().join("readonly-dir");
             fs::create_dir_all(&ro_dir).ok()?;
             fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).ok()?;
-            let create_res =
-                LockedFile::create_new_locked(&ro_dir.join("event_log.jsonl"), "create");
+            let create_res = LockedFile::create_new_locked(&ro_dir.join("event_log.jsonl"));
             let pair_res = SessionPersistence::open_readonly(&ro_dir)
                 .ok()?
                 .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Ok(()));
@@ -2199,12 +2248,15 @@ mod context_store_persistence {
             );
 
             // Invalid path with no file name and non-directory parent fail closed.
-            assert!(matches!(save_context_store("", &empty_store), Err(StoreError::Backend(_))));
+            assert_eq!(
+                save_context_store("", &empty_store),
+                Err(StoreError::InvalidPath(StorePathError::InvalidFileName))
+            );
             let blocker = dir.path().join("blocker");
             fs::write(&blocker, b"x").ok()?;
             assert!(matches!(
                 save_context_store(blocker.join(CONTEXTS_FILE_NAME), &empty_store),
-                Err(StoreError::Backend(_))
+                Err(StoreError::Io { .. })
             ));
 
             // Encoder errors: failing Serialize and byte limit.
@@ -2224,7 +2276,7 @@ mod context_store_persistence {
                     &dir.path().join("target.json"),
                     b"{}",
                 ),
-                Err(StoreError::Backend(_))
+                Err(StoreError::Io { op: StoreIoOp::OpenFile, .. })
             ));
             // Write failure removes temporary file cleanly before returning error.
             let ro_tmp = dir.path().join("ro-write.tmp");
@@ -2237,7 +2289,7 @@ mod context_store_persistence {
                     &dir.path().join("never-created.json"),
                     b"{}",
                 ),
-                Err(StoreError::Backend(_))
+                Err(StoreError::Io { op: StoreIoOp::WriteFile, .. })
             ));
             assert!(!ro_tmp.exists());
 
@@ -2246,19 +2298,19 @@ mod context_store_persistence {
             let tmp_path = dir.path().join("rename-src.tmp");
             assert!(matches!(
                 write_temp_and_rename(&tmp_path, &target_dir, b"{}"),
-                Err(StoreError::Backend(_))
+                Err(StoreError::Io { op: StoreIoOp::RenameFile, .. })
             ));
             assert!(!tmp_path.exists());
 
             // Load errors: bad path (null byte), directory read error, byte cap, truncated, corrupt, unknown field, duplicate ID.
             assert!(matches!(
                 load_context_store::<String>("bad\0path"),
-                Err(StoreError::Backend(_))
+                Err(StoreError::Io { op: StoreIoOp::OpenFile, .. })
             ));
-            assert!(matches!(
+            assert_eq!(
                 load_context_store::<String>(&target_dir),
-                Err(StoreError::Backend(_))
-            ));
+                Err(StoreError::InvalidPath(StorePathError::NotARegularFile))
+            );
 
             let bad_file = dir.path().join("bad_contexts.json");
             for invalid in [
@@ -2271,7 +2323,10 @@ mod context_store_persistence {
                 fs::write(&bad_file, invalid).ok()?;
                 assert!(matches!(
                     load_context_store::<String>(&bad_file),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextSnapshot,
+                        ..
+                    })
                 ));
             }
 
@@ -2280,10 +2335,14 @@ mod context_store_persistence {
                 br#"{"next_id":2,"entries":[{"id":1,"context":["oversized-payload"]}]}"#,
             )
             .ok()?;
-            assert!(matches!(
+            assert_eq!(
                 load_context_store_with_limit::<String>(&bad_file, 16),
-                Err(StoreError::Backend(_))
-            ));
+                Err(StoreError::CorruptLog {
+                    artifact: PersistedArtifactKind::ContextSnapshot,
+                    reason: CorruptLogReason::SnapshotTooLarge,
+                    line: None,
+                })
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -2336,10 +2395,10 @@ mod context_store_persistence {
             64,
             Path::new("contexts.json"),
         );
-        assert!(matches!(
+        assert_eq!(
             res,
-            Err(StoreError::Backend(ref msg)) if msg.contains("read context store")
-        ));
+            Err(StoreError::Io { op: StoreIoOp::ReadFile, kind: StoreIoErrorKind::Other })
+        );
     }
 }
 
@@ -2350,7 +2409,10 @@ mod session_persistence {
     fn manages_event_log_and_context_store_in_one_directory() {
         let checked = (|| -> Option<()> {
             let dir = TempSessionDir::new("session-bundle").ok()?;
-            assert!(matches!(SessionPersistence::open(""), Err(StoreError::Backend(_))));
+            assert_eq!(
+                SessionPersistence::open(""),
+                Err(StoreError::InvalidPath(StorePathError::EmptyPath))
+            );
 
             let bundle = SessionPersistence::open(dir.path()).ok()?;
             assert_eq!(bundle.clone(), bundle);
@@ -2431,10 +2493,7 @@ mod session_persistence {
                     .open(bundle.context_log_path())
                     .ok()?;
                 ctx_holder.try_lock().ok()?;
-                assert!(matches!(
-                    bundle.open_session_logs::<String>(),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
+                assert_eq!(bundle.open_session_logs::<String>().err(), Some(StoreError::LockHeld));
                 drop(ctx_holder.unlock());
                 drop(ctx_holder);
                 assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
@@ -2447,10 +2506,7 @@ mod session_persistence {
                     .open(bundle.event_log_path())
                     .ok()?;
                 ev_holder.try_lock().ok()?;
-                assert!(matches!(
-                    bundle.open_session_logs::<String>(),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
+                assert_eq!(bundle.open_session_logs::<String>().err(), Some(StoreError::LockHeld));
                 drop(ev_holder.unlock());
                 drop(ev_holder);
                 assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
@@ -2512,7 +2568,6 @@ mod session_persistence {
                 let mut pre_ack_ok = false;
                 let locked = super::super::super::LockedFile::create_new_locked_with_hook(
                     &target,
-                    "create event log",
                     |tmp_path| {
                         if pre_tx.send(tmp_path.to_path_buf()).is_ok() {
                             pre_ack_ok = ack_rx.recv().is_ok();
@@ -2546,18 +2601,26 @@ mod session_persistence {
                 let dir_event = TempSessionDir::new("session-logs-corrupt-event").ok()?;
                 let persistence_event = SessionPersistence::open(dir_event.path()).ok()?;
                 fs::write(dir_event.path().join("event_log.jsonl"), b"{not-json}\n").ok()?;
-                assert!(matches!(
-                    persistence_event.open_session_logs::<String>(),
-                    Err(StoreError::Backend(_))
-                ));
+                assert_eq!(
+                    persistence_event.open_session_logs::<String>().err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::EventLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
 
                 let dir_ctx = TempSessionDir::new("session-logs-corrupt-ctx").ok()?;
                 let persistence_ctx = SessionPersistence::open(dir_ctx.path()).ok()?;
                 fs::write(dir_ctx.path().join("contexts.jsonl"), b"{not-json}\n").ok()?;
-                assert!(matches!(
-                    persistence_ctx.open_session_logs::<String>(),
-                    Err(StoreError::Backend(_))
-                ));
+                assert_eq!(
+                    persistence_ctx.open_session_logs::<String>().err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -2597,14 +2660,13 @@ mod session_persistence {
                 let ev_bytes_before = fs::read(bundle.event_log_path()).ok()?;
                 let ctx_bytes_before = fs::read(bundle.context_log_path()).ok()?;
 
-                let guard_res =
-                    bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
-                        Err(StoreError::Backend("guard refused".to_owned()))
-                    });
-                assert!(matches!(
-                    guard_res,
-                    Err(StoreError::Backend(ref msg)) if msg == "guard refused"
-                ));
+                let guard_err = StoreError::Io {
+                    op: StoreIoOp::OpenFile,
+                    kind: StoreIoErrorKind::PermissionDenied,
+                };
+                let guard_res = bundle
+                    .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Err(guard_err));
+                assert_eq!(guard_res.err(), Some(guard_err));
                 assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_bytes_before);
                 assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_bytes_before);
 
@@ -2635,7 +2697,6 @@ mod session_persistence {
                 let mut holder: Option<fs::File> = None;
                 let res_locked = super::super::super::LockedFile::open_or_create_locked_with_hook(
                     &raced_locked,
-                    "open raced log",
                     |_| {
                         if let Ok(f) = fs::OpenOptions::new()
                             .create_new(true)
@@ -2648,16 +2709,12 @@ mod session_persistence {
                         }
                     },
                 );
-                assert!(matches!(
-                    res_locked,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
+                assert_eq!(res_locked.err(), Some(StoreError::LockHeld));
                 drop(holder);
 
                 let raced_unlocked = dir.path().join("raced_unlocked.jsonl");
                 let res_unlocked = super::super::super::LockedFile::open_or_create_locked_with_hook(
                     &raced_unlocked,
-                    "open raced unlocked log",
                     |_| {
                         drop(fs::write(&raced_unlocked, b""));
                     },
@@ -2670,10 +2727,12 @@ mod session_persistence {
                 let ctx_path = bundle.context_log_path();
                 let pair_res =
                     bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
-                        fs::write(&ctx_path, b"raced")
-                            .map_err(|err| StoreError::Backend(err.to_string()))
+                        fs::write(&ctx_path, b"raced").map_err(|err| StoreError::Io {
+                            op: StoreIoOp::WriteFile,
+                            kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                        })
                     });
-                assert!(matches!(pair_res, Err(StoreError::Backend(_))));
+                assert!(matches!(pair_res, Err(StoreError::Io { op: StoreIoOp::LinkFile, .. })));
                 assert!(!bundle.event_log_path().exists());
                 assert_eq!(fs::read(&ctx_path).ok().as_deref(), Some(&b"raced"[..]));
                 Some(())
@@ -2703,11 +2762,13 @@ mod session_persistence {
                             remove: remove_path,
                         },
                     );
-                assert!(matches!(
-                    res_ev,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("truncate incomplete trailing event log line")
-                ));
+                assert_eq!(
+                    res_ev.err(),
+                    Some(StoreError::Io {
+                        op: StoreIoOp::TruncateFile,
+                        kind: StoreIoErrorKind::Other,
+                    })
+                );
                 assert!(!bundle_ev.context_log_path().exists());
                 assert_eq!(
                     fs::read(bundle_ev.event_log_path()).ok().as_deref(),
@@ -2731,11 +2792,13 @@ mod session_persistence {
                             remove: remove_path,
                         },
                     );
-                assert!(matches!(
-                    res_ctx,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("truncate incomplete trailing context log line")
-                ));
+                assert_eq!(
+                    res_ctx.err(),
+                    Some(StoreError::Io {
+                        op: StoreIoOp::TruncateFile,
+                        kind: StoreIoErrorKind::Other,
+                    })
+                );
                 assert!(!bundle_ctx.event_log_path().exists());
                 assert_eq!(
                     fs::read(bundle_ctx.context_log_path()).ok().as_deref(),
@@ -2756,27 +2819,24 @@ mod session_persistence {
                 let dir_sync = TempSessionDir::new("rollback-sync-dir").ok()?;
                 let bundle_sync = SessionPersistence::open(dir_sync.path()).ok()?;
                 let mut sync_calls = 0usize;
+                let sync_err = StoreError::Io {
+                    op: StoreIoOp::SyncDirectory,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
                 let res_sync = bundle_sync
                     .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                         |_, _, _| Ok(()),
                         PairMaterializeOps {
                             sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
                                 sync_calls += 1;
-                                if sync_calls == 1 {
-                                    Err(StoreError::Backend("simulated dir sync fail".into()))
-                                } else {
-                                    anchor.sync_all(d)
-                                }
+                                if sync_calls == 1 { Err(sync_err) } else { anchor.sync_all(d) }
                             },
                             truncate: super::super::super::truncate_and_sync_file,
                             remove: remove_path,
                         },
                     );
                 assert_eq!(sync_calls, 2);
-                assert!(matches!(
-                    res_sync,
-                    Err(StoreError::Backend(ref msg)) if msg == "simulated dir sync fail"
-                ));
+                assert_eq!(res_sync.err(), Some(sync_err));
                 assert!(!bundle_sync.event_log_path().exists());
                 assert!(!bundle_sync.context_log_path().exists());
 
@@ -2787,9 +2847,7 @@ mod session_persistence {
                     .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                         |_, _, _| Ok(()),
                         PairMaterializeOps {
-                            sync_dir: |_: &super::super::super::DirAnchor, _: &Path| {
-                                Err(StoreError::Backend("primary sync fail".to_owned()))
-                            },
+                            sync_dir: |_: &super::super::super::DirAnchor, _: &Path| Err(sync_err),
                             truncate: super::super::super::truncate_and_sync_file,
                             remove: |_: &Path| {
                                 Err(io::Error::new(
@@ -2799,13 +2857,13 @@ mod session_persistence {
                             },
                         },
                     );
-                assert!(matches!(
-                    res_clean,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("primary sync fail")
-                            && msg.contains("failed to roll back logs")
-                            && msg.contains("unlink denied")
-                ));
+                assert_eq!(
+                    res_clean.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -2830,34 +2888,30 @@ mod session_persistence {
                 let p_lock_ok = dir.path().join("lock_fail_ok.jsonl");
                 let err_lock_ok = LockedFile::create_new_locked_with_ops(
                     &p_lock_ok,
-                    "create lock fail",
                     |_| {},
-                    |_, _| Err(StoreError::Backend("lock refused".to_owned())),
+                    |_, _| Err(StoreError::LockHeld),
                     remove_path,
                 );
-                assert!(matches!(
-                    err_lock_ok,
-                    Err(StoreError::Backend(ref msg)) if msg == "lock refused"
-                ));
+                assert_eq!(err_lock_ok.err(), Some(StoreError::LockHeld));
 
                 let p_lock_err = dir.path().join("lock_fail_clean_err.jsonl");
                 let err_lock_clean = LockedFile::create_new_locked_with_ops(
                     &p_lock_err,
-                    "create lock fail",
                     |_| {},
-                    |_, _| Err(StoreError::Backend("lock refused".to_owned())),
+                    |_, _| Err(StoreError::LockHeld),
                     |_: &Path| Err(io::Error::other("tmp unlink failed")),
                 );
-                assert!(matches!(
-                    err_lock_clean,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("lock refused") && msg.contains("tmp unlink failed")
-                ));
+                assert_eq!(
+                    err_lock_clean.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::LockHeld),
+                        phase: StoreRollbackPhase::TempFileCleanup,
+                    })
+                );
 
                 let p_unlink_rb = dir.path().join("unlink_rb.jsonl");
                 let err_unlink_rb = LockedFile::create_new_locked_with_ops(
                     &p_unlink_rb,
-                    "create unlink rb",
                     |_| {},
                     LockedFile::lock_ref,
                     |p: &Path| {
@@ -2868,41 +2922,45 @@ mod session_persistence {
                         }
                     },
                 );
-                assert!(matches!(
-                    err_unlink_rb,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("tmp remove denied")
-                ));
+                assert_eq!(
+                    err_unlink_rb.err(),
+                    Some(StoreError::Io {
+                        op: StoreIoOp::RemoveFile,
+                        kind: StoreIoErrorKind::Other
+                    })
+                );
                 assert!(!p_unlink_rb.exists());
 
                 let p_unlink_rb_err = dir.path().join("unlink_rb_err.jsonl");
                 let err_unlink_rb_err = LockedFile::create_new_locked_with_ops(
                     &p_unlink_rb_err,
-                    "create unlink rb err",
                     |_| {},
                     LockedFile::lock_ref,
                     |_: &Path| Err(io::Error::other("all unlinks denied")),
                 );
-                assert!(matches!(
-                    err_unlink_rb_err,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("remove temporary log file")
-                            && msg.contains("roll back newly created log")
-                ));
+                assert_eq!(
+                    err_unlink_rb_err.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
 
                 let p_exists = dir.path().join("already_exists.jsonl");
                 fs::write(&p_exists, b"").ok()?;
                 let err_link_clean = LockedFile::create_new_locked_with_ops(
                     &p_exists,
-                    "create existing",
                     |_| {},
                     LockedFile::lock_ref,
                     |_: &Path| Err(io::Error::other("cleanup failed after link")),
                 );
-                assert!(matches!(
-                    err_link_clean,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("cleanup failed after link")
-                ));
+                assert_eq!(
+                    err_link_clean.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::TempFileCleanup,
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -2919,27 +2977,25 @@ mod session_persistence {
                 let p_leaked = dir.path().join("leaked_cleanup.jsonl");
                 let err_leaked = LockedFile::open_or_create_locked_with_ops(
                     &p_leaked,
-                    "open leaked log",
                     || {},
                     |_| {},
                     LockedFile::lock_ref,
                     super::super::super::hard_link_path,
                     |_: &Path| Err(io::Error::other("all unlinks denied")),
                 );
-                assert!(matches!(
-                    err_leaked,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("remove temporary log file")
-                            && msg.contains("roll back newly created log")
-                            && msg.contains("all unlinks denied")
-                ));
+                assert_eq!(
+                    err_leaked.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 assert!(p_leaked.is_file());
 
                 // 2. AlreadyExists with failing temp cleanup MUST NOT fall back and swallow it.
                 let p_raced_clean = dir.path().join("raced_cleanup.jsonl");
                 let err_raced_clean = LockedFile::open_or_create_locked_with_ops(
                     &p_raced_clean,
-                    "open raced cleanup log",
                     || {},
                     |_| {
                         drop(fs::write(&p_raced_clean, b"competitor"));
@@ -2948,30 +3004,28 @@ mod session_persistence {
                     super::super::super::hard_link_path,
                     |_: &Path| Err(io::Error::other("temp cleanup denied")),
                 );
-                assert!(matches!(
-                    err_raced_clean,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("remove temporary log file")
-                            && msg.contains("temp cleanup denied")
-                ));
+                assert_eq!(
+                    err_raced_clean.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::TempFileCleanup,
+                    })
+                );
 
                 // 3. Non-AlreadyExists hard_link failure returns Fatal without falling back.
                 let p_non_exists = dir.path().join("non_exists_link.jsonl");
                 let err_non_exists = LockedFile::open_or_create_locked_with_ops(
                     &p_non_exists,
-                    "open missing tmp log",
                     || {},
                     |_| {},
                     LockedFile::lock_ref,
                     |_, _| Err(io::Error::other("simulated hard_link failure")),
                     super::super::super::remove_path,
                 );
-                assert!(matches!(
-                    err_non_exists,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("open missing tmp log")
-                            && msg.contains("simulated hard_link failure")
-                ));
+                assert_eq!(
+                    err_non_exists.err(),
+                    Some(StoreError::Io { op: StoreIoOp::LinkFile, kind: StoreIoErrorKind::Other })
+                );
 
                 // 4. Clean AlreadyExists falls back, and surfaces AlreadyExists on Unix if
                 //    a competitor unlinks the file before fallback lock completes.
@@ -2980,7 +3034,6 @@ mod session_persistence {
                     let p_vanished = dir.path().join("vanished_competitor.jsonl");
                     let err_vanished = LockedFile::open_or_create_locked_with_hooks(
                         &p_vanished,
-                        "open vanished competitor log",
                         || {
                             drop(fs::remove_file(&p_vanished));
                         },
@@ -2988,11 +3041,13 @@ mod session_persistence {
                             drop(fs::write(&p_vanished, b"transient"));
                         },
                     );
-                    assert!(matches!(
-                        err_vanished,
-                        Err(StoreError::Backend(ref msg))
-                            if msg.contains("open vanished competitor log")
-                    ));
+                    assert_eq!(
+                        err_vanished.err(),
+                        Some(StoreError::Io {
+                            op: StoreIoOp::LinkFile,
+                            kind: StoreIoErrorKind::AlreadyExists,
+                        })
+                    );
                 }
                 Some(())
             })();
@@ -3010,7 +3065,6 @@ mod session_persistence {
                 let p_unconfirmed = dir.path().join("unconfirmed_tmp_remove.jsonl");
                 let err_unconfirmed = LockedFile::open_or_create_locked_with_ops(
                     &p_unconfirmed,
-                    "open unconfirmed remove log",
                     || {},
                     |_| {},
                     LockedFile::lock_ref,
@@ -3021,16 +3075,14 @@ mod session_persistence {
                     },
                     super::super::super::remove_path,
                 );
-                assert!(matches!(
-                    err_unconfirmed,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("missing before ownership-verified removal")
-                ));
+                assert_eq!(
+                    err_unconfirmed.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::TempFile))
+                );
 
                 let p_notfound_rm = dir.path().join("notfound_rm_fallback.jsonl");
                 let err_notfound_rm = LockedFile::open_or_create_locked_with_ops(
                     &p_notfound_rm,
-                    "open notfound remove log",
                     || {},
                     |_| {},
                     LockedFile::lock_ref,
@@ -3043,11 +3095,10 @@ mod session_persistence {
                         Err(io::Error::new(io::ErrorKind::NotFound, "already unlinked"))
                     },
                 );
-                assert!(matches!(
-                    err_notfound_rm,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("missing before ownership-verified removal")
-                ));
+                assert_eq!(
+                    err_notfound_rm.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::TempFile))
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3063,7 +3114,6 @@ mod session_persistence {
                 let mut captured_hijacked: Option<PathBuf> = None;
                 let err_hijacked = LockedFile::open_or_create_locked_with_hooks(
                     &p_hijacked,
-                    "open hijacked log",
                     || {},
                     |tmp_path| {
                         captured_hijacked = Some(tmp_path.to_path_buf());
@@ -3071,12 +3121,10 @@ mod session_persistence {
                         drop(fs::write(tmp_path, b"hijacked"));
                     },
                 );
-                assert!(matches!(
-                    err_hijacked,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("open hijacked log")
-                            && msg.contains("unlinked or replaced")
-                ));
+                assert_eq!(
+                    err_hijacked.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::TempFile))
+                );
                 assert!(!p_hijacked.exists());
                 let hijacked_tmp = captured_hijacked?;
                 assert_eq!(fs::read(&hijacked_tmp).ok().as_deref(), Some(&b"hijacked"[..]));
@@ -3093,8 +3141,10 @@ mod session_persistence {
                 let ctx_path = bundle.context_log_path();
                 let pair_err = bundle.open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                     |_, _, _| {
-                        fs::write(&ctx_path, b"raced")
-                            .map_err(|err| StoreError::Backend(err.to_string()))
+                        fs::write(&ctx_path, b"raced").map_err(|err| StoreError::Io {
+                            op: StoreIoOp::WriteFile,
+                            kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                        })
                     },
                     super::super::super::PairMaterializeOps {
                         sync_dir: super::super::super::DirAnchor::sync_all,
@@ -3102,12 +3152,13 @@ mod session_persistence {
                         remove: |_: &Path| Err(io::Error::other("event rollback denied")),
                     },
                 );
-                assert!(matches!(
-                    pair_err,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("roll back newly created event log")
-                            && msg.contains("event rollback denied")
-                ));
+                assert_eq!(
+                    pair_err.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
 
                 let dir = TempSessionDir::new("snapshot-cleanup-err").ok()?;
                 fs::create_dir_all(dir.path()).ok()?;
@@ -3121,10 +3172,13 @@ mod session_persistence {
                     b"{}",
                     |_: &Path| Err(io::Error::other("ro tmp remove fail")),
                 );
-                assert!(matches!(
+                assert_eq!(
                     err_wr,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("ro tmp remove fail")
-                ));
+                    Err(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::TempFileCleanup,
+                    })
+                );
 
                 let target_dir = dir.path().join("rename-target-dir");
                 fs::create_dir_all(&target_dir).ok()?;
@@ -3138,10 +3192,13 @@ mod session_persistence {
                     b"{}",
                     |_: &Path| Err(io::Error::other("rn tmp remove fail")),
                 );
-                assert!(matches!(
+                assert_eq!(
                     err_rn,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("rn tmp remove fail")
-                ));
+                    Err(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::TempFileCleanup,
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3165,9 +3222,12 @@ mod session_persistence {
                 let (ev_store, ctx_log, _) = bundle
                     .open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
                         // Redirect `current` symlink from dir_a to dir_b mid-initialization!
-                        fs::remove_file(&link)
-                            .and_then(|()| symlink(&dir_b, &link))
-                            .map_err(|err| StoreError::Backend(err.to_string()))
+                        fs::remove_file(&link).and_then(|()| symlink(&dir_b, &link)).map_err(
+                            |err| StoreError::Io {
+                                op: StoreIoOp::RemoveFile,
+                                kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                            },
+                        )
                     })
                     .ok()?;
 
@@ -3204,12 +3264,15 @@ mod session_persistence {
                 let res1 = b1.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
                     fs::rename(b1.event_log_path(), &moved_ev)
                         .and_then(|()| fs::write(b1.event_log_path(), rep_ev))
-                        .map_err(|err| StoreError::Backend(err.to_string()))
+                        .map_err(|err| StoreError::Io {
+                            op: StoreIoOp::RenameFile,
+                            kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                        })
                 });
-                assert!(matches!(
-                    res1,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
-                ));
+                assert_eq!(
+                    res1.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+                );
                 assert_eq!(fs::read(&moved_ev).ok().as_deref(), Some(&torn_orig[..]));
                 assert_eq!(fs::read(b1.event_log_path()).ok().as_deref(), Some(&rep_ev[..]));
                 assert!(!b1.context_log_path().exists());
@@ -3222,12 +3285,15 @@ mod session_persistence {
                 let res2 = b2.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
                     fs::remove_file(b2.context_log_path())
                         .and_then(|()| fs::write(b2.context_log_path(), rep_ctx))
-                        .map_err(|err| StoreError::Backend(err.to_string()))
+                        .map_err(|err| StoreError::Io {
+                            op: StoreIoOp::RemoveFile,
+                            kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                        })
                 });
-                assert!(matches!(
-                    res2,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
-                ));
+                assert_eq!(
+                    res2.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+                );
                 assert_eq!(fs::read(b2.context_log_path()).ok().as_deref(), Some(&rep_ctx[..]));
                 assert!(!b2.event_log_path().exists());
 
@@ -3253,10 +3319,13 @@ mod session_persistence {
                             remove: remove_path,
                         },
                     );
-                assert!(matches!(
-                    res3,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
-                ));
+                assert_eq!(
+                    res3.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::IdentityLost),
+                        phase: StoreRollbackPhase::DirectoryIdentityCheck,
+                    })
+                );
                 assert!(!state3.join(EVENT_LOG_FILE_NAME).exists());
                 assert!(!state3.join(CONTEXT_LOG_FILE_NAME).exists());
                 assert!(old3.join(EVENT_LOG_FILE_NAME).is_file());
@@ -3301,10 +3370,7 @@ mod session_persistence {
                     },
                 );
                 assert_eq!(truncate_calls, 1);
-                assert!(matches!(
-                    res,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
-                ));
+                assert_eq!(res.err(), Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile)));
                 // Moved original torn context file was NOT truncated, and replacement stays intact.
                 assert_eq!(fs::read(&moved_ctx).ok().as_deref(), Some(&torn_ctx[..]));
                 assert_eq!(fs::read(bundle.context_log_path()).ok().as_deref(), Some(&rep_ctx[..]));
@@ -3340,7 +3406,10 @@ mod session_persistence {
                             if sync_count4 == 1 {
                                 fs::rename(dir.join(EVENT_LOG_FILE_NAME), &moved_ev4)
                                     .and_then(|()| fs::write(dir.join(EVENT_LOG_FILE_NAME), rep_ev))
-                                    .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                    .map_err(|err| StoreError::Io {
+                                        op: StoreIoOp::RenameFile,
+                                        kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                                    })?;
                             }
                             Ok(())
                         },
@@ -3348,10 +3417,10 @@ mod session_persistence {
                         remove: remove_path,
                     },
                 );
-                assert!(matches!(
-                    res4,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
-                ));
+                assert_eq!(
+                    res4.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+                );
                 assert_eq!(fs::read(&moved_ev4).ok().as_deref(), Some(&torn_orig[..]));
                 assert_eq!(fs::read(b4.event_log_path()).ok().as_deref(), Some(&rep_ev[..]));
                 assert!(!b4.context_log_path().exists());
@@ -3370,7 +3439,10 @@ mod session_persistence {
                             if sync_count5 == 1 {
                                 fs::remove_file(dir.join(EVENT_LOG_FILE_NAME))
                                     .and_then(|()| fs::write(dir.join(EVENT_LOG_FILE_NAME), rep_ev))
-                                    .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                    .map_err(|err| StoreError::Io {
+                                        op: StoreIoOp::RemoveFile,
+                                        kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                                    })?;
                             }
                             Ok(())
                         },
@@ -3378,12 +3450,13 @@ mod session_persistence {
                         remove: remove_path,
                     },
                 );
-                assert!(matches!(
-                    res5,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("unlinked or replaced")
-                            && msg.contains("refused to roll back replaced log")
-                ));
+                assert_eq!(
+                    res5.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::IdentityLost),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 assert_eq!(fs::read(b5.event_log_path()).ok().as_deref(), Some(&rep_ev[..]));
                 assert!(!b5.context_log_path().exists());
                 Some(())
@@ -3416,9 +3489,9 @@ mod session_persistence {
                         commit_dir = Some(canonical_dir.to_path_buf());
                         verify_logs()?;
                         let ev_probe = File::open(canonical_dir.join(EVENT_LOG_FILE_NAME))
-                            .map_err(|err| StoreError::Backend(err.to_string()))?;
+                            .map_err(map_io(StoreIoOp::OpenFile))?;
                         let ctx_probe = File::open(canonical_dir.join(CONTEXT_LOG_FILE_NAME))
-                            .map_err(|err| StoreError::Backend(err.to_string()))?;
+                            .map_err(map_io(StoreIoOp::OpenFile))?;
                         assert!(matches!(
                             ev_probe.try_lock_shared(),
                             Err(fs::TryLockError::WouldBlock)
@@ -3428,14 +3501,14 @@ mod session_persistence {
                             Err(fs::TryLockError::WouldBlock)
                         ));
                         drop((ev_probe, ctx_probe));
-                        Err(StoreError::Backend("binding publish failed".to_owned()))
+                        Err(io_err(StoreIoOp::WriteFile, StoreIoErrorKind::Interrupted))
                     },
                     |()| Ok(()),
                 );
-                assert!(matches!(
-                    res,
-                    Err(StoreError::Backend(ref msg)) if msg == "binding publish failed"
-                ));
+                assert_eq!(
+                    res.err(),
+                    Some(io_err(StoreIoOp::WriteFile, StoreIoErrorKind::Interrupted))
+                );
                 assert_eq!(guard_dir, commit_dir);
                 assert!(!bundle.event_log_path().exists());
                 assert!(!bundle.context_log_path().exists());
@@ -3447,7 +3520,7 @@ mod session_persistence {
                         |canonical_dir, verify_logs| {
                             verify_logs()?;
                             fs::write(canonical_dir.join("marker.json"), b"{}")
-                                .map_err(|err| StoreError::Backend(err.to_string()))
+                                .map_err(map_io(StoreIoOp::WriteFile))
                         },
                         |()| Ok(()),
                     )
@@ -3459,16 +3532,14 @@ mod session_persistence {
                 // 3. Existing logs are NOT unlinked when commit fails.
                 let ev_before = fs::read(bundle.event_log_path()).ok()?;
                 let ctx_before = fs::read(bundle.context_log_path()).ok()?;
+                let post_existing_err = io_err(StoreIoOp::WriteFile, StoreIoErrorKind::TimedOut);
                 let existing_res = bundle
                     .open_session_logs_with_commit::<String, StoreError, _, _, _, ()>(
                         |_, _, _| Ok(()),
-                        |_, _| Err(StoreError::Backend("post-existing commit fail".to_owned())),
+                        |_, _| Err(post_existing_err),
                         |()| Ok(()),
                     );
-                assert!(matches!(
-                    existing_res,
-                    Err(StoreError::Backend(ref msg)) if msg == "post-existing commit fail"
-                ));
+                assert_eq!(existing_res.err(), Some(post_existing_err));
                 assert_eq!(fs::read(bundle.event_log_path()).ok()?, ev_before);
                 assert_eq!(fs::read(bundle.context_log_path()).ok()?, ctx_before);
 
@@ -3478,7 +3549,7 @@ mod session_persistence {
                 let cleanup_res = err_bundle
                     .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                         |_, _, _| Ok(()),
-                        |_, _| Err(StoreError::Backend("commit boom".to_owned())),
+                        |_, _| Err(io_err(StoreIoOp::WriteFile, StoreIoErrorKind::Interrupted)),
                         |()| Ok(()),
                         super::super::super::PairMaterializeOps {
                             sync_dir: super::super::super::DirAnchor::sync_all,
@@ -3487,13 +3558,13 @@ mod session_persistence {
                         },
                         |_: &Path| Err(io::Error::other("rollback unlink denied")),
                     );
-                assert!(matches!(
-                    cleanup_res,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("commit boom")
-                            && msg.contains("failed to roll back logs")
-                            && msg.contains("rollback unlink denied")
-                ));
+                assert_eq!(
+                    cleanup_res.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: None,
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3509,10 +3580,14 @@ mod session_persistence {
                 let bundle = SessionPersistence::open(dir.path()).ok()?;
                 let mut sync_calls = 0usize;
                 let mut saw_logs_absent_during_rollback_sync = false;
+                let commit_err = StoreError::Io {
+                    op: StoreIoOp::WriteFile,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
                 let res = bundle
                     .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                         |_, _, _| Ok(()),
-                        |_, _| Err(StoreError::Backend("commit rejected".to_owned())),
+                        |_, _| Err(commit_err),
                         |()| Ok(()),
                         PairMaterializeOps {
                             sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
@@ -3529,10 +3604,7 @@ mod session_persistence {
                         },
                         remove_path,
                     );
-                assert!(matches!(
-                    res,
-                    Err(StoreError::Backend(ref msg)) if msg == "commit rejected"
-                ));
+                assert_eq!(res.err(), Some(commit_err));
                 assert_eq!(sync_calls, 2);
                 assert!(saw_logs_absent_during_rollback_sync);
 
@@ -3543,7 +3615,7 @@ mod session_persistence {
                 let res_err = bundle_err
                     .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                         |_, _, _| Ok(()),
-                        |_, _| Err(StoreError::Backend("commit rejected".to_owned())),
+                        |_, _| Err(commit_err),
                         |()| Ok(()),
                         PairMaterializeOps {
                             sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
@@ -3551,7 +3623,10 @@ mod session_persistence {
                                 if err_sync_calls == 1 {
                                     anchor.sync_all(d)
                                 } else {
-                                    Err(StoreError::Backend("rollback fsync failed".to_owned()))
+                                    Err(StoreError::Io {
+                                        op: StoreIoOp::SyncDirectory,
+                                        kind: StoreIoErrorKind::TimedOut,
+                                    })
                                 }
                             },
                             truncate: truncate_and_sync_file,
@@ -3560,14 +3635,13 @@ mod session_persistence {
                         remove_path,
                     );
                 assert_eq!(err_sync_calls, 2);
-                assert!(matches!(
-                    res_err,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("commit rejected")
-                            && msg.contains("failed to roll back logs")
-                            && msg.contains("sync directory")
-                            && msg.contains("rollback fsync failed")
-                ));
+                assert_eq!(
+                    res_err.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: None,
+                        phase: StoreRollbackPhase::DirectorySync,
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -3583,10 +3657,14 @@ mod session_persistence {
                 let existing_bundle = SessionPersistence::open(existing_dir.path()).ok()?;
                 drop(existing_bundle.open_session_logs::<String>().ok()?);
                 let mut existing_sync_calls = 0usize;
+                let existing_commit_err = StoreError::Io {
+                    op: StoreIoOp::WriteFile,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
                 let res_existing = existing_bundle
                     .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                         |_, _, _| Ok(()),
-                        |_, _| Err(StoreError::Backend("existing commit fail".to_owned())),
+                        |_, _| Err(existing_commit_err),
                         |()| Ok(()),
                         PairMaterializeOps {
                             sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
@@ -3598,10 +3676,7 @@ mod session_persistence {
                         },
                         remove_path,
                     );
-                assert!(matches!(
-                    res_existing,
-                    Err(StoreError::Backend(ref msg)) if msg == "existing commit fail"
-                ));
+                assert_eq!(res_existing.err(), Some(existing_commit_err));
                 assert_eq!(existing_sync_calls, 1);
 
                 // 2. Partial-create rollback (event created, context create fails) syncs dir
@@ -3613,25 +3688,31 @@ mod session_persistence {
                 let res_partial = partial_bundle
                     .open_session_logs_with_ops::<String, StoreError, _, _, _, _>(
                         |_, _, _| {
-                            fs::write(&partial_ctx, b"raced")
-                                .map_err(|err| StoreError::Backend(err.to_string()))
+                            fs::write(&partial_ctx, b"raced").map_err(|err| StoreError::Io {
+                                op: StoreIoOp::WriteFile,
+                                kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                            })
                         },
                         PairMaterializeOps {
                             sync_dir: |_: &super::super::super::DirAnchor, _: &Path| {
                                 partial_sync_calls += 1;
-                                Err(StoreError::Backend("partial rollback fsync err".to_owned()))
+                                Err(StoreError::Io {
+                                    op: StoreIoOp::SyncDirectory,
+                                    kind: StoreIoErrorKind::TimedOut,
+                                })
                             },
                             truncate: truncate_and_sync_file,
                             remove: remove_path,
                         },
                     );
                 assert_eq!(partial_sync_calls, 1);
-                assert!(matches!(
-                    res_partial,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("failed to sync directory after rolling back")
-                            && msg.contains("partial rollback fsync err")
-                ));
+                assert_eq!(
+                    res_partial.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::DirectorySync,
+                    })
+                );
                 assert!(!partial_bundle.event_log_path().exists());
                 Some(())
             })();
@@ -3660,18 +3741,18 @@ mod session_persistence {
                     |canonical_dir, _| {
                         fs::rename(canonical_dir, &old)
                             .and_then(|()| fs::rename(&other, canonical_dir))
-                            .map_err(|err| StoreError::Backend(err.to_string()))?;
-                        Err(StoreError::Backend("bindings exist".to_owned()))
+                            .map_err(map_io(StoreIoOp::RenameFile))?;
+                        Err(io_err(StoreIoOp::WriteFile, StoreIoErrorKind::AlreadyExists))
                     },
                     |()| Ok(()),
                 );
-                assert!(matches!(
-                    res,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("bindings exist")
-                            && msg.contains("removed or replaced")
-                            && msg.contains("refused to unlink logs")
-                ));
+                assert_eq!(
+                    res.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: None,
+                        phase: StoreRollbackPhase::DirectoryIdentityCheck,
+                    })
+                );
                 assert_eq!(
                     fs::read(state.join(EVENT_LOG_FILE_NAME)).ok().as_deref(),
                     Some(&other_ev[..])
@@ -3698,23 +3779,23 @@ mod session_persistence {
                         |canonical_dir, _| {
                             fs::rename(canonical_dir, &old2)
                                 .and_then(|()| fs::rename(&empty2, canonical_dir))
-                                .map_err(|err| StoreError::Backend(err.to_string()))?;
+                                .map_err(map_io(StoreIoOp::RenameFile))?;
                             Ok("artifact")
                         },
                         |token| {
                             assert_eq!(token, "artifact");
                             rolled_back_commit = true;
-                            Err(StoreError::Backend("commit rollback refused".to_owned()))
+                            Err(io_err(StoreIoOp::RemoveFile, StoreIoErrorKind::PermissionDenied))
                         },
                     );
                 assert!(rolled_back_commit);
-                assert!(matches!(
-                    res2,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("removed or replaced")
-                            && msg.contains("failed to roll back commit")
-                            && msg.contains("commit rollback refused")
-                ));
+                assert_eq!(
+                    res2.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::IdentityLost),
+                        phase: StoreRollbackPhase::DirectoryIdentityCheck,
+                    })
+                );
                 assert!(!state2.join(EVENT_LOG_FILE_NAME).exists());
                 assert!(!state2.join(CONTEXT_LOG_FILE_NAME).exists());
 
@@ -3731,15 +3812,15 @@ mod session_persistence {
                         |canonical_dir, _, _| {
                             fs::rename(canonical_dir, &old3)
                                 .and_then(|()| fs::rename(&empty3, canonical_dir))
-                                .map_err(|err| StoreError::Backend(err.to_string()))
+                                .map_err(map_io(StoreIoOp::RenameFile))
                         },
                         |_, _| Ok(()),
                         |()| Ok(()),
                     );
-                assert!(matches!(
-                    res3,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
-                ));
+                assert_eq!(
+                    res3.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory))
+                );
                 assert!(!state3.join(EVENT_LOG_FILE_NAME).exists());
                 assert!(!state3.join(CONTEXT_LOG_FILE_NAME).exists());
                 Some(())
@@ -3761,16 +3842,20 @@ mod session_persistence {
                     |dir, _| {
                         fs::remove_file(dir.join(EVENT_LOG_FILE_NAME))
                             .and_then(|()| fs::write(dir.join(EVENT_LOG_FILE_NAME), rep_ev))
-                            .map_err(|err| StoreError::Backend(err.to_string()))
+                            .map_err(|err| StoreError::Io {
+                                op: StoreIoOp::RemoveFile,
+                                kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                            })
                     },
                     |()| Ok(()),
                 );
-                assert!(matches!(
-                    r1,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("unlinked or replaced")
-                            && msg.contains("refused to roll back replaced log")
-                ));
+                assert_eq!(
+                    r1.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::IdentityLost),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 assert_eq!(fs::read(b1.event_log_path()).ok().as_deref(), Some(&rep_ev[..]));
                 assert!(!b1.context_log_path().exists());
 
@@ -3784,16 +3869,20 @@ mod session_persistence {
                     |dir, _| {
                         fs::remove_file(dir.join(CONTEXT_LOG_FILE_NAME))
                             .and_then(|()| fs::write(dir.join(CONTEXT_LOG_FILE_NAME), rep_ctx))
-                            .map_err(|err| StoreError::Backend(err.to_string()))
+                            .map_err(|err| StoreError::Io {
+                                op: StoreIoOp::RemoveFile,
+                                kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                            })
                     },
                     |()| Ok(()),
                 );
-                assert!(matches!(
-                    r2,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("unlinked or replaced")
-                            && msg.contains("refused to roll back replaced log")
-                ));
+                assert_eq!(
+                    r2.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::IdentityLost),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 assert_eq!(fs::read(b2.context_log_path()).ok().as_deref(), Some(&rep_ctx[..]));
                 assert!(!b2.event_log_path().exists());
                 Some(())
@@ -3816,16 +3905,20 @@ mod session_persistence {
                         let moved = dir.join("event_log.orig");
                         fs::rename(&ev, &moved)
                             .and_then(|()| std::os::unix::fs::symlink(&moved, &ev))
-                            .map_err(|err| StoreError::Backend(err.to_string()))
+                            .map_err(|err| StoreError::Io {
+                                op: StoreIoOp::RenameFile,
+                                kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                            })
                     },
                     |()| Ok(()),
                 );
-                assert!(matches!(
-                    r3,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("unlinked or replaced")
-                            && msg.contains("refused to roll back replaced log")
-                ));
+                assert_eq!(
+                    r3.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::IdentityLost),
+                        phase: StoreRollbackPhase::LogRollback,
+                    })
+                );
                 assert!(fs::symlink_metadata(b3.event_log_path()).ok()?.file_type().is_symlink());
                 assert!(b3.dir().join("event_log.orig").is_file());
                 assert!(!b3.context_log_path().exists());
@@ -3847,7 +3940,12 @@ mod session_persistence {
                 let r4 = b4
                     .open_session_logs_with_commit_ops::<String, StoreError, _, _, _, (), _, _, _, _>(
                         |_, _, _| Ok(()),
-                        |_, _| Err(StoreError::Backend("commit rejected".to_owned())),
+                        |_, _| {
+                            Err(StoreError::Io {
+                                op: StoreIoOp::WriteFile,
+                                kind: StoreIoErrorKind::Interrupted,
+                            })
+                        },
                         |()| Ok(()),
                         super::super::super::PairMaterializeOps {
                             sync_dir: |anchor: &super::super::super::DirAnchor, d: &Path| {
@@ -3867,13 +3965,13 @@ mod session_persistence {
                             Ok(())
                         },
                     );
-                assert!(matches!(
-                    r4,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("commit rejected")
-                            && msg.contains("removed or replaced")
-                            && msg.contains("refused to unlink logs")
-                ));
+                assert_eq!(
+                    r4.err(),
+                    Some(StoreError::RollbackFailed {
+                        primary: None,
+                        phase: StoreRollbackPhase::DirectoryIdentityCheck,
+                    })
+                );
                 assert_eq!(sync_calls4, 2);
                 assert_eq!(
                     fs::read(state4.join(CONTEXT_LOG_FILE_NAME)).ok().as_deref(),
@@ -3912,28 +4010,21 @@ mod session_persistence {
                     ),
                     Ok(PathIdentityCheck::Missing)
                 );
-                assert!(matches!(
+                assert_eq!(
                     dir_identity_check(
                         (0, 0),
                         Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
                         d3.path(),
                     ),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("verify session directory")
-                ));
-                assert!(matches!(
-                    ensure_dir_identity_matches(
-                        Err(StoreError::Backend("dir err".into())),
-                        d3.path(),
-                    ),
-                    Err(StoreError::Backend(ref msg)) if msg == "dir err"
-                ));
-                assert!(matches!(
-                    ensure_locked_file_still_at_path_for_check(
-                        Err(StoreError::Backend("file err".into())),
-                        d3.path(),
-                    ),
-                    Err(StoreError::Backend(ref msg)) if msg == "file err"
-                ));
+                    Err(io_err(StoreIoOp::InspectDirectory, StoreIoErrorKind::PermissionDenied))
+                );
+                let dir_err = io_err(StoreIoOp::InspectDirectory, StoreIoErrorKind::Interrupted);
+                assert_eq!(ensure_dir_identity_matches(Err(dir_err), d3.path()), Err(dir_err));
+                let file_err = io_err(StoreIoOp::InspectFile, StoreIoErrorKind::TimedOut);
+                assert_eq!(
+                    ensure_locked_file_still_at_path_for_check(Err(file_err), d3.path()),
+                    Err(file_err)
+                );
                 assert!(DirAnchor::open(&d3.path().join("missing")).is_err());
                 assert!(
                     DirAnchor::open_with(d3.path(), File::open, |_| {
@@ -3942,12 +4033,12 @@ mod session_persistence {
                     .is_err()
                 );
                 assert!(
-                    canonicalize_and_anchor_dir_with(&d3.path().join("missing"), DirAnchor::open,)
+                    canonicalize_and_anchor_dir_with(&d3.path().join("missing"), DirAnchor::open)
                         .is_err()
                 );
                 assert!(
                     canonicalize_and_anchor_dir_with(d3.path(), |_| {
-                        Err(StoreError::Backend("anchor err".into()))
+                        Err(io_err(StoreIoOp::OpenDirectory, StoreIoErrorKind::Interrupted))
                     })
                     .is_err()
                 );
@@ -3957,16 +4048,17 @@ mod session_persistence {
                 fs::remove_file(&ev_path).ok()?;
                 let mut rm = remove_path;
                 let mut sd = DirAnchor::sync_all;
+                let primary_err = io_err(StoreIoOp::WriteFile, StoreIoErrorKind::Interrupted);
                 let res_missing = rollback_single_event_error(
                     &anchor,
                     d3.path(),
                     &ev_file,
                     &ev_path,
-                    StoreError::Backend("primary".into()),
+                    primary_err,
                     &mut rm,
                     &mut sd,
                 );
-                assert_eq!(res_missing, StoreError::Backend("primary".into()));
+                assert_eq!(res_missing, primary_err);
                 let other_dir = d3.parent_path().join("other-anchor");
                 fs::create_dir_all(&other_dir).ok()?;
                 let res_wrong_dir = rollback_single_event_error(
@@ -3974,14 +4066,17 @@ mod session_persistence {
                     &other_dir,
                     &ev_file,
                     &other_dir.join(EVENT_LOG_FILE_NAME),
-                    StoreError::Backend("primary".into()),
+                    primary_err,
                     &mut rm,
                     &mut sd,
                 );
-                assert!(matches!(
+                assert_eq!(
                     res_wrong_dir,
-                    StoreError::Backend(ref msg) if msg.contains("removed or replaced")
-                ));
+                    StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::DirectoryIdentityCheck,
+                    }
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4006,13 +4101,9 @@ mod session_persistence {
                 let (entered_tx, entered_rx) = mpsc::channel();
                 let (done_tx, done_rx) = mpsc::channel();
                 let handle = std::thread::spawn(move || {
-                    let res = LockedFile::create_new_locked_with_hook(
-                        &thread_target,
-                        "create event log",
-                        |_| {
-                            let _ = entered_tx.send(());
-                        },
-                    );
+                    let res = LockedFile::create_new_locked_with_hook(&thread_target, |_| {
+                        let _ = entered_tx.send(());
+                    });
                     let _ = done_tx.send(res.is_ok());
                 });
                 assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
@@ -4048,16 +4139,13 @@ mod session_persistence {
 
                 let lock_err_path = d.path().join("lock_err.jsonl");
                 anchor.arm_lock_error();
-                assert!(matches!(
-                    LockedFile::create_new_locked_in_dir(
-                        &anchor,
-                        d.path(),
-                        &lock_err_path,
-                        "create event log",
-                    ),
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("injected directory lock failure")
-                ));
+                assert_eq!(
+                    LockedFile::create_new_locked_in_dir(&anchor, d.path(), &lock_err_path).err(),
+                    Some(StoreError::Io {
+                        op: StoreIoOp::LockDirectory,
+                        kind: StoreIoErrorKind::Other,
+                    })
+                );
                 assert!(!lock_err_path.exists());
 
                 // Clean up leftover temp file from lock failure before proceeding.
@@ -4075,50 +4163,58 @@ mod session_persistence {
                         &anchor,
                         d.path(),
                         &cleanup_lock_path,
-                        "create event log",
                         &mut |_| {},
-                        &mut |_, _| Err(StoreError::Backend("file lock denied".to_owned())),
+                        &mut |_, _| Err(StoreError::LockHeld),
                         &mut super::super::super::hard_link_path,
                         &mut rm,
                     ),
-                    Err(super::super::super::CreateLockedError::Fatal(StoreError::Backend(ref msg)))
-                        if msg.contains("file lock denied")
-                            && msg.contains("injected directory lock failure")
+                    Err(super::super::super::CreateLockedError::Fatal(
+                        StoreError::RollbackFailed {
+                            primary: Some(StoreErrorKind::LockHeld),
+                            phase: StoreRollbackPhase::LockDirectory,
+                        }
+                    ))
                 ));
 
                 let single_path = d.path().join("single_lock_err.jsonl");
                 let single_file = File::create(&single_path).ok()?;
+                let primary_io = StoreError::Io {
+                    op: StoreIoOp::WriteFile,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
                 anchor.arm_lock_error();
-                assert!(matches!(
+                assert_eq!(
                     rollback_single_event_error(
                         &anchor,
                         d.path(),
                         &single_file,
                         &single_path,
-                        StoreError::Backend("primary".to_owned()),
+                        primary_io,
                         &mut rm,
                         &mut sd,
                     ),
-                    StoreError::Backend(ref msg)
-                        if msg.contains("primary")
-                            && msg.contains("injected directory lock failure")
-                ));
+                    StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LockDirectory,
+                    }
+                );
 
                 anchor.arm_lock_error();
-                assert!(matches!(
+                assert_eq!(
                     rollback_published_log_error(
                         &anchor,
                         d.path(),
                         &single_file,
                         &single_path,
-                        StoreError::Backend("pub primary".to_owned()),
+                        primary_io,
                         &mut rm,
                         &mut sd,
                     ),
-                    StoreError::Backend(ref msg)
-                        if msg.contains("pub primary")
-                            && msg.contains("injected directory lock failure")
-                ));
+                    StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::LockDirectory,
+                    }
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4140,9 +4236,9 @@ mod session_persistence {
                 let mut sd = DirAnchor::sync_all;
 
                 let fin_path = d.path().join("fin_lock_err.jsonl");
-                let fin_locked = LockedFile::create_new_locked(&fin_path, "create fin").ok()?;
+                let fin_locked = LockedFile::create_new_locked(&fin_path).ok()?;
                 anchor.arm_lock_error();
-                assert!(matches!(
+                assert_eq!(
                     finalize_published_locked_file_with(
                         &anchor,
                         d.path(),
@@ -4150,24 +4246,26 @@ mod session_persistence {
                         Ok(PathIdentityCheck::Matches),
                         Ok(PathIdentityCheck::Matches),
                         &fin_path,
-                        "create fin",
                         &mut rm,
                         &mut sd,
-                    ),
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("injected directory lock failure")
-                ));
+                    )
+                    .err(),
+                    Some(StoreError::Io {
+                        op: StoreIoOp::LockDirectory,
+                        kind: StoreIoErrorKind::Other,
+                    })
+                );
 
                 let ev_path = d.path().join("pair_ev.jsonl");
                 let ctx_path = d.path().join("pair_ctx.jsonl");
                 let pair = MaterializedLogPair {
-                    event_file: LockedFile::create_new_locked(&ev_path, "create ev").ok()?,
-                    context_file: LockedFile::create_new_locked(&ctx_path, "create ctx").ok()?,
+                    event_file: LockedFile::create_new_locked(&ev_path).ok()?,
+                    context_file: LockedFile::create_new_locked(&ctx_path).ok()?,
                     created_event: true,
                     created_context: true,
                 };
                 anchor.arm_lock_error();
-                assert!(matches!(
+                assert_eq!(
                     pair.rollback_created_with(
                         &anchor,
                         d.path(),
@@ -4176,8 +4274,8 @@ mod session_persistence {
                         &mut rm,
                         &mut sd,
                     ),
-                    Err(ref msg) if msg.contains("injected directory lock failure")
-                ));
+                    Err(StoreRollbackPhase::LockDirectory)
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4192,10 +4290,13 @@ mod session_persistence {
                 let d3 = TempSessionDir::new("dir-anchor-sync-all").ok()?;
                 fs::create_dir_all(d3.path()).ok()?;
                 let anchor = DirAnchor::open(d3.path()).ok()?;
-                assert!(matches!(
+                assert_eq!(
                     anchor.sync_all_with(d3.path(), |_| Err(io::Error::other("fd sync fail"))),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("fd sync fail")
-                ));
+                    Err(StoreError::Io {
+                        op: StoreIoOp::SyncDirectory,
+                        kind: StoreIoErrorKind::Other,
+                    })
+                );
                 let vanished_dir = d3.parent_path().join("vanished-after-open");
                 fs::create_dir_all(&vanished_dir).ok()?;
                 let vanished_anchor = DirAnchor::open(&vanished_dir).ok()?;
@@ -4222,42 +4323,53 @@ mod session_persistence {
 
                 let pub_path = d3.path().join("pub_rb.jsonl");
                 let pub_file = File::create(&pub_path).ok()?;
+                let primary_err = io_err(StoreIoOp::WriteFile, StoreIoErrorKind::Interrupted);
                 let res_pub_sync = rollback_published_log_error(
                     &anchor,
                     d3.path(),
                     &pub_file,
                     &pub_path,
-                    StoreError::Backend("primary".into()),
+                    primary_err,
                     &mut rm,
-                    &mut |_: &DirAnchor, _: &Path| Err(StoreError::Backend("pub sync fail".into())),
+                    &mut |_: &DirAnchor, _: &Path| {
+                        Err(io_err(StoreIoOp::SyncDirectory, StoreIoErrorKind::TimedOut))
+                    },
                 );
-                assert!(matches!(
+                assert_eq!(
                     res_pub_sync,
-                    StoreError::Backend(ref msg) if msg.contains("pub sync fail")
-                ));
-                let res_pub_missing = rollback_published_log_error(
-                    &anchor,
-                    d3.path(),
-                    &pub_file,
-                    &pub_path,
-                    StoreError::Backend("primary".into()),
-                    &mut rm,
-                    &mut sd,
+                    StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::DirectorySync,
+                    }
                 );
-                assert_eq!(res_pub_missing, StoreError::Backend("primary".into()));
+                assert_eq!(
+                    rollback_published_log_error(
+                        &anchor,
+                        d3.path(),
+                        &pub_file,
+                        &pub_path,
+                        primary_err,
+                        &mut rm,
+                        &mut sd,
+                    ),
+                    primary_err
+                );
                 let res_pub_dir = rollback_published_log_error(
                     &anchor,
                     &other_dir,
                     &pub_file,
                     &other_dir.join("pub_rb.jsonl"),
-                    StoreError::Backend("primary".into()),
+                    primary_err,
                     &mut rm,
                     &mut sd,
                 );
-                assert!(matches!(
+                assert_eq!(
                     res_pub_dir,
-                    StoreError::Backend(ref msg) if msg.contains("removed or replaced")
-                ));
+                    StoreError::RollbackFailed {
+                        primary: Some(StoreErrorKind::Io),
+                        phase: StoreRollbackPhase::DirectoryIdentityCheck,
+                    }
+                );
 
                 // 1. Pass 54 P1 #3: replacing the parent directory before publication MUST
                 //    leave BOTH the replacement dir's temp file AND its absent event_log
@@ -4269,22 +4381,18 @@ mod session_persistence {
                 fs::create_dir_all(&swap_other).ok()?;
                 let swap_target = swap_state.join(EVENT_LOG_FILE_NAME);
                 let mut captured_tmp_name: Option<std::ffi::OsString> = None;
-                let res_swap = LockedFile::create_new_locked_with_hook(
-                    &swap_target,
-                    "create event log",
-                    |tmp_path| {
-                        if let Some(name) = tmp_path.file_name() {
-                            captured_tmp_name = Some(name.to_os_string());
-                            drop(fs::write(swap_other.join(name), b"other-tmp"));
-                        }
-                        drop(fs::rename(&swap_state, &swap_old));
-                        drop(fs::rename(&swap_other, &swap_state));
-                    },
+                let res_swap = LockedFile::create_new_locked_with_hook(&swap_target, |tmp_path| {
+                    if let Some(name) = tmp_path.file_name() {
+                        captured_tmp_name = Some(name.to_os_string());
+                        drop(fs::write(swap_other.join(name), b"other-tmp"));
+                    }
+                    drop(fs::rename(&swap_state, &swap_old));
+                    drop(fs::rename(&swap_other, &swap_state));
+                });
+                assert_eq!(
+                    res_swap.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory))
                 );
-                assert!(matches!(
-                    res_swap,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
-                ));
                 assert!(!swap_target.exists());
                 let swap_tmp_name = captured_tmp_name?;
                 assert_eq!(
@@ -4298,8 +4406,10 @@ mod session_persistence {
                 let pre_ctx = pre_ev_bundle.context_log_path();
                 let res_pre =
                     pre_ev_bundle.open_session_logs_with_guard::<String, StoreError, _>(|_, _| {
-                        fs::write(&pre_ctx, b"raced")
-                            .map_err(|err| StoreError::Backend(err.to_string()))
+                        fs::write(&pre_ctx, b"raced").map_err(|err| StoreError::Io {
+                            op: StoreIoOp::WriteFile,
+                            kind: StoreIoErrorKind::from_io_error_kind(err.kind()),
+                        })
                     });
                 assert!(res_pre.is_err());
                 assert!(pre_ev_bundle.event_log_path().is_file());
@@ -4368,20 +4478,23 @@ mod file_context_log {
         fn opens_replays_truncates_torn_tail_and_rejects_lock_contention() {
             let checked = (|| -> Option<()> {
                 let dir = TempSessionDir::new("context-open-isolated").ok()?;
-                assert!(matches!(FileContextLog::<String>::open(""), Err(StoreError::Backend(_))));
+                assert_eq!(
+                    FileContextLog::<String>::open("").err(),
+                    Some(StoreError::InvalidPath(StorePathError::EmptyPath))
+                );
 
                 let blocker = TempSessionDir::new("context-open-dir-blocker").ok()?;
                 fs::create_dir_all(blocker.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
                 assert!(matches!(
                     FileContextLog::<String>::open(blocker.path()),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::Io { .. } | StoreError::InvalidPath(_))
                 ));
 
                 let (mut log, mut store) = FileContextLog::<String>::open(dir.path()).ok()?;
-                assert!(matches!(
-                    FileContextLog::<String>::open(dir.path()),
-                    Err(StoreError::Backend(ref msg)) if msg.contains("exclusive lock")
-                ));
+                assert_eq!(
+                    FileContextLog::<String>::open(dir.path()).err(),
+                    Some(StoreError::LockHeld)
+                );
                 let c1 = Context::try_new(vec!["goal".to_owned()]).ok()?;
                 let id1 = store
                     .intern_with_persist(c1.clone(), |id, c| log.persist_context(id, c))
@@ -4406,10 +4519,14 @@ mod file_context_log {
                 let corrupt_dir = TempSessionDir::new("context-open-corrupt").ok()?;
                 fs::create_dir_all(corrupt_dir.path()).ok()?;
                 fs::write(corrupt_dir.path().join(CONTEXT_LOG_FILE_NAME), b"{corrupt\n").ok()?;
-                assert!(matches!(
-                    FileContextLog::<String>::open(corrupt_dir.path()),
-                    Err(StoreError::Backend(_))
-                ));
+                assert_eq!(
+                    FileContextLog::<String>::open(corrupt_dir.path()).err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4421,14 +4538,19 @@ mod file_context_log {
             let checked = (|| -> Option<()> {
                 // 1. Retained DirAnchor sync error fails closed cleanly.
                 let dir_sync = TempSessionDir::new("ctx-standalone-sync-err").ok()?;
-                assert!(matches!(
+                let ctx_sync_err = StoreError::Io {
+                    op: StoreIoOp::SyncDirectory,
+                    kind: StoreIoErrorKind::Interrupted,
+                };
+                assert_eq!(
                     FileContextLog::<String>::open_with_ops(
                         dir_sync.path(),
-                        |_, _| Err(StoreError::Backend("ctx anchor sync failed".to_owned())),
+                        |_, _| Err(ctx_sync_err),
                         |_| {},
-                    ),
-                    Err(StoreError::Backend(ref msg)) if msg == "ctx anchor sync failed"
-                ));
+                    )
+                    .err(),
+                    Some(ctx_sync_err)
+                );
 
                 // 2. Replacing contexts.jsonl before torn-tail truncation fails closed without
                 //    truncating the replacement file.
@@ -4449,10 +4571,10 @@ mod file_context_log {
                         drop(fs::write(&p, replacement));
                     },
                 );
-                assert!(matches!(
-                    res_torn,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("unlinked or replaced")
-                ));
+                assert_eq!(
+                    res_torn.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+                );
                 assert_eq!(fs::read(&ctx_path).ok().as_deref(), Some(&replacement[..]));
 
                 // 3. Swapping the session directory before final return fails closed.
@@ -4470,10 +4592,10 @@ mod file_context_log {
                         drop(fs::rename(&other, canonical_dir));
                     },
                 );
-                assert!(matches!(
-                    res_swap,
-                    Err(StoreError::Backend(ref msg)) if msg.contains("removed or replaced")
-                ));
+                assert_eq!(
+                    res_swap.err(),
+                    Some(StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory))
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4491,11 +4613,14 @@ mod file_context_log {
                 fs::write(&path, payload).ok()?;
 
                 let open_err = FileContextLog::<String>::open(dir.path());
-                assert!(matches!(
-                    open_err,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("line 1") && msg.contains("payload size")
-                ));
+                assert_eq!(
+                    open_err.err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -4550,46 +4675,60 @@ mod file_context_log {
     fn enforces_lock_caps_rollback_poisoning_and_corrupt_replay_checks() {
         let checked = (|| -> Option<()> {
             let dir = TempSessionDir::new("context-log-errors").ok()?;
-            assert!(matches!(FileContextLog::<String>::open(""), Err(StoreError::Backend(_))));
+            assert_eq!(
+                FileContextLog::<String>::open("").err(),
+                Some(StoreError::InvalidPath(StorePathError::EmptyPath))
+            );
             let dir_as_file = TempSessionDir::new("context-log-dir-blocker").ok()?;
             fs::create_dir_all(dir_as_file.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
             assert!(matches!(
                 FileContextLog::<String>::open(dir_as_file.path()),
-                Err(StoreError::Backend(_))
+                Err(StoreError::Io { .. } | StoreError::InvalidPath(_))
             ));
 
             // Exclusive OS lock rejects concurrent writers.
             let (mut log, _) = FileContextLog::<String>::open(dir.path()).ok()?;
-            assert!(matches!(
-                FileContextLog::<String>::open(dir.path()),
-                Err(StoreError::Backend(msg)) if msg.contains("exclusive lock")
-            ));
+            assert_eq!(
+                FileContextLog::<String>::open(dir.path()).err(),
+                Some(StoreError::LockHeld)
+            );
 
             let c1 = Context::try_new(vec!["a".to_owned()]).ok()?;
             let c2 = Context::try_new(vec!["b".to_owned()]).ok()?;
             assert_eq!(log.persist_context(ContextId::const_new::<1>(), &c1), Ok(()));
             // Duplicate ID fails closed.
-            assert!(matches!(
+            assert_eq!(
                 log.persist_context(ContextId::const_new::<1>(), &c1),
-                Err(StoreError::Backend(msg)) if msg.contains("already persisted")
-            ));
+                Err(StoreError::ContextIntegrity(StoreContextIntegrityError::DuplicateContextId(
+                    ContextId::const_new::<1>(),
+                )))
+            );
 
             // Entry count cap, line count cap, and line byte cap fail closed before writing.
             log.max_entries = 1;
-            assert!(matches!(
+            assert_eq!(
                 log.persist_context(ContextId::const_new::<2>(), &c2),
-                Err(StoreError::Backend(msg)) if msg.contains("entry count")
-            ));
+                Err(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::ContextLogEntries,
+                    limit: 1,
+                })
+            );
             log.max_entries = super::super::MAX_CONTEXT_LOG_ENTRIES;
             log.max_lines = 1;
-            assert!(matches!(
+            assert_eq!(
                 log.persist_context(ContextId::const_new::<2>(), &c2),
-                Err(StoreError::Backend(msg)) if msg.contains("line count")
-            ));
-            assert!(matches!(
+                Err(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::ContextLogLines,
+                    limit: 1,
+                })
+            );
+            assert_eq!(
                 log.persist_watermark(Some(ContextId::const_new::<9>())),
-                Err(StoreError::Backend(msg)) if msg.contains("line count")
-            ));
+                Err(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::ContextLogLines,
+                    limit: 1,
+                })
+            );
             log.max_lines = super::super::MAX_CONTEXT_LOG_LINES;
             log.max_line_bytes = 8;
             assert!(matches!(
@@ -4604,33 +4743,33 @@ mod file_context_log {
 
             // Simulated partial write + sync failure rolls back cleanly without poisoning.
             let len_before = fs::metadata(log.path()).ok()?.len();
-            assert!(matches!(
+            assert_eq!(
                 log.append_with_op(12, |f| {
                     use std::io::Write as _;
                     f.write_all(b"{\"partial\":")?;
                     Err(std::io::Error::other("sync fail"))
                 }),
-                Err(StoreError::Backend(_))
-            ));
+                Err(StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::Other })
+            );
             assert!(!log.is_poisoned());
             assert_eq!(fs::metadata(log.path()).ok()?.len(), len_before);
 
             // Failed write + failed rollback poisons the context log permanently.
             let log_path = log.path().to_path_buf();
             log.file = LockedFile(File::open(&log_path).ok()?);
-            assert!(matches!(
+            assert_eq!(
                 log.persist_watermark(Some(ContextId::const_new::<9>())),
-                Err(StoreError::Backend(msg)) if msg.contains("rollback")
-            ));
+                Err(StoreError::Poisoned(StoreKind::ContextLog))
+            );
             assert!(log.is_poisoned());
-            assert!(matches!(
+            assert_eq!(
                 log.persist_context(ContextId::const_new::<2>(), &c2),
-                Err(StoreError::Backend(msg)) if msg.contains("poisoned")
-            ));
-            assert!(matches!(
+                Err(StoreError::Poisoned(StoreKind::ContextLog))
+            );
+            assert_eq!(
                 log.persist_watermark(None),
-                Err(StoreError::Backend(msg)) if msg.contains("poisoned")
-            ));
+                Err(StoreError::Poisoned(StoreKind::ContextLog))
+            );
             drop(log);
             Some(())
         })();
@@ -4644,10 +4783,14 @@ mod file_context_log {
             let corrupt_dir = TempSessionDir::new("context-log-corrupt-open").ok()?;
             fs::create_dir_all(corrupt_dir.path()).ok()?;
             fs::write(corrupt_dir.path().join(CONTEXT_LOG_FILE_NAME), b"{corrupt\n").ok()?;
-            assert!(matches!(
-                FileContextLog::<String>::open(corrupt_dir.path()),
-                Err(StoreError::Backend(_))
-            ));
+            assert_eq!(
+                FileContextLog::<String>::open(corrupt_dir.path()).err(),
+                Some(StoreError::CorruptLog {
+                    artifact: PersistedArtifactKind::ContextLog,
+                    reason: CorruptLogReason::MalformedJson,
+                    line: Some(1),
+                })
+            );
 
             // Corrupt, truncated, unknown field, duplicate ID, entry cap, and watermark flood fail replay closed.
             let p = Path::new(CONTEXT_LOG_FILE_NAME);
@@ -4662,10 +4805,10 @@ mod file_context_log {
             ] {
                 assert!(matches!(
                     parse_context_log_reader::<_, String>(Cursor::new(raw), p, 1024, 16, 32),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::CorruptLog { artifact: PersistedArtifactKind::ContextLog, .. })
                 ));
             }
-            assert!(matches!(
+            assert_eq!(
                 parse_context_log_reader::<_, String>(
                     Cursor::new(
                         br#"{"kind":"entry","id":1,"context":["a"]}
@@ -4676,10 +4819,14 @@ mod file_context_log {
                     1024,
                     1,
                     32,
-                ),
-                Err(StoreError::Backend(msg)) if msg.contains("entry count")
-            ));
-            assert!(matches!(
+                )
+                .err(),
+                Some(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::ContextLogEntries,
+                    limit: 1,
+                })
+            );
+            assert_eq!(
                 parse_context_log_reader::<_, String>(
                     Cursor::new(
                         br#"{"kind":"watermark","next_id":1}
@@ -4690,9 +4837,13 @@ mod file_context_log {
                     1024,
                     16,
                     1,
-                ),
-                Err(StoreError::Backend(msg)) if msg.contains("line count")
-            ));
+                )
+                .err(),
+                Some(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::ContextLogLines,
+                    limit: 1,
+                })
+            );
 
             // Watermark > max_id and exhausted watermark (None) with existing entries restore cleanly.
             let above_replayed = parse_context_log_reader::<_, String>(
@@ -4757,21 +4908,25 @@ mod file_context_log {
 
             assert_eq!(log.persist_context(id1, &c1), Ok(()));
             assert_eq!(log.ensure_persisted(id1, &c1), Ok(()));
-            assert!(matches!(
+            assert_eq!(
                 log.ensure_persisted(id1, &c2),
-                Err(StoreError::Backend(msg)) if msg.contains("does not match durable entry")
-            ));
-            assert!(matches!(
+                Err(StoreError::ContextIntegrity(StoreContextIntegrityError::ContextMismatch(id1)))
+            );
+            assert_eq!(
                 log.ensure_persisted(id2, &c2),
-                Err(StoreError::Backend(msg)) if msg.contains("is not durably persisted")
-            ));
+                Err(StoreError::ContextIntegrity(
+                    StoreContextIntegrityError::MissingDurableContext(id2)
+                ))
+            );
             let len_after_first = fs::metadata(log.path()).ok()?.len();
 
             // Direct write of identical Context under a distinct ContextId fails closed before appending.
-            assert!(matches!(
+            assert_eq!(
                 log.persist_context(id2, &c1),
-                Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
-            ));
+                Err(StoreError::ContextIntegrity(
+                    StoreContextIntegrityError::DuplicateContextValue { existing: id1 }
+                ))
+            );
             assert_eq!(log.len(), 1);
             assert_eq!(fs::metadata(log.path()).ok()?.len(), len_after_first);
 
@@ -4780,10 +4935,10 @@ mod file_context_log {
             let (mut bad_log, _) =
                 FileContextLog::<FailSerializeItem>::open(bad_dir.path()).ok()?;
             let bad_ctx = Context::try_new(vec![FailSerializeItem]).ok()?;
-            assert!(matches!(
+            assert_eq!(
                 bad_log.persist_context(id1, &bad_ctx),
-                Err(StoreError::InvalidRecord(msg)) if msg.contains("serialize")
-            ));
+                Err(StoreError::InvalidRecord(InvalidRecordReason::SerializationFailed))
+            );
             assert_eq!(bad_log.len(), 0);
             drop(bad_log);
 
@@ -4801,10 +4956,12 @@ mod file_context_log {
 
             // Reopened log still enforces write-side bijection against previously persisted entries.
             let len_before_reopened_dup = fs::metadata(reopened_log.path()).ok()?.len();
-            assert!(matches!(
+            assert_eq!(
                 reopened_log.persist_context(id3, &c1),
-                Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
-            ));
+                Err(StoreError::ContextIntegrity(
+                    StoreContextIntegrityError::DuplicateContextValue { existing: id1 }
+                ))
+            );
             assert_eq!(reopened_log.len(), 2);
             assert_eq!(fs::metadata(reopened_log.path()).ok()?.len(), len_before_reopened_dup);
             drop(reopened_log);
@@ -4820,10 +4977,12 @@ mod file_context_log {
             let (mut spaced_log, spaced_store) =
                 FileContextLog::<String>::open(spaced_dir.path()).ok()?;
             assert_eq!(spaced_store.get(id1), Some(&c1));
-            assert!(matches!(
+            assert_eq!(
                 spaced_log.persist_context(id2, &c1),
-                Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
-            ));
+                Err(StoreError::ContextIntegrity(
+                    StoreContextIntegrityError::DuplicateContextValue { existing: id1 }
+                ))
+            );
             drop(spaced_log);
 
             // Final reopen parity check.
@@ -4877,10 +5036,12 @@ mod file_context_log {
             let neg_zero = Context::try_new(vec![TestJsonValue(serde_json::json!(-0.0))]).ok()?;
             assert_eq!(pos_zero, neg_zero);
             assert_eq!(zero_log.persist_context(id1, &pos_zero), Ok(()));
-            assert!(matches!(
+            assert_eq!(
                 zero_log.persist_context(id2, &neg_zero),
-                Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
-            ));
+                Err(StoreError::ContextIntegrity(
+                    StoreContextIntegrityError::DuplicateContextValue { existing: id1 }
+                ))
+            );
             drop(zero_log);
             let (_, re_zero_store) = FileContextLog::<TestJsonValue>::open(zero_dir.path()).ok()?;
             assert_eq!(re_zero_store.get(id1), Some(&pos_zero));
@@ -4926,10 +5087,10 @@ mod file_context_log {
             let opt_dir = TempSessionDir::new("context-log-some-unit").ok()?;
             let (mut opt_log, _) = FileContextLog::<Option<()>>::open(opt_dir.path()).ok()?;
             let lossy = Context::try_new(vec![Some(())]).ok()?;
-            assert!(matches!(
+            assert_eq!(
                 opt_log.persist_context(id1, &lossy),
-                Err(StoreError::InvalidRecord(msg)) if msg.contains("round-trip decode equality")
-            ));
+                Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch))
+            );
             assert!(opt_log.is_empty());
             assert_eq!(fs::metadata(opt_log.path()).ok()?.len(), 0);
             Some(())
@@ -4970,24 +5131,30 @@ mod file_context_log {
 
             assert_eq!(log.persist_context(id1, &c1), Ok(()));
             assert_eq!(log.persist_context(id2, &c2), Ok(()));
-            assert!(matches!(
+            assert_eq!(
                 log.persist_context(id3, &c1),
-                Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
-            ));
-            assert!(matches!(
+                Err(StoreError::ContextIntegrity(
+                    StoreContextIntegrityError::DuplicateContextValue { existing: id1 }
+                ))
+            );
+            assert_eq!(
                 log.persist_context(id3, &c2),
-                Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
-            ));
+                Err(StoreError::ContextIntegrity(
+                    StoreContextIntegrityError::DuplicateContextValue { existing: id2 }
+                ))
+            );
             drop(log);
 
             let (mut reopened, store) =
                 FileContextLog::<CollidingLogItem>::open(dir.path()).ok()?;
             assert_eq!(store.find_id(&c1), Some(id1));
             assert_eq!(store.find_id(&c2), Some(id2));
-            assert!(matches!(
+            assert_eq!(
                 reopened.persist_context(id3, &c2),
-                Err(StoreError::Backend(msg)) if msg.contains("duplicate context value")
-            ));
+                Err(StoreError::ContextIntegrity(
+                    StoreContextIntegrityError::DuplicateContextValue { existing: id2 }
+                ))
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -5027,7 +5194,14 @@ mod file_context_log {
                 crate::MAX_CONTEXT_LOG_ENTRIES,
                 crate::MAX_CONTEXT_LOG_ENTRIES * 2,
             );
-            assert!(matches!(parsed, Err(StoreError::Backend(_))));
+            assert_eq!(
+                parsed.err(),
+                Some(StoreError::CorruptLog {
+                    artifact: PersistedArtifactKind::ContextLog,
+                    reason: CorruptLogReason::MalformedJson,
+                    line: Some(1),
+                })
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -5155,11 +5329,14 @@ mod file_context_log {
                 fs::write(&path, payload).ok()?;
 
                 let readonly_err = FileContextLog::<String>::load_readonly(dir.path());
-                assert!(matches!(
-                    readonly_err,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("line 1") && msg.contains("payload size")
-                ));
+                assert_eq!(
+                    readonly_err.err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -5206,11 +5383,14 @@ mod file_context_log {
                 fs::write(&path, payload).ok()?;
 
                 let err = FileContextLog::<String>::load_readonly_with_health(dir.path());
-                assert!(matches!(
-                    err,
-                    Err(StoreError::Backend(ref msg))
-                        if msg.contains("line 1") && msg.contains("payload size")
-                ));
+                assert_eq!(
+                    err.err(),
+                    Some(StoreError::CorruptLog {
+                        artifact: PersistedArtifactKind::ContextLog,
+                        reason: CorruptLogReason::MalformedJson,
+                        line: Some(1),
+                    })
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -5252,11 +5432,10 @@ mod file_context_log {
                         FileContextLog::<UnreadableContextItem>::open(base.path()).ok()?;
                     let ctx =
                         Context::try_new(vec![UnreadableContextItem("opaque".to_owned())]).ok()?;
-                    assert!(matches!(
+                    assert_eq!(
                         log.persist_context(ContextId::const_new::<1>(), &ctx),
-                        Err(StoreError::InvalidRecord(ref msg))
-                            if msg.contains("not readable by context log decoder")
-                    ));
+                        Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripDecodeFailed))
+                    );
                     Some(())
                 })();
                 assert_eq!(checked, Some(()));
@@ -5425,12 +5604,15 @@ mod readonly_inspection {
     fn falls_back_to_contexts_json_and_fails_closed_on_missing_or_corrupt_files() {
         let checked = (|| -> Option<()> {
             // Empty and nonexistent paths fail closed without creating directories.
-            assert!(matches!(SessionPersistence::open_readonly(""), Err(StoreError::Backend(_))));
+            assert_eq!(
+                SessionPersistence::open_readonly(""),
+                Err(StoreError::InvalidPath(StorePathError::EmptyPath))
+            );
             let missing = TempSessionDir::new("readonly-missing").ok()?;
-            assert!(matches!(
+            assert_eq!(
                 SessionPersistence::open_readonly(missing.path()),
-                Err(StoreError::Backend(_))
-            ));
+                Err(StoreError::InvalidPath(StorePathError::DirectoryMissingOrInvalid))
+            );
             assert!(!missing.path().exists());
 
             // Existing directory without event_log.jsonl fails event log read-only load,
@@ -5439,7 +5621,10 @@ mod readonly_inspection {
             let dir = TempSessionDir::new("readonly-fallback").ok()?;
             let persistence = SessionPersistence::open(dir.path()).ok()?;
             let ro = SessionPersistence::open_readonly(dir.path()).ok()?;
-            assert!(matches!(ro.load_readonly_event_log_snapshot(), Err(StoreError::Backend(_))));
+            assert_eq!(
+                ro.load_readonly_event_log_snapshot(),
+                Err(StoreError::Io { op: StoreIoOp::OpenFile, kind: StoreIoErrorKind::NotFound })
+            );
             assert_eq!(
                 FileContextLog::<String>::load_readonly(dir.path()).map(|c| c.entries().len()),
                 Ok(0)
@@ -5455,15 +5640,15 @@ mod readonly_inspection {
             // Directory in place of contexts.jsonl fails closed on open.
             let bad_ctx_dir = TempSessionDir::new("readonly-bad-ctx").ok()?;
             fs::create_dir_all(bad_ctx_dir.path().join(CONTEXT_LOG_FILE_NAME)).ok()?;
-            assert!(matches!(
+            assert_eq!(
                 FileContextLog::<String>::load_readonly(bad_ctx_dir.path()),
-                Err(StoreError::Backend(_))
-            ));
-            assert!(matches!(
+                Err(StoreError::InvalidPath(StorePathError::NotARegularFile))
+            );
+            assert_eq!(
                 SessionPersistence::open_readonly(bad_ctx_dir.path())
                     .and_then(|p| p.load_readonly_contexts::<String>()),
-                Err(StoreError::Backend(_))
-            ));
+                Err(StoreError::InvalidPath(StorePathError::NotARegularFile))
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -5541,7 +5726,7 @@ mod readonly_inspection {
             let nested = sandbox.parent_path().join("nested").join("session");
             let mut synced = Vec::new();
             assert_eq!(
-                super::super::ensure_dir_durable_with(&nested, "create test dir", |p| {
+                super::super::ensure_dir_durable_with(&nested, |p| {
                     synced.push(p.to_path_buf());
                     Ok(())
                 }),
@@ -5559,7 +5744,7 @@ mod readonly_inspection {
             // Already-existing directory requires zero extra parent syncs.
             synced.clear();
             assert_eq!(
-                super::super::ensure_dir_durable_with(&nested, "create test dir", |p| {
+                super::super::ensure_dir_durable_with(&nested, |p| {
                     synced.push(p.to_path_buf());
                     Ok(())
                 }),
@@ -5569,17 +5754,17 @@ mod readonly_inspection {
 
             // Parent sync failure propagates fail-closed.
             let nested_fail = sandbox.parent_path().join("fail-parent-sync");
-            let fail_res =
-                super::super::ensure_dir_durable_with(&nested_fail, "create test dir", |p| {
-                    if p == sandbox.parent_path() {
-                        return Err(StoreError::Backend("simulated parent sync error".to_owned()));
-                    }
-                    Ok(())
-                });
-            assert!(matches!(
-                fail_res,
-                Err(StoreError::Backend(msg)) if msg.contains("simulated parent sync error")
-            ));
+            let parent_sync_err = StoreError::Io {
+                op: StoreIoOp::SyncDirectory,
+                kind: StoreIoErrorKind::Interrupted,
+            };
+            let fail_res = super::super::ensure_dir_durable_with(&nested_fail, |p| {
+                if p == sandbox.parent_path() {
+                    return Err(parent_sync_err);
+                }
+                Ok(())
+            });
+            assert_eq!(fail_res, Err(parent_sync_err));
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -5685,5 +5870,31 @@ mod format_version_wire_decoding {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn probe_store_format_version_classifies_invalid_field_as_corrupt_log() {
+        let dir =
+            crate::file_store::tests::TempSessionDir::new("invalid-format-version-field").ok();
+        assert!(dir.is_some());
+        if let Some(session_dir) = dir {
+            assert!(std::fs::create_dir_all(session_dir.path()).is_ok());
+            let log_path = session_dir.path().join("event_log.jsonl");
+            assert!(
+                std::fs::write(
+                    &log_path,
+                    b"{\"format_version\":\"bad\",\"kind\":\"report_cursor\",\"job\":1,\"next_expected\":1}\n",
+                )
+                .is_ok()
+            );
+            assert_eq!(
+                crate::FileEventLogStore::open(session_dir.path()).err(),
+                Some(crate::StoreError::CorruptLog {
+                    artifact: crate::PersistedArtifactKind::EventLog,
+                    reason: crate::CorruptLogReason::InvalidFormatVersionField,
+                    line: Some(1),
+                })
+            );
+        }
     }
 }

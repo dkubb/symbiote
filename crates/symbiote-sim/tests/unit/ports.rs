@@ -325,7 +325,10 @@ mod sim_context_store_sink {
                 .map_err(|err| format!("valid ctx: {err}"))?;
             assert!(matches!(
                 faulty.persist_context(ContextId::const_new::<1>(), &ctx),
-                Err(StoreError::Backend(_))
+                Err(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::WriteFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+                })
             ));
             let half =
                 Percent::try_new(50).map_err(|err| format!("valid 50% fault rate: {err}"))?;
@@ -385,13 +388,37 @@ mod sim_context_store_sink {
                 let mut sink = SimContextStoreSink::new(SimSeed::new(7), Percent::ZERO);
                 assert_eq!(sink.persist_context(id_1, &ctx_a), Ok(()));
                 // Repeated persistence of same id is rejected.
-                assert!(matches!(sink.persist_context(id_1, &ctx_a), Err(StoreError::Backend(_))));
-                assert!(matches!(sink.persist_context(id_1, &ctx_b), Err(StoreError::Backend(_))));
+                assert_eq!(
+                    sink.persist_context(id_1, &ctx_a),
+                    Err(StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::DuplicateContextId(id_1)
+                    ))
+                );
+                assert_eq!(
+                    sink.persist_context(id_1, &ctx_b),
+                    Err(StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::DuplicateContextId(id_1)
+                    ))
+                );
                 // Duplicate value under a distinct id is rejected.
-                assert!(matches!(sink.persist_context(id_2, &ctx_a), Err(StoreError::Backend(_))));
+                assert_eq!(
+                    sink.persist_context(id_2, &ctx_a),
+                    Err(StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::DuplicateContextValue {
+                            existing: id_1,
+                        }
+                    ))
+                );
                 // Distinct value under distinct id succeeds (exercises non-matching scan arm).
                 assert_eq!(sink.persist_context(id_2, &ctx_b), Ok(()));
-                assert!(matches!(sink.persist_context(id_3, &ctx_b), Err(StoreError::Backend(_))));
+                assert_eq!(
+                    sink.persist_context(id_3, &ctx_b),
+                    Err(StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::DuplicateContextValue {
+                            existing: id_2,
+                        }
+                    ))
+                );
                 assert_eq!(sink.persisted_count(), 2);
                 assert_eq!(sink.ensure_persisted(id_1, &ctx_a), Ok(()));
                 assert_eq!(sink.ensure_persisted(id_2, &ctx_b), Ok(()));
@@ -423,11 +450,26 @@ mod sim_context_store_sink {
                 let id_2 = ContextId::const_new::<2>();
 
                 let mut sink = SimContextStoreSink::new(SimSeed::new(7), Percent::ZERO);
-                assert!(matches!(sink.ensure_persisted(id_1, &ctx_a), Err(StoreError::Backend(_))));
+                assert_eq!(
+                    sink.ensure_persisted(id_1, &ctx_a),
+                    Err(StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::MissingDurableContext(id_1)
+                    ))
+                );
                 assert_eq!(sink.persist_context(id_1, &ctx_a), Ok(()));
                 assert_eq!(sink.ensure_persisted(id_1, &ctx_a), Ok(()));
-                assert!(matches!(sink.ensure_persisted(id_1, &ctx_b), Err(StoreError::Backend(_))));
-                assert!(matches!(sink.ensure_persisted(id_2, &ctx_a), Err(StoreError::Backend(_))));
+                assert_eq!(
+                    sink.ensure_persisted(id_1, &ctx_b),
+                    Err(StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::ContextMismatch(id_1)
+                    ))
+                );
+                assert_eq!(
+                    sink.ensure_persisted(id_2, &ctx_a),
+                    Err(StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::MissingDurableContext(id_2)
+                    ))
+                );
                 Ok(())
             }
         }

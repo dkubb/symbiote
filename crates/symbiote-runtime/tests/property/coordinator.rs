@@ -275,7 +275,10 @@ impl EventLogStore for TransientFaultStore {
     ) -> Result<(), StoreError> {
         if self.fail_next {
             self.fail_next = false;
-            return Err(StoreError::Backend("transient".to_owned()));
+            return Err(StoreError::Io {
+                op: crate::StoreIoOp::WriteFile,
+                kind: crate::StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_accepted_with_metadata(event, metadata)
     }
@@ -296,7 +299,10 @@ impl EventLogStore for TransientFaultStore {
     ) -> Result<(), StoreError> {
         if self.fail_next_reject {
             self.fail_next_reject = false;
-            return Err(StoreError::Backend("transient-reject".to_owned()));
+            return Err(StoreError::Io {
+                op: crate::StoreIoOp::WriteFile,
+                kind: crate::StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_rejected_with_cursor(id, reason, cursor)
     }
@@ -432,7 +438,10 @@ pub(in crate::coordinator) mod coordinator {
                 if fail_start {
                     prop_assert_eq!(
                         start,
-                        Err(RuntimeError::Store(StoreError::Backend("transient".to_owned())))
+                        Err(RuntimeError::Store(StoreError::Io {
+                            op: crate::StoreIoOp::WriteFile,
+                            kind: crate::StoreIoErrorKind::Interrupted,
+                        }))
                     );
                     prop_assert_eq!(coord.view().session_id(), None);
                     prop_assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
@@ -3025,7 +3034,10 @@ pub(in crate::coordinator) mod coordinator {
                     && matches!(event.payload(), Fact::JobFailed { .. })
                 {
                     self.transient_failures_left -= 1;
-                    return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                    return Err(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    });
                 }
                 self.inner.persist_accepted_with_metadata(event, metadata)
             }

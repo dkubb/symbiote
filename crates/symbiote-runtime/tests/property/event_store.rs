@@ -89,10 +89,12 @@ mod event_log_store {
                         report_digest: Some(WorkerReportDigest::from_u128(digest)),
                         ..AcceptedReportMetadata::default()
                     };
-                    prop_assert!(matches!(
+                    prop_assert_eq!(
                         store.persist_accepted_with_metadata(&ev, &meta),
-                        Err(StoreError::Backend(_))
-                    ));
+                        Err(StoreError::UnsupportedOperation(
+                            crate::StoreUnsupportedOperation::AcceptedReportMetadata
+                        ))
+                    );
                 }
             }
         }
@@ -126,10 +128,12 @@ mod event_log_store {
                     let cursor = cursor_raw
                         .and_then(JobReportSeq::try_from_u64)
                         .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
-                    prop_assert!(matches!(
+                    prop_assert_eq!(
                         store.persist_rejected_with_cursor(id, "r", Some((JobId::const_new::<1>(), cursor))),
-                        Err(StoreError::Backend(_))
-                    ));
+                        Err(StoreError::UnsupportedOperation(
+                            crate::StoreUnsupportedOperation::RejectedReportCursor
+                        ))
+                    );
                 }
             }
         }
@@ -149,10 +153,12 @@ mod event_log_store {
                         .and_then(JobReportSeq::try_from_u64)
                         .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
                     let mut store = MinimalStore;
-                    prop_assert!(matches!(
+                    prop_assert_eq!(
                         store.persist_job_report_cursor(job, cursor),
-                        Err(StoreError::Backend(_))
-                    ));
+                        Err(StoreError::UnsupportedOperation(
+                            crate::StoreUnsupportedOperation::JobReportCursor
+                        ))
+                    );
                 }
             }
         }
@@ -266,7 +272,13 @@ mod in_memory_event_log_store {
                             prop_assert_eq!(res, Ok(()));
                             accepted_advances += 1;
                         } else {
-                            prop_assert!(matches!(res, Err(StoreError::Backend(_))));
+                            prop_assert_eq!(
+                                res,
+                                Err(StoreError::CapacityExceeded {
+                                    resource: crate::StoreCapacityResource::ReportCursorRecords,
+                                    limit,
+                                })
+                            );
                         }
                     }
                 }
@@ -507,7 +519,7 @@ mod in_memory_event_log_store {
             for (seq, reason_len) in ops {
                 if let Ok(id) = EventId::try_new(4, seq) {
                     let reason = "x".repeat(reason_len);
-                    drop(store.persist_rejected(id, &reason));
+                    let _ = store.persist_rejected(id, &reason);
                     let total_bytes: usize =
                         store.rejected_reasons().iter().map(|(_, r)| r.len()).sum();
                     prop_assert!(store.rejected_reasons().len() <= max_events);

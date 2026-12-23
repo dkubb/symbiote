@@ -252,7 +252,10 @@ mod runtime_error {
     fn displays_all_variants() {
         let checked = EventId::try_new(1, 1).ok().map(|eid| {
             let cases = [
-                RuntimeError::Store(StoreError::Backend("io".to_owned())),
+                RuntimeError::Store(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                }),
                 RuntimeError::Worker(WorkerError::DispatchRejected("busy".to_owned())),
                 RuntimeError::Env(EnvError::JobIdExhausted),
                 RuntimeError::Kernel(KernelError::SessionNotStarted),
@@ -878,7 +881,10 @@ pub(in crate::coordinator) mod coordinator {
     impl EventLogStore for FailingStore {
         fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
             if self.fail_load {
-                return Err(StoreError::Backend("load failed".to_owned()));
+                return Err(StoreError::Io {
+                    op: crate::StoreIoOp::ReadFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
             }
             if let Some(snap) = &self.snapshot_override {
                 return Ok(snap.clone());
@@ -899,7 +905,10 @@ pub(in crate::coordinator) mod coordinator {
             metadata: &crate::AcceptedReportMetadata,
         ) -> Result<(), StoreError> {
             if self.fail_accept {
-                return Err(StoreError::Backend("accept failed".to_owned()));
+                return Err(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
             }
             self.inner.persist_accepted_with_metadata(event, metadata)
         }
@@ -922,7 +931,10 @@ pub(in crate::coordinator) mod coordinator {
             cursor: Option<(JobId, crate::JobReportCursor)>,
         ) -> Result<(), StoreError> {
             if self.fail_reject {
-                return Err(StoreError::Backend("reject failed".to_owned()));
+                return Err(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::TimedOut,
+                });
             }
             self.inner.persist_rejected_with_cursor(id, reason, cursor)
         }
@@ -952,7 +964,10 @@ pub(in crate::coordinator) mod coordinator {
         );
         assert_eq!(
             load_err.err(),
-            Some(RuntimeError::Store(StoreError::Backend("load failed".to_owned())))
+            Some(RuntimeError::Store(StoreError::Io {
+                op: crate::StoreIoOp::ReadFile,
+                kind: crate::StoreIoErrorKind::Interrupted,
+            }))
         );
 
         let max_ctx_id = symbiote_context::ContextId::const_new::<9_223_372_036_854_775_807>();
@@ -994,7 +1009,10 @@ pub(in crate::coordinator) mod coordinator {
                         Context::empty(),
                         GuardTag::const_new::<1>(),
                     ),
-                    Err(RuntimeError::Store(StoreError::Backend("accept failed".to_owned())))
+                    Err(RuntimeError::Store(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    }))
                 );
                 assert_eq!(fail_acc.view().session_id(), None);
                 assert!(fail_acc.view().event_log().is_empty());
@@ -1010,7 +1028,10 @@ pub(in crate::coordinator) mod coordinator {
                 fail_acc.store_mut().fail_reject = true;
                 assert_eq!(
                     fail_acc.request_cancel(JobId::const_new::<99>()),
-                    Err(RuntimeError::Store(StoreError::Backend("reject failed".to_owned())))
+                    Err(RuntimeError::Store(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::TimedOut,
+                    }))
                 );
                 assert_eq!(fail_acc.view().event_log().rejected().len(), 1);
             });
@@ -1048,7 +1069,10 @@ pub(in crate::coordinator) mod coordinator {
                 .push_back(WorkerReport::Started { job: JobId::const_new::<1>() });
             assert_eq!(
                 w_coord.tick(),
-                Err(RuntimeError::Store(StoreError::Backend("accept failed".to_owned())))
+                Err(RuntimeError::Store(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                }))
             );
             assert_eq!(
                 w_coord.view().job(JobId::const_new::<1>()).map(JobRecord::phase),
@@ -1069,7 +1093,10 @@ pub(in crate::coordinator) mod coordinator {
                 .push_back(WorkerReport::Started { job: JobId::const_new::<99>() });
             assert_eq!(
                 w_coord.tick(),
-                Err(RuntimeError::Store(StoreError::Backend("reject failed".to_owned())))
+                Err(RuntimeError::Store(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::TimedOut,
+                }))
             );
             assert!(w_coord.view().event_log().rejected().is_empty());
             // Clearing the transient store fault replays the retained refused report.
@@ -2058,7 +2085,10 @@ pub(in crate::coordinator) mod coordinator {
             if self.fail_on_accept > 0 {
                 self.fail_on_accept -= 1;
                 if self.fail_on_accept == 0 {
-                    return Err(StoreError::Backend("transient failure write".to_owned()));
+                    return Err(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    });
                 }
             }
             self.inner.persist_accepted_with_metadata(event, metadata)
@@ -2130,7 +2160,10 @@ pub(in crate::coordinator) mod coordinator {
             // Next tick tries to flush ReportFailure and hits transient store error #4.
             assert_eq!(
                 coord.tick(),
-                Err(RuntimeError::Store(StoreError::Backend("transient failure write".to_owned())))
+                Err(RuntimeError::Store(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                }))
             );
             assert_eq!(coord.pending_dispatch_failure, Some(j1));
             assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Submitted));
@@ -2416,7 +2449,10 @@ pub(in crate::coordinator) mod coordinator {
         ) -> Result<(), StoreError> {
             if self.fail_next {
                 self.fail_next = false;
-                return Err(StoreError::Backend("sink disk full".to_owned()));
+                return Err(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::StorageFull,
+                });
             }
             self.events.borrow_mut().push(format!("ctx:{id}"));
             self.persisted.push((id, context.clone()));
@@ -2453,7 +2489,10 @@ pub(in crate::coordinator) mod coordinator {
             assert_eq!(
                 coord
                     .start_session(SessionId::const_new::<1>(), wf.clone(), init_ctx.clone(), tag,),
-                Err(RuntimeError::Store(StoreError::Backend("sink disk full".to_owned())))
+                Err(RuntimeError::Store(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::StorageFull,
+                }))
             );
             assert!(coord.contexts().is_empty());
             assert!(coord.view().event_log().is_empty());
@@ -2475,7 +2514,10 @@ pub(in crate::coordinator) mod coordinator {
             coord.context_sink.fail_next = true;
             assert_eq!(
                 coord.tick(),
-                Err(RuntimeError::Store(StoreError::Backend("sink disk full".to_owned())))
+                Err(RuntimeError::Store(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::StorageFull,
+                }))
             );
             assert!(coord.pending_reports.front().is_some());
             assert_eq!(coord.contexts().len(), 1);
@@ -4028,10 +4070,12 @@ pub(in crate::coordinator) mod coordinator {
             }
             fn ensure_persisted(
                 &mut self,
-                _id: symbiote_context::ContextId,
+                id: symbiote_context::ContextId,
                 _context: &Context<String>,
             ) -> Result<(), StoreError> {
-                Err(StoreError::Backend("ensure_persisted failed".to_owned()))
+                Err(StoreError::ContextIntegrity(
+                    crate::StoreContextIntegrityError::MissingDurableContext(id),
+                ))
             }
         }
 
@@ -8788,7 +8832,10 @@ pub(in crate::coordinator) mod coordinator {
                 cursor: crate::JobReportCursor,
             ) -> Result<(), StoreError> {
                 if self.fail_cursor {
-                    return Err(StoreError::Backend("cursor io".to_owned()));
+                    return Err(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    });
                 }
                 self.inner.persist_job_report_cursor(job, cursor)
             }
@@ -8881,7 +8928,7 @@ pub(in crate::coordinator) mod coordinator {
                 ) else {
                     return None;
                 };
-                assert!(matches!(rec_err, RuntimeError::Store(StoreError::Backend(_))));
+                assert!(matches!(rec_err, RuntimeError::Store(StoreError::Io { .. })));
                 assert_eq!(returned_w.unacknowledged_report_seq(), Some(capped_seq));
 
                 // 2. tick() capped-drop path propagates cursor persistence error without acknowledging.
@@ -8897,7 +8944,7 @@ pub(in crate::coordinator) mod coordinator {
                 .ok()?;
                 assert!(matches!(
                     tick_coord.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend(_)))
+                    Err(RuntimeError::Store(StoreError::Io { .. }))
                 ));
                 assert_eq!(tick_coord.worker().unacknowledged_report_seq(), Some(capped_seq));
 
@@ -8915,7 +8962,7 @@ pub(in crate::coordinator) mod coordinator {
                 *sync_coord.worker_mut() = unacked_worker;
                 assert!(matches!(
                     sync_coord.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend(_)))
+                    Err(RuntimeError::Store(StoreError::Io { .. }))
                 ));
                 assert_eq!(sync_coord.worker().unacknowledged_report_seq(), Some(capped_seq));
                 Some(())
@@ -10075,7 +10122,9 @@ pub(in crate::coordinator) mod coordinator {
             context: &Context<String>,
         ) -> Result<(), StoreError> {
             if context.items().len() >= 4 {
-                return Err(StoreError::InvalidRecord("non-round-trippable".to_owned()));
+                return Err(StoreError::InvalidRecord(
+                    crate::InvalidRecordReason::RoundTripMismatch,
+                ));
             }
             Ok(())
         }
@@ -10280,7 +10329,10 @@ pub(in crate::coordinator) mod coordinator {
                     && matches!(event.payload(), Fact::JobFailed { .. })
                 {
                     self.fail_next_failure_persist = false;
-                    return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                    return Err(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    });
                 }
                 self.inner.persist_accepted_with_metadata(event, metadata)
             }
@@ -10354,9 +10406,10 @@ pub(in crate::coordinator) mod coordinator {
                 });
                 assert_eq!(
                     coord.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend(
-                        "transient io on fallback".to_owned()
-                    )))
+                    Err(RuntimeError::Store(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    }))
                 );
                 assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
                 let fallback = coord.tick().ok()?;
@@ -10407,7 +10460,10 @@ pub(in crate::coordinator) mod coordinator {
                 }
                 if self.fail_next_failure && matches!(event.payload(), Fact::JobFailed { .. }) {
                     self.fail_next_failure = false;
-                    return Err(StoreError::Backend("transient io on fallback".to_owned()));
+                    return Err(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    });
                 }
                 self.inner.persist_accepted_with_metadata(event, metadata)
             }
@@ -10486,9 +10542,10 @@ pub(in crate::coordinator) mod coordinator {
                 });
                 assert_eq!(
                     coord.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend(
-                        "transient io on fallback".to_owned()
-                    )))
+                    Err(RuntimeError::Store(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    }))
                 );
                 let final_fallback = coord.tick().ok()?;
                 assert!(matches!(
@@ -12617,7 +12674,7 @@ pub(in crate::coordinator) mod coordinator {
                 );
                 assert_eq!(
                     TestCoord::composite_rejection_reason_for_store_error(
-                        &StoreError::InvalidRecord("bad".to_owned())
+                        &StoreError::InvalidRecord(crate::InvalidRecordReason::SerializationFailed)
                     ),
                     Some(CompositeEntryRejectionReason::InvalidRecord)
                 );
@@ -12626,13 +12683,45 @@ pub(in crate::coordinator) mod coordinator {
                     Some(9),
                 )
                 .err()?;
-                for transient in [
+                for non_record in [
                     StoreError::DuplicateEvent(ev_id),
                     StoreError::UnsupportedFormatVersion(unsupported),
-                    StoreError::Backend("io".to_owned()),
+                    StoreError::CapacityExceeded {
+                        resource: crate::StoreCapacityResource::RejectedEvents,
+                        limit: 1,
+                    },
+                    StoreError::UnsupportedOperation(
+                        crate::StoreUnsupportedOperation::JobReportCursor,
+                    ),
+                    StoreError::CausalViolation(crate::StoreCausalViolation::InvalidCausalEvent {
+                        id: ev_id,
+                        kind: crate::StoreCausalRefusalKind::MissingCause,
+                    }),
+                    StoreError::ContextIntegrity(
+                        crate::StoreContextIntegrityError::MissingDurableContext(
+                            symbiote_context::ContextId::const_new::<1>(),
+                        ),
+                    ),
+                    StoreError::CorruptLog {
+                        artifact: crate::PersistedArtifactKind::EventLog,
+                        reason: crate::CorruptLogReason::MalformedJson,
+                        line: None,
+                    },
+                    StoreError::InvalidPath(crate::StorePathError::EmptyPath),
+                    StoreError::Poisoned(crate::StoreKind::EventLog),
+                    StoreError::IdentityLost(crate::StoreIdentityTarget::LogFile),
+                    StoreError::RollbackFailed {
+                        primary: None,
+                        phase: crate::StoreRollbackPhase::DirectorySync,
+                    },
+                    StoreError::LockHeld,
+                    StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    },
                 ] {
                     assert_eq!(
-                        TestCoord::composite_rejection_reason_for_store_error(&transient),
+                        TestCoord::composite_rejection_reason_for_store_error(&non_record),
                         None
                     );
                 }
@@ -12757,7 +12846,10 @@ pub(in crate::coordinator) mod coordinator {
                 let mut backend = Coordinator::new(
                     CompositeFaultStore {
                         inner: InMemoryEventLogStore::new(),
-                        fail_composite_with: Some(StoreError::Backend("disk".to_owned())),
+                        fail_composite_with: Some(StoreError::Io {
+                            op: crate::StoreIoOp::WriteFile,
+                            kind: crate::StoreIoErrorKind::StorageFull,
+                        }),
                     },
                     InMemoryPatternCatalog::new(),
                     MockWorker::default(),
@@ -12777,7 +12869,10 @@ pub(in crate::coordinator) mod coordinator {
                 );
                 assert_eq!(
                     backend.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend("disk".to_owned())))
+                    Err(RuntimeError::Store(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::StorageFull,
+                    }))
                 );
                 Some(())
             })();
@@ -12794,7 +12889,10 @@ pub(in crate::coordinator) mod coordinator {
                     _id: symbiote_context::ContextId,
                     _context: &Context<String>,
                 ) -> Result<(), StoreError> {
-                    Err(StoreError::Backend("sink io".to_owned()))
+                    Err(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    })
                 }
             }
 
@@ -12837,7 +12935,10 @@ pub(in crate::coordinator) mod coordinator {
                 .ok()?;
                 assert_eq!(
                     rec_sink.tick(),
-                    Err(RuntimeError::Store(StoreError::Backend("sink io".to_owned())))
+                    Err(RuntimeError::Store(StoreError::Io {
+                        op: crate::StoreIoOp::WriteFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    }))
                 );
                 Some(())
             })();
@@ -14011,11 +14112,13 @@ pub(in crate::coordinator) mod coordinator {
                 }
                 fn ensure_persisted(
                     &mut self,
-                    _id: ContextId,
+                    id: ContextId,
                     _context: &Context<String>,
                 ) -> Result<(), StoreError> {
                     if self.fail_ensure {
-                        return Err(StoreError::Backend("ensure failed on succeeded".to_owned()));
+                        return Err(StoreError::ContextIntegrity(
+                            crate::StoreContextIntegrityError::MissingDurableContext(id),
+                        ));
                     }
                     Ok(())
                 }
@@ -14070,7 +14173,10 @@ pub(in crate::coordinator) mod coordinator {
         impl EventLogStore for FlexStore {
             fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
                 if self.fail_load {
-                    return Err(StoreError::Backend("flex load fault".to_owned()));
+                    return Err(StoreError::Io {
+                        op: crate::StoreIoOp::ReadFile,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    });
                 }
                 if let Some(snap) = &self.snapshot_override {
                     return Ok(snap.clone());
@@ -14357,7 +14463,11 @@ pub(in crate::coordinator) mod coordinator {
                     )
                     .ok()?,
                 );
-                c1.context_sink.ensure_errs.push_back(StoreError::Backend("sink".to_owned()));
+                let io_err = StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                };
+                c1.context_sink.ensure_errs.push_back(io_err);
                 assert!(matches!(c1.tick(), Err(RuntimeError::Store(_))));
                 c1.context_sink
                     .ensure_errs
@@ -14375,14 +14485,18 @@ pub(in crate::coordinator) mod coordinator {
                     )
                     .ok()?,
                 );
-                c2.store_mut().accept_errs.push_back(StoreError::Backend("disk".to_owned()));
+                c2.store_mut().accept_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::StorageFull,
+                });
                 assert!(matches!(c2.tick(), Err(RuntimeError::Store(_))));
                 c2.store_mut()
                     .accept_errs
                     .push_back(StoreError::RecordTooLarge { actual: 9, limit: 4 });
-                c2.store_mut()
-                    .accept_errs
-                    .push_back(StoreError::Backend("fallback-err".to_owned()));
+                c2.store_mut().accept_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(matches!(c2.tick(), Err(RuntimeError::Store(_))));
                 c2.store_mut()
                     .accept_errs
@@ -14519,13 +14633,17 @@ pub(in crate::coordinator) mod coordinator {
                 c.artifacts = crate::InMemoryArtifactStore::with_max_bytes(4);
                 assert!(matches!(c.tick(), Err(RuntimeError::Artifact(_))));
                 c.artifacts = crate::InMemoryArtifactStore::new();
-                c.store_mut().accept_errs.push_back(StoreError::Backend("sub-err".to_owned()));
+                c.store_mut().accept_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 c.worker_mut().reject_dispatch = true;
                 assert!(matches!(c.tick(), Err(RuntimeError::Worker(_))));
-                c.store_mut()
-                    .accept_errs
-                    .push_back(StoreError::Backend("disp-fail-err".to_owned()));
+                c.store_mut().accept_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::TimedOut,
+                });
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 Some(())
@@ -14597,9 +14715,15 @@ pub(in crate::coordinator) mod coordinator {
                 c2.contexts = only_root;
                 assert!(matches!(c2.tick(), Err(RuntimeError::Kernel(_))));
                 c2.contexts = saved_ctxs;
-                c2.context_sink.persist_errs.push_back(StoreError::Backend("ctx-io".to_owned()));
+                c2.context_sink.persist_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(matches!(c2.tick(), Err(RuntimeError::Store(_))));
-                c2.context_sink.ensure_errs.push_back(StoreError::Backend("ctx-ens".to_owned()));
+                c2.context_sink.ensure_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::TimedOut,
+                });
                 assert!(matches!(c2.tick(), Err(RuntimeError::Store(_))));
                 // DuplicateEvent clears pending.event_id; next attempt hits RecordTooLarge -> ValidationRejected!
                 let pending_id = EventId::try_new(2, 5).ok()?;
@@ -14732,8 +14856,12 @@ pub(in crate::coordinator) mod coordinator {
                 )?;
                 let late_rep =
                     WorkerReport::LateNotification { job: j1, detail: "excess".to_owned() };
+                let io_err = StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                };
                 c.worker_mut().unacked = Some((late_rep.clone(), Some(capped_seq)));
-                c.store_mut().cursor_errs.push_back(StoreError::Backend("cur-err".to_owned()));
+                c.store_mut().cursor_errs.push_back(io_err);
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 for k in 0..crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
                     let seq = crate::JobReportSeq::try_from_u64(100 + k as u64)?;
@@ -14743,40 +14871,36 @@ pub(in crate::coordinator) mod coordinator {
                 // Drops capped unacked + 1023 queued, sees Idle + ready t2, breaks to CreateJob(j3)!
                 assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 // Sequenced & unsequenced AcknowledgedPersisted in reconcile_persisted_unacknowledged_report.
-                c.worker_mut().unacked = Some((
-                    WorkerReport::Started { job: j2 },
-                    Some(crate::JobReportSeq::const_new::<1>()),
-                ));
+                let seq1 = Some(crate::JobReportSeq::const_new::<1>());
+                c.worker_mut().unacked = Some((WorkerReport::Started { job: j2 }, seq1));
                 assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
-                c.worker_mut().unacked = Some((
-                    WorkerReport::Succeeded {
-                        job: j2,
-                        outcome: tag,
-                        context_delta: Vec::new(),
-                        expansion: None,
-                    },
-                    None,
-                ));
+                let j2_ok = WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: Vec::new(),
+                    expansion: None,
+                };
+                c.worker_mut().unacked = Some((j2_ok, None));
                 // SubmitJob(j3) is now active -> flood reaches cap with Blocked diagnosis + cursor Err first.
                 for k in 0..crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
                     let seq = crate::JobReportSeq::try_from_u64(2000 + k as u64)?;
                     c.worker_mut().reports.push_back((late_rep.clone(), Some(seq)));
                 }
-                c.store_mut().cursor_errs.push_back(StoreError::Backend("drop-cur-err".to_owned()));
+                c.store_mut().cursor_errs.push_back(io_err);
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
                 c.worker_mut().reports.clear();
 
                 // 2. Duplicate retained unresolved report + mismatched unacked ack + fresh swap orphan sweep.
                 c.worker_mut().reports.push_back((WorkerReport::Started { job: j3 }, None));
-                c.store_mut().accept_errs.push_back(StoreError::Backend("hold".to_owned()));
+                c.store_mut().accept_errs.push_back(io_err);
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 let _ = c.worker_mut();
                 c.worker_mut().unacked = Some((WorkerReport::InDoubt { job: j3 }, None));
                 assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 c.pending_reports.clear();
                 *c.worker_mut() = FlexWorker::default();
-                c.store_mut().accept_errs.push_back(StoreError::Backend("orphan-err".to_owned()));
+                c.store_mut().accept_errs.push_back(io_err);
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 assert_eq!(c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(c.view().job(j3).map(JobRecord::phase), Some(JobPhase::InDoubt));
@@ -14922,7 +15046,10 @@ pub(in crate::coordinator) mod coordinator {
                         .is_none()
                 );
                 let mut fail_sink = FlexContextSink::default();
-                fail_sink.ensure_errs.push_back(StoreError::Backend("rec-ensure".to_owned()));
+                fail_sink.ensure_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(try_rec(store_snap.clone(), FlexWorker::default(), fail_sink).is_none());
                 assert!(
                     try_rec(store_snap.clone(), foreign_worker, FlexContextSink::default())
@@ -14986,7 +15113,10 @@ pub(in crate::coordinator) mod coordinator {
                 c.worker_mut()
                     .reports
                     .push_back((dup_rep.clone(), Some(crate::JobReportSeq::INITIAL)));
-                c.store_mut().accept_errs.push_back(StoreError::Backend("dup-hold".to_owned()));
+                c.store_mut().accept_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 // DuplicateEvent with a different EventId does NOT clear pending.event_id.
                 c.store_mut()
@@ -14998,7 +15128,10 @@ pub(in crate::coordinator) mod coordinator {
                 ));
                 // Re-trigger sync_worker_after_mut with same unacked (report, seq) already queued -> skips dup push.
                 let _ = c.worker_mut();
-                c.store_mut().accept_errs.push_back(StoreError::Backend("dup-hold-2".to_owned()));
+                c.store_mut().accept_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(matches!(c.tick(), Err(RuntimeError::Store(_))));
                 // Also test acknowledge_pending_report with matching report but DIFFERENT seq!
                 c.worker_mut().unacked =
@@ -15080,7 +15213,10 @@ pub(in crate::coordinator) mod coordinator {
                     Err(RuntimeError::PendingWorkerReport(j1))
                 );
                 c.worker_mut().unacked = None;
-                c.store_mut().accept_errs.push_back(StoreError::Backend("mid-err".to_owned()));
+                c.store_mut().accept_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(matches!(c.mark_in_doubt(j1), Err(RuntimeError::Store(_))));
                 assert!(matches!(
                     c.resolve_in_doubt_cancelled(JobId::const_new::<99>()),
@@ -15107,10 +15243,10 @@ pub(in crate::coordinator) mod coordinator {
                 }
                 drop(c_cancel.request_cancel(j1).ok()?);
                 drop(c_cancel.mark_in_doubt(j1).ok()?);
-                c_cancel
-                    .store_mut()
-                    .accept_errs
-                    .push_back(StoreError::Backend("cancel-err".to_owned()));
+                c_cancel.store_mut().accept_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(matches!(
                     c_cancel.resolve_in_doubt_cancelled(j1),
                     Err(RuntimeError::Store(_))
@@ -15155,7 +15291,10 @@ pub(in crate::coordinator) mod coordinator {
                 ));
                 assert_eq!(c2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 let mut cur_err_store = c2.store().clone();
-                cur_err_store.cursor_errs.push_back(StoreError::Backend("rec-cur".to_owned()));
+                cur_err_store.cursor_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
                 assert!(
                     FlexCoord::try_recover_with_context_sink(
                         cur_err_store,

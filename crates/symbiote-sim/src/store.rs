@@ -9,7 +9,8 @@ use symbiote_kernel::{CapabilityId, Fact, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{
     ArtifactStore, ContextStoreSink, Coordinator, EventLogSnapshot, EventLogStore,
-    InMemoryEventLogStore, RuntimeEnv, RuntimeError, StoreError, TickKind, TickOutcome, WorkerPort,
+    InMemoryEventLogStore, RuntimeEnv, RuntimeError, StoreError, StoreFailureClass,
+    StoreIoErrorKind, StoreIoOp, TickKind, TickOutcome, WorkerPort,
 };
 use symbiote_scheduler::{Capacity, Ranker};
 
@@ -214,10 +215,15 @@ pub(crate) fn retry_store_write<C, T>(
     loop {
         match op(coord) {
             Ok(val) => return Ok(val),
-            Err(RuntimeError::Store(StoreError::Backend(_))) => {
-                *recovered_counter += 1;
-                verify(coord).map_err(SimError::Oracle)?;
-            }
+            Err(RuntimeError::Store(err)) => match err.failure_class() {
+                StoreFailureClass::Transient => {
+                    *recovered_counter += 1;
+                    verify(coord).map_err(SimError::Oracle)?;
+                }
+                StoreFailureClass::Permanent => {
+                    return Err(SimError::Runtime(RuntimeError::Store(err)));
+                }
+            },
             Err(err) => return Err(SimError::Runtime(err)),
         }
     }
@@ -297,23 +303,27 @@ where
             }
             Ok(Some(outcome))
         }
-        Err(RuntimeError::Store(StoreError::Backend(_))) => {
-            *store_faults_recovered += 1;
-            check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-                .map_err(SimError::Oracle)?;
-            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-            Ok(None)
-        }
+        Err(RuntimeError::Store(err)) => match err.failure_class() {
+            StoreFailureClass::Transient => {
+                *store_faults_recovered += 1;
+                check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
+                    .map_err(SimError::Oracle)?;
+                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
+                Ok(None)
+            }
+            StoreFailureClass::Permanent => Err(SimError::Runtime(RuntimeError::Store(err))),
+        },
         Err(err) => Err(SimError::Runtime(err)),
     }
 }
 
 /// Deterministic fault-injecting [`EventLogStore`] wrapping [`InMemoryEventLogStore`].
 ///
-/// Injects seeded transient [`StoreError::Backend`] failures on
-/// `persist_accepted` and `persist_rejected` without mutating durable state,
-/// bounded by `max_consecutive_faults` so retry loops always make finite
-/// progress even when `fault_pct` is `Percent::HUNDRED`.
+/// Injects seeded transient [`StoreError::Io`] failures on
+/// `persist_accepted`, `persist_rejected`, and `persist_job_report_cursor`
+/// without mutating durable state, bounded by `max_consecutive_faults` so
+/// retry loops always make finite progress even when `fault_pct` is
+/// `Percent::HUNDRED`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaultyEventLogStore {
     inner: InMemoryEventLogStore,
@@ -430,10 +440,10 @@ impl EventLogStore for FaultyEventLogStore {
     ) -> Result<(), StoreError> {
         if self.should_inject_fault() {
             self.injected_accepted_faults += 1;
-            return Err(StoreError::Backend(format!(
-                "simulated transient store I/O failure persisting accepted event {}",
-                event.id()
-            )));
+            return Err(StoreError::Io {
+                op: StoreIoOp::WriteFile,
+                kind: StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_accepted_with_metadata(event, metadata)
     }
@@ -457,9 +467,10 @@ impl EventLogStore for FaultyEventLogStore {
     ) -> Result<(), StoreError> {
         if self.should_inject_fault() {
             self.injected_rejected_faults += 1;
-            return Err(StoreError::Backend(format!(
-                "simulated transient store I/O failure persisting rejected event {id}"
-            )));
+            return Err(StoreError::Io {
+                op: StoreIoOp::WriteFile,
+                kind: StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_rejected_with_cursor(id, reason, cursor)
     }
@@ -471,10 +482,10 @@ impl EventLogStore for FaultyEventLogStore {
     ) -> Result<(), StoreError> {
         if self.should_inject_fault() {
             self.injected_cursor_faults += 1;
-            return Err(StoreError::Backend(format!(
-                "simulated transient store I/O failure persisting report cursor for job {}",
-                job.as_u64()
-            )));
+            return Err(StoreError::Io {
+                op: StoreIoOp::WriteFile,
+                kind: StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_job_report_cursor(job, next_expected)
     }

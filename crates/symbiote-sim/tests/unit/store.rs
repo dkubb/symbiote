@@ -84,7 +84,7 @@ mod faulty_event_log_store {
             let mut flaky = FaultyEventLogStore::new(SimSeed(23), Percent::HUNDRED)
                 .with_max_consecutive_faults(1);
             assert_eq!(flaky.injected_cursor_faults(), 0);
-            assert!(matches!(flaky.persist_job_report_cursor(j1, c2), Err(StoreError::Backend(_))));
+            assert!(matches!(flaky.persist_job_report_cursor(j1, c2), Err(StoreError::Io { .. })));
             assert_eq!(flaky.injected_cursor_faults(), 1);
             assert_eq!(flaky.injected_rejected_faults(), 0);
             assert_eq!(flaky.injected_accepted_faults(), 0);
@@ -150,7 +150,7 @@ mod faulty_event_log_store {
                             .with_max_consecutive_faults(1);
                         assert!(matches!(
                             flaky.persist_accepted_with_metadata(&ev, &meta),
-                            Err(StoreError::Backend(_))
+                            Err(StoreError::Io { .. })
                         ));
                         assert_eq!(flaky.accepted_report_metadata(ev.id()), None);
                         assert!(flaky.job_report_cursors().is_empty());
@@ -204,7 +204,7 @@ mod faulty_event_log_store {
                         .with_max_consecutive_faults(1);
                     assert!(matches!(
                         flaky.persist_rejected_with_cursor(rej_id, "refused", Some((j1, c3))),
-                        Err(StoreError::Backend(_))
+                        Err(StoreError::Io { .. })
                     ));
                     assert!(flaky.job_report_cursors().is_empty());
                     assert_eq!(flaky.injected_rejected_faults(), 1);
@@ -232,7 +232,7 @@ mod faulty_event_log_store {
                     .with_max_consecutive_faults(1);
                 assert!(matches!(
                     flaky.persist_job_report_cursor(j1, c4),
-                    Err(StoreError::Backend(_))
+                    Err(StoreError::Io { .. })
                 ));
                 assert!(flaky.job_report_cursors().is_empty());
                 assert_eq!(flaky.injected_cursor_faults(), 1);
@@ -280,13 +280,13 @@ mod faulty_event_log_store {
             // 100% fault rate with cap 1 fails first attempt and succeeds on immediate retry.
             let mut flaky = FaultyEventLogStore::new(SimSeed(7), Percent::HUNDRED)
                 .with_max_consecutive_faults(1);
-            assert!(matches!(flaky.persist_accepted(&ev), Err(StoreError::Backend(_))));
+            assert!(matches!(flaky.persist_accepted(&ev), Err(StoreError::Io { .. })));
             assert!(flaky.inner().is_empty());
             assert_eq!(flaky.injected_accepted_faults(), 1);
             assert_eq!(flaky.persist_accepted(&ev), Ok(()));
             assert_eq!(flaky.inner().accepted().len(), 1);
 
-            assert!(matches!(flaky.persist_rejected(rej_id, "stale"), Err(StoreError::Backend(_))));
+            assert!(matches!(flaky.persist_rejected(rej_id, "stale"), Err(StoreError::Io { .. })));
             assert_eq!(flaky.inner().rejected_reasons().len(), 0);
             assert_eq!(flaky.injected_rejected_faults(), 1);
             assert_eq!(flaky.total_injected_faults(), 2);
@@ -328,7 +328,7 @@ mod faulty_event_log_store {
                 init.clone(),
                 GuardTag::const_new::<1>(),
             );
-            assert!(matches!(first_start, Err(RuntimeError::Store(StoreError::Backend(_)))));
+            assert!(matches!(first_start, Err(RuntimeError::Store(StoreError::Io { .. }))));
             assert_eq!(check_store_parity(&coord.view(), coord.store()), Ok(()));
             assert!(
                 coord
@@ -721,7 +721,10 @@ mod faulty_event_log_store {
             metadata: &symbiote_runtime::AcceptedReportMetadata,
         ) -> Result<(), StoreError> {
             if self.fail_next_persist.swap(false, core::sync::atomic::Ordering::AcqRel) {
-                return Err(StoreError::Backend("transient".to_owned()));
+                return Err(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::WriteFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Other,
+                });
             }
             self.inner.persist_accepted_with_metadata(event, metadata)
         }
@@ -784,7 +787,10 @@ mod faulty_event_log_store {
             metadata: &symbiote_runtime::AcceptedReportMetadata,
         ) -> Result<(), StoreError> {
             if self.fail_next.swap(false, core::sync::atomic::Ordering::AcqRel) {
-                return Err(StoreError::Backend("transient".to_owned()));
+                return Err(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::WriteFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Other,
+                });
             }
             self.inner.persist_accepted_with_metadata(event, metadata)
         }
@@ -843,7 +849,12 @@ mod faulty_event_log_store {
         let mut recovered = 0usize;
         let oracle_err = retry_store_write(
             &mut state,
-            |_| Err::<(), _>(RuntimeError::Store(StoreError::Backend("io".to_owned()))),
+            |_| {
+                Err::<(), _>(RuntimeError::Store(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::WriteFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Other,
+                }))
+            },
             |_| Err(OracleError::StateMismatch { field: "parity" }),
             &mut recovered,
         );
@@ -1251,7 +1262,10 @@ mod faulty_event_log_store {
         struct FailingLoadStore;
         impl EventLogStore for FailingLoadStore {
             fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-                Err(StoreError::Backend("offline".to_owned()))
+                Err(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::ReadFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Other,
+                })
             }
             fn persist_accepted(&mut self, _event: &Accepted<Fact>) -> Result<(), StoreError> {
                 Ok(())
@@ -1263,7 +1277,7 @@ mod faulty_event_log_store {
 
         assert!(matches!(
             load_snapshot_for_sim(&FailingLoadStore),
-            Err(SimError::Runtime(RuntimeError::Store(StoreError::Backend(_))))
+            Err(SimError::Runtime(RuntimeError::Store(StoreError::Io { .. })))
         ));
 
         let mut idle_worker = SimWorker::new(SimSeed(1), FaultProfile::clean());
@@ -1272,8 +1286,11 @@ mod faulty_event_log_store {
             Err(SimError::SessionDidNotComplete(TickKind::Idle))
         );
 
-        let err_recover: TestRecoverResult =
-            Err(RuntimeError::Store(StoreError::Backend("corrupt".to_owned())));
+        let err_recover: TestRecoverResult = Err(RuntimeError::Store(StoreError::CorruptLog {
+            artifact: symbiote_runtime::PersistedArtifactKind::EventLog,
+            line: Some(1),
+            reason: symbiote_runtime::CorruptLogReason::MalformedJson,
+        }));
         assert!(matches!(
             verify_recovered_coord(err_recover, Capacity::const_new::<2>()),
             Err(SimError::Runtime(RuntimeError::Store(_)))
@@ -1299,6 +1316,91 @@ mod faulty_event_log_store {
             ),
             Err(SimError::Runtime(_))
         ));
+    }
+
+    #[test]
+    fn permanent_store_errors_are_not_retried() {
+        struct PermanentFailStore {
+            inner: InMemoryEventLogStore,
+            fail_writes: std::sync::Arc<core::sync::atomic::AtomicBool>,
+        }
+        impl EventLogStore for PermanentFailStore {
+            fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+                self.inner.load_snapshot()
+            }
+            fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
+                if self.fail_writes.load(core::sync::atomic::Ordering::SeqCst) {
+                    return Err(StoreError::Poisoned(symbiote_runtime::StoreKind::EventLog));
+                }
+                self.inner.persist_accepted(event)
+            }
+            fn persist_rejected(&mut self, id: EventId, reason: &str) -> Result<(), StoreError> {
+                if self.fail_writes.load(core::sync::atomic::Ordering::SeqCst) {
+                    return Err(StoreError::Poisoned(symbiote_runtime::StoreKind::EventLog));
+                }
+                self.inner.persist_rejected(id, reason)
+            }
+        }
+
+        let permanent = StoreError::Poisoned(symbiote_runtime::StoreKind::EventLog);
+        assert!(!permanent.is_transient());
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+            SimWorker::new(SimSeed(2), FaultProfile::clean()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let mut recovered = 0usize;
+        assert!(matches!(
+            crate::store::retry_coord_write(
+                &mut coord,
+                Capacity::const_new::<2>(),
+                |_| Err::<(), _>(RuntimeError::Store(permanent)),
+                &mut recovered,
+            ),
+            Err(SimError::Runtime(RuntimeError::Store(err))) if err == permanent
+        ));
+        assert_eq!(recovered, 0);
+
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]);
+        if let Ok(wf) = wf {
+            let fail_writes = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let mut perm_coord = Coordinator::new(
+                PermanentFailStore {
+                    inner: InMemoryEventLogStore::new(),
+                    fail_writes: std::sync::Arc::clone(&fail_writes),
+                },
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                SimWorker::new(SimSeed(3), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            assert!(
+                perm_coord
+                    .start_session(
+                        SessionId::const_new::<91>(),
+                        wf,
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
+            fail_writes.store(true, core::sync::atomic::Ordering::SeqCst);
+            let mut ticks = 0usize;
+            assert!(matches!(
+                crate::store::step_tick_with_store_parity(
+                    &mut perm_coord,
+                    Capacity::const_new::<2>(),
+                    &mut ticks,
+                    &mut recovered,
+                ),
+                Err(SimError::Runtime(RuntimeError::Store(err))) if err == permanent
+            ));
+            assert_eq!(recovered, 0);
+        }
     }
 
     #[test]

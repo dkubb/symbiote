@@ -9,9 +9,14 @@ use symbiote_petri::{
 
 use super::{
     AcceptedReportMetadata, EventLogSnapshot, EventLogStore, ExpansionProposalIdentity,
-    InMemoryEventLogStore, StoreError,
+    InMemoryEventLogStore, StoreCausalViolation, StoreContextIntegrityError, StoreError,
 };
-use crate::domain::{JobReportCursor, JobReportSeq, WorkerReportDigest};
+use crate::domain::{
+    CorruptLogReason, InvalidRecordReason, JobReportCursor, JobReportSeq, PersistedArtifactKind,
+    StoreCapacityResource, StoreCausalRefusalKind, StoreErrorKind, StoreFailureClass,
+    StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError,
+    StoreRollbackPhase, StoreUnsupportedOperation, WorkerReportDigest,
+};
 use crate::worker::ExpansionProposal;
 
 fn sample_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -120,10 +125,12 @@ mod event_log_store {
                     report_digest: Some(WorkerReportDigest::from_u128(7)),
                     ..AcceptedReportMetadata::default()
                 };
-                assert!(matches!(
+                assert_eq!(
                     store.persist_accepted_with_metadata(&succ, &non_empty),
-                    Err(StoreError::Backend(_))
-                ));
+                    Err(StoreError::UnsupportedOperation(
+                        StoreUnsupportedOperation::AcceptedReportMetadata
+                    ))
+                );
                 assert_eq!(store.accepted, vec![ev.id()]);
                 Some(())
             })();
@@ -155,10 +162,12 @@ mod event_log_store {
                 let mut store = MinimalStore { accepted: Vec::new(), rejected: Vec::new() };
                 assert_eq!(store.persist_rejected_with_cursor(rej, "refused", None), Ok(()));
                 assert_eq!(store.rejected, vec![(rej, "refused".to_owned())]);
-                assert!(matches!(
+                assert_eq!(
                     store.persist_rejected_with_cursor(rej, "refused", Some((j1, c2))),
-                    Err(StoreError::Backend(_))
-                ));
+                    Err(StoreError::UnsupportedOperation(
+                        StoreUnsupportedOperation::RejectedReportCursor
+                    ))
+                );
                 assert_eq!(store.rejected.len(), 1);
             });
             assert_eq!(checked, Some(()));
@@ -171,13 +180,13 @@ mod event_log_store {
         #[test]
         fn fails_closed_on_minimal_store() {
             let mut store = MinimalStore { accepted: Vec::new(), rejected: Vec::new() };
-            assert!(matches!(
+            assert_eq!(
                 store.persist_job_report_cursor(
                     JobId::const_new::<1>(),
                     JobReportCursor::Next(JobReportSeq::const_new::<2>()),
                 ),
-                Err(StoreError::Backend(_))
-            ));
+                Err(StoreError::UnsupportedOperation(StoreUnsupportedOperation::JobReportCursor))
+            );
         }
     }
 
@@ -214,31 +223,138 @@ mod store_error {
     use super::*;
 
     #[test]
-    fn displays_all_variants() {
+    fn displays_and_classifies_permanent_payload_and_domain_variants() {
         let checked = EventId::try_new(1, 7).ok().map(|id| {
+            let cid = ContextId::const_new::<3>();
             let dup = StoreError::DuplicateEvent(id);
+            assert_eq!(dup.kind(), StoreErrorKind::DuplicateEvent);
+            assert_eq!(dup.failure_class(), StoreFailureClass::Permanent);
+            assert!(dup.is_permanent() && !dup.is_transient() && !dup.is_permanent_record_error());
             assert!(dup.to_string().contains("1:7"));
+
             let too_large = StoreError::RecordTooLarge { actual: 5_000_000, limit: 4_194_304 };
-            assert!(too_large.is_permanent_record_error());
+            assert_eq!(too_large.kind(), StoreErrorKind::RecordTooLarge);
+            assert!(too_large.is_permanent() && too_large.is_permanent_record_error());
             assert!(too_large.to_string().contains("5000000"));
-            let invalid = StoreError::InvalidRecord("nesting depth exceeded".to_owned());
-            assert!(invalid.is_permanent_record_error());
-            assert!(invalid.to_string().contains("nesting depth exceeded"));
-            if let Err(ver_err) = crate::FormatVersion::decode_optional(
-                crate::PersistedArtifactKind::EventLog,
-                Some(3),
-            ) {
-                let unsupported = StoreError::UnsupportedFormatVersion(ver_err);
-                assert!(!unsupported.is_permanent_record_error());
-                assert!(unsupported.to_string().contains("unsupported format_version 3"));
-                assert!(unsupported.to_string().contains("event_log.jsonl"));
-            }
-            assert!(!StoreError::Backend("io".to_owned()).is_permanent_record_error());
             assert!(too_large.to_string().contains("4194304"));
-            let backend = StoreError::Backend("disk full".to_owned());
-            assert!(backend.to_string().contains("disk full"));
+
+            let invalid = StoreError::InvalidRecord(InvalidRecordReason::JsonNestingDepthExceeded);
+            assert_eq!(invalid.kind(), StoreErrorKind::InvalidRecord);
+            assert!(invalid.is_permanent() && invalid.is_permanent_record_error());
+            assert!(invalid.to_string().contains("json_nesting_depth_exceeded"));
+
+            if let Err(ver_err) =
+                crate::FormatVersion::decode_optional(PersistedArtifactKind::EventLog, Some(3))
+            {
+                let unsupported = StoreError::UnsupportedFormatVersion(ver_err);
+                assert_eq!(unsupported.kind(), StoreErrorKind::UnsupportedFormatVersion);
+                assert!(unsupported.is_permanent() && !unsupported.is_permanent_record_error());
+                assert!(unsupported.to_string().contains("unsupported format_version 3"));
+            }
+
+            let cap = StoreError::CapacityExceeded {
+                resource: StoreCapacityResource::RejectedEvents,
+                limit: 16,
+            };
+            assert_eq!(cap.kind(), StoreErrorKind::CapacityExceeded);
+            assert!(cap.is_permanent() && cap.to_string().contains("rejected_events"));
+
+            let unsup_op =
+                StoreError::UnsupportedOperation(StoreUnsupportedOperation::AcceptedReportMetadata);
+            assert_eq!(unsup_op.kind(), StoreErrorKind::UnsupportedOperation);
+            assert!(unsup_op.to_string().contains("accepted_report_metadata"));
+
+            let depth_err =
+                StoreError::CausalViolation(StoreCausalViolation::CausalDepthMismatch {
+                    id,
+                    expected: symbiote_event_log::CausalDepth::const_new::<1>(),
+                    actual: symbiote_event_log::CausalDepth::const_new::<2>(),
+                });
+            assert_eq!(depth_err.kind(), StoreErrorKind::CausalViolation);
+            assert!(depth_err.to_string().contains("causal depth mismatch"));
+
+            let causal_err =
+                StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                    id,
+                    kind: StoreCausalRefusalKind::MissingCause,
+                });
+            assert!(causal_err.to_string().contains("missing_cause"));
+
+            for ctx_err in [
+                StoreContextIntegrityError::DuplicateContextId(cid),
+                StoreContextIntegrityError::DuplicateContextValue { existing: cid },
+                StoreContextIntegrityError::ContextMismatch(cid),
+                StoreContextIntegrityError::MissingDurableContext(cid),
+            ] {
+                let err = StoreError::ContextIntegrity(ctx_err);
+                assert_eq!(err.kind(), StoreErrorKind::ContextIntegrity);
+                assert!(err.is_permanent());
+                assert_ne!(err.to_string(), "");
+            }
         });
         assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn displays_and_classifies_filesystem_corruption_and_transient_variants() {
+        let corrupt_line = StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::EventLog,
+            reason: CorruptLogReason::MalformedJson,
+            line: Some(4),
+        };
+        assert_eq!(corrupt_line.kind(), StoreErrorKind::CorruptLog);
+        assert!(corrupt_line.is_permanent() && corrupt_line.to_string().contains("line 4"));
+
+        let corrupt_whole = StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::ContextSnapshot,
+            reason: CorruptLogReason::SnapshotTooLarge,
+            line: None,
+        };
+        assert!(corrupt_whole.to_string().contains("snapshot_too_large"));
+
+        let path_err = StoreError::InvalidPath(StorePathError::EmptyPath);
+        assert_eq!(path_err.kind(), StoreErrorKind::InvalidPath);
+        assert!(path_err.is_permanent() && path_err.to_string().contains("empty_path"));
+
+        let poisoned = StoreError::Poisoned(StoreKind::EventLog);
+        assert_eq!(poisoned.kind(), StoreErrorKind::Poisoned);
+        assert!(poisoned.is_permanent() && poisoned.to_string().contains("event_log"));
+
+        let id_lost = StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory);
+        assert_eq!(id_lost.kind(), StoreErrorKind::IdentityLost);
+        assert!(id_lost.is_permanent() && id_lost.to_string().contains("session_directory"));
+
+        let rb_with_primary = StoreError::RollbackFailed {
+            primary: Some(StoreErrorKind::Io),
+            phase: StoreRollbackPhase::TempFileCleanup,
+        };
+        assert_eq!(rb_with_primary.kind(), StoreErrorKind::RollbackFailed);
+        assert!(
+            rb_with_primary.is_permanent()
+                && rb_with_primary.to_string().contains("temp_file_cleanup")
+        );
+
+        let rb_no_primary =
+            StoreError::RollbackFailed { primary: None, phase: StoreRollbackPhase::DirectorySync };
+        assert!(rb_no_primary.to_string().contains("directory_sync"));
+
+        let lock_held = StoreError::LockHeld;
+        assert_eq!(lock_held.kind(), StoreErrorKind::LockHeld);
+        assert_eq!(lock_held.failure_class(), StoreFailureClass::Transient);
+        assert!(
+            lock_held.is_transient()
+                && !lock_held.is_permanent()
+                && !lock_held.is_permanent_record_error()
+        );
+        assert!(lock_held.to_string().contains("lock"));
+
+        let io_err =
+            StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::StorageFull };
+        assert_eq!(io_err.kind(), StoreErrorKind::Io);
+        assert_eq!(io_err.failure_class(), StoreFailureClass::Transient);
+        assert!(io_err.is_transient() && !io_err.is_permanent_record_error());
+        assert!(io_err.to_string().contains("write_file"));
+        assert!(io_err.to_string().contains("storage_full"));
     }
 }
 
@@ -350,13 +466,16 @@ mod in_memory_event_log_store {
                 ),
                 Ok(())
             );
-            assert!(matches!(
+            assert_eq!(
                 store.persist_job_report_cursor(
                     j1,
                     JobReportCursor::Next(JobReportSeq::const_new::<3>()),
                 ),
-                Err(StoreError::Backend(_))
-            ));
+                Err(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::ReportCursorRecords,
+                    limit: 1,
+                })
+            );
         }
     }
 
@@ -741,10 +860,13 @@ mod in_memory_event_log_store {
                     BTreeMap::from([(j1, JobReportCursor::Exhausted)])
                 );
                 // Third advancing record fails closed at limit 2.
-                assert!(matches!(
+                assert_eq!(
                     store.persist_job_report_cursor(JobId::const_new::<2>(), c2),
-                    Err(StoreError::Backend(_))
-                ));
+                    Err(StoreError::CapacityExceeded {
+                        resource: StoreCapacityResource::ReportCursorRecords,
+                        limit: 2,
+                    })
+                );
             }
         }
 
@@ -842,7 +964,10 @@ mod in_memory_event_log_store {
                 assert_eq!(count_capped.persist_rejected(e1, "ignored"), Ok(()));
                 assert_eq!(
                     count_capped.persist_rejected(e3, "three"),
-                    Err(StoreError::Backend("rejected event count exceeds maximum 2".to_owned()))
+                    Err(StoreError::CapacityExceeded {
+                        resource: StoreCapacityResource::RejectedEvents,
+                        limit: 2,
+                    })
                 );
                 assert_eq!(count_capped.rejected_reasons().len(), 2);
 
@@ -854,9 +979,10 @@ mod in_memory_event_log_store {
                 assert_eq!(byte_capped.persist_rejected(e1, "ignored-big"), Ok(()));
                 assert_eq!(
                     byte_capped.persist_rejected(e2, "efg"),
-                    Err(StoreError::Backend(
-                        "rejected reason byte total exceeds maximum 6".to_owned()
-                    ))
+                    Err(StoreError::CapacityExceeded {
+                        resource: StoreCapacityResource::RejectedReasonBytes,
+                        limit: 6,
+                    })
                 );
                 assert_eq!(byte_capped.persist_rejected(e2, "ef"), Ok(()));
                 assert_eq!(byte_capped.rejected_reasons().len(), 2);
@@ -912,12 +1038,24 @@ mod in_memory_event_log_store {
                 64,
             );
             assert_eq!(store.persist_rejected(EventId::try_new(9, 1).ok()?, "at cap"), Ok(()));
-            assert!(matches!(store.persist_accepted(&created), Err(StoreError::Backend(_))));
+            assert_eq!(
+                store.persist_accepted(&created),
+                Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                    id: created.id(),
+                    kind: StoreCausalRefusalKind::CapacityExceeded,
+                }))
+            );
             assert_eq!(store.accepted(), []);
 
             // With open rejection slots, missing cause still fails closed without persisting.
             let mut open_store = InMemoryEventLogStore::new();
-            assert!(matches!(open_store.persist_accepted(&created), Err(StoreError::Backend(_))));
+            assert_eq!(
+                open_store.persist_accepted(&created),
+                Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
+                    id: created.id(),
+                    kind: StoreCausalRefusalKind::MissingCause,
+                }))
+            );
             assert_eq!(open_store.accepted(), []);
             assert_eq!(open_store.rejected_reasons(), []);
 
@@ -989,7 +1127,7 @@ mod in_memory_event_log_store {
             assert_eq!(store.persist_accepted(&fake_parent_at_depth_0), Ok(()));
             assert!(matches!(
                 store.persist_accepted(&submitted),
-                Err(StoreError::Backend(ref msg)) if msg.contains("causal depth mismatch")
+                Err(StoreError::CausalViolation(StoreCausalViolation::CausalDepthMismatch { .. }))
             ));
             Some(())
         })();
@@ -1002,5 +1140,26 @@ mod in_memory_event_log_store {
         reason.push_str(&"x".repeat(800_000));
         let bounded = super::super::bound_rejected_reason(&reason);
         assert_eq!(bounded, reason.as_str());
+    }
+
+    #[test]
+    fn causal_refusal_kind_maps_repeated_accepted_and_rejected_ids() {
+        let checked = (|| -> Option<()> {
+            let id = EventId::try_new(1, 1).ok()?;
+            assert_eq!(
+                super::super::causal_refusal_kind(
+                    &symbiote_event_log::Refusal::RepeatedAcceptedId(id),
+                ),
+                StoreCausalRefusalKind::RepeatedAcceptedId
+            );
+            assert_eq!(
+                super::super::causal_refusal_kind(
+                    &symbiote_event_log::Refusal::RepeatedRejectedId(id),
+                ),
+                StoreCausalRefusalKind::RepeatedRejectedId
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

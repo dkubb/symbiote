@@ -1081,3 +1081,26 @@ mod diagnose_tick_outcome {
         }
     }
 }
+
+mod store_error_kind {
+    use super::super::{StoreErrorKind, StoreFailureClass};
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn failure_class_and_predicates_partition_all_members(idx in 0usize..15) {
+            let kind = StoreErrorKind::members()[idx];
+            prop_assert_eq!(kind.index(), idx);
+            prop_assert_eq!(StoreErrorKind::verus_from_index(idx), Some(kind));
+            prop_assert_eq!(StoreErrorKind::parse(kind.as_str()), Ok(kind));
+            prop_assert_eq!(kind.is_transient(), !kind.is_permanent());
+            prop_assert_eq!(
+                kind.is_transient(),
+                kind.failure_class() == StoreFailureClass::Transient
+            );
+            if kind.is_permanent_record_error() {
+                prop_assert!(kind.is_permanent());
+            }
+        }
+    }
+}

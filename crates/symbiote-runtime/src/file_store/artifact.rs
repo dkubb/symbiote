@@ -12,11 +12,11 @@ use symbiote_kernel::{ArtifactDigest, ArtifactDigestError, DigestAlgorithm};
 use vstd::prelude::int;
 
 use crate::artifact_store::{ArtifactLookup, ArtifactStore, ArtifactStoreError};
-use crate::domain::ArtifactStatus;
+use crate::domain::{ArtifactStatus, StoreIoOp, StorePathError};
 use crate::event_store::StoreError;
 use crate::temp_id::{OsTempIdPort, TempIdPort};
 
-use super::locking::{ensure_session_dir, remove_path};
+use super::locking::{ensure_session_dir, io_store_error, remove_path};
 use super::platform::{OpenReadOnlyRegularError, open_readonly_regular_file, sync_dir};
 
 /// Directory name holding content-addressed durable artifacts inside a `Session` directory.
@@ -155,7 +155,7 @@ impl FileArtifactStore<OsTempIdPort> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid or cannot be created.
+    /// Returns [`StoreError`] when `dir` is invalid or cannot be created.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_with_limits(
             dir,
@@ -170,7 +170,7 @@ impl FileArtifactStore<OsTempIdPort> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid or cannot be created.
+    /// Returns [`StoreError`] when `dir` is invalid or cannot be created.
     pub fn open_with_max_bytes(
         dir: impl AsRef<Path>,
         max_bytes: usize,
@@ -190,7 +190,7 @@ impl FileArtifactStore<OsTempIdPort> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid, cannot be created,
+    /// Returns [`StoreError`] when `dir` is invalid, cannot be created,
     /// or cannot be read and synced.
     pub fn open_with_limits(
         dir: impl AsRef<Path>,
@@ -283,7 +283,7 @@ impl<T: TempIdPort> FileArtifactStore<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid, cannot be created,
+    /// Returns [`StoreError`] when `dir` is invalid, cannot be created,
     /// or cannot be read and synced.
     pub fn open_with_temp_id(dir: impl AsRef<Path>, temp_id: T) -> Result<Self, StoreError> {
         Self::open_with_limits_and_temp_id(
@@ -300,7 +300,7 @@ impl<T: TempIdPort> FileArtifactStore<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when `dir` is invalid, cannot be created,
+    /// Returns [`StoreError`] when `dir` is invalid, cannot be created,
     /// or cannot be read and synced.
     pub fn open_with_limits_and_temp_id(
         dir: impl AsRef<Path>,
@@ -369,54 +369,32 @@ impl<T> FileArtifactStore<T> {
     /// Absent directories return `Ok(())` so read-only inspection accepts a
     /// `Session` whose `artifacts` directory has not yet been initialized.
     /// Regular files, dangling links, non-directory entries, and unreadable or
-    /// non-traversable directories fail closed with [`StoreError::Backend`].
+    /// non-traversable directories fail closed with [`StoreError`].
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Backend`] when the root path is empty, exists as a
+    /// Returns [`StoreError`] when the root path is empty, exists as a
     /// non-directory or dangling link, or cannot be read and traversed.
     pub fn check_directory_health(&self) -> Result<(), StoreError> {
         if self.dir.as_os_str().is_empty() {
-            return Err(StoreError::Backend(
-                "artifact directory path must not be empty".to_owned(),
-            ));
+            return Err(StoreError::InvalidPath(StorePathError::EmptyPath));
         }
         match fs::symlink_metadata(&self.dir) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(StoreError::Backend(format!(
-                    "failed to inspect artifact directory `{}`: {err}",
-                    self.dir.display()
-                )));
-            }
+            Err(err) => return Err(io_store_error(StoreIoOp::InspectDirectory, &err)),
             Ok(_) => {}
         }
-        let meta = fs::metadata(&self.dir).map_err(|err| {
-            StoreError::Backend(format!(
-                "failed to resolve artifact directory `{}`: {err}",
-                self.dir.display()
-            ))
-        })?;
+        let meta = fs::metadata(&self.dir)
+            .map_err(|err| io_store_error(StoreIoOp::InspectDirectory, &err))?;
         if !meta.is_dir() {
-            return Err(StoreError::Backend(format!(
-                "artifact path `{}` is not a directory",
-                self.dir.display()
-            )));
+            return Err(StoreError::InvalidPath(StorePathError::NotADirectory));
         }
-        let _entries = fs::read_dir(&self.dir).map_err(|err| {
-            StoreError::Backend(format!(
-                "failed to read artifact directory `{}`: {err}",
-                self.dir.display()
-            ))
-        })?;
+        let _entries = fs::read_dir(&self.dir)
+            .map_err(|err| io_store_error(StoreIoOp::ReadDirectory, &err))?;
         #[cfg(unix)]
         {
-            let _dot = fs::symlink_metadata(self.dir.join(".")).map_err(|err| {
-                StoreError::Backend(format!(
-                    "failed to traverse artifact directory `{}`: {err}",
-                    self.dir.display()
-                ))
-            })?;
+            let _dot = fs::symlink_metadata(self.dir.join("."))
+                .map_err(|err| io_store_error(StoreIoOp::InspectDirectory, &err))?;
         }
         Ok(())
     }
@@ -736,9 +714,7 @@ fn probe_pid_liveness(pid: u32, self_pid: u32) -> PidLiveness {
 }
 
 fn open_artifact_read_dir(dir: &Path) -> Result<fs::ReadDir, StoreError> {
-    fs::read_dir(dir).map_err(|err| {
-        StoreError::Backend(format!("failed to read artifact directory `{}`: {err}", dir.display()))
-    })
+    fs::read_dir(dir).map_err(|err| io_store_error(StoreIoOp::ReadDirectory, &err))
 }
 
 fn map_read_dir_entry(entry: io::Result<fs::DirEntry>) -> io::Result<(OsString, PathBuf)> {
@@ -746,7 +722,7 @@ fn map_read_dir_entry(entry: io::Result<fs::DirEntry>) -> io::Result<(OsString, 
 }
 
 fn sweep_stale_temp_entries_with(
-    dir: &Path,
+    _dir: &Path,
     entries: &mut dyn Iterator<Item = io::Result<(OsString, PathBuf)>>,
     metadata_fn: &mut dyn FnMut(&Path) -> io::Result<fs::Metadata>,
     liveness_fn: &mut dyn FnMut(u32) -> PidLiveness,
@@ -754,12 +730,8 @@ fn sweep_stale_temp_entries_with(
 ) -> Result<usize, StoreError> {
     let mut swept = 0usize;
     for entry in entries {
-        let (file_name, path) = entry.map_err(|err| {
-            StoreError::Backend(format!(
-                "failed to inspect entry in artifact directory `{}`: {err}",
-                dir.display()
-            ))
-        })?;
+        let (file_name, path) =
+            entry.map_err(|err| io_store_error(StoreIoOp::ReadDirectory, &err))?;
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
@@ -769,12 +741,7 @@ fn sweep_stale_temp_entries_with(
         let meta = match metadata_fn(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(StoreError::Backend(format!(
-                    "failed to inspect temporary artifact `{}`: {err}",
-                    path.display()
-                )));
-            }
+            Err(err) => return Err(io_store_error(StoreIoOp::InspectFile, &err)),
         };
         if !meta.file_type().is_file() {
             continue;
@@ -785,12 +752,7 @@ fn sweep_stale_temp_entries_with(
         match remove_fn(&path) {
             Ok(()) => swept = swept.saturating_add(1),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(StoreError::Backend(format!(
-                    "failed to remove stale temporary artifact `{}`: {err}",
-                    path.display()
-                )));
-            }
+            Err(err) => return Err(io_store_error(StoreIoOp::RemoveFile, &err)),
         }
     }
     Ok(swept)
@@ -820,28 +782,19 @@ fn sweep_stale_temp_files(dir: &Path, self_pid: u32) -> Result<usize, StoreError
 }
 
 fn scan_directory_entries_with(
-    dir: &Path,
+    _dir: &Path,
     entries: &mut dyn Iterator<Item = io::Result<(OsString, PathBuf)>>,
     metadata_fn: &mut dyn FnMut(&Path) -> io::Result<fs::Metadata>,
 ) -> Result<(usize, u64), StoreError> {
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
     for entry in entries {
-        let (_file_name, path) = entry.map_err(|err| {
-            StoreError::Backend(format!(
-                "failed to inspect entry in artifact directory `{}`: {err}",
-                dir.display()
-            ))
-        })?;
+        let (_file_name, path) =
+            entry.map_err(|err| io_store_error(StoreIoOp::ReadDirectory, &err))?;
         let meta = match metadata_fn(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(StoreError::Backend(format!(
-                    "failed to inspect artifact entry `{}`: {err}",
-                    path.display()
-                )));
-            }
+            Err(err) => return Err(io_store_error(StoreIoOp::InspectFile, &err)),
         };
         file_count = file_count.saturating_add(1);
         if meta.file_type().is_file() {

@@ -224,19 +224,24 @@ impl<Item: Clone + PartialEq> ContextStoreSink<Item> for SimContextStoreSink<Ite
         context: &Context<Item>,
     ) -> Result<(), StoreError> {
         if self.rng.chance_percent(self.fault_pct.as_u8()) {
-            return Err(StoreError::Backend("injected simulated context sink fault".to_owned()));
+            return Err(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+            });
         }
         if self.persisted.contains_key(&id) {
-            return Err(StoreError::Backend(format!(
-                "simulated context sink id {id} is already persisted"
-            )));
+            return Err(StoreError::ContextIntegrity(
+                symbiote_runtime::StoreContextIntegrityError::DuplicateContextId(id),
+            ));
         }
         if let Some((&existing_id, _)) =
             self.persisted.iter().find(|(_, stored)| *stored == context)
         {
-            return Err(StoreError::Backend(format!(
-                "simulated context sink duplicate context value already persisted under id {existing_id}"
-            )));
+            return Err(StoreError::ContextIntegrity(
+                symbiote_runtime::StoreContextIntegrityError::DuplicateContextValue {
+                    existing: existing_id,
+                },
+            ));
         }
         drop(self.persisted.insert(id, context.clone()));
         Ok(())
@@ -249,10 +254,12 @@ impl<Item: Clone + PartialEq> ContextStoreSink<Item> for SimContextStoreSink<Ite
     ) -> Result<(), StoreError> {
         match self.persisted.get(&id) {
             Some(existing) if existing == context => Ok(()),
-            Some(_) => {
-                Err(StoreError::Backend("simulated context sink binding mismatch".to_owned()))
-            }
-            None => Err(StoreError::Backend("simulated context sink missing binding".to_owned())),
+            Some(_) => Err(StoreError::ContextIntegrity(
+                symbiote_runtime::StoreContextIntegrityError::ContextMismatch(id),
+            )),
+            None => Err(StoreError::ContextIntegrity(
+                symbiote_runtime::StoreContextIntegrityError::MissingDurableContext(id),
+            )),
         }
     }
 }

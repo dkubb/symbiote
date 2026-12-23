@@ -1292,14 +1292,17 @@ mod execute_session_with_worker {
     fn propagates_snapshot_load_error_instead_of_silently_defaulting() {
         let state = ExecutionState::new();
         let contexts = ContextStore::new();
-        let err = StoreError::Backend("snapshot I/O failure".to_owned());
+        let err = StoreError::Io {
+            op: symbiote_runtime::StoreIoOp::ReadFile,
+            kind: symbiote_runtime::StoreIoErrorKind::Other,
+        };
         let result = summarize_completed_session(
             ProviderChoice::Agy,
             MaxTicks::const_new::<1>(),
             state.view(),
             &contexts,
             &[],
-            Err(err.clone()),
+            Err(err),
         );
         assert_eq!(result, Err(AppError::Runtime(RuntimeError::Store(err))));
     }

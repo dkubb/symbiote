@@ -841,7 +841,10 @@ impl EventLogStore for FailOnceEventLogStore {
     ) -> Result<(), StoreError> {
         if self.fail_next_accept {
             self.fail_next_accept = false;
-            return Err(StoreError::Backend("not saved".to_owned()));
+            return Err(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_accepted_with_metadata(event, metadata)
     }
@@ -865,7 +868,10 @@ impl EventLogStore for FailOnceEventLogStore {
     ) -> Result<(), StoreError> {
         if self.fail_next_reject {
             self.fail_next_reject = false;
-            return Err(StoreError::Backend("rejection not saved".to_owned()));
+            return Err(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::TimedOut,
+            });
         }
         self.inner.persist_rejected_with_cursor(id, reason, cursor)
     }
@@ -905,7 +911,10 @@ fn rt_09_failed_event_log_persist_leaves_execution_state_unchanged_and_replayabl
             coord.start_session(SessionId::const_new::<1>(), wf.clone(), init_ctx.clone(), tag);
         assert_eq!(
             start_err,
-            Err(RuntimeError::Store(StoreError::Backend("not saved".to_owned())))
+            Err(RuntimeError::Store(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+            }))
         );
         assert_eq!(coord.view().session_id(), None);
         assert!(coord.view().event_log().is_empty());
@@ -914,7 +923,10 @@ fn rt_09_failed_event_log_persist_leaves_execution_state_unchanged_and_replayabl
         // Failed persist_rejected leaves ExecutionState's rejected set unchanged.
         assert_eq!(
             coord.request_cancel(JobId::const_new::<99>()),
-            Err(RuntimeError::Store(StoreError::Backend("rejection not saved".to_owned())))
+            Err(RuntimeError::Store(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::TimedOut,
+            }))
         );
         assert_eq!(coord.view().event_log().rejected().len(), 0);
         assert_eq!(coord.store().inner.rejected_reasons().len(), 0);
@@ -985,7 +997,10 @@ impl EventLogStore for ScriptedFaultStore {
         if self.fail_accept_countdown > 0 {
             self.fail_accept_countdown -= 1;
             if self.fail_accept_countdown == 0 {
-                return Err(StoreError::Backend("transient accept".to_owned()));
+                return Err(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::WriteFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+                });
             }
         }
         self.inner.persist_accepted_with_metadata(event, metadata)
@@ -1011,7 +1026,10 @@ impl EventLogStore for ScriptedFaultStore {
         if self.fail_reject_countdown > 0 {
             self.fail_reject_countdown -= 1;
             if self.fail_reject_countdown == 0 {
-                return Err(StoreError::Backend("transient reject".to_owned()));
+                return Err(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::WriteFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::TimedOut,
+                });
             }
         }
         self.inner.persist_rejected_with_cursor(id, reason, cursor)
@@ -1070,7 +1088,10 @@ fn rt_09_transient_worker_report_persist_failure_retains_report_and_completes_se
         // Started report hits transient persist_accepted failure, then succeeds on retry.
         assert_eq!(
             coord.tick(),
-            Err(RuntimeError::Store(StoreError::Backend("transient accept".to_owned())))
+            Err(RuntimeError::Store(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+            }))
         );
         assert_eq!(coord.view().job(job).map(JobRecord::phase), Some(JobPhase::Submitted));
         assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
@@ -1079,7 +1100,10 @@ fn rt_09_transient_worker_report_persist_failure_retains_report_and_completes_se
         // Unknown-job report hits transient persist_rejected failure, then refuses cleanly on retry.
         assert_eq!(
             coord.tick(),
-            Err(RuntimeError::Store(StoreError::Backend("transient reject".to_owned())))
+            Err(RuntimeError::Store(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::TimedOut,
+            }))
         );
         assert_eq!(coord.store().inner.rejected_reasons().len(), 0);
         assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
@@ -2048,7 +2072,10 @@ impl<S: EventLogStore> EventLogStore for FailOnJobSucceededStore<S> {
     ) -> Result<(), StoreError> {
         if self.fail_once && matches!(event.payload(), Fact::JobSucceeded { .. }) {
             self.fail_once = false;
-            return Err(StoreError::Backend("injected JobSucceeded persist failure".to_owned()));
+            return Err(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_accepted_with_metadata(event, metadata)
     }
@@ -2424,7 +2451,10 @@ impl EventLogStore for FailOnceOnJobRunningStore {
     ) -> Result<(), StoreError> {
         if self.fail_once && matches!(event.payload(), Fact::JobRunning { .. }) {
             self.fail_once = false;
-            return Err(StoreError::Backend("injected JobRunning persist failure".to_owned()));
+            return Err(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_accepted_with_metadata(event, metadata)
     }
@@ -2508,7 +2538,10 @@ impl EventLogStore for FailOnceOnRejectStore {
     ) -> Result<(), StoreError> {
         if self.fail_once {
             self.fail_once = false;
-            return Err(StoreError::Backend("injected refusal persist failure".to_owned()));
+            return Err(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::WriteFile,
+                kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+            });
         }
         self.inner.persist_rejected_with_cursor(id, reason, cursor)
     }
@@ -3342,7 +3375,10 @@ fn buffered_cancel_ack_committed_after_worker_swap_reconciles_orphan() {
         ) -> Result<(), StoreError> {
             if !self.failed_once && matches!(event.payload(), Fact::CancelAcknowledged { .. }) {
                 self.failed_once = true;
-                return Err(StoreError::Backend("transient cancel ack persist error".to_owned()));
+                return Err(StoreError::Io {
+                    op: symbiote_runtime::StoreIoOp::WriteFile,
+                    kind: symbiote_runtime::StoreIoErrorKind::Interrupted,
+                });
             }
             self.inner.persist_accepted_with_metadata(event, metadata)
         }
@@ -4221,7 +4257,7 @@ mod durable_persistence_scenarios {
 
             // 4. Exclusive lock blocks concurrent opens while `after` is live; dropping `after`
             //    lets a fresh FileEventLogStore reopen and replay identically.
-            assert!(matches!(reopened_bundle.open_event_log(), Err(StoreError::Backend(_))));
+            assert_eq!(reopened_bundle.open_event_log().err(), Some(StoreError::LockHeld));
             let live_accepted = after.view().event_log().accepted().to_vec();
             drop(after);
             let final_snapshot = reopened_bundle.open_event_log().ok()?.load_snapshot().ok()?;
@@ -4304,12 +4340,26 @@ mod durable_persistence_scenarios {
                 Some(RuntimeError::IncompleteContextRecovery(ContextId::const_new::<2>()))
             );
 
-            // 3. Truncating contexts.json fails load_contexts closed with StoreError::Backend.
+            // 3. Truncating contexts.json fails load_contexts closed with StoreError::CorruptLog.
             fs::write(bundle.contexts_path(), b"").ok()?;
-            assert!(matches!(bundle.load_contexts::<String>(), Err(StoreError::Backend(_))));
+            assert!(matches!(
+                bundle.load_contexts::<String>(),
+                Err(StoreError::CorruptLog {
+                    artifact: symbiote_runtime::PersistedArtifactKind::ContextSnapshot,
+                    reason: symbiote_runtime::CorruptLogReason::MalformedJson,
+                    line: None,
+                })
+            ));
 
             fs::write(bundle.contexts_path(), br#"{"entries":["#).ok()?;
-            assert!(matches!(bundle.load_contexts::<String>(), Err(StoreError::Backend(_))));
+            assert!(matches!(
+                bundle.load_contexts::<String>(),
+                Err(StoreError::CorruptLog {
+                    artifact: symbiote_runtime::PersistedArtifactKind::ContextSnapshot,
+                    reason: symbiote_runtime::CorruptLogReason::MalformedJson,
+                    line: None,
+                })
+            ));
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -4705,8 +4755,9 @@ mod durable_persistence_scenarios {
             );
             assert!(matches!(
                 res,
-                Err(RuntimeError::Store(StoreError::Backend(msg)))
-                    if msg.contains("is not durably persisted")
+                Err(RuntimeError::Store(StoreError::ContextIntegrity(
+                    symbiote_runtime::StoreContextIntegrityError::MissingDurableContext(_)
+                )))
             ));
             assert!(coord.store().is_empty());
             assert!(coord.context_sink().is_empty());
@@ -5104,13 +5155,11 @@ mod durable_persistence_scenarios {
 
             let overflow_id =
                 EventId::try_new(7, u64::try_from(max_chunk_entries + 1).ok()?).ok()?;
-            let expected_byte_err = StoreError::Backend(format!(
-                "rejected reason byte total exceeds maximum {MAX_REJECTED_REASON_TOTAL_BYTES}"
-            ));
-            assert_eq!(
-                mem_store.persist_rejected(overflow_id, "x"),
-                Err(expected_byte_err.clone())
-            );
+            let expected_byte_err = StoreError::CapacityExceeded {
+                resource: symbiote_runtime::StoreCapacityResource::RejectedReasonBytes,
+                limit: MAX_REJECTED_REASON_TOTAL_BYTES,
+            };
+            assert_eq!(mem_store.persist_rejected(overflow_id, "x"), Err(expected_byte_err));
             assert_eq!(file_store.persist_rejected(overflow_id, "x"), Err(expected_byte_err));
             assert_eq!(mem_store.rejected_reasons().len(), max_chunk_entries);
 
@@ -5124,9 +5173,10 @@ mod durable_persistence_scenarios {
                 EventId::try_new(8, u64::try_from(MAX_REJECTED_EVENTS + 1).ok()?).ok()?;
             assert_eq!(
                 count_store.persist_rejected(count_overflow, ""),
-                Err(StoreError::Backend(format!(
-                    "rejected event count exceeds maximum {MAX_REJECTED_EVENTS}"
-                )))
+                Err(StoreError::CapacityExceeded {
+                    resource: symbiote_runtime::StoreCapacityResource::RejectedEvents,
+                    limit: MAX_REJECTED_EVENTS,
+                })
             );
             assert_eq!(count_store.rejected_reasons().len(), MAX_REJECTED_EVENTS);
 
@@ -8267,18 +8317,18 @@ fn rt_34_readonly_file_openers_fail_closed_immediately_on_fifos_and_non_regular_
         fs::create_dir_all(ro_artifacts.artifact_path(&digest)).ok()?;
 
         let start = Instant::now();
-        assert!(matches!(
+        assert_eq!(
             FileEventLogStore::load_snapshot_readonly(&dir_case),
-            Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
-        ));
-        assert!(matches!(
+            Err(StoreError::InvalidPath(symbiote_runtime::StorePathError::NotARegularFile))
+        );
+        assert_eq!(
             FileContextLog::<String>::load_readonly(&dir_case),
-            Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
-        ));
-        assert!(matches!(
+            Err(StoreError::InvalidPath(symbiote_runtime::StorePathError::NotARegularFile))
+        );
+        assert_eq!(
             load_context_store::<String>(persistence.contexts_path()),
-            Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
-        ));
+            Err(StoreError::InvalidPath(symbiote_runtime::StorePathError::NotARegularFile))
+        );
         assert_eq!(ro_artifacts.get(&digest), ArtifactLookup::Unavailable(ArtifactStatus::Invalid));
         assert!(start.elapsed() < Duration::from_secs(2));
 
@@ -8305,18 +8355,18 @@ fn rt_34_readonly_file_openers_fail_closed_immediately_on_fifos_and_non_regular_
             }
 
             let fifo_start = Instant::now();
-            assert!(matches!(
+            assert_eq!(
                 FileEventLogStore::load_snapshot_readonly(&fifo_case),
-                Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
-            ));
-            assert!(matches!(
+                Err(StoreError::InvalidPath(symbiote_runtime::StorePathError::NotARegularFile))
+            );
+            assert_eq!(
                 FileContextLog::<String>::load_readonly(&fifo_case),
-                Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
-            ));
-            assert!(matches!(
+                Err(StoreError::InvalidPath(symbiote_runtime::StorePathError::NotARegularFile))
+            );
+            assert_eq!(
                 load_context_store::<String>(fifo_p.contexts_path()),
-                Err(StoreError::Backend(ref msg)) if msg.contains("not a regular file")
-            ));
+                Err(StoreError::InvalidPath(symbiote_runtime::StorePathError::NotARegularFile))
+            );
             assert_eq!(
                 fifo_ro_artifacts.get(&fifo_digest),
                 ArtifactLookup::Unavailable(ArtifactStatus::Invalid)

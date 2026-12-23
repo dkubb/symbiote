@@ -723,18 +723,10 @@ mod reconcile_session_jobs {
                 evidence: ev,
                 format: OutputFormat::Json,
             });
-            #[cfg(unix)]
             assert!(matches!(
                 res,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("exclusive lock")
-            ));
-            #[cfg(not(unix))]
-            assert!(matches!(
-                res,
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(_)
+                    symbiote_runtime::StoreError::LockHeld
                 )))
             ));
             drop(ctx_lock.unlock());

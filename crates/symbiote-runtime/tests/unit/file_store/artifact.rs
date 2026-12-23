@@ -221,11 +221,16 @@ mod file_artifact_store {
                 b"abc",
                 &mut |_f, _b| Ok(()),
                 &mut |src, dst| fs::rename(src, dst),
-                &mut |_d| Err(crate::event_store::StoreError::Backend("sync fail".to_owned())),
+                &mut |_d| {
+                    Err(crate::event_store::StoreError::Io {
+                        op: crate::StoreIoOp::SyncDirectory,
+                        kind: crate::StoreIoErrorKind::Interrupted,
+                    })
+                },
             );
             assert!(matches!(
                 sync_err,
-                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("sync fail")
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("sync_directory")
             ));
             Some(())
         })();
@@ -274,11 +279,14 @@ mod file_artifact_store {
             let mut fail_calls = 0usize;
             let first = store.put_with_sync_dir(payload, &mut |_| {
                 fail_calls += 1;
-                Err(crate::event_store::StoreError::Backend("simulated dir sync outage".to_owned()))
+                Err(crate::event_store::StoreError::Io {
+                    op: crate::StoreIoOp::SyncDirectory,
+                    kind: crate::StoreIoErrorKind::TimedOut,
+                })
             });
             assert!(matches!(
                 first,
-                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("simulated dir sync outage")
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("timed_out")
             ));
             assert_eq!(fail_calls, 1);
             assert!(store.artifact_path(&expected).is_file());
@@ -286,11 +294,14 @@ mod file_artifact_store {
             // 2. Retrying put hits existing == bytes, MUST still call sync_dir and fail closed.
             let second = store.put_with_sync_dir(payload, &mut |_| {
                 fail_calls += 1;
-                Err(crate::event_store::StoreError::Backend("still failing sync".to_owned()))
+                Err(crate::event_store::StoreError::Io {
+                    op: crate::StoreIoOp::SyncDirectory,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                })
             });
             assert!(matches!(
                 second,
-                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("still failing sync")
+                Err(ArtifactStoreError::Backend(ref msg)) if msg.contains("interrupted")
             ));
             assert_eq!(fail_calls, 2);
 

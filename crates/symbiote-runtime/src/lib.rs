@@ -43,10 +43,13 @@ pub use crate::coordinator::{
     WORKER_PRODUCER,
 };
 pub use crate::domain::{
-    ArtifactDigest, ArtifactDigestError, ArtifactStatus, DiagnosedTickOutcome, FormatVersion,
-    FormatVersionError, JobReportCursor, JobReportSeq, LogTailHealth, PersistedArtifactKind,
-    ReportRefusalKind, ReportSeqDisposition, SessionBinding, SessionOriginDigest, SessionRunSalt,
-    SessionRunSaltError, TickDiagnosisInput, TickKind, TickMode, UnsupportedFormatVersion,
+    ArtifactDigest, ArtifactDigestError, ArtifactStatus, CorruptLogReason, DiagnosedTickOutcome,
+    FormatVersion, FormatVersionError, InvalidRecordReason, JobReportCursor, JobReportSeq,
+    LogTailHealth, PersistedArtifactKind, ReportRefusalKind, ReportSeqDisposition, SessionBinding,
+    SessionOriginDigest, SessionRunSalt, SessionRunSaltError, StoreCapacityResource,
+    StoreCausalRefusalKind, StoreErrorKind, StoreFailureClass, StoreIdentityTarget,
+    StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
+    StoreUnsupportedOperation, TickDiagnosisInput, TickKind, TickMode, UnsupportedFormatVersion,
     WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState, WorkerSessionError,
     WorkerSessionSlot, check_report_seq, diagnose_tick_outcome, fnv1a_128_hex,
 };
@@ -55,7 +58,7 @@ pub use crate::event_store::{
     AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore,
     ExpansionProposalIdentity, InMemoryEventLogStore, MAX_REJECTED_EVENTS,
     MAX_REJECTED_REASON_BYTES, MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS,
-    NoopContextSink, StoreError,
+    NoopContextSink, StoreCausalViolation, StoreContextIntegrityError, StoreError,
 };
 #[cfg(feature = "serde")]
 pub use crate::file_store::{

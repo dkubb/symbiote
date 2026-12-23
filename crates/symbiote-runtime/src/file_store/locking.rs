@@ -1,9 +1,12 @@
 //! Exclusive file locking, atomic pair materialization, rollback, and directory durability.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::domain::{
+    StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
+};
 use crate::event_store::StoreError;
 
 use super::platform::{
@@ -17,11 +20,11 @@ use super::snapshot::next_temp_path;
 pub(super) fn append_file_bytes(
     file: &mut LockedFile,
     committed_len: &mut u64,
-    poisoned_reason: &mut Option<String>,
-    path: &Path,
+    poisoned: &mut bool,
+    store_kind: StoreKind,
     line: &[u8],
 ) -> Result<(), StoreError> {
-    match append_with_rollback(file.as_file_mut(), *committed_len, path, |f| {
+    match append_with_rollback(file.as_file_mut(), *committed_len, store_kind, |f| {
         f.write_all(line).and_then(|()| f.sync_data())
     }) {
         Ok(()) => {
@@ -31,14 +34,14 @@ pub(super) fn append_file_bytes(
         }
         Err(AppendRollbackError::RolledBack(err)) => Err(err),
         Err(AppendRollbackError::Poisoned(err)) => {
-            *poisoned_reason = Some(err.to_string());
+            *poisoned = true;
             Err(err)
         }
     }
 }
 
-pub(super) fn io_backend_error(operation: &str, path: &Path, err: &io::Error) -> StoreError {
-    StoreError::Backend(format!("failed to {operation} `{}`: {err}", path.display()))
+pub(super) fn io_store_error(op: StoreIoOp, err: &io::Error) -> StoreError {
+    StoreError::Io { op, kind: StoreIoErrorKind::from_io_error_kind(err.kind()) }
 }
 
 pub(super) const MAX_LOCK_IDENTITY_ATTEMPTS: usize = 4;
@@ -52,15 +55,14 @@ pub(super) fn remove_owned_locked_file_for_check(
         Ok(PathIdentityCheck::Matches) => match remove_fn(path) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(io_backend_error("roll back newly created log", path, &err)),
+            Err(err) => Err(io_store_error(StoreIoOp::RemoveFile, &err)),
         },
         #[cfg(unix)]
         Ok(PathIdentityCheck::Missing) => Ok(false),
         #[cfg(unix)]
-        Ok(PathIdentityCheck::Mismatch) => Err(StoreError::Backend(format!(
-            "refused to roll back replaced log `{}`",
-            path.display()
-        ))),
+        Ok(PathIdentityCheck::Mismatch) => {
+            Err(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+        }
         Err(err) => Err(err),
     }
 }
@@ -77,10 +79,9 @@ fn verify_temp_locked_file_with_recovery_locked(
     dir_check: Result<PathIdentityCheck, StoreError>,
     file_check: Result<PathIdentityCheck, StoreError>,
     tmp_path: &Path,
-    op: &str,
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> Result<(), StoreError> {
-    match classify_dir_and_file_identity(dir_check, file_check, parent_dir, tmp_path, op) {
+    match classify_dir_and_file_identity(dir_check, file_check, StoreIdentityTarget::TempFile) {
         FileIdentityOutcome::Matches => Ok(()),
         #[cfg(unix)]
         FileIdentityOutcome::Unowned(err) => Err(err),
@@ -89,20 +90,16 @@ fn verify_temp_locked_file_with_recovery_locked(
                 dir_lock, dir_anchor, parent_dir, file, tmp_path, remove_fn,
             ) {
                 Ok(_) => Err(primary),
-                Err(cleanup_err) => Err(StoreError::Backend(format!(
-                    "{primary}; failed to remove temporary log file `{}`: {cleanup_err}",
-                    tmp_path.display()
-                ))),
+                Err(_) => Err(StoreError::RollbackFailed {
+                    primary: Some(primary.kind()),
+                    phase: StoreRollbackPhase::TempFileCleanup,
+                }),
             }
         }
     }
 }
 
 #[cfg(all(test, unix))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test wrapper acquires DirLockGuard before delegating to locked temp recovery helper"
-)]
 pub(super) fn verify_temp_locked_file_with_recovery(
     dir_anchor: &DirAnchor,
     parent_dir: &Path,
@@ -110,12 +107,11 @@ pub(super) fn verify_temp_locked_file_with_recovery(
     dir_check: Result<PathIdentityCheck, StoreError>,
     file_check: Result<PathIdentityCheck, StoreError>,
     tmp_path: &Path,
-    op: &str,
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> Result<(), StoreError> {
     let dir_lock = dir_anchor.lock_exclusive(parent_dir)?;
     verify_temp_locked_file_with_recovery_locked(
-        &dir_lock, dir_anchor, parent_dir, file, dir_check, file_check, tmp_path, op, remove_fn,
+        &dir_lock, dir_anchor, parent_dir, file, dir_check, file_check, tmp_path, remove_fn,
     )
 }
 
@@ -137,10 +133,7 @@ fn remove_temp_after_link_locked(
         Ok(PathIdentityCheck::Matches) => None,
         #[cfg(unix)]
         Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
-            return Err(StoreError::Backend(format!(
-                "session directory `{}` was removed or replaced; refused to unlink logs",
-                parent_dir.display()
-            )));
+            return Err(StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory));
         }
         Err(err) => Some(err),
     };
@@ -156,10 +149,10 @@ fn remove_temp_after_link_locked(
         dir_lock, dir_anchor, parent_dir, file, tmp_path, remove_fn,
     ) {
         Ok(_) => Err(primary),
-        Err(cleanup_err) => Err(StoreError::Backend(format!(
-            "{primary}; failed to remove temporary log file `{}`: {cleanup_err}",
-            tmp_path.display()
-        ))),
+        Err(_) => Err(StoreError::RollbackFailed {
+            primary: Some(primary.kind()),
+            phase: StoreRollbackPhase::TempFileCleanup,
+        }),
     }
 }
 
@@ -195,9 +188,7 @@ pub(super) fn remove_owned_locked_file_in_dir_locked(
     path: &Path,
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> Result<bool, StoreError> {
-    if let Err(err) = dir_anchor.ensure_matches(dir) {
-        return Err(StoreError::Backend(format!("{err}; refused to unlink logs")));
-    }
+    dir_anchor.ensure_matches(dir)?;
     remove_owned_locked_file_with(file, path, remove_fn)
 }
 
@@ -213,8 +204,7 @@ pub(super) fn remove_owned_locked_file_in_dir_with(
 }
 
 pub(super) fn canonicalize_session_dir(dir: &Path) -> Result<PathBuf, StoreError> {
-    fs::canonicalize(dir)
-        .map_err(|err| io_backend_error("canonicalize session directory", dir, &err))
+    fs::canonicalize(dir).map_err(|err| io_store_error(StoreIoOp::CanonicalizeDirectory, &err))
 }
 
 fn canonicalize_and_anchor_dir_with_dyn(
@@ -270,13 +260,11 @@ fn remove_file_ignoring_not_found_dyn(
     }
 }
 
-pub(super) fn attach_cleanup_error(
-    primary: &StoreError,
-    label: &str,
-    path: &Path,
-    err: &io::Error,
+pub(super) const fn attach_cleanup_error(
+    primary: StoreError,
+    phase: StoreRollbackPhase,
 ) -> StoreError {
-    StoreError::Backend(format!("{primary}; failed to {label} `{}`: {err}", path.display()))
+    StoreError::RollbackFailed { primary: Some(primary.kind()), phase }
 }
 
 pub(super) struct MaterializedLogPair {
@@ -308,13 +296,20 @@ impl MaterializedLogPair {
         context_path: &Path,
         remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
         sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StoreRollbackPhase> {
         if !self.created_event && !self.created_context {
             return Ok(());
         }
-        let dir_lock = dir_anchor.lock_exclusive(dir).map_err(|err| err.to_string())?;
-        let mut failures = Vec::new();
+        let dir_lock =
+            dir_anchor.lock_exclusive(dir).map_err(|_| StoreRollbackPhase::LockDirectory)?;
+        let mut first_failure: Option<StoreRollbackPhase> = None;
         let mut unlinked_any = false;
+        let classify_remove_err = |err: StoreError| match err {
+            StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory) => {
+                StoreRollbackPhase::DirectoryIdentityCheck
+            }
+            _ => StoreRollbackPhase::LogRollback,
+        };
         if self.created_event {
             match remove_owned_locked_file_in_dir_locked(
                 &dir_lock,
@@ -325,7 +320,7 @@ impl MaterializedLogPair {
                 remove_fn,
             ) {
                 Ok(removed) => unlinked_any |= removed,
-                Err(err) => failures.push(err.to_string()),
+                Err(err) => first_failure = Some(classify_remove_err(err)),
             }
         }
         if self.created_context {
@@ -338,13 +333,18 @@ impl MaterializedLogPair {
                 remove_fn,
             ) {
                 Ok(removed) => unlinked_any |= removed,
-                Err(err) => failures.push(err.to_string()),
+                Err(err) => {
+                    let _ = first_failure.get_or_insert_with(|| classify_remove_err(err));
+                }
             }
         }
-        if unlinked_any && let Err(err) = sync_dir_fn(dir_anchor, dir) {
-            failures.push(format!("sync directory: {err}"));
+        if unlinked_any && sync_dir_fn(dir_anchor, dir).is_err() {
+            let _ = first_failure.get_or_insert(StoreRollbackPhase::DirectorySync);
         }
-        if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+        match first_failure {
+            None => Ok(()),
+            Some(phase) => Err(phase),
+        }
     }
 }
 
@@ -365,9 +365,7 @@ pub(super) fn rollback_pair_error(
         sync_dir_fn,
     ) {
         Ok(()) => primary,
-        Err(cleanup_err) => {
-            StoreError::Backend(format!("{primary}; failed to roll back logs: {cleanup_err}"))
-        }
+        Err(phase) => StoreError::RollbackFailed { primary: Some(primary.kind()), phase },
     }
 }
 
@@ -380,34 +378,31 @@ pub(super) fn rollback_single_event_error(
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> StoreError {
-    let _dir_lock = match dir_anchor.lock_exclusive(dir) {
-        Ok(lock) => lock,
-        Err(err) => {
-            return StoreError::Backend(format!(
-                "{primary}; failed to roll back newly created event log `{}`: {err}",
-                event_path.display()
-            ));
-        }
+    let Ok(_dir_lock) = dir_anchor.lock_exclusive(dir) else {
+        return StoreError::RollbackFailed {
+            primary: Some(primary.kind()),
+            phase: StoreRollbackPhase::LockDirectory,
+        };
     };
-    if let Err(err) = dir_anchor.ensure_matches(dir) {
-        return StoreError::Backend(format!(
-            "{primary}; failed to roll back newly created event log `{}`: {err}",
-            event_path.display()
-        ));
+    if dir_anchor.ensure_matches(dir).is_err() {
+        return StoreError::RollbackFailed {
+            primary: Some(primary.kind()),
+            phase: StoreRollbackPhase::DirectoryIdentityCheck,
+        };
     }
     match remove_owned_locked_file_with(event_file, event_path, remove_fn) {
         Ok(true) => match sync_dir_fn(dir_anchor, dir) {
             Ok(()) => primary,
-            Err(sync_err) => StoreError::Backend(format!(
-                "{primary}; failed to sync directory after rolling back `{}`: {sync_err}",
-                event_path.display()
-            )),
+            Err(_) => StoreError::RollbackFailed {
+                primary: Some(primary.kind()),
+                phase: StoreRollbackPhase::DirectorySync,
+            },
         },
         Ok(false) => primary,
-        Err(cleanup_err) => StoreError::Backend(format!(
-            "{primary}; failed to roll back newly created event log `{}`: {cleanup_err}",
-            event_path.display()
-        )),
+        Err(_) => StoreError::RollbackFailed {
+            primary: Some(primary.kind()),
+            phase: StoreRollbackPhase::LogRollback,
+        },
     }
 }
 
@@ -425,22 +420,25 @@ pub(super) fn rollback_published_log_error_locked(
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> StoreError {
-    if let Err(err) = dir_anchor.ensure_matches(dir) {
-        return StoreError::Backend(format!(
-            "{primary}; refused to roll back newly created log `{}`: {err}",
-            path.display()
-        ));
+    if dir_anchor.ensure_matches(dir).is_err() {
+        return StoreError::RollbackFailed {
+            primary: Some(primary.kind()),
+            phase: StoreRollbackPhase::DirectoryIdentityCheck,
+        };
     }
     match remove_owned_locked_file_with(file, path, remove_fn) {
         Ok(true) => match sync_dir_fn(dir_anchor, dir) {
             Ok(()) => primary,
-            Err(sync_err) => StoreError::Backend(format!(
-                "{primary}; failed to sync directory after rolling back `{}`: {sync_err}",
-                path.display()
-            )),
+            Err(_) => StoreError::RollbackFailed {
+                primary: Some(primary.kind()),
+                phase: StoreRollbackPhase::DirectorySync,
+            },
         },
         Ok(false) => primary,
-        Err(rollback_err) => StoreError::Backend(format!("{primary}; {rollback_err}")),
+        Err(_) => StoreError::RollbackFailed {
+            primary: Some(primary.kind()),
+            phase: StoreRollbackPhase::LogRollback,
+        },
     }
 }
 
@@ -454,14 +452,11 @@ pub(super) fn rollback_published_log_error(
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> StoreError {
-    let dir_lock = match dir_anchor.lock_exclusive(dir) {
-        Ok(lock) => lock,
-        Err(err) => {
-            return StoreError::Backend(format!(
-                "{primary}; refused to roll back newly created log `{}`: {err}",
-                path.display()
-            ));
-        }
+    let Ok(dir_lock) = dir_anchor.lock_exclusive(dir) else {
+        return StoreError::RollbackFailed {
+            primary: Some(primary.kind()),
+            phase: StoreRollbackPhase::LockDirectory,
+        };
     };
     rollback_published_log_error_locked(
         &dir_lock,
@@ -510,12 +505,10 @@ impl CreateLockedError {
 pub(super) struct LockedFile(pub(super) File);
 
 impl LockedFile {
-    pub(super) fn lock_ref(file: &File, path: &Path) -> Result<(), StoreError> {
-        file.try_lock().map_err(|err| {
-            StoreError::Backend(format!(
-                "failed to acquire exclusive lock on `{}`: {err}",
-                path.display()
-            ))
+    pub(super) fn lock_ref(file: &File, _path: &Path) -> Result<(), StoreError> {
+        file.try_lock().map_err(|err| match err {
+            TryLockError::WouldBlock => StoreError::LockHeld,
+            TryLockError::Error(io_err) => io_store_error(StoreIoOp::LockFile, &io_err),
         })
     }
 
@@ -528,7 +521,6 @@ impl LockedFile {
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
-        op: &str,
         before_lock: &mut dyn FnMut(),
     ) -> Result<Option<Self>, StoreError> {
         for _ in 0..MAX_LOCK_IDENTITY_ATTEMPTS {
@@ -536,7 +528,7 @@ impl LockedFile {
             let file = match OpenOptions::new().read(true).append(true).open(path) {
                 Ok(file) => file,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(io_backend_error(op, path, &err)),
+                Err(err) => return Err(io_store_error(StoreIoOp::OpenFile, &err)),
             };
             before_lock();
             let locked = Self::lock(file, path)?;
@@ -546,16 +538,12 @@ impl LockedFile {
             }
             drop(locked);
         }
-        Err(StoreError::Backend(format!(
-            "failed to {op} `{}`: file was unlinked or replaced while acquiring exclusive lock",
-            path.display()
-        )))
+        Err(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
     }
 
     #[cfg(test)]
     pub(super) fn try_open_existing_locked_with_hook<F>(
         path: &Path,
-        op: &str,
         mut before_lock: F,
     ) -> Result<Option<Self>, StoreError>
     where
@@ -567,20 +555,14 @@ impl LockedFile {
             &dir_anchor,
             parent_dir,
             path,
-            op,
             &mut before_lock,
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper threads anchor, paths, and injectable filesystem ops cleanly"
-    )]
     pub(super) fn create_new_locked_in_dir_result_with_ops(
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
-        op: &str,
         before_publish: &mut dyn FnMut(&Path),
         lock_fn: &mut dyn FnMut(&File, &Path) -> Result<(), StoreError>,
         link_fn: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
@@ -589,21 +571,27 @@ impl LockedFile {
         dir_anchor.ensure_matches(parent_dir).map_err(CreateLockedError::Fatal)?;
         let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("session_log");
         let tmp_path = next_temp_path(parent_dir, file_name);
-        let file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .append(true)
-            .open(&tmp_path)
-            .map_err(|err| CreateLockedError::Fatal(io_backend_error(op, path, &err)))?;
+        let file =
+            OpenOptions::new().create_new(true).read(true).append(true).open(&tmp_path).map_err(
+                |err| CreateLockedError::Fatal(io_store_error(StoreIoOp::OpenFile, &err)),
+            )?;
         if let Err(err) = lock_fn(&file, path) {
             let err = match remove_owned_locked_file_in_dir_with(
                 dir_anchor, parent_dir, &file, &tmp_path, remove_fn,
             ) {
                 Ok(_) => err,
-                Err(cleanup_err) => StoreError::Backend(format!(
-                    "{err}; failed to remove temporary log file `{}`: {cleanup_err}",
-                    tmp_path.display()
-                )),
+                Err(cleanup_err) => StoreError::RollbackFailed {
+                    primary: Some(err.kind()),
+                    phase: match cleanup_err {
+                        StoreError::Io { op: StoreIoOp::LockDirectory, .. } => {
+                            StoreRollbackPhase::LockDirectory
+                        }
+                        StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory) => {
+                            StoreRollbackPhase::DirectoryIdentityCheck
+                        }
+                        _ => StoreRollbackPhase::TempFileCleanup,
+                    },
+                },
             };
             return Err(CreateLockedError::Fatal(err));
         }
@@ -618,7 +606,6 @@ impl LockedFile {
             dir_anchor.check_path(parent_dir),
             locked_file_path_identity(locked.as_file(), &tmp_path),
             &tmp_path,
-            op,
             remove_fn,
         )
         .map_err(CreateLockedError::Fatal)?;
@@ -634,8 +621,7 @@ impl LockedFile {
             remove_fn,
         );
         Self::finish_created_locked_file_locked(
-            &dir_lock, dir_anchor, parent_dir, locked, path, &tmp_path, op, link_res, unlink_res,
-            remove_fn,
+            &dir_lock, dir_anchor, parent_dir, locked, path, link_res, unlink_res, remove_fn,
         )
     }
 
@@ -649,8 +635,6 @@ impl LockedFile {
         parent_dir: &Path,
         locked: Self,
         path: &Path,
-        tmp_path: &Path,
-        op: &str,
         link_res: io::Result<()>,
         unlink_res: Result<bool, StoreError>,
         remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
@@ -668,17 +652,12 @@ impl LockedFile {
                     dir_check,
                     file_check,
                     path,
-                    op,
                     remove_fn,
                     &mut sync_fn,
                 )
                 .map_err(CreateLockedError::Fatal)
             }
             (Ok(()), Err(unlink_err)) => {
-                let err = StoreError::Backend(format!(
-                    "failed to remove temporary log file `{}`: {unlink_err}",
-                    tmp_path.display()
-                ));
                 let mut sync_fn = DirAnchor::sync_all;
                 Err(CreateLockedError::Fatal(rollback_published_log_error_locked(
                     dir_lock,
@@ -686,19 +665,18 @@ impl LockedFile {
                     parent_dir,
                     locked.as_file(),
                     path,
-                    err,
+                    unlink_err,
                     remove_fn,
                     &mut sync_fn,
                 )))
             }
             (Err(link_err), Ok(removed_tmp)) => {
-                let err = io_backend_error(op, path, &link_err);
+                let err = io_store_error(StoreIoOp::LinkFile, &link_err);
                 if link_err.kind() == io::ErrorKind::AlreadyExists {
                     if !removed_tmp {
-                        return Err(CreateLockedError::Fatal(StoreError::Backend(format!(
-                            "{err}; temporary log file `{}` was missing before ownership-verified removal",
-                            tmp_path.display()
-                        ))));
+                        return Err(CreateLockedError::Fatal(StoreError::IdentityLost(
+                            StoreIdentityTarget::TempFile,
+                        )));
                     }
                     dir_anchor.ensure_matches(parent_dir).map_err(CreateLockedError::Fatal)?;
                     Err(CreateLockedError::AlreadyExists(err))
@@ -706,12 +684,12 @@ impl LockedFile {
                     Err(CreateLockedError::Fatal(err))
                 }
             }
-            (Err(link_err), Err(unlink_err)) => {
-                Err(CreateLockedError::Fatal(StoreError::Backend(format!(
-                    "{}; failed to remove temporary log file `{}`: {unlink_err}",
-                    io_backend_error(op, path, &link_err),
-                    tmp_path.display()
-                ))))
+            (Err(link_err), Err(_unlink_err)) => {
+                let err = io_store_error(StoreIoOp::LinkFile, &link_err);
+                Err(CreateLockedError::Fatal(StoreError::RollbackFailed {
+                    primary: Some(err.kind()),
+                    phase: StoreRollbackPhase::TempFileCleanup,
+                }))
             }
         }
     }
@@ -719,7 +697,6 @@ impl LockedFile {
     #[cfg(test)]
     pub(super) fn create_new_locked_result_with_ops<F, L, H, R>(
         path: &Path,
-        op: &str,
         mut before_publish: F,
         mut lock_fn: L,
         mut link_fn: H,
@@ -737,7 +714,6 @@ impl LockedFile {
             &dir_anchor,
             parent_dir,
             path,
-            op,
             &mut before_publish,
             &mut lock_fn,
             &mut link_fn,
@@ -748,7 +724,6 @@ impl LockedFile {
     #[cfg(test)]
     pub(super) fn create_new_locked_with_ops<F, L, R>(
         path: &Path,
-        op: &str,
         before_publish: F,
         lock_fn: L,
         remove_fn: R,
@@ -760,7 +735,6 @@ impl LockedFile {
     {
         Self::create_new_locked_result_with_ops(
             path,
-            op,
             before_publish,
             lock_fn,
             hard_link_path,
@@ -772,26 +746,23 @@ impl LockedFile {
     #[cfg(test)]
     pub(super) fn create_new_locked_with_hook<F>(
         path: &Path,
-        op: &str,
         before_publish: F,
     ) -> Result<Self, StoreError>
     where
         F: FnMut(&Path),
     {
-        Self::create_new_locked_with_ops(path, op, before_publish, Self::lock_ref, remove_path)
+        Self::create_new_locked_with_ops(path, before_publish, Self::lock_ref, remove_path)
     }
 
     pub(super) fn create_new_locked_in_dir(
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
-        op: &str,
     ) -> Result<Self, StoreError> {
         Self::create_new_locked_in_dir_result_with_ops(
             dir_anchor,
             parent_dir,
             path,
-            op,
             &mut |_| {},
             &mut Self::lock_ref,
             &mut hard_link_path,
@@ -801,8 +772,8 @@ impl LockedFile {
     }
 
     #[cfg(test)]
-    pub(super) fn create_new_locked(path: &Path, op: &str) -> Result<Self, StoreError> {
-        Self::create_new_locked_with_hook(path, op, |_| {})
+    pub(super) fn create_new_locked(path: &Path) -> Result<Self, StoreError> {
+        Self::create_new_locked_with_hook(path, |_| {})
     }
 
     #[expect(
@@ -813,7 +784,6 @@ impl LockedFile {
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
-        op: &str,
         before_lock: &mut dyn FnMut(),
         before_publish: &mut dyn FnMut(&Path),
         lock_fn: &mut dyn FnMut(&File, &Path) -> Result<(), StoreError>,
@@ -824,7 +794,6 @@ impl LockedFile {
             dir_anchor,
             parent_dir,
             path,
-            op,
             before_lock,
         )? {
             return Ok(existing);
@@ -833,7 +802,6 @@ impl LockedFile {
             dir_anchor,
             parent_dir,
             path,
-            op,
             before_publish,
             lock_fn,
             link_fn,
@@ -845,7 +813,6 @@ impl LockedFile {
                     dir_anchor,
                     parent_dir,
                     path,
-                    op,
                     before_lock,
                 )?
                 .ok_or(create_err)
@@ -858,13 +825,11 @@ impl LockedFile {
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
-        op: &str,
     ) -> Result<Self, StoreError> {
         Self::open_or_create_locked_in_dir_with_ops_dyn(
             dir_anchor,
             parent_dir,
             path,
-            op,
             &mut || {},
             &mut |_| {},
             &mut Self::lock_ref,
@@ -876,7 +841,6 @@ impl LockedFile {
     #[cfg(test)]
     fn open_or_create_locked_with_ops_dyn(
         path: &Path,
-        op: &str,
         before_lock: &mut dyn FnMut(),
         before_publish: &mut dyn FnMut(&Path),
         lock_fn: &mut dyn FnMut(&File, &Path) -> Result<(), StoreError>,
@@ -889,7 +853,6 @@ impl LockedFile {
             &dir_anchor,
             parent_dir,
             path,
-            op,
             before_lock,
             before_publish,
             lock_fn,
@@ -901,7 +864,6 @@ impl LockedFile {
     #[cfg(test)]
     pub(super) fn open_or_create_locked_with_ops<L, P, K, H, R>(
         path: &Path,
-        op: &str,
         mut before_lock: L,
         mut before_publish: P,
         mut lock_fn: K,
@@ -917,7 +879,6 @@ impl LockedFile {
     {
         Self::open_or_create_locked_with_ops_dyn(
             path,
-            op,
             &mut before_lock,
             &mut before_publish,
             &mut lock_fn,
@@ -929,7 +890,6 @@ impl LockedFile {
     #[cfg(test)]
     pub(super) fn open_or_create_locked_with_hooks<L, P>(
         path: &Path,
-        op: &str,
         before_lock: L,
         before_publish: P,
     ) -> Result<Self, StoreError>
@@ -939,7 +899,6 @@ impl LockedFile {
     {
         Self::open_or_create_locked_with_ops(
             path,
-            op,
             before_lock,
             before_publish,
             Self::lock_ref,
@@ -951,13 +910,12 @@ impl LockedFile {
     #[cfg(test)]
     pub(super) fn open_or_create_locked_with_hook<F>(
         path: &Path,
-        op: &str,
         before_publish: F,
     ) -> Result<Self, StoreError>
     where
         F: FnMut(&Path),
     {
-        Self::open_or_create_locked_with_hooks(path, op, || {}, before_publish)
+        Self::open_or_create_locked_with_hooks(path, || {}, before_publish)
     }
 
     fn repair_pair_torn_tails_with_ops_dyn(
@@ -977,11 +935,7 @@ impl LockedFile {
         if let Some(len) = spec.event_truncate_len
             && let Err(err) = truncate(pair.event_file.as_file_mut(), len)
         {
-            let primary = io_backend_error(
-                "truncate incomplete trailing event log line",
-                spec.event_path,
-                &err,
-            );
+            let primary = io_store_error(StoreIoOp::TruncateFile, &err);
             return Err(rollback_pair_error(pair, dir_anchor, spec, primary, remove, sync_dir));
         }
         if let Some(len) = spec.context_truncate_len {
@@ -992,11 +946,7 @@ impl LockedFile {
                 return Err(rollback_pair_error(pair, dir_anchor, spec, err, remove, sync_dir));
             }
             if let Err(err) = truncate(pair.context_file.as_file_mut(), len) {
-                let primary = io_backend_error(
-                    "truncate incomplete trailing context log line",
-                    spec.context_path,
-                    &err,
-                );
+                let primary = io_store_error(StoreIoOp::TruncateFile, &err);
                 return Err(rollback_pair_error(pair, dir_anchor, spec, primary, remove, sync_dir));
             }
         }
@@ -1021,22 +971,12 @@ impl LockedFile {
         let created_context = context_existing.is_none();
         let event_file = match event_existing {
             Some(file) => file,
-            None => Self::create_new_locked_in_dir(
-                dir_anchor,
-                spec.dir,
-                spec.event_path,
-                "create event log",
-            )?,
+            None => Self::create_new_locked_in_dir(dir_anchor, spec.dir, spec.event_path)?,
         };
         before_context_create(spec.dir);
         let context_file = match context_existing {
             Some(file) => file,
-            None => match Self::create_new_locked_in_dir(
-                dir_anchor,
-                spec.dir,
-                spec.context_path,
-                "create context log",
-            ) {
+            None => match Self::create_new_locked_in_dir(dir_anchor, spec.dir, spec.context_path) {
                 Ok(locked) => locked,
                 Err(err) => {
                     return Err(if created_event {
@@ -1105,14 +1045,13 @@ pub(super) fn collect_missing_dir_chain(dir: &Path) -> (Vec<PathBuf>, PathBuf) {
 
 fn ensure_dir_durable_with_dyn(
     dir: &Path,
-    operation: &str,
     sync_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     if dir.as_os_str().is_empty() {
-        return Err(StoreError::Backend("session directory path must not be empty".to_owned()));
+        return Err(StoreError::InvalidPath(StorePathError::EmptyPath));
     }
     let (missing_chain, existing_parent) = collect_missing_dir_chain(dir);
-    fs::create_dir_all(dir).map_err(|err| io_backend_error(operation, dir, &err))?;
+    fs::create_dir_all(dir).map_err(|err| io_store_error(StoreIoOp::CreateDirectory, &err))?;
     if !missing_chain.is_empty() {
         for created in &missing_chain {
             sync_fn(created)?;
@@ -1122,30 +1061,23 @@ fn ensure_dir_durable_with_dyn(
     Ok(())
 }
 
-pub(super) fn ensure_dir_durable_with<F>(
-    dir: &Path,
-    operation: &str,
-    mut sync_fn: F,
-) -> Result<(), StoreError>
+pub(super) fn ensure_dir_durable_with<F>(dir: &Path, mut sync_fn: F) -> Result<(), StoreError>
 where
     F: FnMut(&Path) -> Result<(), StoreError>,
 {
-    ensure_dir_durable_with_dyn(dir, operation, &mut sync_fn)
+    ensure_dir_durable_with_dyn(dir, &mut sync_fn)
 }
 
 pub(super) fn ensure_session_dir(dir: &Path) -> Result<(), StoreError> {
-    ensure_dir_durable_with_dyn(dir, "create session directory", &mut sync_dir)
+    ensure_dir_durable_with_dyn(dir, &mut sync_dir)
 }
 
 pub(super) fn ensure_existing_session_dir(dir: &Path) -> Result<(), StoreError> {
     if dir.as_os_str().is_empty() {
-        return Err(StoreError::Backend("session directory path must not be empty".to_owned()));
+        return Err(StoreError::InvalidPath(StorePathError::EmptyPath));
     }
     if !dir.is_dir() {
-        return Err(StoreError::Backend(format!(
-            "session directory `{}` does not exist or is not a directory",
-            dir.display()
-        )));
+        return Err(StoreError::InvalidPath(StorePathError::DirectoryMissingOrInvalid));
     }
     Ok(())
 }
@@ -1158,21 +1090,16 @@ pub(super) enum AppendRollbackError {
 fn append_with_rollback_dyn(
     file: &mut File,
     prev_len: u64,
-    path: &Path,
+    store_kind: StoreKind,
     write_op: &mut dyn FnMut(&mut File) -> io::Result<()>,
 ) -> Result<(), AppendRollbackError> {
     match write_op(file) {
         Ok(()) => Ok(()),
         Err(write_err) => {
-            let original = io_backend_error("persist log line", path, &write_err);
+            let original = io_store_error(StoreIoOp::WriteFile, &write_err);
             match file.set_len(prev_len).and_then(|()| file.sync_data()) {
                 Ok(()) => Err(AppendRollbackError::RolledBack(original)),
-                Err(rollback_err) => {
-                    Err(AppendRollbackError::Poisoned(StoreError::Backend(format!(
-                        "failed to persist log line `{}` ({write_err}) and rollback to offset {prev_len} failed ({rollback_err})",
-                        path.display()
-                    ))))
-                }
+                Err(_) => Err(AppendRollbackError::Poisoned(StoreError::Poisoned(store_kind))),
             }
         }
     }
@@ -1181,8 +1108,8 @@ fn append_with_rollback_dyn(
 pub(super) fn append_with_rollback(
     file: &mut File,
     prev_len: u64,
-    path: &Path,
+    store_kind: StoreKind,
     mut write_op: impl FnMut(&mut File) -> io::Result<()>,
 ) -> Result<(), AppendRollbackError> {
-    append_with_rollback_dyn(file, prev_len, path, &mut write_op)
+    append_with_rollback_dyn(file, prev_len, store_kind, &mut write_op)
 }

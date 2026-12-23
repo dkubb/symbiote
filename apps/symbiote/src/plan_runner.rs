@@ -203,17 +203,14 @@ fn load_readonly_context_log(
     let path = persistence.context_log_path();
     match open_readonly_regular_file(&path) {
         Err(OpenReadOnlyRegularError::NotFound) => LoadedContextLog::Missing,
-        Err(OpenReadOnlyRegularError::NonRegular) => {
-            LoadedContextLog::Unreadable(StoreError::Backend(format!(
-                "open context log `{}`: path is not a regular file",
-                path.display()
-            )))
-        }
+        Err(OpenReadOnlyRegularError::NonRegular) => LoadedContextLog::Unreadable(
+            StoreError::InvalidPath(symbiote_runtime::StorePathError::NotARegularFile),
+        ),
         Err(OpenReadOnlyRegularError::DanglingSymlink(err) | OpenReadOnlyRegularError::Io(err)) => {
-            LoadedContextLog::Unreadable(StoreError::Backend(format!(
-                "open context log `{}`: {err}",
-                path.display()
-            )))
+            LoadedContextLog::Unreadable(StoreError::Io {
+                op: symbiote_runtime::StoreIoOp::OpenFile,
+                kind: symbiote_runtime::StoreIoErrorKind::from_io_error_kind(err.kind()),
+            })
         }
         Ok(_file) => {
             match FileContextLog::<String>::load_readonly_with_health(state_dir.as_str()) {

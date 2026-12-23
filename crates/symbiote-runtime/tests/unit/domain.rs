@@ -4,10 +4,12 @@ use symbiote_kernel::SessionId;
 use verin::{ClosedSet, DomainType};
 
 use super::{
-    ArtifactDigest, ArtifactStatus, FormatVersion, LogTailHealth, PersistedArtifactKind,
-    SessionBinding, SessionOriginDigest, SessionRunSalt, TickKind, TickMode,
-    UnsupportedFormatVersion, WorkerJobOwnership, WorkerRetentionState, WorkerSessionError,
-    WorkerSessionSlot, fnv1a_128_hex,
+    ArtifactDigest, ArtifactStatus, CorruptLogReason, FormatVersion, InvalidRecordReason,
+    LogTailHealth, PersistedArtifactKind, SessionBinding, SessionOriginDigest, SessionRunSalt,
+    StoreCapacityResource, StoreCausalRefusalKind, StoreErrorKind, StoreFailureClass,
+    StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError,
+    StoreRollbackPhase, StoreUnsupportedOperation, TickKind, TickMode, UnsupportedFormatVersion,
+    WorkerJobOwnership, WorkerRetentionState, WorkerSessionError, WorkerSessionSlot, fnv1a_128_hex,
 };
 
 mod fnv1a_128_hex {
@@ -1280,5 +1282,166 @@ mod diagnose_tick_outcome {
             assert_eq!(idle, DiagnosedTickOutcome::Idle);
             assert_eq!(idle.kind(), TickKind::Idle);
         }
+    }
+}
+
+macro_rules! closed_set_unit_tests {
+    ($mod_name:ident, $ty:ident, $len:expr) => {
+        mod $mod_name {
+            use super::*;
+
+            #[test]
+            fn round_trips_closed_set_indices_and_wire_names() {
+                assert_eq!($ty::members().len(), $len);
+                for (idx, &member) in $ty::members().iter().enumerate() {
+                    assert_eq!(member.index(), idx);
+                    assert_eq!(*member.refined_index().as_inner(), idx);
+                    assert_eq!($ty::verus_from_index(idx), Some(member));
+                    assert_eq!($ty::parse(member.as_str()), Ok(member));
+                    assert_eq!($ty::from_str(member.as_str()), Ok(member));
+                    assert_eq!($ty::verus_parse_bytes(member.as_str().as_bytes()), Some(member));
+                    assert_eq!(member.to_string(), member.as_str());
+                }
+                assert_eq!($ty::verus_from_index($len), None);
+                assert_eq!($ty::verus_parse_bytes(b"__invalid__"), None);
+                assert!($ty::parse("__invalid__").is_err());
+            }
+
+            #[cfg(feature = "serde")]
+            #[test]
+            fn round_trips_json_and_rejects_invalid_and_wrong_type_values() {
+                for &member in $ty::members() {
+                    let encoded = serde_json::to_string(&member);
+                    assert!(encoded.is_ok());
+                    if let Ok(json) = encoded {
+                        assert_eq!(serde_json::from_str::<$ty>(&json).ok(), Some(member));
+                    }
+                }
+                assert!(serde_json::from_str::<$ty>("\"__invalid__\"").is_err());
+                assert!(serde_json::from_str::<$ty>("42").is_err());
+                assert!(serde_json::from_str::<$ty>("null").is_err());
+            }
+        }
+    };
+}
+
+closed_set_unit_tests!(store_failure_class, StoreFailureClass, 2);
+closed_set_unit_tests!(store_capacity_resource, StoreCapacityResource, 6);
+closed_set_unit_tests!(invalid_record_reason, InvalidRecordReason, 14);
+closed_set_unit_tests!(store_unsupported_operation, StoreUnsupportedOperation, 3);
+closed_set_unit_tests!(store_causal_refusal_kind, StoreCausalRefusalKind, 5);
+closed_set_unit_tests!(corrupt_log_reason, CorruptLogReason, 11);
+closed_set_unit_tests!(store_path_error, StorePathError, 5);
+closed_set_unit_tests!(store_kind, StoreKind, 2);
+closed_set_unit_tests!(store_identity_target, StoreIdentityTarget, 3);
+closed_set_unit_tests!(store_rollback_phase, StoreRollbackPhase, 6);
+closed_set_unit_tests!(store_io_op, StoreIoOp, 16);
+
+mod store_error_kind {
+    use super::*;
+
+    #[test]
+    fn round_trips_closed_set_and_partitions_permanent_vs_transient() {
+        assert_eq!(StoreErrorKind::members().len(), 15);
+        for (idx, &kind) in StoreErrorKind::members().iter().enumerate() {
+            assert_eq!(kind.index(), idx);
+            assert_eq!(*kind.refined_index().as_inner(), idx);
+            assert_eq!(StoreErrorKind::verus_from_index(idx), Some(kind));
+            assert_eq!(StoreErrorKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(StoreErrorKind::from_str(kind.as_str()), Ok(kind));
+            assert_eq!(StoreErrorKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+            assert_eq!(kind.to_string(), kind.as_str());
+
+            let expected_transient = matches!(kind, StoreErrorKind::LockHeld | StoreErrorKind::Io);
+            assert_eq!(kind.is_transient(), expected_transient);
+            assert_eq!(kind.is_permanent(), !expected_transient);
+            assert_eq!(
+                kind.failure_class(),
+                if expected_transient {
+                    StoreFailureClass::Transient
+                } else {
+                    StoreFailureClass::Permanent
+                }
+            );
+            assert_eq!(
+                kind.is_permanent_record_error(),
+                matches!(kind, StoreErrorKind::RecordTooLarge | StoreErrorKind::InvalidRecord)
+            );
+            if kind.is_permanent_record_error() {
+                assert!(kind.is_permanent());
+            }
+        }
+        assert_eq!(StoreErrorKind::verus_from_index(15), None);
+        assert_eq!(StoreErrorKind::verus_parse_bytes(b"__invalid__"), None);
+        assert!(StoreErrorKind::parse("__invalid__").is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_and_wrong_type_values() {
+        for &kind in StoreErrorKind::members() {
+            let encoded = serde_json::to_string(&kind);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<StoreErrorKind>(&json).ok(), Some(kind));
+            }
+        }
+        assert!(serde_json::from_str::<StoreErrorKind>("\"backend\"").is_err());
+        assert!(serde_json::from_str::<StoreErrorKind>("42").is_err());
+        assert!(serde_json::from_str::<StoreErrorKind>("null").is_err());
+    }
+}
+
+mod store_io_error_kind {
+    use super::*;
+
+    #[test]
+    fn round_trips_closed_set_and_maps_all_std_io_error_kinds() {
+        assert_eq!(StoreIoErrorKind::members().len(), 13);
+        for (idx, &kind) in StoreIoErrorKind::members().iter().enumerate() {
+            assert_eq!(kind.index(), idx);
+            assert_eq!(*kind.refined_index().as_inner(), idx);
+            assert_eq!(StoreIoErrorKind::verus_from_index(idx), Some(kind));
+            assert_eq!(StoreIoErrorKind::parse(kind.as_str()), Ok(kind));
+            assert_eq!(StoreIoErrorKind::from_str(kind.as_str()), Ok(kind));
+            assert_eq!(StoreIoErrorKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+        assert_eq!(StoreIoErrorKind::verus_from_index(13), None);
+        assert!(StoreIoErrorKind::parse("__invalid__").is_err());
+
+        let mapped = [
+            (std::io::ErrorKind::NotFound, StoreIoErrorKind::NotFound),
+            (std::io::ErrorKind::PermissionDenied, StoreIoErrorKind::PermissionDenied),
+            (std::io::ErrorKind::AlreadyExists, StoreIoErrorKind::AlreadyExists),
+            (std::io::ErrorKind::WouldBlock, StoreIoErrorKind::WouldBlock),
+            (std::io::ErrorKind::Interrupted, StoreIoErrorKind::Interrupted),
+            (std::io::ErrorKind::TimedOut, StoreIoErrorKind::TimedOut),
+            (std::io::ErrorKind::WriteZero, StoreIoErrorKind::WriteZero),
+            (std::io::ErrorKind::UnexpectedEof, StoreIoErrorKind::UnexpectedEof),
+            (std::io::ErrorKind::StorageFull, StoreIoErrorKind::StorageFull),
+            (std::io::ErrorKind::NotADirectory, StoreIoErrorKind::NotADirectory),
+            (std::io::ErrorKind::IsADirectory, StoreIoErrorKind::IsADirectory),
+            (std::io::ErrorKind::InvalidInput, StoreIoErrorKind::InvalidInput),
+            (std::io::ErrorKind::BrokenPipe, StoreIoErrorKind::Other),
+        ];
+        for (std_kind, expected) in mapped {
+            assert_eq!(StoreIoErrorKind::from_io_error_kind(std_kind), expected);
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn round_trips_json_and_rejects_invalid_and_wrong_type_values() {
+        for &kind in StoreIoErrorKind::members() {
+            let encoded = serde_json::to_string(&kind);
+            assert!(encoded.is_ok());
+            if let Ok(json) = encoded {
+                assert_eq!(serde_json::from_str::<StoreIoErrorKind>(&json).ok(), Some(kind));
+            }
+        }
+        assert!(serde_json::from_str::<StoreIoErrorKind>("\"__invalid__\"").is_err());
+        assert!(serde_json::from_str::<StoreIoErrorKind>("42").is_err());
+        assert!(serde_json::from_str::<StoreIoErrorKind>("null").is_err());
     }
 }

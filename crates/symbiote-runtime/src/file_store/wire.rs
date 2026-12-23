@@ -12,7 +12,8 @@ use symbiote_kernel::{Fact, JobId};
 use symbiote_petri::GuardTag;
 
 use crate::domain::{
-    FormatVersion, JobReportCursor, LogTailHealth, PersistedArtifactKind, WorkerReportDigest,
+    CorruptLogReason, FormatVersion, InvalidRecordReason, JobReportCursor, LogTailHealth,
+    PersistedArtifactKind, StoreCapacityResource, StoreIoOp, WorkerReportDigest,
 };
 use crate::event_store::{
     AcceptedReportMetadata, ExpansionProposalIdentity, StoreError, advance_cursor,
@@ -21,7 +22,7 @@ use crate::event_store::{
 use crate::format_version::{FormatVersionProbeError, probe_json_format_version};
 
 use super::MAX_JSON_NESTING_DEPTH;
-use super::locking::io_backend_error;
+use super::locking::io_store_error;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,15 +46,19 @@ impl From<WorkerReportDigestWire> for WorkerReportDigest {
 pub(super) fn probe_store_format_version(
     bytes: &[u8],
     artifact: PersistedArtifactKind,
-    context_label: &str,
+    line: Option<usize>,
 ) -> Result<FormatVersion, StoreError> {
     probe_json_format_version(bytes, artifact).map_err(|err| match err {
         FormatVersionProbeError::Unsupported(unsupported) => {
             StoreError::UnsupportedFormatVersion(unsupported)
         }
-        FormatVersionProbeError::InvalidField(msg)
-        | FormatVersionProbeError::MalformedJson(msg) => {
-            StoreError::Backend(format!("corrupt {context_label}: {msg}"))
+        FormatVersionProbeError::InvalidField(_) => StoreError::CorruptLog {
+            artifact,
+            reason: CorruptLogReason::InvalidFormatVersionField,
+            line,
+        },
+        FormatVersionProbeError::MalformedJson(_) => {
+            StoreError::CorruptLog { artifact, reason: CorruptLogReason::MalformedJson, line }
         }
     })
 }
@@ -176,7 +181,7 @@ pub(super) enum BoundedLine {
 
 pub(super) fn read_bounded_line(
     reader: &mut dyn BufRead,
-    path: &Path,
+    artifact: PersistedArtifactKind,
     max_line_bytes: usize,
     line_num: usize,
     trailing_policy: TrailingLinePolicy,
@@ -186,24 +191,26 @@ pub(super) fn read_bounded_line(
     let read = reader
         .take(limit)
         .read_until(b'\n', &mut buf)
-        .map_err(|err| io_backend_error("read event log", path, &err))?;
+        .map_err(|err| io_store_error(StoreIoOp::ReadFile, &err))?;
     if read == 0 {
         return Ok(BoundedLine::Eof);
     }
     if buf.len() > max_line_bytes {
-        return Err(StoreError::Backend(format!(
-            "event log `{}` line {line_num} exceeds {max_line_bytes} bytes",
-            path.display()
-        )));
+        return Err(StoreError::CorruptLog {
+            artifact,
+            reason: CorruptLogReason::LineTooLarge,
+            line: Some(line_num),
+        });
     }
     if !buf.ends_with(b"\n") {
         return match trailing_policy {
             TrailingLinePolicy::IgnoreIncomplete => Ok(BoundedLine::IncompleteTrailing),
             #[cfg(test)]
-            TrailingLinePolicy::FailClosed => Err(StoreError::Backend(format!(
-                "event log `{}` line {line_num} is truncated without trailing newline",
-                path.display()
-            ))),
+            TrailingLinePolicy::FailClosed => Err(StoreError::CorruptLog {
+                artifact,
+                reason: CorruptLogReason::TruncatedLine,
+                line: Some(line_num),
+            }),
         };
     }
     let _ = buf.pop();
@@ -243,7 +250,7 @@ pub(super) fn parse_event_log_reader_with_policy<R: BufRead>(
 
 fn parse_event_log_reader_with_policy_dyn(
     reader: &mut dyn BufRead,
-    path: &Path,
+    _path: &Path,
     limits: EventLogReplayLimits,
     trailing_policy: TrailingLinePolicy,
 ) -> Result<ReplayedLog, StoreError> {
@@ -253,7 +260,7 @@ fn parse_event_log_reader_with_policy_dyn(
     loop {
         let line = match read_bounded_line(
             reader,
-            path,
+            PersistedArtifactKind::EventLog,
             limits.line_bytes,
             line_num + 1,
             trailing_policy,
@@ -268,18 +275,15 @@ fn parse_event_log_reader_with_policy_dyn(
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         replayed.committed_len = replayed.committed_len.saturating_add(raw_line_len);
-        let _format_version = probe_store_format_version(
-            &line,
-            PersistedArtifactKind::EventLog,
-            &format!("event log `{}` line {line_num}", path.display()),
-        )?;
-        let parsed: EventLogLine = serde_json::from_slice(&line).map_err(|err| {
-            StoreError::Backend(format!(
-                "corrupt event log `{}` line {line_num}: {err}",
-                path.display()
-            ))
-        })?;
-        apply_replayed_event_log_line(&mut replayed, parsed, path, line_num, limits)?;
+        let _format_version =
+            probe_store_format_version(&line, PersistedArtifactKind::EventLog, Some(line_num))?;
+        let parsed: EventLogLine =
+            serde_json::from_slice(&line).map_err(|_| StoreError::CorruptLog {
+                artifact: PersistedArtifactKind::EventLog,
+                reason: CorruptLogReason::MalformedJson,
+                line: Some(line_num),
+            })?;
+        apply_replayed_event_log_line(&mut replayed, parsed, line_num, limits)?;
     }
 
     Ok(replayed)
@@ -289,40 +293,37 @@ fn apply_replayed_accepted_line(
     replayed: &mut ReplayedLog,
     event: AcceptedFactWire,
     metadata: AcceptedReportMetadata,
-    path: &Path,
     line_num: usize,
 ) -> Result<(), StoreError> {
     if replayed.causal_log.contains_accepted(event.id)
         || replayed.causal_log.contains_rejected(event.id)
     {
-        return Err(StoreError::Backend(format!(
-            "duplicate event id {} in `{}` line {line_num}",
-            event.id,
-            path.display()
-        )));
+        return Err(StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::EventLog,
+            reason: CorruptLogReason::DuplicateEventId,
+            line: Some(line_num),
+        });
     }
-    let restored =
-        replayed.causal_log.restore_accepted(event.id, event.payload).map_err(|refusal| {
-            StoreError::Backend(format!(
-                "invalid causal event {} in `{}` line {line_num}: {refusal}",
-                event.id,
-                path.display()
-            ))
-        })?;
+    let restored = replayed.causal_log.restore_accepted(event.id, event.payload).map_err(|_| {
+        StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::EventLog,
+            reason: CorruptLogReason::InvalidCausalEvent,
+            line: Some(line_num),
+        }
+    })?;
     if restored.depth() != event.depth {
-        return Err(StoreError::Backend(format!(
-            "causal depth mismatch for {} in `{}` line {line_num}: expected {}, got {}",
-            event.id,
-            path.display(),
-            restored.depth(),
-            event.depth
-        )));
+        return Err(StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::EventLog,
+            reason: CorruptLogReason::CausalDepthMismatch,
+            line: Some(line_num),
+        });
     }
-    validate_accepted_report_metadata(&restored, &metadata).map_err(|msg| {
-        StoreError::Backend(format!(
-            "invalid event log `{}` line {line_num}: {msg}",
-            path.display()
-        ))
+    validate_accepted_report_metadata(&restored, &metadata).map_err(|_| {
+        StoreError::CorruptLog {
+            artifact: PersistedArtifactKind::EventLog,
+            reason: CorruptLogReason::InvalidMetadata,
+            line: Some(line_num),
+        }
     })?;
     let cursor = metadata.job_report_cursor;
     if !metadata.is_empty() {
@@ -337,7 +338,6 @@ fn apply_replayed_accepted_line(
 pub(super) fn apply_replayed_event_log_line(
     replayed: &mut ReplayedLog,
     parsed: EventLogLine,
-    path: &Path,
     line_num: usize,
     limits: EventLogReplayLimits,
 ) -> Result<(), StoreError> {
@@ -359,23 +359,25 @@ pub(super) fn apply_replayed_event_log_line(
                 succeeded_outcome,
                 job_report_cursor,
             };
-            apply_replayed_accepted_line(replayed, *event, metadata, path, line_num)?;
+            apply_replayed_accepted_line(replayed, *event, metadata, line_num)?;
         }
         EventLogLine::Rejected { format_version, id, reason, job_report_cursor } => {
             let _ = format_version;
-            validate_rejected_cursor(id, job_report_cursor).map_err(|msg| {
-                StoreError::Backend(format!(
-                    "invalid event log `{}` line {line_num}: {msg}",
-                    path.display()
-                ))
+            validate_rejected_cursor(id, job_report_cursor).map_err(|_| {
+                StoreError::CorruptLog {
+                    artifact: PersistedArtifactKind::EventLog,
+                    reason: CorruptLogReason::InvalidMetadata,
+                    line: Some(line_num),
+                }
             })?;
             if replayed.causal_log.contains_accepted(id)
                 || replayed.causal_log.contains_rejected(id)
             {
-                return Err(StoreError::Backend(format!(
-                    "duplicate rejected event id {id} in `{}` line {line_num}",
-                    path.display()
-                )));
+                return Err(StoreError::CorruptLog {
+                    artifact: PersistedArtifactKind::EventLog,
+                    reason: CorruptLogReason::DuplicateRejectedEventId,
+                    line: Some(line_num),
+                });
             }
             replayed.rejected_reason_bytes = check_rejected_bounds(
                 replayed.rejected.len(),
@@ -393,11 +395,10 @@ pub(super) fn apply_replayed_event_log_line(
         EventLogLine::ReportCursor { format_version, job, next_expected } => {
             let _ = format_version;
             if replayed.report_cursor_records >= limits.report_cursor_records {
-                return Err(StoreError::Backend(format!(
-                    "event log `{}` line {line_num}: standalone report cursor record count exceeds maximum {}",
-                    path.display(),
-                    limits.report_cursor_records
-                )));
+                return Err(StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::ReportCursorRecords,
+                    limit: limits.report_cursor_records,
+                });
             }
             replayed.report_cursor_records = replayed.report_cursor_records.saturating_add(1);
             advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
@@ -438,9 +439,7 @@ pub(super) fn json_nesting_depth(bytes: &[u8]) -> usize {
 pub(super) fn check_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<(), StoreError> {
     let depth = json_nesting_depth(bytes);
     if depth > max_depth {
-        return Err(StoreError::InvalidRecord(format!(
-            "serialized JSON nesting depth {depth} exceeds maximum {max_depth}"
-        )));
+        return Err(StoreError::InvalidRecord(InvalidRecordReason::JsonNestingDepthExceeded));
     }
     Ok(())
 }
@@ -449,9 +448,8 @@ fn finalize_jsonl_line(
     encoded: Result<Vec<u8>, serde_json::Error>,
     max_line_bytes: usize,
 ) -> Result<Vec<u8>, StoreError> {
-    let mut bytes = encoded.map_err(|err| {
-        StoreError::InvalidRecord(format!("failed to serialize event log line: {err}"))
-    })?;
+    let mut bytes =
+        encoded.map_err(|_| StoreError::InvalidRecord(InvalidRecordReason::SerializationFailed))?;
     bytes.push(b'\n');
     if bytes.len() > max_line_bytes {
         return Err(StoreError::RecordTooLarge { actual: bytes.len(), limit: max_line_bytes });
@@ -748,7 +746,7 @@ fn parse_context_log_reader_with_policy_dyn<
     Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
 >(
     reader: &mut dyn BufRead,
-    path: &Path,
+    _path: &Path,
     max_line_bytes: usize,
     max_entries: usize,
     max_lines: usize,
@@ -761,43 +759,45 @@ fn parse_context_log_reader_with_policy_dyn<
     let mut tail_health = LogTailHealth::Clean;
 
     loop {
-        let line =
-            match read_bounded_line(reader, path, max_line_bytes, line_num + 1, trailing_policy)? {
-                BoundedLine::Eof => break,
-                BoundedLine::IncompleteTrailing => {
-                    tail_health = LogTailHealth::TornTrailingLine;
-                    break;
-                }
-                BoundedLine::Complete(line) => line,
-            };
+        let line = match read_bounded_line(
+            reader,
+            PersistedArtifactKind::ContextLog,
+            max_line_bytes,
+            line_num + 1,
+            trailing_policy,
+        )? {
+            BoundedLine::Eof => break,
+            BoundedLine::IncompleteTrailing => {
+                tail_health = LogTailHealth::TornTrailingLine;
+                break;
+            }
+            BoundedLine::Complete(line) => line,
+        };
         if line_num >= max_lines {
-            return Err(StoreError::Backend(format!(
-                "context log `{}` line count exceeds maximum {max_lines}",
-                path.display()
-            )));
+            return Err(StoreError::CapacityExceeded {
+                resource: StoreCapacityResource::ContextLogLines,
+                limit: max_lines,
+            });
         }
         line_num += 1;
         let raw_line_len = u64::try_from(line.len()).unwrap_or(u64::MAX).saturating_add(1);
         committed_len = committed_len.saturating_add(raw_line_len);
-        let _format_version = probe_store_format_version(
-            &line,
-            PersistedArtifactKind::ContextLog,
-            &format!("context log `{}` line {line_num}", path.display()),
-        )?;
-        let parsed: ContextLogLine<Item> = serde_json::from_slice(&line).map_err(|err| {
-            StoreError::Backend(format!(
-                "corrupt context log `{}` line {line_num}: {err}",
-                path.display()
-            ))
-        })?;
+        let _format_version =
+            probe_store_format_version(&line, PersistedArtifactKind::ContextLog, Some(line_num))?;
+        let parsed: ContextLogLine<Item> =
+            serde_json::from_slice(&line).map_err(|_| StoreError::CorruptLog {
+                artifact: PersistedArtifactKind::ContextLog,
+                reason: CorruptLogReason::MalformedJson,
+                line: Some(line_num),
+            })?;
         match parsed {
             ContextLogLine::Entry { format_version, id, context } => {
                 let _ = format_version;
                 if entries.len() >= max_entries {
-                    return Err(StoreError::Backend(format!(
-                        "context log `{}` entry count exceeds maximum {max_entries}",
-                        path.display()
-                    )));
+                    return Err(StoreError::CapacityExceeded {
+                        resource: StoreCapacityResource::ContextLogEntries,
+                        limit: max_entries,
+                    });
                 }
                 entries.push((id, context));
             }
@@ -819,8 +819,10 @@ fn parse_context_log_reader_with_policy_dyn<
         }
         None => ContextStore::from_entries(entries),
     }
-    .map_err(|err| {
-        StoreError::Backend(format!("invalid context log `{}`: {err}", path.display()))
+    .map_err(|_| StoreError::CorruptLog {
+        artifact: PersistedArtifactKind::ContextLog,
+        reason: CorruptLogReason::InvalidContextStore,
+        line: None,
     })?;
 
     let persisted_entries: HashMap<ContextId, Context<Item>> =

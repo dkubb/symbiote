@@ -63,15 +63,20 @@ impl TempSessionDir {
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => {
                     return Err(SimError::Runtime(RuntimeError::Store(
-                        symbiote_runtime::StoreError::Backend(err.to_string()),
+                        symbiote_runtime::StoreError::Io {
+                            op: symbiote_runtime::StoreIoOp::CreateDirectory,
+                            kind: symbiote_runtime::StoreIoErrorKind::from_io_error_kind(
+                                err.kind(),
+                            ),
+                        },
                     )));
                 }
             }
         }
-        Err(SimError::Runtime(RuntimeError::Store(symbiote_runtime::StoreError::Backend(format!(
-            "failed to create exclusive temp session directory under `{}` after {max_attempts} attempts",
-            base.display()
-        )))))
+        Err(SimError::Runtime(RuntimeError::Store(symbiote_runtime::StoreError::Io {
+            op: symbiote_runtime::StoreIoOp::CreateDirectory,
+            kind: symbiote_runtime::StoreIoErrorKind::AlreadyExists,
+        })))
     }
 
     fn path(&self) -> &Path {
@@ -444,10 +449,6 @@ fn append_raw_bytes(path: &Path, bytes: &[u8]) -> bool {
         .is_ok()
 }
 
-fn err_contains<T, E: core::fmt::Display>(result: &Result<T, E>, needle: &str) -> bool {
-    result.as_ref().is_err_and(|err| err.to_string().contains(needle))
-}
-
 fn stage_copied_file(dir: &Path, src: &Path, file_name: &str) -> Option<PathBuf> {
     fs::create_dir_all(dir).ok().map(|()| {
         let target = dir.join(file_name);
@@ -456,7 +457,23 @@ fn stage_copied_file(dir: &Path, src: &Path, file_name: &str) -> Option<PathBuf>
     })
 }
 
+fn is_corrupt_log(
+    err: Option<symbiote_runtime::StoreError>,
+    expected_artifact: symbiote_runtime::PersistedArtifactKind,
+    expected_reason: symbiote_runtime::CorruptLogReason,
+) -> bool {
+    let actual = match err {
+        Some(symbiote_runtime::StoreError::CorruptLog { artifact, reason, .. }) => {
+            Some((artifact, reason))
+        }
+        _ => None,
+    };
+    actual == Some((expected_artifact, expected_reason))
+}
+
 fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize {
+    use symbiote_runtime::{CorruptLogReason, PersistedArtifactKind};
+
     // Valid wire control must open cleanly before any single-field mutation is tested.
     let valid_rejected =
         "{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"seq\":99999},\"reason\":\"x\"}\n";
@@ -470,16 +487,16 @@ fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize 
                 ])
             });
 
-    let event_corruptions: [(&str, String, &str); 4] = [
+    let event_corruptions: [(&str, String, CorruptLogReason); 4] = [
         (
             "ev-truncated-line",
             "{\"kind\":\"rejected\",\"id\":{\"producer\":2,\"seq\":99999}\n".to_owned(),
-            "corrupt event log",
+            CorruptLogReason::MalformedJson,
         ),
         (
             "ev-unknown",
             valid_rejected.replace("\"reason\":\"x\"", "\"reason\":\"x\",\"extra\":1"),
-            "unknown field `extra`",
+            CorruptLogReason::MalformedJson,
         ),
         (
             "ev-dup",
@@ -487,19 +504,23 @@ fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize 
                 "{valid_rejected}{}",
                 valid_rejected.replace("\"reason\":\"x\"", "\"reason\":\"b\"")
             ),
-            "duplicate rejected event id 2:99999",
+            CorruptLogReason::DuplicateRejectedEventId,
         ),
-        ("ev-bad-json", "not-json-at-all\n".to_owned(), "corrupt event log"),
+        ("ev-bad-json", "not-json-at-all\n".to_owned(), CorruptLogReason::MalformedJson),
     ];
     let count = event_corruptions
         .iter()
-        .filter(|(name, suffix, expected_err)| {
+        .filter(|(name, suffix, expected_reason)| {
             let dir = base_dir.join(name);
             stage_copied_file(&dir, good_event_log, symbiote_runtime::EVENT_LOG_FILE_NAME)
                 .is_some_and(|target| {
                     all_true(&[
                         append_raw_bytes(&target, suffix.as_bytes()),
-                        err_contains(&FileEventLogStore::open(&dir), expected_err),
+                        is_corrupt_log(
+                            FileEventLogStore::open(&dir).err(),
+                            PersistedArtifactKind::EventLog,
+                            *expected_reason,
+                        ),
                     ])
                 })
         })
@@ -508,6 +529,8 @@ fn probe_event_log_corruptions(base_dir: &Path, good_event_log: &Path) -> usize 
 }
 
 fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) -> usize {
+    use symbiote_runtime::{CorruptLogReason, PersistedArtifactKind};
+
     // Valid context log wire control must open cleanly before single-field mutations.
     let valid_entry = "{\"kind\":\"entry\",\"id\":9050,\"context\":[\"ctrl\"]}\n";
     let valid_wm = "{\"kind\":\"watermark\",\"next_id\":9051}\n";
@@ -522,34 +545,42 @@ fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) 
             });
 
     let oversized_items = vec!["\"x\""; 257].join(",");
-    let ctx_corruptions: [(&str, String, &str); 5] = [
+    let ctx_corruptions: [(&str, String, CorruptLogReason); 5] = [
         (
             "ctx-truncated-line",
             "{\"kind\":\"entry\",\"id\":9000\n".to_owned(),
-            "corrupt context log",
+            CorruptLogReason::MalformedJson,
         ),
-        ("ctx-unknown", valid_wm.replace("9051}", "9051,\"bogus\":true}"), "unknown field `bogus`"),
-        ("ctx-dup-id", valid_entry.replace("9050", "1"), "duplicate context id 1"),
+        (
+            "ctx-unknown",
+            valid_wm.replace("9051}", "9051,\"bogus\":true}"),
+            CorruptLogReason::MalformedJson,
+        ),
+        ("ctx-dup-id", valid_entry.replace("9050", "1"), CorruptLogReason::InvalidContextStore),
         (
             "ctx-dup-val",
             format!("{valid_entry}{}", valid_entry.replace("9050", "9051")),
-            "duplicate context value across ids 9050 and 9051",
+            CorruptLogReason::InvalidContextStore,
         ),
         (
             "ctx-oversized",
             format!("{{\"kind\":\"entry\",\"id\":9200,\"context\":[{oversized_items}]}}\n"),
-            "exceeds MAX_CONTEXT_ITEMS",
+            CorruptLogReason::MalformedJson,
         ),
     ];
     let ctx_rejected = ctx_corruptions
         .iter()
-        .filter(|(name, suffix, expected_err)| {
+        .filter(|(name, suffix, expected_reason)| {
             let dir = base_dir.join(name);
             stage_copied_file(&dir, good_ctx_log, symbiote_runtime::CONTEXT_LOG_FILE_NAME)
                 .is_some_and(|target| {
                     all_true(&[
                         append_raw_bytes(&target, suffix.as_bytes()),
-                        err_contains(&FileContextLog::<String>::open(&dir), expected_err),
+                        is_corrupt_log(
+                            FileContextLog::<String>::open(&dir).err(),
+                            PersistedArtifactKind::ContextLog,
+                            *expected_reason,
+                        ),
                     ])
                 })
         })
@@ -563,30 +594,34 @@ fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) 
         load_context_store::<String>(&ctrl_snap).is_ok(),
     ]);
 
-    let snap_corruptions: [(&str, String, &str); 3] = [
+    let snap_corruptions: [(&str, String, CorruptLogReason); 3] = [
         (
             "snap-unknown.json",
             valid_snap.replace("\"next_id\":3,", "\"next_id\":3,\"unexpected\":true,"),
-            "unknown field `unexpected`",
+            CorruptLogReason::MalformedJson,
         ),
         (
             "snap-dup-val.json",
             valid_snap.replace("[\"b\"]", "[\"a\"]"),
-            "duplicate context value across ids 1 and 2",
+            CorruptLogReason::InvalidContextStore,
         ),
         (
             "snap-bad-next.json",
             valid_snap.replace("\"next_id\":3", "\"next_id\":1"),
-            "must exceed maximum stored id",
+            CorruptLogReason::InvalidContextStore,
         ),
     ];
     let snap_rejected = snap_corruptions
         .iter()
-        .filter(|(file_name, body, expected_err)| {
+        .filter(|(file_name, body, expected_reason)| {
             let path = base_dir.join(file_name);
             all_true(&[
                 fs::write(&path, body.as_bytes()).is_ok(),
-                err_contains(&load_context_store::<String>(&path), expected_err),
+                is_corrupt_log(
+                    load_context_store::<String>(&path).err(),
+                    PersistedArtifactKind::ContextSnapshot,
+                    *expected_reason,
+                ),
             ])
         })
         .count();
@@ -595,14 +630,16 @@ fn probe_context_and_snapshot_corruptions(base_dir: &Path, good_ctx_log: &Path) 
 }
 
 fn probe_disk_corruptions(base_dir: &Path, good_event_log: &Path, good_ctx_log: &Path) -> usize {
+    use symbiote_runtime::StoreError;
+
     // 1. Exclusive OS lock contention on both FileEventLogStore and FileContextLog.
     let ev_lock = FileEventLogStore::open(base_dir).map_or(0, |held_ev| {
-        let blocked = err_contains(&FileEventLogStore::open(base_dir), "exclusive lock");
+        let blocked = matches!(FileEventLogStore::open(base_dir), Err(StoreError::LockHeld));
         drop(held_ev);
         usize::from(blocked)
     });
     let ctx_lock = FileContextLog::<String>::open(base_dir).map_or(0, |(mut held_ctx, _)| {
-        let blocked = err_contains(&FileContextLog::<String>::open(base_dir), "exclusive lock");
+        let blocked = matches!(FileContextLog::<String>::open(base_dir), Err(StoreError::LockHeld));
         // Valid watermark persistence round-trip on live FileContextLog.
         let wm_ok = held_ctx.persist_watermark(Some(ContextId::const_new::<9999>())).is_ok();
         drop(held_ctx);
@@ -692,14 +729,18 @@ fn probe_readonly_and_context_bijection(
                     .map(|(existing, fresh_ctx)| (log, existing, fresh_ctx))
             })
             .map_or(0, |(mut log, (existing_id, existing_ctx), fresh_ctx)| {
-                let dup_id = err_contains(
-                    &log.persist_context(existing_id, &fresh_ctx),
-                    "already persisted",
-                );
-                let dup_val = err_contains(
-                    &log.persist_context(ContextId::const_new::<9500>(), &existing_ctx),
-                    "duplicate context value",
-                );
+                let dup_id = log.persist_context(existing_id, &fresh_ctx)
+                    == Err(symbiote_runtime::StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::DuplicateContextId(
+                            existing_id,
+                        ),
+                    ));
+                let dup_val = log.persist_context(ContextId::const_new::<9500>(), &existing_ctx)
+                    == Err(symbiote_runtime::StoreError::ContextIntegrity(
+                        symbiote_runtime::StoreContextIntegrityError::DuplicateContextValue {
+                            existing: existing_id,
+                        },
+                    ));
                 usize::from(dup_id) + usize::from(dup_val)
             });
 
@@ -711,15 +752,20 @@ fn probe_readonly_and_context_bijection(
 }
 
 fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path) -> usize {
+    use symbiote_runtime::{CorruptLogReason, PersistedArtifactKind, StoreError, StorePathError};
+
     // 5. Empty-path rejection probes.
     let empty_path = Path::new("");
-    let empty_probes =
-        usize::from(err_contains(&FileEventLogStore::open(empty_path), "must not be empty"))
-            + usize::from(err_contains(
-                &FileContextLog::<String>::open(empty_path),
-                "must not be empty",
-            ))
-            + usize::from(err_contains(&SessionPersistence::open(empty_path), "must not be empty"));
+    let empty_probes = usize::from(matches!(
+        FileEventLogStore::open(empty_path),
+        Err(StoreError::InvalidPath(StorePathError::EmptyPath))
+    )) + usize::from(matches!(
+        FileContextLog::<String>::open(empty_path),
+        Err(StoreError::InvalidPath(StorePathError::EmptyPath))
+    )) + usize::from(matches!(
+        SessionPersistence::open(empty_path),
+        Err(StoreError::InvalidPath(StorePathError::EmptyPath))
+    ));
 
     // 6. Accepted-event JSONL tampering: duplicate accepted ID and causal depth mismatch.
     let tamper_probes = fs::read_to_string(good_event_log).ok().map_or(0, |raw_log| {
@@ -730,7 +776,14 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
                 let body = format!("{first_line}\n{first_line}\n");
                 all_true(&[
                     fs::write(&target, body.as_bytes()).is_ok(),
-                    err_contains(&FileEventLogStore::open(&dup_dir), "duplicate event id"),
+                    matches!(
+                        FileEventLogStore::open(&dup_dir),
+                        Err(StoreError::CorruptLog {
+                            artifact: PersistedArtifactKind::EventLog,
+                            reason: CorruptLogReason::DuplicateEventId,
+                            ..
+                        })
+                    ),
                 ])
             });
             let depth_dir = base_dir.join("ev-bad-depth");
@@ -741,7 +794,14 @@ fn probe_event_log_tamper_and_duplicates(base_dir: &Path, good_event_log: &Path)
                 all_true(&[
                     tampered != first_line,
                     fs::write(&target, body.as_bytes()).is_ok(),
-                    err_contains(&FileEventLogStore::open(&depth_dir), "causal depth mismatch"),
+                    matches!(
+                        FileEventLogStore::open(&depth_dir),
+                        Err(StoreError::CorruptLog {
+                            artifact: PersistedArtifactKind::EventLog,
+                            reason: CorruptLogReason::CausalDepthMismatch,
+                            ..
+                        })
+                    ),
                 ])
             });
             usize::from(dup_ok) + usize::from(depth_ok)

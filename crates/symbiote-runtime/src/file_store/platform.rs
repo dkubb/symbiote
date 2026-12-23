@@ -4,9 +4,10 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
+use crate::domain::{StoreIdentityTarget, StoreIoOp};
 use crate::event_store::StoreError;
 
-use super::locking::{LockedFile, io_backend_error, rollback_published_log_error_locked};
+use super::locking::{LockedFile, io_store_error, rollback_published_log_error_locked};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathIdentityCheck {
@@ -21,11 +22,11 @@ pub(super) enum PathIdentityCheck {
 pub(super) fn locked_file_identity_check(
     fd_meta: io::Result<fs::Metadata>,
     path_meta: io::Result<fs::Metadata>,
-    path: &Path,
+    _path: &Path,
 ) -> Result<PathIdentityCheck, StoreError> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let fd_meta = fd_meta.map_err(|err| io_backend_error("verify locked file", path, &err))?;
+    let fd_meta = fd_meta.map_err(|err| io_store_error(StoreIoOp::InspectFile, &err))?;
     match path_meta {
         Ok(path_meta) => {
             if (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino()) {
@@ -35,7 +36,7 @@ pub(super) fn locked_file_identity_check(
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathIdentityCheck::Missing),
-        Err(err) => Err(io_backend_error("verify locked file path", path, &err)),
+        Err(err) => Err(io_store_error(StoreIoOp::InspectFile, &err)),
     }
 }
 
@@ -70,27 +71,21 @@ pub(super) enum FileIdentityOutcome {
 pub(super) fn classify_dir_and_file_identity(
     dir_check: Result<PathIdentityCheck, StoreError>,
     file_check: Result<PathIdentityCheck, StoreError>,
-    dir: &Path,
-    path: &Path,
-    op: &str,
+    target: StoreIdentityTarget,
 ) -> FileIdentityOutcome {
     match dir_check {
         Ok(PathIdentityCheck::Matches) => {}
         Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
-            return FileIdentityOutcome::Unowned(StoreError::Backend(format!(
-                "session directory `{}` was removed or replaced",
-                dir.display()
-            )));
+            return FileIdentityOutcome::Unowned(StoreError::IdentityLost(
+                StoreIdentityTarget::SessionDirectory,
+            ));
         }
         Err(err) => return FileIdentityOutcome::MetadataError(err),
     }
     match file_check {
         Ok(PathIdentityCheck::Matches) => FileIdentityOutcome::Matches,
         Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
-            FileIdentityOutcome::Unowned(StoreError::Backend(format!(
-                "failed to {op} `{}`: file was unlinked or replaced (published destination identity does not match locked descriptor)",
-                path.display()
-            )))
+            FileIdentityOutcome::Unowned(StoreError::IdentityLost(target))
         }
         Err(err) => FileIdentityOutcome::MetadataError(err),
     }
@@ -100,9 +95,7 @@ pub(super) fn classify_dir_and_file_identity(
 pub(super) fn classify_dir_and_file_identity(
     dir_check: Result<PathIdentityCheck, StoreError>,
     file_check: Result<PathIdentityCheck, StoreError>,
-    _dir: &Path,
-    _path: &Path,
-    _op: &str,
+    _target: StoreIdentityTarget,
 ) -> FileIdentityOutcome {
     match dir_check {
         Ok(PathIdentityCheck::Matches) => {}
@@ -126,11 +119,10 @@ pub(super) fn finalize_published_locked_file_locked(
     dir_check: Result<PathIdentityCheck, StoreError>,
     file_check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
-    op: &str,
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> Result<LockedFile, StoreError> {
-    match classify_dir_and_file_identity(dir_check, file_check, parent_dir, path, op) {
+    match classify_dir_and_file_identity(dir_check, file_check, StoreIdentityTarget::LogFile) {
         FileIdentityOutcome::Matches => Ok(locked),
         #[cfg(unix)]
         FileIdentityOutcome::Unowned(err) => Err(err),
@@ -159,7 +151,6 @@ pub(super) fn finalize_published_locked_file_with(
     dir_check: Result<PathIdentityCheck, StoreError>,
     file_check: Result<PathIdentityCheck, StoreError>,
     path: &Path,
-    op: &str,
     remove_fn: &mut dyn FnMut(&Path) -> io::Result<()>,
     sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
 ) -> Result<LockedFile, StoreError> {
@@ -172,7 +163,6 @@ pub(super) fn finalize_published_locked_file_with(
         dir_check,
         file_check,
         path,
-        op,
         remove_fn,
         sync_dir_fn,
     )
@@ -181,13 +171,13 @@ pub(super) fn finalize_published_locked_file_with(
 #[cfg(unix)]
 pub(super) fn ensure_locked_file_still_at_path_for_check(
     check: Result<PathIdentityCheck, StoreError>,
-    path: &Path,
+    _path: &Path,
 ) -> Result<(), StoreError> {
     match check {
         Ok(PathIdentityCheck::Matches) => Ok(()),
-        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => Err(StoreError::Backend(
-            format!("session log `{}` was unlinked or replaced", path.display()),
-        )),
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
+            Err(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+        }
         Err(err) => Err(err),
     }
 }
@@ -208,13 +198,13 @@ pub(super) const fn ensure_locked_file_still_at_path(
 #[cfg(unix)]
 pub(super) fn ensure_dir_identity_matches(
     check: Result<PathIdentityCheck, StoreError>,
-    dir: &Path,
+    _dir: &Path,
 ) -> Result<(), StoreError> {
     match check {
         Ok(PathIdentityCheck::Matches) => Ok(()),
-        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => Err(StoreError::Backend(
-            format!("session directory `{}` was removed or replaced", dir.display()),
-        )),
+        Ok(PathIdentityCheck::Missing | PathIdentityCheck::Mismatch) => {
+            Err(StoreError::IdentityLost(StoreIdentityTarget::SessionDirectory))
+        }
         Err(err) => Err(err),
     }
 }
@@ -223,7 +213,7 @@ pub(super) fn ensure_dir_identity_matches(
 pub(super) fn dir_identity_check(
     expected: (u64, u64),
     path_meta: io::Result<fs::Metadata>,
-    dir: &Path,
+    _dir: &Path,
 ) -> Result<PathIdentityCheck, StoreError> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -231,7 +221,7 @@ pub(super) fn dir_identity_check(
         Ok(meta) if (meta.dev(), meta.ino()) == expected => Ok(PathIdentityCheck::Matches),
         Ok(_) => Ok(PathIdentityCheck::Mismatch),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathIdentityCheck::Missing),
-        Err(err) => Err(io_backend_error("verify session directory", dir, &err)),
+        Err(err) => Err(io_store_error(StoreIoOp::InspectDirectory, &err)),
     }
 }
 
@@ -271,10 +261,9 @@ impl DirAnchor {
     ) -> Result<Self, StoreError> {
         use std::os::unix::fs::MetadataExt as _;
 
-        let handle =
-            open_fn(dir).map_err(|err| io_backend_error("open session directory", dir, &err))?;
-        let meta = meta_fn(&handle)
-            .map_err(|err| io_backend_error("inspect session directory", dir, &err))?;
+        let handle = open_fn(dir).map_err(|err| io_store_error(StoreIoOp::OpenDirectory, &err))?;
+        let meta =
+            meta_fn(&handle).map_err(|err| io_store_error(StoreIoOp::InspectDirectory, &err))?;
         Ok(Self {
             handle,
             dev: meta.dev(),
@@ -308,11 +297,10 @@ impl DirAnchor {
 
     fn lock_exclusive_with_dyn(
         &self,
-        dir: &Path,
+        _dir: &Path,
         lock_fn: &mut dyn FnMut(&File) -> io::Result<()>,
     ) -> Result<DirLockGuard<'_>, StoreError> {
-        lock_fn(&self.handle)
-            .map_err(|err| io_backend_error("lock session directory", dir, &err))?;
+        lock_fn(&self.handle).map_err(|err| io_store_error(StoreIoOp::LockDirectory, &err))?;
         Ok(DirLockGuard { handle: &self.handle })
     }
 
@@ -336,10 +324,10 @@ impl DirAnchor {
 
     fn sync_all_with_dyn(
         &self,
-        dir: &Path,
+        _dir: &Path,
         sync_fn: &mut dyn FnMut(&File) -> io::Result<()>,
     ) -> Result<(), StoreError> {
-        sync_fn(&self.handle).map_err(|err| io_backend_error("sync directory", dir, &err))
+        sync_fn(&self.handle).map_err(|err| io_store_error(StoreIoOp::SyncDirectory, &err))
     }
 
     #[cfg(test)]
@@ -386,7 +374,7 @@ impl DirAnchor {
 pub(super) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     File::open(dir)
         .and_then(|dir_file| dir_file.sync_all())
-        .map_err(|err| io_backend_error("sync directory", dir, &err))
+        .map_err(|err| io_store_error(StoreIoOp::SyncDirectory, &err))
 }
 
 #[cfg(not(unix))]

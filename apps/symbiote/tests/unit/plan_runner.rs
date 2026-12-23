@@ -3845,7 +3845,7 @@ tasks:
                             symbiote_runtime::FileEventLogStore::open(&raced_ev_dir)
                             && let Ok(id) = symbiote_event_log::EventId::try_new(1, 1)
                         {
-                            drop(store.persist_rejected(id, "raced"));
+                            let _ = store.persist_rejected(id, "raced");
                         }
                     },
                     |_| {
@@ -3920,8 +3920,8 @@ tasks:
             assert!(matches!(
                 contended_res,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("exclusive lock")
+                    symbiote_runtime::StoreError::LockHeld
+                )))
             ));
             assert!(!contended_after_guard);
             assert!(!contended_dir.join("contexts.jsonl").exists());
@@ -4032,18 +4032,10 @@ tasks:
                 |_| {},
                 |_| {},
             );
-            #[cfg(unix)]
             assert!(matches!(
                 res,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("exclusive lock")
-            ));
-            #[cfg(not(unix))]
-            assert!(matches!(
-                res,
-                Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(_)
+                    symbiote_runtime::StoreError::LockHeld
                 )))
             ));
             drop(ctx_lock.unlock());
@@ -4504,9 +4496,11 @@ tasks:
             assert!(matches!(
                 res_pop,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("removed or replaced")
-                    && msg.contains("refused to unlink logs")
+                    symbiote_runtime::StoreError::RollbackFailed {
+                        phase: symbiote_runtime::StoreRollbackPhase::DirectoryIdentityCheck,
+                        ..
+                    }
+                )))
             ));
             assert_eq!(
                 fs::read(state.join("event_log.jsonl")).ok().as_deref(),
@@ -4609,8 +4603,10 @@ tasks:
             assert!(matches!(
                 res_rm_ev,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("unlinked or replaced")
+                    symbiote_runtime::StoreError::IdentityLost(
+                        symbiote_runtime::StoreIdentityTarget::LogFile
+                    )
+                )))
             ));
             assert_eq!(snapshot_dir_contents(&state3)?, std::collections::BTreeMap::new());
 
@@ -4647,8 +4643,10 @@ tasks:
             assert!(matches!(
                 res_post_rb,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("unlinked or replaced")
+                    symbiote_runtime::StoreError::IdentityLost(
+                        symbiote_runtime::StoreIdentityTarget::LogFile
+                    )
+                )))
             ));
             assert_eq!(snapshot_dir_contents(&state4)?, std::collections::BTreeMap::new());
             Some(())
@@ -4717,10 +4715,11 @@ tasks:
             assert!(matches!(
                 res_post_rb_err,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(
-                    symbiote_runtime::StoreError::Backend(ref msg)
-                ))) if msg.contains("unlinked or replaced")
-                    && msg.contains("failed to roll back commit")
-                    && msg.contains("bindings rollback sync fail")
+                    symbiote_runtime::StoreError::RollbackFailed {
+                        primary: Some(symbiote_runtime::StoreErrorKind::IdentityLost),
+                        phase: symbiote_runtime::StoreRollbackPhase::CommitRollback,
+                    }
+                )))
             ));
             assert_eq!(snapshot_dir_contents(&state5)?, std::collections::BTreeMap::new());
             Some(())
@@ -8857,7 +8856,7 @@ mod streaming_telemetry_and_interrupt {
             let snap = synth_coord.store().load_snapshot().ok()?;
             let mut rec_store = symbiote_runtime::InMemoryEventLogStore::new();
             for acc in snap.accepted {
-                drop(rec_store.persist_accepted(&acc));
+                let _ = rec_store.persist_accepted(&acc);
             }
             let mut recovered = symbiote_runtime::Coordinator::recover_with_context_sink(
                 rec_store,
@@ -9069,7 +9068,7 @@ mod streaming_telemetry_and_interrupt {
                  contexts: symbiote_context::ContextStore<String>| {
                     let mut store = symbiote_runtime::InMemoryEventLogStore::new();
                     for acc in snap.accepted {
-                        drop(store.persist_accepted(&acc));
+                        let _ = store.persist_accepted(&acc);
                     }
                     symbiote_runtime::Coordinator::recover_with_context_sink(
                         store,
