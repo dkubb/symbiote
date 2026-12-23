@@ -12,6 +12,7 @@ mod env_policy;
 mod provider;
 mod routing;
 mod run_limits;
+mod run_verdict;
 mod runner;
 mod worker;
 
@@ -47,6 +48,7 @@ pub use crate::routing::{
     TaskRouteError, TaskRouteKey, UnroutedJobPolicy, render_routed_job_prompt,
     render_routed_job_prompt_for_profile,
 };
+pub use crate::run_verdict::{RunVerdict, StoppedRun};
 pub use crate::runner::{
     BoxedSpawnedProcess, ChildOutputSender, ChildOutputStream, ChildStdinStream, CliTimeoutSecs,
     CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError,

@@ -28,6 +28,7 @@ use crate::routing::{
     UnroutedJobPolicy, render_routed_job_prompt_for_profile,
 };
 use crate::run_limits::CliRunLimits;
+use crate::run_verdict::{RunVerdict, StoppedRun};
 use crate::runner::{
     BoxedSpawnedProcess, CliTimeoutSecs, CommandSpec, FailedProcessExit, LivenessTimeoutSecs,
     ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner,
@@ -1658,13 +1659,10 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
             },
         };
 
-        let (expired_after_run, _) =
+        let (expired, _) =
             check_deadline_expired(limits.live_deadline(), deadline_epoch_ms, &self.clock);
-        if expired_after_run {
-            return failed(CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None));
-        }
-
-        Some((translate_cli_output(format, job_id, &output), Some(limits)))
+        let done = complete_stopped_run(job_id, format, StoppedRun::Finished(&output), expired);
+        Some((done, Some(limits)))
     }
 
     fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
@@ -1892,6 +1890,20 @@ enum StopReason {
 }
 
 impl StopReason {
+    /// Return how a run ended that was stopped for this reason, and that may have left `output`.
+    const fn stopped_run<'a>(
+        &'a self,
+        output: Option<&'a ProcessOutput>,
+    ) -> StoppedRun<&'a ProcessOutput, &'a Self> {
+        match (self, output) {
+            (Self::Cancelled(_), Some(output)) => StoppedRun::Finished(output),
+            (Self::Cancelled(_), None) => StoppedRun::Cancelled(self),
+            (Self::TimedOut | Self::LivenessTimedOut { .. } | Self::PollFailure(_), _) => {
+                StoppedRun::Failed(self)
+            }
+        }
+    }
+
     /// Return what to say about a `Job` that is stopped for this reason.
     fn diagnostic(&self) -> CliFailureDiagnostic {
         match self {
@@ -2025,6 +2037,20 @@ fn build_telemetry_snapshot(
     }
 }
 
+/// Build the report of a run that left nothing running.
+fn complete_stopped_run(
+    job_id: JobId,
+    format: AnswerFormat,
+    run: StoppedRun<&ProcessOutput, &StopReason>,
+    time_limit_reached: bool,
+) -> CompletedCliJob {
+    match run.verdict(time_limit_reached) {
+        RunVerdict::Result(output) => translate_cli_output(format, job_id, output),
+        RunVerdict::TimedOut => StopReason::TimedOut.into_confirmed_completion(job_id),
+        RunVerdict::StoppedFor(reason) => reason.clone().into_confirmed_completion(job_id),
+    }
+}
+
 fn finish_running_exit(
     job_id: JobId,
     format: AnswerFormat,
@@ -2037,10 +2063,7 @@ fn finish_running_exit(
     let output_bytes =
         u64::try_from(output.stdout.len().saturating_add(output.stderr.len())).unwrap_or(u64::MAX);
     record_observed_bytes(output_bytes, last_observed_bytes, finish_now, last_activity_at);
-    if after_expired {
-        return StopReason::TimedOut.into_confirmed_completion(job_id);
-    }
-    translate_cli_output(format, job_id, output)
+    complete_stopped_run(job_id, format, StoppedRun::Finished(output), after_expired)
 }
 
 fn finish_running_poll_error(
@@ -2267,7 +2290,9 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         if handle.kill().is_ok() {
             return Some(Self::complete_after_confirmed_stop(
                 job_id,
+                format,
                 reason,
+                None,
                 clock,
                 deadline,
                 deadline_epoch_ms,
@@ -2276,11 +2301,11 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
         match handle.poll_stop_status() {
             ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
-                return Some(Self::complete_after_confirmed_exit(
+                return Some(Self::complete_after_confirmed_stop(
                     job_id,
                     format,
                     reason,
-                    &output,
+                    Some(&output),
                     clock,
                     deadline,
                     deadline_epoch_ms,
@@ -2289,7 +2314,9 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             ProcessStopStatus::ConfirmedStopped(_) => {
                 return Some(Self::complete_after_confirmed_stop(
                     job_id,
+                    format,
                     reason,
+                    None,
                     clock,
                     deadline,
                     deadline_epoch_ms,
@@ -2313,11 +2340,11 @@ impl<H: SpawnedProcess> LiveProcess<H> {
     ) -> Option<(CompletedCliJob, MonotonicInstant)> {
         match handle.poll_stop_status_after_kill_exhaustion() {
             ProcessStopStatus::ConfirmedWithOutput { output, .. } => {
-                Some(Self::complete_after_confirmed_exit(
+                Some(Self::complete_after_confirmed_stop(
                     job_id,
                     format,
                     reason,
-                    &output,
+                    Some(&output),
                     clock,
                     deadline,
                     deadline_epoch_ms,
@@ -2325,7 +2352,9 @@ impl<H: SpawnedProcess> LiveProcess<H> {
             }
             ProcessStopStatus::ConfirmedStopped(_) => Some(Self::complete_after_confirmed_stop(
                 job_id,
+                format,
                 reason,
+                None,
                 clock,
                 deadline,
                 deadline_epoch_ms,
@@ -2336,54 +2365,22 @@ impl<H: SpawnedProcess> LiveProcess<H> {
 
     fn complete_after_confirmed_stop<C: ClockPort>(
         job_id: JobId,
-        reason: &StopReason,
-        clock: &C,
-        deadline: MonotonicInstant,
-        deadline_epoch_ms: Option<EpochMillis>,
-    ) -> (CompletedCliJob, MonotonicInstant) {
-        match reason {
-            StopReason::Cancelled(signal) => {
-                let (expired, now) = Self::check_expired(deadline, deadline_epoch_ms, clock);
-                let completed = if expired {
-                    StopReason::TimedOut.into_confirmed_completion(job_id)
-                } else {
-                    StopReason::Cancelled(*signal).into_confirmed_completion(job_id)
-                };
-                (completed, now)
-            }
-            StopReason::TimedOut
-            | StopReason::LivenessTimedOut { .. }
-            | StopReason::PollFailure(_) => {
-                (reason.clone().into_confirmed_completion(job_id), clock.now())
-            }
-        }
-    }
-
-    fn complete_after_confirmed_exit<C: ClockPort>(
-        job_id: JobId,
         format: AnswerFormat,
         reason: &StopReason,
-        output: &ProcessOutput,
+        output: Option<&ProcessOutput>,
         clock: &C,
         deadline: MonotonicInstant,
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> (CompletedCliJob, MonotonicInstant) {
-        match reason {
-            StopReason::Cancelled(_) => {
-                let (expired, now) = Self::check_expired(deadline, deadline_epoch_ms, clock);
-                let completed = if expired {
-                    StopReason::TimedOut.into_confirmed_completion(job_id)
-                } else {
-                    translate_cli_output(format, job_id, output)
-                };
-                (completed, now)
+        let run = reason.stopped_run(output);
+        // A failure stands at any time, so the time limits are not read for it.
+        let (expired, now) = match run {
+            StoppedRun::Failed(_) => (false, clock.now()),
+            StoppedRun::Finished(_) | StoppedRun::Cancelled(_) => {
+                Self::check_expired(deadline, deadline_epoch_ms, clock)
             }
-            StopReason::TimedOut
-            | StopReason::LivenessTimedOut { .. }
-            | StopReason::PollFailure(_) => {
-                (reason.clone().into_confirmed_completion(job_id), clock.now())
-            }
-        }
+        };
+        (complete_stopped_run(job_id, format, run, expired), now)
     }
 }
 
@@ -2901,10 +2898,14 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                         signal
                     }
                 };
+                let format =
+                    AnswerFormat { provider: self.config.provider, rule: live.answer_rule };
                 let (completed, completed_at) =
                     LiveProcess::<S::Handle>::complete_after_confirmed_stop(
                         job,
+                        format,
                         &StopReason::Cancelled(effective_signal),
+                        None,
                         &self.clock,
                         live.deadline,
                         live.deadline_epoch_ms,

@@ -5,6 +5,7 @@
 use core::num::NonZeroU8;
 use std::collections::{BTreeMap, VecDeque};
 
+use symbiote_adapter_cli::{RunVerdict, StoppedRun};
 use symbiote_atlas::PatternId;
 use symbiote_kernel::{FailureKind, JobId};
 use symbiote_provider_contract::{
@@ -883,16 +884,11 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
             },
         };
 
-        let expired_after_call = self.clock.now().has_reached(live_deadline)
-            || deadline_epoch_ms
-                .is_some_and(|deadline| self.clock.now_epoch_millis().has_reached(deadline));
-        if expired_after_call {
-            return Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut });
-        }
-
-        let translated = self.config.translate_http_response(job_id, &response);
-        self.usage.record_optional(translated.accounting.as_ref());
-        Some(translated.report)
+        let expired = is_expired(live_deadline, deadline_epoch_ms, &self.clock);
+        let run = StoppedRun::Finished(&response);
+        let done = complete_stopped_exchange(job_id, run, expired, &self.config);
+        self.usage.record_optional(done.accounting.as_ref());
+        Some(done.report)
     }
 
     fn poll_unconfirmed_stops(&mut self) -> Option<WorkerReport<String>> {
@@ -923,7 +919,10 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
         });
     }
 
-    fn send_cancel_impl(&mut self, job: JobId, signal: CancelSignal) {
+    fn send_cancel_impl(&mut self, job: JobId, signal: CancelSignal)
+    where
+        P: NativeProviderConfig,
+    {
         for entry in &mut self.pending {
             if entry.job_id == job {
                 let existing = match entry.cancel_state {
@@ -1310,6 +1309,16 @@ enum HttpStopReason {
 }
 
 impl HttpStopReason {
+    /// Return how an exchange ended that was stopped for this reason, and that may have left a
+    /// `response`.
+    const fn stopped_run(self, response: Option<&HttpResponse>) -> StoppedRun<&HttpResponse, Self> {
+        match (self, response) {
+            (Self::Cancelled(_), Some(response)) => StoppedRun::Finished(response),
+            (Self::Cancelled(_), None) => StoppedRun::Cancelled(self),
+            (Self::TimedOut | Self::PollFailure(_), _) => StoppedRun::Failed(self),
+        }
+    }
+
     const fn into_confirmed_completion(self, job_id: JobId) -> CompletedHttpJob {
         match self {
             Self::Cancelled(CancelSignal::Requested(cancel_event)) => CompletedHttpJob {
@@ -1336,6 +1345,27 @@ impl HttpStopReason {
                 accounting: None,
             },
         }
+    }
+}
+
+/// Build the report of an exchange that left nothing running.
+fn complete_stopped_exchange<P: NativeProviderConfig>(
+    job_id: JobId,
+    run: StoppedRun<&HttpResponse, HttpStopReason>,
+    time_limit_reached: bool,
+    config: &P,
+) -> CompletedHttpJob {
+    match run.verdict(time_limit_reached) {
+        RunVerdict::Result(response) => {
+            let translated = config.translate_http_response(job_id, response);
+            CompletedHttpJob {
+                report: translated.report,
+                follow_up: None,
+                accounting: translated.accounting,
+            }
+        }
+        RunVerdict::TimedOut => HttpStopReason::TimedOut.into_confirmed_completion(job_id),
+        RunVerdict::StoppedFor(reason) => reason.into_confirmed_completion(job_id),
     }
 }
 
@@ -1398,15 +1428,9 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
 
         match self.handle.try_poll() {
             Ok(Some(response)) => {
-                if is_expired(self.deadline, self.deadline_epoch_ms, clock) {
-                    return Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id));
-                }
-                let translated = config.translate_http_response(job_id, &response);
-                Some(CompletedHttpJob {
-                    report: translated.report,
-                    follow_up: None,
-                    accounting: translated.accounting,
-                })
+                let expired = is_expired(self.deadline, self.deadline_epoch_ms, clock);
+                let run = StoppedRun::Finished(&response);
+                Some(complete_stopped_exchange(job_id, run, expired, config))
             }
             Ok(None) => None,
             Err(err) => {
@@ -1445,7 +1469,9 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
             return Some(Self::complete_after_confirmed_stop(
                 job_id,
                 reason,
+                None,
                 clock,
+                config,
                 self.deadline,
                 self.deadline_epoch_ms,
             ));
@@ -1453,10 +1479,10 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
 
         match self.handle.poll_stop_status() {
             HttpStopStatus::ConfirmedWithResponse(response) => {
-                return Some(Self::complete_after_confirmed_exit(
+                return Some(Self::complete_after_confirmed_stop(
                     job_id,
                     reason,
-                    &response,
+                    Some(&response),
                     clock,
                     config,
                     self.deadline,
@@ -1467,7 +1493,9 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
                 return Some(Self::complete_after_confirmed_stop(
                     job_id,
                     reason,
+                    None,
                     clock,
+                    config,
                     self.deadline,
                     self.deadline_epoch_ms,
                 ));
@@ -1492,10 +1520,10 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     ) -> Option<CompletedHttpJob> {
         match self.handle.poll_stop_status_after_cancel_exhaustion() {
             HttpStopStatus::ConfirmedWithResponse(response) => {
-                Some(Self::complete_after_confirmed_exit(
+                Some(Self::complete_after_confirmed_stop(
                     job_id,
                     reason,
-                    &response,
+                    Some(&response),
                     clock,
                     config,
                     self.deadline,
@@ -1505,7 +1533,9 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
             HttpStopStatus::ConfirmedStopped => Some(Self::complete_after_confirmed_stop(
                 job_id,
                 reason,
+                None,
                 clock,
+                config,
                 self.deadline,
                 self.deadline_epoch_ms,
             )),
@@ -1513,53 +1543,20 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         }
     }
 
-    fn complete_after_confirmed_stop<C: ClockPort>(
+    fn complete_after_confirmed_stop<C: ClockPort, P: NativeProviderConfig>(
         job_id: JobId,
         reason: HttpStopReason,
-        clock: &C,
-        deadline: MonotonicInstant,
-        deadline_epoch_ms: Option<EpochMillis>,
-    ) -> CompletedHttpJob {
-        match reason {
-            HttpStopReason::Cancelled(signal) => {
-                if is_expired(deadline, deadline_epoch_ms, clock) {
-                    HttpStopReason::TimedOut.into_confirmed_completion(job_id)
-                } else {
-                    HttpStopReason::Cancelled(signal).into_confirmed_completion(job_id)
-                }
-            }
-            HttpStopReason::TimedOut | HttpStopReason::PollFailure(_) => {
-                reason.into_confirmed_completion(job_id)
-            }
-        }
-    }
-
-    fn complete_after_confirmed_exit<C: ClockPort, P: NativeProviderConfig>(
-        job_id: JobId,
-        reason: HttpStopReason,
-        response: &HttpResponse,
+        response: Option<&HttpResponse>,
         clock: &C,
         config: &P,
         deadline: MonotonicInstant,
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> CompletedHttpJob {
-        match reason {
-            HttpStopReason::Cancelled(_) => {
-                if is_expired(deadline, deadline_epoch_ms, clock) {
-                    HttpStopReason::TimedOut.into_confirmed_completion(job_id)
-                } else {
-                    let translated = config.translate_http_response(job_id, response);
-                    CompletedHttpJob {
-                        report: translated.report,
-                        follow_up: None,
-                        accounting: translated.accounting,
-                    }
-                }
-            }
-            HttpStopReason::TimedOut | HttpStopReason::PollFailure(_) => {
-                reason.into_confirmed_completion(job_id)
-            }
-        }
+        let run = reason.stopped_run(response);
+        // A failure stands at any time, so the time limits are not read for it.
+        let expired =
+            !matches!(run, StoppedRun::Failed(_)) && is_expired(deadline, deadline_epoch_ms, clock);
+        complete_stopped_exchange(job_id, run, expired, config)
     }
 }
 
@@ -1840,7 +1837,10 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
         Ok(())
     }
 
-    fn send_cancel_impl(&mut self, job: JobId, signal: CancelSignal) {
+    fn send_cancel_impl(&mut self, job: JobId, signal: CancelSignal)
+    where
+        P: NativeProviderConfig,
+    {
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
@@ -1885,7 +1885,9 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
         let done = LiveExchange::<S::Handle>::complete_after_confirmed_stop(
             job,
             HttpStopReason::Cancelled(effective_signal),
+            None,
             &self.clock,
+            &self.config,
             live.deadline,
             live.deadline_epoch_ms,
         );
