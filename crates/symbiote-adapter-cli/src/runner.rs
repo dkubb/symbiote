@@ -18,6 +18,7 @@ use core::fmt;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
@@ -100,6 +101,18 @@ use self::types::ValidCommandStdin;
 
 const ORPHAN_REAPER_POLL_MS: u64 = 10;
 
+/// Call injected code that may panic, and return nothing if it did.
+fn without_unwinding<T>(call: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(call))
+        .map_err(|payload| {
+            // Dropping what the panic carries may panic as well. Only then something is leaked.
+            if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+                core::mem::forget(second);
+            }
+        })
+        .ok()
+}
+
 trait OrphanStopHandle: Send {
     fn try_confirm_stopped(&mut self) -> bool;
 }
@@ -153,7 +166,10 @@ impl OrphanReaperPool {
         };
         let mut remaining = VecDeque::new();
         for mut handle in batch {
-            if !handle.try_confirm_stopped() {
+            if without_unwinding(|| handle.try_confirm_stopped()).unwrap_or(false) {
+                // Its destructor is injected too, and must not stop the others.
+                let _dropped = without_unwinding(move || drop(handle));
+            } else {
                 remaining.push_back(handle);
             }
         }
@@ -890,7 +906,7 @@ impl<C: ClockPort + Send, M: ManagedChildPort + Send + 'static> SpawnedProcess
     }
 
     fn adopt_orphan_on_drop(&self) -> bool {
-        self.inner.lifecycle.as_active().is_some_and(|active| active.child().adopt_orphan_on_drop())
+        self.inner.lifecycle.as_active().is_some_and(|active| active.child.adopt_orphan_on_drop())
     }
 
     fn observed_output_bytes(&self) -> u64 {
@@ -899,28 +915,34 @@ impl<C: ClockPort + Send, M: ManagedChildPort + Send + 'static> SpawnedProcess
 }
 
 impl<C: ManagedChildPort + Send + 'static, Clk: ClockPort> ManagedProcess<C, Clk> {
+    /// Kill the child, or give it to the orphan reaper if that can't be confirmed now.
+    ///
+    /// The ports and the clock are injected and may panic. This also runs while a panic of theirs
+    /// unwinds, and a second one that leaves `Drop` would abort the whole program. So a panic
+    /// counts as a stop that is not confirmed.
     fn abort_or_adopt_on_drop(&mut self) {
-        let Some(active) = self.lifecycle.as_active() else {
+        let ManagedLifecycle::Active(active) = &self.lifecycle else {
             return;
         };
-        let should_adopt = active.child().adopt_orphan_on_drop();
-        if self.kill().is_err() {
-            self.streams.clear();
-            let lifecycle =
-                core::mem::replace(&mut self.lifecycle, ManagedLifecycle::OrphanAdopted);
-            if should_adopt {
-                let orphan = ManagedProcess {
-                    lifecycle,
-                    streams: StreamSlots::empty(),
-                    clock: SystemClock::new(),
-                    deadline: MonotonicInstant::ZERO,
-                    timeout: self.timeout,
-                    post_exit_grace_ms: self.post_exit_grace_ms,
-                    leader_probe_interval_ms: self.leader_probe_interval_ms,
-                    last_leader_probe: None,
-                };
-                adopt_orphan_stop_handle(orphan);
-            }
+        let should_adopt =
+            without_unwinding(|| active.child.adopt_orphan_on_drop()).unwrap_or(true);
+        if without_unwinding(|| self.kill().is_ok()).unwrap_or(false) {
+            return;
+        }
+        self.streams.clear();
+        let lifecycle = core::mem::replace(&mut self.lifecycle, ManagedLifecycle::OrphanAdopted);
+        if should_adopt {
+            let orphan = ManagedProcess {
+                lifecycle,
+                streams: StreamSlots::empty(),
+                clock: SystemClock::new(),
+                deadline: MonotonicInstant::ZERO,
+                timeout: self.timeout,
+                post_exit_grace_ms: self.post_exit_grace_ms,
+                leader_probe_interval_ms: self.leader_probe_interval_ms,
+                last_leader_probe: None,
+            };
+            adopt_orphan_stop_handle(orphan);
         }
     }
 }
@@ -932,18 +954,17 @@ impl<C: ClockPort, M: ManagedChildPort + Send + 'static> Drop for StdSpawnedProc
 }
 
 impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> StdProcessRunner<C, P> {
-    fn build_handle(
-        &self,
+    const fn build_handle(
+        clock: C,
         child: P::Child,
-        streams: StreamSlots,
         deadline: MonotonicInstant,
         timeout: CliTimeoutSecs,
     ) -> StdSpawnedProcess<C, P::Child> {
         StdSpawnedProcess {
             inner: ManagedProcess {
-                lifecycle: ManagedLifecycle::Active(ActiveChild::Running(child)),
-                streams,
-                clock: self.clock.clone(),
+                lifecycle: ManagedLifecycle::Active(ActiveChild::running(child)),
+                streams: StreamSlots::empty(),
+                clock,
                 deadline,
                 timeout,
                 post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
@@ -958,6 +979,8 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> StdProcessRun
         init_err: &io::Error,
     ) -> ProcessFailure {
         let err = cleanup_managed_on_init_error(&mut handle.inner, init_err);
+        // The run never started, so a handle that goes on to stop the child gives no output.
+        handle.inner.streams.clear();
         if handle.inner.is_active() {
             ProcessFailure::with_unconfirmed_stop(err, BoxedSpawnedProcess::new(Box::new(handle)))
         } else {
@@ -973,44 +996,27 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> StdProcessRun
         budget_ms: u64,
     ) -> Result<StdSpawnedProcess<C, P::Child>, ProcessFailure> {
         let deadline = self.clock.now().saturating_add_millis(budget_ms);
-        let mut child = self.control.spawn_child(spec, env_policy).map_err(|err| {
+        let clock = self.clock.clone();
+        let child = self.control.spawn_child(spec, env_policy).map_err(|err| {
             ProcessFailure::from_error(ProcessError::SpawnFailed {
                 program: spec.program.as_str().to_owned(),
                 detail: err.to_string(),
             })
         })?;
-
-        let stdin = match self.control.start_stdin(&mut child, &spec.stdin) {
-            Ok(stream) => stream.map(ChildStdinStream::into_slot),
-            Err(err) => {
-                return Err(Self::abort_init_handle(
-                    self.build_handle(child, StreamSlots::empty(), deadline, effective),
-                    &err,
-                ));
-            }
-        };
-
-        let stdout = match self.control.start_stdout(&mut child) {
-            Ok(stream) => stream.map(ChildOutputStream::into_slot),
-            Err(err) => {
-                return Err(Self::abort_init_handle(
-                    self.build_handle(child, StreamSlots::empty(), deadline, effective),
-                    &err,
-                ));
-            }
-        };
-
-        let stderr = match self.control.start_stderr(&mut child) {
-            Ok(stream) => stream.map(ChildOutputStream::into_slot),
-            Err(err) => {
-                return Err(Self::abort_init_handle(
-                    self.build_handle(child, StreamSlots::empty(), deadline, effective),
-                    &err,
-                ));
-            }
-        };
-
-        Ok(self.build_handle(child, StreamSlots { stdin, stdout, stderr }, deadline, effective))
+        // From here on the handle owns the child, so that a panic can't lose it.
+        let mut handle = Self::build_handle(clock, child, deadline, effective);
+        let control = &mut self.control;
+        let started = handle.inner.start_streams(|child, streams| {
+            streams.stdin =
+                control.start_stdin(child, &spec.stdin)?.map(ChildStdinStream::into_slot);
+            streams.stdout = control.start_stdout(child)?.map(ChildOutputStream::into_slot);
+            streams.stderr = control.start_stderr(child)?.map(ChildOutputStream::into_slot);
+            Ok(())
+        });
+        match started {
+            Ok(()) => Ok(handle),
+            Err(err) => Err(Self::abort_init_handle(handle, &err)),
+        }
     }
 }
 

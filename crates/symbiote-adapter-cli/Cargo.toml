@@ -49,6 +49,10 @@ name = "adapter_cli_scenarios"
 path = "tests/integration/adapter_cli_scenarios.rs"
 
 [[test]]
+name = "lost_child"
+path = "tests/integration/lost_child.rs"
+
+[[test]]
 name = "unconfirmed_stop"
 path = "tests/integration/unconfirmed_stop.rs"
 
