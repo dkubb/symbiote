@@ -1474,6 +1474,9 @@ verin::verus! {
                 Some(ms) => out <= ms,
                 None => true,
             },
+            out == request_timeout@ * 1_000
+                || (ceiling matches Some(cap) && out == cap@ * 1_000)
+                || (budget_ms matches Some(ms) && out == ms),
     {
         let req_secs = request_timeout.as_u16();
         let eff_secs = match ceiling {
