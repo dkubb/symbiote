@@ -352,9 +352,9 @@ mod causal_clock {
         assert_eq!(merged_rev, merged);
 
         // Full merge_causal_clock over multiple direct causes plus self entry.
-        let clocks = vec![lhs, rhs];
+        let clocks = [&lhs, &rhs];
         let p4_s2 = EventId::try_new(4, 2)?;
-        let full = merge_causal_clock(&clocks, &[0, 1], p4_s2);
+        let full = merge_causal_clock(&clocks, p4_s2);
         assert_eq!(full.get(1), Some(p1_s3));
         assert_eq!(full.get(2), Some(p2_s5));
         assert_eq!(full.get(3), Some(p3_s4));

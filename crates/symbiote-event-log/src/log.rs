@@ -927,42 +927,34 @@ verin::verus! {
         CausalClock { entries: out }
     }
 
-    /// Merge all direct-cause [`CausalClock`]s in `cause_indices` and insert `id`,
+    /// Merge all direct-cause [`CausalClock`]s in `cause_clocks` and insert `id`,
     /// proving that every non-`id` producer maps to the exact maximum-sequence ancestor
     /// across the direct causes and `id.producer()` maps to `id`.
     pub(crate) fn merge_causal_clock(
-        causal_clocks: &[CausalClock],
-        cause_indices: &[usize],
+        cause_clocks: &[&CausalClock],
         id: EventId,
     ) -> (out: CausalClock)
-        requires
-            forall|c: int|
-                0 <= c && c < cause_indices@.len()
-                    ==> (#[trigger] cause_indices@[c]) < causal_clocks@.len(),
         ensures
             out.spec_lookup(id.spec_producer()) == Some(id),
             forall|p: u16|
                 p != id.spec_producer() ==> (
                     ((#[trigger] out.spec_lookup(p)) is Some
                         <==> exists|c: int|
-                            0 <= c && c < cause_indices@.len()
-                                && causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                    .spec_lookup(p) is Some)
+                            0 <= c && c < cause_clocks@.len()
+                                && (#[trigger] cause_clocks@[c]).spec_lookup(p) is Some)
                     && (match out.spec_lookup(p) {
                         Some(best) => (
                             best.spec_producer() == p
                             && (forall|c: int|
-                                0 <= c && c < cause_indices@.len()
-                                    ==> match causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                        .spec_lookup(p)
+                                0 <= c && c < cause_clocks@.len()
+                                    ==> match (#[trigger] cause_clocks@[c]).spec_lookup(p)
                                     {
                                         Some(ev) => ev.spec_seq() <= best.spec_seq(),
                                         None => true,
                                     })
                             && (exists|c: int|
-                                0 <= c && c < cause_indices@.len()
-                                    && causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                        .spec_lookup(p) == Some(best))
+                                0 <= c && c < cause_clocks@.len()
+                                    && (#[trigger] cause_clocks@[c]).spec_lookup(p) == Some(best))
                         ),
                         None => true,
                     })
@@ -970,40 +962,33 @@ verin::verus! {
     {
         let mut acc = CausalClock::empty();
         let mut idx: usize = 0;
-        while idx < cause_indices.len()
+        while idx < cause_clocks.len()
             invariant
-                idx <= cause_indices@.len(),
-                forall|c: int|
-                    0 <= c && c < cause_indices@.len()
-                        ==> (#[trigger] cause_indices@[c]) < causal_clocks@.len(),
+                idx <= cause_clocks@.len(),
                 forall|p: u16|
                     ((#[trigger] acc.spec_lookup(p)) is Some
                         <==> exists|c: int|
                             0 <= c && c < idx
-                                && causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                    .spec_lookup(p) is Some)
+                                && (#[trigger] cause_clocks@[c]).spec_lookup(p) is Some)
                     && (match acc.spec_lookup(p) {
                         Some(best) => (
                             best.spec_producer() == p
                             && (forall|c: int|
                                 0 <= c && c < idx
-                                    ==> match causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                        .spec_lookup(p)
+                                    ==> match (#[trigger] cause_clocks@[c]).spec_lookup(p)
                                     {
                                         Some(ev) => ev.spec_seq() <= best.spec_seq(),
                                         None => true,
                                     })
                             && (exists|c: int|
                                 0 <= c && c < idx
-                                    && causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                        .spec_lookup(p) == Some(best))
+                                    && (#[trigger] cause_clocks@[c]).spec_lookup(p) == Some(best))
                         ),
                         None => true,
                     }),
-            decreases cause_indices@.len() - idx,
+            decreases cause_clocks@.len() - idx,
         {
-            let cause_idx = cause_indices[idx];
-            let cause_clock = &causal_clocks[cause_idx];
+            let cause_clock = cause_clocks[idx];
             let next_acc = merge_two_clocks(&acc, cause_clock);
             proof {
                 vstd::prelude::use_type_invariant(cause_clock);
@@ -1011,52 +996,47 @@ verin::verus! {
                     ((#[trigger] next_acc.spec_lookup(p)) is Some
                         <==> exists|c: int|
                             0 <= c && c < (idx + 1) as int
-                                && causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                    .spec_lookup(p) is Some)
+                                && (#[trigger] cause_clocks@[c]).spec_lookup(p) is Some)
                     && (match next_acc.spec_lookup(p) {
                         Some(best) => (
                             best.spec_producer() == p
                             && (forall|c: int|
                                 0 <= c && c < (idx + 1) as int
-                                    ==> match causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                        .spec_lookup(p)
+                                    ==> match (#[trigger] cause_clocks@[c]).spec_lookup(p)
                                     {
                                         Some(ev) => ev.spec_seq() <= best.spec_seq(),
                                         None => true,
                                     })
                             && (exists|c: int|
                                 0 <= c && c < (idx + 1) as int
-                                    && causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                        .spec_lookup(p) == Some(best))
+                                    && (#[trigger] cause_clocks@[c]).spec_lookup(p) == Some(best))
                         ),
                         None => true,
                     }) by {
-                    let cur_entry = causal_clocks@[cause_idx as int].spec_lookup(p);
-                    lemma_clock_lookup_iff_exists(causal_clocks@[cause_idx as int]@, p);
+                    let cur_entry = cause_clock.spec_lookup(p);
+                    lemma_clock_lookup_iff_exists(cause_clock@, p);
                     let prev_entry = acc.spec_lookup(p);
                     assert(next_acc.spec_lookup(p) == spec_merge_option_entry(prev_entry, cur_entry));
                     match (prev_entry, cur_entry) {
                         (Some(pa), Some(ca)) => {
                             if ca.spec_seq() > pa.spec_seq() {
-                                assert(cause_indices@[idx as int] == cause_idx);
+                                assert(cause_clocks@[idx as int] == cause_clock);
                                 assert(0 <= idx as int && (idx as int) < (idx + 1) as int);
                             } else {
                                 let w = choose|c: int|
                                     0 <= c && c < idx
-                                        && causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                            .spec_lookup(p) == Some(pa);
+                                        && (#[trigger] cause_clocks@[c]).spec_lookup(p) == Some(pa);
                                 assert(0 <= w && w < (idx + 1) as int);
                             }
                         }
                         (Some(pa), None) => {
                             let w = choose|c: int|
                                 0 <= c && c < idx
-                                    && causal_clocks@[#[trigger] cause_indices@[c] as int]
-                                        .spec_lookup(p) == Some(pa);
+                                    && (#[trigger] cause_clocks@[c]).spec_lookup(p) == Some(pa);
                             assert(0 <= w && w < (idx + 1) as int);
                         }
                         (None, Some(ca)) => {
-                            assert(cause_indices@[idx as int] == cause_idx);
+                            assert(cause_clocks@[idx as int] == cause_clock);
                             assert(0 <= idx as int && (idx as int) < (idx + 1) as int);
                         }
                         (None, None) => {}
@@ -1415,7 +1395,7 @@ impl<E> EventLog<E> {
     {
         let Proposal { id, payload, diagnostic: _ } = proposal;
         match self.check_causal(id, &payload) {
-            Ok((cause_indices, depth)) => {
+            Ok((clock, depth)) => {
                 if let Err(domain_err) = domain_check(self, &payload) {
                     let Ok(slot) = self.rejected.try_reserve_fresh(id) else {
                         return Ok(Err(Refusal::CapacityExceeded));
@@ -1428,7 +1408,7 @@ impl<E> EventLog<E> {
 
                 let accepted = Accepted::new(id, payload, depth);
                 persist(Ok(&accepted))?;
-                self.commit_prepared_accepted(accepted.clone(), &cause_indices);
+                self.commit_prepared_accepted(accepted.clone(), clock);
                 Ok(Ok(accepted))
             }
             Err(refusal) => {
@@ -1461,9 +1441,9 @@ impl<E> EventLog<E> {
         E: CausalRecord + Clone,
     {
         match self.check_causal(id, &payload) {
-            Ok((cause_indices, depth)) => {
+            Ok((clock, depth)) => {
                 let accepted = Accepted::new(id, payload, depth);
-                self.commit_prepared_accepted(accepted.clone(), &cause_indices);
+                self.commit_prepared_accepted(accepted.clone(), clock);
                 Ok(accepted)
             }
             Err(refusal) => {
@@ -1532,7 +1512,7 @@ impl<E> EventLog<E> {
         &self,
         id: EventId,
         payload: &E,
-    ) -> Result<(Vec<usize>, CausalDepth), Refusal<D>>
+    ) -> Result<(CausalClock, CausalDepth), Refusal<D>>
     where
         E: CausalRecord,
     {
@@ -1547,7 +1527,7 @@ impl<E> EventLog<E> {
         }
 
         let causes = payload.causes();
-        let mut cause_indices = Vec::with_capacity(causes.len());
+        let mut cause_clocks = Vec::with_capacity(causes.len());
         let mut cause_depths = Vec::with_capacity(causes.len());
 
         for &cause_id in causes {
@@ -1555,23 +1535,23 @@ impl<E> EventLog<E> {
                 return Err(Refusal::MissingCause(cause_id));
             };
 
-            if let Err(ancestor) = check_causal_clock_monotonic(&self.causal_clocks[cause_idx], id)
-            {
+            let cause_clock = &self.causal_clocks[cause_idx];
+            if let Err(ancestor) = check_causal_clock_monotonic(cause_clock, id) {
                 return Err(Refusal::NonMonotonicProducerCause { proposed: id, cause: ancestor });
             }
 
-            cause_indices.push(cause_idx);
+            cause_clocks.push(cause_clock);
             cause_depths.push(self.accepted[cause_idx].depth());
         }
 
+        let clock = merge_causal_clock(&cause_clocks, id);
         let depth = compute_next_depth_bounded(&cause_depths);
 
-        Ok((cause_indices, depth))
+        Ok((clock, depth))
     }
 
-    fn commit_prepared_accepted(&mut self, accepted: Accepted<E>, cause_indices: &[usize]) {
+    fn commit_prepared_accepted(&mut self, accepted: Accepted<E>, clock: CausalClock) {
         let id = accepted.id();
-        let clock = merge_causal_clock(&self.causal_clocks, cause_indices, id);
         let next_idx = self.accepted.len();
         self.accepted.push(accepted);
         self.accepted_index.insert(id, next_idx);

@@ -176,8 +176,8 @@ mod causal_clock {
             }
 
             if let Ok(self_id) = EventId::try_new(self_prod, self_seq) {
-                let indices: Vec<usize> = (0..clocks.len()).collect();
-                let merged = merge_causal_clock(&clocks, &indices, self_id);
+                let cause_clocks: Vec<&CausalClock> = clocks.iter().collect();
+                let merged = merge_causal_clock(&cause_clocks, self_id);
 
                 let mut expected: BTreeMap<u16, EventId> = BTreeMap::new();
                 for ref_clock in &ref_clocks {
