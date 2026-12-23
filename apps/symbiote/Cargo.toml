@@ -51,6 +51,10 @@ name = "resume_base_path"
 path = "tests/integration/resume_base_path.rs"
 
 [[test]]
+name = "task_outcome"
+path = "tests/integration/task_outcome.rs"
+
+[[test]]
 name = "persisted_shape_snapshot"
 path = "tests/integration/persisted_shape_snapshot.rs"
 

@@ -1,0 +1,218 @@
+//! Integration tests verifying that compiled plan tasks complete only on outcome 1
+//! while dynamic expansion steps retain full multi-outcome guard routing.
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::json;
+use symbiote::{
+    AppError, CliCommand, PlanExecutionOutput, execute_plan_with_spawner, inspect_session_status,
+    parse_cli_args,
+};
+use symbiote_adapter_cli::{
+    CommandSpec, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner, SpawnedProcess,
+};
+use symbiote_kernel::JobPhase;
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const PLAN: &str = "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n- id: T-B\n  title: Bravo\n  status: pending\n  depends_on:\n  - T-A\n";
+
+struct OwnedTempDir(PathBuf);
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+struct ReadyHandle(Option<ProcessOutput>);
+
+impl SpawnedProcess for ReadyHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        Ok(self.0.take())
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        Ok(())
+    }
+}
+
+/// Scripted provider returning `outcomes` in order for T-A and `1` for T-B.
+struct ScriptedProvider<'a> {
+    outcomes: VecDeque<u16>,
+    prompts: &'a mut Vec<String>,
+}
+
+impl ProcessSpawner for ScriptedProvider<'_> {
+    type Handle = ReadyHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+        self.prompts.push(prompt.clone());
+        let outcome = if prompt.contains("plan task `T-A`") {
+            self.outcomes.pop_front().ok_or(ProcessError::NoScriptedResponse)?
+        } else {
+            1
+        };
+        let answer = json!({
+            "status": "SUCCESS",
+            "structured_output": { "outcome": outcome, "context_delta": [format!("said-{outcome}")] }
+        });
+        let output = ProcessOutput::new(ProcessExit::SUCCESS, answer.to_string(), String::new());
+        Ok(ReadyHandle(Some(output)))
+    }
+}
+
+struct Run {
+    result: Result<PlanExecutionOutput, AppError>,
+    /// Prompts sent for T-A and prompts sent for T-B.
+    asked: (Vec<String>, Vec<String>),
+    phases: Vec<JobPhase>,
+}
+
+fn run_plan(outcomes: &[u16]) -> Result<Run, Box<dyn Error>> {
+    let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("symbiote-task-outcome-{}-{seq}", std::process::id());
+    let root = OwnedTempDir(std::env::temp_dir().join(name));
+    fs::create_dir(&root.0)?;
+    let (plan, state) = (root.0.join("plan.yaml"), root.0.join("state"));
+    fs::write(&plan, PLAN)?;
+    let (plan, state) = (plan.to_str().ok_or("UTF-8")?, state.to_str().ok_or("UTF-8")?);
+    let command = parse_cli_args(["run-plan", plan, "--state-dir", state])?;
+    let CliCommand::RunPlan(options) = command else {
+        return Err("not run-plan".into());
+    };
+
+    let mut prompts = Vec::new();
+    let provider =
+        ScriptedProvider { outcomes: outcomes.iter().copied().collect(), prompts: &mut prompts };
+    let result = execute_plan_with_spawner(&options, provider, |_| {}, |_| {});
+    let state_dir = options.state_dir.as_ref().ok_or("no state directory")?;
+    let status = inspect_session_status(state_dir)?;
+    Ok(Run {
+        result,
+        asked: prompts.into_iter().partition(|prompt| prompt.contains("plan task `T-A`")),
+        phases: status.jobs.iter().map(|job| job.phase).collect(),
+    })
+}
+
+#[test]
+fn a_task_that_keeps_answering_another_outcome_stops_the_plan() -> Result<(), Box<dyn Error>> {
+    let run = run_plan(&[9, 9, 1])?;
+
+    assert!(run.result.is_err(), "the plan ended as done: {:?}", run.result);
+    assert_eq!(run.asked.0.len(), 2, "T-A is asked once more, and not again");
+    assert_eq!(run.asked.1.len(), 0, "T-B needs T-A, so it must not start");
+    assert_eq!(run.phases, [JobPhase::Failed]);
+    Ok(())
+}
+
+#[test]
+fn a_task_that_corrects_its_outcome_is_done() -> Result<(), Box<dyn Error>> {
+    let run = run_plan(&[9, 1])?;
+
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!((run.asked.0.len(), run.asked.1.len()), (2, 1));
+    assert_eq!(run.phases, [JobPhase::Succeeded, JobPhase::Succeeded]);
+    assert!(run.asked.0[1].contains("`outcome` 9"), "{}", run.asked.0[1]);
+    assert!(run.asked.1[0].contains("said-1"), "T-B sees the second answer");
+    assert!(!run.asked.1[0].contains("said-9"), "T-B must not see the refused answer");
+    Ok(())
+}
+
+#[test]
+fn a_task_that_answers_not_done_stops_the_plan_at_once() -> Result<(), Box<dyn Error>> {
+    let run = run_plan(&[2, 1])?;
+
+    assert!(run.result.is_err(), "the plan ended as done: {:?}", run.result);
+    assert_eq!((run.asked.0.len(), run.asked.1.len()), (1, 0));
+    assert_eq!(run.phases, [JobPhase::Failed]);
+    Ok(())
+}
+
+#[test]
+fn the_prompt_says_which_outcome_means_done() -> Result<(), Box<dyn Error>> {
+    let run = run_plan(&[1])?;
+
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!((run.asked.0.len(), run.asked.1.len()), (1, 1));
+    for prompt in run.asked.0.iter().chain(&run.asked.1) {
+        assert!(prompt.contains("`outcome` 1 if the task is done"), "{prompt}");
+        assert!(prompt.contains("`outcome` 2 if it is not"), "{prompt}");
+    }
+    Ok(())
+}
+
+#[test]
+fn expansion_steps_keep_any_outcome_for_guarded_branches() -> Result<(), Box<dyn Error>> {
+    struct RecordingExpansionProvider<'a> {
+        responses: VecDeque<serde_json::Value>,
+        prompts: &'a mut Vec<String>,
+    }
+
+    impl ProcessSpawner for RecordingExpansionProvider<'_> {
+        type Handle = ReadyHandle;
+
+        fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+            self.prompts.push(prompt);
+            let answer = self.responses.pop_front().ok_or(ProcessError::NoScriptedResponse)?;
+            let output =
+                ProcessOutput::new(ProcessExit::SUCCESS, answer.to_string(), String::new());
+            Ok(ReadyHandle(Some(output)))
+        }
+    }
+
+    let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("symbiote-task-outcome-exp-{}-{seq}", std::process::id());
+    let root = OwnedTempDir(std::env::temp_dir().join(name));
+    fs::create_dir(&root.0)?;
+    let (plan, state) = (root.0.join("plan.yaml"), root.0.join("state"));
+    fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")?;
+    let (plan, state) = (plan.to_str().ok_or("UTF-8")?, state.to_str().ok_or("UTF-8")?);
+    let command = parse_cli_args(["run-plan", plan, "--state-dir", state, "--catalog", "starter"])?;
+    let CliCommand::RunPlan(options) = command else {
+        return Err("not run-plan".into());
+    };
+
+    let mut prompts = Vec::new();
+
+    // T-A succeeds with outcome 1 and splices starter pattern `remediation` v1. The spliced child
+    // step keeps `AnswerRule::AnyOutcome`, so returning outcome 2 succeeds without triggering the
+    // plan-task `DoneOrNotDone` rule.
+    let provider = RecordingExpansionProvider {
+        responses: VecDeque::from([
+            json!({
+                "status": "SUCCESS",
+                "structured_output": {
+                    "outcome": 1,
+                    "context_delta": ["expanded"],
+                    "expansion": { "PatternRef": { "id": "remediation", "version": 1 } }
+                }
+            }),
+            json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 2, "context_delta": ["child-outcome-2"] }
+            }),
+        ]),
+        prompts: &mut prompts,
+    };
+    let result = execute_plan_with_spawner(&options, provider, |_| {}, |_| {});
+    assert!(matches!(result, Ok(PlanExecutionOutput::Executed(_))), "{result:?}");
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("## Outcome"), "plan task prompt carries outcome rule");
+    assert!(!prompts[1].contains("## Outcome"), "expansion step prompt keeps AnyOutcome");
+    let state_dir = options.state_dir.as_ref().ok_or("no state directory")?;
+    let status = inspect_session_status(state_dir)?;
+    assert_eq!(
+        status.jobs.iter().map(|job| job.phase).collect::<Vec<_>>(),
+        vec![JobPhase::Succeeded, JobPhase::Succeeded]
+    );
+    Ok(())
+}

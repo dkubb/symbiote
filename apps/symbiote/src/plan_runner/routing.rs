@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use symbiote_adapter_cli::{
-    CapabilityTaskRouter, CliExecutionMode, CliTaskRoute, CliTimeoutSecs, CommandSpec,
+    AnswerRule, CapabilityTaskRouter, CliExecutionMode, CliTaskRoute, CliTimeoutSecs, CommandSpec,
     ProcessError, ProcessSpawner, PromptText, SyntheticOutcome, TaskRoute, TaskRouteKey,
     WorkingDir,
 };
@@ -431,10 +431,10 @@ pub(super) fn build_plan_router_with_base(
             TaskBindingBody::Task(task) => {
                 let instructions = render_task_instructions(task)?;
                 let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
-                let route = TaskRoute::Cli(CliTaskRoute::new(
-                    Some(instructions),
-                    Some(working_dir.clone()),
-                ));
+                let route = TaskRoute::Cli(
+                    CliTaskRoute::new(Some(instructions), Some(working_dir.clone()))
+                        .with_answer_rule(AnswerRule::DoneOrNotDone),
+                );
                 insert_plan_route(&mut router, route_key, route)?;
                 CompiledStepSummary::Task {
                     transition_id: binding.transition_id(),
