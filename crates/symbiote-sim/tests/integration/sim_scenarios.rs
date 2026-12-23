@@ -1638,6 +1638,21 @@ fn sim_27_durable_artifact_parity_torn_tail_and_hostile_fs_tracks_pass() {
         let report = run_durable_artifact_and_hostile_fs_track(seed);
         assert!(report.is_ok(), "durable artifact hostile-fs seed {seed} failed: {report:?}");
     }
+
+    #[cfg(unix)]
+    {
+        use symbiote_sim::run_power_loss_chaos_track;
+
+        for seed in 1u64..=4 {
+            let power = run_power_loss_chaos_track(seed);
+            assert!(power.is_ok(), "power-loss seed {seed} failed: {power:?}");
+            if let Ok(rep) = power {
+                assert_eq!(rep.crash_images_recovered, 3);
+                assert_eq!(rep.enospc_probes_verified, 3);
+                assert!(rep.confluence_trials_passed >= 4);
+            }
+        }
+    }
 }
 
 /// Bound to `spec/features/sim.feature` (`@SIM-28`).
@@ -1650,12 +1665,18 @@ fn sim_28_clock_deadline_ordered_reports_provider_json_and_misuse_tracks_pass() 
     for seed in 1u64..=8 {
         let ordered = run_ordered_reports_and_cancel_token_track(seed);
         assert!(ordered.is_ok(), "ordered cancel-token seed {seed} failed: {ordered:?}");
+        if let Ok(r) = ordered {
+            assert!(r.orderers_replaced >= 1);
+            assert!(r.resent_reports_verified >= 1);
+        }
         let misuse = run_coordinator_misuse_and_runtime_faults_track(seed);
         assert!(misuse.is_ok(), "coordinator misuse seed {seed} failed: {misuse:?}");
         #[cfg(feature = "adapters")]
         {
             let clock = symbiote_sim::run_clock_deadline_and_stop_contract_track(seed);
             assert!(clock.is_ok(), "clock deadline seed {seed} failed: {clock:?}");
+            let lifecycle = symbiote_sim::run_port_lifecycle_and_orphan_drain_track(seed);
+            assert!(lifecycle.is_ok(), "port lifecycle seed {seed} failed: {lifecycle:?}");
             let provider = symbiote_sim::run_provider_json_edge_track(seed);
             assert!(provider.is_ok(), "provider json seed {seed} failed: {provider:?}");
         }
@@ -1770,4 +1791,298 @@ fn durable_steering_crash_recovery_and_causal_replay_confluence() {
         Some(())
     })();
     assert_eq!(checked, Some(()));
+}
+
+#[cfg(all(feature = "adapters", unix))]
+fn write_executable_script(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, body)?;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)
+}
+
+#[cfg(all(feature = "adapters", unix))]
+fn verify_real_fake_cli_scripts(
+    dir: &std::path::Path,
+    runner: &mut symbiote_adapter_cli::StdProcessRunner,
+) {
+    use symbiote_adapter_cli::{
+        CommandArgs, CommandSpec, CommandStdin, ExitCode, ProcessExit, ProcessRunner, ProgramName,
+        StdinDeliveryState,
+    };
+    use symbiote_sim::SimRng;
+
+    let ok_script = dir.join("fake-codex-ok.sh");
+    let fail_script = dir.join("fake-codex-fail.sh");
+    let sig_script = dir.join("fake-codex-sig9.sh");
+    let epipe_script = dir.join("fake-codex-epipe.sh");
+    assert!(
+        write_executable_script(
+            &ok_script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"ok\\\"]}\"}}'\n",
+        )
+        .is_ok()
+    );
+    assert!(write_executable_script(&fail_script, "#!/bin/sh\nexit 7\n").is_ok());
+    assert!(write_executable_script(&sig_script, "#!/bin/sh\nkill -9 $$\n").is_ok());
+    assert!(
+        write_executable_script(
+            &epipe_script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"outcome\":1,\"context_delta\":[\"fast\"]}'\nexit 0\n",
+        )
+        .is_ok()
+    );
+
+    let mut rng = SimRng::from_u64(404);
+    for seed_idx in 0..4u32 {
+        let large_stdin = CommandStdin::try_new("x".repeat(131_072 + rng.next_usize_below(64)));
+        assert!(large_stdin.is_ok());
+        let Ok(large_stdin) = large_stdin else {
+            break;
+        };
+
+        if let Ok(prog) = ProgramName::try_new(ok_script.to_string_lossy().into_owned()) {
+            let spec = CommandSpec {
+                program: prog,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let out = runner.run(&spec);
+            assert!(out.is_ok(), "seed {seed_idx} ok script failed: {out:?}");
+            if let Ok(o) = out {
+                assert_eq!(o.exit, ProcessExit::SUCCESS);
+                assert!(o.stdout.contains("item.completed"));
+            }
+        }
+        if let Ok(prog) = ProgramName::try_new(fail_script.to_string_lossy().into_owned()) {
+            let spec = CommandSpec {
+                program: prog,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let out = runner.run(&spec);
+            assert!(matches!(out, Ok(ref o) if o.exit.exit_code().map(ExitCode::as_u8) == Some(7)));
+        }
+        if let Ok(prog) = ProgramName::try_new(sig_script.to_string_lossy().into_owned()) {
+            let spec = CommandSpec {
+                program: prog,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let out = runner.run(&spec);
+            assert!(matches!(out, Ok(ref o) if o.exit == ProcessExit::Signaled));
+        }
+        if let Ok(prog) = ProgramName::try_new(epipe_script.to_string_lossy().into_owned()) {
+            let spec = CommandSpec {
+                program: prog,
+                args: CommandArgs::empty(),
+                stdin: large_stdin,
+                working_dir: None,
+            };
+            let out = runner.run(&spec);
+            assert!(out.is_ok(), "epipe skipped-stdin failed: {out:?}");
+            if let Ok(o) = out {
+                assert_eq!(o.exit, ProcessExit::SUCCESS);
+                assert!(matches!(
+                    o.stdin_delivery,
+                    StdinDeliveryState::ChildExitedEarly | StdinDeliveryState::Delivered
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "adapters", unix))]
+fn verify_real_grandchild_cancel_and_descendant_pipe(
+    dir: &std::path::Path,
+    runner: &mut symbiote_adapter_cli::StdProcessRunner,
+) {
+    use core::time::Duration;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use symbiote_adapter_cli::{
+        CommandArgs, CommandSpec, CommandStdin, ProcessExit, ProcessRunner, ProgramName,
+    };
+    use symbiote_runtime::{ClockPort as _, SystemClock};
+    use symbiote_sim::{ProcessGroupProbeStatus, probe_process_group_alive};
+
+    let clock = SystemClock::new();
+    let marker = dir.join("grandchild.pgid");
+    let hang_script = dir.join("fake-hang-grandchild.sh");
+    let hang_body =
+        format!("#!/bin/sh\nsleep 30 &\nprintf '%s\\n' \"$$\" > \"{}\"\nwait\n", marker.display());
+    assert!(write_executable_script(&hang_script, &hang_body).is_ok());
+    if let Ok(prog) = ProgramName::try_new(hang_script.to_string_lossy().into_owned()) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let marker_bg = marker.clone();
+        let watcher = std::thread::spawn(move || {
+            let bg_clock = SystemClock::new();
+            let mut observed_pgid = None;
+            for _ in 0..200 {
+                if let Ok(text) = std::fs::read_to_string(&marker_bg)
+                    && let Ok(parsed) = text.trim().parse::<u32>()
+                {
+                    observed_pgid = Some(parsed);
+                    break;
+                }
+                bg_clock.sleep(Duration::from_millis(10));
+            }
+            let alive = observed_pgid
+                .map(|pgid| probe_process_group_alive("/bin/sh", pgid).map(|s| (pgid, s)));
+            cancel_bg.store(true, Ordering::Release);
+            alive
+        });
+        let spec = CommandSpec {
+            program: prog,
+            args: CommandArgs::empty(),
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        let res = runner.run_cancellable(&spec, &cancel);
+        let probe_outcome = watcher.join();
+        assert!(matches!(res, Ok(None)), "cancelled child must return Ok(None): {res:?}");
+        assert!(
+            matches!(probe_outcome, Ok(Some(Ok((_, ProcessGroupProbeStatus::Alive))))),
+            "watcher must confirm live process group before cancel: {probe_outcome:?}"
+        );
+        if let Ok(Some(Ok((pgid, _)))) = probe_outcome {
+            let mut dead = false;
+            for _ in 0..100 {
+                if probe_process_group_alive("/bin/sh", pgid) == Ok(ProcessGroupProbeStatus::Dead) {
+                    dead = true;
+                    break;
+                }
+                clock.sleep(Duration::from_millis(10));
+            }
+            assert!(dead, "cancelled process group {pgid} must be dead after stop confirmation");
+        }
+    }
+
+    let pipe_script = dir.join("fake-descendant-pipe.sh");
+    assert!(
+        write_executable_script(
+            &pipe_script,
+            "#!/bin/sh\n(sleep 5) &\nprintf '%s\\n' '{\"outcome\":1,\"context_delta\":[\"pipe-ok\"]}'\nexit 0\n",
+        )
+        .is_ok()
+    );
+    if let Ok(prog) = ProgramName::try_new(pipe_script.to_string_lossy().into_owned()) {
+        let spec = CommandSpec {
+            program: prog,
+            args: CommandArgs::empty(),
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        let out = runner.run(&spec);
+        assert!(out.is_ok(), "descendant holding stdout pipe failed: {out:?}");
+        if let Ok(o) = out {
+            assert_eq!(o.exit, ProcessExit::SUCCESS);
+            assert!(o.stdout.contains("pipe-ok"));
+        }
+    }
+}
+
+#[cfg(all(feature = "adapters", unix))]
+fn verify_real_fake_curl_scripts(dir: &std::path::Path) {
+    use symbiote_adapter_cli::{ProgramName, StdProcessRunner};
+    use symbiote_adapter_llm::{
+        CurlHttpTransport, EndpointUrl, HttpBody, HttpHeaders, HttpRequest, HttpTransport,
+        TimeoutSecs, TransportError,
+    };
+
+    let curl_ok = dir.join("fake-curl-ok.sh");
+    let curl_to = dir.join("fake-curl-timeout.sh");
+    let curl_conn = dir.join("fake-curl-conn.sh");
+    let curl_bad = dir.join("fake-curl-bad-trailer.sh");
+    assert!(
+        write_executable_script(
+            &curl_ok,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"ok\":true}\\n200'\n",
+        )
+        .is_ok()
+    );
+    assert!(write_executable_script(&curl_to, "#!/bin/sh\nexit 28\n").is_ok());
+    assert!(write_executable_script(&curl_conn, "#!/bin/sh\nexit 7\n").is_ok());
+    assert!(write_executable_script(&curl_bad, "#!/bin/sh\nprintf 'no-status-line'\n").is_ok());
+
+    let url = EndpointUrl::try_new("https://example.invalid/v1/responses".to_owned()).ok();
+    let body = HttpBody::try_new("{}".to_owned()).ok();
+    if let (Some(url), Some(body)) = (url, body) {
+        let req = HttpRequest {
+            url,
+            headers: HttpHeaders::empty(),
+            body,
+            timeout_secs: TimeoutSecs::const_new::<3>(),
+        };
+        if let Ok(p) = ProgramName::try_new(curl_ok.to_string_lossy().into_owned()) {
+            let mut t = CurlHttpTransport::with_program(p, StdProcessRunner::new());
+            let r = t.post_json(&req);
+            assert!(matches!(r, Ok(ref resp) if resp.status_code.as_u16() == 200));
+        }
+        if let Ok(p) = ProgramName::try_new(curl_to.to_string_lossy().into_owned()) {
+            let mut t = CurlHttpTransport::with_program(p, StdProcessRunner::new());
+            assert!(matches!(t.post_json(&req), Err(TransportError::TimedOut(_))));
+        }
+        if let Ok(p) = ProgramName::try_new(curl_conn.to_string_lossy().into_owned()) {
+            let mut t = CurlHttpTransport::with_program(p, StdProcessRunner::new());
+            assert!(matches!(t.post_json(&req), Err(TransportError::IoFailed(_))));
+        }
+        if let Ok(p) = ProgramName::try_new(curl_bad.to_string_lossy().into_owned()) {
+            let mut t = CurlHttpTransport::with_program(p, StdProcessRunner::new());
+            assert!(matches!(t.post_json(&req), Err(TransportError::InvalidResponse(_))));
+        }
+    }
+}
+
+#[cfg(all(feature = "adapters", unix))]
+#[test]
+fn real_process_seeded_fake_provider_stop_confirmation_and_isolated_leak_checks() {
+    use symbiote_adapter_cli::{CliTimeoutSecs, StdProcessRunner};
+    use symbiote_sim::{check_scoped_paths_not_created, collect_absent_relative_paths};
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("symbiote-real-proc-dst-{pid}"));
+    drop(std::fs::remove_dir_all(&dir));
+    assert!(std::fs::create_dir_all(&dir).is_ok());
+
+    let mut runner = StdProcessRunner::new().with_timeout(CliTimeoutSecs::const_new::<5>());
+    verify_real_fake_cli_scripts(&dir, &mut runner);
+    verify_real_grandchild_cancel_and_descendant_pipe(&dir, &mut runner);
+    verify_real_fake_curl_scripts(&dir);
+
+    let scoped = collect_absent_relative_paths(&[format!("symbiote-real-proc-never-{pid}.tmp")]);
+    assert_eq!(check_scoped_paths_not_created(&scoped), Ok(()));
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Deep multi-seed opt-in sweep covering power-loss, port-lifecycle, and ordered-report tracks.
+///
+/// Invoke via `cargo xtask dst --profile full` or `-- --ignored`.
+#[cfg(all(feature = "adapters", feature = "file-store", unix))]
+#[test]
+#[ignore = "deep opt-in DST sweep for cargo xtask dst; invoke with --ignored"]
+fn stress_power_loss_and_port_lifecycle_deep_sweep() {
+    use symbiote_sim::{
+        run_ordered_reports_and_cancel_token_track, run_port_lifecycle_and_orphan_drain_track,
+        run_power_loss_chaos_track,
+    };
+
+    for seed in 1u64..=32 {
+        assert!(run_power_loss_chaos_track(seed).is_ok(), "power-loss deep seed {seed} failed");
+        assert!(
+            run_port_lifecycle_and_orphan_drain_track(seed).is_ok(),
+            "port-lifecycle deep seed {seed} failed"
+        );
+        assert!(
+            run_ordered_reports_and_cancel_token_track(seed).is_ok(),
+            "ordered-reports deep seed {seed} failed"
+        );
+    }
 }

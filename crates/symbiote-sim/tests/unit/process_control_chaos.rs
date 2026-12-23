@@ -288,3 +288,22 @@ fn staging_port_sends_and_records_the_guidance() {
     });
     assert_eq!(checked, Some(()));
 }
+
+mod run_port_lifecycle_and_orphan_drain_track {
+    use super::super::run_port_lifecycle_and_orphan_drain_track;
+
+    #[test]
+    fn drains_orphans_under_virtual_time_and_verifies_redaction_and_deadline_crash() {
+        for seed in 1u64..=6 {
+            let rep = run_port_lifecycle_and_orphan_drain_track(seed);
+            assert!(rep.is_ok(), "port lifecycle seed {seed} failed: {rep:?}");
+            if let Ok(r) = rep {
+                assert!(r.orphan_drain_waits > 0);
+                assert!(r.orphan_drain_virtual_ms >= 10_000);
+                assert!(r.exhausted_backoff_orphan_drained);
+                assert!(r.redaction_contracts_verified);
+                assert!(r.durable_deadline_crash_verified);
+            }
+        }
+    }
+}

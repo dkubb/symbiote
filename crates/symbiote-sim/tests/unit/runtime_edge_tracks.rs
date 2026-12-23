@@ -21,6 +21,8 @@ mod run_ordered_reports_and_cancel_token_track {
                 assert!(r.orderer_refusals_verified >= 4);
                 assert!(r.session_ticks >= 4);
                 assert_eq!(r.cancel_token_refusals, 1);
+                assert!(r.orderers_replaced >= 1);
+                assert!(r.resent_reports_verified >= 1);
                 assert_eq!(r.confluence_trials_passed, 4);
             }
         }

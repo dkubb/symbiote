@@ -45,6 +45,10 @@ pub struct OrderedReportsCancelTokenReport {
     pub session_ticks: usize,
     /// Wrong-token or missing-token cancel acknowledgements refused by the runtime.
     pub cancel_token_refusals: usize,
+    /// Number of mid-flight coordinator crashes where `OrderedWorkerPort` was replaced fresh.
+    pub orderers_replaced: usize,
+    /// Number of already-consumed sequenced reports resent after orderer replacement and rejected as stale.
+    pub resent_reports_verified: usize,
     /// Randomized causal linearizations verified via `verify_replay_confluence_with_contexts`.
     pub confluence_trials_passed: usize,
 }
@@ -673,13 +677,248 @@ fn run_ordered_cancel_token_session(
     })
 }
 
+fn stuttering_job_reports(job: JobId) -> [WorkerReport<String>; 3] {
+    [
+        WorkerReport::Started { job },
+        WorkerReport::Started { job },
+        WorkerReport::Succeeded {
+            job,
+            outcome: GuardTag::const_new::<1>(),
+            context_delta: vec![format!("o{}", job.as_u64())],
+            expansion: None,
+        },
+    ]
+}
+
+fn resend_all_dispatched_reports(
+    coord: &mut OrderedCoordinator,
+    dispatched: &[JobId],
+    sent: &mut BTreeSet<JobId>,
+    consumed: &BTreeMap<JobId, [u64; 3]>,
+    resent: &mut usize,
+    failure: &mut Option<&'static str>,
+) {
+    for &job in dispatched {
+        if !sent.insert(job) {
+            continue;
+        }
+        let done: u64 = consumed.get(&job).map_or(0, |counts| counts.iter().sum());
+        for (idx, report) in stuttering_job_reports(job).into_iter().enumerate() {
+            let number = u64::try_from(idx + 1).unwrap_or(1);
+            let seq = JobReportSeq::try_from_u64(number).unwrap_or(JobReportSeq::const_new::<1>());
+            let res =
+                coord.worker_mut().enqueue_sequenced_report(SequencedWorkerReport { seq, report });
+            let expected_ok = if number <= done {
+                matches!(res, Err(ReportOrderError::StaleReportSeq { .. }))
+            } else {
+                res.is_ok()
+            };
+            record_check(failure, expected_ok, "replaced_orderer_cursor_enforcement");
+            *resent += usize::from(number <= done);
+        }
+    }
+}
+
+fn swap_crashed_orderer(
+    coord: OrderedCoordinator,
+    dispatched: &[JobId],
+    cap: Capacity,
+    failure: &mut Option<&'static str>,
+) -> Option<OrderedCoordinator> {
+    let store = coord.store().clone();
+    let contexts = coord.contexts().clone();
+    let binding = coord.worker().session_binding();
+    drop(coord);
+
+    let mut fresh_port = OrderedWorkerPort::new(CancelTokenInnerWorker::new());
+    let rebind_ok = binding
+        .is_some_and(|b| fresh_port.bind_session_with_context(b, &sim_context!("root")).is_ok());
+    record_check(failure, rebind_ok, "replaced_rebind");
+    fresh_port.inner_mut().owned = dispatched.iter().copied().collect();
+    let recovered = Coordinator::recover(
+        store,
+        InMemoryPatternCatalog::new(),
+        fresh_port,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(cap, CausalFifoRanker),
+        contexts,
+    )
+    .ok();
+    record_check(failure, recovered.is_some(), "replaced_orderer_recover");
+    recovered
+}
+
+fn record_replaced_orderer_fact(
+    coord: &mut OrderedCoordinator,
+    fact: &Fact,
+    dispatched: &mut Vec<JobId>,
+    consumed: &mut BTreeMap<JobId, [u64; 3]>,
+) {
+    match fact {
+        Fact::JobSubmitted { job, .. } => dispatched.push(*job),
+        Fact::JobRunning { job, .. } => {
+            consumed.entry(*job).or_default()[0] += 1;
+        }
+        Fact::JobSucceeded { job, .. } => {
+            consumed.entry(*job).or_default()[2] += 1;
+            coord.worker_mut().inner_mut().release(*job);
+        }
+        Fact::SessionStarted { .. }
+        | Fact::JobCreated { .. }
+        | Fact::CompositeEntered { .. }
+        | Fact::CompositeEntryRejected { .. }
+        | Fact::CompositeExited { .. }
+        | Fact::JobInDoubt { .. }
+        | Fact::RetryEvidenceRecorded { .. }
+        | Fact::JobRetried { .. }
+        | Fact::CancelRequested { .. }
+        | Fact::CancelAcknowledged { .. }
+        | Fact::JobFailed { .. }
+        | Fact::JobCancelled { .. }
+        | Fact::LateNotificationRecorded { .. }
+        | Fact::SpliceAdmitted { .. }
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. } => {}
+    }
+}
+
+fn step_replaced_orderer_tick(
+    coord: &mut OrderedCoordinator,
+    jobs: usize,
+    dispatched: &mut Vec<JobId>,
+    consumed: &mut BTreeMap<JobId, [u64; 3]>,
+    completed: &mut bool,
+    failure: &mut Option<&'static str>,
+) -> bool {
+    let current = dispatched.last().copied();
+    match coord.tick().ok() {
+        Some(TickOutcome::Completed(_)) => {
+            let counts_ok =
+                all_true(&[consumed.len() == jobs, consumed.values().all(|c| *c == [1, 1, 1])]);
+            record_check(failure, counts_ok, "replaced_orderer_exact_report_counts");
+            *completed = true;
+            true
+        }
+        Some(TickOutcome::ReportRefused { .. }) => {
+            let () = current.map_or((), |job| {
+                consumed.entry(job).or_default()[1] += 1;
+            });
+            false
+        }
+        Some(TickOutcome::Progressed(accepted)) => {
+            record_replaced_orderer_fact(coord, accepted.payload(), dispatched, consumed);
+            false
+        }
+        Some(
+            TickOutcome::Blocked(_)
+            | TickOutcome::ReportDropped { .. }
+            | TickOutcome::Stuck(_)
+            | TickOutcome::Idle,
+        )
+        | None => false,
+    }
+}
+
+/// Drive a session where the `OrderedWorkerPort` dies with the crashed `Coordinator`,
+/// a fresh `OrderedWorkerPort` takes over, `Coordinator::recover` restores persisted
+/// per-job cursors (including for refused duplicate `Started` reports that left no
+/// accepted fact), and every report is resent from sequence 1.
+fn run_replaced_orderer_session(
+    rng: &mut SimRng,
+    failure: &mut Option<&'static str>,
+) -> (usize, usize) {
+    let jobs = 1 + rng.next_usize_below(3);
+    let caps: Vec<CapabilityId> = (0..jobs)
+        .filter_map(|i| CapabilityId::try_from_u16(720 + u16::try_from(i).unwrap_or(0)))
+        .collect();
+    let wf_opt = symbiote_atlas::sequence(caps).ok();
+    record_check(failure, wf_opt.is_some(), "replaced_orderer_wf");
+    wf_opt.map_or((0, 0), |wf| {
+        let cap = Capacity::const_new::<1>();
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(CancelTokenInnerWorker::new()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(cap, CausalFifoRanker),
+            ContextStore::new(),
+        );
+        record_check(
+            failure,
+            coord
+                .start_session(
+                    SessionId::const_new::<709>(),
+                    wf,
+                    sim_context!("root"),
+                    GuardTag::const_new::<1>(),
+                )
+                .is_ok(),
+            "replaced_orderer_start",
+        );
+
+        let mut dispatched: Vec<JobId> = Vec::new();
+        let mut sent: BTreeSet<JobId> = BTreeSet::new();
+        let mut consumed: BTreeMap<JobId, [u64; 3]> = BTreeMap::new();
+        let mut orderers_replaced = 0usize;
+        let mut resent = 0usize;
+        let mut completed = false;
+
+        let mut coord_opt = Some(coord);
+        for tick_idx in 0..256 {
+            let saw_refusal = consumed.values().any(|c| c[1] > 0);
+            let should_crash = all_true(&[
+                !dispatched.is_empty(),
+                (resent == 0 && saw_refusal) || rng.chance_percent(25),
+            ]);
+            if should_crash {
+                coord_opt = coord_opt
+                    .take()
+                    .and_then(|c| swap_crashed_orderer(c, &dispatched, cap, failure));
+                orderers_replaced += usize::from(coord_opt.is_some());
+                sent.clear();
+            }
+            let tick_done = coord_opt.as_mut().is_none_or(|coord| {
+                if tick_idx != 2 {
+                    resend_all_dispatched_reports(
+                        coord,
+                        &dispatched,
+                        &mut sent,
+                        &consumed,
+                        &mut resent,
+                        failure,
+                    );
+                }
+                step_replaced_orderer_tick(
+                    coord,
+                    jobs,
+                    &mut dispatched,
+                    &mut consumed,
+                    &mut completed,
+                    failure,
+                )
+            });
+            if tick_done {
+                break;
+            }
+        }
+        record_check(
+            failure,
+            all_true(&[completed, orderers_replaced > 0, resent > 0]),
+            "replaced_orderer_completed",
+        );
+        (orderers_replaced, resent)
+    })
+}
+
 /// Run the `PerJobReportOrderer` reference-model conformance and live
-/// `OrderedWorkerPort` cancel-token + recovery track.
+/// `OrderedWorkerPort` cancel-token + recovery + orderer-replacement track.
 ///
 /// # Errors
 ///
 /// Returns [`SimError`] if sequence ordering, refusal invariance, cancel-token
-/// enforcement, recovery, or replay confluence fail.
+/// enforcement, recovery, orderer replacement, or replay confluence fail.
 pub fn run_ordered_reports_and_cancel_token_track(
     seed: u64,
 ) -> Result<OrderedReportsCancelTokenReport, SimError> {
@@ -689,12 +928,16 @@ pub fn run_ordered_reports_and_cancel_token_track(
         verify_orderer_model_conformance(&mut rng, &mut failure);
     let (session_ticks, cancel_token_refusals, confluence_trials_passed) =
         run_ordered_cancel_token_session(seed, &mut failure);
+    let (orderers_replaced, resent_reports_verified) =
+        run_replaced_orderer_session(&mut rng, &mut failure);
     finish_oracle(failure).map(|()| OrderedReportsCancelTokenReport {
         seed: SimSeed(seed),
         orderer_reports_delivered,
         orderer_refusals_verified,
         session_ticks,
         cancel_token_refusals,
+        orderers_replaced,
+        resent_reports_verified,
         confluence_trials_passed,
     })
 }

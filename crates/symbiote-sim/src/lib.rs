@@ -177,8 +177,9 @@ pub use crate::power_loss::{
 pub use crate::process_control_chaos::{
     CAP_PCTRL_FORK, CAP_PCTRL_JOIN, CAP_PCTRL_MAIN_A, CAP_PCTRL_MAIN_B, CAP_PCTRL_SIDE_INIT,
     CAP_PCTRL_SIDE_KILL, CAP_PCTRL_SIDE_PROBE, CAP_PCTRL_SIDE_TIMEOUT, ClockDeadlineContractReport,
-    EXPECTED_PROCESS_CONTROL_CONTEXT, ProcessControlChaosReport, SetsidContainmentReport,
-    build_process_control_workflow, run_clock_deadline_and_stop_contract_track,
+    EXPECTED_PROCESS_CONTROL_CONTEXT, PortLifecycleChaosReport, ProcessControlChaosReport,
+    SetsidContainmentReport, build_process_control_workflow,
+    run_clock_deadline_and_stop_contract_track, run_port_lifecycle_and_orphan_drain_track,
     run_process_control_chaos, run_setsid_containment_chaos,
 };
 pub use crate::rng::{

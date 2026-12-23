@@ -1347,6 +1347,262 @@ pub fn run_clock_deadline_and_stop_contract_track(
     })
 }
 
+/// Verification summary returned by [`run_port_lifecycle_and_orphan_drain_track`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortLifecycleChaosReport {
+    /// Seed controlling orphan retry counts, stop confirmation counts, and redaction secret.
+    pub seed: SimSeed,
+    /// Number of `DrainWaitKind::OrphanCleanup` virtual waits executed via `SimDrainWaitPort`.
+    pub orphan_drain_waits: u64,
+    /// Total virtual milliseconds elapsed while draining unconfirmed orphans inline.
+    pub orphan_drain_virtual_ms: u64,
+    /// Whether `FailedTries::Many` escalation was observed and confirmed stopped inline.
+    pub exhausted_backoff_orphan_drained: bool,
+    /// Whether `CommandStdin` and `BearerToken` passed exact redaction and partial-secret checks.
+    pub redaction_contracts_verified: bool,
+    /// Whether crash recovery past a durable deadline ended `InDoubt` and reconciled cleanly.
+    pub durable_deadline_crash_verified: bool,
+}
+
+struct ScriptedOrphan {
+    remaining_refusals: usize,
+    require_many: bool,
+    saw_many: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl symbiote_adapter_cli::Orphan for ScriptedOrphan {
+    fn try_confirm_stopped(&mut self, failed: symbiote_adapter_cli::FailedTries) -> bool {
+        if failed == symbiote_adapter_cli::FailedTries::Many {
+            self.saw_many.store(true, std::sync::atomic::Ordering::Release);
+            return true;
+        }
+        if self.require_many {
+            return false;
+        }
+        if self.remaining_refusals == 0 {
+            true
+        } else {
+            self.remaining_refusals -= 1;
+            false
+        }
+    }
+}
+
+fn verify_virtual_orphan_pool_drain(
+    rng: &mut SimRng,
+    failure: &mut Option<&'static str>,
+) -> (u64, u64, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use symbiote_adapter_cli::{OrphanDrainStep, OrphanPool};
+    use symbiote_runtime::{DrainWaitKind, ManualClock};
+
+    use crate::ports::SimDrainWaitPort;
+
+    let clock = Arc::new(ManualClock::new());
+    let wait_port = SimDrainWaitPort::with_clock(Arc::clone(&clock));
+    let pool = OrphanPool::with_clock_and_wait(Arc::clone(&clock), wait_port);
+    let quick_refusals = 1 + rng.next_usize_below(3);
+    let saw_many = Arc::new(AtomicBool::new(false));
+    let saw_quick = Arc::new(AtomicBool::new(false));
+
+    record_check(failure, pool.drain_step() == OrphanDrainStep::Empty, "orphan_empty_initial");
+    pool.adopt_inline(Box::new(ScriptedOrphan {
+        remaining_refusals: quick_refusals,
+        require_many: false,
+        saw_many: Arc::clone(&saw_quick),
+    }));
+    pool.adopt_inline(Box::new(ScriptedOrphan {
+        remaining_refusals: 0,
+        require_many: true,
+        saw_many: Arc::clone(&saw_many),
+    }));
+    record_check(failure, pool.admits_new_run_inline(), "orphan_admits_below_ceiling");
+    record_check(failure, pool.orphan_count() == 2, "orphan_two_adopted");
+
+    let first_step = pool.drain_step();
+    let drained = pool.drain_until_empty(512);
+    let waits = pool.wait().wait_count(DrainWaitKind::OrphanCleanup);
+    let waited_ms = pool.wait().total_waited_millis();
+    let escalated = saw_many.load(Ordering::Acquire);
+    record_check(
+        failure,
+        all_true(&[
+            first_step == OrphanDrainStep::Tried,
+            drained,
+            pool.orphan_count() == 0,
+            pool.drain_step() == OrphanDrainStep::Empty,
+            waits > 0,
+            waited_ms >= 10_000,
+            escalated,
+        ]),
+        "orphan_virtual_drain_contract",
+    );
+    (waits, waited_ms, escalated)
+}
+
+fn verify_secret_redaction_contracts(seed: u64, failure: &mut Option<&'static str>) -> bool {
+    use crate::oracle::{check_exact_redacted_format, check_no_partial_secret_echo};
+
+    let secret = format!("sk-symbiote-canary-{seed:016x}");
+    let stdin_ok = CommandStdin::try_new(secret.clone()).is_ok_and(|stdin| {
+        let disp = stdin.to_string();
+        let dbg = format!("{stdin:?}");
+        let expected_disp = format!("<redacted {} bytes>", secret.len());
+        let expected_dbg = format!("CommandStdin({expected_disp})");
+        all_true(&[
+            check_exact_redacted_format(&disp, &dbg, &expected_disp, &expected_dbg).is_ok(),
+            check_no_partial_secret_echo(&[disp.as_str(), dbg.as_str()], &[secret.as_str()], 6)
+                .is_ok(),
+        ])
+    });
+    let bearer_ok = symbiote_adapter_llm::BearerToken::try_new(secret.clone()).is_ok_and(|tok| {
+        let dbg = format!("{tok:?}");
+        all_true(&[
+            check_no_partial_secret_echo(&[dbg.as_str()], &[secret.as_str()], 6).is_ok(),
+            tok.expose_secret() == secret,
+        ])
+    });
+    let ok = all_true(&[stdin_ok, bearer_ok]);
+    record_check(failure, ok, "exact_redaction_contracts");
+    ok
+}
+
+fn build_deadline_crash_worker(
+    clock: &Arc<SimClock>,
+    timeout: CliTimeoutSecs,
+    script: SimChildScript,
+) -> ConcurrentCliWorkerPort<StdProcessRunner<Arc<SimClock>, SimProcessControlPort>, Arc<SimClock>>
+{
+    let mut control = SimProcessControlPort::new();
+    control.push_child(script);
+    let runner =
+        StdProcessRunner::with_clock_control_and_timeout(Arc::clone(clock), control, timeout);
+    ConcurrentCliWorkerPort::with_clock(
+        CliProviderConfig::codex().with_timeout_secs(timeout),
+        runner,
+        Arc::clone(clock),
+        Vec::new(),
+    )
+}
+
+fn verify_durable_deadline_crash_recovery(seed: u64, failure: &mut Option<&'static str>) -> bool {
+    let wf_opt = symbiote_atlas::sequence(vec![CapabilityId::const_new::<631>()]).ok();
+    let ok = wf_opt.is_some_and(|wf| {
+        let clock = Arc::new(SimClock::with_origin(
+            symbiote_runtime::MonotonicInstant::ZERO,
+            symbiote_kernel::EpochMillis::from_millis(1_000_000 + (seed % 1000)),
+        ));
+        let timeout = CliTimeoutSecs::const_new::<2>();
+        let mut hang = SimChildScript::running();
+        hang.group_kill_outcomes = VecDeque::from([Ok(GroupKillOutcome::Signaled)]);
+        hang.group_probe_outcomes = VecDeque::from([Ok(GroupProbeStatus::NoLiveMembers)]);
+        hang.try_wait_outcomes = VecDeque::from([Ok(Some(ProcessExit::Signaled))]);
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            build_deadline_crash_worker(&clock, timeout, hang),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let started = coord
+            .start_session(
+                SessionId::const_new::<631>(),
+                wf,
+                sim_context!("deadline-crash"),
+                GuardTag::const_new::<1>(),
+            )
+            .is_ok();
+        let mut job_id = None;
+        for _ in 0..4 {
+            if let Ok(TickOutcome::Progressed(acc)) = coord.tick()
+                && let Fact::JobSubmitted { job, deadline_epoch_ms: Some(_), .. } = acc.payload()
+            {
+                job_id = Some(*job);
+            }
+        }
+        let store = coord.store().clone();
+        let contexts = coord.contexts().clone();
+        drop(coord);
+        let _ = clock.advance(Duration::from_secs(5));
+
+        let ok_json = json!({ "outcome": 1, "context_delta": ["recovered"] }).to_string();
+        let fresh_worker = build_deadline_crash_worker(
+            &clock,
+            timeout,
+            SimChildScript::completed(ProcessExit::SUCCESS, ok_json.into_bytes(), vec![]),
+        );
+        let recovered = Coordinator::recover(
+            store,
+            InMemoryPatternCatalog::new(),
+            fresh_worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            contexts,
+        )
+        .ok();
+        let recovered_done = job_id.zip(recovered).is_some_and(|(jid, mut rec)| {
+            let marked = rec.mark_in_doubt(jid).is_ok();
+            let ev_opt = rec
+                .record_retry_evidence(
+                    jid,
+                    symbiote_kernel::RetrySafetyEvidence::explicit_policy(
+                        symbiote_kernel::RetryWitnessId::from(jid),
+                    ),
+                )
+                .ok();
+            let retried = ev_opt.is_some_and(|ev| rec.retry_job(jid, ev.id()).is_ok());
+            let mut completed = false;
+            for _ in 0..32 {
+                if let Ok(TickOutcome::Completed(_)) = rec.tick() {
+                    completed = true;
+                    break;
+                }
+            }
+            all_true(&[
+                marked,
+                retried,
+                completed,
+                check_no_stranded_jobs(rec.view()).is_ok(),
+                check_worker_clean_on_completion(rec.worker(), rec.view()).is_ok(),
+            ])
+        });
+        all_true(&[started, recovered_done])
+    });
+    record_check(failure, ok, "durable_deadline_crash_recovery");
+    ok
+}
+
+/// Exercise deterministic virtual-time `OrphanPool` inline draining via
+/// [`crate::ports::SimDrainWaitPort`], exact `CommandStdin`/`BearerToken`
+/// redaction contracts, and concurrent-worker durable-deadline crash recovery
+/// under [`SimClock`] with zero wall-clock sleeps.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if any orphan drain, redaction, or deadline recovery
+/// oracle fails.
+pub fn run_port_lifecycle_and_orphan_drain_track(
+    seed: u64,
+) -> Result<PortLifecycleChaosReport, SimError> {
+    let mut rng = SimRng::from_u64(seed ^ 0x504f_5254_4c49_4645);
+    let mut failure = None;
+    let (orphan_drain_waits, orphan_drain_virtual_ms, exhausted_backoff_orphan_drained) =
+        verify_virtual_orphan_pool_drain(&mut rng, &mut failure);
+    let redaction_contracts_verified = verify_secret_redaction_contracts(seed, &mut failure);
+    let durable_deadline_crash_verified =
+        verify_durable_deadline_crash_recovery(seed, &mut failure);
+    finish_oracle(failure).map(|()| PortLifecycleChaosReport {
+        seed: SimSeed(seed),
+        orphan_drain_waits,
+        orphan_drain_virtual_ms,
+        exhausted_backoff_orphan_drained,
+        redaction_contracts_verified,
+        durable_deadline_crash_verified,
+    })
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/process_control_chaos.rs"]
 mod tests;
