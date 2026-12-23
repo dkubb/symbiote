@@ -8,9 +8,9 @@ use core::ops::Deref;
 
 use symbiote_kernel::CapabilityId;
 use symbiote_petri::{
-    GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
-    PetriNetError, PlaceId, Transition, TransitionError, TransitionId, WorkflowNet,
-    WorkflowNetError,
+    DensePlaces, GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
+    MAX_TRANSITIONS, PetriNet, PetriNetError, PlaceId, Transition, TransitionError, TransitionId,
+    WorkflowNet, WorkflowNetError, dense_transition_ids,
 };
 
 use crate::domain::{
@@ -18,9 +18,8 @@ use crate::domain::{
     MAX_DEPENDS_PER_TASK, PlanFilter, PlanStepKind, PlanTask, TaskAssignee, TaskBranch,
     TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
-use crate::graph::TaskGraph;
+use crate::graph::{Connections, TaskGraph};
 use crate::net_size::{NetSize, NetSizeError};
-use crate::proofs::task_capability_raw;
 
 /// Rejection returned when compiling a filtered `TaskGraph` into a `WorkflowNet` fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -767,30 +766,6 @@ impl CompiledPlan {
     }
 }
 
-fn place_id(raw: usize) -> PlaceId {
-    u16::try_from(raw).ok().and_then(PlaceId::try_from_u16).unwrap_or(PlaceId::const_new::<1>())
-}
-
-fn transition_id(raw: usize) -> TransitionId {
-    u16::try_from(raw)
-        .ok()
-        .and_then(TransitionId::try_from_u16)
-        .unwrap_or(TransitionId::const_new::<1>())
-}
-
-fn task_capability_id(task_index: usize) -> CapabilityId {
-    task_capability_raw(task_index)
-        .and_then(CapabilityId::try_from_u16)
-        .unwrap_or(CapabilityId::const_new::<1001>())
-}
-
-struct SubgraphLayout {
-    dependents_of: Vec<Vec<usize>>,
-    roots: Vec<usize>,
-    leaves: Vec<usize>,
-    size: NetSize,
-}
-
 const fn size_error(error: NetSizeError) -> CompileError {
     match error {
         NetSizeError::ForkOutputs(count) => {
@@ -808,234 +783,157 @@ const fn size_error(error: NetSizeError) -> CompileError {
     }
 }
 
-fn analyze_subgraph(sub: &TaskGraph, filter: PlanFilter) -> Result<SubgraphLayout, CompileError> {
-    let tasks = sub.tasks();
-    if tasks.is_empty() {
+/// Check every limit of the compiled net and return its size.
+fn size_subgraph(
+    sub: &TaskGraph,
+    links: &Connections,
+    filter: PlanFilter,
+) -> Result<NetSize, CompileError> {
+    if sub.is_empty() {
         return Err(CompileError::EmptySubgraph { filter });
     }
-
-    let n = tasks.len();
-    let mut dependents_of: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut roots: Vec<usize> = Vec::new();
-    let mut edge_count = 0usize;
-
-    for (v_idx, task) in tasks.iter().enumerate() {
-        let in_deg = task.depends_on().len();
-        if in_deg == 0 {
-            roots.push(v_idx);
-        }
-        edge_count += in_deg;
-        for &u_idx in &sub.prerequisites()[v_idx] {
-            dependents_of[u_idx].push(v_idx);
-        }
-    }
-
-    let mut leaves: Vec<usize> = Vec::new();
-    for (idx, deps_out) in dependents_of.iter().enumerate() {
-        if deps_out.is_empty() {
-            leaves.push(idx);
-        } else if deps_out.len() > MAX_OUTPUT_PLACES {
+    for (task, &count) in sub.tasks().iter().zip(&links.dependents) {
+        if count > MAX_OUTPUT_PLACES {
             return Err(CompileError::OutputPortLimitExceeded {
-                task_id: Some(tasks[idx].id().clone()),
-                count: deps_out.len(),
+                task_id: Some(task.id().clone()),
+                count,
                 max: MAX_OUTPUT_PLACES,
             });
         }
     }
+    NetSize::try_new(sub.len(), links.edges, links.roots.len(), links.leaves.len())
+        .map_err(size_error)
+}
 
-    let size = NetSize::try_new(n, edge_count, roots.len(), leaves.len()).map_err(size_error)?;
+/// One place of the compiled net, named by the two steps it connects.
+///
+/// Steps are the transitions in order: `PlanFork` if present, the tasks, `PlanJoin` if present.
+struct Wire {
+    from: usize,
+    to: usize,
+    /// Position among the input ports of `to`.
+    port: usize,
+}
 
-    debug_assert_eq!(
-        sub.compiled_budget().map(|b| (*b.places(), *b.transitions())),
-        Some((size.places(), size.transitions()))
+/// List the wires in `Place` order: fork to roots, then dependencies, then leaves to join.
+fn list_wires(sub: &TaskGraph, links: &Connections, size: NetSize) -> Vec<Wire> {
+    let first_task = usize::from(size.has_fork());
+    let mut wires: Vec<Wire> = Vec::with_capacity(size.places());
+    if size.has_fork() {
+        wires.extend(links.roots.iter().map(|&root| Wire {
+            from: 0,
+            to: first_task + root,
+            port: 0,
+        }));
+    }
+    let dependencies = wires.len();
+    for (task, prerequisites) in sub.prerequisites().iter().enumerate() {
+        wires.extend(prerequisites.iter().enumerate().map(|(port, &prerequisite)| Wire {
+            from: first_task + prerequisite,
+            to: first_task + task,
+            port,
+        }));
+    }
+    wires[dependencies..].sort_unstable_by_key(|wire| (wire.from, wire.to));
+    if size.has_join() {
+        wires.extend(links.leaves.iter().enumerate().map(|(port, &leaf)| Wire {
+            from: first_task + leaf,
+            to: size.transitions() - 1,
+            port,
+        }));
+    }
+    wires
+}
+
+/// Places of the compiled net and the ports of each step.
+struct WiredSteps {
+    places: DensePlaces,
+    inputs: Vec<Vec<InputPort<GuardTag>>>,
+    outputs: Vec<Vec<PlaceId>>,
+}
+
+/// Give every wire its own place and connect that place at both ends.
+///
+/// The only step without a producer reads `entry`, and the only step without a consumer
+/// writes `exit`.
+fn connect_wires(wires: Vec<Wire>, steps: usize) -> WiredSteps {
+    let places = DensePlaces::with_interior(wires.len());
+    let mut connected: Vec<(Wire, PlaceId)> =
+        wires.into_iter().zip(places.interior().iter().copied()).collect();
+
+    let mut outputs: Vec<Vec<PlaceId>> = vec![Vec::new(); steps];
+    for (wire, place) in &connected {
+        outputs[wire.from].push(*place);
+    }
+    connected.sort_unstable_by_key(|(wire, _)| (wire.to, wire.port));
+    let mut inputs: Vec<Vec<InputPort<GuardTag>>> = vec![Vec::new(); steps];
+    for (wire, place) in &connected {
+        inputs[wire.to].push(InputPort::dependency(*place, None));
+    }
+
+    for ports in inputs.iter_mut().filter(|ports| ports.is_empty()) {
+        ports.push(InputPort::dependency(places.entry(), None));
+    }
+    for ports in outputs.iter_mut().filter(|ports| ports.is_empty()) {
+        ports.push(places.exit());
+    }
+    WiredSteps { places, inputs, outputs }
+}
+
+/// List what each step runs, in the step order used by [`Wire`].
+fn list_bodies(sub: &TaskGraph, links: &Connections, size: NetSize) -> Vec<TaskBindingBody> {
+    let mut bodies = Vec::with_capacity(size.transitions());
+    if size.has_fork() {
+        bodies.push(TaskBindingBody::PlanFork);
+    }
+    bodies.extend(
+        size.task_capabilities()
+            .into_iter()
+            .zip(sub.tasks())
+            .map(|(cap, task)| TaskBindingBody::Task(BoundTask::from_compiled_task(cap, task))),
     );
-
-    Ok(SubgraphLayout { dependents_of, roots, leaves, size })
-}
-
-struct AllocatedPlaces {
-    entry: PlaceId,
-    exit: PlaceId,
-    places: Vec<PlaceId>,
-    root_place_by_idx: BTreeMap<usize, PlaceId>,
-    fork_outputs: Vec<PlaceId>,
-    edge_places: BTreeMap<(usize, usize), PlaceId>,
-    leaf_place_by_idx: BTreeMap<usize, PlaceId>,
-    join_inputs: Vec<InputPort<GuardTag>>,
-}
-
-fn allocate_places(layout: &SubgraphLayout) -> AllocatedPlaces {
-    let mut next_place = 1usize;
-    let mut alloc_place = || {
-        let p = place_id(next_place);
-        next_place += 1;
-        p
-    };
-
-    let entry = alloc_place();
-
-    let mut root_place_by_idx = BTreeMap::new();
-    let mut fork_outputs = Vec::new();
-    if layout.size.has_fork() {
-        for &root_idx in &layout.roots {
-            let p = alloc_place();
-            let _prev = root_place_by_idx.insert(root_idx, p);
-            fork_outputs.push(p);
-        }
+    if size.has_join() {
+        let leaves = links.leaves.iter().map(|&leaf| sub.tasks()[leaf].id().clone()).collect();
+        bodies.push(TaskBindingBody::PlanJoin(JoinedLeaves::from_verified_leaves(leaves)));
     }
-
-    let mut edge_places = BTreeMap::new();
-    for (u_idx, targets) in layout.dependents_of.iter().enumerate() {
-        for &v_idx in targets {
-            let p = alloc_place();
-            let _prev = edge_places.insert((u_idx, v_idx), p);
-        }
-    }
-
-    let mut leaf_place_by_idx = BTreeMap::new();
-    let mut join_inputs = Vec::new();
-    if layout.size.has_join() {
-        for &leaf_idx in &layout.leaves {
-            let p = alloc_place();
-            let _prev = leaf_place_by_idx.insert(leaf_idx, p);
-            join_inputs.push(InputPort::dependency(p, None));
-        }
-    }
-
-    let exit = alloc_place();
-    let places: Vec<PlaceId> = (1..=layout.size.places()).map(place_id).collect();
-
-    AllocatedPlaces {
-        entry,
-        exit,
-        places,
-        root_place_by_idx,
-        fork_outputs,
-        edge_places,
-        leaf_place_by_idx,
-        join_inputs,
-    }
-}
-
-struct BuiltTransitions {
-    transitions: Vec<Transition<CapabilityId, GuardTag>>,
-    bindings: BTreeMap<CapabilityId, TaskBinding>,
-    task_order: Vec<TaskId>,
-}
-
-fn build_transitions_and_bindings(
-    sub: &TaskGraph,
-    layout: &SubgraphLayout,
-    alloc_places: AllocatedPlaces,
-) -> Result<BuiltTransitions, CompileError> {
-    let tasks = sub.tasks();
-    let mut transitions = Vec::with_capacity(layout.size.transitions());
-    let mut bindings = BTreeMap::new();
-    let mut next_tr = 1usize;
-
-    if layout.size.has_fork() {
-        let tr_id = transition_id(next_tr);
-        next_tr += 1;
-        let tr = Transition::try_atomic(
-            tr_id,
-            vec![InputPort::dependency(alloc_places.entry, None)],
-            alloc_places.fork_outputs,
-            CAP_PLAN_FORK,
-        )
-        .map_err(CompileError::Transition)?;
-        transitions.push(tr);
-        let _prev = bindings.insert(CAP_PLAN_FORK, TaskBinding::plan_fork(tr_id));
-    }
-
-    let mut task_order = Vec::with_capacity(tasks.len());
-    for (idx, task) in tasks.iter().enumerate() {
-        let tr_id = transition_id(next_tr);
-        next_tr += 1;
-        let cap_id = task_capability_id(idx);
-        task_order.push(task.id().clone());
-
-        let inputs = if task.depends_on().is_empty() {
-            let in_place = if layout.size.has_fork() {
-                alloc_places.root_place_by_idx.get(&idx).copied().unwrap_or(alloc_places.entry)
-            } else {
-                alloc_places.entry
-            };
-            vec![InputPort::dependency(in_place, None)]
-        } else {
-            sub.prerequisites()[idx]
-                .iter()
-                .filter_map(|&u_idx| alloc_places.edge_places.get(&(u_idx, idx)).copied())
-                .map(|p| InputPort::dependency(p, None))
-                .collect()
-        };
-
-        let outputs = if layout.dependents_of[idx].is_empty() {
-            let out_place = if layout.size.has_join() {
-                alloc_places.leaf_place_by_idx.get(&idx).copied().unwrap_or(alloc_places.exit)
-            } else {
-                alloc_places.exit
-            };
-            vec![out_place]
-        } else {
-            layout.dependents_of[idx]
-                .iter()
-                .filter_map(|&v_idx| alloc_places.edge_places.get(&(idx, v_idx)).copied())
-                .collect()
-        };
-
-        let tr = Transition::try_atomic(tr_id, inputs, outputs, cap_id)
-            .map_err(CompileError::Transition)?;
-        transitions.push(tr);
-
-        let _prev = bindings.insert(
-            cap_id,
-            TaskBinding::for_task(tr_id, BoundTask::from_compiled_task(cap_id, task)),
-        );
-    }
-
-    if layout.size.has_join() {
-        let tr_id = transition_id(next_tr);
-        let tr = Transition::try_atomic(
-            tr_id,
-            alloc_places.join_inputs,
-            vec![alloc_places.exit],
-            CAP_PLAN_JOIN,
-        )
-        .map_err(CompileError::Transition)?;
-        transitions.push(tr);
-        let joined_leaves: Vec<TaskId> =
-            layout.leaves.iter().map(|&leaf_idx| tasks[leaf_idx].id().clone()).collect();
-        let _prev = bindings.insert(
-            CAP_PLAN_JOIN,
-            TaskBinding::plan_join(tr_id, JoinedLeaves::from_verified_leaves(joined_leaves)),
-        );
-    }
-
-    Ok(BuiltTransitions { transitions, bindings, task_order })
+    bodies
 }
 
 fn assemble_compiled_plan(
     filter: PlanFilter,
     sub: &TaskGraph,
-    layout: &SubgraphLayout,
-    allocated: AllocatedPlaces,
+    size: NetSize,
+    wired: WiredSteps,
+    bodies: Vec<TaskBindingBody>,
 ) -> Result<CompiledPlan, CompileError> {
-    let entry = allocated.entry;
-    let exit = allocated.exit;
-    let places = allocated.places.clone();
-    let built = build_transitions_and_bindings(sub, layout, allocated)?;
+    let (entry, exit) = (wired.places.entry(), wired.places.exit());
+    let mut transitions = Vec::with_capacity(bodies.len());
+    let mut bindings = BTreeMap::new();
+    let ids = dense_transition_ids(bodies.len());
+    for (((transition_id, body), inputs), outputs) in
+        ids.into_iter().zip(bodies).zip(wired.inputs).zip(wired.outputs)
+    {
+        let binding = TaskBinding { transition_id, body };
+        let cap_id = binding.capability_id();
+        transitions.push(
+            Transition::try_atomic(transition_id, inputs, outputs, cap_id)
+                .map_err(CompileError::Transition)?,
+        );
+        let _prev = bindings.insert(cap_id, binding);
+    }
 
-    let net = PetriNet::try_new(places, built.transitions).map_err(CompileError::PetriNet)?;
+    let net =
+        PetriNet::try_new(wired.places.into_vec(), transitions).map_err(CompileError::PetriNet)?;
     let workflow =
         WorkflowNet::try_new(net, entry, exit, Vec::new()).map_err(CompileError::WorkflowNet)?;
 
     Ok(CompiledPlan {
         filter,
         workflow,
-        bindings: built.bindings,
-        task_order: built.task_order,
-        has_plan_fork: layout.size.has_fork(),
-        has_plan_join: layout.size.has_join(),
+        bindings,
+        task_order: sub.tasks().iter().map(|task| task.id().clone()).collect(),
+        has_plan_fork: size.has_fork(),
+        has_plan_join: size.has_join(),
     })
 }
 
@@ -1059,9 +957,10 @@ impl TaskGraph {
     /// `symbiote-petri` place, transition, or port limits.
     pub fn compile(&self, filter: PlanFilter) -> Result<CompiledPlan, CompileError> {
         let sub = self.filter(filter);
-        let layout = analyze_subgraph(&sub, filter)?;
-        let allocated = allocate_places(&layout);
-        assemble_compiled_plan(filter, &sub, &layout, allocated)
+        let links = sub.connections();
+        let size = size_subgraph(&sub, &links, filter)?;
+        let wired = connect_wires(list_wires(&sub, &links, size), size.transitions());
+        assemble_compiled_plan(filter, &sub, size, wired, list_bodies(&sub, &links, size))
     }
 }
 

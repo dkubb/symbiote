@@ -8,9 +8,9 @@ use core::str::FromStr;
 
 use symbiote_kernel::CapabilityId;
 use symbiote_petri::{
-    ColoredToken, GuardTag, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS,
-    PetriNetError, PlaceId, PortKind, TransitionBody, TransitionError, TransitionId,
-    WorkflowNetError,
+    ColoredToken, DensePlaces, GuardTag, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
+    MAX_TRANSITIONS, PetriNetError, PlaceId, PortKind, TransitionBody, TransitionError,
+    TransitionId, WorkflowNetError,
 };
 
 use crate::domain::{
@@ -585,52 +585,37 @@ mod compile_plan {
 
     #[test]
     fn propagates_transition_petri_net_and_workflow_errors_during_assembly() -> TestResult {
-        use super::super::{allocate_places, analyze_subgraph, assemble_compiled_plan};
-
-        let parallel = TaskGraph::try_new(vec![
-            make_task("T-1", TaskStatus::Pending, &[])?,
-            make_task("T-2", TaskStatus::Pending, &[])?,
-        ])?;
-        let layout = analyze_subgraph(&parallel, PlanFilter::All)?;
-
-        let mut bad_fork = allocate_places(&layout);
-        bad_fork.fork_outputs = vec![bad_fork.entry; MAX_OUTPUT_PLACES + 1];
-        assert!(matches!(
-            assemble_compiled_plan(PlanFilter::All, &parallel, &layout, bad_fork),
-            Err(CompileError::Transition(_))
-        ));
-
-        let mut bad_join = allocate_places(&layout);
-        bad_join.join_inputs.clear();
-        assert!(matches!(
-            assemble_compiled_plan(PlanFilter::All, &parallel, &layout, bad_join),
-            Err(CompileError::Transition(_))
-        ));
-
-        let mut bad_places = allocate_places(&layout);
-        bad_places.places.clear();
-        assert!(matches!(
-            assemble_compiled_plan(PlanFilter::All, &parallel, &layout, bad_places),
-            Err(CompileError::PetriNet(_))
-        ));
-
-        let mut bad_wf = allocate_places(&layout);
-        bad_wf.exit = bad_wf.entry;
-        assert!(matches!(
-            assemble_compiled_plan(PlanFilter::All, &parallel, &layout, bad_wf),
-            Err(CompileError::WorkflowNet(_))
-        ));
+        use super::super::{
+            WiredSteps, assemble_compiled_plan, connect_wires, list_bodies, list_wires,
+            size_subgraph,
+        };
 
         let chain = TaskGraph::try_new(vec![
             make_task("T-1", TaskStatus::Pending, &[])?,
             make_task("T-2", TaskStatus::Pending, &["T-1"])?,
         ])?;
-        let chain_layout = analyze_subgraph(&chain, PlanFilter::All)?;
-        let mut bad_task = allocate_places(&chain_layout);
-        bad_task.edge_places.clear();
+        let links = chain.connections();
+        let size = size_subgraph(&chain, &links, PlanFilter::All)?;
+        let assemble_with = |damage: fn(&mut WiredSteps)| {
+            let mut wired = connect_wires(list_wires(&chain, &links, size), size.transitions());
+            damage(&mut wired);
+            let bodies = list_bodies(&chain, &links, size);
+            assemble_compiled_plan(PlanFilter::All, &chain, size, wired, bodies)
+        };
+
+        assert!(assemble_with(|_| {}).is_ok());
         assert!(matches!(
-            assemble_compiled_plan(PlanFilter::All, &chain, &chain_layout, bad_task),
+            assemble_with(|wired| wired.inputs[1].clear()),
             Err(CompileError::Transition(_))
+        ));
+        assert!(matches!(
+            assemble_with(|wired| wired.places = DensePlaces::with_interior(0)),
+            Err(CompileError::PetriNet(_))
+        ));
+        // The last step also writes the entry, which a workflow forbids.
+        assert!(matches!(
+            assemble_with(|wired| wired.outputs[1].push(wired.places.entry())),
+            Err(CompileError::WorkflowNet(_))
         ));
         Ok(())
     }

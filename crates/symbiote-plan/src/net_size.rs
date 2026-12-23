@@ -1,10 +1,15 @@
 //! Verus-verified size of a compiled net, shared by the compiler and the budget proof.
 
+use alloc::vec::Vec;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::int;
 
+use symbiote_kernel::CapabilityId;
+
 use crate::proofs::{
     PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS,
+    PLAN_FIRST_TASK_CAP,
 };
 
 verin::verus! {
@@ -27,6 +32,8 @@ verin::verus! {
     /// so the counts proved here are the counts production checks.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct NetSize {
+        /// Number of tasks, which is at most the number of `Transition`s.
+        tasks: usize,
         /// Exact `Place` count.
         places: usize,
         /// Exact `Transition` count.
@@ -58,6 +65,48 @@ verin::verus! {
     }
 
     impl NetSize {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.tasks <= PETRI_MAX_TRANSITIONS
+        }
+
+        /// Number of tasks.
+        pub(crate) closed spec fn spec_tasks(self) -> usize {
+            self.tasks
+        }
+
+        /// Assign each task its `CapabilityId`, by canonical task index.
+        ///
+        /// Total: the type invariant keeps every index inside `1001..=2024`, so no task
+        /// needs a substitute capability.
+        pub(crate) fn task_capabilities(self) -> (out: Vec<CapabilityId>)
+            ensures
+                out@.len() == self.spec_tasks(),
+                forall|k: int|
+                    0 <= k < out@.len() ==> (#[trigger] out@[k])@ == PLAN_FIRST_TASK_CAP + k,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            let mut out = Vec::with_capacity(self.tasks);
+            while out.len() < self.tasks
+                invariant
+                    self.tasks <= PETRI_MAX_TRANSITIONS,
+                    out@.len() <= self.tasks,
+                    forall|k: int|
+                        0 <= k < out@.len() ==> (#[trigger] out@[k])@ == PLAN_FIRST_TASK_CAP + k,
+                decreases self.tasks - out@.len(),
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Verus proves out.len() < PETRI_MAX_TRANSITIONS (1024 <= u16::MAX)"
+                )]
+                let index = out.len() as u16;
+                out.push(CapabilityId::saturating_from_u16(PLAN_FIRST_TASK_CAP + index));
+            }
+            out
+        }
+
         /// Exact `Place` count.
         pub(crate) closed spec fn spec_places(self) -> usize {
             self.places
@@ -127,6 +176,7 @@ verin::verus! {
                 ),
                 out matches Ok(size) ==> (
                     size.spec_places() == spec_net_places(edges, roots, leaves)
+                    && size.spec_tasks() == tasks
                     && size.spec_transitions() == spec_net_transitions(tasks, roots, leaves)
                     && size.spec_has_fork() == (roots > 1)
                     && size.spec_has_join() == (leaves > 1)
@@ -173,7 +223,7 @@ verin::verus! {
             if places > PETRI_MAX_PLACES {
                 return Err(NetSizeError::Places(places));
             }
-            Ok(Self { places, transitions, has_fork, has_join })
+            Ok(Self { tasks, places, transitions, has_fork, has_join })
         }
     }
 }

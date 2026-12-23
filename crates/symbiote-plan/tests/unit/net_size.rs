@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::{NetSize, NetSizeError};
 
 mod try_new {
@@ -38,6 +40,23 @@ mod try_new {
             (1024, max, 1, 1, NetSizeError::Places(max)),
         ] {
             assert_eq!(NetSize::try_new(tasks, edges, roots, leaves), Err(expected));
+        }
+    }
+}
+
+mod task_capabilities {
+    use symbiote_kernel::CapabilityId;
+
+    use super::*;
+
+    #[test]
+    fn numbers_every_task_from_1001_without_gaps() {
+        for tasks in [0u16, 1, 2, 1024] {
+            let caps =
+                NetSize::try_new(usize::from(tasks), 0, 1, 1).map(NetSize::task_capabilities);
+            let raws =
+                caps.map(|caps| caps.into_iter().map(CapabilityId::as_u16).collect::<Vec<_>>());
+            assert_eq!(raws, Ok((1001..1001 + tasks).collect()));
         }
     }
 }
