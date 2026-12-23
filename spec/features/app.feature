@@ -204,11 +204,11 @@ Feature: Symbiote composition root and CLI/session policy binary
   Rule: run-plan injects ClockPort, TempIdPort, and DrainWaitPort from the CLI composition root for deterministic timing, temp naming, and drain waits
 
     @APP-22
-    Scenario: Plan execution drives per-job timeouts, durable deadline recovery, temporary file allocation, and drain waits with injectable virtual ports
+    Scenario: Plan execution drives per-job timeouts, durable deadline recovery, in-process crash-reconcile cycles, temporary file allocation, and drain waits with injectable virtual ports
       Given a plan.yaml executed through plan execution or CLI command dispatch with injectable ClockPort, TempIdPort, and DrainWaitPort seams and zero real-time sleeps
-      When a hanging Job advances virtual time past its per-job timeout ceiling or hits a durable tick budget requiring worker draining
-      Then concurrent CLI workers enforce timeouts deterministically, route blocked-poll and worker-drain pauses through DrainWaitPort, and allocate durable log, plan_bindings.json, artifact, and schema temporary files solely through TempIdPort
-      And when a durable Session halts mid-flight with a persisted Job-submitted "deadline_epoch_ms" and resumes with virtual time advanced past that durable deadline, run-plan marks the orphaned Job InDoubt fail-closed while preserving its durable "deadline_epoch_ms"
+      When a hanging Job advances virtual time past its per-job timeout ceiling, hits a durable tick budget requiring worker draining, or suffers a simulated mid-flight crash followed by sym status, sym reconcile, and run-plan --resume
+      Then concurrent CLI workers enforce timeouts without firing early, route blocked-poll and worker-drain pauses through DrainWaitPort, and allocate durable log, plan_bindings.json, artifact, and schema temporary files solely through TempIdPort
+      And when a durable Session halts mid-flight with a persisted Job-submitted "deadline_epoch_ms" and resumes with virtual time advanced past that durable deadline, run-plan marks the orphaned Job InDoubt fail-closed while preserving its durable "deadline_epoch_ms" and completes to the exact declared Context after reconciliation
 
   Rule: Durable plan_bindings.json carries an explicit FormatVersion discriminator across run-plan, status, and reconcile
 
@@ -349,11 +349,11 @@ Feature: Symbiote composition root and CLI/session policy binary
   Rule: Durable run-plan executions record Git worktree start and end commit OIDs per Job and surface them in sym status
 
     @APP-36
-    Scenario: run-plan records Git worktree start and end commit OIDs across commits and linked worktrees and sym status fails closed on tampered commit artifacts
+    Scenario: run-plan records Git worktree start and end commit OIDs across commits and linked worktrees, survives power-loss snapshots, and sym status fails closed on tampered commit artifacts
       Given a durable run-plan Session targeting a real Git repository and a linked Git worktree with initial commits
-      When run-plan executes a Task whose worker advances the worktree HEAD with a new commit alongside a non-mutating Task in the linked worktree
+      When run-plan executes a Task whose worker advances the worktree HEAD with a new commit alongside a non-mutating Task in the linked worktree, or records sync-probe power-loss snapshots across plan_bindings.json, provenance.jsonl, artifacts, and logs
       Then sym status text and JSON outputs surface each Job's start commit OID, end commit OID, and change classification matching the actual Git commit hashes
-      And sym status surfaces provenance_log_tail_health as "missing", "clean", or "torn_trailing_line" without mutating disk state, while run-plan --resume and sym reconcile sync provenance.jsonl before trusting it and truncate and sync any unterminated trailing line while failing closed on corrupt complete lines
+      And sym status surfaces provenance_log_tail_health as "missing", "clean", or "torn_trailing_line" without mutating disk state, while run-plan --resume and sym reconcile sync provenance.jsonl before trusting it, truncate and sync any unterminated trailing line, recover legal post-power-loss snapshots to the exact live Context without losing acknowledged Facts, and fail closed on corrupt complete lines
       And deleting or tampering with a persisted worktree commit artifact causes sym status to report unavailable commit provenance and classify the Session disposition as "corrupt", and run-plan --resume refuses that Session without writing
 
   Rule: Offline sym reconcile durably persists operator rationale alongside the witness ID and surfaces it in sym status
@@ -399,3 +399,4 @@ Feature: Symbiote composition root and CLI/session policy binary
       When the provider answers another outcome twice, or answers outcome 2
       Then the Job is Failed, the provider is not asked again, and the dependent PlanTask does not start
       And a child Transition spliced from a PatternCatalog keeps accepting any valid GuardTag outcome
+      And independent plan outcome checks track Jobs by scope and transition place, preserve exact declared Context order without sorting, and fail closed on unknown progress events

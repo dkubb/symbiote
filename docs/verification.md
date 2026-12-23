@@ -82,6 +82,16 @@ or specialized mirror, bridged to runtime code via tests and DST).
     `--output` isolated, `--copy-target false`, `--cap-lints true`) without
     mutating the main Cargo build cache. It remains strictly opt-in and is
     excluded from `cargo xtask ci`.
+- **Bounded in-tree DST tracks and opt-in deep sweeps:** Core simulation
+    tracks (including sync-probe power-loss disk modeling, virtual-time
+    `OrphanPool` port-lifecycle draining, ordered-report worker replacement,
+    bounded real-process stop confirmation, and negative-control oracle suites)
+    run in `crates/symbiote-sim` (Tier 4). In-process application execution,
+    virtual-clock deadline recovery, and app power-loss DST tracks live in
+    `apps/symbiote/tests/integration/app_dst.rs` (`required-features = ["sim"]`)
+    so `symbiote-sim` never depends upward on Tier 5 `apps/symbiote`. Default
+    seed windows stay fast and bounded under `.config/nextest.toml`, while
+    deeper multi-seed sweeps remain opt-in (`#[ignore]` / `cargo xtask dst`).
 - **CI pinning:** GitHub Actions installs pinned `cargo-nextest@0.9.152` and
     runs with `NEXTEST_PROFILE=ci`.
 

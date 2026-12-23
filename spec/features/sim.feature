@@ -226,16 +226,16 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       When generated worlds and hierarchical splice simulations execute while varying one seed dimension at a time and shrinking failing triples
       Then varying only the fault seed preserves the generated WorkflowNet topology and scheduler policy identically while changing injected faults
       And varying only the schedule seed preserves the generated WorkflowNet topology identically while independently exploring scheduling policies
-      And per-dimension shrinking converges monotonically to the exact minimal failing three-seed triple with structured reporting in simulation and sweep reports
+      And per-dimension shrinking converges monotonically to the exact minimal failing three-seed triple while preserving the normalized failure class rather than substituting a different error class, with structured reporting in simulation and sweep reports
 
   Rule: Strict default DST oracles fail closed on cancel lineage, splice isolation, worker ownership, stranded jobs, secret echo, working directory, and fault-fired floors
 
     @SIM-24 @DST
     Scenario: Strict default simulation oracles reject injected defects and pass across chaos runs
       Given strict default DST oracles enabled across simulation drivers and negative-control defect fixtures
-      When chaos simulations run alongside negative-control probes for cancel lineage, splice revision collision, worker ownership retention, stranded non-terminal Jobs, secret echo, working directory mismatch, and under-fired fault sweeps
+      When chaos simulations run alongside negative-control probes for cancel lineage, splice revision collision, worker ownership retention, stranded non-terminal Jobs, partial-secret echo and exact redaction, typed simulated-crash sentinels, real ENOSPC exhaustion verification, process-group and scoped-path leak isolation, stale-success expansion release, working directory mismatch, and under-fired fault sweeps
       Then every valid chaos simulation satisfies all strict default oracles cleanly
-      And every negative-control defect fails closed with its exact typed oracle error
+      And every negative-control defect fails closed with its exact typed oracle error while unrelated panics are never swallowed as simulated crashes
 
   Rule: Tier 0 direct reference models and precondition-aware kernel fuzzing enforce boundary conformance
 
@@ -258,17 +258,18 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And Atlas combinators, multi-version catalogs, RoutingPolicy resolution, WorkflowCostSummary identities, and built-in SDLC patterns satisfy every algebraic law
 
     @SIM-27 @DST
-    Scenario: Durable file-store multi-crash recovery, torn trailing log lines, and artifact-store parity fail closed
+    Scenario: Durable file-store multi-crash recovery, power-loss disk modeling, torn trailing log lines, and artifact-store parity fail closed
       Given a durable on-disk SessionPersistence directory with an EventLog, ContextStore log, and content-addressed artifact store
-      When multi-crash disk reopen sessions, torn trailing JSONL probes, artifact parity writes, and hostile filesystem damage probes execute across bounded seed windows
-      Then every multi-crash session recovers cleanly with replay confluence and zero stranded jobs
+      When multi-crash disk reopen sessions, sync-probe power-loss recordings under Posix and journaled directory ordering, torn trailing JSONL probes, artifact parity writes, and hostile filesystem damage probes execute across bounded seed windows
+      Then every multi-crash and sampled power-loss disk state preserves all acknowledged Facts, recovers cleanly with replay confluence and zero stranded jobs, and refuses to excuse unrelated non-storage errors behind a failed sync
       And torn trailing JSONL lines are detected and healed with exact log parity while tampered artifact digests, directory blockers, oversized blobs, and unsupported future format versions fail closed
       And every valid artifact payload reads identically across the writable file store, memory reference store, and read-only reopened store
 
     @SIM-28 @DST
-    Scenario: Simulated-clock deadlines, deterministic drain waits, ordered per-job reports, cancel tokens, provider JSON edge cases, and Coordinator misuse boundaries hold
-      Given simulated-clock worker deadlines, a simulated DrainWaitPort advancing virtual time without wall-clock sleeps, an ordered per-job report decorator with cancel-token enforcement, provider wire parsers, and Coordinator recovery misuse probes
-      When the clock-deadline, ordered-report cancel-token, provider JSON edge, and Coordinator misuse tracks execute across bounded seed windows
-      Then deadlines never time out early, never succeed after timeout, hold worker ownership until stop confirmation, honor routed working directories, and avoid echoing secrets
+    Scenario: Simulated-clock deadlines, virtual-time orphan draining, ordered per-job reports across worker replacement, real child stop confirmation, cancel tokens, provider JSON edge cases, and Coordinator misuse boundaries hold
+      Given simulated-clock worker deadlines, a simulated DrainWaitPort driving virtual-time OrphanPool drains without wall-clock sleeps, an ordered per-job report decorator with worker crash-and-replacement recovery and cancel-token enforcement, bounded real child process providers, provider wire parsers, and Coordinator recovery misuse probes
+      When the clock-deadline, port-lifecycle orphan-drain, ordered-report cancel-token, real-process stop-confirmation, provider JSON edge, and Coordinator misuse tracks execute across bounded seed windows
+      Then deadlines never time out early, never succeed after timeout, hold worker ownership until stop confirmation, honor routed working directories, and avoid echoing full or partial secrets
+      And virtual-time OrphanPool draining drives bounded retry backoffs to completion without real sleeps, real child processes confirm stop termination with isolated process-group leak checks, and replaced ordered-report workers resume per-job cursors cleanly after refusal
       And out-of-order reports buffer up to capacity and deliver in strict ascending order while mismatched cancel acknowledgements and Coordinator misuse calls fail without mutating accepted state, and all forwarding simulation WorkerPort wrappers implement required port methods explicitly with zero silent fail-open defaults
       And valid provider JSON envelopes parse identically while hostile JSON payloads reject deterministically without leaking secrets
