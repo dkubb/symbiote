@@ -25,6 +25,7 @@ mod producer;
 mod rejected_reasons;
 mod report_cursors;
 mod soft_limit;
+pub mod sync_probe;
 mod temp_id;
 mod worker;
 

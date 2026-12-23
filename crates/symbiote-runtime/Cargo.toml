@@ -15,8 +15,10 @@ tier = 2
 verify = true
 
 [features]
-default = ["serde"]
-verus   = [
+default    = ["serde"]
+# Lets tests and simulators observe, fail, or sequence durable file/directory syncs.
+sync-probe = []
+verus      = [
     "verin/verus",
     "symbiote-petri/verus",
     "symbiote-event-log/verus",
