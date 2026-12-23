@@ -3538,14 +3538,22 @@ mod threaded_http_transport_spawner {
                 ])));
                 let mut spawner =
                     ThreadedHttpTransportSpawner::new(MatrixThreadedTransport { modes });
+                let mut spawn = |budget_ms: Option<u64>| {
+                    let handle = match budget_ms {
+                        None => spawner.spawn_post_json(&req),
+                        Some(ms) => spawner.spawn_post_json_with_budget(&req, ms),
+                    };
+                    assert!(handle.is_ok(), "not spawned: {handle:?}");
+                    handle
+                };
 
-                if let Ok(mut h) = spawner.spawn_post_json(&req) {
+                if let Ok(mut h) = spawn(None) {
                     assert!(matches!(wait_until_exit(&mut h), Ok(Some(_))));
                 }
-                if let Ok(mut h) = spawner.spawn_post_json(&req) {
+                if let Ok(mut h) = spawn(None) {
                     assert!(matches!(wait_until_exit(&mut h), Err(TransportError::IoFailed(_))));
                 }
-                if let Ok(mut h) = spawner.spawn_post_json(&req) {
+                if let Ok(mut h) = spawn(None) {
                     assert!(matches!(
                         wait_until_exit(&mut h),
                         Err(TransportError::UnconfirmedTermination(_))
@@ -3553,10 +3561,16 @@ mod threaded_http_transport_spawner {
                     assert!(format!("{h:?}").contains("has_unconfirmed_stop: true"));
                     assert_eq!(h.poll_stop_status(), HttpStopStatus::Inconclusive);
                     cancel_ok.store(true, AtomicOrdering::Release);
+                    // The cancel succeeds, but the handle still can't say that its exchange stopped.
+                    assert!(matches!(h.cancel(), Err(TransportError::UnconfirmedTermination(_))));
+                    assert_eq!(h.poll_stop_status(), HttpStopStatus::Inconclusive);
+                    if let Ok(mut status) = stop_status.lock() {
+                        *status = HttpStopStatus::ConfirmedStopped;
+                    }
                     assert_eq!(h.cancel(), Ok(()));
                     assert_eq!(h.poll_stop_status(), HttpStopStatus::ConfirmedStopped);
                 }
-                if let Ok(mut h) = spawner.spawn_post_json(&req) {
+                if let Ok(mut h) = spawn(None) {
                     assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
                     assert!(h.cancel().is_err());
                     let _ = release_tx.send(());
@@ -3566,7 +3580,7 @@ mod threaded_http_transport_spawner {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
-                if let Ok(mut h) = spawner.spawn_post_json_with_budget(&req, 0) {
+                if let Ok(mut h) = spawn(Some(0)) {
                     assert!(matches!(wait_until_exit(&mut h), Err(TransportError::TimedOut(_))));
                 }
                 for _ in 0..8 {

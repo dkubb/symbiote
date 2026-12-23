@@ -32,7 +32,7 @@ use vstd::prelude::{Seq, View, int, reveal_strlit};
 use crate::config::{
     BearerToken, EndpointUrl, GeminiApiKey, MAX_TIMEOUT_SECS, TimeoutSecs, timeout_secs_from_u16,
 };
-use crate::exchange_end::ExchangeEnd;
+use crate::exchange_end::{ExchangeEnd, ExchangeStopped};
 
 /// Canonical `curl` exit code for operation timeout (`CURLE_OPERATION_TIMEDOUT`).
 const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
@@ -1252,6 +1252,10 @@ pub trait SpawnedHttpRequest: Send {
 
     /// Cancel the active HTTP exchange (idempotent once completed).
     ///
+    /// `Ok` means that nothing of the exchange is left running, not only that it was asked to
+    /// stop. From then on [`Self::poll_stop_status`] must confirm the stop: if the two disagree
+    /// for a handle that came with a failed call, the status decides and the `Job` stays held.
+    ///
     /// # Errors
     ///
     /// Returns [`TransportError`] if terminating or aborting the active
@@ -1260,6 +1264,10 @@ pub trait SpawnedHttpRequest: Send {
 
     /// Non-destructively probe whether this handle's underlying exchange has
     /// confirmed termination, without issuing additional cancellation attempts.
+    ///
+    /// The default only asks [`Self::try_poll`], so it can confirm a stop only with a response. A
+    /// cancelled exchange has none. So an implementation that keeps the default can't confirm
+    /// a stop after a cancel, and a `Job` that waits for that status stays held.
     #[must_use]
     fn poll_stop_status(&mut self) -> HttpStopStatus {
         match self.try_poll() {
@@ -2207,7 +2215,7 @@ fn reap_joined_http_worker_with_signal(
 
 enum ThreadedHttpStopState {
     Running,
-    ConfirmedStopped,
+    ConfirmedStopped(ExchangeStopped),
     UnconfirmedWithHandle(BoxedSpawnedHttpRequest),
     UnconfirmedPermanent,
 }
@@ -2232,7 +2240,7 @@ impl fmt::Debug for ThreadedHttpHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ThreadedHttpHandle")
             .field("cancelled", &self.is_cancelled())
-            .field("completed", &matches!(self.state, ThreadedHttpStopState::ConfirmedStopped))
+            .field("completed", &matches!(self.state, ThreadedHttpStopState::ConfirmedStopped(_)))
             .field(
                 "has_unconfirmed_stop",
                 &matches!(
@@ -2264,8 +2272,8 @@ impl ThreadedHttpHandle {
     fn absorb_outcome_from_receiver(&mut self) -> Option<Result<HttpResponse, TransportError>> {
         let end = self.receiver.take().and_then(|rx| rx.try_recv().ok());
         match end.unwrap_or(ExchangeEnd::panicked()) {
-            ExchangeEnd::Stopped(result) => {
-                self.state = ThreadedHttpStopState::ConfirmedStopped;
+            ExchangeEnd::Stopped(stopped, result) => {
+                self.state = ThreadedHttpStopState::ConfirmedStopped(stopped);
                 result
             }
             ExchangeEnd::Unconfirmed(exchange) => {
@@ -2286,20 +2294,19 @@ impl ThreadedHttpHandle {
             drop(self.absorb_outcome_from_receiver());
         }
         match &mut self.state {
-            ThreadedHttpStopState::ConfirmedStopped => HttpStopStatus::ConfirmedStopped,
+            ThreadedHttpStopState::ConfirmedStopped(_) => HttpStopStatus::ConfirmedStopped,
             ThreadedHttpStopState::UnconfirmedWithHandle(stop) => {
-                let status = if after_cancel_exhaustion {
-                    stop.poll_stop_status_after_cancel_exhaustion()
+                let asked = if after_cancel_exhaustion {
+                    ExchangeStopped::by_status_after_cancel_exhaustion(stop)
                 } else {
-                    stop.poll_stop_status()
+                    ExchangeStopped::by_status(stop)
                 };
-                match status {
-                    HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
-                        self.state = ThreadedHttpStopState::ConfirmedStopped;
+                match asked {
+                    Ok(stopped) => {
+                        self.state = ThreadedHttpStopState::ConfirmedStopped(stopped);
                         HttpStopStatus::ConfirmedStopped
                     }
-                    HttpStopStatus::StillRunning => HttpStopStatus::StillRunning,
-                    HttpStopStatus::Inconclusive => HttpStopStatus::Inconclusive,
+                    Err(status) => status,
                 }
             }
             ThreadedHttpStopState::UnconfirmedPermanent | ThreadedHttpStopState::Running => {
@@ -2312,7 +2319,7 @@ impl ThreadedHttpHandle {
 impl SpawnedHttpRequest for ThreadedHttpHandle {
     fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
         match self.state {
-            ThreadedHttpStopState::ConfirmedStopped => {
+            ThreadedHttpStopState::ConfirmedStopped(_) => {
                 return Err(TransportError::IoFailed("HTTP handle already completed".to_owned()));
             }
             ThreadedHttpStopState::UnconfirmedWithHandle(_)
@@ -2346,10 +2353,10 @@ impl SpawnedHttpRequest for ThreadedHttpHandle {
             drop(self.absorb_outcome_from_receiver());
         }
         match &mut self.state {
-            ThreadedHttpStopState::ConfirmedStopped => Ok(()),
+            ThreadedHttpStopState::ConfirmedStopped(_) => Ok(()),
             ThreadedHttpStopState::UnconfirmedWithHandle(stop) => {
-                stop.cancel()?;
-                self.state = ThreadedHttpStopState::ConfirmedStopped;
+                let stopped = ExchangeStopped::by_cancel(stop)?;
+                self.state = ThreadedHttpStopState::ConfirmedStopped(stopped);
                 Ok(())
             }
             ThreadedHttpStopState::UnconfirmedPermanent | ThreadedHttpStopState::Running => {

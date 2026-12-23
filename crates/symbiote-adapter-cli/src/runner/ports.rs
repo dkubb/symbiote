@@ -393,6 +393,10 @@ pub trait SpawnedProcess: Send {
 
     /// Terminate the executing child process (idempotent once terminated).
     ///
+    /// `Ok` means that nothing of the process is left running, not only that it was asked to
+    /// stop. From then on [`Self::poll_stop_status`] must confirm the stop: if the two disagree
+    /// for a handle that came with a failed run, the status decides and the `Job` stays held.
+    ///
     /// # Errors
     ///
     /// Returns [`ProcessError`] if terminating the child fails unexpectedly.
@@ -406,6 +410,9 @@ pub trait SpawnedProcess: Send {
     /// [`ProcessStopStatus::ConfirmedWithOutput`], or
     /// [`ContainmentTier::FullContainment`] outcome (or destructively invoke
     /// [`Self::try_wait`]) without an explicit confirmation implementation.
+    ///
+    /// So an implementation that keeps the default can never confirm a stop, also not after a
+    /// kill that succeeded, and a `Job` that waits for that status stays held.
     #[must_use]
     fn poll_stop_status(&mut self) -> ProcessStopStatus {
         ProcessStopStatus::Inconclusive

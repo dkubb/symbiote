@@ -875,7 +875,7 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
                     drop(self.unconfirmed_stops.insert(job_id, stop));
                     return None;
                 }
-                Ok(err) => {
+                Ok((err, _)) => {
                     return Some(WorkerReport::Failed {
                         job: job_id,
                         reason: map_transport_error(&err),
@@ -1816,7 +1816,7 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
                                 ),
                             )
                         }
-                        Ok(err) => {
+                        Ok((err, _)) => {
                             self.reports.push_back(WorkerReport::Failed {
                                 job: job.job_id,
                                 reason: map_transport_error(&err),

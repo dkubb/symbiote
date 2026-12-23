@@ -8849,6 +8849,70 @@ mod threaded_process_spawner {
         assert_eq!(checked, Some(()));
     }
 
+    /// Stops at once, and its status also gives the output.
+    struct StoppedWithOutput;
+
+    impl SpawnedProcess for StoppedWithOutput {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+
+        fn poll_stop_status(&mut self) -> ProcessStopStatus {
+            ProcessStopStatus::ConfirmedWithOutput {
+                output: ProcessOutput::new(ProcessExit::SUCCESS, "out", ""),
+                termination: ConfirmedTermination::from_reaped_group(
+                    ContainmentTier::ProcessGroupOnly,
+                    SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                ),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct LeavesStoppedWithOutput;
+
+    impl ProcessRunner for LeavesStoppedWithOutput {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            Err(ProcessError::NoScriptedResponse)
+        }
+
+        fn run_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, crate::ProcessFailure> {
+            Err(crate::ProcessFailure::with_unconfirmed_stop(
+                ProcessError::UnconfirmedTermination("may still run".to_owned()),
+                crate::BoxedSpawnedProcess::new(Box::new(StoppedWithOutput)),
+            ))
+        }
+    }
+
+    #[test]
+    fn stop_that_comes_with_an_output_is_confirmed_by_the_threaded_handle() {
+        let asks: [fn(&mut crate::ThreadedProcessHandle) -> bool; 3] = [
+            |handle| handle.kill().is_ok() && handle.poll_stop_status().is_confirmed(),
+            |handle| handle.poll_stop_status().is_confirmed(),
+            |handle| handle.poll_stop_status_after_kill_exhaustion().is_confirmed(),
+        ];
+        for ask in asks {
+            let checked = sample_spec("cli", &[], "").and_then(|spec| {
+                let mut spawner = ThreadedProcessSpawner::new(LeavesStoppedWithOutput);
+                let mut handle = spawner.spawn(&spec).ok()?;
+                let ended = poll_until_done(&mut handle, Duration::from_secs(10));
+                assert!(matches!(ended, Err(ProcessError::UnconfirmedTermination(_))));
+                Some(ask(&mut handle))
+            });
+            assert_eq!(checked, Some(true));
+        }
+    }
+
     #[test]
     fn threaded_handle_preserves_unconfirmed_stop_from_runner() {
         use std::sync::atomic::{AtomicU8, Ordering};

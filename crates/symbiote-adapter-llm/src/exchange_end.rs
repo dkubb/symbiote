@@ -1,6 +1,51 @@
 //! What the end of a transport call proves about the exchange that it may have started.
 
-use crate::transport::{BoxedSpawnedHttpRequest, HttpResponse, TransportError, TransportFailure};
+use crate::transport::{
+    BoxedSpawnedHttpRequest, HttpResponse, HttpStopStatus, SpawnedHttpRequest as _, TransportError,
+    TransportFailure,
+};
+
+/// Proof that nothing of an exchange is left running.
+///
+/// The field is private, so only this module can make one, and only from what a call or the
+/// status of a stop handle said. That the thread of the call is gone proves nothing: it may have
+/// panicked. A cancel that succeeded is not enough: if the status of the handle contradicts it,
+/// the status decides.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ExchangeStopped(());
+
+impl ExchangeStopped {
+    /// Ask `stop` whether its exchange has stopped, and return what it says if it has not.
+    pub(crate) fn by_status(stop: &mut BoxedSpawnedHttpRequest) -> Result<Self, HttpStopStatus> {
+        Self::of_status(stop.poll_stop_status())
+    }
+
+    /// As [`Self::by_status`], after the last attempt to cancel the exchange.
+    pub(crate) fn by_status_after_cancel_exhaustion(
+        stop: &mut BoxedSpawnedHttpRequest,
+    ) -> Result<Self, HttpStopStatus> {
+        Self::of_status(stop.poll_stop_status_after_cancel_exhaustion())
+    }
+
+    /// Cancel the exchange behind `stop`, and then ask whether it has stopped.
+    pub(crate) fn by_cancel(stop: &mut BoxedSpawnedHttpRequest) -> Result<Self, TransportError> {
+        stop.cancel()?;
+        Self::by_status(stop).map_err(|_| {
+            TransportError::UnconfirmedTermination(
+                "stop handle did not confirm termination after cancel".to_owned(),
+            )
+        })
+    }
+
+    fn of_status(status: HttpStopStatus) -> Result<Self, HttpStopStatus> {
+        match status {
+            HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_) => {
+                Ok(Self(()))
+            }
+            HttpStopStatus::StillRunning | HttpStopStatus::Inconclusive => Err(status),
+        }
+    }
+}
 
 /// A call that may have left its exchange behind.
 #[derive(Debug)]
@@ -32,9 +77,11 @@ impl TransportFailure {
     /// All code that frees the capacity of a failed exchange must ask here. A
     /// [`TransportFailure::Terminal`] is not enough: anyone can build one around an error that
     /// says the opposite.
-    pub(crate) fn confirm_stop(self) -> Result<TransportError, UnconfirmedExchange> {
+    pub(crate) fn confirm_stop(
+        self,
+    ) -> Result<(TransportError, ExchangeStopped), UnconfirmedExchange> {
         match self {
-            Self::Terminal(error) if error.confirms_stop() => Ok(error),
+            Self::Terminal(error) if error.confirms_stop() => Ok((error, ExchangeStopped(()))),
             Self::Terminal(error) => Err(UnconfirmedExchange { error, stop_handle: None }),
             Self::Unconfirmed { error, stop_handle } => {
                 Err(UnconfirmedExchange { error, stop_handle })
@@ -49,7 +96,7 @@ impl TransportFailure {
 /// transport, doesn't take it back: the call had already said that nothing is left of the exchange.
 pub(crate) enum ExchangeEnd {
     /// Nothing is left running. There is no result if the call was skipped or cancelled.
-    Stopped(Option<Result<HttpResponse, TransportError>>),
+    Stopped(ExchangeStopped, Option<Result<HttpResponse, TransportError>>),
     /// The exchange may still run.
     Unconfirmed(UnconfirmedExchange),
 }
@@ -58,8 +105,8 @@ impl ExchangeEnd {
     /// Take in what a transport call returned. `Ok(None)` also stands for a skipped call.
     pub(crate) fn of_call(returned: Result<Option<HttpResponse>, TransportFailure>) -> Self {
         match returned.map_err(TransportFailure::confirm_stop) {
-            Ok(response) => Self::Stopped(response.map(Ok)),
-            Err(Ok(error)) => Self::Stopped(Some(Err(error))),
+            Ok(response) => Self::Stopped(ExchangeStopped(()), response.map(Ok)),
+            Err(Ok((error, stopped))) => Self::Stopped(stopped, Some(Err(error))),
             Err(Err(exchange)) => Self::Unconfirmed(exchange),
         }
     }
@@ -75,7 +122,7 @@ impl ExchangeEnd {
     /// Drop the result of a cancelled call, but keep what is known about its exchange.
     pub(crate) fn without_result(self) -> Self {
         match self {
-            Self::Stopped(_) => Self::Stopped(None),
+            Self::Stopped(stopped, _) => Self::Stopped(stopped, None),
             Self::Unconfirmed(exchange) => Self::Unconfirmed(exchange),
         }
     }
