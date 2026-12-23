@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use symbiote_runtime::{
-    BoundedResourceKind, ClockPort as _, ManualClock, RecordingSoftLimitObserver, SoftLimitCrossing,
+    BoundedResourceKind, ClockPort as _, DrainWaitKind, ManualClock, ManualDrainWait,
+    RecordingSoftLimitObserver, SoftLimitCrossing,
 };
 
-use super::{FailedTries, LastStop, Next, Orphan, OrphanPool, Task};
+use super::{FailedTries, LastStop, Next, Orphan, OrphanDrainStep, OrphanPool, Task};
 
 type Pool = Arc<OrphanPool<Arc<ManualClock>>>;
 
@@ -358,4 +359,38 @@ fn last_handle_goes_to_the_pool_unless_its_run_has_stopped() {
         }
         assert_eq!(tries.load(Ordering::Acquire), expected_tries);
     }
+}
+
+#[test]
+fn inline_pool_drives_exponential_backoff_through_drain_wait_port_without_threads() {
+    let clock = Arc::new(ManualClock::new());
+    let wait = Arc::new(ManualDrainWait::new(Arc::clone(&clock)));
+    let pool = OrphanPool::with_clock_and_wait(Arc::clone(&clock), Arc::clone(&wait));
+    assert_eq!(pool.orphan_count(), 0);
+    assert!(pool.admits_new_run_inline());
+    assert_eq!(pool.drain_step(), OrphanDrainStep::Empty);
+    assert!(pool.drain_until_empty(0));
+    assert_eq!(pool.clock().now().as_millis(), 0);
+    assert_eq!(pool.wait().total_wait_count(), 0);
+
+    let seen = Arc::new(Seen::default());
+    pool.adopt_inline(Box::new(Scripted {
+        clock: Arc::clone(&clock),
+        seen: Arc::clone(&seen),
+        stops_at: 12,
+        panics: Panics::Never,
+    }));
+    assert_eq!(pool.orphan_count(), 1);
+    assert_eq!(pool.drain_step(), OrphanDrainStep::Tried);
+    assert_eq!(pool.drain_step(), OrphanDrainStep::Waited(Duration::from_millis(10)));
+    assert!(!pool.drain_until_empty(1));
+    assert!(pool.drain_until_empty(1_000));
+    assert_eq!(pool.orphan_count(), 0);
+    assert_eq!(seen.tries(), 12);
+    assert_eq!(seen.drops(), 1);
+    assert_eq!(seen.told_many.load(Ordering::Acquire), 2);
+    assert!(wait.wait_count(DrainWaitKind::OrphanCleanup) > 10);
+    assert_eq!(wait.wait_count(DrainWaitKind::BlockedPoll), 0);
+    assert_eq!(wait.wait_count(DrainWaitKind::WorkerDrain), 0);
+    assert_eq!(clock.now().as_millis(), wait.total_waited_millis());
 }

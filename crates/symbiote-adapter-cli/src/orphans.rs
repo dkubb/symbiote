@@ -11,8 +11,8 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use symbiote_runtime::{
-    BoundedResourceKind, ClockPort, MonotonicInstant, SoftLimitObserver, SystemClock,
-    observe_resource_soft_limit,
+    BoundedResourceKind, ClockDrainWait, ClockPort, DrainWaitKind, DrainWaitPort, MonotonicInstant,
+    SoftLimitObserver, SystemClock, observe_resource_soft_limit,
 };
 
 use crate::runner::system_clock;
@@ -183,6 +183,17 @@ impl Queue {
     }
 }
 
+/// Result of one deterministic inline step on [`OrphanPool::drain_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrphanDrainStep {
+    /// Tried one due orphan once.
+    Tried,
+    /// No orphan was due yet; waited `Duration` via [`DrainWaitPort`].
+    Waited(Duration),
+    /// Queue is empty and zero orphans remain.
+    Empty,
+}
+
 /// What the worker does next.
 enum Next {
     Try(Kept),
@@ -193,27 +204,172 @@ enum Next {
 type Task = Box<dyn FnOnce() + Send + 'static>;
 type StartWorker<'a> = &'a mut dyn FnMut(Task) -> io::Result<()>;
 
-struct OrphanPool<Clk> {
-    queue: Mutex<Queue>,
-    clock: Clk,
+fn lock_queue(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
+    queue.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl<Clk: ClockPort + 'static> OrphanPool<Clk> {
+fn push_orphan_dyn(queue_lock: &Mutex<Queue>, clock: &dyn ClockPort, orphan: Box<dyn Orphan>) {
+    let due = clock.now();
+    let mut queue = lock_queue(queue_lock);
+    queue.waiting.push(Kept { orphan, due, pause: RetryPause::first() });
+    queue.peak = queue.peak.max(queue.orphans());
+}
+
+fn next_orphan_dyn(queue_lock: &Mutex<Queue>, clock: &dyn ClockPort) -> Next {
+    let now = clock.now();
+    let mut queue = lock_queue(queue_lock);
+    let first = queue.waiting.iter().enumerate().min_by_key(|(_, kept)| kept.due);
+    let Some((at, due)) = first.map(|(at, kept)| (at, kept.due)) else {
+        queue.worker_running = false;
+        return Next::Nothing;
+    };
+    if now.has_reached(due) {
+        queue.one_is_tried = true;
+        return Next::Try(queue.waiting.swap_remove(at));
+    }
+    let pause = due.saturating_duration_since(now).min(LOOK_EVERY_MS);
+    Next::Wait(Duration::from_millis(pause))
+}
+
+fn try_to_end_dyn(queue_lock: &Mutex<Queue>, clock: &dyn ClockPort, mut kept: Kept) {
+    // The orphan is injected. If it panics, it is kept, and the others get their turn.
+    let failed = kept.pause.failed_tries();
+    let ended = without_unwinding(|| kept.orphan.try_confirm_stopped(failed)).unwrap_or(false);
+    if ended {
+        let _dropped = without_unwinding(move || drop(kept));
+        lock_queue(queue_lock).one_is_tried = false;
+        return;
+    }
+    kept.due = clock.now().saturating_add_millis(kept.pause.as_millis());
+    kept.pause = kept.pause.next();
+    let mut queue = lock_queue(queue_lock);
+    queue.waiting.push(kept);
+    queue.one_is_tried = false;
+}
+
+fn drain_step_dyn(
+    queue_lock: &Mutex<Queue>,
+    clock: &dyn ClockPort,
+    wait: &dyn DrainWaitPort,
+) -> OrphanDrainStep {
+    match next_orphan_dyn(queue_lock, clock) {
+        Next::Try(kept) => {
+            try_to_end_dyn(queue_lock, clock, kept);
+            OrphanDrainStep::Tried
+        }
+        Next::Wait(pause) => {
+            wait.wait(DrainWaitKind::OrphanCleanup, pause);
+            OrphanDrainStep::Waited(pause)
+        }
+        Next::Nothing => OrphanDrainStep::Empty,
+    }
+}
+
+fn drain_until_empty_dyn(
+    queue_lock: &Mutex<Queue>,
+    clock: &dyn ClockPort,
+    wait: &dyn DrainWaitPort,
+    max_steps: usize,
+) -> bool {
+    for _ in 0..max_steps {
+        if drain_step_dyn(queue_lock, clock, wait) == OrphanDrainStep::Empty {
+            return true;
+        }
+    }
+    lock_queue(queue_lock).orphans() == 0
+}
+
+fn observe_queue_dyn(queue_lock: &Mutex<Queue>, observer: &mut dyn SoftLimitObserver) {
+    let most = BoundedResourceKind::UnconfirmedRuns.hard_ceiling() as usize;
+    let peak = lock_queue(queue_lock).peak;
+    // Runs that had started before the limit was reached can still leave orphans.
+    observe_resource_soft_limit(observer, BoundedResourceKind::UnconfirmedRuns, peak.min(most));
+}
+
+/// Bounded retry pool driving unconfirmed [`Orphan`] stop handles to confirmed
+/// termination with exponential backoff via injectable [`ClockPort`] and
+/// [`DrainWaitPort`] seams.
+pub struct OrphanPool<Clk, W = ClockDrainWait<Clk>> {
+    queue: Mutex<Queue>,
+    clock: Clk,
+    wait: W,
+}
+
+impl<Clk: ClockPort + Clone + 'static> OrphanPool<Clk, ClockDrainWait<Clk>> {
+    /// Construct an [`OrphanPool`] whose drain waits delegate to `clock` via
+    /// [`ClockDrainWait`].
+    #[must_use]
+    pub fn with_clock(clock: Clk) -> Arc<Self> {
+        let wait = ClockDrainWait::new(clock.clone());
+        Self::with_clock_and_wait(clock, wait)
+    }
+
+    #[cfg(test)]
     fn new(clock: Clk) -> Arc<Self> {
-        Arc::new(Self { queue: Mutex::default(), clock })
+        Self::with_clock(clock)
+    }
+}
+
+impl<Clk: ClockPort + 'static, W: DrainWaitPort + 'static> OrphanPool<Clk, W> {
+    /// Construct an [`OrphanPool`] driven by explicit [`ClockPort`] and
+    /// [`DrainWaitPort`] seams.
+    #[must_use]
+    pub fn with_clock_and_wait(clock: Clk, wait: W) -> Arc<Self> {
+        Arc::new(Self { queue: Mutex::default(), clock, wait })
+    }
+
+    /// Borrow the injected [`ClockPort`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &Clk {
+        &self.clock
+    }
+
+    /// Borrow the injected [`DrainWaitPort`].
+    #[inline]
+    #[must_use]
+    pub const fn wait(&self) -> &W {
+        &self.wait
     }
 
     fn lock_queue(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+        lock_queue(&self.queue)
+    }
+
+    /// Adopt `orphan` for deterministic inline draining without spawning an OS
+    /// worker thread.
+    pub fn adopt_inline(&self, orphan: Box<dyn Orphan>) {
+        push_orphan_dyn(&self.queue, &self.clock, orphan);
+    }
+
+    /// Return the current count of unconfirmed orphans held by this pool.
+    #[must_use]
+    pub fn orphan_count(&self) -> usize {
+        self.lock_queue().orphans()
+    }
+
+    /// Return `false` while this pool holds at least the hard-ceiling number of
+    /// orphans without spawning a background worker thread.
+    #[must_use]
+    pub fn admits_new_run_inline(&self) -> bool {
+        !are_too_many(self.orphan_count())
+    }
+
+    /// Execute one deterministic drain step: either try the longest-due orphan
+    /// once, wait via [`DrainWaitPort`] with [`DrainWaitKind::OrphanCleanup`],
+    /// or report [`OrphanDrainStep::Empty`].
+    pub fn drain_step(&self) -> OrphanDrainStep {
+        drain_step_dyn(&self.queue, &self.clock, &self.wait)
+    }
+
+    /// Drive deterministic inline draining for up to `max_steps`, returning
+    /// `true` once zero orphans remain.
+    pub fn drain_until_empty(&self, max_steps: usize) -> bool {
+        drain_until_empty_dyn(&self.queue, &self.clock, &self.wait, max_steps)
     }
 
     fn adopt(self: &Arc<Self>, orphan: Box<dyn Orphan>, start_worker: StartWorker<'_>) {
-        let due = self.clock.now();
-        {
-            let mut queue = self.lock_queue();
-            queue.waiting.push(Kept { orphan, due, pause: RetryPause::first() });
-            queue.peak = queue.peak.max(queue.orphans());
-        }
+        push_orphan_dyn(&self.queue, &self.clock, orphan);
         self.keep_worker(start_worker);
     }
 
@@ -241,58 +397,28 @@ impl<Clk: ClockPort + 'static> OrphanPool<Clk> {
     }
 
     fn run_worker(&self) {
-        loop {
-            match self.next() {
-                Next::Try(kept) => self.try_to_end(kept),
-                Next::Wait(pause) => self.clock.sleep(pause),
-                Next::Nothing => return,
-            }
-        }
+        while drain_step_dyn(&self.queue, &self.clock, &self.wait) != OrphanDrainStep::Empty {}
     }
 
-    /// Take the orphan that has been due the longest.
+    #[cfg(test)]
     fn next(&self) -> Next {
-        let now = self.clock.now();
-        let mut queue = self.lock_queue();
-        let first = queue.waiting.iter().enumerate().min_by_key(|(_, kept)| kept.due);
-        let Some((at, due)) = first.map(|(at, kept)| (at, kept.due)) else {
-            queue.worker_running = false;
-            return Next::Nothing;
-        };
-        if now.has_reached(due) {
-            queue.one_is_tried = true;
-            return Next::Try(queue.waiting.swap_remove(at));
-        }
-        let pause = due.saturating_duration_since(now).min(LOOK_EVERY_MS);
-        Next::Wait(Duration::from_millis(pause))
+        next_orphan_dyn(&self.queue, &self.clock)
     }
 
-    fn try_to_end(&self, mut kept: Kept) {
-        // The orphan is injected. If it panics, it is kept, and the others get their turn.
-        let failed = kept.pause.failed_tries();
-        let ended = without_unwinding(|| kept.orphan.try_confirm_stopped(failed)).unwrap_or(false);
-        if ended {
-            let _dropped = without_unwinding(move || drop(kept));
-            self.lock_queue().one_is_tried = false;
-            return;
-        }
-        kept.due = self.clock.now().saturating_add_millis(kept.pause.as_millis());
-        kept.pause = kept.pause.next();
-        let mut queue = self.lock_queue();
-        queue.waiting.push(kept);
-        queue.one_is_tried = false;
+    #[cfg(test)]
+    fn try_to_end(&self, kept: Kept) {
+        try_to_end_dyn(&self.queue, &self.clock, kept);
     }
 
-    fn observe(&self, observer: &mut dyn SoftLimitObserver) {
-        let most = BoundedResourceKind::UnconfirmedRuns.hard_ceiling() as usize;
-        let peak = self.lock_queue().peak;
-        // Runs that had started before the limit was reached can still leave orphans.
-        observe_resource_soft_limit(observer, BoundedResourceKind::UnconfirmedRuns, peak.min(most));
+    /// Report peak orphan occupancy to `observer` against
+    /// [`BoundedResourceKind::UnconfirmedRuns`].
+    pub fn observe(&self, observer: &mut dyn SoftLimitObserver) {
+        observe_queue_dyn(&self.queue, observer);
     }
 }
 
-static ORPHANS: LazyLock<Arc<OrphanPool<SystemClock>>> =
-    LazyLock::new(|| OrphanPool::new(system_clock()));
+static ORPHANS: LazyLock<Arc<OrphanPool<SystemClock, ClockDrainWait<SystemClock>>>> =
+    LazyLock::new(|| OrphanPool::with_clock(system_clock()));
 
 fn start_worker(task: Task) -> io::Result<()> {
     thread::Builder::new().name("symbiote-orphans".to_owned()).spawn(task).map(drop)
