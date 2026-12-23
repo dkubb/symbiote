@@ -26,6 +26,10 @@ use crate::status::{StatusDisposition, inspect_session_status};
 
 static RECONCILE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Minimal bindings that `run-plan` publishes before it appends `SessionStarted`.
+const MINIMAL_PLAN_BINDINGS: &str =
+    r#"{"format_version":2,"filter":"runnable","capacity":1,"bindings":[]}"#;
+
 pub(super) struct TempReconcileDir {
     path: PathBuf,
 }
@@ -38,7 +42,10 @@ impl TempReconcileDir {
             let seq = RECONCILE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = base.join(format!("symbiote-reconcile-{label}-{pid}-{seq}"));
             match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
+                Ok(()) => {
+                    fs::write(path.join("plan_bindings.json"), MINIMAL_PLAN_BINDINGS)?;
+                    return Ok(Self { path });
+                }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
             }
@@ -1645,6 +1652,32 @@ mod reconcile_rationale_provenance {
                 res,
                 Err(AppError::Runtime(symbiote_runtime::RuntimeError::Store(_)))
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reconcile_fails_closed_without_writing_when_plan_bindings_is_missing() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("reconcile-missing-bindings").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            fs::remove_file(tmp.path.join("plan_bindings.json")).ok()?;
+            let before = snapshot_dir(&tmp.path)?;
+            let ev = ReconcileEvidence::from_str("operator check").ok()?;
+            let res = reconcile_session_jobs(&ReconcileOptions {
+                state_dir,
+                target: ReconcileTarget::All,
+                evidence: ev,
+                format: OutputFormat::Json,
+            });
+            assert!(matches!(
+                res,
+                Err(AppError::InvalidConfig { field: "state_dir", detail })
+                    if detail.contains("without persisted `plan_bindings.json`")
+            ));
+            assert_eq!(snapshot_dir(&tmp.path)?, before);
             Some(())
         })();
         assert_eq!(checked, Some(()));

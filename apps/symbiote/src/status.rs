@@ -738,7 +738,8 @@ fn collect_job_summaries<A: ArtifactStore>(
 /// # Errors
 ///
 /// Returns [`AppError`] if `state_dir` does not exist, `event_log.jsonl` is
-/// missing or corrupt, or replaying accepted/rejected events fails kernel checks.
+/// missing or corrupt, replaying accepted/rejected events fails kernel checks, or
+/// `plan_bindings.json` is invalid, or missing after `SessionStarted`.
 pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusSummary, AppError> {
     let persistence =
         SessionPersistence::open_readonly(state_dir.as_str()).map_err(RuntimeError::Store)?;
@@ -755,7 +756,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
         Some(&provenance),
     )?;
     let plan =
-        crate::plan_runner::load_persisted_status_plan(std::path::Path::new(state_dir.as_str()))?;
+        crate::plan_runner::load_status_plan(std::path::Path::new(state_dir.as_str()), view)?;
     let context_status = validated.context_status();
     let disposition =
         classify_status_disposition(view, jobs.as_slice(), writer_lock, &plan, context_status);

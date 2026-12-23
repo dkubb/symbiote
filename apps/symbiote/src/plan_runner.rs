@@ -48,7 +48,9 @@ pub use self::types::{
     PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, load_and_compile_plan,
 };
 
-pub(crate) use self::bindings::{PersistedStatusPlan, load_persisted_status_plan};
+pub(crate) use self::bindings::{
+    PersistedStatusPlan, load_persisted_status_plan, load_status_plan,
+};
 #[cfg(test)]
 pub(crate) use self::resume::replay_with_context_fallback;
 pub(crate) use self::resume::restore_rejected_ids;

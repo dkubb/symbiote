@@ -7380,8 +7380,14 @@ tasks:
             let tmp = TempPlanDir::new("status-plan-fv").ok()?;
             let dir = &tmp.path;
 
-            // Missing file returns legacy default capacity 1 and zero synthetic steps.
-            let default_plan = super::super::load_persisted_status_plan(dir).ok()?;
+            // A missing file fails closed once a session has started, and returns the
+            // legacy default (capacity 1, zero synthetic steps) before that.
+            assert!(matches!(
+                super::super::load_persisted_status_plan(dir),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+            let unstarted = symbiote_kernel::ExecutionState::new();
+            let default_plan = super::super::load_status_plan(dir, unstarted.view()).ok()?;
             assert_eq!(default_plan.capacity(), Capacity::const_new::<1>());
             assert!(!default_plan.is_synthetic_step(
                 symbiote_kernel::ROOT_SCOPE_ID,

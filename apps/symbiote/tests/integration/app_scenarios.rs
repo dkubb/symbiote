@@ -4560,10 +4560,17 @@ fn assert_app_28_damaged_bindings_fail_closed(
         format: OutputFormat::Json,
     };
     for (payload, expected_field) in [
-        (r#"{"format_version":2,"filter":"runnable","bindings":[]}"#, "capacity"),
-        (r#"{"format_version":2,"filter":"runnable","capacity":3"#, "state_dir"),
+        (Some(r#"{"format_version":2,"filter":"runnable","bindings":[]}"#), "capacity"),
+        (Some(r#"{"format_version":2,"filter":"runnable","capacity":3"#), "state_dir"),
+        (None, "state_dir"),
     ] {
-        fs::write(&bindings_path, payload).ok()?;
+        if let Some(payload) = payload {
+            fs::write(&bindings_path, payload).ok()?;
+        } else {
+            fs::remove_file(&bindings_path).ok()?;
+        }
+        let event_log_path = PathBuf::from(state_dir.as_str()).join("event_log.jsonl");
+        let events_before = fs::read(&event_log_path).ok()?;
         assert!(matches!(
             inspect_session_status(state_dir),
             Err(AppError::InvalidConfig { field, .. }) if field == expected_field
@@ -4581,6 +4588,7 @@ fn assert_app_28_damaged_bindings_fail_closed(
             ),
             Err(AppError::InvalidConfig { field, .. }) if field == expected_field
         ));
+        assert_eq!(fs::read(&event_log_path).ok()?, events_before);
     }
     Some(())
 }
@@ -5810,6 +5818,11 @@ fn seed_app_37_in_doubt_session(state_dir: &Path) -> Option<()> {
         CapabilityId::const_new::<1000>(),
         vec![CapabilityId::const_new::<1001>(), CapabilityId::const_new::<1002>()],
         CapabilityId::const_new::<1003>(),
+    )
+    .ok()?;
+    fs::write(
+        state_dir.join("plan_bindings.json"),
+        r#"{"format_version":2,"filter":"runnable","capacity":2,"bindings":[]}"#,
     )
     .ok()?;
     let persistence = symbiote_runtime::SessionPersistence::open(state_dir).ok()?;

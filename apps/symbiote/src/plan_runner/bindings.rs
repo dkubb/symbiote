@@ -10,7 +10,7 @@ use symbiote_adapter_cli::{
     ChildEnvPolicyError, CliExecutionMode, OperationalEnvVarName, SecretEnvVarName, WorkingDir,
 };
 use symbiote_adapter_llm::ModelName;
-use symbiote_kernel::{CapabilityId, ROOT_SCOPE_ID, ScopeInstanceId};
+use symbiote_kernel::{CapabilityId, ExecutionView, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::TransitionId;
 use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
 use symbiote_runtime::{
@@ -412,9 +412,9 @@ pub(crate) struct PersistedStatusPlan {
 
 impl PersistedStatusPlan {
     /// Construct the legacy default plan view (`Capacity(1)` and zero synthetic steps)
-    /// used when `plan_bindings.json` is absent.
+    /// used when no `Session` has started, so `plan_bindings.json` may not be published yet.
     #[must_use]
-    pub(crate) fn legacy_default() -> Self {
+    fn legacy_default() -> Self {
         Self {
             run_config: PersistedRunConfig::Legacy(LegacySessionRunConfig::legacy_default()),
             synthetic_steps: BTreeSet::new(),
@@ -1379,13 +1379,33 @@ pub(super) fn load_plan_bindings(state_dir: &Path) -> Result<DecodedPlanBindings
     })
 }
 
-/// Load and validate `plan_bindings.json` read-only for `sym status` and `sym reconcile`,
-/// returning [`PersistedStatusPlan::legacy_default`] only when the file does not exist.
+/// Load and validate `plan_bindings.json` read-only for a started `Session` in
+/// `sym status` and `sym reconcile`.
+///
+/// Fresh runs publish `plan_bindings.json` before appending `SessionStarted`, so a
+/// started `Session` without the file is damaged and fails closed with the same error
+/// as `run-plan --resume`.
 pub(crate) fn load_persisted_status_plan(
     state_dir: &Path,
 ) -> Result<PersistedStatusPlan, AppError> {
-    match load_plan_bindings_optional(state_dir)? {
-        Some(decoded) => Ok(PersistedStatusPlan::from_bindings(&decoded)),
-        None => Ok(PersistedStatusPlan::legacy_default()),
+    load_plan_bindings(state_dir).map(|decoded| PersistedStatusPlan::from_bindings(&decoded))
+}
+
+/// Load `plan_bindings.json` read-only for the directory whose log gave `view`.
+///
+/// A crash between creating the logs and publishing the bindings legitimately leaves the
+/// file absent before `SessionStarted`, so absence then yields
+/// [`PersistedStatusPlan::legacy_default`]. A present file is still validated. This is the
+/// only way to that default, and it is closed once `view` shows a started `Session`.
+pub(crate) fn load_status_plan(
+    state_dir: &Path,
+    view: ExecutionView<'_>,
+) -> Result<PersistedStatusPlan, AppError> {
+    if view.session_id().is_some() {
+        return load_persisted_status_plan(state_dir);
     }
+    let decoded = load_plan_bindings_optional(state_dir)?;
+    Ok(decoded
+        .as_ref()
+        .map_or_else(PersistedStatusPlan::legacy_default, PersistedStatusPlan::from_bindings))
 }

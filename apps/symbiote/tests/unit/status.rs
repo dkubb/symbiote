@@ -27,13 +27,24 @@ use crate::session::AppError;
 static STATUS_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_STATUS_DIR_ATTEMPTS: usize = 64;
 
+/// Minimal bindings that `run-plan` publishes before it appends `SessionStarted`.
+const MINIMAL_PLAN_BINDINGS: &str =
+    r#"{"format_version":2,"filter":"runnable","capacity":1,"bindings":[]}"#;
+
 pub(super) struct TempStatusDir {
     path: PathBuf,
 }
 
 impl TempStatusDir {
     pub(super) fn new(label: &str) -> io::Result<Self> {
-        Self::create_in(&std::env::temp_dir(), label, &STATUS_TEST_COUNTER, MAX_STATUS_DIR_ATTEMPTS)
+        let dir = Self::create_in(
+            &std::env::temp_dir(),
+            label,
+            &STATUS_TEST_COUNTER,
+            MAX_STATUS_DIR_ATTEMPTS,
+        )?;
+        fs::write(dir.path.join("plan_bindings.json"), MINIMAL_PLAN_BINDINGS)?;
+        Ok(dir)
     }
 
     fn create_in(
@@ -839,12 +850,6 @@ mod inspect_session_status {
             let state_dir = tmp.state_dir()?;
             build_two_in_doubt_one_created_session(&state_dir)?;
 
-            // Without plan_bindings.json, falls back to capacity 1 -> InDoubt.
-            assert_eq!(
-                inspect_session_status(&state_dir).ok()?.disposition,
-                StatusDisposition::InDoubt
-            );
-
             // With plan_bindings.json capacity 3 -> 2 InDoubt + 1 Created can still progress -> Active!
             let bindings_path = tmp.path.join("plan_bindings.json");
             fs::write(&bindings_path, r#"{"filter":"runnable","capacity":3,"bindings":[]}"#)
@@ -1211,7 +1216,8 @@ mod inspect_session_status {
             );
             drop(blocked_coord.tick().ok()?);
             drop(blocked_coord.tick().ok()?);
-            let default_plan = crate::plan_runner::PersistedStatusPlan::legacy_default();
+            let dir = TempStatusDir::new("blocked-disposition").ok()?;
+            let default_plan = crate::plan_runner::load_persisted_status_plan(&dir.path).ok()?;
             let cancel_obs_job = super::super::JobStatusSummary {
                 phase: JobPhase::CancelObserved,
                 ..dummy_job.clone()
@@ -1361,6 +1367,43 @@ mod inspect_session_status {
     }
 
     #[test]
+    fn fails_closed_on_missing_plan_bindings_only_after_session_started() {
+        let checked = (|| -> Option<()> {
+            // A crash before run-plan publishes its bindings leaves only empty logs.
+            let unstarted = TempStatusDir::new("unstarted-no-bindings").ok()?;
+            let unstarted_dir = unstarted.state_dir()?;
+            let bindings_path = unstarted.path.join("plan_bindings.json");
+            fs::remove_file(&bindings_path).ok()?;
+            let persistence = SessionPersistence::open(unstarted_dir.as_str()).ok()?;
+            drop(persistence.open_session_logs::<String>().ok()?);
+            assert_eq!(
+                inspect_session_status(&unstarted_dir).ok()?.disposition,
+                StatusDisposition::NotStarted
+            );
+
+            // A present but corrupt file is still refused before the session starts.
+            fs::write(&bindings_path, b"{").ok()?;
+            assert!(matches!(
+                inspect_session_status(&unstarted_dir),
+                Err(AppError::InvalidConfig { field: "state_dir", .. })
+            ));
+
+            // SessionStarted is only appended after the bindings, so absence is damage.
+            let started = TempStatusDir::new("started-no-bindings").ok()?;
+            let started_dir = started.state_dir()?;
+            build_two_in_doubt_one_created_session(&started_dir)?;
+            fs::remove_file(started.path.join("plan_bindings.json")).ok()?;
+            assert!(matches!(
+                inspect_session_status(&started_dir),
+                Err(AppError::InvalidConfig { field: "state_dir", detail })
+                    if detail.contains("without persisted `plan_bindings.json`")
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn fails_closed_on_corrupt_truncated_or_versioned_missing_capacity_plan_bindings() {
         let checked = (|| -> Option<()> {
             let tmp = TempStatusDir::new("corrupt-bindings").ok()?;
@@ -1432,6 +1475,7 @@ mod inspect_session_status {
             assert_eq!(status.context_status, ContextRecoveryStatus::Unavailable);
 
             let bindings_path = tmp.path.join("plan_bindings.json");
+            fs::remove_file(&bindings_path).ok()?;
             std::os::unix::fs::symlink(&missing_target, &bindings_path).ok()?;
             assert!(matches!(
                 inspect_session_status(&state_dir),
