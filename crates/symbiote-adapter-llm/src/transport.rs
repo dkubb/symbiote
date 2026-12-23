@@ -176,16 +176,9 @@ verin::verus! {
 struct CustomHeaderName(String);
 
 /// Typed error returned when constructing an [`HttpHeaderName`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct HttpHeaderNameError(String);
-
-impl fmt::Display for HttpHeaderNameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for HttpHeaderNameError {}
 
 verin::verus! {
     proof fn lemma_ascii_encode_utf8_len(chars: Seq<char>)
@@ -361,16 +354,9 @@ impl FromStr for HttpHeaderName {
 struct CustomHeaderPlainValue(String);
 
 /// Typed error returned when constructing an [`HttpHeaderPlainValue`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct HttpHeaderValueError(String);
-
-impl fmt::Display for HttpHeaderValueError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for HttpHeaderValueError {}
 
 verin::verus! {
     #[derive(Debug)]

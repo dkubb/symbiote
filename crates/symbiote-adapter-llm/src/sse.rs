@@ -1,8 +1,6 @@
 //! Bounded Server-Sent Events (SSE) framing parser shared by `OpenResponses`
 //! and Gemini streaming response decoders.
 
-use core::fmt;
-
 verin::verus! {
     /// Maximum number of SSE events permitted in a single streamed HTTP response (`4_096`).
     pub const MAX_SSE_EVENTS: usize = 4_096;
@@ -26,32 +24,21 @@ pub struct SseEvent {
 }
 
 /// Typed fail-closed error returned by [`parse_sse_events`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SseParseError {
     /// Stream contained no SSE `data:` events before termination.
+    #[error("SSE stream contained zero events")]
     EmptyStream,
     /// Non-blank, non-comment SSE line lacked a `:` field separator or had an unknown syntax.
+    #[error("malformed SSE field line: `{0}`")]
     MalformedLine(String),
     /// Event count exceeded [`MAX_SSE_EVENTS`].
+    #[error("SSE stream exceeded maximum event count {max}")]
     TooManyEvents {
         /// Maximum permitted event count.
         max: usize,
     },
 }
-
-impl fmt::Display for SseParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyStream => f.write_str("SSE stream contained zero events"),
-            Self::MalformedLine(line) => write!(f, "malformed SSE field line: `{line}`"),
-            Self::TooManyEvents { max } => {
-                write!(f, "SSE stream exceeded maximum event count {max}")
-            }
-        }
-    }
-}
-
-impl core::error::Error for SseParseError {}
 
 fn flush_sse_event(
     events: &mut Vec<SseEvent>,

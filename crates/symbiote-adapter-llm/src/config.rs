@@ -36,16 +36,9 @@ impl fmt::Debug for ValidBearerToken {
 }
 
 /// Typed error returned when constructing a [`BearerToken`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct BearerTokenError(String);
-
-impl fmt::Display for BearerTokenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for BearerTokenError {}
 
 verin::verus! {
     /// Sealed, redacted bearer authentication token (`1..=4096` printable single-line bytes).
@@ -146,16 +139,9 @@ impl fmt::Debug for ValidGeminiApiKey {
 }
 
 /// Typed error returned when constructing a [`GeminiApiKey`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct GeminiApiKeyError(String);
-
-impl fmt::Display for GeminiApiKeyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for GeminiApiKeyError {}
 
 verin::verus! {
     /// Sealed, redacted Gemini API key credential (`1..=4096` printable single-line bytes).
@@ -246,28 +232,15 @@ impl<'de> serde::Deserialize<'de> for GeminiApiKey {
 }
 
 /// Typed error returned when constructing a [`GeminiCachedContentName`] fails resource validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum GeminiCachedContentError {
     /// Resource name did not contain a non-empty `cachedContents/<id>` suffix.
+    #[error("Gemini cachedContent must contain a non-empty `cachedContents/<id>` segment")]
     MissingResourceSegment,
     /// Resource name contained disallowed characters outside `[A-Za-z0-9/_.-]`.
+    #[error("Gemini cachedContent may contain only `[A-Za-z0-9/_.-]` characters")]
     InvalidCharacters,
 }
-
-impl fmt::Display for GeminiCachedContentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingResourceSegment => f.write_str(
-                "Gemini cachedContent must contain a non-empty `cachedContents/<id>` segment",
-            ),
-            Self::InvalidCharacters => {
-                f.write_str("Gemini cachedContent may contain only `[A-Za-z0-9/_.-]` characters")
-            }
-        }
-    }
-}
-
-impl core::error::Error for GeminiCachedContentError {}
 
 /// Pure `verin` predicate requiring a well-formed Gemini `cachedContents/<id>` resource name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -316,40 +289,27 @@ pub struct SystemInstructions(String);
 pub struct PromptCacheKey(String);
 
 /// Typed error returned when an [`EndpointUrl`] fails HTTP scheme or host validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum HttpSchemeError {
     /// URL does not start with `http://` or `https://`.
+    #[error("endpoint URL must start with http:// or https://")]
     UnsupportedScheme,
     /// URL lacks a non-empty host segment immediately after the scheme prefix.
+    #[error("endpoint URL must include a non-empty host")]
     MissingHost,
     /// URL authority contains an invalid hostname, malformed IPv6 literal, or userinfo (`@`).
+    #[error("endpoint URL host is invalid")]
     InvalidHost,
     /// URL authority contains an invalid or out-of-range TCP port (`1..=65535`).
+    #[error("endpoint URL port must be an integer in 1..=65535")]
     InvalidPort,
     /// URL contains a `#fragment` segment not transmitted over HTTP.
+    #[error("endpoint URL must not contain a `#` fragment")]
     ContainsFragment,
     /// URL contains ASCII whitespace characters.
+    #[error("endpoint URL must not contain whitespace")]
     ContainsWhitespace,
 }
-
-impl fmt::Display for HttpSchemeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedScheme => {
-                write!(f, "endpoint URL must start with http:// or https://")
-            }
-            Self::MissingHost => write!(f, "endpoint URL must include a non-empty host"),
-            Self::InvalidHost => write!(f, "endpoint URL host is invalid"),
-            Self::InvalidPort => {
-                write!(f, "endpoint URL port must be an integer in 1..=65535")
-            }
-            Self::ContainsFragment => write!(f, "endpoint URL must not contain a `#` fragment"),
-            Self::ContainsWhitespace => write!(f, "endpoint URL must not contain whitespace"),
-        }
-    }
-}
-
-impl core::error::Error for HttpSchemeError {}
 
 fn validate_port(port_str: &str) -> Result<(), HttpSchemeError> {
     if !port_str.is_empty()
@@ -619,23 +579,14 @@ const fn default_timeout_secs() -> TimeoutSecs {
 
 /// Typed error returned when constructing an [`OpenResponsesConfig`] violates a
 /// cross-field security invariant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum OpenResponsesConfigError {
     /// A [`BearerToken`] cannot be sent over plain `http://` to a non-loopback host.
+    #[error(
+        "bearer_token requires an https:// endpoint or explicit loopback http:// host (localhost, 127.0.0.1, or [::1])"
+    )]
     InsecureBearerEndpoint,
 }
-
-impl fmt::Display for OpenResponsesConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InsecureBearerEndpoint => f.write_str(
-                "bearer_token requires an https:// endpoint or explicit loopback http:// host (localhost, 127.0.0.1, or [::1])",
-            ),
-        }
-    }
-}
-
-impl core::error::Error for OpenResponsesConfigError {}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -830,23 +781,14 @@ impl fmt::Debug for OpenResponsesConfig {
 
 /// Typed error returned when constructing a [`GeminiConfig`] violates a
 /// cross-field security invariant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum GeminiConfigError {
     /// A [`GeminiApiKey`] cannot be sent over plain `http://` to a non-loopback host.
+    #[error(
+        "api_key requires an https:// endpoint or explicit loopback http:// host (localhost, 127.0.0.1, or [::1])"
+    )]
     InsecureApiKeyEndpoint,
 }
-
-impl fmt::Display for GeminiConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InsecureApiKeyEndpoint => f.write_str(
-                "api_key requires an https:// endpoint or explicit loopback http:// host (localhost, 127.0.0.1, or [::1])",
-            ),
-        }
-    }
-}
-
-impl core::error::Error for GeminiConfigError {}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

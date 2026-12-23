@@ -723,10 +723,22 @@ impl<'de> serde::Deserialize<'de> for ResponsesResponseDto {
     }
 }
 
+struct ApiErrorCodeSuffix<'a>(Option<&'a str>);
+
+impl fmt::Display for ApiErrorCodeSuffix<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(code) => write!(f, " ({code})"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Typed fail-closed error returned when decoding or extracting `OpenResponses` output fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayError {
     /// Response carried a non-null [`ApiErrorDto`].
+    #[error("provider API error{}: {message}", ApiErrorCodeSuffix(.code.as_deref()))]
     ApiError {
         /// Optional provider error code.
         code: Option<String>,
@@ -734,69 +746,36 @@ pub enum GatewayError {
         message: String,
     },
     /// Response reported a `status` other than `"completed"`.
+    #[error("provider response status `{0}` is not completed")]
     IncompleteStatus(String),
     /// An output message declared a `role` other than `"assistant"`.
+    #[error("provider output message role `{0}` is not assistant")]
     UnexpectedMessageRole(String),
     /// An output message declared a `status` other than `"completed"`.
+    #[error("provider output message status `{0}` is not completed")]
     IncompleteMessageStatus(String),
     /// A `function_call` output item declared a `status` other than `"completed"`.
+    #[error("provider function_call status `{0}` is not completed")]
     IncompleteFunctionCallStatus(String),
     /// A `function_call` output item failed Anti-Corruption Layer validation.
+    #[error("provider tool call failed validation: {0}")]
     InvalidToolCall(String),
     /// Provider token usage metadata violated domain bounds or subset invariants.
+    #[error("provider token usage failed validation: {0}")]
     InvalidUsage(String),
     /// Assistant message contained a [`ContentPartDto::Refusal`] entry.
+    #[error("provider refused request: {0}")]
     Refusal(String),
     /// Completed response contained no non-empty [`ContentPartDto::OutputText`].
+    #[error("provider response contained no output_text payload")]
     MissingOutputText,
     /// Server-Sent Events stream framing or event JSON payload was malformed.
+    #[error("malformed OpenResponses SSE stream event: {0}")]
     MalformedStreamEvent(String),
     /// Server-Sent Events stream ended before emitting a terminal `response.completed` event.
+    #[error("OpenResponses SSE stream ended before response.completed")]
     IncompleteStream,
 }
-
-impl fmt::Display for GatewayError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ApiError { code: Some(code), message } => {
-                write!(f, "provider API error ({code}): {message}")
-            }
-            Self::ApiError { code: None, message } => {
-                write!(f, "provider API error: {message}")
-            }
-            Self::IncompleteStatus(status) => {
-                write!(f, "provider response status `{status}` is not completed")
-            }
-            Self::UnexpectedMessageRole(role) => {
-                write!(f, "provider output message role `{role}` is not assistant")
-            }
-            Self::IncompleteMessageStatus(status) => {
-                write!(f, "provider output message status `{status}` is not completed")
-            }
-            Self::IncompleteFunctionCallStatus(status) => {
-                write!(f, "provider function_call status `{status}` is not completed")
-            }
-            Self::InvalidToolCall(detail) => {
-                write!(f, "provider tool call failed validation: {detail}")
-            }
-            Self::InvalidUsage(detail) => {
-                write!(f, "provider token usage failed validation: {detail}")
-            }
-            Self::Refusal(detail) => write!(f, "provider refused request: {detail}"),
-            Self::MissingOutputText => {
-                write!(f, "provider response contained no output_text payload")
-            }
-            Self::MalformedStreamEvent(detail) => {
-                write!(f, "malformed OpenResponses SSE stream event: {detail}")
-            }
-            Self::IncompleteStream => {
-                f.write_str("OpenResponses SSE stream ended before response.completed")
-            }
-        }
-    }
-}
-
-impl core::error::Error for GatewayError {}
 
 /// Validated Anti-Corruption Layer output extracted from an `OpenResponses` response.
 #[derive(Debug, Clone, PartialEq, Eq)]

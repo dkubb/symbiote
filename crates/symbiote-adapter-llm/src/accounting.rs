@@ -866,32 +866,21 @@ pub struct ToolCallDto {
 }
 
 /// Typed error returned when validating a [`ToolCallDto`] through the Anti-Corruption Layer fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ToolCallError {
     /// Tool call identifier failed [`ToolCallId`] validation.
+    #[error("invalid tool call_id: {0}")]
     InvalidCallId(String),
     /// Tool name failed [`ToolName`] validation.
+    #[error("invalid tool name: {0}")]
     InvalidToolName(String),
     /// Tool arguments string was malformed JSON or contained duplicate object keys.
+    #[error("malformed tool arguments JSON: {0}")]
     MalformedArguments(String),
     /// Decoded tool arguments value was not a JSON object.
+    #[error("tool call arguments must be a JSON object")]
     NonObjectArguments,
 }
-
-impl fmt::Display for ToolCallError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidCallId(detail) => write!(f, "invalid tool call_id: {detail}"),
-            Self::InvalidToolName(detail) => write!(f, "invalid tool name: {detail}"),
-            Self::MalformedArguments(detail) => {
-                write!(f, "malformed tool arguments JSON: {detail}")
-            }
-            Self::NonObjectArguments => f.write_str("tool call arguments must be a JSON object"),
-        }
-    }
-}
-
-impl core::error::Error for ToolCallError {}
 
 /// Validated domain representation of a provider-emitted tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]

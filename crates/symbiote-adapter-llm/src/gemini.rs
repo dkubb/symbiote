@@ -661,10 +661,24 @@ impl<'de> serde::Deserialize<'de> for GeminiGenerateContentResponseDto {
     }
 }
 
+struct GeminiApiErrorMeta<'a>(Option<u16>, Option<&'a str>);
+
+impl fmt::Display for GeminiApiErrorMeta<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.0, self.1) {
+            (Some(code), Some(status)) => write!(f, " ({code} {status})"),
+            (Some(code), None) => write!(f, " ({code})"),
+            (None, Some(status)) => write!(f, " ({status})"),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
 /// Typed fail-closed error returned when decoding or extracting Gemini output fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GeminiGatewayError {
     /// Response carried a structured [`GeminiApiErrorDto`].
+    #[error("Gemini API error{}: {message}", GeminiApiErrorMeta(*.code, .status.as_deref()))]
     ApiError {
         /// Optional HTTP/RPC error code.
         code: Option<u16>,
@@ -674,66 +688,33 @@ pub enum GeminiGatewayError {
         message: String,
     },
     /// Gemini blocked the input via `promptFeedback.blockReason`.
+    #[error("Gemini blocked input: {0}")]
     PromptBlocked(String),
     /// Candidate finished with a safety or policy refusal reason.
+    #[error("Gemini refused candidate: {0}")]
     Refusal(String),
     /// Candidate finished with a non-`"STOP"` reason (such as `"MAX_TOKENS"`).
+    #[error("Gemini candidate finishReason `{0}` is not STOP")]
     IncompleteFinishReason(String),
     /// Candidate content declared a `role` other than `"model"`.
+    #[error("Gemini candidate content role `{0}` is not model")]
     UnexpectedRole(String),
     /// A `functionCall` part failed Anti-Corruption Layer validation.
+    #[error("Gemini functionCall failed validation: {0}")]
     InvalidToolCall(String),
     /// `usageMetadata` counters violated domain bounds or subset invariants.
+    #[error("Gemini usageMetadata failed validation: {0}")]
     InvalidUsage(String),
     /// Completed response contained neither non-empty text nor tool calls.
+    #[error("Gemini response contained no text or tool calls")]
     MissingOutput,
     /// SSE stream framing or chunk JSON payload was malformed.
+    #[error("malformed Gemini SSE stream event: {0}")]
     MalformedStreamEvent(String),
     /// SSE stream ended without a terminal `"STOP"` candidate finish reason.
+    #[error("Gemini SSE stream ended without terminal STOP finishReason")]
     IncompleteStream,
 }
-
-impl fmt::Display for GeminiGatewayError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ApiError { code: Some(code), status: Some(status), message } => {
-                write!(f, "Gemini API error ({code} {status}): {message}")
-            }
-            Self::ApiError { code: Some(code), status: None, message } => {
-                write!(f, "Gemini API error ({code}): {message}")
-            }
-            Self::ApiError { code: None, status: Some(status), message } => {
-                write!(f, "Gemini API error ({status}): {message}")
-            }
-            Self::ApiError { code: None, status: None, message } => {
-                write!(f, "Gemini API error: {message}")
-            }
-            Self::PromptBlocked(reason) => write!(f, "Gemini blocked input: {reason}"),
-            Self::Refusal(reason) => write!(f, "Gemini refused candidate: {reason}"),
-            Self::IncompleteFinishReason(reason) => {
-                write!(f, "Gemini candidate finishReason `{reason}` is not STOP")
-            }
-            Self::UnexpectedRole(role) => {
-                write!(f, "Gemini candidate content role `{role}` is not model")
-            }
-            Self::InvalidToolCall(detail) => {
-                write!(f, "Gemini functionCall failed validation: {detail}")
-            }
-            Self::InvalidUsage(detail) => {
-                write!(f, "Gemini usageMetadata failed validation: {detail}")
-            }
-            Self::MissingOutput => f.write_str("Gemini response contained no text or tool calls"),
-            Self::MalformedStreamEvent(detail) => {
-                write!(f, "malformed Gemini SSE stream event: {detail}")
-            }
-            Self::IncompleteStream => {
-                f.write_str("Gemini SSE stream ended without terminal STOP finishReason")
-            }
-        }
-    }
-}
-
-impl core::error::Error for GeminiGatewayError {}
 
 /// Validated Anti-Corruption Layer output extracted from a Gemini response.
 #[derive(Debug, Clone, PartialEq, Eq)]
