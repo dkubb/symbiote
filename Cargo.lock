@@ -564,6 +564,7 @@ dependencies = [
 name = "symbiote-runtime"
 version = "0.0.0"
 dependencies = [
+ "nix",
  "proptest",
  "serde",
  "serde_json",

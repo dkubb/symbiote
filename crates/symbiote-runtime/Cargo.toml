@@ -36,6 +36,7 @@ serde   = [
     "symbiote-scheduler/serde",
     "dep:serde",
     "dep:serde_json",
+    "dep:nix",
 ]
 
 [dependencies]
@@ -49,6 +50,9 @@ symbiote-petri     = { path = "../symbiote-petri", default-features = false }
 symbiote-scheduler = { path = "../symbiote-scheduler", default-features = false }
 verin              = { workspace = true }
 vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["signal"], optional = true }
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }

@@ -658,28 +658,22 @@ fn parse_artifact_temp_file_name(file_name: &str) -> Option<u32> {
     (pid > 0).then_some(pid)
 }
 
+/// Classify the outcome of Unix `kill(pid, 0)`: `Ok(())` and `EPERM` indicate a live
+/// process, `ESRCH` indicates a dead process, and any other error stays unknown.
 #[cfg(unix)]
-fn classify_kill_zero_output(success: bool, stderr: &str) -> PidLiveness {
-    if success {
-        return PidLiveness::Alive;
-    }
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("no such process") {
-        PidLiveness::Dead
-    } else if lower.contains("operation not permitted") {
-        PidLiveness::Alive
-    } else {
-        PidLiveness::Unknown
+const fn liveness_from_signal_zero(sent: nix::Result<()>) -> PidLiveness {
+    match sent {
+        Ok(()) | Err(nix::errno::Errno::EPERM) => PidLiveness::Alive,
+        Err(nix::errno::Errno::ESRCH) => PidLiveness::Dead,
+        Err(_) => PidLiveness::Unknown,
     }
 }
 
+/// Without `/proc`, probe PID liveness directly via `kill(pid, 0)` so opening never
+/// spawns or waits on an external helper process. Reject `0` and values above `i32::MAX`
+/// because raw `kill` treats non-positive targets as process groups.
 #[cfg(unix)]
-fn probe_pid_liveness_with(
-    pid: u32,
-    self_pid: u32,
-    proc_dir: &Path,
-    kill_bin: &Path,
-) -> PidLiveness {
+fn probe_pid_liveness_with(pid: u32, self_pid: u32, proc_dir: &Path) -> PidLiveness {
     if pid == self_pid {
         return PidLiveness::Alive;
     }
@@ -690,22 +684,14 @@ fn probe_pid_liveness_with(
             Err(_) => PidLiveness::Unknown,
         };
     }
-    match std::process::Command::new(kill_bin)
-        .env("LC_ALL", "C")
-        .args(["-0", &pid.to_string()])
-        .output()
-    {
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            classify_kill_zero_output(out.status.success(), &stderr)
-        }
-        Err(_) => PidLiveness::Unknown,
-    }
+    i32::try_from(pid).ok().filter(|raw| *raw > 0).map_or(PidLiveness::Unknown, |raw| {
+        liveness_from_signal_zero(nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None))
+    })
 }
 
 #[cfg(unix)]
 fn probe_pid_liveness(pid: u32, self_pid: u32) -> PidLiveness {
-    probe_pid_liveness_with(pid, self_pid, Path::new("/proc"), Path::new("/bin/kill"))
+    probe_pid_liveness_with(pid, self_pid, Path::new("/proc"))
 }
 
 #[cfg(not(unix))]

@@ -528,22 +528,16 @@ mod file_artifact_store {
 
             #[cfg(unix)]
             {
-                assert_eq!(super::super::classify_kill_zero_output(true, ""), PidLiveness::Alive);
-                assert_eq!(
-                    super::super::classify_kill_zero_output(false, "kill: 99: No such process"),
-                    PidLiveness::Dead
-                );
-                assert_eq!(
-                    super::super::classify_kill_zero_output(
-                        false,
-                        "kill: 1: Operation not permitted"
-                    ),
-                    PidLiveness::Alive
-                );
-                assert_eq!(
-                    super::super::classify_kill_zero_output(false, "unexpected error"),
-                    PidLiveness::Unknown
-                );
+                use nix::errno::Errno;
+
+                for (sent, expected) in [
+                    (Ok(()), PidLiveness::Alive),
+                    (Err(Errno::EPERM), PidLiveness::Alive),
+                    (Err(Errno::ESRCH), PidLiveness::Dead),
+                    (Err(Errno::EINVAL), PidLiveness::Unknown),
+                ] {
+                    assert_eq!(super::super::liveness_from_signal_zero(sent), expected, "{sent:?}");
+                }
                 assert_eq!(
                     super::super::probe_pid_liveness(std::process::id(), std::process::id()),
                     PidLiveness::Alive
@@ -748,7 +742,7 @@ mod file_artifact_store {
             );
             assert!(scan_directory_usage(&missing_dir).is_err());
 
-            // Probe PID liveness across both fake `/proc` and `/bin/kill` fallback paths on Unix.
+            // Probe PID liveness across fake `/proc` and signal-0 syscall fallback on Unix.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -757,35 +751,45 @@ mod file_artifact_store {
                 fs::create_dir(&fake_proc).ok()?;
                 fs::create_dir(fake_proc.join("1234")).ok()?;
                 let missing_proc = dir.path.join("no-proc-dir");
-                let missing_kill = dir.path.join("no-such-kill");
 
                 assert_eq!(
-                    super::super::probe_pid_liveness_with(1234, 9999, &fake_proc, &missing_kill),
+                    super::super::probe_pid_liveness_with(1234, 9999, &fake_proc),
                     PidLiveness::Alive
                 );
                 assert_eq!(
-                    super::super::probe_pid_liveness_with(5678, 9999, &fake_proc, &missing_kill),
+                    super::super::probe_pid_liveness_with(5678, 9999, &fake_proc),
                     PidLiveness::Dead
                 );
                 fs::set_permissions(&fake_proc, fs::Permissions::from_mode(0o000)).ok()?;
-                let denied_probe =
-                    super::super::probe_pid_liveness_with(5678, 9999, &fake_proc, &missing_kill);
+                let denied_probe = super::super::probe_pid_liveness_with(5678, 9999, &fake_proc);
                 fs::set_permissions(&fake_proc, fs::Permissions::from_mode(0o700)).ok()?;
                 assert_eq!(denied_probe, PidLiveness::Unknown);
 
                 assert_eq!(
-                    super::super::probe_pid_liveness_with(
-                        std::process::id(),
-                        0,
-                        &missing_proc,
-                        std::path::Path::new("/bin/kill"),
-                    ),
+                    super::super::probe_pid_liveness_with(std::process::id(), 0, &missing_proc),
                     PidLiveness::Alive
                 );
+                let mut ended =
+                    std::process::Command::new("/bin/sh").args(["-c", ":"]).spawn().ok()?;
+                let ended_pid = ended.id();
+                let started = std::time::Instant::now();
+                while ended.try_wait().ok()?.is_none() {
+                    if started.elapsed() > std::time::Duration::from_secs(20) {
+                        drop(ended.kill());
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 assert_eq!(
-                    super::super::probe_pid_liveness_with(42, 0, &missing_proc, &missing_kill),
-                    PidLiveness::Unknown
+                    super::super::probe_pid_liveness_with(ended_pid, 0, &missing_proc),
+                    PidLiveness::Dead
                 );
+                for non_single_pid in [0, 1u32 << 31, u32::MAX] {
+                    assert_eq!(
+                        super::super::probe_pid_liveness_with(non_single_pid, 1, &missing_proc),
+                        PidLiveness::Unknown
+                    );
+                }
             }
 
             Some(())
