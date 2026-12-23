@@ -1,7 +1,5 @@
 //! Hierarchical `WorkflowNet` `DemoScenario`, crash-recovery driver, and multi-seed sweeps.
 
-use core::fmt;
-
 use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, fan_out_join,
     sequence,
@@ -90,37 +88,24 @@ pub const EXPECTED_DEMO_CONTEXT: [&str; 10] = [
 const MAX_CRASHES_PER_RUN: usize = 16;
 
 /// Typed simulation error returned by [`DemoScenario`] and seed sweeps.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SimError {
     /// Underlying [`Coordinator`] runtime operation failed.
+    #[error("simulation runtime error: {0}")]
     Runtime(RuntimeError),
     /// Step-level or replay-confluence [`crate::InvariantOracle`] check failed.
+    #[error("simulation oracle error: {0}")]
     Oracle(OracleError),
     /// Simulation exceeded its configured maximum tick limit without completing.
+    #[error("simulation exceeded tick budget of {limit} ticks")]
     TickBudgetExceeded {
         /// Configured tick limit.
         limit: usize,
     },
     /// `Session` halted in a non-completing [`TickKind`] (`Stuck` or `Idle`).
+    #[error("simulation halted without root exit in tick kind `{0}`")]
     SessionDidNotComplete(TickKind),
 }
-
-impl fmt::Display for SimError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Runtime(err) => write!(f, "simulation runtime error: {err}"),
-            Self::Oracle(err) => write!(f, "simulation oracle error: {err}"),
-            Self::TickBudgetExceeded { limit } => {
-                write!(f, "simulation exceeded tick budget of {limit} ticks")
-            }
-            Self::SessionDidNotComplete(kind) => {
-                write!(f, "simulation halted without root exit in tick kind `{kind}`")
-            }
-        }
-    }
-}
-
-impl core::error::Error for SimError {}
 
 /// Deterministic summary produced by a completed simulation `Session`.
 #[derive(Debug, Clone, PartialEq, Eq)]

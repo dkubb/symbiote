@@ -5,7 +5,6 @@
 //! CLI flags fail closed before composition starts.
 
 use core::error::Error as _;
-use core::fmt;
 use core::num::{NonZeroU16, NonZeroU32};
 use core::str::FromStr as _;
 use std::ffi::{OsStr, OsString};
@@ -829,30 +828,42 @@ pub enum CliCommand {
 }
 
 /// Typed fail-closed error returned when CLI arguments violate grammar or bounds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CliParseError {
     /// No subcommand argument was supplied.
+    #[error("missing subcommand\n\n{}", usage_text())]
     MissingSubcommand,
     /// Leading subcommand argument is outside [`AppCommand`].
+    #[error("unknown subcommand `{0}`\n\n{usage}", usage = usage_text())]
     UnknownSubcommand(String),
     /// A required positional argument was omitted.
+    #[error("missing required argument `{0}`")]
     MissingPositionalArgument(&'static str),
     /// A subcommand received an unexpected argument or extra token.
+    #[error("unexpected argument `{0}`")]
     UnexpectedArgument(String),
     /// A subcommand received an unrecognized flag.
+    #[error("unknown flag `{0}`")]
     UnknownFlag(String),
     /// A single-value or non-repeatable flag was supplied more than once.
+    #[error("flag `{0}` cannot be specified more than once")]
     DuplicateFlag(&'static str),
     /// Caller attempted to pass a secret credential through a CLI flag.
     ///
     /// Carries only the canonical static flag name so inline `=<secret>` values
     /// are unrepresentable in `Debug`, `Display`, and `stderr` diagnostics.
+    #[error(
+        "secret flag `{0}` is forbidden; pass credentials via OPENRESPONSES_API_KEY or OPENAI_API_KEY"
+    )]
     SecretFlagForbidden(&'static str),
     /// A CLI argument contained invalid UTF-8 bytes.
+    #[error("CLI argument contains invalid UTF-8")]
     InvalidUtf8Argument,
     /// A value-taking flag lacked its following value argument.
+    #[error("missing value for `{0}`")]
     MissingFlagValue(&'static str),
     /// A flag value failed parsing or domain validation.
+    #[error("invalid value `{value}` for `{flag}`: {detail}")]
     InvalidFlagValue {
         /// Flag name whose value failed validation.
         flag: &'static str,
@@ -862,8 +873,10 @@ pub enum CliParseError {
         detail: String,
     },
     /// A required flag was omitted from the invocation.
+    #[error("missing required flag `{0}`")]
     MissingRequiredFlag(&'static str),
     /// Two mutually incompatible flags were supplied together.
+    #[error("flags `{first}` and `{second}` cannot be combined")]
     ConflictingFlags {
         /// First conflicting flag name.
         first: &'static str,
@@ -871,6 +884,7 @@ pub enum CliParseError {
         second: &'static str,
     },
     /// A flag is invalid for the selected [`ProviderChoice`].
+    #[error("flag `{flag}` is not supported for provider `{}`", .provider.as_str())]
     UnsupportedFlagForProvider {
         /// Unsupported flag name.
         flag: &'static str,
@@ -878,47 +892,6 @@ pub enum CliParseError {
         provider: ProviderChoice,
     },
 }
-
-impl fmt::Display for CliParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingSubcommand => {
-                write!(f, "missing subcommand\n\n{}", usage_text())
-            }
-            Self::UnknownSubcommand(raw) => {
-                write!(f, "unknown subcommand `{raw}`\n\n{}", usage_text())
-            }
-            Self::MissingPositionalArgument(arg) => {
-                write!(f, "missing required argument `{arg}`")
-            }
-            Self::UnexpectedArgument(arg) => {
-                write!(f, "unexpected argument `{arg}`")
-            }
-            Self::UnknownFlag(flag) => write!(f, "unknown flag `{flag}`"),
-            Self::DuplicateFlag(flag) => {
-                write!(f, "flag `{flag}` cannot be specified more than once")
-            }
-            Self::SecretFlagForbidden(flag) => write!(
-                f,
-                "secret flag `{flag}` is forbidden; pass credentials via OPENRESPONSES_API_KEY or OPENAI_API_KEY"
-            ),
-            Self::InvalidUtf8Argument => write!(f, "CLI argument contains invalid UTF-8"),
-            Self::MissingFlagValue(flag) => write!(f, "missing value for `{flag}`"),
-            Self::InvalidFlagValue { flag, value, detail } => {
-                write!(f, "invalid value `{value}` for `{flag}`: {detail}")
-            }
-            Self::MissingRequiredFlag(flag) => write!(f, "missing required flag `{flag}`"),
-            Self::ConflictingFlags { first, second } => {
-                write!(f, "flags `{first}` and `{second}` cannot be combined")
-            }
-            Self::UnsupportedFlagForProvider { flag, provider } => {
-                write!(f, "flag `{flag}` is not supported for provider `{}`", provider.as_str())
-            }
-        }
-    }
-}
-
-impl core::error::Error for CliParseError {}
 
 /// Return concise CLI usage text listing all [`AppCommand`] subcommands and flags.
 #[inline]

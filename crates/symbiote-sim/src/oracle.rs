@@ -1,6 +1,5 @@
 //! Step-level `InvariantOracle` and randomized causal replay-confluence verifier.
 
-use core::fmt;
 use core::hash::Hash;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,9 +26,10 @@ use crate::fault::FaultProfile;
 use crate::rng::{SimRng, SimSeed};
 
 /// Typed invariant violation returned by [`InvariantOracle`] checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OracleError {
     /// Admitted `Job` count exceeded configured scheduler [`Capacity`].
+    #[error("admitted job count {admitted} exceeded capacity {}", .capacity.as_usize())]
     CapacityExceeded {
         /// Observed admitted `Job` count.
         admitted: usize,
@@ -37,29 +37,36 @@ pub enum OracleError {
         capacity: Capacity,
     },
     /// An [`EventId`] appeared in both accepted and rejected sets.
+    #[error("event id {0} appears in both accepted and rejected sets")]
     AcceptedRejectedOverlap(EventId),
     /// Replaying accepted `Fact`s through [`ExecutionState::replay`] failed.
+    #[error("replay verification failed: {0}")]
     ReplayFailed(KernelError),
     /// Two derived [`StateFingerprint`] snapshots disagreed on a confluence field.
+    #[error("state fingerprint mismatch on field `{field}`")]
     StateMismatch {
         /// Name of the first differing observable field.
         field: &'static str,
     },
     /// Loading an [`EventLogSnapshot`] from [`EventLogStore`] failed.
+    #[error("event log store snapshot load failed: {0}")]
     StoreLoadFailed(StoreError),
     /// Persisted [`EventLogSnapshot`] diverged from the live [`ExecutionView`] event log.
+    #[error("event log store snapshot diverged from live state on `{detail}`")]
     StoreSnapshotMismatch {
         /// Description of the differing store-parity surface (`accepted`, `rejected`,
         /// `rejected_duplicates`, `accepted_report_metadata`, or `job_report_cursors`).
         detail: &'static str,
     },
     /// Submitted `JobId` batch violated the independent ranked-prefix admission contract.
+    #[error("submitted batch {submitted:?} violated ranked-prefix admission contract")]
     RankedPrefixViolation {
         /// Submitted `JobId` batch that failed ranked-prefix verification.
         submitted: Vec<JobId>,
     },
     /// Persisted `producer_descriptor_id` on `Fact::JobSubmitted` diverged from `JobRecord`
     /// or failed content-addressed resolution/integrity verification in [`ArtifactStore`].
+    #[error("producer provenance mismatch for job {job}: {detail}")]
     ProducerProvenanceMismatch {
         /// `JobId` whose producer provenance check failed.
         job: JobId,
@@ -67,11 +74,13 @@ pub enum OracleError {
         detail: String,
     },
     /// A configured secret value leaked into an output or diagnostic string.
+    #[error("secret value echoed in output index {output_index}")]
     SecretEchoDetected {
         /// Zero-based index of the output string containing the leaked secret.
         output_index: usize,
     },
     /// Observed subprocess working directory disagreed with the configured contract.
+    #[error("working directory mismatch: expected {expected:?}, observed {observed:?}")]
     WorkingDirMismatch {
         /// Expected working directory, if any.
         expected: Option<String>,
@@ -79,6 +88,7 @@ pub enum OracleError {
         observed: Option<String>,
     },
     /// Worker port ownership or retention disagreed with completed `Job` state.
+    #[error("worker ownership violation for job {job}: {detail}")]
     WorkerOwnershipViolation {
         /// `JobId` whose worker ownership check failed, or `JobId(1)` for port-wide retention.
         job: JobId,
@@ -86,6 +96,7 @@ pub enum OracleError {
         detail: &'static str,
     },
     /// A non-terminal `Job` remained stranded when the `Session` completed.
+    #[error("stranded non-terminal job {job} detected in phase {phase:?}")]
     StrandedJobDetected {
         /// Stranded `JobId`.
         job: JobId,
@@ -93,6 +104,7 @@ pub enum OracleError {
         phase: JobPhase,
     },
     /// Chaos sweep failed to exercise the required minimum count for a fault class.
+    #[error("fault class `{fault_class}` fired {observed} times (minimum required: {minimum})")]
     InsufficientFaultsFired {
         /// Name of the under-exercised fault class.
         fault_class: &'static str,
@@ -102,58 +114,6 @@ pub enum OracleError {
         minimum: usize,
     },
 }
-
-impl fmt::Display for OracleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CapacityExceeded { admitted, capacity } => {
-                write!(f, "admitted job count {admitted} exceeded capacity {}", capacity.as_usize())
-            }
-            Self::AcceptedRejectedOverlap(id) => {
-                write!(f, "event id {id} appears in both accepted and rejected sets")
-            }
-            Self::ReplayFailed(err) => write!(f, "replay verification failed: {err}"),
-            Self::StateMismatch { field } => {
-                write!(f, "state fingerprint mismatch on field `{field}`")
-            }
-            Self::StoreLoadFailed(err) => {
-                write!(f, "event log store snapshot load failed: {err}")
-            }
-            Self::StoreSnapshotMismatch { detail } => {
-                write!(f, "event log store snapshot diverged from live state on `{detail}`")
-            }
-            Self::RankedPrefixViolation { submitted } => {
-                write!(f, "submitted batch {submitted:?} violated ranked-prefix admission contract")
-            }
-            Self::ProducerProvenanceMismatch { job, detail } => {
-                write!(f, "producer provenance mismatch for job {job}: {detail}")
-            }
-            Self::SecretEchoDetected { output_index } => {
-                write!(f, "secret value echoed in output index {output_index}")
-            }
-            Self::WorkingDirMismatch { expected, observed } => {
-                write!(
-                    f,
-                    "working directory mismatch: expected {expected:?}, observed {observed:?}"
-                )
-            }
-            Self::WorkerOwnershipViolation { job, detail } => {
-                write!(f, "worker ownership violation for job {job}: {detail}")
-            }
-            Self::StrandedJobDetected { job, phase } => {
-                write!(f, "stranded non-terminal job {job} detected in phase {phase:?}")
-            }
-            Self::InsufficientFaultsFired { fault_class, observed, minimum } => {
-                write!(
-                    f,
-                    "fault class `{fault_class}` fired {observed} times (minimum required: {minimum})"
-                )
-            }
-        }
-    }
-}
-
-impl core::error::Error for OracleError {}
 
 /// Raw `(RevisionId, WorkflowNet)` entries captured from [`ExecutionView::scope_continuations`].
 pub type ScopeContinuationWorkflows = Vec<(RevisionId, WorkflowNet<CapabilityId, GuardTag>)>;

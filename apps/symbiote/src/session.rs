@@ -276,19 +276,80 @@ pub enum BudgetStopResumability {
     Resumable,
 }
 
+struct HaltKindDetail(HaltKind);
+
+impl fmt::Display for HaltKindDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            HaltKind::Stuck => f.write_str("`stuck`: unmatched guarded tokens remain"),
+            HaltKind::Idle => f.write_str("`idle`: no ready transitions or open jobs remain"),
+        }
+    }
+}
+
+struct InDoubtJobListDisplay<'a>(&'a InDoubtJobList);
+
+impl fmt::Display for InDoubtJobListDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "session halted with {} unowned in-doubt job(s) requiring operator reconciliation:",
+            self.0.len()
+        )?;
+        for (idx, job) in self.0.iter().enumerate() {
+            let sep = if idx == 0 { " " } else { ", " };
+            match &job.task_id {
+                Some(task_id) => {
+                    write!(f, "{sep}job={} ({})", job.job_id.as_u64(), task_id.as_str())?;
+                }
+                None => {
+                    write!(
+                        f,
+                        "{sep}job={} (scope={}, transition={})",
+                        job.job_id.as_u64(),
+                        job.scope_id.as_u64(),
+                        *job.transition_id.as_inner()
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct InterruptedDisplay(BudgetStopResumability);
+
+impl fmt::Display for InterruptedDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            BudgetStopResumability::Resumable => f.write_str(
+                "session interrupted cleanly; pass --resume with --state-dir to continue",
+            ),
+            BudgetStopResumability::Transient => {
+                f.write_str("session interrupted cleanly by operator signal")
+            }
+        }
+    }
+}
+
 /// Typed application error returned across CLI parsing, configuration, simulation, and execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AppError {
     /// Command-line argument parsing or validation failed.
-    Parse(CliParseError),
+    #[error("{0}")]
+    Parse(#[from] CliParseError),
     /// Deterministic simulation execution or oracle verification failed.
     #[cfg(feature = "sim")]
-    Sim(SimError),
+    #[error("{0}")]
+    Sim(#[from] SimError),
     /// `Runtime` `Coordinator` failed to start or step a `Session`.
-    Runtime(RuntimeError),
+    #[error("runtime error: {0}")]
+    Runtime(#[from] RuntimeError),
     /// Required provider configuration flag or environment variable was absent.
+    #[error("missing required configuration: {0}")]
     MissingConfig(&'static str),
     /// Provider configuration value failed domain validation.
+    #[error("invalid configuration for `{field}`: {detail}")]
     InvalidConfig {
         /// Configuration field name.
         field: &'static str,
@@ -296,10 +357,13 @@ pub enum AppError {
         detail: String,
     },
     /// `Session` halted in a non-completing [`HaltKind`] without completing.
+    #[error("session halted without completing ({})", HaltKindDetail(*.0))]
     SessionHalted(HaltKind),
     /// `Session` halted because only unowned external `InDoubt` `Job`s remain admitted.
+    #[error("{}", InDoubtJobListDisplay(.0))]
     JobsInDoubt(InDoubtJobList),
     /// `Session` exhausted its [`MaxTicks`] budget without completing.
+    #[error("session exceeded tick budget of {} ticks", .limit.into_inner())]
     TickBudgetExceeded {
         /// Configured tick limit.
         limit: MaxTicks,
@@ -307,6 +371,10 @@ pub enum AppError {
         resumability: BudgetStopResumability,
     },
     /// `Session` exceeded its consecutive [`MaxBlockedPolls`] wait budget without progress.
+    #[error(
+        "session exceeded blocked poll budget of {} consecutive polls without progress",
+        .limit.into_inner()
+    )]
     BlockedPollBudgetExceeded {
         /// Configured blocked-poll limit.
         limit: MaxBlockedPolls,
@@ -314,17 +382,22 @@ pub enum AppError {
         resumability: BudgetStopResumability,
     },
     /// `Session` was interrupted cleanly by an operator signal (`SIGINT` or `SIGTERM`).
+    #[error("{}", InterruptedDisplay(*.resumability))]
     Interrupted {
         /// Whether durable `--state-dir` persistence allows resuming after clean drain.
         resumability: BudgetStopResumability,
     },
     /// Parsing a `dag-chart` `plan.yaml` file into a `TaskGraph` failed.
-    PlanParse(PlanParseError),
+    #[error("plan parse error: {0}")]
+    PlanParse(#[from] PlanParseError),
     /// Compiling a filtered `TaskGraph` into a `WorkflowNet` failed.
-    PlanCompile(CompileError),
+    #[error("plan compile error: {0}")]
+    PlanCompile(#[from] CompileError),
     /// Persisted durable artifact declared an unsupported future [`symbiote_runtime::FormatVersion`].
+    #[error("{0}")]
     UnsupportedFormatVersion(UnsupportedFormatVersion),
     /// Filesystem I/O failed while reading a plan file or inspecting state.
+    #[error("failed to {operation}: {detail}")]
     Io {
         /// Human-readable operation description.
         operation: &'static str,
@@ -578,116 +651,6 @@ impl AppError {
             Self::UnsupportedFormatVersion(_) => CliErrorKind::UnsupportedFormatVersion,
             Self::Io { .. } => CliErrorKind::Io,
         }
-    }
-}
-
-impl fmt::Display for AppError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Parse(err) => write!(f, "{err}"),
-            #[cfg(feature = "sim")]
-            Self::Sim(err) => write!(f, "{err}"),
-            Self::Runtime(err) => write!(f, "runtime error: {err}"),
-            Self::MissingConfig(name) => write!(f, "missing required configuration: {name}"),
-            Self::InvalidConfig { field, detail } => {
-                write!(f, "invalid configuration for `{field}`: {detail}")
-            }
-            Self::SessionHalted(HaltKind::Stuck) => {
-                write!(
-                    f,
-                    "session halted without completing (`stuck`: unmatched guarded tokens remain)"
-                )
-            }
-            Self::SessionHalted(HaltKind::Idle) => {
-                write!(
-                    f,
-                    "session halted without completing (`idle`: no ready transitions or open jobs remain)"
-                )
-            }
-            Self::JobsInDoubt(jobs) => {
-                write!(
-                    f,
-                    "session halted with {} unowned in-doubt job(s) requiring operator reconciliation:",
-                    jobs.len()
-                )?;
-                for (idx, job) in jobs.iter().enumerate() {
-                    let sep = if idx == 0 { " " } else { ", " };
-                    match &job.task_id {
-                        Some(task_id) => {
-                            write!(f, "{sep}job={} ({})", job.job_id.as_u64(), task_id.as_str())?;
-                        }
-                        None => {
-                            write!(
-                                f,
-                                "{sep}job={} (scope={}, transition={})",
-                                job.job_id.as_u64(),
-                                job.scope_id.as_u64(),
-                                *job.transition_id.as_inner()
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            Self::TickBudgetExceeded { limit, .. } => {
-                write!(f, "session exceeded tick budget of {} ticks", limit.into_inner())
-            }
-            Self::BlockedPollBudgetExceeded { limit, .. } => {
-                write!(
-                    f,
-                    "session exceeded blocked poll budget of {} consecutive polls without progress",
-                    limit.into_inner()
-                )
-            }
-            Self::Interrupted { resumability: BudgetStopResumability::Resumable } => {
-                write!(f, "session interrupted cleanly; pass --resume with --state-dir to continue")
-            }
-            Self::Interrupted { resumability: BudgetStopResumability::Transient } => {
-                write!(f, "session interrupted cleanly by operator signal")
-            }
-            Self::PlanParse(err) => write!(f, "plan parse error: {err}"),
-            Self::PlanCompile(err) => write!(f, "plan compile error: {err}"),
-            Self::UnsupportedFormatVersion(err) => write!(f, "{err}"),
-            Self::Io { operation, detail } => write!(f, "failed to {operation}: {detail}"),
-        }
-    }
-}
-
-impl core::error::Error for AppError {}
-
-impl From<CliParseError> for AppError {
-    #[inline]
-    fn from(err: CliParseError) -> Self {
-        Self::Parse(err)
-    }
-}
-
-#[cfg(feature = "sim")]
-impl From<SimError> for AppError {
-    #[inline]
-    fn from(err: SimError) -> Self {
-        Self::Sim(err)
-    }
-}
-
-impl From<RuntimeError> for AppError {
-    #[inline]
-    fn from(err: RuntimeError) -> Self {
-        Self::Runtime(err)
-    }
-}
-
-impl From<PlanParseError> for AppError {
-    #[inline]
-    fn from(err: PlanParseError) -> Self {
-        Self::PlanParse(err)
-    }
-}
-
-impl From<CompileError> for AppError {
-    #[inline]
-    fn from(err: CompileError) -> Self {
-        Self::PlanCompile(err)
     }
 }
 
