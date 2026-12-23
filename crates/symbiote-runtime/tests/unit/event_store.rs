@@ -257,7 +257,23 @@ mod store_error {
                 limit: 16,
             };
             assert_eq!(cap.kind(), StoreErrorKind::CapacityExceeded);
-            assert!(cap.is_permanent() && cap.to_string().contains("rejected_events"));
+            assert!(cap.is_permanent() && cap.is_refusals_full());
+            assert!(cap.to_string().contains("rejected_events"));
+            assert!(
+                StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::RejectedReasonBytes,
+                    limit: 64,
+                }
+                .is_refusals_full()
+            );
+            assert!(
+                !StoreError::CapacityExceeded {
+                    resource: StoreCapacityResource::AcceptedEvents,
+                    limit: 16,
+                }
+                .is_refusals_full()
+            );
+            assert!(!dup.is_refusals_full());
 
             let unsup_op =
                 StoreError::UnsupportedOperation(StoreUnsupportedOperation::AcceptedReportMetadata);

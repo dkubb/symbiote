@@ -26,6 +26,7 @@ mod bounded_resource_kind {
                 BoundedResourceKind::ContextStoreEntries,
                 BoundedResourceKind::TransitionOutputs,
                 BoundedResourceKind::UnconfirmedRuns,
+                BoundedResourceKind::StoredRefusalsOfJob,
             ]
         );
         for &kind in BoundedResourceKind::members() {

@@ -23,6 +23,7 @@ mod file_store;
 mod format_version;
 mod held_report;
 mod producer;
+mod refusal_limit;
 mod rejected_reasons;
 mod report_cursors;
 mod soft_limit;
@@ -83,6 +84,7 @@ pub use crate::producer::{
     ProducerDescriptor, ProducerDescriptorDecodeError, ProducerDescriptorLookup,
     ProducerPatternRef, ProducerProvenance, ProviderName, ProviderNameError, RecordedProducer,
 };
+pub use crate::refusal_limit::{MAX_STORED_REFUSALS_PER_JOB, RefusalLimit};
 pub use crate::soft_limit::{
     BoundedResourceKind, NoopSoftLimitObserver, RecordingSoftLimitObserver, SoftLimitCrossing,
     SoftLimitObserver, observe_custom_soft_limit, observe_execution_soft_limits,

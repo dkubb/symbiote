@@ -7327,7 +7327,7 @@ tasks:
                 &mut counts,
                 &mut consecutive_blocked,
                 &mut |_, _| {},
-                &mut |_| {},
+                &mut |_, _| {},
                 &mut |line| lines.push(line.to_owned()),
             )
             .ok()?;
@@ -8313,6 +8313,61 @@ mod worktree_provenance {
                 &artifacts,
             );
             assert_eq!(after.len(), 1);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn tracker_propagates_provenance_persistence_errors() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("wt-tracker-err").ok()?;
+            let wt_dir = tmp.path.join("wt");
+            let bad_state = tmp.path.join("bad-state");
+            fs::create_dir_all(&wt_dir).ok()?;
+            fs::create_dir_all(bad_state.join("provenance.jsonl")).ok()?;
+            let c1 = "1".repeat(40);
+            write_synthetic_git_head(&wt_dir, &c1)?;
+            let plan_path = tmp.write_plan(
+                "plan.yaml",
+                "tasks:\n- id: T-1\n  title: Git task\n  status: pending\n  git_worktree_path: wt\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let (_, steps) =
+                build_plan_router(&plan_path, &compiled, ExecutionMode::Execute).ok()?;
+            let coord = build_workflow_coordinator(compiled.workflow().clone(), 1)?;
+            let mut artifacts = InMemoryArtifactStore::new();
+            let j1 = JobId::const_new::<1>();
+            let oid = crate::provenance::GitCommitOid::try_new(c1).ok()?;
+            let submit = Fact::JobSubmitted {
+                job: j1,
+                deadline_epoch_ms: None,
+                producer_descriptor_id: None,
+                consumed_guidance_count: None,
+                causes: vec![],
+            };
+            let mut fail_tracker = super::super::execution::WorktreeProvenanceTracker::new(
+                &bad_state,
+                &mut artifacts,
+                steps.as_slice(),
+                BTreeMap::from([(j1, oid)]),
+            );
+            assert!(
+                super::super::execution::WorktreeProvenanceTracker::on_progressed_fact_opt(
+                    Some(&mut fail_tracker),
+                    coord.view(),
+                    &submit,
+                )
+                .is_err()
+            );
+            assert!(
+                fail_tracker
+                    .on_progressed_fact(
+                        coord.view(),
+                        &Fact::JobCancelled { job: j1, causes: vec![] },
+                    )
+                    .is_err()
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));

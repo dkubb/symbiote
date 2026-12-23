@@ -291,6 +291,21 @@ impl StoreError {
     pub const fn is_permanent_record_error(&self) -> bool {
         self.kind().is_permanent_record_error()
     }
+
+    /// Return `true` when this error indicates refusal storage in the store
+    /// reached its bounded rejected-event count or rejected-reason byte ceiling.
+    #[inline]
+    #[must_use]
+    pub const fn is_refusals_full(&self) -> bool {
+        matches!(
+            self,
+            Self::CapacityExceeded {
+                resource: StoreCapacityResource::RejectedEvents
+                    | StoreCapacityResource::RejectedReasonBytes,
+                ..
+            }
+        )
+    }
 }
 
 impl fmt::Display for StoreError {

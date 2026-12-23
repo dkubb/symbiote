@@ -32,6 +32,7 @@ use crate::event_store::{
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
 use crate::held_report::{HeldReport, HeldReportFate, NumberRecord};
+use crate::refusal_limit::{MAX_STORED_REFUSALS_PER_JOB, RefusalLimit, RefusalRoom, refusal_room};
 use crate::report_cursors::{ReportCursors, may_have_number};
 use crate::worker::{
     CancelSignal, DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
@@ -109,14 +110,15 @@ mod persisted {
     use core::hash::Hash;
 
     use symbiote_context::{ContextItemBytes, ContextStore, EffectiveInput};
-    use symbiote_event_log::{Accepted, EventId, Proposal};
+    use symbiote_event_log::{Accepted, EventId, Proposal, Refusal};
     use symbiote_kernel::{
         CapabilityId, Command, ExecutionState, ExecutionView, Fact, JobId, KernelError,
     };
 
     use crate::coordinator::{ReportRefusalReason, RuntimeError, next_cursor_for};
-    use crate::domain::JobReportSeq;
-    use crate::event_store::{AcceptedReportMetadata, EventLogStore};
+    use crate::domain::{JobReportCursor, JobReportSeq};
+    use crate::event_store::{AcceptedReportMetadata, EventLogStore, StoreError};
+    use crate::refusal_limit::RefusalRoom;
     use crate::worker::WorkerReport;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,11 +213,26 @@ mod persisted {
         CapacityExceeded,
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub(super) enum PersistErrorOrigin {
         AcceptedJobSucceeded,
         AcceptedCompositeEntered,
+        /// The command was refused for this typed reason, and the store had no room for it.
+        RefusalWithoutRoom(ReportRefusalReason),
         Other,
+    }
+
+    pub(super) fn refusal_persist_error_origin(
+        err: &StoreError,
+        refusal: &Refusal<KernelError>,
+    ) -> PersistErrorOrigin {
+        if err.is_refusals_full()
+            && let Some(reason) = ReportRefusalReason::try_from_refusal(refusal.clone())
+        {
+            PersistErrorOrigin::RefusalWithoutRoom(reason)
+        } else {
+            PersistErrorOrigin::Other
+        }
     }
 
     impl<S: EventLogStore> PersistedState<S> {
@@ -290,7 +307,8 @@ mod persisted {
             proposal: Proposal<Command, Diag>,
             contexts: &ContextStore<Item>,
         ) -> Result<PersistedOutcome, RuntimeError> {
-            self.apply_and_persist_with_origin(proposal, contexts, None).map_err(|(err, _)| err)
+            self.apply_and_persist_with_origin(proposal, contexts, None, RefusalRoom::Free)
+                .map_err(|(err, _)| err)
         }
 
         pub(super) fn apply_and_persist_with_origin<
@@ -301,6 +319,7 @@ mod persisted {
             proposal: Proposal<Command, Diag>,
             contexts: &ContextStore<Item>,
             metadata: Option<&AcceptedReportMetadata>,
+            room: RefusalRoom,
         ) -> Result<PersistedOutcome, (RuntimeError, PersistErrorOrigin)> {
             if self.fresh_store_check == FreshStoreCheck::Unchecked {
                 let snapshot = self
@@ -335,11 +354,14 @@ mod persisted {
                     }
                     Err((rejected_id, refusal)) => {
                         origin = PersistErrorOrigin::Other;
-                        let reason = refusal.to_string();
+                        let reason = room.describe(refusal);
                         let cursor = metadata.and_then(|meta| meta.job_report_cursor);
-                        store
-                            .persist_rejected_with_cursor(rejected_id, &reason, cursor)
-                            .map_err(RuntimeError::Store)
+                        store.persist_rejected_with_cursor(rejected_id, &reason, cursor).map_err(
+                            |err| {
+                                origin = refusal_persist_error_origin(&err, refusal);
+                                RuntimeError::Store(err)
+                            },
+                        )
                     }
                 })
                 .map_err(|err| (err, origin))
@@ -354,6 +376,18 @@ mod persisted {
                 })
         }
 
+        /// Return why `command` would be refused without mutating state or storage.
+        pub(super) fn refusal<Item: Clone + Eq + Hash + ContextItemBytes>(
+            &self,
+            event_id: EventId,
+            command: &Command,
+            contexts: &ContextStore<Item>,
+        ) -> Option<ReportRefusalReason> {
+            self.state
+                .refusal_with_contexts(event_id, command.clone(), contexts)
+                .map(ReportRefusalReason::DomainRejected)
+        }
+
         /// Settle a report that adds no event, by storing that its sequence number is used unless
         /// the store already covers that cursor.
         pub(super) fn settle_without_event<Item>(
@@ -361,16 +395,20 @@ mod persisted {
             report: &WorkerReport<Item>,
             seq: Option<JobReportSeq>,
         ) -> Result<Settled, RuntimeError> {
-            if let Some((job, cursor)) = next_cursor_for(report, seq)
-                && self
-                    .store
-                    .job_report_cursor(job)
-                    .is_none_or(|stored| stored.max_cursor(cursor) != stored)
-            {
-                self.store.persist_job_report_cursor(job, cursor).map_err(RuntimeError::Store)?;
-            }
-            Ok(Settled(()))
+            settle_cursor_without_event(&mut self.store, next_cursor_for(report, seq))
         }
+    }
+
+    fn settle_cursor_without_event(
+        store: &mut dyn EventLogStore,
+        target: Option<(JobId, JobReportCursor)>,
+    ) -> Result<Settled, RuntimeError> {
+        if let Some((job, cursor)) = target
+            && store.job_report_cursor(job).is_none_or(|stored| stored.max_cursor(cursor) != stored)
+        {
+            store.persist_job_report_cursor(job, cursor).map_err(RuntimeError::Store)?;
+        }
+        Ok(Settled(()))
     }
 }
 
@@ -654,6 +692,15 @@ pub enum ReportDropCause {
         /// `false` when no digest is stored for it (refused, dropped, skipped, or legacy).
         other_recorded: bool,
     },
+    /// It was refused, and a limit prevented persisting the refusal.
+    ///
+    /// A report that would be accepted is never dropped for this reason.
+    RefusalNotStored {
+        /// The refusal storage limit that was reached.
+        limit: RefusalLimit,
+        /// Closed typed refusal reason explaining why the report was refused.
+        reason: ReportRefusalReason,
+    },
 }
 
 impl fmt::Display for ReportDropCause {
@@ -667,6 +714,13 @@ impl fmt::Display for ReportDropCause {
                 "sequence number {} is already consumed and the log cannot identify which report used it",
                 seq.as_u64()
             ),
+            Self::RefusalNotStored { limit: RefusalLimit::Job, reason } => write!(
+                f,
+                "refused, and this job already has {MAX_STORED_REFUSALS_PER_JOB} stored refusals: {reason}"
+            ),
+            Self::RefusalNotStored { limit: RefusalLimit::Log, reason } => {
+                write!(f, "refused, and the log has no room for this refusal: {reason}")
+            }
         }
     }
 }
@@ -791,6 +845,11 @@ pub struct Coordinator<
     worker_replaced_fresh: bool,
     persisted_report_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
     persisted_reports: BTreeMap<EventId, WorkerReport<Item>>,
+    /// Refused worker reports stored per `Job` since this coordinator was constructed.
+    /// Starts at zero on recovery while the log-wide rejection ceiling still bounds total refusals.
+    stored_refusals: BTreeMap<JobId, u32>,
+    /// Unused [`EventId`] reclaimed from a dropped refusal for the next worker report.
+    spare_report_event_id: Option<EventId>,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
@@ -969,6 +1028,8 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
+            stored_refusals: BTreeMap::new(),
+            spare_report_event_id: None,
         }
     }
 
@@ -1000,6 +1061,8 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             worker_replaced_fresh: self.worker_replaced_fresh,
             persisted_report_metadata: self.persisted_report_metadata,
             persisted_reports: self.persisted_reports,
+            stored_refusals: self.stored_refusals,
+            spare_report_event_id: self.spare_report_event_id,
         }
     }
 
@@ -1094,6 +1157,17 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             self.contexts.len(),
             self.contexts.max_payload_bytes(),
         );
+        crate::observe_resource_soft_limit(
+            observer,
+            crate::BoundedResourceKind::StoredRefusalsOfJob,
+            self.max_stored_refusals_of_job(),
+        );
+    }
+
+    /// Return the highest number of refused worker reports stored by this coordinator for one `Job`.
+    #[must_use]
+    pub fn max_stored_refusals_of_job(&self) -> usize {
+        max_stored_refusals(&self.stored_refusals)
     }
 
     /// Borrow the injected [`ContextStoreSink`].
@@ -1369,6 +1443,8 @@ where
             worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
+            stored_refusals: BTreeMap::new(),
+            spare_report_event_id: None,
         })
     }
 
@@ -2095,28 +2171,23 @@ where
         let held = pending.seq.map_or(HeldReport::Unsequenced { recorded: false }, |seq| {
             sequenced_report(&self.persisted, &self.persisted_report_metadata, &pending.report, seq)
         });
-        let told = match held.fate(capped) {
-            HeldReportFate::Queue | HeldReportFate::LeaveHeld => return Ok(None),
-            HeldReportFate::ForgetReused(seq) => Some((seq, true)),
-            HeldReportFate::ForgetUsed(seq) => Some((seq, false)),
-            HeldReportFate::ForgetProcessed | HeldReportFate::ForgetCapped => None,
+        let Some(settled_report) = drop_report_disposition(pending.report.job_id(), held, capped)
+        else {
+            return Ok(None);
         };
         let settled = self.persisted.settle_without_event(&pending.report, pending.seq)?;
         self.acknowledge_pending_report(pending, settled);
         self.watch_forgotten(pending);
-        Ok(Some(told.map_or(SettledReport::Dropped, |(seq, other_recorded)| {
-            SettledReport::Processed(TickOutcome::ReportDropped {
-                job: pending.report.job_id(),
-                cause: ReportDropCause::NumberUsed { seq, other_recorded },
-            })
-        })))
+        Ok(Some(settled_report))
     }
 
     fn watch_job(&mut self, job: JobId) {
-        let _ = self.recovered_jobs.insert(job);
-        if self.worker.job_ownership(job).is_owned() {
-            let _ = self.owned_jobs.insert(job);
-        }
+        record_watched_job(
+            &mut self.recovered_jobs,
+            &mut self.owned_jobs,
+            job,
+            self.worker.job_ownership(job).is_owned(),
+        );
     }
 
     /// Preserve orphan job watches whenever a worker forgets a held or displaced report
@@ -2142,9 +2213,36 @@ where
             &mut self.context_sink,
             &pending.report,
         )?;
+        pending.event_id = pending.event_id.or_else(|| self.spare_report_event_id.take());
         let event_id = pending.ensure_event_id(&mut self.env)?;
+        if let RefusalRoom::Full(limit) = self.refusal_room(pending.report.job_id())
+            && let Some(reason) = self.persisted.refusal(event_id, &command, &self.contexts)
+        {
+            return self.drop_refused(pending, limit, reason).map(SettledReport::Processed);
+        }
         self.admit_pending_worker_command(pending, event_id, command, resolved_pattern)
             .map(SettledReport::Processed)
+    }
+
+    fn refusal_room(&self, job: JobId) -> RefusalRoom {
+        coordinator_refusal_room(&self.stored_refusals, self.persisted.view(), job)
+    }
+
+    /// Settle a refused report without persisting a refusal when refusal storage is full.
+    fn drop_refused(
+        &mut self,
+        pending: &mut PendingWorkerReport<Item>,
+        limit: RefusalLimit,
+        reason: ReportRefusalReason,
+    ) -> Result<TickOutcome, RuntimeError> {
+        let settled = self.persisted.settle_without_event(&pending.report, pending.seq)?;
+        self.spare_report_event_id = pending.event_id.take();
+        self.acknowledge_pending_report(pending, settled);
+        self.watch_forgotten(pending);
+        Ok(TickOutcome::ReportDropped {
+            job: pending.report.job_id(),
+            cause: ReportDropCause::RefusalNotStored { limit, reason },
+        })
     }
 
     fn admit_pending_worker_command(
@@ -2170,6 +2268,9 @@ where
                         None,
                     )
                     .map_err(|(fallback_err, _)| fallback_err)
+                }
+                Err((_, PersistErrorOrigin::RefusalWithoutRoom(reason))) => {
+                    self.drop_refused(pending, RefusalLimit::Log, reason)
                 }
                 Err((err, _)) => Err(err),
                 Ok(outcome) => Ok(outcome),
@@ -2203,10 +2304,7 @@ where
             job_with_reused_number(&self.persisted, &self.persisted_report_metadata, &self.worker);
         if reused != Some(job) {
             let stored = self.persisted.store().job_report_cursor(job);
-            self.worker.restore_job_report_cursor(
-                job,
-                stored.map_or(next, |stored| stored.max_cursor(next)),
-            );
+            self.worker.restore_job_report_cursor(job, merge_worker_cursor(stored, next));
         }
     }
 
@@ -2221,8 +2319,9 @@ where
             build_accepted_report_metadata(&pending.report, pending.seq, resolved_pattern);
         let proposal =
             Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
+        let room = self.refusal_room(pending.report.job_id());
         self.persisted
-            .apply_and_persist_with_origin(proposal, &self.contexts, Some(&metadata))
+            .apply_and_persist_with_origin(proposal, &self.contexts, Some(&metadata), room)
             .and_then(|outcome| match outcome {
                 PersistedOutcome::Accepted(accepted, settled) => {
                     match accepted.payload() {
@@ -2265,6 +2364,11 @@ where
                     Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
                 }
                 PersistedOutcome::Refused { id, reason, settled } => {
+                    record_stored_refusal(
+                        &mut self.stored_refusals,
+                        pending.report.job_id(),
+                        &reason,
+                    );
                     self.acknowledge_pending_report(pending, settled);
                     self.watch_forgotten(pending);
                     Ok(TickOutcome::ReportRefused { id, reason })
@@ -2279,8 +2383,9 @@ where
     ) -> Result<Accepted<Fact>, (RuntimeError, PersistErrorOrigin)> {
         let proposal =
             Proposal::with_diagnostic(event_id, command, self.env.diagnostic_timestamp());
-        self.persisted.apply_and_persist_with_origin(proposal, &self.contexts, None).and_then(
-            |outcome| match outcome {
+        self.persisted
+            .apply_and_persist_with_origin(proposal, &self.contexts, None, RefusalRoom::Free)
+            .and_then(|outcome| match outcome {
                 PersistedOutcome::Accepted(accepted, _) => Ok(accepted),
                 PersistedOutcome::CapacityExceeded => {
                     Err((RuntimeError::EventLogCapacityExceeded, PersistErrorOrigin::Other))
@@ -2289,8 +2394,7 @@ where
                     RuntimeError::Refused { id, refusal: reason.into_refusal() },
                     PersistErrorOrigin::Other,
                 )),
-            },
-        )
+            })
     }
 
     fn composite_rejection_reason_for_store_error(
@@ -2701,28 +2805,58 @@ fn classify_sequenced_number_record(
     HeldReport::Sequenced { seq, stored, record }
 }
 
+fn lookup_report_metadata(
+    store: &dyn EventLogStore,
+    in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    id: EventId,
+) -> Option<AcceptedReportMetadata> {
+    in_memory_metadata.get(&id).cloned().or_else(|| store.accepted_report_metadata(id))
+}
+
+fn sequenced_report_from_store(
+    view: ExecutionView<'_>,
+    store: &dyn EventLogStore,
+    in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    job: JobId,
+    seq: JobReportSeq,
+    digest: WorkerReportDigest,
+) -> HeldReport {
+    let stored = store.job_report_cursor(job);
+    classify_sequenced_number_record(
+        view,
+        stored,
+        &|id| lookup_report_metadata(store, in_memory_metadata, id),
+        job,
+        seq,
+        digest,
+    )
+}
+
 fn sequenced_report<Item: ContextItemBytes, S: EventLogStore>(
     persisted: &PersistedState<S>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
     report: &WorkerReport<Item>,
     seq: JobReportSeq,
 ) -> HeldReport {
-    let job = report.job_id();
-    let stored = persisted.store().job_report_cursor(job);
-    let digest = compute_worker_report_digest(report);
-    classify_sequenced_number_record(
+    sequenced_report_from_store(
         persisted.view(),
-        stored,
-        &|id| {
-            in_memory_metadata
-                .get(&id)
-                .cloned()
-                .or_else(|| persisted.store().accepted_report_metadata(id))
-        },
-        job,
+        persisted.store(),
+        in_memory_metadata,
+        report.job_id(),
         seq,
-        digest,
+        compute_worker_report_digest(report),
     )
+}
+
+fn reused_number_job(held: HeldReport, job: JobId) -> Option<JobId> {
+    match held.fate(false) {
+        HeldReportFate::ForgetReused(_) => Some(job),
+        HeldReportFate::Queue
+        | HeldReportFate::LeaveHeld
+        | HeldReportFate::ForgetProcessed
+        | HeldReportFate::ForgetUsed(_)
+        | HeldReportFate::ForgetCapped => None,
+    }
 }
 
 fn job_with_reused_number<Item: Clone + ContextItemBytes, S: EventLogStore, W: WorkerPort<Item>>(
@@ -2733,7 +2867,7 @@ fn job_with_reused_number<Item: Clone + ContextItemBytes, S: EventLogStore, W: W
     let report = worker.unacknowledged_report().map(normalize_worker_report)?;
     let seq = worker.unacknowledged_report_seq()?;
     let held = sequenced_report(persisted, in_memory_metadata, &report, seq);
-    matches!(held.fate(false), HeldReportFate::ForgetReused(_)).then(|| report.job_id())
+    reused_number_job(held, report.job_id())
 }
 
 fn queue_held_report<Item: PartialEq>(
@@ -2748,6 +2882,41 @@ fn queue_held_report<Item: PartialEq>(
     }
 }
 
+fn compute_worker_report_cursors(
+    view: ExecutionView<'_>,
+    store: &dyn EventLogStore,
+    in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    reused: Option<JobId>,
+) -> BTreeMap<JobId, JobReportCursor> {
+    let mut counts: BTreeMap<JobId, u64> = BTreeMap::new();
+    for accepted in view.event_log().accepted() {
+        if let Fact::JobSubmitted { job, .. } = accepted.payload() {
+            let _ = counts.entry(*job).or_insert(0);
+        }
+        if *accepted.id().producer() == WORKER_PRODUCER.as_u16()
+            && let Some(job) = fact_worker_report_job(accepted.payload())
+        {
+            let stored = lookup_report_metadata(store, in_memory_metadata, accepted.id())
+                .unwrap_or_default();
+            if may_have_number(stored.report_digest.is_some(), stored.job_report_cursor.is_some()) {
+                let _ = counts.entry(job).and_modify(|count| *count = count.saturating_add(1));
+            }
+        }
+    }
+    let mut cursors = ReportCursors::with_max_records(0);
+    for (job, cursor) in store.job_report_cursors() {
+        cursors.advance(job, cursor);
+    }
+    for (job, count) in counts {
+        cursors.rebuild(job, count);
+    }
+    let mut map = cursors.to_map();
+    if let Some(reused_job) = reused {
+        let _ = map.remove(&reused_job);
+    }
+    map
+}
+
 fn restore_worker_report_cursors<
     Item: Clone + ContextItemBytes,
     S: EventLogStore,
@@ -2758,33 +2927,12 @@ fn restore_worker_report_cursors<
     worker: &mut W,
 ) {
     let reused = job_with_reused_number(persisted, in_memory_metadata, &*worker);
-    let view = persisted.view();
-    let mut counts: BTreeMap<JobId, u64> = BTreeMap::new();
-    for accepted in view.event_log().accepted() {
-        if let Fact::JobSubmitted { job, .. } = accepted.payload() {
-            let _ = counts.entry(*job).or_insert(0);
-        }
-        if *accepted.id().producer() == WORKER_PRODUCER.as_u16()
-            && let Some(job) = fact_worker_report_job(accepted.payload())
-        {
-            let stored = in_memory_metadata
-                .get(&accepted.id())
-                .cloned()
-                .or_else(|| persisted.store().accepted_report_metadata(accepted.id()))
-                .unwrap_or_default();
-            if may_have_number(stored.report_digest.is_some(), stored.job_report_cursor.is_some()) {
-                let _ = counts.entry(job).and_modify(|count| *count = count.saturating_add(1));
-            }
-        }
-    }
-    let mut cursors = ReportCursors::with_max_records(0);
-    for (job, cursor) in persisted.store().job_report_cursors() {
-        cursors.advance(job, cursor);
-    }
-    for (job, count) in counts {
-        cursors.rebuild(job, count);
-    }
-    for (job, cursor) in cursors.to_map().into_iter().filter(|(job, _)| reused != Some(*job)) {
+    for (job, cursor) in compute_worker_report_cursors(
+        persisted.view(),
+        persisted.store(),
+        in_memory_metadata,
+        reused,
+    ) {
         worker.restore_job_report_cursor(job, cursor);
     }
 }
@@ -3162,6 +3310,100 @@ enum UnackedReconcileOutcome<Item> {
     RetainedUnresolved { report: WorkerReport<Item>, seq: Option<JobReportSeq> },
 }
 
+fn max_stored_refusals(stored_refusals: &BTreeMap<JobId, u32>) -> usize {
+    stored_refusals.values().max().map_or(0, |&count| count as usize)
+}
+
+fn coordinator_refusal_room(
+    stored_refusals: &BTreeMap<JobId, u32>,
+    view: ExecutionView<'_>,
+    job: JobId,
+) -> RefusalRoom {
+    let log = view.event_log();
+    refusal_room(
+        stored_refusals.get(&job).copied().unwrap_or(0),
+        log.rejected().len(),
+        log.max_events().as_usize(),
+    )
+}
+
+fn record_stored_refusal(
+    stored_refusals: &mut BTreeMap<JobId, u32>,
+    job: JobId,
+    reason: &ReportRefusalReason,
+) {
+    if !matches!(
+        reason,
+        ReportRefusalReason::RepeatedAcceptedId(_) | ReportRefusalReason::RepeatedRejectedId(_)
+    ) {
+        let count = stored_refusals.entry(job).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+}
+
+fn record_watched_job(
+    recovered_jobs: &mut BTreeSet<JobId>,
+    owned_jobs: &mut BTreeSet<JobId>,
+    job: JobId,
+    is_owned: bool,
+) {
+    let _ = recovered_jobs.insert(job);
+    if is_owned {
+        let _ = owned_jobs.insert(job);
+    }
+}
+
+fn merge_worker_cursor(stored: Option<JobReportCursor>, next: JobReportCursor) -> JobReportCursor {
+    stored.map_or(next, |stored| stored.max_cursor(next))
+}
+
+fn drop_report_disposition(job: JobId, held: HeldReport, capped: bool) -> Option<SettledReport> {
+    match held.fate(capped) {
+        HeldReportFate::Queue | HeldReportFate::LeaveHeld => None,
+        HeldReportFate::ForgetReused(seq) => {
+            Some(SettledReport::Processed(TickOutcome::ReportDropped {
+                job,
+                cause: ReportDropCause::NumberUsed { seq, other_recorded: true },
+            }))
+        }
+        HeldReportFate::ForgetUsed(seq) => {
+            Some(SettledReport::Processed(TickOutcome::ReportDropped {
+                job,
+                cause: ReportDropCause::NumberUsed { seq, other_recorded: false },
+            }))
+        }
+        HeldReportFate::ForgetProcessed | HeldReportFate::ForgetCapped => {
+            Some(SettledReport::Dropped)
+        }
+    }
+}
+
+fn unsequenced_report_waits_in_queue<Item: PartialEq>(
+    report: &WorkerReport<Item>,
+    pending_reports: &VecDeque<PendingWorkerReport<Item>>,
+) -> bool {
+    matches!(report, WorkerReport::RetryEvidence { .. } | WorkerReport::InDoubt { .. })
+        && pending_reports.iter().any(|pending| pending.seq.is_none() && pending.report == *report)
+}
+
+fn in_doubt_held_report(view: ExecutionView<'_>, job: JobId) -> HeldReport {
+    // If the coordinator marked the job in doubt, the log does not prove the worker
+    // already reported it, so keep the worker report for explicit refusal recording.
+    let last = last_phase_change(view.event_log().accepted(), job);
+    HeldReport::Doubt {
+        in_doubt: last.is_some_and(|event| matches!(event.payload(), Fact::JobInDoubt { .. })),
+        by_worker: last.is_some_and(|event| *event.id().producer() == WORKER_PRODUCER.as_u16()),
+    }
+}
+
+fn is_capped_numbered_behind_pending<Item>(
+    report_job: JobId,
+    seq: Option<JobReportSeq>,
+    pending_reports: &VecDeque<PendingWorkerReport<Item>>,
+) -> bool {
+    seq.is_some() && pending_reports.iter().any(|older| older.report.job_id() == report_job)
+}
+
 fn reconcile_persisted_unacknowledged_report<
     Item: Clone + Eq + Hash + ContextItemBytes,
     S: EventLogStore,
@@ -3181,21 +3423,12 @@ fn reconcile_persisted_unacknowledged_report<
     };
     let report = normalize_worker_report(report);
     let seq = worker.unacknowledged_report_seq();
-    let waits_in_queue = seq.is_none()
-        && matches!(report, WorkerReport::RetryEvidence { .. } | WorkerReport::InDoubt { .. })
-        && pending_reports.iter().any(|pending| pending.seq.is_none() && pending.report == report);
     let held = if let Some(seq) = seq {
         sequenced_report(persisted, in_memory_metadata, &report, seq)
-    } else if waits_in_queue {
+    } else if unsequenced_report_waits_in_queue(&report, pending_reports) {
         HeldReport::WaitsInQueue
     } else if let WorkerReport::InDoubt { job } = report {
-        // If the coordinator marked the job in doubt, the log does not prove the worker
-        // already reported it, so keep the worker report for explicit refusal recording.
-        let last = last_phase_change(persisted.view().event_log().accepted(), job);
-        HeldReport::Doubt {
-            in_doubt: last.is_some_and(|event| matches!(event.payload(), Fact::JobInDoubt { .. })),
-            by_worker: last.is_some_and(|event| *event.id().producer() == WORKER_PRODUCER.as_u16()),
-        }
+        in_doubt_held_report(persisted.view(), job)
     } else {
         HeldReport::Unsequenced {
             recorded: is_unacknowledged_report_already_persisted(
@@ -3220,8 +3453,7 @@ fn reconcile_persisted_unacknowledged_report<
         // A capped numbered report waits behind older pending reports for the same job so it
         // cannot advance the cursor past them.
         HeldReportFate::ForgetCapped
-            if seq.is_some()
-                && pending_reports.iter().any(|older| older.report.job_id() == report.job_id()) =>
+            if is_capped_numbered_behind_pending(report.job_id(), seq, pending_reports) =>
         {
             return Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq });
         }

@@ -1855,4 +1855,61 @@ mod write_soft_limit_warnings {
             assert!(rendered.contains("transition_outputs"));
         }
     }
+
+    #[test]
+    fn logs_refusal_soft_limit_only_when_above_expected_worst_case() {
+        let mut quiet = Vec::new();
+        super::super::log_refusal_soft_limit(16, &mut quiet);
+        assert_eq!(quiet, Vec::<u8>::new());
+
+        let mut warned = Vec::new();
+        super::super::log_refusal_soft_limit(17, &mut warned);
+        let rendered = String::from_utf8_lossy(&warned);
+        assert!(rendered.contains("symbiote: warning:"));
+        assert!(rendered.contains("stored_refusals_of_job"));
+    }
+
+    #[test]
+    fn execute_session_with_worker_fails_closed_when_worker_is_already_bound() {
+        use symbiote_adapter_cli::{CliExecutionMode, CliProviderKind, CliWorkerPort};
+        use symbiote_runtime::{SessionBinding, SessionOriginDigest, WorkerPort as _};
+
+        use super::{FakeProcessRunner, build_cli_provider_config, starter_catalog_ids};
+        use crate::cli::{CliEnvPassthrough, GoalText, MaxTicks, ProviderChoice};
+
+        let checked = (|| -> Option<()> {
+            let mut worker = CliWorkerPort::new(
+                build_cli_provider_config(
+                    CliProviderKind::Agy,
+                    None,
+                    CliExecutionMode::ReadOnly,
+                    &CliEnvPassthrough::empty(),
+                ),
+                FakeProcessRunner::new(),
+                starter_catalog_ids(),
+            );
+            let foreign = SessionBinding::new(
+                symbiote_kernel::SessionId::const_new::<99>(),
+                SessionOriginDigest::from_bytes(b"foreign-session"),
+            );
+            worker.bind_session(foreign).ok()?;
+            let goal = GoalText::try_new("hello".to_owned()).ok()?;
+            let max_ticks = MaxTicks::const_new::<16>();
+            let err = super::super::execute_session_with_worker(
+                ProviderChoice::Agy,
+                &goal,
+                max_ticks,
+                worker,
+            )
+            .err()?;
+            assert!(matches!(
+                err,
+                crate::AppError::Runtime(
+                    symbiote_runtime::RuntimeError::WorkerSessionMismatch { .. }
+                )
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

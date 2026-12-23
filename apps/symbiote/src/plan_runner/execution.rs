@@ -1049,6 +1049,10 @@ pub(super) fn finalize_plan_summary<S, C, W, A>(
 where
     S: EventLogStore,
 {
+    crate::session::log_refusal_soft_limit(
+        coord.max_stored_refusals_of_job(),
+        &mut std::io::stderr(),
+    );
     let snapshot = coord.store().load_snapshot().map_err(RuntimeError::Store)?;
     build_plan_run_summary(
         params,

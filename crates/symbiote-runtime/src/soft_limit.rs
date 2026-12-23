@@ -17,6 +17,8 @@ use symbiote_event_log::EventCapacity;
 use symbiote_kernel::ExecutionView;
 use symbiote_petri::{EXPECTED_MAX_OUTPUT_PLACES, MAX_OUTPUT_PLACES};
 
+use crate::refusal_limit::MAX_STORED_REFUSALS_PER_JOB;
+
 /// Closed classification of bounded Tier 0 resources monitored for `1x`
 /// soft-limit crossings ahead of their `2x` hard ceilings.
 #[verin::closed_set]
@@ -42,6 +44,9 @@ pub enum BoundedResourceKind {
     /// leave one such run.
     #[verin(wire = "unconfirmed_runs")]
     UnconfirmedRuns,
+    /// Refused worker reports of one `Job` stored by one `Coordinator` (`1x = 16`, `2x = 32`).
+    #[verin(wire = "stored_refusals_of_job")]
+    StoredRefusalsOfJob,
 }
 
 verin::verus! {
@@ -54,6 +59,7 @@ verin::verus! {
                 Self::ContextStoreEntries => 32_769,
                 Self::TransitionOutputs => 32,
                 Self::UnconfirmedRuns => 1_024,
+                Self::StoredRefusalsOfJob => 16,
             }
         }
 
@@ -65,6 +71,7 @@ verin::verus! {
                 Self::ContextStoreEntries => 65_537,
                 Self::TransitionOutputs => 64,
                 Self::UnconfirmedRuns => 2_048,
+                Self::StoredRefusalsOfJob => 32,
             }
         }
 
@@ -83,6 +90,7 @@ verin::verus! {
                 Self::ContextStoreEntries => 32_769,
                 Self::TransitionOutputs => 32,
                 Self::UnconfirmedRuns => 1_024,
+                Self::StoredRefusalsOfJob => 16,
             }
         }
 
@@ -100,6 +108,7 @@ verin::verus! {
                 Self::ContextStoreEntries => 65_537,
                 Self::TransitionOutputs => 64,
                 Self::UnconfirmedRuns => 2_048,
+                Self::StoredRefusalsOfJob => 32,
             }
         }
     }
@@ -275,6 +284,7 @@ const _: () = {
             == EXPECTED_MAX_OUTPUT_PLACES
     );
     assert!(BoundedResourceKind::TransitionOutputs.hard_ceiling() as usize == MAX_OUTPUT_PLACES);
+    assert!(BoundedResourceKind::StoredRefusalsOfJob.hard_ceiling() == MAX_STORED_REFUSALS_PER_JOB);
 };
 
 impl fmt::Display for SoftLimitCrossing {

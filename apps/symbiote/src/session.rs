@@ -878,6 +878,7 @@ fn execute_session_with_diagnostics<W: WorkerPort<String>>(
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
                 let ticks = checked_tick_count(tick)?;
+                log_refusal_soft_limit(coord.max_stored_refusals_of_job(), &mut std::io::stderr());
                 return summarize_completed_session(
                     provider,
                     ticks,
@@ -983,6 +984,20 @@ pub(crate) fn log_execution_soft_limits(
         contexts.max_payload_bytes(),
     );
     symbiote_adapter_cli::observe_orphans(&mut observer);
+    write_soft_limit_warnings(&observer.crossings(), sink);
+}
+
+/// Warn if any single `Job` exceeded the `1x` stored-refusal soft limit.
+pub(crate) fn log_refusal_soft_limit(
+    max_stored_refusals_of_job: usize,
+    sink: &mut dyn std::io::Write,
+) {
+    let mut observer = symbiote_runtime::RecordingSoftLimitObserver::new();
+    symbiote_runtime::observe_resource_soft_limit(
+        &mut observer,
+        symbiote_runtime::BoundedResourceKind::StoredRefusalsOfJob,
+        max_stored_refusals_of_job,
+    );
     write_soft_limit_warnings(&observer.crossings(), sink);
 }
 
