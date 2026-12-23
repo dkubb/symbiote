@@ -138,7 +138,7 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
     Scenario: Fault-injecting EventLogStore injects transient persistence failures while preserving store parity and canonical replay
       Given a fault profile with store fault injection at 100 percent and a fault-injecting EventLogStore capping consecutive faults
       When the hierarchical Splice simulation executes under transient accepted and rejected persistence errors
-      Then store parity holds on every failed and succeeded tick
+      Then store parity holds on every failed and succeeded tick with exhaustive StoreFailureClass classification
       And pending worker reports remain durable across retries until persisted
       And the Session completes with the exact canonical Context and passes causal replay confluence
 

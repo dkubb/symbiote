@@ -133,7 +133,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
     Scenario: Premature success or Created failure reports leave active Jobs intact
       Given a Session with an active Job in Created, Submitted, or InDoubt phase
       When WorkerPort emits a failure report on a Created Job or a success report carrying a missing pattern reference or overflowing Context delta on a non-Running Job
-      Then Coordinator returns report-refused without mutating ContextStore
+      Then Coordinator returns report-refused with a typed ReportRefusalReason without mutating ContextStore
       And the active Job keeps its pre-report phase until it submits, reconciles to Running, and completes the Session
 
   Rule: Coordinator rejects overflowing composite joins once via composite entry rejection without starving healthy paths
@@ -174,7 +174,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When Coordinator executes the first Transition, saves contexts.json, drops Coordinator and stores, re-opens durable stores, and recovers
       Then ticking the recovered Coordinator to Completed produces the exact same canonical Context and replayable EventLog as an uninterrupted Session
       And deleting contexts.json or supplying a stale snapshot causes Coordinator recovery to fail closed with an incomplete Context recovery error
-      And truncating contexts.json causes ContextStore loading to fail closed with a backend store error
+      And truncating contexts.json causes ContextStore loading to fail closed with a typed StoreError
 
   Rule: Coordinator acknowledges worker reports only after durable persistence and reconciles unowned recovered Jobs
 
@@ -245,7 +245,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Given a non-persistent EventLogStore and a file-backed EventLogStore configured with matching rejection bounds
       When rejected persistence records rejected EventIds up to the rejected-event count cap or reason-byte cap
       Then both stores accept rejections up to the exact cap and treat repeated rejected EventIds idempotently without double-counting
-      And the first fresh EventId past either cap fails closed with a backend store error without mutating stored rejections
+      And the first fresh EventId past either cap fails closed with a typed StoreError without mutating stored rejections
 
   Rule: Coordinator acknowledges and drops capped terminal-job late notifications without exhausting the EventLog
 
@@ -358,7 +358,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
     Scenario: Read-only durable loaders reject FIFOs and non-regular files at event log, context log, context snapshot, and artifact paths without blocking
       Given a durable Session directory with POSIX FIFOs or directories planted at event_log.jsonl, contexts.jsonl, contexts.json, and an artifact digest path
       When read-only durable loaders inspect each path
-      Then event_log.jsonl, contexts.jsonl, and contexts.json fail closed immediately with backend store errors within bounded time
+      Then event_log.jsonl, contexts.jsonl, and contexts.json fail closed immediately with typed StoreError values within bounded time
       And the artifact path reports an invalid availability classification immediately within bounded time without blocking
 
   Rule: Crash-recovery acknowledgment pins the historically resolved PatternRef version across PatternCatalog updates
