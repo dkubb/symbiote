@@ -44,12 +44,12 @@ or Verus gates over time. Every ratified entry carries structured provenance
     (report mode); blocking enforcement via
     `cargo xtask primitive-audit --strict` with exceptions scoped strictly to
     explicit boundary modules is planned
-    (`T-REFACTOR-THISERROR`).
+    (`T-REFACTOR-PRODUCTION-MONOLITH-SUBMODULES`).
     - `origin_task`: `T-AUDIT-VERIN` (ratified in `caf60384`, refined in
       `T-SDLC-RATCHET-W2`).
     - `enforcement_owner`: `cargo xtask primitive-audit` report mode (`active`);
       blocking `--strict` enforcement
-      (`planned (T-REFACTOR-THISERROR)`).
+      (`planned (T-REFACTOR-PRODUCTION-MONOLITH-SUBMODULES)`).
     - `Revisit when:` all inner crates reach zero findings under
       `cargo xtask primitive-audit --strict` or a typed compiler lint replaces
       `ast-grep` scanning.
@@ -311,15 +311,17 @@ or Verus gates over time. Every ratified entry carries structured provenance
       (`active`).
     - `Revisit when:` a built-in Clippy or `ast-grep` rule mechanically bans
       fallible `Result` fallback swallowing across the entire workspace.
-- **Typed errors with `thiserror` (no `anyhow`) — planned
-    (`T-REFACTOR-THISERROR`):** Model errors as explicit, exhaustive enums using
-    `thiserror` across library and application crates; never introduce `anyhow`
-    (enforcement via `.cargo/deny.toml` is planned (`T-REFACTOR-THISERROR`)).
+- **Typed errors with `thiserror` (no `anyhow`):** Model errors as explicit,
+    exhaustive enums using `thiserror` across library and application crates
+    (keeping types declared inside `verin::verus!` or `#[verin::closed_set]` on
+    external `core::error::Error` impls so Verus proofs stay escape-free); never
+    introduce `anyhow`, enforced mechanically via `.cargo/deny.toml`.
     - `origin_task`: `T-REFACTOR-THISERROR` (ratified in `07a941f3`).
-    - `enforcement_owner`: `prose/rubric` (`active`); `.cargo/deny.toml` ban on
-      `anyhow` (`planned (T-REFACTOR-THISERROR)`).
-    - `Revisit when:` all workspace crates adopt `thiserror` and
-      `.cargo/deny.toml` blocks `anyhow` mechanically.
+    - `enforcement_owner`: `.cargo/deny.toml` (`cargo xtask deny` ban on
+      `anyhow`) and `prose/rubric` (`active`).
+    - `Revisit when:` Rust stabilizes standard error-derive macros in `core`
+      that work natively inside `verin::verus!` or workspace error conventions
+      change.
 - **Use `clap` for user-facing CLI binaries:** Parse CLI arguments,
     subcommands, `--help`, and flag validation in `apps/symbiote` with `clap`
     (`derive`) paired with `verin` typed value parsers instead of hand-rolled
