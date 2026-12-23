@@ -529,6 +529,17 @@ fn split_transport_failure(
     }
 }
 
+/// Return whether either time limit of a `Job` has passed on `clock`.
+fn is_expired(
+    deadline: MonotonicInstant,
+    deadline_epoch_ms: Option<EpochMillis>,
+    clock: &dyn ClockPort,
+) -> bool {
+    clock.now().has_reached(deadline)
+        || deadline_epoch_ms
+            .is_some_and(|epoch_deadline| clock.now_epoch_millis().has_reached(epoch_deadline))
+}
+
 #[derive(Debug)]
 struct UnconfirmedHttpStop {
     handle: UnconfirmedHttpSlot,
@@ -536,6 +547,23 @@ struct UnconfirmedHttpStop {
 }
 
 impl UnconfirmedHttpStop {
+    /// Keep an exchange that failed and whose stop is not confirmed. If a time limit of its
+    /// `Job` has been reached by now, it is kept as timed out, whatever the error says.
+    fn after_failed_exchange(
+        error: &TransportError,
+        handle: Option<BoxedSpawnedHttpRequest>,
+        deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
+        clock: &dyn ClockPort,
+    ) -> Self {
+        let reason = if is_expired(deadline, deadline_epoch_ms, clock) {
+            FailureKind::TimedOut
+        } else {
+            map_transport_error(error)
+        };
+        Self { handle: UnconfirmedHttpSlot(handle), reason }
+    }
+
     fn poll_confirmed(&mut self, job_id: JobId) -> Option<WorkerReport<String>> {
         let handle = self.handle.0.as_mut()?;
         match handle.poll_stop_status_after_cancel_exhaustion() {
@@ -845,19 +873,14 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
             }
             Err(failure) => match split_transport_failure(failure) {
                 Err((err, unconfirmed_stop)) => {
-                    let expired = self.clock.now().has_reached(live_deadline)
-                        || deadline_epoch_ms.is_some_and(|deadline| {
-                            self.clock.now_epoch_millis().has_reached(deadline)
-                        });
-                    let reason =
-                        if expired { FailureKind::TimedOut } else { map_transport_error(&err) };
-                    drop(self.unconfirmed_stops.insert(
-                        job_id,
-                        UnconfirmedHttpStop {
-                            handle: UnconfirmedHttpSlot(unconfirmed_stop),
-                            reason,
-                        },
-                    ));
+                    let stop = UnconfirmedHttpStop::after_failed_exchange(
+                        &err,
+                        unconfirmed_stop,
+                        live_deadline,
+                        deadline_epoch_ms,
+                        &self.clock,
+                    );
+                    drop(self.unconfirmed_stops.insert(job_id, stop));
                     return None;
                 }
                 Ok(err) => {
@@ -1348,16 +1371,6 @@ struct LiveExchange<H> {
 }
 
 impl<H: SpawnedHttpRequest> LiveExchange<H> {
-    fn is_expired<C: ClockPort>(
-        deadline: MonotonicInstant,
-        deadline_epoch_ms: Option<EpochMillis>,
-        clock: &C,
-    ) -> bool {
-        clock.now().has_reached(deadline)
-            || deadline_epoch_ms
-                .is_some_and(|epoch_deadline| clock.now_epoch_millis().has_reached(epoch_deadline))
-    }
-
     fn poll_step<C: ClockPort, P: NativeProviderConfig>(
         &mut self,
         job_id: JobId,
@@ -1381,7 +1394,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
         clock: &C,
         config: &P,
     ) -> Option<CompletedHttpJob> {
-        if Self::is_expired(self.deadline, self.deadline_epoch_ms, clock) {
+        if is_expired(self.deadline, self.deadline_epoch_ms, clock) {
             if self.handle.cancel().is_ok() {
                 return Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id));
             }
@@ -1394,7 +1407,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
 
         match self.handle.try_poll() {
             Ok(Some(response)) => {
-                if Self::is_expired(self.deadline, self.deadline_epoch_ms, clock) {
+                if is_expired(self.deadline, self.deadline_epoch_ms, clock) {
                     return Some(HttpStopReason::TimedOut.into_confirmed_completion(job_id));
                 }
                 let translated = config.translate_http_response(job_id, &response);
@@ -1518,7 +1531,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     ) -> CompletedHttpJob {
         match reason {
             HttpStopReason::Cancelled(signal) => {
-                if Self::is_expired(deadline, deadline_epoch_ms, clock) {
+                if is_expired(deadline, deadline_epoch_ms, clock) {
                     HttpStopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
                     HttpStopReason::Cancelled(signal).into_confirmed_completion(job_id)
@@ -1541,7 +1554,7 @@ impl<H: SpawnedHttpRequest> LiveExchange<H> {
     ) -> CompletedHttpJob {
         match reason {
             HttpStopReason::Cancelled(_) => {
-                if Self::is_expired(deadline, deadline_epoch_ms, clock) {
+                if is_expired(deadline, deadline_epoch_ms, clock) {
                     HttpStopReason::TimedOut.into_confirmed_completion(job_id)
                 } else {
                     let translated = config.translate_http_response(job_id, response);
@@ -1804,12 +1817,15 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
                         deadline_epoch_ms: job.deadline_epoch_ms,
                     }),
                     Err(failure) => match split_transport_failure(failure) {
-                        Err((err, unconfirmed_stop)) => {
-                            InFlightHttpJob::UnconfirmedInitStop(UnconfirmedHttpStop {
-                                handle: UnconfirmedHttpSlot(unconfirmed_stop),
-                                reason: map_transport_error(&err),
-                            })
-                        }
+                        Err((err, unconfirmed_stop)) => InFlightHttpJob::UnconfirmedInitStop(
+                            UnconfirmedHttpStop::after_failed_exchange(
+                                &err,
+                                unconfirmed_stop,
+                                live_deadline,
+                                job.deadline_epoch_ms,
+                                &self.clock,
+                            ),
+                        ),
                         Ok(err) => {
                             self.reports.push_back(WorkerReport::Failed {
                                 job: job.job_id,

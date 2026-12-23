@@ -2665,6 +2665,124 @@ mod concurrent_open_responses_worker_port {
         assert_eq!(checked, Some(()));
     }
 
+    /// Clock whose monotonic and wall times move separately.
+    #[derive(Default)]
+    struct SplitClock {
+        mono_ms: std::sync::atomic::AtomicU64,
+        wall_ms: std::sync::atomic::AtomicU64,
+    }
+
+    impl ClockPort for SplitClock {
+        fn now(&self) -> MonotonicInstant {
+            MonotonicInstant::from_millis(self.mono_ms.load(AtomicOrdering::Acquire))
+        }
+
+        fn now_epoch_millis(&self) -> symbiote_kernel::EpochMillis {
+            symbiote_kernel::EpochMillis::from_millis(self.wall_ms.load(AtomicOrdering::Acquire))
+        }
+
+        fn sleep(&self, _duration: Duration) {}
+    }
+
+    /// Fails each exchange when one of the clock's times passes the limit of the job, with a
+    /// stop that `state` confirms.
+    struct LateHttpFailure {
+        clock: Arc<SplitClock>,
+        wall: bool,
+        state: Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    impl LateHttpFailure {
+        fn fail(&self) -> crate::transport::TransportFailure {
+            let time = if self.wall { &self.clock.wall_ms } else { &self.clock.mono_ms };
+            time.store(1_001, AtomicOrdering::Release);
+            crate::transport::TransportFailure::with_unconfirmed_stop(
+                TransportError::UnconfirmedTermination("init EPERM".to_owned()),
+                crate::transport::BoxedSpawnedHttpRequest::new(Box::new(
+                    GatedUnconfirmedHttpHandle(Arc::clone(&self.state)),
+                )),
+            )
+        }
+    }
+
+    impl HttpTransport for LateHttpFailure {
+        fn post_json(&mut self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError::NoScriptedResponse)
+        }
+
+        fn post_json_with_stop_handle(
+            &mut self,
+            _request: &HttpRequest,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<HttpResponse>, crate::transport::TransportFailure> {
+            Err(self.fail())
+        }
+    }
+
+    impl HttpTransportSpawner for LateHttpFailure {
+        type Handle = GatedUnconfirmedHttpHandle;
+
+        fn spawn_post_json(
+            &mut self,
+            _request: &HttpRequest,
+        ) -> Result<Self::Handle, TransportError> {
+            Err(TransportError::NoScriptedResponse)
+        }
+
+        fn spawn_post_json_with_stop_handle(
+            &mut self,
+            _request: &HttpRequest,
+            _budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, crate::transport::TransportFailure> {
+            Err(self.fail())
+        }
+    }
+
+    #[test]
+    fn both_workers_report_a_start_that_fails_after_the_time_limit_as_timed_out() {
+        fn report<W: WorkerPort<String>>(
+            mut worker: W,
+            state: &std::sync::atomic::AtomicU8,
+        ) -> Option<WorkerReport<String>> {
+            let job = JobId::const_new::<1>();
+            let mut dispatched = make_job(job, CapabilityId::const_new::<1>(), vec![]);
+            dispatched.deadline_epoch_ms = Some(symbiote_kernel::EpochMillis::from_millis(1_000));
+            assert_eq!(worker.dispatch(dispatched), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(worker.poll_report(), None);
+            state.store(2, AtomicOrdering::Release);
+            worker.poll_report()
+        }
+
+        let parts = |wall| {
+            let clock = Arc::new(SplitClock::default());
+            let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let port =
+                LateHttpFailure { clock: Arc::clone(&clock), wall, state: Arc::clone(&state) };
+            (port, clock, state)
+        };
+        let timed_out = Some(WorkerReport::Failed {
+            job: JobId::const_new::<1>(),
+            reason: FailureKind::TimedOut,
+        });
+
+        let config = sample_config(false).expect("config");
+        for wall in [false, true] {
+            let (port, clock, state) = parts(wall);
+            let sync = OpenResponsesWorkerPort::with_clock(config.clone(), port, clock, Vec::new());
+            assert_eq!(report(sync, &state), timed_out);
+            let (port, clock, state) = parts(wall);
+            let concurrent = ConcurrentOpenResponsesWorkerPort::with_clock(
+                config.clone(),
+                port,
+                clock,
+                Vec::new(),
+            );
+            assert_eq!(report(concurrent, &state), timed_out);
+        }
+    }
+
     #[test]
     fn concurrent_open_responses_worker_retains_capacity_on_unconfirmed_spawn_init_error() {
         use std::sync::atomic::{AtomicU8, Ordering};
