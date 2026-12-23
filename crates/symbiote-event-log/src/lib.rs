@@ -362,6 +362,21 @@ verin::verus! {
             ProducerId::try_from_u16(*self.producer()).unwrap_or(ProducerId::const_new::<1>())
         }
 
+        /// Return the sequence number as a [`LocalSeq`].
+        ///
+        /// Verus proves that the conversion never uses its fallback.
+        #[inline]
+        #[must_use]
+        pub fn local_seq(self) -> (out: LocalSeq)
+            ensures
+                out@ == self.spec_seq(),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            LocalSeq::try_from_u64(*self.seq()).unwrap_or(LocalSeq::const_new::<1>())
+        }
+
         /// Return `true` when both identifiers belong to the same producer.
         #[inline]
         #[must_use]

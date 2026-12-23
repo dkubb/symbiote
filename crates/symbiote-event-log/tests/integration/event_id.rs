@@ -4,7 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use proptest::prelude::*;
-use symbiote_event_log::{EventId, ProducerId};
+use symbiote_event_log::{EventId, LocalSeq, ProducerId};
 
 #[test]
 fn event_id_pairs_producer_and_seq_without_cross_producer_order()
@@ -25,6 +25,11 @@ fn event_id_pairs_producer_and_seq_without_cross_producer_order()
     assert_eq!(
         EventId::try_new(u16::MAX, 1)?.producer_id(),
         ProducerId::const_new::<{ u16::MAX }>()
+    );
+    assert_eq!(e11.local_seq(), LocalSeq::const_new::<1>());
+    assert_eq!(
+        EventId::try_new(1, 9_223_372_036_854_775_807)?.local_seq(),
+        LocalSeq::const_new::<9_223_372_036_854_775_807>()
     );
     assert_eq!(format!("{e11}"), "1:1");
     assert_ne!(format!("{e11:?}"), "");
@@ -69,6 +74,7 @@ proptest! {
     ) {
         prop_assert_eq!(EventId::try_new(p, s).map(EventId::into_parts), Ok((p, s)));
         prop_assert_eq!(EventId::try_new(p, s).map(|id| id.producer_id().as_u16()), Ok(p));
+        prop_assert_eq!(EventId::try_new(p, s).map(|id| id.local_seq().as_u64()), Ok(s));
     }
 }
 
