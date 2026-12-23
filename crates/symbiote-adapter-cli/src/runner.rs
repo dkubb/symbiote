@@ -1104,25 +1104,38 @@ fn reap_joined_worker_with_signal(
     }
 }
 
+/// What a run needs until it has stopped, such as its temporary schema file.
+///
+/// The thread of the run and its handle both hold it. So it outlives a thread that ended or
+/// panicked without a confirmed stop, and also a handle that was dropped while the run goes on.
+type RunResource = Arc<Mutex<Option<Box<dyn core::any::Any + Send>>>>;
+
 /// What is known of the run on the background thread.
 ///
 /// A result stays here until it is given away, so a kill or a question about the stop that comes
 /// before the poll can't lose it.
 enum ThreadedStopState {
-    Running,
-    Stopped { witness: ConfirmedTermination, result: Option<Result<ProcessOutput, ProcessError>> },
-    Unconfirmed { error: Option<ProcessError>, stop: Option<BoxedSpawnedProcess> },
+    Running(RunResource),
+    Stopped {
+        witness: ConfirmedTermination,
+        result: Option<Result<ProcessOutput, ProcessError>>,
+    },
+    Unconfirmed {
+        error: Option<ProcessError>,
+        stop: Option<BoxedSpawnedProcess>,
+        resource: RunResource,
+    },
 }
 
 impl ThreadedStopState {
-    fn of_end(end: RunEnd) -> Self {
+    fn of_end(end: RunEnd, resource: RunResource) -> Self {
         match end {
             RunEnd::Stopped(stopped, result) => Self::Stopped {
                 witness: ConfirmedTermination::from_threaded_worker_exit(stopped),
                 result,
             },
             RunEnd::Unconfirmed(run) => {
-                Self::Unconfirmed { error: Some(run.error), stop: run.stop_handle }
+                Self::Unconfirmed { error: Some(run.error), stop: run.stop_handle, resource }
             }
         }
     }
@@ -1140,7 +1153,6 @@ pub struct ThreadedProcessHandle {
     receiver: Option<mpsc::Receiver<RunEnd>>,
     state: ThreadedStopState,
     exited_rx: mpsc::Receiver<()>,
-    resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -1165,13 +1177,8 @@ impl ThreadedProcessHandle {
         self.cancelled.load(AtomicOrdering::Acquire)
     }
 
-    fn check_thread_exited(&mut self) -> bool {
-        if self.exited_rx.try_recv().is_ok() {
-            self.resource_tx = None;
-            true
-        } else {
-            false
-        }
+    fn check_thread_exited(&self) -> bool {
+        self.exited_rx.try_recv().is_ok()
     }
 
     /// Take in how the call on the background thread ended. Returns `false` while it still runs.
@@ -1179,12 +1186,14 @@ impl ThreadedProcessHandle {
     /// The thread sends an end for every call that returns, also for a skipped one. So if there
     /// is none, the runner panicked, and nobody knows whether its process still runs.
     fn absorb_end(&mut self) -> bool {
-        if matches!(self.state, ThreadedStopState::Running) {
+        if let ThreadedStopState::Running(resource) = &self.state {
             if !self.check_thread_exited() {
                 return false;
             }
+            let resource = Arc::clone(resource);
             let end = self.receiver.take().and_then(|rx| rx.try_recv().ok());
-            self.state = ThreadedStopState::of_end(end.unwrap_or(RunEnd::panicked()));
+            let end = end.unwrap_or(RunEnd::panicked());
+            self.state = ThreadedStopState::of_end(end, resource);
         }
         true
     }
@@ -1215,7 +1224,7 @@ impl ThreadedProcessHandle {
                     Some(Err(_)) | None => ProcessStopStatus::ConfirmedStopped(*witness),
                 }
             }
-            ThreadedStopState::Unconfirmed { .. } | ThreadedStopState::Running => {
+            ThreadedStopState::Unconfirmed { .. } | ThreadedStopState::Running(_) => {
                 ProcessStopStatus::Inconclusive
             }
         }
@@ -1224,10 +1233,8 @@ impl ThreadedProcessHandle {
 
 impl SpawnedProcess for ThreadedProcessHandle {
     fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
-        let was_running = matches!(self.state, ThreadedStopState::Running);
-        if !self.absorb_end() {
-            return Ok(None);
-        }
+        let was_running = matches!(self.state, ThreadedStopState::Running(_));
+        let _ended = self.absorb_end();
         match &mut self.state {
             ThreadedStopState::Stopped { result, .. } => match result.take() {
                 Some(result) => result.map(Some),
@@ -1243,7 +1250,7 @@ impl SpawnedProcess for ThreadedProcessHandle {
                     )
                 }))
             }
-            ThreadedStopState::Running => Ok(None),
+            ThreadedStopState::Running(_) => Ok(None),
         }
     }
 
@@ -1286,15 +1293,22 @@ impl SpawnedProcess for ThreadedProcessHandle {
         &mut self,
         resource: Box<dyn core::any::Any + Send>,
     ) -> Option<Box<dyn core::any::Any + Send>> {
-        match self.resource_tx.as_ref() {
-            Some(tx) => tx.send(resource).err().map(|err| err.0),
-            None => Some(resource),
+        match &self.state {
+            ThreadedStopState::Running(slot)
+            | ThreadedStopState::Unconfirmed { resource: slot, .. } => match slot.lock() {
+                Ok(mut slot) if slot.is_none() => {
+                    *slot = Some(resource);
+                    None
+                }
+                Ok(_) | Err(_) => Some(resource),
+            },
+            ThreadedStopState::Stopped { .. } => Some(resource),
         }
     }
 
     fn adopt_orphan_on_drop(&self) -> bool {
         match &self.state {
-            ThreadedStopState::Running => true,
+            ThreadedStopState::Running(_) => true,
             ThreadedStopState::Unconfirmed { stop, .. } => {
                 stop.as_ref().is_some_and(SpawnedProcess::adopt_orphan_on_drop)
             }
@@ -1533,7 +1547,8 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::sync_channel::<RunEnd>(1);
-        let (resource_tx, resource_rx) = mpsc::channel::<Box<dyn core::any::Any + Send>>();
+        let resource = RunResource::default();
+        let resource_of_thread = Arc::clone(&resource);
         let (handle_tx, handle_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
@@ -1551,7 +1566,7 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         })?;
 
         let worker_handle = spawn_thread(Box::new(move || {
-            let _retained_resources = resource_rx;
+            let _resource = resource_of_thread;
             if cancelled_worker.load(AtomicOrdering::Acquire) {
                 drop(tx.send(RunEnd::of_call(Ok(None))));
                 return;
@@ -1595,9 +1610,8 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
 
         Ok(ThreadedProcessHandle {
             receiver: Some(rx),
-            state: ThreadedStopState::Running,
+            state: ThreadedStopState::Running(resource),
             exited_rx,
-            resource_tx: Some(resource_tx),
             cancelled,
         })
     }

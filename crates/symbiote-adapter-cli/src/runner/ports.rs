@@ -438,9 +438,11 @@ pub trait SpawnedProcess: Send {
     ///
     /// Handles that terminate execution synchronously on [`SpawnedProcess::kill`]
     /// return `Some(resource)` so the caller retains it until exit or reap.
-    /// Background-thread handles such as [`ThreadedProcessHandle`] move
-    /// `resource` into the worker thread and return `None` so it stays alive
-    /// until the worker thread finishes.
+    /// Background-thread handles such as [`ThreadedProcessHandle`] share
+    /// `resource` with the worker thread and return `None`, so it stays alive
+    /// until the thread has ended, and then until the stop of its run is confirmed
+    /// or the handle is dropped. A handle takes one resource, and returns a second
+    /// one.
     fn retain_resource(
         &mut self,
         resource: Box<dyn core::any::Any + Send>,

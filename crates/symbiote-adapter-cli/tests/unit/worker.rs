@@ -7137,6 +7137,60 @@ mod concurrent_cli_worker_port {
             assert!(prompt.contains(instructions.as_str()));
         }
     }
+
+    #[test]
+    fn codex_schema_file_stays_while_the_stop_of_a_failed_run_is_not_confirmed() {
+        /// The run fails, and its process is stopped only when `gate` says so.
+        #[derive(Clone)]
+        struct UnstoppedRunner {
+            gate: Arc<std::sync::atomic::AtomicU8>,
+            schema: Arc<Mutex<Option<std::path::PathBuf>>>,
+        }
+
+        impl ProcessRunner for UnstoppedRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                Err(ProcessError::NoScriptedResponse)
+            }
+
+            fn run_with_env_policy(
+                &mut self,
+                spec: &CommandSpec,
+                _env_policy: &crate::env_policy::ChildEnvPolicy,
+                _timeout: Option<CliTimeoutSecs>,
+                _budget_ms: Option<u64>,
+                _cancelled: Option<&std::sync::atomic::AtomicBool>,
+            ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
+                let schema = spec.args.windows(2).find(|pair| pair[0] == "--output-schema");
+                *self.schema.lock().expect("lock") = schema.map(|pair| pair[1].clone().into());
+                let handle = GatedUnconfirmedHandle(Arc::clone(&self.gate));
+                Err(crate::runner::ProcessFailure::with_unconfirmed_stop(
+                    ProcessError::IoFailed("pipe".to_owned()),
+                    crate::runner::BoxedSpawnedProcess::new(Box::new(handle)),
+                ))
+            }
+        }
+
+        let gate = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let schema = Arc::new(Mutex::new(None));
+        let runner = UnstoppedRunner { gate: Arc::clone(&gate), schema: Arc::clone(&schema) };
+        let mut port = CliWorkerPort::new(CliProviderConfig::codex(), runner, Vec::new());
+        let job = JobId::const_new::<1>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+        assert_eq!(port.poll_report(), None);
+
+        let path = schema.lock().expect("lock").clone().expect("codex gets a schema file");
+        assert!(path.is_file(), "the process may still read its schema file");
+        for not_confirmed in [0, 1] {
+            gate.store(not_confirmed, std::sync::atomic::Ordering::Release);
+            assert_eq!(port.poll_report(), None);
+            assert!(path.is_file());
+        }
+
+        gate.store(2, std::sync::atomic::Ordering::Release);
+        assert!(matches!(port.poll_report(), Some(WorkerReport::Failed { .. })));
+        assert!(!path.exists());
+    }
 }
 
 #[path = "worker_second_ask.rs"]

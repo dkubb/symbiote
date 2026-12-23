@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::AtomicBool;
-use std::sync::{Arc, Barrier};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
@@ -385,4 +387,74 @@ fn held_job_says_why_it_was_stopped_for_every_reason() {
     assert_eq!(class_while_held(false, 20, false), [CliFailureClass::TimedOut]);
     assert_eq!(class_while_held(false, 5, false), [CliFailureClass::LivenessTimedOut]);
     assert_eq!(class_while_held(true, 0, false), [CliFailureClass::PollFailed]);
+}
+
+/// Notes the schema file that its run was given, and then ends without a confirmed stop.
+#[derive(Debug, Clone)]
+struct SeesSchema {
+    lost: LostRun,
+    schema: Arc<Mutex<Option<PathBuf>>>,
+    /// Lets the run end only after its worker has handed over the schema file.
+    dispatched: Arc<Mutex<Receiver<()>>>,
+}
+
+impl ProcessRunner for SeesSchema {
+    fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+        Err(ProcessError::NoScriptedResponse)
+    }
+
+    fn run_with_stop_handle(
+        &mut self,
+        spec: &CommandSpec,
+        _timeout: Option<CliTimeoutSecs>,
+        _budget_ms: Option<u64>,
+        _cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let path = spec
+            .args
+            .as_slice()
+            .windows(2)
+            .find(|pair| pair[0] == "--output-schema")
+            .map(|pair| PathBuf::from(&pair[1]))
+            .filter(|path| path.is_file());
+        if let Ok(mut schema) = self.schema.lock() {
+            *schema = path;
+        }
+        let dispatched = self.dispatched.lock().map(|told| told.recv_timeout(LIMIT));
+        if !matches!(dispatched, Ok(Ok(()))) {
+            let error = ProcessError::IoFailed("the dispatch did not end".to_owned());
+            return Err(ProcessFailure::Terminal(error));
+        }
+        self.lost.end()
+    }
+}
+
+#[test]
+fn schema_file_stays_as_long_as_the_process_may_still_run() {
+    for lost in [LostRun::WrongTerminal, LostRun::Panic] {
+        let checked = (|| -> Option<PathBuf> {
+            let (dispatch_ended, told) = channel();
+            let runner =
+                SeesSchema { lost, schema: Arc::default(), dispatched: Arc::new(Mutex::new(told)) };
+            let schema = Arc::clone(&runner.schema);
+            let spawner = ThreadedProcessSpawner::new(runner);
+            let mut port =
+                ConcurrentCliWorkerPort::new(CliProviderConfig::codex(), spawner, Vec::new());
+            port.dispatch(job(JOB)).ok()?;
+            // If nothing was started, nobody listens. Then the wait below fails.
+            let _unheard = dispatch_ended.send(());
+            let started = Instant::now();
+            while port.held_failure_diagnostic(JOB).is_none() {
+                assert!(started.elapsed() < LIMIT, "the run did not end");
+                drop(port.poll_report());
+            }
+            let path = schema.lock().ok()?.clone()?;
+            assert!(path.is_file());
+            assert_eq!(port.job_ownership(JOB), WorkerJobOwnership::Owned);
+            drop(port);
+            Some(path)
+        })();
+        // Without the worker nobody waits for the process any more.
+        assert!(checked.is_some_and(|path| !path.exists()));
+    }
 }
