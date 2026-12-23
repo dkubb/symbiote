@@ -2073,6 +2073,14 @@ mod threaded_http_transport_spawner {
                 super::super::curl_process_limit(5_000, Some(cap)),
                 (symbiote_adapter_cli::CliTimeoutSecs::const_new::<4>(), 4_000)
             );
+            for (remaining_ms, secs) in [(0, 1), (1_000, 1), (1_001, 2), (3_599_001, 3_600)] {
+                let (timeout, budget_ms) = super::super::curl_process_limit(remaining_ms, None);
+                assert_eq!((timeout.as_u16(), budget_ms), (secs, remaining_ms));
+            }
+            assert_eq!(
+                super::super::curl_process_limit(u64::MAX, None),
+                (symbiote_adapter_cli::CliTimeoutSecs::MAX, 3_600_000)
+            );
 
             // Deterministic setup-delay tests using ManualClock:
             // 1) 1s request + 30s runner ceiling + 1.2s setup -> rejected BEFORE launch!

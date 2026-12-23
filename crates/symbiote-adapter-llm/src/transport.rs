@@ -1832,22 +1832,6 @@ fn interpret_curl_output(output: &ProcessOutput) -> Result<HttpResponse, Transpo
     parse_curl_stdout(&output.stdout)
 }
 
-verin::verus! {
-    const CURL_MAX_CLI_TIMEOUT_SECS: u16 = 3_600;
-    const CURL_MAX_CLI_TIMEOUT_MS: u64 = 3_600_000;
-
-    proof fn lemma_curl_timeout_ms_constants()
-        ensures
-            CURL_MAX_CLI_TIMEOUT_MS == (CURL_MAX_CLI_TIMEOUT_SECS as u64) * 1_000,
-    {
-    }
-}
-
-const _: () = assert!(
-    CURL_MAX_CLI_TIMEOUT_SECS == MAX_CLI_TIMEOUT_SECS,
-    "CURL_MAX_CLI_TIMEOUT_SECS must match symbiote_adapter_cli::MAX_CLI_TIMEOUT_SECS"
-);
-
 fn map_process_error(err: &ProcessError) -> TransportError {
     match err {
         ProcessError::TimedOut { .. } => {
@@ -1919,100 +1903,55 @@ fn curl_request_budget_ms(
     shortest_http_budget_ms(request.timeout_secs, clamp_cli_timeout_to_http(runner_cap), budget_ms)
 }
 
+const _: () = assert!(MAX_CLI_TIMEOUT_SECS == 3_600, "curl_process_limit uses this maximum");
+
 verin::verus! {
+    /// Specification number of seconds that `runner_cap` allows, at most `3_600`.
+    spec fn spec_curl_cap_secs(runner_cap: Option<CliTimeoutSecs>) -> int {
+        match runner_cap {
+            Some(cap) => cap@ as int,
+            None => 3_600,
+        }
+    }
+
+    /// Return the process timeout and the exact budget in milliseconds for one curl run.
+    ///
+    /// The budget is `remaining_request_ms`, cut to the cap. The timeout is that budget in
+    /// whole seconds, rounded up, because `StdProcessRunner` uses the earlier of the two as
+    /// its deadline.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::manual_div_ceil,
-        reason = "Verus proves process_budget_ms <= cap_ms <= 3_600_000 so (process_budget_ms + 999) / 1_000 <= 3_600 fits losslessly in u16; manual expression lets Verus reason over integer division"
+        reason = "Verus proves remaining_request_ms < cap_ms <= 3_600_000 so (remaining_request_ms + 999) / 1_000 <= 3_600 fits losslessly in u16; manual expression lets Verus reason over integer division"
     )]
-    fn curl_process_limit_with_fallback(
+    fn curl_process_limit(
         remaining_request_ms: u64,
         runner_cap: Option<CliTimeoutSecs>,
-        max_cli_timeout: CliTimeoutSecs,
     ) -> (out: (CliTimeoutSecs, u64))
         ensures
-            1 <= out.0@ && out.0@ <= CURL_MAX_CLI_TIMEOUT_SECS,
-            out.1 <= remaining_request_ms,
-            out.1 <= (CURL_MAX_CLI_TIMEOUT_SECS as u64) * 1_000,
-            match runner_cap {
-                Some(cap) => out.0@ <= cap@ && out.1 <= cap@ * 1_000,
-                None => true,
+            out.1 == if remaining_request_ms <= spec_curl_cap_secs(runner_cap) * 1_000 {
+                remaining_request_ms as int
+            } else {
+                spec_curl_cap_secs(runner_cap) * 1_000
             },
+            1 <= out.0@ && out.0@ <= spec_curl_cap_secs(runner_cap),
+            out.0@ * 1_000 >= out.1,
+            out.0@ > 1 ==> (out.0@ - 1) * 1_000 < out.1,
     {
-        let max_cli_ms: u64 = CURL_MAX_CLI_TIMEOUT_MS;
-        let cap_ms = match runner_cap {
-            Some(cap) => cap.as_millis(),
-            None => max_cli_ms,
+        let cap = match runner_cap {
+            Some(cap) => cap,
+            None => CliTimeoutSecs::const_new::<3_600>(),
         };
-        let process_budget_ms =
-            if remaining_request_ms <= cap_ms { remaining_request_ms } else { cap_ms };
-        let ceil_secs = ((process_budget_ms + 999) / 1_000) as u16;
-        let secs = if ceil_secs < 1 { 1u16 } else { ceil_secs };
-        let derived = cli_timeout_from_u16(secs).unwrap_or(max_cli_timeout);
-        let process_timeout = match runner_cap {
-            Some(cap) => {
-                if derived.as_u16() <= cap.as_u16() {
-                    derived
-                } else {
-                    cap
-                }
-            }
-            None => derived,
-        };
-        (process_timeout, process_budget_ms)
+        let cap_ms = cap.as_millis();
+        if remaining_request_ms >= cap_ms {
+            return (cap, cap_ms);
+        }
+        let ceil_secs = ((remaining_request_ms + 999) / 1_000) as u16;
+        // Only a spent budget gives zero seconds, which is not a valid timeout.
+        let timeout =
+            cli_timeout_from_u16(ceil_secs).unwrap_or(CliTimeoutSecs::const_new::<1>());
+        (timeout, remaining_request_ms)
     }
-
-    proof fn lemma_curl_process_limit_never_exceeds_request_budget(
-        remaining_request_ms: u64,
-        cap_ms: u64,
-    )
-        requires
-            cap_ms <= CURL_MAX_CLI_TIMEOUT_MS,
-        ensures
-            (if remaining_request_ms <= cap_ms { remaining_request_ms } else { cap_ms })
-                <= remaining_request_ms,
-            (if remaining_request_ms <= cap_ms { remaining_request_ms } else { cap_ms })
-                <= cap_ms,
-    {
-    }
-
-    proof fn lemma_curl_process_limit_ceil_secs_bounds(process_budget_ms: u64)
-        requires
-            process_budget_ms <= CURL_MAX_CLI_TIMEOUT_MS,
-        ensures
-            ((process_budget_ms + 999) / 1_000) <= CURL_MAX_CLI_TIMEOUT_SECS as u64,
-            process_budget_ms <= ((process_budget_ms + 999) / 1_000) * 1_000,
-    {
-    }
-
-    proof fn lemma_curl_process_limit_cap_clamps_ceil_secs(
-        process_budget_ms: u64,
-        cap_secs: u16,
-    )
-        requires
-            1 <= cap_secs <= CURL_MAX_CLI_TIMEOUT_SECS,
-            process_budget_ms <= (cap_secs as u64) * 1_000,
-        ensures
-            ((process_budget_ms + 999) / 1_000) <= cap_secs as u64,
-    {
-    }
-
-    proof fn lemma_curl_process_limit_positive_remaining_never_rounds_to_zero(
-        process_budget_ms: u64,
-    )
-        requires
-            1 <= process_budget_ms <= CURL_MAX_CLI_TIMEOUT_MS,
-        ensures
-            1 <= ((process_budget_ms + 999) / 1_000),
-    {
-    }
-}
-
-fn curl_process_limit(
-    remaining_request_ms: u64,
-    runner_cap: Option<CliTimeoutSecs>,
-) -> (CliTimeoutSecs, u64) {
-    curl_process_limit_with_fallback(remaining_request_ms, runner_cap, CliTimeoutSecs::MAX)
 }
 
 fn prepare_curl_dispatch_with_clock<Clk: ClockPort>(
