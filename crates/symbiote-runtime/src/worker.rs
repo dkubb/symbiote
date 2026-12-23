@@ -154,6 +154,11 @@ impl CancelSignal {
 }
 
 /// Non-blocking lifecycle report polled from [`WorkerPort::poll_report`].
+///
+/// A refused report without a sequence number can be refused and recorded a second time if
+/// the coordinator crashes after persisting the refusal and before acknowledging the report.
+/// A stored refusal holds only an `EventId` and a reason, so it cannot be matched back to
+/// an unsequenced report. The `Job` state does not change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -164,6 +169,9 @@ pub enum WorkerReport<Item> {
         job: JobId,
     },
     /// Worker or transport marked a `Submitted` or `Running` `Job` as `InDoubt` (`MarkInDoubt`).
+    ///
+    /// If the `Job` is already `InDoubt` because the coordinator marked it in doubt, this
+    /// report is refused.
     InDoubt {
         /// Target `JobId`.
         job: JobId,
@@ -208,6 +216,10 @@ pub enum WorkerReport<Item> {
         reason: FailureKind,
     },
     /// Resurfaced late notification from a terminal predecessor `Job` (`RecordLateNotification`).
+    ///
+    /// If the coordinator crashes after persisting an unsequenced late notification and before
+    /// acknowledging it, recovery can record it a second time against the late-notification
+    /// limits because equal text does not distinguish repeated notifications.
     LateNotification {
         /// Terminal predecessor `JobId`.
         job: JobId,

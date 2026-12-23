@@ -6879,6 +6879,111 @@ pub(in crate::coordinator) mod coordinator {
         }
 
         #[test]
+        fn repeated_unsequenced_worker_in_doubt_report_is_acknowledged_as_already_recorded() {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let ev = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<11>());
+
+                // Case 1: worker puts job in doubt, coordinator crashes before ack (and even after
+                // recording retry evidence in that doubt), then recovers with worker holding InDoubt.
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(
+                            SessionId::const_new::<92>(),
+                            wf.clone(),
+                            Context::empty(),
+                            tag,
+                        )
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let _ = coord.worker_mut().in_flight.remove(&j1);
+                assert!(coord.record_retry_evidence(j1, ev).is_ok());
+
+                let binding = coord.session_binding()?;
+                let mut held_worker = DurableMockWorker::default();
+                assert!(held_worker.bind_session(binding).is_ok());
+                held_worker.unacked = Some(WorkerReport::InDoubt { job: j1 });
+
+                let accepted_before = coord.view().event_log().accepted().len();
+                let rejected_before = coord.view().event_log().rejected().len();
+                let mut recovered = Coordinator::recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    held_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(recovered.worker().unacknowledged_report(), None);
+                assert_eq!(recovered.view().event_log().accepted().len(), accepted_before);
+                assert_eq!(recovered.view().event_log().rejected().len(), rejected_before);
+
+                // Reconcile back to Running, then hold InDoubt via worker swap: this is a new doubt.
+                recovered.worker_mut().reports.push_back(WorkerReport::Reconciled { job: j1 });
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                recovered.worker_mut().unacked = Some(WorkerReport::InDoubt { job: j1 });
+                assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(recovered.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
+
+                // Case 2: coordinator itself marks job in doubt -> held worker InDoubt is refused once.
+                let mut coord2 = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    DurableMockWorker::default(),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord2
+                        .start_session(SessionId::const_new::<93>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let _ = coord2.worker_mut().in_flight.remove(&j1);
+                assert!(coord2.mark_in_doubt(j1).is_ok());
+
+                let mut held_worker2 = DurableMockWorker::default();
+                assert!(held_worker2.bind_session(coord2.session_binding()?).is_ok());
+                held_worker2.unacked = Some(WorkerReport::InDoubt { job: j1 });
+                let mut recovered2 = Coordinator::recover(
+                    coord2.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    held_worker2,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    coord2.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(
+                    recovered2.worker().unacknowledged_report(),
+                    Some(WorkerReport::InDoubt { job: j1 })
+                );
+                assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(recovered2.worker().unacknowledged_report(), None);
+                assert_eq!(recovered2.view().event_log().rejected().len(), 1);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn fences_succeeded_canceled_job_and_ignores_non_report_worker_facts_on_restore() {
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;

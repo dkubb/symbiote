@@ -2628,6 +2628,10 @@ fn phase_before_fact_for_job(
     phase
 }
 
+fn last_phase_change(accepted: &[Accepted<Fact>], job: JobId) -> Option<&Accepted<Fact>> {
+    accepted.iter().rev().find(|event| next_phase_for_job_fact(event.payload(), job).is_some())
+}
+
 fn last_phase_transition_for_job(
     accepted: &[Accepted<Fact>],
     target_job: JobId,
@@ -2918,6 +2922,9 @@ fn is_unacknowledged_report_already_persisted_dyn<Item: Clone + Eq + Hash + Cont
                 )
             })
         }
+        // `HeldReport::Doubt` decides about `InDoubt` before this helper runs.
+        // The log cannot match an unsequenced refusal or late notification, so those are
+        // processed again unless a cap drops them (`WorkerReport` documents why).
         WorkerReport::InDoubt { .. } | WorkerReport::LateNotification { .. } => false,
     }
 }
@@ -2979,13 +2986,21 @@ fn reconcile_persisted_unacknowledged_report<
     };
     let seq = worker.unacknowledged_report_seq();
     let waits_in_queue = seq.is_none()
-        && matches!(report, WorkerReport::RetryEvidence { .. })
+        && matches!(report, WorkerReport::RetryEvidence { .. } | WorkerReport::InDoubt { .. })
         && pending_reports.iter().any(|pending| pending.seq.is_none() && pending.report == report);
     let held = if let Some(seq) = seq {
         let stored = persisted.store().job_report_cursors().get(&report.job_id()).copied();
         HeldReport::Sequenced { seq, stored }
     } else if waits_in_queue {
         HeldReport::WaitsInQueue
+    } else if let WorkerReport::InDoubt { job } = report {
+        // If the coordinator marked the job in doubt, the log does not prove the worker
+        // already reported it, so keep the worker report for explicit refusal recording.
+        let last = last_phase_change(persisted.view().event_log().accepted(), job);
+        HeldReport::Doubt {
+            in_doubt: last.is_some_and(|event| matches!(event.payload(), Fact::JobInDoubt { .. })),
+            by_worker: last.is_some_and(|event| *event.id().producer() == WORKER_PRODUCER.as_u16()),
+        }
     } else {
         HeldReport::Unsequenced {
             recorded: is_unacknowledged_report_already_persisted(

@@ -13,9 +13,16 @@ verin::verus! {
             /// Cursor that the store holds for the `Job`.
             stored: Option<JobReportCursor>,
         },
-        /// The report has no number, and an equal report waits in the queue to be stored.
+        /// The report has no number, and the same evidence or doubt waits in the queue.
         WaitsInQueue,
-        /// The report has no number.
+        /// The report has no number and says that its `Job` is in doubt.
+        Doubt {
+            /// Whether the last phase change of the `Job` put it in doubt.
+            in_doubt: bool,
+            /// Whether a worker report caused that change.
+            by_worker: bool,
+        },
+        /// Any other report without a number.
         Unsequenced {
             /// Whether the log holds an event that counts as the result of this report.
             recorded: bool,
@@ -45,6 +52,7 @@ verin::verus! {
                 Self::Sequenced { seq, stored } => stored matches Some(cursor)
                     && cursor.spec_is_consumed(seq),
                 Self::WaitsInQueue => false,
+                Self::Doubt { in_doubt, by_worker } => in_doubt && by_worker,
                 Self::Unsequenced { recorded } => recorded,
             }
         }
@@ -64,6 +72,7 @@ verin::verus! {
                 Self::WaitsInQueue => return HeldReportFate::LeaveHeld,
                 Self::Sequenced { seq, stored: Some(cursor) } => cursor.is_consumed(seq),
                 Self::Sequenced { stored: None, .. } => false,
+                Self::Doubt { in_doubt, by_worker } => in_doubt && by_worker,
                 Self::Unsequenced { recorded } => recorded,
             };
             if processed {
