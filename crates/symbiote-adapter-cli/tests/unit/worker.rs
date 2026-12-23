@@ -6645,12 +6645,13 @@ mod concurrent_cli_worker_port {
         ));
         let mut sync_port = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
         let j1 = JobId::const_new::<1>();
-        if let Ok(h) = SteeringGuidance::try_new("focus on liveness".to_owned()) {
-            sync_port.deliver_steering_guidance(j1, &[h]);
-            sync_port.deliver_steering_guidance(j1, &[]);
-        }
+        let hint = SteeringGuidance::try_new("focus on liveness".to_owned()).expect("guidance");
+        sync_port.deliver_steering_guidance(j1, &[]);
         assert_eq!(
-            sync_port.dispatch(make_job(j1, CapabilityId::const_new::<1>(), vec![])),
+            sync_port.dispatch_with_guidance(
+                make_job(j1, CapabilityId::const_new::<1>(), vec![]),
+                &[hint]
+            ),
             Ok(())
         );
         assert_eq!(sync_port.poll_report(), Some(WorkerReport::Started { job: j1 }));
@@ -6723,9 +6724,6 @@ mod concurrent_cli_worker_port {
         let j2 = JobId::const_new::<2>();
         assert!(!conc.record_job_heartbeat(j2));
         conc.deliver_steering_guidance(j2, &[]);
-        if let Ok(guidance) = symbiote_runtime::SteeringGuidance::try_new("keep brief".to_owned()) {
-            conc.deliver_steering_guidance(j2, &[guidance]);
-        }
         assert_eq!(conc.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(conc.poll_report(), Some(WorkerReport::Started { job: j2 }));
         assert!(conc.record_job_heartbeat(j2));
@@ -6968,6 +6966,49 @@ mod concurrent_cli_worker_port {
             conc_worker.poll_report(),
             Some(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled })
         );
+    }
+
+    #[test]
+    fn recorded_producer_is_what_was_sent_for_both_providers() {
+        use symbiote_runtime::ProducerProvenance;
+
+        let instructions = PromptText::try_new("Review for soundness.".to_owned()).expect("text");
+        let capability = CapabilityId::const_new::<1>();
+        let mut router = CapabilityTaskRouter::new();
+        let key = TaskRouteKey::root(TransitionId::const_new::<1>(), capability);
+        let route = TaskRoute::Cli(CliTaskRoute::with_instructions(instructions.clone()));
+        assert!(router.insert(key, route).is_ok());
+
+        for (mut config, name) in
+            [(CliProviderConfig::agy(), "agy"), (CliProviderConfig::codex(), "codex")]
+        {
+            config.model =
+                Some(symbiote_atlas::ModelName::try_new("m-1".to_owned()).expect("model"));
+            let mut port = CliWorkerPort::new(config, FakeProcessRunner::new(), Vec::new())
+                .with_task_router(router.clone());
+            let job = make_job(JobId::const_new::<1>(), capability, vec!["ctx"]);
+            let recorded = match port.producer_provenance(&job) {
+                ProducerProvenance::Recorded(recorded) => Some(recorded),
+                ProducerProvenance::Synthetic => None,
+            };
+            let recorded = recorded.expect("a job with a prompt has a recorded producer");
+
+            assert_eq!(port.dispatch(job), Ok(()));
+            while port.poll_report().is_some() {}
+
+            let sent = port.runner().recorded().first().cloned().expect("one command");
+            let prompt = sent.args.iter().find_map(|arg| arg.strip_prefix("--print="));
+            let prompt = if name == "agy" { prompt } else { Some(sent.stdin.as_str()) };
+            let prompt = prompt.expect("the prompt that was sent");
+            assert_eq!(recorded.provider().as_str(), name);
+            assert_eq!(sent.program.as_str(), name);
+            let model = sent.args.windows(2).find(|pair| pair[0] == "--model").map(|pair| &pair[1]);
+            assert_eq!(recorded.prompt(), prompt.as_bytes());
+            assert_eq!(recorded.model().map(|name| name.as_str().to_owned()).as_ref(), model);
+            assert_eq!(model.map(String::as_str), Some("m-1"));
+            assert_eq!(recorded.instructions(), Some(instructions.as_str().as_bytes()));
+            assert!(prompt.contains(instructions.as_str()));
+        }
     }
 }
 

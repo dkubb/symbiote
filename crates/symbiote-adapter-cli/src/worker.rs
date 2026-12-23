@@ -1016,16 +1016,6 @@ enum PreparedCliJob {
     Command { spec: CommandSpec, schema_file: Option<CodexSchemaTempFile> },
 }
 
-fn enqueue_pending_steering(
-    pending: &mut BTreeMap<JobId, Vec<SteeringGuidance>>,
-    job: JobId,
-    guidance: &[SteeringGuidance],
-) {
-    if !guidance.is_empty() {
-        pending.entry(job).or_default().extend(guidance.iter().cloned());
-    }
-}
-
 fn enqueue_completed_cli_job(
     failure_diagnostics: &mut FailureDiagnosticCache,
     completed_telemetry: &mut CompletedTelemetryCache,
@@ -1134,9 +1124,10 @@ fn build_cli_producer_provenance(
     catalog_ids: &[PatternId],
     task_router: &CapabilityTaskRouter,
     job: &DispatchedJob<String>,
+    steering: &[SteeringGuidance],
 ) -> ProducerProvenance {
     let RenderedCliJob::Prompt { prompt, instructions, .. } =
-        render_cli_job(config, catalog_ids, task_router, job, &[])
+        render_cli_job(config, catalog_ids, task_router, job, steering)
     else {
         return ProducerProvenance::Synthetic;
     };
@@ -1408,7 +1399,6 @@ pub struct CliWorkerPort<R, C = SystemClock, T = OsTempIdPort> {
     reports: VecDeque<WorkerReport<String>>,
     report_latch: CliReportLatch,
     failure_diagnostics: FailureDiagnosticCache,
-    pending_steering: BTreeMap<JobId, Vec<SteeringGuidance>>,
 }
 
 impl<R> CliWorkerPort<R, SystemClock, OsTempIdPort> {
@@ -1463,7 +1453,6 @@ impl<R, C, T> CliWorkerPort<R, C, T> {
             reports: VecDeque::new(),
             report_latch: CliReportLatch::new(),
             failure_diagnostics: FailureDiagnosticCache::new(),
-            pending_steering: BTreeMap::new(),
         }
     }
 
@@ -1717,9 +1706,16 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
 
 impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWorkerPort<R, C, T> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
-        let steering = self.pending_steering.remove(&job.job_id).unwrap_or_default();
+        self.dispatch_with_guidance(job, &[])
+    }
+
+    fn dispatch_with_guidance(
+        &mut self,
+        job: DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> Result<(), WorkerError> {
         let rendered =
-            render_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job, &steering);
+            render_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job, guidance);
         self.report_latch.register_job(job.job_id);
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
         self.pending.push_back(PendingCliJob {
@@ -1732,7 +1728,6 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     }
 
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
-        drop(self.pending_steering.remove(&job));
         for entry in &mut self.pending {
             if entry.job_id == job {
                 entry.cancel_signal = Some(merge_cancel_signal(entry.cancel_signal, signal));
@@ -1847,7 +1842,21 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        build_cli_producer_provenance(&self.config, &self.catalog_ids, &self.task_router, job)
+        self.steered_producer_provenance(job, &[])
+    }
+
+    fn steered_producer_provenance(
+        &self,
+        job: &DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> ProducerProvenance {
+        build_cli_producer_provenance(
+            &self.config,
+            &self.catalog_ids,
+            &self.task_router,
+            job,
+            guidance,
+        )
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -1858,9 +1867,7 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
         self.report_latch.restore_cursor(job, cursor);
     }
 
-    fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
-        enqueue_pending_steering(&mut self.pending_steering, job, guidance);
-    }
+    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 }
 
 const MAX_STOPPING_KILL_ATTEMPTS: u16 = 16;
@@ -2405,7 +2412,6 @@ pub struct ConcurrentCliWorkerPort<S: ProcessSpawner, C = SystemClock, T = OsTem
     report_latch: CliReportLatch,
     failure_diagnostics: FailureDiagnosticCache,
     completed_telemetry: CompletedTelemetryCache,
-    pending_steering: BTreeMap<JobId, Vec<SteeringGuidance>>,
 }
 
 impl<S: ProcessSpawner> ConcurrentCliWorkerPort<S, SystemClock, OsTempIdPort> {
@@ -2464,7 +2470,6 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
             report_latch: CliReportLatch::new(),
             failure_diagnostics: FailureDiagnosticCache::new(),
             completed_telemetry: CompletedTelemetryCache::new(),
-            pending_steering: BTreeMap::new(),
         }
     }
 
@@ -2781,6 +2786,14 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     for ConcurrentCliWorkerPort<S, C, T>
 {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        self.dispatch_with_guidance(job, &[])
+    }
+
+    fn dispatch_with_guidance(
+        &mut self,
+        job: DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> Result<(), WorkerError> {
         if self.in_flight.contains_key(&job.job_id) {
             return Err(WorkerError::DispatchRejected(format!(
                 "job {} is already in flight",
@@ -2789,9 +2802,8 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
         }
 
         self.report_latch.register_job(job.job_id);
-        let steering = self.pending_steering.remove(&job.job_id).unwrap_or_default();
         let rendered =
-            render_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job, &steering);
+            render_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job, guidance);
         let first_ask = rendered.first_ask();
         match self.start(rendered, first_ask, job.deadline_epoch_ms, None) {
             Ok(in_flight_job) => {
@@ -2804,7 +2816,6 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     }
 
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
-        drop(self.pending_steering.remove(&job));
         let Some(in_flight_job) = self.in_flight.get_mut(&job) else {
             return;
         };
@@ -2969,7 +2980,21 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     }
 
     fn producer_provenance(&self, job: &DispatchedJob<String>) -> ProducerProvenance {
-        build_cli_producer_provenance(&self.config, &self.catalog_ids, &self.task_router, job)
+        self.steered_producer_provenance(job, &[])
+    }
+
+    fn steered_producer_provenance(
+        &self,
+        job: &DispatchedJob<String>,
+        guidance: &[SteeringGuidance],
+    ) -> ProducerProvenance {
+        build_cli_producer_provenance(
+            &self.config,
+            &self.catalog_ids,
+            &self.task_router,
+            job,
+            guidance,
+        )
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
@@ -2980,9 +3005,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
         self.report_latch.restore_cursor(job, cursor);
     }
 
-    fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[SteeringGuidance]) {
-        enqueue_pending_steering(&mut self.pending_steering, job, guidance);
-    }
+    fn deliver_steering_guidance(&mut self, _job: JobId, _guidance: &[SteeringGuidance]) {}
 }
 
 #[cfg(test)]

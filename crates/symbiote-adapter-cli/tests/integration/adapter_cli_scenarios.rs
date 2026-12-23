@@ -3828,12 +3828,22 @@ fn acli_24_liveness_timeout_and_shared_build_cache() {
 
         let j1 = JobId::const_new::<1>();
         let hint = SteeringGuidance::try_new("keep builds cached".to_owned()).ok()?;
-        worker.deliver_steering_guidance(j1, &[hint]);
-        worker.dispatch(acli_24_dispatch_job(j1)).ok()?;
+        let provenance = worker
+            .steered_producer_provenance(&acli_24_dispatch_job(j1), core::slice::from_ref(&hint));
+        worker.dispatch_with_guidance(acli_24_dispatch_job(j1), &[hint]).ok()?;
         assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: j1 }));
         assert!(
             worker.spawner().seen_specs[0].args.iter().any(|a| a.contains("keep builds cached"))
         );
+        let sent = worker.spawner().seen_specs[0]
+            .args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--print="))?;
+        assert!(matches!(
+            provenance,
+            symbiote_runtime::ProducerProvenance::Recorded(recorded)
+                if recorded.prompt() == sent.as_bytes()
+        ));
         assert_eq!(
             worker.spawner().seen_policies[0].build_cache().injected_env_var(),
             Some(("CARGO_TARGET_DIR", shared_dir.as_str()))
@@ -3970,4 +3980,117 @@ fn recorded_prompt_is_the_prompt_that_was_sent_after_a_catalog_change() {
             "{lookup:?} is not the prompt that was sent, {sent:?}"
         );
     }
+}
+
+#[test]
+fn recorded_prompt_is_the_prompt_that_was_sent_with_guidance() {
+    use symbiote_kernel::ArtifactDigest;
+    use symbiote_runtime::{ProducerDescriptor, ProducerDescriptorLookup, SteeringGuidance};
+
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout(
+        r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[],"expansion":null}}"#,
+    );
+    let workflow = single_step_workflow(CapabilityId::const_new::<1>()).expect("workflow");
+    let mut coord =
+        build_coordinator(CliProviderConfig::agy(), runner, InMemoryPatternCatalog::new(), vec![]);
+    drop(
+        coord
+            .start_session(
+                SessionId::const_new::<1>(),
+                workflow,
+                Context::empty(),
+                GuardTag::const_new::<1>(),
+            )
+            .expect("start"),
+    );
+    let guidance = SteeringGuidance::try_new("keep the public API".to_owned()).expect("guidance");
+    assert!(coord.inject_guidance(guidance).is_ok());
+
+    assert!(matches!(drive_until_quiescent(&mut coord, 32), Some(TickOutcome::Completed(_))));
+
+    let recorded = coord.worker().runner().recorded();
+    let prompt = recorded
+        .first()
+        .and_then(|spec| spec.args.iter().find_map(|arg| arg.strip_prefix("--print=")))
+        .expect("the prompt that was sent");
+    assert!(prompt.contains("keep the public API"));
+    let job = coord.view().job(JobId::const_new::<1>()).expect("job");
+    let descriptor_id = job.producer_descriptor_id.as_ref().expect("descriptor id");
+    let sent = ArtifactDigest::from_bytes(prompt.as_bytes()).expect("digest");
+    let lookup = ProducerDescriptor::load_from(coord.artifacts(), descriptor_id);
+    assert!(
+        matches!(&lookup, ProducerDescriptorLookup::Available(found) if found.prompt_digest() == Some(&sent)),
+        "{lookup:?} does not have the digest of the prompt that was sent, {sent:?}"
+    );
+}
+
+#[test]
+fn guidance_of_a_refused_dispatch_does_not_reach_a_later_job() {
+    use symbiote_runtime::{
+        ManualClock, SteeringGuidance, WorkerError, WorkerPort as _, WorkerReport,
+    };
+
+    let output = r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[],"expansion":null}}"#;
+    let handle = || Acli24LiveBytesHandle {
+        observed_bytes: Arc::new(Mutex::new(0)),
+        ready_output: Arc::new(Mutex::new(Some(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            output,
+            "",
+        )))),
+        killed: Arc::new(Mutex::new(false)),
+    };
+    let spawner = Acli24ScriptedLiveSpawner {
+        handles: [handle(), handle()].into(),
+        seen_specs: Vec::new(),
+        seen_policies: Vec::new(),
+    };
+    let mut worker = ConcurrentCliWorkerPort::with_clock(
+        CliProviderConfig::agy(),
+        spawner,
+        ManualClock::new(),
+        Vec::new(),
+    );
+    let job = JobId::const_new::<1>();
+    let guidance = SteeringGuidance::try_new("only for this dispatch".to_owned()).expect("text");
+
+    assert_eq!(worker.dispatch(acli_24_dispatch_job(job)), Ok(()));
+    assert!(matches!(
+        worker.dispatch_with_guidance(acli_24_dispatch_job(job), &[guidance]),
+        Err(WorkerError::DispatchRejected(_))
+    ));
+    assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+    assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
+    assert_eq!(worker.dispatch(acli_24_dispatch_job(job)), Ok(()));
+
+    let sent = &worker.spawner().seen_specs;
+    assert_eq!(sent.len(), 2);
+    assert!(!sent.iter().flat_map(|s| s.args.iter()).any(|a| a.contains("only for this dispatch")));
+}
+
+#[test]
+fn each_queued_dispatch_keeps_its_own_guidance() {
+    use symbiote_runtime::{SteeringGuidance, WorkerPort as _};
+
+    let output = r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[],"expansion":null}}"#;
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout(output);
+    runner.push_stdout(output);
+    let mut worker = CliWorkerPort::new(CliProviderConfig::agy(), runner, Vec::new());
+    let texts = ["first hint", "second hint"];
+    for text in texts {
+        let guidance = SteeringGuidance::try_new(text.to_owned()).expect("text");
+        let job = acli_24_dispatch_job(JobId::const_new::<1>());
+        assert_eq!(worker.dispatch_with_guidance(job, &[guidance]), Ok(()));
+    }
+
+    while worker.poll_report().is_some() {}
+
+    let sent = worker
+        .runner()
+        .recorded()
+        .iter()
+        .map(|spec| texts.map(|text| spec.args.iter().any(|arg| arg.contains(text))));
+    assert_eq!(sent.collect::<Vec<_>>(), [[true, false], [false, true]]);
 }
