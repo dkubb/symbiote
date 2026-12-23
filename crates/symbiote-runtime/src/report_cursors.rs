@@ -4,15 +4,23 @@ use std::collections::BTreeMap;
 
 use symbiote_kernel::JobId;
 
-use crate::domain::JobReportCursor;
-#[cfg(verus_keep_ghost)]
-use crate::domain::JobReportSeq;
+use crate::domain::{JobReportCursor, JobReportSeq};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{FnWithRequiresEnsures, nat, old};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::btree::btree_map_inv;
 
 verin::verus! {
+    /// Return `true` unless an accepted report was stored as one without a sequence number.
+    ///
+    /// A report is stored with its digest and, if it had a number, with the cursor after it.
+    /// Legacy logs hold neither, so all of their reports are counted as fallback.
+    pub(crate) const fn may_have_number(has_digest: bool, has_cursor: bool) -> (out: bool)
+        ensures
+            out <==> (has_cursor || !has_digest),
+    {
+        has_cursor || !has_digest
+    }
     /// Next expected report of every `Job`, and how many records hold only a cursor.
     ///
     /// The type invariant states that each entry is stored under its own `Job`. Every update
@@ -139,6 +147,45 @@ verin::verus! {
             let Self { mut by_job, records, max_records } = taken;
             let _previous = by_job.insert(raw, (job, merged));
             *self = Self { by_job, records, max_records };
+        }
+
+        fn has_cursor(&self, job: JobId) -> (out: bool)
+            ensures
+                out == self.spec_has_cursor(job@ as u64),
+        {
+            proof {
+                broadcast use vstd::laws_cmp::group_laws_cmp;
+                broadcast use vstd::std_specs::btree::group_btree_axioms;
+
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.by_job.contains_key(&job.as_u64())
+        }
+
+        /// Assign `job` a fallback cursor after `count` reports only when it has no stored cursor.
+        ///
+        /// A stored cursor is exact and stays untouched; `count` is used only as fallback for
+        /// legacy logs without stored cursors.
+        pub(crate) fn rebuild(&mut self, job: JobId, count: u64)
+            ensures
+                forall|other: u64, seq: JobReportSeq|
+                    #[trigger] final(self).spec_consumed(other, seq) <==> (
+                        old(self).spec_consumed(other, seq)
+                        || (other == job@ && !old(self).spec_has_cursor(other)
+                            && (seq@ <= count || count >= 9_223_372_036_854_775_807))
+                    ),
+                forall|other: u64| #[trigger] final(self).spec_has_cursor(other)
+                    <==> (old(self).spec_has_cursor(other) || other == job@),
+                final(self).spec_records() == old(self).spec_records(),
+                final(self).spec_max_records() == old(self).spec_max_records(),
+        {
+            if !self.has_cursor(job) {
+                let next = match JobReportSeq::try_from_u64(count.saturating_add(1)) {
+                    Some(seq) => JobReportCursor::Next(seq),
+                    None => JobReportCursor::Exhausted,
+                };
+                self.advance(job, next);
+            }
         }
 
         fn count_record(&mut self)

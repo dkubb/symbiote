@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use symbiote_kernel::JobId;
 
-use super::ReportCursors;
+use super::{ReportCursors, may_have_number};
 use crate::domain::{JobReportCursor, JobReportSeq};
 
 const JOB: JobId = JobId::const_new::<1>();
@@ -52,4 +52,27 @@ fn only_a_persisted_record_counts_and_moves_the_cursor() {
     assert_eq!(add(&mut wider, OTHER), Ok(()));
     assert_eq!((cursors.records, wider.records), (1, 2));
     assert_eq!(wider.to_map(), BTreeMap::from([(JOB, C2), (OTHER, C2)]));
+}
+
+#[test]
+fn may_have_number_excludes_only_digest_without_cursor() {
+    assert!(may_have_number(false, false));
+    assert!(may_have_number(false, true));
+    assert!(!may_have_number(true, false));
+    assert!(may_have_number(true, true));
+}
+
+#[test]
+fn rebuild_uses_count_only_without_stored_cursor_and_saturates_at_max() {
+    let mut cursors = ReportCursors::with_max_records(0);
+    cursors.advance(JOB, C2);
+    cursors.rebuild(JOB, 10);
+    cursors.rebuild(OTHER, 0);
+    let max_job = JobId::const_new::<3>();
+    cursors.rebuild(max_job, JobReportSeq::MAX.as_u64());
+
+    assert_eq!(
+        cursors.to_map(),
+        BTreeMap::from([(JOB, C2), (OTHER, C1), (max_job, JobReportCursor::Exhausted),])
+    );
 }

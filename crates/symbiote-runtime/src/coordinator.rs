@@ -32,7 +32,7 @@ use crate::event_store::{
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
 use crate::held_report::{HeldReport, HeldReportFate};
-use crate::report_cursors::ReportCursors;
+use crate::report_cursors::{ReportCursors, may_have_number};
 use crate::worker::{
     CancelSignal, DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
 };
@@ -1275,9 +1275,9 @@ where
             .collect();
         let worker_was_bound = worker.session_binding().is_some();
         redeliver_outstanding_cancels(persisted.view(), &mut worker);
-        restore_worker_report_cursors(&persisted, &mut worker);
         let empty_metadata = BTreeMap::new();
         let empty_reports = BTreeMap::new();
+        restore_worker_report_cursors(&persisted, &empty_metadata, &mut worker);
         let mut pending_reports = VecDeque::new();
         match reconcile_persisted_unacknowledged_report(
             &mut persisted,
@@ -1935,7 +1935,11 @@ where
             pending.reconcile_ownership = true;
         }
         redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
-        restore_worker_report_cursors(&self.persisted, &mut self.worker);
+        restore_worker_report_cursors(
+            &self.persisted,
+            &self.persisted_report_metadata,
+            &mut self.worker,
+        );
         let dropped = match reconcile_persisted_unacknowledged_report(
             &mut self.persisted,
             &self.catalog,
@@ -2566,6 +2570,7 @@ pub(crate) const fn fact_worker_report_job(fact: &Fact) -> Option<JobId> {
 
 fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
     persisted: &PersistedState<S>,
+    in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
     worker: &mut W,
 ) {
     let view = persisted.view();
@@ -2577,17 +2582,22 @@ fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
         if *accepted.id().producer() == WORKER_PRODUCER.as_u16()
             && let Some(job) = fact_worker_report_job(accepted.payload())
         {
-            let _ = counts.entry(job).and_modify(|count| *count = count.saturating_add(1));
+            let stored = in_memory_metadata
+                .get(&accepted.id())
+                .cloned()
+                .or_else(|| persisted.store().accepted_report_metadata(accepted.id()))
+                .unwrap_or_default();
+            if may_have_number(stored.report_digest.is_some(), stored.job_report_cursor.is_some()) {
+                let _ = counts.entry(job).and_modify(|count| *count = count.saturating_add(1));
+            }
         }
     }
     let mut cursors = ReportCursors::with_max_records(0);
-    for (job, persisted_reports) in counts {
-        let cursor = JobReportSeq::try_from_u64(persisted_reports.saturating_add(1))
-            .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
-        cursors.advance(job, cursor);
-    }
     for (job, cursor) in persisted.store().job_report_cursors() {
         cursors.advance(job, cursor);
+    }
+    for (job, count) in counts {
+        cursors.rebuild(job, count);
     }
     for (job, cursor) in cursors.to_map() {
         worker.restore_job_report_cursor(job, cursor);

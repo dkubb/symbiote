@@ -1092,6 +1092,14 @@ impl<Item> WorkerSessionContextSlot<Item> {
 /// [`WorkerPort`] decorator enforcing monotonic per-job report delivery via
 /// [`PerJobReportOrderer`] while preserving durable ownership and retention state
 /// across crash recovery.
+///
+/// Sequence numbers belong to the `Job`, not to one worker instance. The first
+/// numbered report of a `Job` carries sequence number `1` even when an unnumbered
+/// worker reported earlier transitions on that `Job`. A numbered worker that takes
+/// over after earlier numbered reports continues after the last consumed number;
+/// repeating already-consumed numbers drops held reports at recovery and rejects
+/// later submissions with [`ReportOrderError::StaleReportSeq`] or
+/// [`ReportOrderError::SequenceExhausted`].
 #[derive(Debug, Clone)]
 pub struct OrderedWorkerPort<W, Item> {
     inner: W,
