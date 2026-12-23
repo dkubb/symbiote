@@ -1337,7 +1337,7 @@ closed_set_unit_tests!(store_path_error, StorePathError, 5);
 closed_set_unit_tests!(store_kind, StoreKind, 2);
 closed_set_unit_tests!(store_identity_target, StoreIdentityTarget, 3);
 closed_set_unit_tests!(store_rollback_phase, StoreRollbackPhase, 6);
-closed_set_unit_tests!(store_io_op, StoreIoOp, 16);
+closed_set_unit_tests!(store_io_op, StoreIoOp, 17);
 
 mod store_error_kind {
     use super::*;

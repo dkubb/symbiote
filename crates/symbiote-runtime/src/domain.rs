@@ -365,7 +365,7 @@ pub enum StoreRollbackPhase {
     DirectoryIdentityCheck,
 }
 
-/// Closed sixteen-state classification of filesystem I/O operations in [`crate::StoreError::Io`].
+/// Closed seventeen-state classification of filesystem I/O operations in [`crate::StoreError::Io`].
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StoreIoOp {
@@ -405,6 +405,9 @@ pub enum StoreIoOp {
     /// Write and sync bytes to a durable log or temporary file.
     #[verin(wire = "write_file")]
     WriteFile,
+    /// Synchronize an existing durable log file before trusting its contents.
+    #[verin(wire = "sync_file")]
+    SyncFile,
     /// Truncate and sync a torn trailing log tail.
     #[verin(wire = "truncate_file")]
     TruncateFile,
