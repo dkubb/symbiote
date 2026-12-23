@@ -4867,6 +4867,119 @@ mod concurrent_cli_worker_port {
         assert_eq!(port.in_flight_count(), 0);
     }
 
+    /// Clock whose monotonic and wall times move separately.
+    #[derive(Default)]
+    struct SplitClock {
+        mono_ms: std::sync::atomic::AtomicU64,
+        wall_ms: std::sync::atomic::AtomicU64,
+    }
+
+    impl ClockPort for SplitClock {
+        fn now(&self) -> MonotonicInstant {
+            MonotonicInstant::from_millis(self.mono_ms.load(std::sync::atomic::Ordering::Acquire))
+        }
+
+        fn now_epoch_millis(&self) -> symbiote_kernel::EpochMillis {
+            let wall_ms = self.wall_ms.load(std::sync::atomic::Ordering::Acquire);
+            symbiote_kernel::EpochMillis::from_millis(wall_ms)
+        }
+
+        fn sleep(&self, _duration: Duration) {}
+    }
+
+    /// Fails each run when one of the clock's times passes the limit of the job, with a stop
+    /// that `state` confirms.
+    struct LateFailure {
+        clock: Arc<SplitClock>,
+        wall: bool,
+        state: Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    impl LateFailure {
+        fn fail(&self) -> crate::runner::ProcessFailure {
+            let time = if self.wall { &self.clock.wall_ms } else { &self.clock.mono_ms };
+            time.store(1_001, std::sync::atomic::Ordering::Release);
+            crate::runner::ProcessFailure::with_unconfirmed_stop(
+                ProcessError::UnconfirmedTermination("init EPERM".to_owned()),
+                crate::runner::BoxedSpawnedProcess::new(Box::new(GatedUnconfirmedHandle(
+                    Arc::clone(&self.state),
+                ))),
+            )
+        }
+    }
+
+    impl ProcessRunner for LateFailure {
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            Err(ProcessError::NoScriptedResponse)
+        }
+
+        fn run_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            _cancelled: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, crate::runner::ProcessFailure> {
+            Err(self.fail())
+        }
+    }
+
+    impl ProcessSpawner for LateFailure {
+        type Handle = GatedUnconfirmedHandle;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            Err(ProcessError::NoScriptedResponse)
+        }
+
+        fn spawn_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, crate::runner::ProcessFailure> {
+            Err(self.fail())
+        }
+    }
+
+    #[test]
+    fn both_workers_report_a_start_that_fails_after_the_time_limit_as_timed_out() {
+        fn report<W: WorkerPort<String>>(
+            mut worker: W,
+            state: &std::sync::atomic::AtomicU8,
+        ) -> Option<WorkerReport<String>> {
+            let job = JobId::const_new::<1>();
+            let mut dispatched = make_job(job, CapabilityId::const_new::<1>(), vec![]);
+            dispatched.deadline_epoch_ms = Some(symbiote_kernel::EpochMillis::from_millis(1_000));
+            assert_eq!(worker.dispatch(dispatched), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job }));
+            assert_eq!(worker.poll_report(), None);
+            state.store(2, std::sync::atomic::Ordering::Release);
+            worker.poll_report()
+        }
+
+        let parts = |wall| {
+            let clock = Arc::new(SplitClock::default());
+            let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            let port = LateFailure { clock: Arc::clone(&clock), wall, state: Arc::clone(&state) };
+            (port, clock, state)
+        };
+        let timed_out = Some(WorkerReport::Failed {
+            job: JobId::const_new::<1>(),
+            reason: FailureKind::TimedOut,
+        });
+
+        let config = CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<2>());
+        for wall in [false, true] {
+            let (port, clock, state) = parts(wall);
+            let sync = CliWorkerPort::with_clock(config.clone(), port, clock, Vec::new());
+            assert_eq!(report(sync, &state), timed_out);
+            let (port, clock, state) = parts(wall);
+            let concurrent =
+                ConcurrentCliWorkerPort::with_clock(config.clone(), port, clock, Vec::new());
+            assert_eq!(report(concurrent, &state), timed_out);
+        }
+    }
+
     #[test]
     fn concurrent_cli_worker_retains_capacity_on_unconfirmed_spawn_init_error() {
         use std::sync::atomic::{AtomicU8, Ordering};

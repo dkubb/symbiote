@@ -1269,6 +1269,25 @@ struct UnconfirmedCliStop {
 }
 
 impl UnconfirmedCliStop {
+    /// Keep a process whose run failed and whose stop is not confirmed. If a time limit of its
+    /// `Job` has been reached by now, it is kept as timed out, whatever the error says.
+    fn after_failed_run(
+        error: &ProcessError,
+        handle: Option<BoxedSpawnedProcess>,
+        schema_file: Option<CodexSchemaTempFile>,
+        deadline: MonotonicInstant,
+        deadline_epoch_ms: Option<EpochMillis>,
+        clock: &dyn ClockPort,
+    ) -> Self {
+        let (expired, _) = check_deadline_expired(deadline, deadline_epoch_ms, clock);
+        let diagnostic = if expired {
+            CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)
+        } else {
+            diagnostic_from_process_error(error)
+        };
+        Self { handle: UnconfirmedProcessSlot(handle), diagnostic, _schema_file: schema_file }
+    }
+
     fn poll_confirmed(
         &mut self,
         job_id: JobId,
@@ -1623,24 +1642,15 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
             }
             Err(failure) => match split_process_failure(failure) {
                 Err((err, unconfirmed_stop)) => {
-                    let (expired, _) = check_deadline_expired(
+                    let stop = UnconfirmedCliStop::after_failed_run(
+                        &err,
+                        unconfirmed_stop,
+                        schema_file,
                         limits.live_deadline(),
                         deadline_epoch_ms,
                         &self.clock,
                     );
-                    let diagnostic = if expired {
-                        CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None)
-                    } else {
-                        diagnostic_from_process_error(&err)
-                    };
-                    drop(self.unconfirmed_stops.insert(
-                        job_id,
-                        UnconfirmedCliStop {
-                            handle: UnconfirmedProcessSlot(unconfirmed_stop),
-                            diagnostic,
-                            _schema_file: schema_file,
-                        },
-                    ));
+                    drop(self.unconfirmed_stops.insert(job_id, stop));
                     return None;
                 }
                 Ok(err) => return failed(diagnostic_from_process_error(&err)),
@@ -2691,12 +2701,14 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
             }
             Err(failure) => match split_process_failure(failure) {
                 Err((err, unconfirmed_stop)) => {
-                    let diagnostic = diagnostic_from_process_error(&err);
-                    Ok(InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop {
-                        handle: UnconfirmedProcessSlot(unconfirmed_stop),
-                        diagnostic,
-                        _schema_file: schema_file,
-                    }))
+                    Ok(InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop::after_failed_run(
+                        &err,
+                        unconfirmed_stop,
+                        schema_file,
+                        limits.live_deadline(),
+                        deadline_epoch_ms,
+                        &self.clock,
+                    )))
                 }
                 Ok(err) => Err(diagnostic_from_process_error(&err)),
             },
