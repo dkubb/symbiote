@@ -149,6 +149,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       Given a durable run-plan Session interrupted mid-flight so --resume halts with in-doubt Jobs and status reports "in_doubt"
       When a crash also leaves an incomplete trailing line in event_log.jsonl and the operator runs sym reconcile --state-dir <DIR> --all --evidence <REASON>
       Then sym reconcile auto-truncates the torn trailing line, records explicit RetrySafetyEvidence, and queues replacement Jobs
+      And sym reconcile scopes RetrySafetyEvidence headroom to the current doubt episode so reconciling a second doubt succeeds even after an earlier doubt exhausted its 16-record budget
       And sym status transitions from "in_doubt" to "active" and run-plan --resume completes the Session to Completed
 
   Rule: The run-plan subcommand supports opt-in starter PatternCatalog dynamic Splice expansion

@@ -104,6 +104,9 @@ Feature: Lowered Petri execution authority and replayable kernel state
       And marking a CancelObserved Job InDoubt is rejected with an invalid phase transition so observed cancellation still forbids success
       When Job retry is attempted for InDoubt Job 2 without accepted RetrySafetyEvidence
       Then Command admission rejects it with a missing RetrySafetyEvidence error
+      And live Job retry rejects RetrySafetyEvidence recorded in an earlier doubt episode while kernel replay still accepts historical logs
+      And each new doubt episode starts with a fresh 16-record RetrySafetyEvidence budget after reconciling back to Running
+      And read-only refusal checking with ContextStore validates Commands and Contexts without mutating execution state
       When RetrySafetyEvidence recording and Job retry are admitted for Job 2 with replacement Job 3
       Then Job 2 moves to Retried, freeing its admission unit so the admitted Job count equals 0
       And replacement Job 3 materializes in Created with identical input Tokens

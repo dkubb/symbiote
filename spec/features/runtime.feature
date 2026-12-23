@@ -54,6 +54,8 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then the superseded Job moves to Retried and a fresh replacement Job executes under a new JobId
       And a late notification from the superseded Job persists without mutating any Marking
       And an InDoubt replacement Job that reports reconciled resumes Running and completes the Session
+      And held unsequenced RetrySafetyEvidence repeats from an earlier doubt and repeated unsequenced worker in-doubt reports settle as already recorded without stranding active Jobs
+      And when a swapped worker holds a refused or dropped report for an unowned Running Job, Coordinator preserves orphan Job watches so the next tick marks the Job InDoubt
 
   Rule: ArtifactStore enforces content-addressed digests and five-state availability
 
@@ -225,6 +227,8 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       And when a retained WorkerPort already buffered a success report before the crash, redelivering cancellation preserves that buffered terminal report so ticking completes the Session
       And swapping in a retained pre-cancel WorkerPort redelivers outstanding cancel signals at the start of a tick before polling can execute queued work
       And when Coordinator crashed between persisting cancel acknowledgement or a terminal report and acknowledging the report, recovery acknowledges that already-persisted report cleanly with zero refused EventIds
+      And numbered report cursor restoration ignores unnumbered reports so a newly swapped numbered worker keeps its first report without loss
+      And a second report reusing an already-consumed sequence number across a worker swap is dropped as report-dropped instead of advancing the Job
 
   Rule: Coordinator binds retaining WorkerPorts to a durable Session binding and rejects cross-Session reuse
 
@@ -247,6 +251,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       When rejected persistence records rejected EventIds up to the rejected-event count cap or reason-byte cap
       Then both stores accept rejections up to the exact cap and treat repeated rejected EventIds idempotently without double-counting
       And the first fresh EventId past either cap fails closed with a typed StoreError without mutating stored rejections
+      And Coordinator caps stored refusals at 32 per Job with a 16-refusal soft limit and drops refused reports once per-Job or log refusal storage is full, persisting the sequence cursor, recycling the unused EventId, and recording valid reports behind them
 
   Rule: Coordinator acknowledges and drops capped terminal-job late notifications without exhausting the EventLog
 
