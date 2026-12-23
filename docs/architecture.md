@@ -31,7 +31,7 @@ workflow nets on demand to accomplish a goal.
 - **Sans-I/O core and DST seams:** Tiers 0, 1, and 2 (`symbiote-plan` and
     the core `Coordinator` in `symbiote-runtime`) keep state transitions pure
     and clock-free. All external effects enter through injectable `Port` traits
-    tracked in `PUBLIC_TRAIT_MANIFEST` (18 `Port` traits and 5 `DomainTrait`
+    tracked in `PUBLIC_TRAIT_MANIFEST` (19 `Port` traits and 5 `DomainTrait`
     abstractions across `scheduler`, `runtime`, `adapter-cli`, and
     `adapter-llm`), making single-threaded Deterministic Simulation Testing
     (DST) first-class.

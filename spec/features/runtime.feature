@@ -293,8 +293,8 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
     @RT-28
     Scenario: Durable runtime logs and snapshots write FormatVersion 2, load legacy version 0 and version 1 golden fixtures, and reject unsupported future versions
       Given checked-in golden fixtures for legacy version 0, version 1, current version 2, and unsupported future versions of event_log.jsonl, contexts.jsonl, and contexts.json
-      When durable runtime stores persist a Session and read-only or writable loaders open each fixture
-      Then every newly written event_log.jsonl record, contexts.jsonl record, and contexts.json snapshot carries FormatVersion 2
+      When durable runtime stores persist a Session through SessionPersistence with an injectable TempIdPort and read-only or writable loaders open each fixture
+      Then every newly written event_log.jsonl record, contexts.jsonl record, and contexts.json snapshot carries FormatVersion 2 and allocates temporary file names solely through the injected TempIdPort
       And legacy version 0, version 1, and current version 2 golden fixtures recover with identical Session state and Context entries
       And every unsupported future version fixture fails closed with an unsupported FormatVersion error
 

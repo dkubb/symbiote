@@ -200,13 +200,13 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then sym status reports disposition "corrupt" and "context_status" "unavailable" instead of "active"
       And deleted contexts.jsonl reports "context_log_tail_health" "missing" instead of "clean"
 
-  Rule: run-plan injects a clock from the CLI composition root for deterministic timing
+  Rule: run-plan injects ClockPort, TempIdPort, and DrainWaitPort from the CLI composition root for deterministic timing, temp naming, and drain waits
 
     @APP-22
-    Scenario: Plan execution drives per-job timeouts and durable deadline recovery with injectable virtual clocks
-      Given a plan.yaml executed through plan execution with an injectable virtual clock and zero real-time sleeps
-      When a hanging Job advances virtual time past its per-job timeout ceiling
-      Then concurrent CLI workers enforce the timeout deterministically without real wall-clock waiting
+    Scenario: Plan execution drives per-job timeouts, durable deadline recovery, temporary file allocation, and drain waits with injectable virtual ports
+      Given a plan.yaml executed through plan execution or CLI command dispatch with injectable ClockPort, TempIdPort, and DrainWaitPort seams and zero real-time sleeps
+      When a hanging Job advances virtual time past its per-job timeout ceiling or hits a durable tick budget requiring worker draining
+      Then concurrent CLI workers enforce timeouts deterministically, route blocked-poll and worker-drain pauses through DrainWaitPort, and allocate durable log, plan_bindings.json, artifact, and schema temporary files solely through TempIdPort
       And when a durable Session halts mid-flight with a persisted Job-submitted "deadline_epoch_ms" and resumes with virtual time advanced past that durable deadline, run-plan marks the orphaned Job InDoubt fail-closed while preserving its durable "deadline_epoch_ms"
 
   Rule: Durable plan_bindings.json carries an explicit FormatVersion discriminator across run-plan, status, and reconcile
