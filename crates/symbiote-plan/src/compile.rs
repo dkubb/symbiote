@@ -825,7 +825,7 @@ fn analyze_subgraph(sub: &TaskGraph, filter: PlanFilter) -> Result<SubgraphLayou
             roots.push(v_idx);
         }
         edge_count += in_deg;
-        for u_idx in task.depends_on().iter().filter_map(|dep| sub.index_of(dep)) {
+        for &u_idx in &sub.prerequisites()[v_idx] {
             dependents_of[u_idx].push(v_idx);
         }
     }
@@ -962,17 +962,10 @@ fn build_transitions_and_bindings(
             };
             vec![InputPort::dependency(in_place, None)]
         } else {
-            task.depends_on()
+            sub.prerequisites()[idx]
                 .iter()
-                .filter_map(|dep| {
-                    sub.index_of(dep).and_then(|u_idx| {
-                        alloc_places
-                            .edge_places
-                            .get(&(u_idx, idx))
-                            .copied()
-                            .map(|p| InputPort::dependency(p, None))
-                    })
-                })
+                .filter_map(|&u_idx| alloc_places.edge_places.get(&(u_idx, idx)).copied())
+                .map(|p| InputPort::dependency(p, None))
                 .collect()
         };
 

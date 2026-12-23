@@ -103,6 +103,20 @@ impl core::error::Error for TaskGraphError {}
 pub struct TaskGraph {
     tasks: Vec<PlanTask>,
     index_by_id: BTreeMap<TaskId, usize>,
+    /// Index of each task's prerequisites in `tasks`, in declared `depends_on` order.
+    prerequisites: Vec<Vec<usize>>,
+}
+
+/// How the tasks of a [`TaskGraph`] connect, by task index.
+pub(crate) struct Connections {
+    /// Number of direct dependents of each task.
+    pub(crate) dependents: Vec<usize>,
+    /// Tasks without prerequisites.
+    pub(crate) roots: Vec<usize>,
+    /// Tasks without dependents.
+    pub(crate) leaves: Vec<usize>,
+    /// Number of dependency edges.
+    pub(crate) edges: usize,
 }
 
 impl TaskGraph {
@@ -139,6 +153,7 @@ impl TaskGraph {
         let mut in_degree = vec![0usize; n];
         let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut raw_edges: Vec<(usize, usize)> = Vec::new();
+        let mut prerequisites: Vec<Vec<usize>> = vec![Vec::new(); n];
 
         for (task_idx, task) in tasks.iter().enumerate() {
             let mut seen_deps: BTreeSet<&TaskId> = BTreeSet::new();
@@ -161,6 +176,7 @@ impl TaskGraph {
                 in_degree[task_idx] += 1;
                 dependents[dep_idx].push(task_idx);
                 raw_edges.push((dep_idx, task_idx));
+                prerequisites[task_idx].push(dep_idx);
             }
         }
 
@@ -176,13 +192,10 @@ impl TaskGraph {
             return Err(TaskGraphError::CycleDetected { cycle_members });
         }
 
-        let mut rank_of_raw = vec![0usize; n];
-        for (rank, &raw_idx) in ordered_raw_indices.iter().enumerate() {
-            rank_of_raw[raw_idx] = rank;
-        }
+        let rank_of_raw = ranks(&ordered_raw_indices);
         debug_assert!(is_topologically_ordered(&rank_of_raw, &raw_edges));
 
-        Ok(reorder_tasks(tasks, &ordered_raw_indices))
+        Ok(reorder_tasks(tasks, &prerequisites, &ordered_raw_indices))
     }
 
     /// Return all `PlanTask`s in canonical deterministic topological order.
@@ -241,25 +254,32 @@ impl TaskGraph {
             return self.clone();
         }
 
-        let mut selected: BTreeSet<&TaskId> = BTreeSet::new();
+        // Maps the index of each selected task to its index in `retained`.
+        let mut selected: BTreeMap<usize, usize> = BTreeMap::new();
         let mut retained: Vec<PlanTask> = Vec::new();
+        let mut prerequisites: Vec<Vec<usize>> = Vec::new();
 
-        for task in &self.tasks {
+        for (idx, task) in self.tasks.iter().enumerate() {
             if !filter.allows_status(task.status()) {
                 continue;
             }
-            let prereqs_satisfied = task.depends_on().iter().all(|dep| {
-                selected.contains(dep)
-                    || self.get(dep).is_some_and(|dep_task| {
-                        filter.external_prerequisite_satisfied(dep_task.status())
-                    })
+            let prereqs_satisfied = self.prerequisites[idx].iter().all(|dep_idx| {
+                selected.contains_key(dep_idx)
+                    || filter.external_prerequisite_satisfied(self.tasks[*dep_idx].status())
             });
             if !prereqs_satisfied {
                 continue;
             }
 
-            let in_subgraph_deps: Vec<TaskId> =
-                task.depends_on().iter().filter(|dep| selected.contains(dep)).cloned().collect();
+            let (in_subgraph_deps, in_subgraph_indices): (Vec<TaskId>, Vec<usize>) = self
+                .prerequisites[idx]
+                .iter()
+                .filter_map(|dep_idx| {
+                    selected
+                        .get(dep_idx)
+                        .map(|&retained_idx| (self.tasks[*dep_idx].id().clone(), retained_idx))
+                })
+                .unzip();
 
             let mut cloned = PlanTask::new(task.id().clone(), task.title().clone(), task.status())
                 .with_depends_on(in_subgraph_deps);
@@ -276,26 +296,22 @@ impl TaskGraph {
                 cloned = cloned.with_assignee(assignee.clone());
             }
 
-            let _inserted = selected.insert(task.id());
+            let _prev = selected.insert(idx, retained.len());
             retained.push(cloned);
+            prerequisites.push(in_subgraph_indices);
         }
 
         // Re-canonicalize topological tie-breaking after pruning satisfied external roots.
         let n = retained.len();
-        let mut raw_index: BTreeMap<TaskId, usize> = BTreeMap::new();
-        for (idx, task) in retained.iter().enumerate() {
-            let _prev = raw_index.insert(task.id().clone(), idx);
-        }
-        let mut in_degree = vec![0usize; n];
+        let mut in_degree: Vec<usize> = prerequisites.iter().map(Vec::len).collect();
         let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (task_idx, task) in retained.iter().enumerate() {
-            for dep_idx in task.depends_on().iter().filter_map(|dep| raw_index.get(dep).copied()) {
-                in_degree[task_idx] += 1;
+        for (task_idx, deps) in prerequisites.iter().enumerate() {
+            for &dep_idx in deps {
                 dependents[dep_idx].push(task_idx);
             }
         }
         let ordered = kahn_canonical_indices(&retained, &mut in_degree, &dependents);
-        reorder_tasks(retained, &ordered)
+        reorder_tasks(retained, &prerequisites, &ordered)
     }
 
     /// Compute the Verus-verified [`CompiledBudget`] for compiling this `TaskGraph`,
@@ -311,40 +327,36 @@ impl TaskGraph {
     /// Return `(tasks, edges, roots, leaves, max_in_degree, max_out_degree)`.
     #[must_use]
     pub(crate) fn degree_counts(&self) -> (usize, usize, usize, usize, usize, usize) {
-        let n = self.tasks.len();
-        let mut out_degree = vec![0usize; n];
-        let mut edges = 0usize;
-        let mut roots = 0usize;
-        let mut max_in_degree = 0usize;
+        let links = self.connections();
+        let max_in_degree = self.prerequisites.iter().map(Vec::len).max();
+        let max_out_degree = links.dependents.iter().copied().max();
+        (
+            self.tasks.len(),
+            links.edges,
+            links.roots.len(),
+            links.leaves.len(),
+            max_in_degree.unwrap_or_default(),
+            max_out_degree.unwrap_or_default(),
+        )
+    }
 
-        for task in &self.tasks {
-            let in_deg = task.depends_on().len();
-            edges += in_deg;
-            if in_deg == 0 {
-                roots += 1;
-            }
-            if in_deg > max_in_degree {
-                max_in_degree = in_deg;
-            }
-            for dep_idx in
-                task.depends_on().iter().filter_map(|dep| self.index_by_id.get(dep).copied())
-            {
-                out_degree[dep_idx] += 1;
-            }
+    /// Return the index of each task's prerequisites, in declared `depends_on` order.
+    pub(crate) fn prerequisites(&self) -> &[Vec<usize>] {
+        &self.prerequisites
+    }
+
+    /// Count the dependents of each task and collect the roots, leaves and edges.
+    pub(crate) fn connections(&self) -> Connections {
+        let mut dependents = vec![0usize; self.tasks.len()];
+        for &dep_idx in self.prerequisites.iter().flatten() {
+            dependents[dep_idx] += 1;
         }
-
-        let mut leaves = 0usize;
-        let mut max_out_degree = 0usize;
-        for &out_deg in &out_degree {
-            if out_deg == 0 {
-                leaves += 1;
-            }
-            if out_deg > max_out_degree {
-                max_out_degree = out_deg;
-            }
+        Connections {
+            roots: zero_indices(self.prerequisites.iter().map(Vec::len)),
+            leaves: zero_indices(dependents.iter().copied()),
+            edges: self.prerequisites.iter().map(Vec::len).sum(),
+            dependents,
         }
-
-        (n, edges, roots, leaves, max_in_degree, max_out_degree)
     }
 
     /// Return the canonical topological index of `id` in [`Self::tasks`], when present.
@@ -380,7 +392,30 @@ fn kahn_canonical_indices(
     ordered
 }
 
-fn reorder_tasks(tasks: Vec<PlanTask>, ordered_raw_indices: &[usize]) -> TaskGraph {
+/// Positions at which `counts` is zero.
+fn zero_indices(counts: impl Iterator<Item = usize>) -> Vec<usize> {
+    counts.enumerate().filter(|&(_, count)| count == 0).map(|(idx, _)| idx).collect()
+}
+
+/// Invert a permutation: the position at which each raw index appears in `ordered`.
+fn ranks(ordered_raw_indices: &[usize]) -> Vec<usize> {
+    let mut rank_of_raw = vec![0usize; ordered_raw_indices.len()];
+    for (rank, &raw_idx) in ordered_raw_indices.iter().enumerate() {
+        rank_of_raw[raw_idx] = rank;
+    }
+    rank_of_raw
+}
+
+fn reorder_tasks(
+    tasks: Vec<PlanTask>,
+    raw_prerequisites: &[Vec<usize>],
+    ordered_raw_indices: &[usize],
+) -> TaskGraph {
+    let rank_of_raw = ranks(ordered_raw_indices);
+    let prerequisites = ordered_raw_indices
+        .iter()
+        .map(|&raw_idx| raw_prerequisites[raw_idx].iter().map(|&dep| rank_of_raw[dep]).collect())
+        .collect();
     let mut slots: Vec<Option<PlanTask>> = tasks.into_iter().map(Some).collect();
     let mut ordered_tasks = Vec::with_capacity(ordered_raw_indices.len());
     let mut index_by_id = BTreeMap::new();
@@ -392,7 +427,7 @@ fn reorder_tasks(tasks: Vec<PlanTask>, ordered_raw_indices: &[usize]) -> TaskGra
         ordered_tasks.push(task);
     }
 
-    TaskGraph { tasks: ordered_tasks, index_by_id }
+    TaskGraph { tasks: ordered_tasks, index_by_id, prerequisites }
 }
 
 #[cfg(feature = "serde")]

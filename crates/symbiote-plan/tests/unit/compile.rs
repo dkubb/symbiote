@@ -634,6 +634,43 @@ mod compile_plan {
         ));
         Ok(())
     }
+
+    #[test]
+    fn connects_ports_in_declared_order_whatever_the_task_order() -> TestResult {
+        // Places follow (producer, consumer) order, whatever order the tasks are supplied in
+        // and whatever order T-4 declares its inputs in.
+        let mut tasks = vec![
+            make_task("T-1", TaskStatus::Pending, &[])?,
+            make_task("T-2", TaskStatus::Pending, &["T-1"])?,
+            make_task("T-3", TaskStatus::Pending, &["T-1"])?,
+            make_task("T-4", TaskStatus::Pending, &["T-3", "T-1", "T-2"])?,
+        ];
+        tasks.reverse();
+        let graph = TaskGraph::try_new(tasks)?;
+        let compiled = graph.compile(PlanFilter::All)?;
+        let ports: Vec<(Vec<u16>, Vec<u16>)> = compiled
+            .workflow()
+            .net()
+            .transitions()
+            .iter()
+            .map(|tr| {
+                (
+                    tr.inputs().iter().map(|port| port.place().as_u16()).collect(),
+                    tr.outputs().iter().map(|place| place.as_u16()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ports,
+            vec![
+                (vec![1], vec![2, 3, 4]),
+                (vec![2], vec![5]),
+                (vec![3], vec![6]),
+                (vec![6, 4, 5], vec![7]),
+            ]
+        );
+        Ok(())
+    }
 }
 
 mod bound_task {
