@@ -347,6 +347,21 @@ verin::verus! {
     }
 
     impl EventId {
+        /// Return the producer as a [`ProducerId`].
+        ///
+        /// Verus proves that the conversion never uses its fallback.
+        #[inline]
+        #[must_use]
+        pub fn producer_id(self) -> (out: ProducerId)
+            ensures
+                out@ == self.spec_producer(),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            ProducerId::try_from_u16(*self.producer()).unwrap_or(ProducerId::const_new::<1>())
+        }
+
         /// Return `true` when both identifiers belong to the same producer.
         #[inline]
         #[must_use]
