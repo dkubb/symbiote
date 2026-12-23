@@ -91,29 +91,17 @@ impl OperationalEnvProfile {
 }
 
 /// Typed error returned when parsing a [`SharedBuildCacheMode`] fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SharedBuildCacheModeError {
     /// Mode token was outside `disabled`, `sccache`, or `target-dir:<DIR>`.
+    #[error(
+        "unsupported build cache mode `{0}` (expected `disabled`, `sccache`, or `target-dir:<DIR>`)"
+    )]
     UnknownMode(String),
     /// Path supplied after `target-dir:` failed [`WorkingDir`] validation.
+    #[error("invalid shared target directory path: {0}")]
     InvalidTargetDir(String),
 }
-
-impl fmt::Display for SharedBuildCacheModeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownMode(raw) => write!(
-                f,
-                "unsupported build cache mode `{raw}` (expected `disabled`, `sccache`, or `target-dir:<DIR>`)"
-            ),
-            Self::InvalidTargetDir(detail) => {
-                write!(f, "invalid shared target directory path: {detail}")
-            }
-        }
-    }
-}
-
-impl core::error::Error for SharedBuildCacheModeError {}
 
 verin::verus! {
     /// Closed configuration for shared Rust build caching across isolated worktrees.

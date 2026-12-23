@@ -133,16 +133,9 @@ impl CliFailureClass {
 
 /// Error returned when a [`CliFailureSummary`] contains an embedded line break
 /// or control character.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("failure summary must be a single line without line breaks or control chars")]
 pub struct SingleLineSummaryError;
-
-impl core::fmt::Display for SingleLineSummaryError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("failure summary must be a single line without line breaks or control chars")
-    }
-}
-
-impl core::error::Error for SingleLineSummaryError {}
 
 /// Pure `verin` predicate rejecting embedded line breaks (`\n`, `\r`, `\u{0085}`,
 /// `\u{2028}`, `\u{2029}`) and control characters in [`CliFailureSummary`].
@@ -161,30 +154,18 @@ impl verin::Predicate<str> for SingleLineSummary {
 }
 
 /// Error returned when a [`CliFailureSummary`] fails byte-length or single-line validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum CliFailureSummaryError {
     /// Trimmed summary was empty or exceeded 1024 UTF-8 bytes.
+    #[error("failure summary byte length {actual} is outside 1..={MAX_FAILURE_SUMMARY_BYTES}")]
     ByteLen {
         /// Actual UTF-8 byte length after ASCII trimming.
         actual: usize,
     },
     /// Trimmed summary contained a control character or Unicode line separator.
+    #[error("{0}")]
     SingleLine(SingleLineSummaryError),
 }
-
-impl core::fmt::Display for CliFailureSummaryError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::ByteLen { actual } => write!(
-                f,
-                "failure summary byte length {actual} is outside 1..={MAX_FAILURE_SUMMARY_BYTES}"
-            ),
-            Self::SingleLine(err) => err.fmt(f),
-        }
-    }
-}
-
-impl core::error::Error for CliFailureSummaryError {}
 
 #[verin::domain(bytes(1..=1024), error_copy)]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -318,33 +299,18 @@ impl core::fmt::Display for CliFailureSummary {
 
 /// Typed error returned when constructing a [`CliFailureDiagnostic`] with an
 /// inconsistent `(CliFailureClass, Option<ProcessExit>)` combination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum CliFailureDiagnosticError {
     /// [`CliFailureClass::ProcessExit`] requires a non-success [`ProcessExit`].
+    #[error("process_exit failure diagnostic requires a failed process exit")]
     MissingFailedProcessExit,
     /// [`CliFailureClass::ProcessExit`] cannot carry [`ProcessExit::SUCCESS`].
+    #[error("process_exit failure diagnostic cannot carry exit code 0")]
     SuccessfulProcessExit,
     /// A non-`ProcessExit` [`CliFailureClass`] cannot carry a [`ProcessExit`].
+    #[error("failure class `{0}` cannot carry a process exit status")]
     UnexpectedProcessExit(CliFailureClass),
 }
-
-impl core::fmt::Display for CliFailureDiagnosticError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::MissingFailedProcessExit => {
-                f.write_str("process_exit failure diagnostic requires a failed process exit")
-            }
-            Self::SuccessfulProcessExit => {
-                f.write_str("process_exit failure diagnostic cannot carry exit code 0")
-            }
-            Self::UnexpectedProcessExit(class) => {
-                write!(f, "failure class `{class}` cannot carry a process exit status")
-            }
-        }
-    }
-}
-
-impl core::error::Error for CliFailureDiagnosticError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliFailureKind {

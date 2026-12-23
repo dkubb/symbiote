@@ -1,7 +1,5 @@
 //! Process containment, termination proof, output, and error models.
 
-use core::fmt;
-
 use super::ports::BoxedSpawnedProcess;
 use super::run_end::RunStopped;
 use super::types::{CliTimeoutSecs, ProcessExit};
@@ -761,9 +759,10 @@ impl ProcessOutput {
 }
 
 /// Typed error returned when [`super::ProcessRunner::run`] cannot complete an invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProcessError {
     /// Spawning the executable failed.
+    #[error("failed to spawn `{program}`: {detail}")]
     SpawnFailed {
         /// Executable program name attempted.
         program: String,
@@ -772,53 +771,32 @@ pub enum ProcessError {
     },
     /// Nothing was started, because too many earlier runs can't be confirmed as stopped. It can be
     /// tried again when some of them have ended.
+    #[error("no process was started: too many earlier ones can't be confirmed as stopped")]
     TooManyOrphans,
     /// Writing to standard input or waiting for output failed.
+    #[error("process stream I/O failed: {0}")]
     IoFailed(String),
     /// Child process exceeded its bounded wall-clock timeout and was terminated.
+    #[error("process exceeded wall-clock timeout of {}s", .timeout.as_u16())]
     TimedOut {
         /// Enforced wall-clock timeout bound.
         timeout: CliTimeoutSecs,
     },
     /// Child process termination could not be confirmed after bounded cleanup
     /// retries; callers must retain scheduler capacity until stop is confirmed.
+    #[error("unconfirmed process termination: {0}")]
     UnconfirmedTermination(String),
     /// The process ended, but nobody knows whether all of its output was read. So what was read is
     /// no answer.
+    #[error("process output is incomplete: {0}")]
     IncompleteOutput(String),
     /// Scripted [`super::FakeProcessRunner`] had no queued outcome for the invocation.
+    #[error("no scripted process response remaining")]
     NoScriptedResponse,
     /// The runner panicked during the invocation, so its child process may still run.
+    #[error("process runner panicked; its process may still run")]
     RunnerPanicked,
 }
-
-impl fmt::Display for ProcessError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SpawnFailed { program, detail } => {
-                write!(f, "failed to spawn `{program}`: {detail}")
-            }
-            Self::IoFailed(detail) => write!(f, "process stream I/O failed: {detail}"),
-            Self::TimedOut { timeout } => {
-                write!(f, "process exceeded wall-clock timeout of {}s", timeout.as_u16())
-            }
-            Self::UnconfirmedTermination(detail) => {
-                write!(f, "unconfirmed process termination: {detail}")
-            }
-            Self::TooManyOrphans => write!(
-                f,
-                "no process was started: too many earlier ones can't be confirmed as stopped"
-            ),
-            Self::IncompleteOutput(detail) => write!(f, "process output is incomplete: {detail}"),
-            Self::NoScriptedResponse => write!(f, "no scripted process response remaining"),
-            Self::RunnerPanicked => {
-                write!(f, "process runner panicked; its process may still run")
-            }
-        }
-    }
-}
-
-impl core::error::Error for ProcessError {}
 
 /// Execution failure separating confirmed terminal errors from unconfirmed
 /// terminations that may carry a still-live child handle.

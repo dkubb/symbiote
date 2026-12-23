@@ -4,7 +4,6 @@
 //! output format (plain text, `agy` JSON receipt, `agy` `stream-json` NDJSON,
 //! and `codex exec --json` JSONL events) fail-closed.
 
-use core::fmt;
 use core::ops::Deref;
 
 use serde_json::Value;
@@ -35,16 +34,9 @@ pub struct CliArg(String);
 struct ValidExtraCliArgs(Vec<CliArg>);
 
 /// Typed error returned when constructing [`ExtraCliArgs`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct ExtraCliArgsError(String);
-
-impl fmt::Display for ExtraCliArgsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for ExtraCliArgsError {}
 
 /// Every option that Symbiote itself passes to a provider CLI.
 ///
@@ -572,36 +564,21 @@ impl CliProviderConfig {
 }
 
 /// Typed fail-closed error returned when extracting assistant text from CLI stdout fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CliGatewayError {
     /// CLI standard output was empty or whitespace-only.
+    #[error("cli provider wrote empty stdout")]
     EmptyOutput,
     /// CLI output reported a provider-side error status or failure event.
+    #[error("cli provider reported error: {0}")]
     ProviderReportedError(String),
     /// CLI JSON or JSONL stream could not be decoded according to the provider grammar.
+    #[error("malformed cli provider output: {0}")]
     MalformedProviderOutput(String),
     /// CLI stream finished without emitting an assistant response.
+    #[error("cli provider output did not include assistant text")]
     MissingAssistantText,
 }
-
-impl fmt::Display for CliGatewayError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyOutput => write!(f, "cli provider wrote empty stdout"),
-            Self::ProviderReportedError(detail) => {
-                write!(f, "cli provider reported error: {detail}")
-            }
-            Self::MalformedProviderOutput(detail) => {
-                write!(f, "malformed cli provider output: {detail}")
-            }
-            Self::MissingAssistantText => {
-                write!(f, "cli provider output did not include assistant text")
-            }
-        }
-    }
-}
-
-impl core::error::Error for CliGatewayError {}
 
 /// Build the exact non-interactive [`CommandSpec`] for `config` and `prompt`.
 ///

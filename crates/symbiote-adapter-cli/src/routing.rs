@@ -6,7 +6,6 @@
 //! worktree), or to resolve structural fork/join `Transition`s directly via a
 //! deterministic [`SyntheticOutcome`] without spawning a subprocess.
 
-use core::fmt;
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
@@ -88,19 +87,12 @@ impl TaskRouteKey {
 
 /// Typed error returned when constructing or updating [`CapabilityTaskRouter`]
 /// exceeds [`MAX_TASK_ROUTES`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("capability task route count {actual} exceeds maximum {max}")]
 pub struct TaskRouteError {
     actual: usize,
     max: usize,
 }
-
-impl fmt::Display for TaskRouteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "capability task route count {} exceeds maximum {}", self.actual, self.max)
-    }
-}
-
-impl core::error::Error for TaskRouteError {}
 
 /// Validated scoped CLI invocation route.
 ///

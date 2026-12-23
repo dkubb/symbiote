@@ -51,28 +51,14 @@ struct RawCgroupV2Root(String);
 struct RawCgroupLeafName(String);
 
 /// Typed error returned when constructing a [`CgroupV2Root`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct CgroupV2RootError(String);
 
-impl fmt::Display for CgroupV2RootError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for CgroupV2RootError {}
-
 /// Typed error returned when constructing a [`CgroupLeafName`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct CgroupLeafNameError(String);
-
-impl fmt::Display for CgroupLeafNameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for CgroupLeafNameError {}
 
 /// Closed set of Linux cgroup v2 control files accessed by [`CgroupV2Leaf`].
 #[verin::closed_set]
@@ -715,39 +701,46 @@ impl schemars::JsonSchema for CgroupLeafName {
 }
 
 /// Typed error returned by [`CgroupV2Leaf`] containment operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CgroupV2Error {
     /// Creating the leaf cgroup directory under the delegated root failed.
+    #[error("failed to create cgroup v2 leaf directory: {detail}")]
     CreateLeafFailed {
         /// Diagnostic failure detail.
         detail: String,
     },
     /// Delegated leaf does not expose both `cgroup.procs` and `cgroup.kill`.
+    #[error("delegated cgroup v2 kill control unsupported: {detail}")]
     KillControlUnsupported {
         /// Diagnostic failure detail.
         detail: String,
     },
     /// Writing the child PID to `<leaf>/cgroup.procs` failed.
+    #[error("failed to attach child PID to cgroup.procs: {detail}")]
     AttachFailed {
         /// Diagnostic failure detail.
         detail: String,
     },
     /// Writing `1` to `<leaf>/cgroup.kill` failed.
+    #[error("failed to trigger cgroup.kill: {detail}")]
     KillFailed {
         /// Diagnostic failure detail.
         detail: String,
     },
     /// Reading `<leaf>/cgroup.procs` failed.
+    #[error("failed to read cgroup.procs: {detail}")]
     ProbeFailed {
         /// Diagnostic failure detail.
         detail: String,
     },
     /// Contents of `<leaf>/cgroup.procs` were not valid positive PID lines.
+    #[error("malformed cgroup.procs contents: {detail}")]
     MalformedProcs {
         /// Diagnostic failure detail.
         detail: String,
     },
     /// Removing the empty leaf cgroup directory failed.
+    #[error("failed to remove cgroup v2 leaf directory: {detail}")]
     CleanupFailed {
         /// Diagnostic failure detail.
         detail: String,
@@ -761,36 +754,6 @@ impl CgroupV2Error {
         io::Error::other(self)
     }
 }
-
-impl fmt::Display for CgroupV2Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CreateLeafFailed { detail } => {
-                write!(f, "failed to create cgroup v2 leaf directory: {detail}")
-            }
-            Self::KillControlUnsupported { detail } => {
-                write!(f, "delegated cgroup v2 kill control unsupported: {detail}")
-            }
-            Self::AttachFailed { detail } => {
-                write!(f, "failed to attach child PID to cgroup.procs: {detail}")
-            }
-            Self::KillFailed { detail } => {
-                write!(f, "failed to trigger cgroup.kill: {detail}")
-            }
-            Self::ProbeFailed { detail } => {
-                write!(f, "failed to read cgroup.procs: {detail}")
-            }
-            Self::MalformedProcs { detail } => {
-                write!(f, "malformed cgroup.procs contents: {detail}")
-            }
-            Self::CleanupFailed { detail } => {
-                write!(f, "failed to remove cgroup v2 leaf directory: {detail}")
-            }
-        }
-    }
-}
-
-impl core::error::Error for CgroupV2Error {}
 
 /// Injectable filesystem seam for Linux delegated cgroup v2 containment.
 ///

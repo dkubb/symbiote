@@ -385,16 +385,9 @@ enum ProgramNameRepr {
 }
 
 /// Typed error returned when constructing a [`ProgramName`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct ProgramNameError(String);
-
-impl fmt::Display for ProgramNameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for ProgramNameError {}
 
 /// Validated non-empty single-line executable name or path (`1..=256` printable bytes).
 ///
@@ -532,16 +525,9 @@ pub struct WorkingDir(String);
 struct ValidCommandArgs(Vec<String>);
 
 /// Typed error returned when constructing [`CommandArgs`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct CommandArgsError(String);
-
-impl fmt::Display for CommandArgsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for CommandArgsError {}
 
 /// Bounded sequence of command-line arguments (`0..=128` entries).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -672,16 +658,9 @@ impl fmt::Debug for ValidCommandStdin {
 }
 
 /// Typed error returned when constructing [`CommandStdin`] fails validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct CommandStdinError(String);
-
-impl fmt::Display for CommandStdinError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl core::error::Error for CommandStdinError {}
 
 verin::verus! {
     /// Bounded UTF-8 payload written to child process standard input (`0..=4_194_304` bytes).
@@ -925,16 +904,9 @@ impl fmt::Display for ExitCode {
 }
 
 /// Typed error returned when constructing a [`NonZeroExitCode`] from `0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("non-zero exit code must be in 1..=255")]
 pub struct ZeroExitCodeError;
-
-impl fmt::Display for ZeroExitCodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("non-zero exit code must be in 1..=255")
-    }
-}
-
-impl core::error::Error for ZeroExitCodeError {}
 
 verin::verus! {
     /// Non-zero child-process exit status code (`1..=255`).
