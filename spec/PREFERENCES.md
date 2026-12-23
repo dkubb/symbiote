@@ -44,12 +44,12 @@ or Verus gates over time. Every ratified entry carries structured provenance
     (report mode); blocking enforcement via
     `cargo xtask primitive-audit --strict` with exceptions scoped strictly to
     explicit boundary modules is planned
-    (`T-MODEL-STRICT-KERNEL-STORE-AND-BUDGETS`).
+    (`T-REFACTOR-THISERROR`).
     - `origin_task`: `T-AUDIT-VERIN` (ratified in `caf60384`, refined in
       `T-SDLC-RATCHET-W2`).
     - `enforcement_owner`: `cargo xtask primitive-audit` report mode (`active`);
       blocking `--strict` enforcement
-      (`planned (T-MODEL-STRICT-KERNEL-STORE-AND-BUDGETS)`).
+      (`planned (T-REFACTOR-THISERROR)`).
     - `Revisit when:` all inner crates reach zero findings under
       `cargo xtask primitive-audit --strict` or a typed compiler lint replaces
       `ast-grep` scanning.
