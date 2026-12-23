@@ -697,11 +697,35 @@ impl ExecutionState {
         if let Some(refusal) = self.check_repeat_event_id(event_id) {
             return Ok(Err(refusal));
         }
-        let validated = self.validate_command(event_id, command).and_then(|witnessed| {
-            let verified_contributions = self.verify_witnessed_contexts(&witnessed, contexts)?;
-            Ok((witnessed, verified_contributions))
-        });
+        let validated = self.validate_with_contexts(event_id, command, contexts);
         self.apply_validated_with_persist(event_id, validated, persist)
+    }
+
+    /// Return why `command` would be refused as `event_id`, or `None` when it is valid.
+    ///
+    /// Performs the same kernel and `contexts` validation as
+    /// [`Self::apply_with_contexts_and_persist`] without mutating state.
+    /// `EventLog` checks (whether `event_id` is fresh and causally ordered and
+    /// whether the log has capacity) are intentionally excluded.
+    #[must_use]
+    pub fn refusal_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
+        &self,
+        event_id: EventId,
+        command: Command,
+        contexts: &ContextStore<Item>,
+    ) -> Option<KernelError> {
+        self.validate_with_contexts(event_id, command, contexts).err()
+    }
+
+    fn validate_with_contexts<Item: Clone + Eq + Hash + ContextItemBytes>(
+        &self,
+        event_id: EventId,
+        command: Command,
+        contexts: &ContextStore<Item>,
+    ) -> Result<ValidatedTransition, KernelError> {
+        let witnessed = self.validate_command(event_id, command)?;
+        let verified_contributions = self.verify_witnessed_contexts(&witnessed, contexts)?;
+        Ok((witnessed, verified_contributions))
     }
 
     fn check_repeat_event_id(&self, event_id: EventId) -> Option<Refusal<KernelError>> {

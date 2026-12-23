@@ -7150,5 +7150,99 @@ pub(super) mod execution_view {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn refusal_with_contexts_checks_command_and_contexts_without_mutating_state() {
+            use symbiote_context::{Context, ContextStore};
+
+            let checked = (|| -> Option<()> {
+                let mut store = ContextStore::<String>::new();
+                let root_ctx =
+                    store.intern(Context::try_new(vec!["seed".to_owned()]).ok()?).ok()?;
+                let unrelated_ctx =
+                    store.intern(Context::try_new(vec!["unrelated".to_owned()]).ok()?).ok()?;
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let tr = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let wf = WorkflowNet::try_new(
+                    PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let j1 = JobId::const_new::<1>();
+                let mut state = ExecutionState::new();
+                let mut seq = 0u64;
+                let mut apply = |cmd: Command| {
+                    seq += 1;
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(EventId::try_new(1, seq).ok()?, cmd),
+                            &store,
+                        )
+                        .ok()
+                };
+                apply(Command::StartSession {
+                    session: SessionId::const_new::<704>(),
+                    workflow: wf,
+                    initial_context_id: root_ctx,
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    run_salt: None,
+                })?;
+                apply(Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: j1,
+                    transition: TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                })?;
+                apply(Command::SubmitJob {
+                    job: j1,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                })?;
+                apply(Command::MarkRunning { job: j1 })?;
+
+                let probe_id = EventId::try_new(1, seq + 1).ok()?;
+                let before = state.clone();
+                assert_eq!(
+                    state.refusal_with_contexts(probe_id, Command::MarkInDoubt { job: j1 }, &store),
+                    None
+                );
+                assert_eq!(
+                    state.refusal_with_contexts(
+                        probe_id,
+                        Command::ReconcileRunning { job: j1 },
+                        &store,
+                    ),
+                    Some(KernelError::InvalidPhaseTransition {
+                        job: j1,
+                        phase: crate::JobPhase::Running,
+                    })
+                );
+                let bad_success = Command::ReportSuccess {
+                    job: j1,
+                    outcome: GuardTag::const_new::<1>(),
+                    output_context_id: unrelated_ctx,
+                    proposed_expansion: None,
+                };
+                assert_eq!(
+                    state.refusal_with_contexts(probe_id, bad_success, &store),
+                    Some(KernelError::JobOutputNotMonotonic {
+                        job: j1,
+                        output_context_id: unrelated_ctx,
+                    })
+                );
+                assert_eq!(state, before);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }
