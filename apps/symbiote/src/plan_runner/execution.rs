@@ -713,7 +713,10 @@ where
 {
     use symbiote_runtime::WorkerPort as _;
 
-    coord.pause_admissions();
+    if !coord.steering_state().is_paused() {
+        let paused = coord.pause_admissions()?;
+        progress(&format_fact_progress_ndjson(&paused, params.compiled));
+    }
     progress(&format_steering_applied_ndjson(
         coord.steering_state(),
         coord.pending_guidance().len(),

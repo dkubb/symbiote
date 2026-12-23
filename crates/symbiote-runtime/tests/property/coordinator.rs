@@ -3794,53 +3794,6 @@ mod canonical_digest_encoder {
     }
 }
 
-mod coordinator_steering_state {
-    use proptest::prelude::*;
-
-    use super::super::CoordinatorSteeringState;
-
-    proptest! {
-        #[test]
-        fn allows_admissions_and_is_paused_partition_all_members(
-            idx in 0usize..CoordinatorSteeringState::members().len(),
-        ) {
-            let state = CoordinatorSteeringState::members()[idx];
-            prop_assert_ne!(state.allows_admissions(), state.is_paused());
-            prop_assert_eq!(CoordinatorSteeringState::parse(state.as_str()), Ok(state));
-        }
-    }
-}
-
-mod steering_guidance {
-    use proptest::prelude::*;
-
-    use super::super::{MAX_STEERING_GUIDANCE_BYTES, SteeringGuidance};
-
-    proptest! {
-        #[test]
-        fn accepts_trimmed_non_empty_strings_within_byte_bound(
-            body in "[a-zA-Z0-9 _.-]{1,64}",
-            pad_left in "[ \t]{0,4}",
-            pad_right in "[ \t]{0,4}",
-        ) {
-            let raw = format!("{pad_left}{body}{pad_right}");
-            let trimmed = raw.trim_ascii().to_owned();
-            if trimmed.is_empty() {
-                prop_assert!(SteeringGuidance::try_new(raw).is_err());
-            } else {
-                let parsed = SteeringGuidance::try_new(raw);
-                prop_assert_eq!(parsed.as_ref().map(SteeringGuidance::as_str), Ok(trimmed.as_str()));
-            }
-        }
-
-        #[test]
-        fn rejects_strings_exceeding_max_bytes(extra in 1usize..64) {
-            let oversized = "x".repeat(MAX_STEERING_GUIDANCE_BYTES + extra);
-            prop_assert!(SteeringGuidance::try_new(oversized).is_err());
-        }
-    }
-}
-
 mod steering_error {
     use proptest::prelude::*;
 
@@ -3858,14 +3811,15 @@ mod steering_error {
 
 mod coordinator_steering_props {
     use proptest::prelude::*;
-    use symbiote_atlas::InMemoryPatternCatalog;
-    use symbiote_context::ContextStore;
-    use symbiote_kernel::JobId;
+    use symbiote_atlas::{InMemoryPatternCatalog, sequence};
+    use symbiote_context::{Context, ContextStore};
+    use symbiote_kernel::{CapabilityId, JobId, SessionId};
+    use symbiote_petri::GuardTag;
     use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
     use super::super::{
-        Coordinator, CoordinatorSteeringState, MAX_PENDING_STEERING_GUIDANCE, SteeringError,
-        SteeringGuidance,
+        Coordinator, CoordinatorSteeringState, MAX_PENDING_STEERING_GUIDANCE, RuntimeError,
+        SteeringError, SteeringGuidance,
     };
     use crate::{
         DeterministicEnv, DispatchedJob, InMemoryEventLogStore, ProducerProvenance, WorkerError,
@@ -3898,33 +3852,64 @@ mod coordinator_steering_props {
         fn steering_queue_preserves_fifo_order_and_caps_at_max(
             count in 0usize..=(MAX_PENDING_STEERING_GUIDANCE + 8),
         ) {
+            let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) else {
+                return Err(TestCaseError::fail("workflow construction failed"));
+            };
             let mut coord = Coordinator::new(
                 InMemoryEventLogStore::new(),
-                InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
                 PropNoopWorker,
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
                 ContextStore::<String>::new(),
             );
+            prop_assert!(
+                coord
+                    .start_session(
+                        SessionId::const_new::<77>(),
+                        wf,
+                        Context::empty(),
+                        GuardTag::const_new::<1>(),
+                    )
+                    .is_ok()
+            );
             prop_assert_eq!(coord.steering_state(), CoordinatorSteeringState::Running);
-            prop_assert_eq!(coord.pause_admissions(), CoordinatorSteeringState::Paused);
+            prop_assert!(coord.pause_admissions().is_ok());
+            prop_assert_eq!(coord.steering_state(), CoordinatorSteeringState::Paused);
             for idx in 0..count {
                 let Ok(guidance) = SteeringGuidance::try_new(format!("g-{idx}")) else {
                     return Err(TestCaseError::fail("valid guidance rejected"));
                 };
                 let res = coord.inject_guidance(guidance);
                 if idx < MAX_PENDING_STEERING_GUIDANCE {
-                    prop_assert_eq!(res, Ok(idx + 1));
+                    prop_assert!(res.is_ok());
+                    prop_assert_eq!(coord.pending_guidance().len(), idx + 1);
                 } else {
                     prop_assert_eq!(
                         res,
-                        Err(SteeringError::QueueFull { max: MAX_PENDING_STEERING_GUIDANCE })
+                        Err(RuntimeError::Steering(SteeringError::QueueFull {
+                            max: MAX_PENDING_STEERING_GUIDANCE,
+                        }))
                     );
                 }
             }
             let expected_len = count.min(MAX_PENDING_STEERING_GUIDANCE);
             prop_assert_eq!(coord.pending_guidance().len(), expected_len);
-            prop_assert_eq!(coord.resume_admissions(), CoordinatorSteeringState::Running);
+            let recovered = Coordinator::recover(
+                coord.store().clone(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                PropNoopWorker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                coord.contexts().clone(),
+            );
+            prop_assert!(recovered.is_ok());
+            if let Ok(mut rec) = recovered {
+                prop_assert_eq!(rec.steering_state(), CoordinatorSteeringState::Paused);
+                prop_assert_eq!(rec.pending_guidance().len(), expected_len);
+                prop_assert!(rec.resume_admissions().is_ok());
+                prop_assert_eq!(rec.steering_state(), CoordinatorSteeringState::Running);
+            }
         }
     }
 }

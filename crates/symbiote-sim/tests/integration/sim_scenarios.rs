@@ -1658,3 +1658,113 @@ fn sim_28_clock_deadline_ordered_reports_provider_json_and_misuse_tracks_pass() 
         }
     }
 }
+
+#[test]
+fn durable_steering_crash_recovery_and_causal_replay_confluence() {
+    use symbiote_atlas::{InMemoryPatternCatalog, sequence};
+    use symbiote_context::{Context, ContextStore};
+    use symbiote_kernel::{
+        CapabilityId, CoordinatorSteeringState, JobId, SessionId, SteeringGuidance,
+    };
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{
+        Coordinator, DeterministicEnv, EventLogStore, InMemoryEventLogStore, TickKind,
+    };
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+    use symbiote_sim::{CapabilityBehavior, FaultProfile, InvariantOracle, SimSeed, SimWorker};
+
+    let make_worker = |seed: u64| {
+        let mut w = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+        w.register_capability(CapabilityId::const_new::<1>(), CapabilityBehavior::ok("j1"));
+        w.register_capability(CapabilityId::const_new::<2>(), CapabilityBehavior::ok("j2"));
+        w.register_capability(CapabilityId::const_new::<3>(), CapabilityBehavior::ok("j3"));
+        w
+    };
+
+    let checked = (|| -> Option<()> {
+        let tag = GuardTag::const_new::<1>();
+        let wf = sequence(vec![
+            CapabilityId::const_new::<1>(),
+            CapabilityId::const_new::<2>(),
+            CapabilityId::const_new::<3>(),
+        ])
+        .ok()?;
+        let cap = Capacity::const_new::<2>();
+        let g1 = SteeringGuidance::try_new("prioritize safety".to_owned()).ok()?;
+        let g2 = SteeringGuidance::try_new("keep diff narrow".to_owned()).ok()?;
+        let g3 = SteeringGuidance::try_new("post-j2 guidance".to_owned()).ok()?;
+
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            make_worker(700),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(cap, CausalFifoRanker),
+            ContextStore::new(),
+        );
+        drop(coord.start_session(SessionId::const_new::<701>(), wf, Context::empty(), tag).ok()?);
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Create j1
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Submit j1
+        let _ = coord.worker_mut().step_delivery();
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Running j1
+
+        // Pause admissions, queue g1 & g2, drain j1 to Succeeded, materialize j2 while Paused.
+        drop(coord.pause_admissions().ok()?);
+        drop(coord.inject_guidance(g1.clone()).ok()?);
+        drop(coord.inject_guidance(g2.clone()).ok()?);
+        let _ = coord.worker_mut().step_delivery();
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Succeeded j1
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Create j2
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked)); // Withheld while Paused
+
+        // Crash & recover mid-pause: Paused state and [g1, g2] survive and satisfy oracle checks.
+        let mut recovered = Coordinator::recover(
+            coord.store().clone(),
+            InMemoryPatternCatalog::new(),
+            make_worker(701),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(cap, CausalFifoRanker),
+            coord.contexts().clone(),
+        )
+        .ok()?;
+        assert_eq!(recovered.steering_state(), CoordinatorSteeringState::Paused);
+        assert_eq!(recovered.pending_guidance(), &[g1.clone(), g2.clone()]);
+        assert_eq!(
+            InvariantOracle::check_step_invariants_with_contexts(
+                &recovered.view(),
+                recovered.contexts(),
+                cap,
+            ),
+            Ok(())
+        );
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+
+        // Resume, submit j2 (consumes [g1, g2]), complete j2, submit j3 (empty guidance), pause and queue g3.
+        drop(recovered.resume_admissions().ok()?);
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Submit j2
+        assert_eq!(recovered.pending_guidance(), []);
+        assert_eq!(recovered.view().job_consumed_guidance(JobId::const_new::<2>()), &[g1, g2]);
+        let _ = recovered.worker_mut().step_delivery();
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Running j2
+        let _ = recovered.worker_mut().step_delivery();
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Succeeded j2
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Create j3
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed)); // Submit j3 (empty guidance)
+        drop(recovered.pause_admissions().ok()?);
+        drop(recovered.inject_guidance(g3.clone()).ok()?);
+
+        let snap = recovered.store().load_snapshot().ok()?;
+        let report = InvariantOracle::verify_replay_confluence_with_contexts(
+            &snap,
+            recovered.contexts(),
+            702,
+            64,
+        )
+        .ok()?;
+        assert_eq!(report.trials_passed, 64);
+        assert_eq!(report.fingerprint.steering_state, CoordinatorSteeringState::Paused);
+        assert_eq!(report.fingerprint.pending_guidance, vec![g3]);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

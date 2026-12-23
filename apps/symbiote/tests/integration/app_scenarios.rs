@@ -6106,3 +6106,202 @@ fn app_38_streaming_telemetry_and_interrupt_clean_drain() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[derive(Clone)]
+struct PromptCaptureRunner {
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl symbiote_adapter_cli::ProcessRunner for PromptCaptureRunner {
+    fn run(
+        &mut self,
+        spec: &symbiote_adapter_cli::CommandSpec,
+    ) -> Result<symbiote_adapter_cli::ProcessOutput, symbiote_adapter_cli::ProcessError> {
+        let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+        if let Ok(mut guard) = self.prompts.lock() {
+            guard.push(prompt);
+        }
+        let body = json!({
+            "outcome": 1,
+            "context_delta": ["completed-step"],
+            "expansion": null
+        });
+        let stdout = json!({
+            "status": "SUCCESS",
+            "conversation_id": "conv-steering",
+            "structured_output": body
+        })
+        .to_string();
+        Ok(symbiote_adapter_cli::ProcessOutput::new(
+            symbiote_adapter_cli::ProcessExit::SUCCESS,
+            stdout,
+            String::new(),
+        ))
+    }
+}
+
+fn mutate_durable_steering(
+    state_dir: &StateDirPath,
+    capacity: Capacity,
+    mutate: impl FnOnce(
+        &mut symbiote_runtime::Coordinator<
+            String,
+            symbiote_runtime::FileEventLogStore,
+            symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
+            ScriptedCrashWorker,
+            symbiote_runtime::DeterministicEnv,
+            symbiote_scheduler::CausalFifoRanker,
+            symbiote_runtime::FileContextLog<String>,
+        >,
+    ) -> Option<()>,
+) -> Option<()> {
+    let persistence = symbiote_runtime::SessionPersistence::open(state_dir.as_str()).ok()?;
+    let store = persistence.open_event_log().ok()?;
+    let (context_log, contexts) = persistence.open_context_log::<String>().ok()?;
+    let mut coord = symbiote_runtime::Coordinator::recover_with_context_sink(
+        store,
+        symbiote_atlas::InMemoryPatternCatalog::new(),
+        ScriptedCrashWorker {
+            emit_started_on_dispatch: false,
+            reports: std::collections::VecDeque::new(),
+        },
+        symbiote_runtime::DeterministicEnv::new(),
+        symbiote_scheduler::SchedulerPolicy::new(capacity, symbiote_scheduler::CausalFifoRanker),
+        contexts,
+        context_log,
+    )
+    .ok()?;
+    mutate(&mut coord)?;
+    Some(())
+}
+
+fn build_app_39_base_options(
+    plan_path: PlanPath,
+    state_dir: StateDirPath,
+    cap: Capacity,
+) -> RunPlanOptions {
+    RunPlanOptions {
+        plan_path,
+        provider: CliProviderChoice::Agy,
+        worker_mode: CliExecutionMode::ReadOnly,
+        env_passthrough: symbiote::CliEnvPassthrough::empty(),
+        model: None,
+        capacity: PlanCapacity::Explicit(cap),
+        filter: PlanFilterMode::Runnable,
+        catalog: CatalogMode::None,
+        state_dir: Some(state_dir),
+        resume: ResumeMode::Fresh,
+        execution_mode: ExecutionMode::Execute,
+        max_ticks: MaxTicks::const_new::<5>(),
+        poll_ms: PollIntervalMs::const_new::<1>(),
+        max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
+        liveness_timeout_secs: None,
+        build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        format: OutputFormat::Json,
+    }
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-39`).
+#[test]
+fn app_39_run_plan_resume_preserves_durable_paused_state_and_queued_steering_guidance() {
+    let checked = (|| -> Option<()> {
+        let tmp = ScenarioTempDir::new("app-39-durable-steering-resume").ok()?;
+        let plan_file = tmp.0.join("two_step.yaml");
+        fs::write(
+            &plan_file,
+            "tasks:\n  - id: T-1\n    title: First step\n    status: pending\n  - id: T-2\n    title: Second step\n    status: pending\n    depends_on:\n      - T-1\n",
+        )
+        .ok()?;
+        let plan_path = PlanPath::from_str(plan_file.to_str()?).ok()?;
+        let state_dir = StateDirPath::from_str(tmp.0.join("state").to_str()?).ok()?;
+        let cap = Capacity::const_new::<1>();
+
+        // 1. Run until T-1 completes and hits tick budget before T-2 submits.
+        let part1_prompts = Arc::new(Mutex::new(Vec::new()));
+        let base_opts = build_app_39_base_options(plan_path, state_dir.clone(), cap);
+        let part1 = execute_plan_with_spawner(
+            &base_opts,
+            ThreadedProcessSpawner::new(PromptCaptureRunner {
+                prompts: Arc::clone(&part1_prompts),
+            }),
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(
+            part1,
+            Err(AppError::TickBudgetExceeded {
+                limit: MaxTicks::const_new::<5>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
+        );
+        assert_eq!(part1_prompts.lock().ok()?.len(), 1);
+
+        // 2. Durably pause admissions and queue two FIFO steering guidance entries on disk.
+        let g1 =
+            symbiote_runtime::SteeringGuidance::try_new("keep diff surgical".to_owned()).ok()?;
+        let g2 = symbiote_runtime::SteeringGuidance::try_new("verify replay".to_owned()).ok()?;
+        mutate_durable_steering(&state_dir, cap, |coord| {
+            drop(coord.pause_admissions().ok()?);
+            drop(coord.inject_guidance(g1.clone()).ok()?);
+            drop(coord.inject_guidance(g2.clone()).ok()?);
+            Some(())
+        })?;
+
+        // 3. run-plan --resume MUST stay paused (no fail-open dispatch of T-2) and keep guidance.
+        let paused_prompts = Arc::new(Mutex::new(Vec::new()));
+        let paused_resume_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<32>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
+            ..base_opts.clone()
+        };
+        let paused_res = execute_plan_with_spawner(
+            &paused_resume_opts,
+            ThreadedProcessSpawner::new(PromptCaptureRunner {
+                prompts: Arc::clone(&paused_prompts),
+            }),
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(
+            paused_res,
+            Err(AppError::BlockedPollBudgetExceeded {
+                limit: MaxBlockedPolls::const_new::<3>(),
+                resumability: symbiote::BudgetStopResumability::Resumable,
+            })
+        );
+        assert_eq!(paused_prompts.lock().ok()?.len(), 0);
+
+        // 4. Explicitly resume admissions; run-plan --resume delivers both FIFO guidance entries to T-2 and completes.
+        mutate_durable_steering(&state_dir, cap, |coord| {
+            assert_eq!(coord.steering_state(), symbiote_runtime::CoordinatorSteeringState::Paused);
+            assert_eq!(coord.pending_guidance(), &[g1.clone(), g2.clone()]);
+            drop(coord.resume_admissions().ok()?);
+            Some(())
+        })?;
+        let resumed_prompts = Arc::new(Mutex::new(Vec::new()));
+        let resumed_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<32>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<64>(),
+            ..base_opts
+        };
+        let done = execute_plan_with_spawner(
+            &resumed_opts,
+            ThreadedProcessSpawner::new(PromptCaptureRunner {
+                prompts: Arc::clone(&resumed_prompts),
+            }),
+            std::thread::sleep,
+            |_| {},
+        )
+        .ok()?;
+        assert!(matches!(done, PlanExecutionOutput::Executed(_)));
+        let prompts = resumed_prompts.lock().ok()?;
+        assert_eq!(prompts.len(), 1);
+        let p_first = prompts[0].find("keep diff surgical")?;
+        let p_second = prompts[0].find("verify replay")?;
+        assert!(p_first < p_second);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

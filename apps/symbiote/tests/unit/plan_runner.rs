@@ -2104,7 +2104,12 @@ tasks:
                 reason: symbiote_kernel::SpliceRejectionReason::PlaceLimitExceeded,
                 causes: vec![e1],
             },
+            Fact::AdmissionsPaused { causes: vec![e1] },
+            Fact::AdmissionsResumed { causes: vec![e2] },
         ];
+        if let Ok(guidance) = symbiote_runtime::SteeringGuidance::try_new("focus".to_owned()) {
+            facts.push(Fact::SteeringGuidanceQueued { guidance, causes: vec![e1] });
+        }
         facts.extend(sample_composite_facts(e1, ctx1, g1, tok));
         facts
     }
@@ -8593,9 +8598,10 @@ mod streaming_telemetry_and_interrupt {
             for _ in 0..3 {
                 drop(coord.tick().ok()?);
             }
-            // Mark cancel_requested before triggering interrupt while job is still in flight.
+            // Mark cancel_requested and pause admissions before triggering interrupt while job is still in flight.
             let job_id = JobId::const_new::<1>();
             drop(coord.request_cancel(job_id).ok()?);
+            drop(coord.pause_admissions().ok()?);
             let params = super::super::execution::PlanLoopParams {
                 options: &opts,
                 compiled: &compiled,

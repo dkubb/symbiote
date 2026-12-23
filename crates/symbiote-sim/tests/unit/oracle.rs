@@ -1440,6 +1440,9 @@ mod check_fingerprint_match {
             jobs: BTreeMap::new(),
             late_notifications: BTreeMap::new(),
             retry_evidence_events: BTreeMap::new(),
+            steering_state: symbiote_kernel::CoordinatorSteeringState::Running,
+            pending_guidance: Vec::new(),
+            job_consumed_guidance: BTreeMap::new(),
         }
     }
 
@@ -4542,5 +4545,171 @@ mod strict_default_oracles {
                 })
             );
         }
+    }
+
+    fn build_steering_confluence_state() -> Option<(
+        ExecutionState,
+        ContextStore<String>,
+        symbiote_kernel::SteeringGuidance,
+        symbiote_kernel::SteeringGuidance,
+        symbiote_kernel::SteeringGuidance,
+    )> {
+        use symbiote_context::Context;
+        use symbiote_kernel::SteeringGuidance;
+
+        let wf = sequence(vec![
+            CapabilityId::const_new::<1>(),
+            CapabilityId::const_new::<2>(),
+            CapabilityId::const_new::<3>(),
+        ])
+        .ok()?;
+        let mut contexts = ContextStore::new();
+        let c1 = contexts.intern(sim_context!("start")).ok()?;
+        let c2 = contexts
+            .intern(Context::try_new(vec!["start".to_owned(), "j1".to_owned()]).ok()?)
+            .ok()?;
+        let c3 = contexts
+            .intern(
+                Context::try_new(vec!["start".to_owned(), "j1".to_owned(), "j2".to_owned()])
+                    .ok()?,
+            )
+            .ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let (j1, j2, j3) =
+            (JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>());
+        let g1 = SteeringGuidance::try_new("guide-1".to_owned()).ok()?;
+        let g2 = SteeringGuidance::try_new("guide-2".to_owned()).ok()?;
+        let g3 = SteeringGuidance::try_new("guide-3".to_owned()).ok()?;
+        let ev = |n: u64| symbiote_event_log::EventId::try_new(1, n).ok();
+
+        let mut state = ExecutionState::new();
+        let cmds = vec![
+            Command::StartSession {
+                session: SessionId::const_new::<901>(),
+                workflow: wf,
+                initial_context_id: c1,
+                entry_outcome: tag,
+                run_salt: None,
+            },
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: j1,
+                transition: symbiote_petri::TransitionId::const_new::<1>(),
+                selected_indices: vec![0],
+            },
+            Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None },
+            Command::PauseAdmissions,
+            Command::QueueSteeringGuidance { guidance: g1.clone() },
+            Command::QueueSteeringGuidance { guidance: g2.clone() },
+            Command::MarkRunning { job: j1 },
+            Command::ReportSuccess {
+                job: j1,
+                outcome: tag,
+                output_context_id: c2,
+                proposed_expansion: None,
+            },
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: j2,
+                transition: symbiote_petri::TransitionId::const_new::<2>(),
+                selected_indices: vec![0],
+            },
+            Command::ResumeAdmissions,
+            Command::SubmitJob { job: j2, deadline_epoch_ms: None, producer_descriptor_id: None },
+            Command::MarkRunning { job: j2 },
+            Command::ReportSuccess {
+                job: j2,
+                outcome: tag,
+                output_context_id: c3,
+                proposed_expansion: None,
+            },
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: j3,
+                transition: symbiote_petri::TransitionId::const_new::<3>(),
+                selected_indices: vec![0],
+            },
+            Command::SubmitJob { job: j3, deadline_epoch_ms: None, producer_descriptor_id: None },
+            Command::PauseAdmissions,
+            Command::QueueSteeringGuidance { guidance: g3.clone() },
+        ];
+        for (idx, cmd) in cmds.into_iter().enumerate() {
+            drop(
+                state
+                    .apply_with_contexts(
+                        symbiote_event_log::Proposal::new(ev((idx + 1) as u64)?, cmd),
+                        &contexts,
+                    )
+                    .ok()?,
+            );
+        }
+        Some((state, contexts, g1, g2, g3))
+    }
+
+    #[test]
+    fn durable_steering_and_guidance_replay_confluence_and_negative_controls() {
+        use symbiote_kernel::CoordinatorSteeringState;
+        use symbiote_runtime::EventLogSnapshot;
+
+        use crate::oracle::{
+            InvariantOracle, check_fingerprint_match, check_view_projection_parity,
+        };
+
+        let checked = (|| -> Option<()> {
+            let (state, contexts, g1, g2, g3) = build_steering_confluence_state()?;
+            let (j1, j2, j3) =
+                (JobId::const_new::<1>(), JobId::const_new::<2>(), JobId::const_new::<3>());
+
+            let snapshot = EventLogSnapshot {
+                accepted: state.event_log().accepted().to_vec(),
+                rejected: Vec::new(),
+            };
+            let report = InvariantOracle::verify_replay_confluence_with_contexts(
+                &snapshot, &contexts, 42, 64,
+            )
+            .ok()?;
+            assert_eq!(report.trials_passed, 64);
+            assert!(report.distinct_linearizations >= 2);
+            assert_eq!(report.fingerprint.steering_state, CoordinatorSteeringState::Paused);
+            assert_eq!(report.fingerprint.pending_guidance, vec![g3.clone()]);
+            assert_eq!(report.fingerprint.job_consumed_guidance.get(&j2), Some(&vec![g1, g2]));
+            assert_eq!(report.fingerprint.job_consumed_guidance.get(&j1), None);
+            assert_eq!(report.fingerprint.job_consumed_guidance.get(&j3), None);
+
+            let mut bad_state = report.fingerprint.clone();
+            bad_state.steering_state = CoordinatorSteeringState::Running;
+            assert_eq!(
+                check_fingerprint_match(&report.fingerprint, &bad_state),
+                Err(OracleError::StateMismatch { field: "steering_state" })
+            );
+            assert_eq!(
+                check_view_projection_parity(state.view(), &bad_state),
+                Err(OracleError::StateMismatch { field: "steering_state" })
+            );
+
+            let mut bad_pending = report.fingerprint.clone();
+            bad_pending.pending_guidance.clear();
+            assert_eq!(
+                check_fingerprint_match(&report.fingerprint, &bad_pending),
+                Err(OracleError::StateMismatch { field: "pending_guidance" })
+            );
+            assert_eq!(
+                check_view_projection_parity(state.view(), &bad_pending),
+                Err(OracleError::StateMismatch { field: "pending_guidance" })
+            );
+
+            let mut bad_consumed = report.fingerprint.clone();
+            drop(bad_consumed.job_consumed_guidance.insert(j3, vec![g3]));
+            assert_eq!(
+                check_fingerprint_match(&report.fingerprint, &bad_consumed),
+                Err(OracleError::StateMismatch { field: "job_consumed_guidance" })
+            );
+            assert_eq!(
+                check_view_projection_parity(state.view(), &bad_consumed),
+                Err(OracleError::StateMismatch { field: "job_consumed_guidance" })
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

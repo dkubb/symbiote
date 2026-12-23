@@ -356,75 +356,15 @@ pub const MAX_LATE_NOTIFICATION_DETAIL_BYTES: usize = 4096;
 /// and dropped in a single [`Coordinator::tick`] before yielding to non-report progress.
 pub const MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK: usize = 1024;
 
-/// Maximum UTF-8 byte length permitted in a single [`SteeringGuidance`] (`4_096`).
-pub const MAX_STEERING_GUIDANCE_BYTES: usize = 4_096;
-
-/// Maximum number of queued [`SteeringGuidance`] values buffered in [`Coordinator`] (`64`).
-pub const MAX_PENDING_STEERING_GUIDANCE: usize = 64;
+pub use symbiote_kernel::{
+    CoordinatorSteeringState, MAX_PENDING_STEERING_GUIDANCE, MAX_STEERING_GUIDANCE_BYTES,
+    SteeringGuidance,
+};
 
 /// Maximum wall-clock milliseconds [`Coordinator`] waits for a terminal report after
 /// admitting [`Fact::CancelAcknowledged`] before returning
 /// [`RuntimeError::CancelTerminalOverdue`] on no-progress ticks (`30_000` ms).
 pub const MAX_CANCEL_TERMINAL_WAIT_MILLIS: u64 = 30_000;
-
-/// Closed two-state operator admission steering mode on [`Coordinator`].
-#[verin::closed_set]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CoordinatorSteeringState {
-    /// Normal admission mode: ready `Created` `Job`s may be submitted and dispatched.
-    #[default]
-    #[verin(wire = "running")]
-    Running,
-    /// Paused admission mode: in-flight `Job` reports, cancellations, pending `Splice`s,
-    /// composite exits/entries, and atomic materializations continue draining while
-    /// new `Job` submissions wait until [`Coordinator::resume_admissions`].
-    #[verin(wire = "paused")]
-    Paused,
-}
-
-verin::verus! {
-    impl CoordinatorSteeringState {
-        /// Spec predicate returning `true` when this steering mode permits submitting new `Job`s.
-        pub open spec fn spec_allows_admissions(self) -> bool {
-            self == CoordinatorSteeringState::Running
-        }
-
-        /// Return `true` when [`Coordinator::tick`] may submit and dispatch new `Created` `Job`s.
-        #[inline]
-        #[must_use]
-        pub const fn allows_admissions(self) -> (out: bool)
-            ensures
-                out == self.spec_allows_admissions(),
-        {
-            matches!(self, Self::Running)
-        }
-
-        /// Return `true` when new `Job` admissions are paused.
-        #[inline]
-        #[must_use]
-        pub const fn is_paused(self) -> (out: bool)
-            ensures
-                out == !self.spec_allows_admissions(),
-        {
-            matches!(self, Self::Paused)
-        }
-    }
-
-    /// Formal proof that [`CoordinatorSteeringState::Running`] and
-    /// [`CoordinatorSteeringState::Paused`] cleanly partition admission control.
-    pub proof fn lemma_steering_state_partition(state: CoordinatorSteeringState)
-        ensures
-            state.spec_allows_admissions() != (state == CoordinatorSteeringState::Paused),
-            CoordinatorSteeringState::Running.spec_allows_admissions(),
-            !CoordinatorSteeringState::Paused.spec_allows_admissions(),
-    {
-    }
-}
-
-/// Bounded non-empty operator steering guidance text (`1..=4_096` UTF-8 bytes after ASCII trim).
-#[verin::domain(normalize(trim_ascii), bytes(1..=4_096))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SteeringGuidance(String);
 
 /// Typed error returned when [`Coordinator::inject_guidance`] exceeds bounded queue capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -448,32 +388,22 @@ impl fmt::Display for SteeringError {
 
 impl core::error::Error for SteeringError {}
 
-fn push_pending_guidance(
-    queue: &mut VecDeque<SteeringGuidance>,
-    guidance: SteeringGuidance,
-) -> Result<usize, SteeringError> {
-    if queue.len() >= MAX_PENDING_STEERING_GUIDANCE {
-        return Err(SteeringError::QueueFull { max: MAX_PENDING_STEERING_GUIDANCE });
+fn check_inject_guidance_capacity(view: ExecutionView<'_>) -> Result<(), RuntimeError> {
+    if view.session_id().is_some() && view.pending_guidance().len() >= MAX_PENDING_STEERING_GUIDANCE
+    {
+        return Err(RuntimeError::Steering(SteeringError::QueueFull {
+            max: MAX_PENDING_STEERING_GUIDANCE,
+        }));
     }
-    queue.push_back(guidance);
-    Ok(queue.len())
+    Ok(())
 }
 
-fn deliver_pending_guidance(
-    queue: &VecDeque<SteeringGuidance>,
+fn deliver_guidance_if_present(
+    guidance: &[SteeringGuidance],
     deliver: &mut dyn FnMut(&[SteeringGuidance]),
-) -> bool {
-    if queue.is_empty() {
-        return false;
-    }
-    let guidance: Vec<SteeringGuidance> = queue.iter().cloned().collect();
-    deliver(&guidance);
-    true
-}
-
-fn clear_delivered_guidance(queue: &mut VecDeque<SteeringGuidance>, delivered: bool) {
-    if delivered {
-        queue.clear();
+) {
+    if !guidance.is_empty() {
+        deliver(guidance);
     }
 }
 
@@ -528,6 +458,8 @@ pub enum RuntimeError {
     /// A `CancelObserved` `Job` received no terminal worker report within
     /// [`MAX_CANCEL_TERMINAL_WAIT_MILLIS`] after its cancellation acknowledgement was admitted.
     CancelTerminalOverdue(JobId),
+    /// Typed operator steering failure (such as bounded pending guidance queue saturation).
+    Steering(SteeringError),
 }
 
 impl fmt::Display for RuntimeError {
@@ -587,6 +519,7 @@ impl fmt::Display for RuntimeError {
                 "terminal report for cancel-observed job {} is overdue",
                 job.as_u64()
             ),
+            Self::Steering(err) => write!(f, "steering error: {err}"),
         }
     }
 }
@@ -771,8 +704,6 @@ pub struct Coordinator<
     worker_replaced_fresh: bool,
     persisted_report_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
     persisted_reports: BTreeMap<EventId, WorkerReport<Item>>,
-    steering_state: CoordinatorSteeringState,
-    pending_guidance: VecDeque<SteeringGuidance>,
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink> {
@@ -951,8 +882,6 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
-            steering_state: CoordinatorSteeringState::Running,
-            pending_guidance: VecDeque::new(),
         }
     }
 
@@ -984,8 +913,6 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             worker_replaced_fresh: self.worker_replaced_fresh,
             persisted_report_metadata: self.persisted_report_metadata,
             persisted_reports: self.persisted_reports,
-            steering_state: self.steering_state,
-            pending_guidance: self.pending_guidance,
         }
     }
 
@@ -1129,45 +1056,19 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
         &self.policy
     }
 
-    /// Return the active [`CoordinatorSteeringState`] controlling new `Job` admissions.
+    /// Return the active durable [`CoordinatorSteeringState`] controlling new `Job` admissions.
     #[inline]
     #[must_use]
     pub const fn steering_state(&self) -> CoordinatorSteeringState {
-        self.steering_state
+        self.persisted.view().steering_state()
     }
 
-    /// Pause new `Job` admissions while allowing in-flight `Job` reports and
-    /// structural transitions to continue draining cleanly.
-    #[inline]
-    pub const fn pause_admissions(&mut self) -> CoordinatorSteeringState {
-        self.steering_state = CoordinatorSteeringState::Paused;
-        self.steering_state
-    }
-
-    /// Resume new `Job` admissions after a prior [`Self::pause_admissions`].
-    #[inline]
-    pub const fn resume_admissions(&mut self) -> CoordinatorSteeringState {
-        self.steering_state = CoordinatorSteeringState::Running;
-        self.steering_state
-    }
-
-    /// Append bounded operator [`SteeringGuidance`] to the pending steering queue
-    /// delivered to the next submitted `Job` immediately before worker dispatch.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SteeringError::QueueFull`] when [`MAX_PENDING_STEERING_GUIDANCE`]
-    /// guidance entries are already buffered.
-    pub fn inject_guidance(&mut self, guidance: SteeringGuidance) -> Result<usize, SteeringError> {
-        push_pending_guidance(&mut self.pending_guidance, guidance)
-    }
-
-    /// Borrow the FIFO queue of pending [`SteeringGuidance`] awaiting delivery
+    /// Borrow the FIFO slice of durable unconsumed [`SteeringGuidance`] awaiting delivery
     /// to the next submitted `Job`.
     #[inline]
     #[must_use]
-    pub const fn pending_guidance(&self) -> &VecDeque<SteeringGuidance> {
-        &self.pending_guidance
+    pub fn pending_guidance(&self) -> &[SteeringGuidance] {
+        self.persisted.view().pending_guidance()
     }
 }
 
@@ -1377,8 +1278,6 @@ where
             worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
-            steering_state: CoordinatorSteeringState::Running,
-            pending_guidance: VecDeque::new(),
         })
     }
 
@@ -1486,8 +1385,7 @@ where
         W: WorkerPort<Item>,
         C: ContextStoreSink<Item>,
     {
-        self.verify_or_bind_current_worker()?;
-        self.ensure_direct_command_ready()?;
+        self.prepare_direct_command()?;
         self.persisted.ensure_empty_store_for_fresh_start()?;
         let run_salt = self.run_salt;
         let accepted =
@@ -1519,19 +1417,90 @@ where
     where
         W: WorkerPort<Item>,
     {
-        self.verify_or_bind_current_worker()?;
-        self.ensure_direct_command_ready()?;
-        self.apply_coordinator_command(Command::RequestCancel { job }).inspect(|accepted| {
+        self.apply_direct_coordinator_command(Command::RequestCancel { job }).inspect(|accepted| {
             self.worker.send_cancel(job, CancelSignal::Requested(accepted.id()));
         })
+    }
+
+    /// Pause new `Job` admissions durably by persisting [`Fact::AdmissionsPaused`],
+    /// allowing in-flight `Job` reports and structural transitions to continue draining.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
+    /// bound to another `Session`, the `Session` has not started or is already `Paused`,
+    /// or ID allocation, kernel admission, or persistence fails.
+    pub fn pause_admissions(&mut self) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.apply_direct_coordinator_command(Command::PauseAdmissions)
+    }
+
+    /// Resume new `Job` admissions durably by persisting [`Fact::AdmissionsResumed`]
+    /// after a prior [`Self::pause_admissions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
+    /// capacity is exhausted, a buffered [`WorkerReport`] awaits persistence, `worker` is
+    /// bound to another `Session`, the `Session` has not started or is already `Running`,
+    /// or ID allocation, kernel admission, or persistence fails.
+    pub fn resume_admissions(&mut self) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.apply_direct_coordinator_command(Command::ResumeAdmissions)
+    }
+
+    /// Append bounded operator [`SteeringGuidance`] durably by persisting
+    /// [`Fact::SteeringGuidanceQueued`] for FIFO delivery to the next submitted `Job`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Steering`] wrapping [`SteeringError::QueueFull`] when
+    /// [`MAX_PENDING_STEERING_GUIDANCE`] guidance entries are already buffered, or
+    /// another [`RuntimeError`] if a pending dispatch failure or worker report awaits
+    /// flushing, `worker` is bound to another `Session`, the `Session` has not started,
+    /// or ID allocation, kernel admission, or persistence fails.
+    pub fn inject_guidance(
+        &mut self,
+        guidance: SteeringGuidance,
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.prepare_direct_command()?;
+        check_inject_guidance_capacity(self.persisted.view())?;
+        self.apply_coordinator_command(Command::QueueSteeringGuidance { guidance })
+    }
+
+    fn prepare_direct_command(&mut self) -> Result<(), RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.verify_or_bind_current_worker()?;
+        self.ensure_direct_command_ready()?;
+        Ok(())
+    }
+
+    fn apply_direct_coordinator_command(
+        &mut self,
+        command: Command,
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.prepare_direct_command()?;
+        self.apply_coordinator_command(command)
     }
 
     fn probe_unowned_job(&mut self, job: JobId) -> Result<UnownedJobWitness, RuntimeError>
     where
         W: WorkerPort<Item>,
     {
-        self.verify_or_bind_current_worker()?;
-        self.ensure_direct_command_ready()?;
+        self.prepare_direct_command()?;
         UnownedJobWitness::probe(job, self.worker.job_ownership(job))
     }
 
@@ -1757,7 +1726,7 @@ where
     /// when a tick makes no progress and a `CancelObserved` `Job` exceeds
     /// [`MAX_CANCEL_TERMINAL_WAIT_MILLIS`].
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
-        if self.steering_state.is_paused() {
+        if self.persisted.view().steering_state().is_paused() {
             return self.tick_drain_only();
         }
         let outcome = match self.tick_before_submission()? {
@@ -2366,17 +2335,17 @@ where
             }
             crate::producer::ProducerProvenance::Synthetic => None,
         };
+        let guidance_to_deliver = self.persisted.view().pending_guidance().to_vec();
         let accepted = self.apply_coordinator_command(Command::SubmitJob {
             job: job_id,
             deadline_epoch_ms,
             producer_descriptor_id,
         })?;
-        let had_guidance = deliver_pending_guidance(&self.pending_guidance, &mut |guidance| {
+        deliver_guidance_if_present(&guidance_to_deliver, &mut |guidance| {
             self.worker.deliver_steering_guidance(job_id, guidance);
         });
         match self.worker.dispatch(dispatched) {
             Ok(()) => {
-                clear_delivered_guidance(&mut self.pending_guidance, had_guidance);
                 if self.worker.job_ownership(job_id).is_owned() {
                     let _ = self.owned_jobs.insert(job_id);
                 }
