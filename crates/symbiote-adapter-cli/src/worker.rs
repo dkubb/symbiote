@@ -925,20 +925,19 @@ impl Drop for CodexSchemaTempFile {
     }
 }
 
-#[derive(Debug)]
-enum ResolvedCliRoute {
-    Synthetic(SyntheticOutcome),
-    Cli(Option<CliTaskRoute>),
+enum ResolvedCliRoute<'a> {
+    Synthetic(&'a SyntheticOutcome),
+    Cli(Option<&'a CliTaskRoute>),
     UnroutedFailClosed,
 }
 
-fn resolve_cli_route(
-    task_router: &CapabilityTaskRouter,
+fn resolve_cli_route<'a>(
+    task_router: &'a CapabilityTaskRouter,
     job: &DispatchedJob<String>,
-) -> ResolvedCliRoute {
+) -> ResolvedCliRoute<'a> {
     match task_router.get_for_job(job) {
-        Some(TaskRoute::Synthetic(outcome)) => ResolvedCliRoute::Synthetic(outcome.clone()),
-        Some(TaskRoute::Cli(route)) => ResolvedCliRoute::Cli(Some(route.clone())),
+        Some(TaskRoute::Synthetic(outcome)) => ResolvedCliRoute::Synthetic(outcome),
+        Some(TaskRoute::Cli(route)) => ResolvedCliRoute::Cli(Some(route)),
         None => {
             if task_router.unrouted_policy() == UnroutedJobPolicy::FailClosed {
                 ResolvedCliRoute::UnroutedFailClosed
@@ -949,6 +948,10 @@ fn resolve_cli_route(
     }
 }
 
+/// What a `Job` will run, fixed when it is dispatched.
+///
+/// It holds the finished prompt, not the parts it is made of, so nothing that changes on the
+/// worker after dispatch can change the prompt that is sent.
 #[derive(Debug)]
 enum RenderedCliJob {
     Synthetic(SyntheticOutcome),
@@ -1068,15 +1071,15 @@ fn render_steered_prompt(
     append_steering_guidance(prompt, steering)
 }
 
-fn render_cli_job_with_route(
+fn render_cli_job(
     config: &CliProviderConfig,
     catalog_ids: &[PatternId],
-    route: &ResolvedCliRoute,
+    task_router: &CapabilityTaskRouter,
     job: &DispatchedJob<String>,
     steering: &[SteeringGuidance],
 ) -> RenderedCliJob {
     let refused = |kind| RenderedCliJob::Refused(CliFailureDiagnostic::from_kind(kind, None));
-    let (instructions, working_dir, answer_rule) = match route {
+    let (instructions, working_dir, answer_rule) = match resolve_cli_route(task_router, job) {
         ResolvedCliRoute::Synthetic(outcome) => return RenderedCliJob::Synthetic(outcome.clone()),
         ResolvedCliRoute::Cli(Some(cli_route)) => {
             (cli_route.instructions(), cli_route.working_dir().cloned(), cli_route.answer_rule())
@@ -1095,17 +1098,6 @@ fn render_cli_job_with_route(
             answer_rule,
         },
     )
-}
-
-fn render_cli_job(
-    config: &CliProviderConfig,
-    catalog_ids: &[PatternId],
-    task_router: &CapabilityTaskRouter,
-    job: &DispatchedJob<String>,
-    steering: &[SteeringGuidance],
-) -> RenderedCliJob {
-    let route = resolve_cli_route(task_router, job);
-    render_cli_job_with_route(config, catalog_ids, &route, job, steering)
 }
 
 fn prepare_cli_job(
@@ -1305,8 +1297,9 @@ impl UnconfirmedCliStop {
 
 #[derive(Debug)]
 struct PendingCliJob {
-    job: DispatchedJob<String>,
-    route: ResolvedCliRoute,
+    job_id: JobId,
+    deadline_epoch_ms: Option<EpochMillis>,
+    rendered: RenderedCliJob,
     cancel_signal: Option<CancelSignal>,
 }
 
@@ -1531,7 +1524,8 @@ impl<R, C, T> CliWorkerPort<R, C, T> {
         &self.catalog_ids
     }
 
-    /// Replace the advertised `PatternId` list included in subsequent prompts.
+    /// Replace the advertised `PatternId` list included in the prompts of jobs dispatched
+    /// from now on. Jobs that already wait keep the list they were dispatched with.
     pub fn set_catalog_ids(&mut self, catalog_ids: Vec<PatternId>) {
         self.catalog_ids = catalog_ids;
     }
@@ -1583,21 +1577,18 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
 
     fn execute_job(
         &mut self,
-        job: &DispatchedJob<String>,
-        route: &ResolvedCliRoute,
+        job_id: JobId,
+        deadline_epoch_ms: Option<EpochMillis>,
+        rendered: RenderedCliJob,
     ) -> Option<WorkerReport<String>> {
-        let steering = self.pending_steering.remove(&job.job_id).unwrap_or_default();
-        let rendered =
-            render_cli_job_with_route(&self.config, &self.catalog_ids, route, job, &steering);
         let first_ask = rendered.first_ask();
-        let (mut done, limits) =
-            self.run_once(job.job_id, job.deadline_epoch_ms, rendered, None)?;
+        let (mut done, limits) = self.run_once(job_id, deadline_epoch_ms, rendered, None)?;
         let again = first_ask.zip(done.refused.as_ref()).and_then(|(ask, no)| ask.again(no));
         if let Some(again) = again {
-            (done, _) = self.run_once(job.job_id, job.deadline_epoch_ms, again, limits)?;
+            (done, _) = self.run_once(job_id, deadline_epoch_ms, again, limits)?;
         }
         if let Some(diag) = done.diagnostic {
-            self.failure_diagnostics.record(job.job_id, diag);
+            self.failure_diagnostics.record(job_id, diag);
         }
         Some(done.report)
     }
@@ -1703,41 +1694,47 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
         let entry = self.pending.pop_front()?;
         if let Some(signal) = entry.cancel_signal {
             self.failure_diagnostics.record(
-                entry.job.job_id,
+                entry.job_id,
                 CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None),
             );
             return match signal {
                 CancelSignal::Requested(cancel_event) => {
                     self.reports.push_back(WorkerReport::Failed {
-                        job: entry.job.job_id,
+                        job: entry.job_id,
                         reason: FailureKind::Cancelled,
                     });
-                    Some(WorkerReport::CancelAcknowledged { job: entry.job.job_id, cancel_event })
+                    Some(WorkerReport::CancelAcknowledged { job: entry.job_id, cancel_event })
                 }
-                CancelSignal::FenceRetired => Some(WorkerReport::Failed {
-                    job: entry.job.job_id,
-                    reason: FailureKind::Cancelled,
-                }),
+                CancelSignal::FenceRetired => {
+                    Some(WorkerReport::Failed { job: entry.job_id, reason: FailureKind::Cancelled })
+                }
             };
         }
 
-        self.execute_job(&entry.job, &entry.route)
+        self.execute_job(entry.job_id, entry.deadline_epoch_ms, entry.rendered)
     }
 }
 
 impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWorkerPort<R, C, T> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
-        let route = resolve_cli_route(&self.task_router, &job);
+        let steering = self.pending_steering.remove(&job.job_id).unwrap_or_default();
+        let rendered =
+            render_cli_job(&self.config, &self.catalog_ids, &self.task_router, &job, &steering);
         self.report_latch.register_job(job.job_id);
         self.reports.push_back(WorkerReport::Started { job: job.job_id });
-        self.pending.push_back(PendingCliJob { job, route, cancel_signal: None });
+        self.pending.push_back(PendingCliJob {
+            job_id: job.job_id,
+            deadline_epoch_ms: job.deadline_epoch_ms,
+            rendered,
+            cancel_signal: None,
+        });
         Ok(())
     }
 
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
         drop(self.pending_steering.remove(&job));
         for entry in &mut self.pending {
-            if entry.job.job_id == job {
+            if entry.job_id == job {
                 entry.cancel_signal = Some(merge_cancel_signal(entry.cancel_signal, signal));
             }
         }
@@ -1779,7 +1776,7 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
         if self.report_latch.owns_job(job)
             || self.reports.iter().any(|report| report.job_id() == job)
-            || self.pending.iter().any(|entry| entry.job.job_id == job)
+            || self.pending.iter().any(|entry| entry.job_id == job)
             || self.unconfirmed_stops.contains_key(&job)
         {
             WorkerJobOwnership::Owned
@@ -2528,7 +2525,8 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
         &self.catalog_ids
     }
 
-    /// Replace the advertised `PatternId` list included in subsequent instructions.
+    /// Replace the advertised `PatternId` list included in the prompts of jobs dispatched
+    /// from now on.
     pub fn set_catalog_ids(&mut self, catalog_ids: Vec<PatternId>) {
         self.catalog_ids = catalog_ids;
     }

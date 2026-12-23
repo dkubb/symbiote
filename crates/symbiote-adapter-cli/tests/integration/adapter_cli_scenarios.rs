@@ -3913,3 +3913,61 @@ fn acli_06_extra_cli_arguments_cannot_override_symbiote_owned_settings() {
     }
     assert_eq!(passed_on, Vec::<Vec<String>>::new(), "passed on");
 }
+
+#[test]
+fn recorded_prompt_is_the_prompt_that_was_sent_after_a_catalog_change() {
+    use symbiote_kernel::ArtifactDigest;
+    use symbiote_runtime::{ManualClock, ProducerDescriptor, ProducerDescriptorLookup};
+
+    let mut runner = FakeProcessRunner::new();
+    for _ in 0..2 {
+        runner.push_stdout(
+            r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[],"expansion":null}}"#,
+        );
+    }
+    let worker =
+        CliWorkerPort::with_clock(CliProviderConfig::agy(), runner, ManualClock::new(), vec![]);
+    let workflow = sequence(vec![CapabilityId::const_new::<1>(), CapabilityId::const_new::<2>()])
+        .expect("workflow");
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    let tag = GuardTag::const_new::<1>();
+    let started = coord.start_session(SessionId::const_new::<1>(), workflow, Context::empty(), tag);
+    assert!(started.is_ok());
+    for _ in 0..8 {
+        if coord.worker().pending_count() == 1 {
+            break;
+        }
+        drop(coord.tick().expect("tick"));
+    }
+    assert_eq!(coord.worker().pending_count(), 1);
+
+    coord.worker_mut().set_catalog_ids(vec!["core/late".parse().expect("id")]);
+
+    let done = (0..32).any(|_| matches!(coord.tick(), Ok(TickOutcome::Completed(_))));
+    assert!(done);
+    let prompt = |spec: &symbiote_adapter_cli::CommandSpec| {
+        spec.args.iter().find_map(|arg| arg.strip_prefix("--print=")).expect("prompt").to_owned()
+    };
+    let recorded = coord.worker().runner().recorded();
+    let prompts: Vec<String> = recorded.iter().map(prompt).collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains("core/late"), "{}", prompts[0]);
+    assert!(prompts[1].contains("core/late"), "{}", prompts[1]);
+    for (job, prompt) in [JobId::const_new::<1>(), JobId::const_new::<2>()].iter().zip(&prompts) {
+        let sent = ArtifactDigest::from_bytes(prompt.as_bytes()).expect("digest");
+        let record = coord.view().job(*job).expect("job");
+        let descriptor = record.producer_descriptor_id.as_ref().expect("descriptor");
+        let lookup = ProducerDescriptor::load_from(coord.artifacts(), descriptor);
+        assert!(
+            matches!(&lookup, ProducerDescriptorLookup::Available(found) if found.prompt_digest() == Some(&sent)),
+            "{lookup:?} is not the prompt that was sent, {sent:?}"
+        );
+    }
+}
