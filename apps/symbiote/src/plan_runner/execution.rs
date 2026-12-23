@@ -233,7 +233,6 @@ pub(super) fn classify_admitted_jobs(
     compiled: &CompiledPlan,
 ) -> AdmittedJobClassification {
     let mut job_ids = BTreeSet::new();
-    let mut evidence_by_job: BTreeMap<JobId, EventId> = BTreeMap::new();
     for event in view.event_log().accepted() {
         match event.payload() {
             Fact::JobCreated { job, .. } => {
@@ -241,9 +240,6 @@ pub(super) fn classify_admitted_jobs(
             }
             Fact::JobRetried { replacement, .. } => {
                 let _ = job_ids.insert(*replacement);
-            }
-            Fact::RetryEvidenceRecorded { job, .. } => {
-                let _ = evidence_by_job.insert(*job, event.id());
             }
             _ => {}
         }
@@ -269,8 +265,9 @@ pub(super) fn classify_admitted_jobs(
                 matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
             });
             if is_synthetic && !record.is_cancel_requested() {
-                synthetic_in_doubt =
-                    synthetic_in_doubt.or(Some((job_id, evidence_by_job.get(&job_id).copied())));
+                synthetic_in_doubt = synthetic_in_doubt.or_else(|| {
+                    Some((job_id, view.current_retry_evidence(job_id).last().copied()))
+                });
             } else {
                 external_in_doubt.push(InDoubtJobSummary {
                     job_id,

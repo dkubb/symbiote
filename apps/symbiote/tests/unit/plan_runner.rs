@@ -7339,6 +7339,89 @@ tasks:
         assert_eq!(checked, Some(()));
     }
 
+    #[test]
+    fn synthetic_fork_in_second_doubt_records_fresh_evidence_before_retrying() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("plan-second-doubt-fork").ok()?;
+            let plan_path = tmp.write_plan(
+                "fork.yaml",
+                "tasks:\n- id: T-1\n  title: Left\n  status: pending\n- id: T-2\n  title: Right\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let mut coord = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::<
+                    symbiote_kernel::CapabilityId,
+                    symbiote_petri::GuardTag,
+                >::new(),
+                ForkOnceWorker { reports: std::collections::VecDeque::new() },
+                symbiote_runtime::DeterministicEnv::new(),
+                symbiote_scheduler::SchedulerPolicy::new(
+                    Capacity::const_new::<2>(),
+                    symbiote_scheduler::CausalFifoRanker,
+                ),
+                symbiote_context::ContextStore::<String>::new(),
+            );
+            drop(
+                coord
+                    .start_session(
+                        symbiote_kernel::SessionId::const_new::<1>(),
+                        compiled.workflow().clone(),
+                        symbiote_context::Context::empty(),
+                        symbiote_petri::GuardTag::const_new::<1>(),
+                    )
+                    .ok()?,
+            );
+            // Create and submit the synthetic fork job (JobId 1).
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(symbiote_runtime::TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(symbiote_runtime::TickKind::Progressed));
+            // Drain worker's queued reports so we control lifecycle transitions cleanly.
+            coord.worker_mut().reports.clear();
+            let j1 = symbiote_kernel::JobId::const_new::<1>();
+            let old_ev = symbiote_kernel::RetrySafetyEvidence::typed_semantics(
+                symbiote_kernel::RetryWitnessId::const_new::<1>(),
+            );
+            assert!(coord.mark_in_doubt(j1).is_ok());
+            assert!(coord.record_retry_evidence(j1, old_ev).is_ok());
+            coord
+                .worker_mut()
+                .reports
+                .push_back(symbiote_runtime::WorkerReport::Reconciled { job: j1 });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(symbiote_runtime::TickKind::Progressed));
+            assert!(coord.mark_in_doubt(j1).is_ok());
+
+            // In doubt 2, the first synthetic recovery step MUST record fresh evidence (not retry
+            // on the stale evidence from doubt 1), and the second step MUST retry on that fresh id.
+            let step1 =
+                super::super::execution::step_synthetic_in_doubt_recovery(&mut coord, &compiled)
+                    .ok()?;
+            let fresh_id = match step1 {
+                Some(acc)
+                    if matches!(
+                        acc.payload(),
+                        symbiote_kernel::Fact::RetryEvidenceRecorded { job, .. } if *job == j1
+                    ) =>
+                {
+                    acc.id()
+                }
+                _ => return None,
+            };
+            let step2 =
+                super::super::execution::step_synthetic_in_doubt_recovery(&mut coord, &compiled)
+                    .ok()?;
+            assert!(matches!(
+                step2.as_ref().map(symbiote_event_log::Accepted::payload),
+                Some(symbiote_kernel::Fact::JobRetried {
+                    superseded,
+                    evidence_event,
+                    ..
+                }) if *superseded == j1 && *evidence_event == fresh_id
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     struct ForkOnceWorker {
         reports: std::collections::VecDeque<symbiote_runtime::WorkerReport<String>>,
     }

@@ -387,18 +387,11 @@ fn find_matching_evidence_for_current_in_doubt(
     job_id: JobId,
     expected_safety: RetrySafetyEvidence,
 ) -> Option<EventId> {
-    let in_doubt_id = view.job(job_id)?.in_doubt_event()?;
-    view.event_log().accepted().iter().rev().find_map(|event| {
-        if let Fact::RetryEvidenceRecorded { job, evidence, causes } = event.payload()
-            && *job == job_id
-            && *evidence == expected_safety
-            && causes.contains(&in_doubt_id)
-        {
-            Some(event.id())
-        } else {
-            None
-        }
-    })
+    view.current_retry_evidence(job_id)
+        .iter()
+        .rev()
+        .copied()
+        .find(|&event| view.retry_evidence(job_id, event) == Some(&expected_safety))
 }
 
 fn count_recorded_retry_evidence(view: ExecutionView<'_>, job_id: JobId) -> usize {
