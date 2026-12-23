@@ -8334,6 +8334,56 @@ mod worktree_provenance {
     }
 
     #[test]
+    fn resume_truncates_torn_trailing_provenance_line_and_restores_clean_status() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("provenance-torn-resume").ok()?;
+            let plan_path = tmp.write_plan(
+                "two.yaml",
+                "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+            )?;
+            let state_dir = tmp.state_dir("state")?;
+            let mut opts = base_options(plan_path);
+            opts.state_dir = Some(state_dir.clone());
+            opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
+            opts.max_ticks = MaxTicks::const_new::<4>();
+            let run = |opts: &RunPlanOptions| {
+                let mut runner = FakeProcessRunner::new();
+                for _ in 0..2 {
+                    runner.push_stdout(
+                        r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":["a"]}}"#,
+                    );
+                }
+                let spawner = ThreadedProcessSpawner::new(runner);
+                execute_plan_with_spawner(opts, spawner, std::thread::sleep, |_| {})
+            };
+            assert!(matches!(run(&opts), Err(AppError::TickBudgetExceeded { .. })));
+
+            let dir = Path::new(state_dir.as_str());
+            let prov_path = dir.join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
+            fs::write(&prov_path, b"{\"format_version\":1,\"kind\":\"worktree").ok()?;
+
+            let before = crate::status::inspect_session_status(&state_dir).ok()?;
+            assert_eq!(
+                before.provenance_log_tail_health,
+                crate::status::ProvenanceLogTailHealth::TornTrailingLine
+            );
+
+            opts.resume = ResumeMode::Resume;
+            opts.max_ticks = MaxTicks::const_new::<64>();
+            assert!(run(&opts).is_ok());
+
+            let after = crate::status::inspect_session_status(&state_dir).ok()?;
+            assert_eq!(
+                after.provenance_log_tail_health,
+                crate::status::ProvenanceLogTailHealth::Clean
+            );
+            assert_eq!(fs::read(&prov_path).ok()?, b"");
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn fresh_and_resume_preflight_propagate_corrupt_event_and_provenance_logs() {
         let checked = (|| -> Option<()> {
             let tmp = TempPlanDir::new("corrupt-event-and-prov").ok()?;

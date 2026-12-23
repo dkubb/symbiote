@@ -613,6 +613,7 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
             "context_warning": status.context_warning.as_ref().map(crate::status::StatusDiagnostic::as_str),
             "event_log_tail_health": status.event_log_tail_health.as_str(),
             "context_log_tail_health": status.context_log_tail_health.as_str(),
+            "provenance_log_tail_health": status.provenance_log_tail_health.as_str(),
             "accepted_events": status.accepted_events.as_usize(),
             "rejected_events": status.rejected_events.as_usize(),
             "admission_count": status.admission_count.as_usize(),
@@ -636,6 +637,8 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
     }
     let _ = writeln!(out, "event_log_tail_health: {}", status.event_log_tail_health.as_str());
     let _ = writeln!(out, "context_log_tail_health: {}", status.context_log_tail_health.as_str());
+    let _ =
+        writeln!(out, "provenance_log_tail_health: {}", status.provenance_log_tail_health.as_str());
     let _ = writeln!(out, "accepted_events: {}", status.accepted_events.as_usize());
     let _ = writeln!(out, "rejected_events: {}", status.rejected_events.as_usize());
     let _ = writeln!(out, "admission_count: {}", status.admission_count.as_usize());

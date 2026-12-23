@@ -15,15 +15,18 @@ use std::path::{Path, PathBuf};
 use symbiote_kernel::{
     ArtifactDigest, JobId, MAX_RETRY_EVIDENCE_PER_JOB, RetryWitnessId, SessionId,
 };
-use symbiote_runtime::{ArtifactLookup, ArtifactStatus, ArtifactStore, RuntimeError};
+use symbiote_runtime::sync_probe::{Synced, sync_data, truncate_and_sync_file};
+use symbiote_runtime::{
+    ArtifactLookup, ArtifactStatus, ArtifactStore, LogTailHealth, RuntimeError,
+};
 
 use crate::cli::ReconcileEvidence;
 use crate::plan_runner::{BoundedList, BoundedListError};
 use crate::reconcile::derive_retry_witness_id;
 use crate::session::AppError;
 use crate::status::{
-    OpenReadOnlyRegularError, StatusDiagnostic, bound_diagnostic, open_readonly_regular_file,
-    open_readwrite_regular_file,
+    OpenReadOnlyRegularError, ProvenanceLogTailHealth, StatusDiagnostic, bound_diagnostic,
+    open_readonly_regular_file, open_readwrite_regular_file,
 };
 
 /// File name of the append-only JSONL provenance index inside a `Session` directory.
@@ -770,20 +773,32 @@ impl ProvenanceIndex {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReplayedProvenanceLog {
+    pub(crate) index: ProvenanceIndex,
+    pub(crate) committed_len: u64,
+    pub(crate) tail_health: LogTailHealth,
+}
+
 fn parse_provenance_index_bytes_with_max_lines(
     bytes: &[u8],
     max_lines: usize,
-) -> Result<ProvenanceIndex, AppError> {
+) -> Result<ReplayedProvenanceLog, AppError> {
     if bytes.is_empty() {
-        return Ok(ProvenanceIndex::default());
-    }
-    if bytes.last() != Some(&b'\n') {
-        return Err(AppError::InvalidConfig {
-            field: "provenance",
-            detail: "provenance log has an unterminated trailing line".to_owned(),
+        return Ok(ReplayedProvenanceLog {
+            index: ProvenanceIndex::default(),
+            committed_len: 0,
+            tail_health: LogTailHealth::Clean,
         });
     }
-    let text = core::str::from_utf8(bytes).map_err(|err| AppError::InvalidConfig {
+    let complete_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |idx| idx + 1);
+    let tail_health = if complete_len == bytes.len() {
+        LogTailHealth::Clean
+    } else {
+        LogTailHealth::TornTrailingLine
+    };
+    let complete_bytes = &bytes[..complete_len];
+    let text = core::str::from_utf8(complete_bytes).map_err(|err| AppError::InvalidConfig {
         field: "provenance",
         detail: format!("provenance log is not valid UTF-8: {err}"),
     })?;
@@ -803,7 +818,11 @@ fn parse_provenance_index_bytes_with_max_lines(
             })?;
         index.apply_line(parsed, line_no)?;
     }
-    Ok(index)
+    Ok(ReplayedProvenanceLog {
+        index,
+        committed_len: u64::try_from(complete_len).unwrap_or(u64::MAX),
+        tail_health,
+    })
 }
 
 fn read_provenance_index_from_reader(
@@ -811,7 +830,7 @@ fn read_provenance_index_from_reader(
     reader: &mut dyn std::io::Read,
     max_bytes: usize,
     max_lines: usize,
-) -> Result<ProvenanceIndex, AppError> {
+) -> Result<ReplayedProvenanceLog, AppError> {
     let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
     let _ = reader.take(cap).read_to_end(&mut bytes).map_err(|err| AppError::Io {
@@ -827,6 +846,30 @@ fn read_provenance_index_from_reader(
     parse_provenance_index_bytes_with_max_lines(&bytes, max_lines)
 }
 
+/// Load `<state_dir>/provenance.jsonl` strictly read-only without blocking on FIFOs,
+/// returning both the replayed [`ProvenanceIndex`] and its [`ProvenanceLogTailHealth`].
+///
+/// An incomplete trailing line without `\n` is ignored and reported as
+/// [`ProvenanceLogTailHealth::TornTrailingLine`] without modifying disk state,
+/// matching `event_log.jsonl` and `contexts.jsonl`. Any corrupt complete
+/// newline-terminated line still fails closed.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when `provenance.jsonl` is a non-regular file (such as a
+/// POSIX FIFO or directory), unreadable, oversized, malformed JSON on a complete
+/// line, or violates bounded provenance invariants.
+pub(crate) fn load_provenance_index_readonly_with_health(
+    state_dir: &Path,
+) -> Result<(ProvenanceIndex, ProvenanceLogTailHealth), AppError> {
+    let Some((replayed, _file)) =
+        load_provenance_log_with(state_dir, &mut open_readonly_regular_file, &mut |_| Ok(()))?
+    else {
+        return Ok((ProvenanceIndex::default(), ProvenanceLogTailHealth::Missing));
+    };
+    Ok((replayed.index, ProvenanceLogTailHealth::from(replayed.tail_health)))
+}
+
 /// Load `<state_dir>/provenance.jsonl` strictly read-only without blocking on FIFOs.
 ///
 /// Returns an empty [`ProvenanceIndex`] when `provenance.jsonl` is absent.
@@ -834,37 +877,51 @@ fn read_provenance_index_from_reader(
 /// # Errors
 ///
 /// Returns [`AppError`] when `provenance.jsonl` is a non-regular file (such as a
-/// POSIX FIFO or directory), unreadable, oversized, malformed JSON, or violates
-/// bounded provenance invariants.
+/// POSIX FIFO or directory), unreadable, oversized, malformed JSON on a complete
+/// line, or violates bounded provenance invariants.
 pub(crate) fn load_provenance_index_readonly(
     state_dir: &Path,
 ) -> Result<ProvenanceIndex, AppError> {
-    load_provenance_index_with(state_dir, &mut open_readonly_regular_file, &mut |_| Ok(()))
+    load_provenance_index_readonly_with_health(state_dir).map(|(index, _)| index)
 }
 
-/// A [`ProvenanceIndex`] whose backing log file was synced before its lines were trusted.
+/// A [`ProvenanceIndex`] whose backing log file was synced before its lines were trusted
+/// and whose torn trailing line (if any) was truncated and synced.
 ///
-/// A killed writer may have left lines only in the OS page cache. Writable resume and
-/// reconciliation flows require this type so they cannot act on unsynced provenance state.
+/// A killed writer may have left lines only in the OS page cache or an unterminated
+/// trailing fragment at EOF. Writable resume and reconciliation flows require this type
+/// so they cannot act on unsynced state or append onto a torn trailing line.
 #[derive(Debug)]
 pub(crate) struct DurableProvenanceIndex(ProvenanceIndex);
 
 impl DurableProvenanceIndex {
     /// Open `<state_dir>/provenance.jsonl` read/write when present, sync it via
-    /// [`symbiote_runtime::sync_probe::sync_data`], and replay all lines from that handle.
+    /// [`symbiote_runtime::sync_probe::sync_data`], validate all complete lines from
+    /// that handle, and truncate and sync any unterminated trailing line.
     ///
     /// Returns an empty index when `provenance.jsonl` is absent.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError`] when opening, syncing, reading, or validating the log fails.
+    /// Returns [`AppError`] when opening, syncing, reading, validating complete lines,
+    /// or truncating and syncing a torn trailing line fails.
     pub(crate) fn load(state_dir: &Path) -> Result<Self, AppError> {
-        load_provenance_index_with(
-            state_dir,
-            &mut open_readwrite_regular_file,
-            &mut symbiote_runtime::sync_probe::sync_data,
-        )
-        .map(Self)
+        let Some((replayed, mut file)) =
+            load_provenance_log_with(state_dir, &mut open_readwrite_regular_file, &mut sync_data)?
+        else {
+            return Ok(Self(ProvenanceIndex::default()));
+        };
+        if replayed.tail_health.is_torn() {
+            let path = state_dir.join(PROVENANCE_LOG_FILE_NAME);
+            let Synced { .. } =
+                truncate_and_sync_file(&mut file, replayed.committed_len).map_err(|err| {
+                    AppError::Io {
+                        operation: "truncate provenance log",
+                        detail: format!("`{}`: {err}", path.display()),
+                    }
+                })?;
+        }
+        Ok(Self(replayed.index))
     }
 
     /// Borrow the durably synced [`ProvenanceIndex`].
@@ -875,15 +932,15 @@ impl DurableProvenanceIndex {
     }
 }
 
-fn load_provenance_index_with(
+fn load_provenance_log_with(
     state_dir: &Path,
     open_file: &mut dyn FnMut(&Path) -> Result<File, OpenReadOnlyRegularError>,
     before_read: &mut dyn FnMut(&File) -> std::io::Result<()>,
-) -> Result<ProvenanceIndex, AppError> {
+) -> Result<Option<(ReplayedProvenanceLog, File)>, AppError> {
     let path = state_dir.join(PROVENANCE_LOG_FILE_NAME);
     let mut file = match open_file(&path) {
         Ok(file) => file,
-        Err(OpenReadOnlyRegularError::NotFound) => return Ok(ProvenanceIndex::default()),
+        Err(OpenReadOnlyRegularError::NotFound) => return Ok(None),
         Err(OpenReadOnlyRegularError::NonRegular) => {
             return Err(AppError::Io {
                 operation: "open provenance log",
@@ -901,12 +958,13 @@ fn load_provenance_index_with(
         operation: "sync provenance log",
         detail: format!("`{}`: {err}", path.display()),
     })?;
-    read_provenance_index_from_reader(
+    let replayed = read_provenance_index_from_reader(
         &path,
         &mut file,
         MAX_PROVENANCE_LOG_BYTES,
         MAX_PROVENANCE_LOG_LINES,
-    )
+    )?;
+    Ok(Some((replayed, file)))
 }
 
 #[cfg(unix)]

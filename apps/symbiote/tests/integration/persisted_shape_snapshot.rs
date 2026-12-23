@@ -392,6 +392,7 @@ fn cli_output_json_shape_snapshot() {
                 "final_context",
                 "format_version",
                 "jobs",
+                "provenance_log_tail_health",
                 "rejected_events",
                 "scope_rollup",
                 "session_id",

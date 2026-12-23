@@ -438,6 +438,7 @@ mod format_session_status {
                 context_warning: None,
                 event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Clean,
                 accepted_events: EventCount::const_new::<5>(),
                 rejected_events: EventCount::const_new::<0>(),
                 admission_count: EventCount::const_new::<0>(),
@@ -449,6 +450,7 @@ mod format_session_status {
             assert!(text.contains("disposition: completed"));
             assert!(text.contains("event_log_tail_health: clean"));
             assert!(text.contains("context_log_tail_health: clean"));
+            assert!(text.contains("provenance_log_tail_health: clean"));
             assert!(text.contains("job=1 scope=1 transition=1 capability=1001 phase=succeeded"));
             assert!(text.contains("final_context: [done]"));
 
@@ -458,6 +460,7 @@ mod format_session_status {
             assert_eq!(val["disposition"], "completed");
             assert_eq!(val["event_log_tail_health"], "clean");
             assert_eq!(val["context_log_tail_health"], "clean");
+            assert_eq!(val["provenance_log_tail_health"], "clean");
             assert_eq!(val["jobs"][0]["cancel_requested"], false);
             assert_eq!(val["final_context"], serde_json::json!(["done"]));
 
@@ -469,6 +472,8 @@ mod format_session_status {
                 context_warning: StatusDiagnostic::from_str("missing context 1").ok(),
                 event_log_tail_health: symbiote_runtime::LogTailHealth::TornTrailingLine,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Missing,
+                provenance_log_tail_health:
+                    crate::status::ProvenanceLogTailHealth::TornTrailingLine,
                 accepted_events: EventCount::const_new::<0>(),
                 rejected_events: EventCount::const_new::<0>(),
                 admission_count: EventCount::const_new::<0>(),
@@ -481,6 +486,7 @@ mod format_session_status {
             assert!(deg_text.contains("disposition: corrupt"));
             assert!(deg_text.contains("event_log_tail_health: torn_trailing_line"));
             assert!(deg_text.contains("context_log_tail_health: missing"));
+            assert!(deg_text.contains("provenance_log_tail_health: torn_trailing_line"));
             assert!(deg_text.contains("context_warning: missing context 1"));
             assert!(deg_text.contains("final_context: <unavailable>"));
             Some(())
@@ -548,6 +554,7 @@ mod format_session_status {
                 context_warning: None,
                 event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Missing,
                 accepted_events: EventCount::const_new::<4>(),
                 rejected_events: EventCount::const_new::<0>(),
                 admission_count: EventCount::const_new::<0>(),
@@ -615,6 +622,7 @@ mod format_session_status {
                 context_warning: None,
                 event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
                 context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Missing,
                 accepted_events: EventCount::const_new::<2>(),
                 rejected_events: EventCount::const_new::<0>(),
                 admission_count: EventCount::const_new::<0>(),
@@ -739,6 +747,7 @@ mod format_session_status {
             context_warning: None,
             event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
             context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+            provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Clean,
             accepted_events: EventCount::const_new::<6>(),
             rejected_events: EventCount::const_new::<0>(),
             admission_count: EventCount::const_new::<0>(),

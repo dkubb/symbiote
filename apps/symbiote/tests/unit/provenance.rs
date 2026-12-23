@@ -16,7 +16,8 @@ use super::{
     MAX_RECONCILE_PROVENANCE_PER_JOB, PROVENANCE_LOG_FILE_NAME, ProvenanceFormatVersion,
     ReconcileProvenanceList, ReconcileRationaleProvenance, WorktreeCommitChange,
     WorktreeCommitProvenance, WorktreeCommitSpan, is_safe_git_ref_name,
-    load_provenance_index_readonly, load_reconcile_rationale_artifact, load_worktree_commit_span,
+    load_provenance_index_readonly, load_provenance_index_readonly_with_health,
+    load_reconcile_rationale_artifact, load_worktree_commit_span,
     parse_provenance_index_bytes_with_max_lines, probe_git_head_oid, read_bounded_reader_utf8,
     read_provenance_index_from_reader,
 };
@@ -709,7 +710,7 @@ mod provenance_index {
                 Err(AppError::InvalidConfig { field: "provenance", .. })
             ));
 
-            // Line-limit overflow, unterminated tail, invalid UTF-8, bad JSON, bad fields.
+            // Line-limit overflow, invalid UTF-8, bad JSON, and bad fields fail closed on complete lines.
             let valid_line = format!(
                 "{}\n",
                 json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": d1.as_str()})
@@ -723,9 +724,9 @@ mod provenance_index {
             ));
 
             let bad_inputs: Vec<Vec<u8>> = vec![
-                b"{\"kind\":\"worktree_commits\"}".to_vec(),
                 vec![0xffu8, b'\n'],
                 b"not-json\n".to_vec(),
+                b"not-json\n{\"partial".to_vec(),
                 format!("{}\n", json!({"format_version": 2, "kind": "worktree_commits", "job_id": 1, "artifact_digest": d1.as_str()})).into_bytes(),
                 format!("{}\n", json!({"format_version": 1, "kind": "worktree_commits", "job_id": 0, "artifact_digest": d1.as_str()})).into_bytes(),
                 format!("{}\n", json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": "bad"})).into_bytes(),
@@ -754,6 +755,112 @@ mod provenance_index {
                 parse_provenance_index_bytes_with_max_lines(overflow_lines.as_bytes(), 64),
                 Err(AppError::InvalidConfig { field: "provenance", .. })
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn parses_torn_trailing_lines_and_preserves_complete_prefix() {
+        let checked = (|| -> Option<()> {
+            let d1 = ArtifactDigest::from_bytes(b"wt-torn-parse").ok()?;
+            let valid_line = format!(
+                "{}\n",
+                json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": d1.as_str()})
+            );
+            let only_torn =
+                parse_provenance_index_bytes_with_max_lines(b"{\"kind\":\"worktree_commits\"}", 64)
+                    .ok()?;
+            assert_eq!(only_torn.committed_len, 0);
+            assert_eq!(only_torn.tail_health, symbiote_runtime::LogTailHealth::TornTrailingLine);
+            assert_eq!(only_torn.index.worktree_digest(JobId::const_new::<1>()), None);
+
+            let mut torn_after_valid = valid_line.as_bytes().to_vec();
+            torn_after_valid.extend_from_slice(&[b'{', b'"', 0xffu8]);
+            let parsed_torn =
+                parse_provenance_index_bytes_with_max_lines(&torn_after_valid, 64).ok()?;
+            assert_eq!(parsed_torn.committed_len, u64::try_from(valid_line.len()).ok()?);
+            assert_eq!(parsed_torn.tail_health, symbiote_runtime::LogTailHealth::TornTrailingLine);
+            assert_eq!(parsed_torn.index.worktree_digest(JobId::const_new::<1>()), Some(&d1));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn readonly_reports_missing_clean_and_torn_and_durable_load_truncates_and_syncs_torn_tail() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempProvDir::new("torn-tail-parity").ok()?;
+            let log_path = tmp.path().join(PROVENANCE_LOG_FILE_NAME);
+            let d1 = ArtifactDigest::from_bytes(b"wt-torn-1").ok()?;
+            let valid_line = format!(
+                "{}\n",
+                json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": d1.as_str()})
+            );
+
+            // Absent file -> Missing.
+            let (idx, health) = load_provenance_index_readonly_with_health(tmp.path()).ok()?;
+            assert_eq!(idx.worktree_digest(JobId::const_new::<1>()), None);
+            assert_eq!(health, crate::status::ProvenanceLogTailHealth::Missing);
+
+            // Clean newline-terminated file -> Clean.
+            fs::write(&log_path, &valid_line).ok()?;
+            let (idx, health) = load_provenance_index_readonly_with_health(tmp.path()).ok()?;
+            assert_eq!(idx.worktree_digest(JobId::const_new::<1>()), Some(&d1));
+            assert_eq!(health, crate::status::ProvenanceLogTailHealth::Clean);
+
+            // Torn trailing line: read-only reports TornTrailingLine without mutating disk.
+            let torn_content = format!("{valid_line}{{\"format_version\":1,\"kind\":\"worktree");
+            fs::write(&log_path, &torn_content).ok()?;
+            let (idx, health) = load_provenance_index_readonly_with_health(tmp.path()).ok()?;
+            assert_eq!(idx.worktree_digest(JobId::const_new::<1>()), Some(&d1));
+            assert_eq!(health, crate::status::ProvenanceLogTailHealth::TornTrailingLine);
+            assert_eq!(fs::read_to_string(&log_path).ok()?, torn_content);
+
+            // Failing the post-truncation sync fails DurableProvenanceIndex::load with truncate error.
+            let calls = Rc::new(RefCell::new(0u32));
+            let call_count = Rc::clone(&calls);
+            let fail_second_sync = Rc::new(move |file: &fs::File| {
+                let mut count = call_count.borrow_mut();
+                *count += 1;
+                if *count == 2 {
+                    return Err(io::Error::other("truncate sync failed"));
+                }
+                file.sync_data()
+            });
+            let err = with_sync(fail_second_sync, || DurableProvenanceIndex::load(tmp.path()));
+            assert!(matches!(err, Err(AppError::Io { operation: "truncate provenance log", .. })));
+
+            // Rewrite torn tail and verify DurableProvenanceIndex::load syncs before read,
+            // truncates to the durable newline boundary, and syncs the truncated file.
+            fs::write(&log_path, &torn_content).ok()?;
+            let lengths_at_sync = Rc::new(RefCell::new(Vec::new()));
+            let seen_lengths = Rc::clone(&lengths_at_sync);
+            let record_sync = Rc::new(move |file: &fs::File| {
+                seen_lengths.borrow_mut().push(file.metadata()?.len());
+                file.sync_data()
+            });
+            let durable =
+                with_sync(record_sync, || DurableProvenanceIndex::load(tmp.path())).ok()?;
+            assert_eq!(durable.index().worktree_digest(JobId::const_new::<1>()), Some(&d1));
+            assert_eq!(
+                *lengths_at_sync.borrow(),
+                [u64::try_from(torn_content.len()).ok()?, u64::try_from(valid_line.len()).ok()?]
+            );
+            assert_eq!(fs::read_to_string(&log_path).ok()?, valid_line);
+
+            let (_idx, after_health) =
+                load_provenance_index_readonly_with_health(tmp.path()).ok()?;
+            assert_eq!(after_health, crate::status::ProvenanceLogTailHealth::Clean);
+
+            // Corrupt complete line + torn tail fails closed without truncating the file.
+            let corrupt_with_torn = b"corrupt-complete\n{\"partial";
+            fs::write(&log_path, corrupt_with_torn).ok()?;
+            assert!(matches!(
+                DurableProvenanceIndex::load(tmp.path()),
+                Err(AppError::InvalidConfig { field: "provenance", .. })
+            ));
+            assert_eq!(fs::read(&log_path).ok()?.as_slice(), corrupt_with_torn);
             Some(())
         })();
         assert_eq!(checked, Some(()));

@@ -2036,18 +2036,16 @@ mod inspect_session_status {
             let rec_digest = artifacts.put(&rec_bytes).ok()?;
 
             let prov_path = tmp.path.join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
-            fs::write(
-                &prov_path,
-                format!(
-                    "{}\n{}\n",
-                    json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": wt_digest.as_str()}),
-                    json!({"format_version": 1, "kind": "reconcile_rationale", "job_id": 1, "witness_id": witness.as_u64(), "artifact_digest": rec_digest.as_str()}),
-                ),
-            )
-            .ok()?;
+            let clean_prov_bytes = format!(
+                "{}\n{}\n",
+                json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": wt_digest.as_str()}),
+                json!({"format_version": 1, "kind": "reconcile_rationale", "job_id": 1, "witness_id": witness.as_u64(), "artifact_digest": rec_digest.as_str()}),
+            );
+            fs::write(&prov_path, &clean_prov_bytes).ok()?;
 
             let resolved = inspect_session_status(&state_dir).ok()?;
             assert_eq!(resolved.disposition, StatusDisposition::Completed);
+            assert_eq!(resolved.provenance_log_tail_health, ProvenanceLogTailHealth::Clean);
             assert_eq!(
                 resolved.jobs[0].worktree_commits,
                 crate::provenance::WorktreeCommitProvenance::Resolved {
@@ -2099,6 +2097,37 @@ mod inspect_session_status {
                 inspect_session_status(&state_dir),
                 Err(AppError::InvalidConfig { field: "provenance", .. })
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reports_provenance_log_tail_health_missing_clean_and_torn_readonly() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempStatusDir::new("provenance-tail-health").ok()?;
+            let state_dir = tmp.state_dir()?;
+            drop(setup_completed_single_job_session(&state_dir)?);
+
+            let prov_path = tmp.path.join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
+            assert_eq!(
+                inspect_session_status(&state_dir).ok()?.provenance_log_tail_health,
+                ProvenanceLogTailHealth::Missing
+            );
+
+            fs::write(&prov_path, b"").ok()?;
+            assert_eq!(
+                inspect_session_status(&state_dir).ok()?.provenance_log_tail_health,
+                ProvenanceLogTailHealth::Clean
+            );
+
+            let torn_bytes = b"{\"format_version\":1,\"kind\":\"worktree";
+            fs::write(&prov_path, torn_bytes).ok()?;
+            assert_eq!(
+                inspect_session_status(&state_dir).ok()?.provenance_log_tail_health,
+                ProvenanceLogTailHealth::TornTrailingLine
+            );
+            assert_eq!(fs::read(&prov_path).ok()?.as_slice(), torn_bytes);
             Some(())
         })();
         assert_eq!(checked, Some(()));

@@ -1682,4 +1682,53 @@ mod reconcile_rationale_provenance {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn reconcile_truncates_torn_trailing_provenance_line_before_appending_rationale() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempReconcileDir::new("reconcile-torn-provenance").ok()?;
+            let state_dir = tmp.state_dir()?;
+            seed_two_in_doubt_jobs(&state_dir)?;
+            let prov_path = tmp.path.join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
+            fs::write(&prov_path, b"{\"format_version\":1,\"kind\":\"reconcile").ok()?;
+
+            let before = crate::status::inspect_session_status(&state_dir).ok()?;
+            assert_eq!(
+                before.provenance_log_tail_health,
+                crate::status::ProvenanceLogTailHealth::TornTrailingLine
+            );
+
+            let ev = ReconcileEvidence::from_str("operator confirmed torn tail safe").ok()?;
+            let summary = reconcile_session_jobs(&ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: ReconcileTarget::All,
+                evidence: ev.clone(),
+                format: OutputFormat::Json,
+            })
+            .ok()?;
+            assert_eq!(summary.reconciled_jobs.len(), 2);
+
+            let after = crate::status::inspect_session_status(&state_dir).ok()?;
+            assert_eq!(
+                after.provenance_log_tail_health,
+                crate::status::ProvenanceLogTailHealth::Clean
+            );
+            let resolved_count = after
+                .jobs
+                .iter()
+                .flat_map(|j| j.reconciliations.iter())
+                .filter(|rec| {
+                    matches!(
+                        rec,
+                        crate::provenance::ReconcileRationaleProvenance::Resolved {
+                            rationale, ..
+                        } if rationale == &ev
+                    )
+                })
+                .count();
+            assert_eq!(resolved_count, 2);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }

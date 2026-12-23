@@ -347,6 +347,7 @@ mod format_session_status {
                     context_warning: None,
                     event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
                     context_log_tail_health: ContextLogTailHealth::Clean,
+                    provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Missing,
                     accepted_events: accepted_dom,
                     rejected_events: rejected_dom,
                     admission_count: EventCount::const_new::<0>(),

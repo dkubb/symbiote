@@ -3968,6 +3968,7 @@ fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
         context_warning: None,
         event_log_tail_health: symbiote::LogTailHealth::Clean,
         context_log_tail_health: symbiote::ContextLogTailHealth::Clean,
+        provenance_log_tail_health: symbiote::ProvenanceLogTailHealth::Clean,
         accepted_events: symbiote::EventCount::const_new::<6>(),
         rejected_events: symbiote::EventCount::const_new::<0>(),
         admission_count: symbiote::EventCount::const_new::<0>(),

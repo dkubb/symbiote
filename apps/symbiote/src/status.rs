@@ -19,8 +19,8 @@ use crate::cli::StateDirPath;
 use crate::plan_runner::{BoundedList, BoundedListError, PersistedStatusPlan};
 use crate::provenance::{
     ProvenanceIndex, ReconcileProvenanceList, ReconcileRationaleProvenance,
-    WorktreeCommitProvenance, load_provenance_index_readonly, load_reconcile_rationale_artifact,
-    load_worktree_commit_span,
+    WorktreeCommitProvenance, load_provenance_index_readonly_with_health,
+    load_reconcile_rationale_artifact, load_worktree_commit_span,
 };
 use crate::session::{
     AppError, EventCount, ScopeRollupList, checked_event_count, derive_final_context,
@@ -320,6 +320,8 @@ pub struct SessionStatusSummary {
     pub event_log_tail_health: LogTailHealth,
     /// Tail health of `contexts.jsonl` (`Clean`, `TornTrailingLine`, `Missing`, or `Unknown`).
     pub context_log_tail_health: ContextLogTailHealth,
+    /// Tail health of `provenance.jsonl` (`Clean`, `TornTrailingLine`, or `Missing`).
+    pub provenance_log_tail_health: ProvenanceLogTailHealth,
     /// Total `Accepted` `Fact`s persisted in `event_log.jsonl`.
     pub accepted_events: EventCount,
     /// Total permanently consumed rejected `EventId`s persisted in `event_log.jsonl`.
@@ -818,18 +820,20 @@ fn collect_job_summaries<A: ArtifactStore>(
 fn resolve_job_statuses(
     state_dir: &std::path::Path,
     view: ExecutionView<'_>,
-) -> Result<JobStatusList, AppError> {
+) -> Result<(JobStatusList, ProvenanceLogTailHealth), AppError> {
     let artifact_store = SessionPersistence::open_readonly(state_dir)
         .map_err(RuntimeError::Store)?
         .open_readonly_artifact_store();
     artifact_store.check_directory_health().map_err(RuntimeError::Store)?;
-    let provenance = load_provenance_index_readonly(state_dir)?;
-    collect_job_summaries(
+    let (provenance, provenance_tail_health) =
+        load_provenance_index_readonly_with_health(state_dir)?;
+    let jobs = collect_job_summaries(
         view.event_log().accepted(),
         view,
         Some(&artifact_store),
         Some(&provenance),
-    )
+    )?;
+    Ok((jobs, provenance_tail_health))
 }
 
 /// Refuse a `Session` whose `Job` artifacts make `sym status` report
@@ -846,7 +850,7 @@ pub(crate) fn require_intact_job_artifacts(
     state_dir: &std::path::Path,
     view: ExecutionView<'_>,
 ) -> Result<(), AppError> {
-    let jobs = resolve_job_statuses(state_dir, view)?;
+    let (jobs, _) = resolve_job_statuses(state_dir, view)?;
     let damaged = jobs.iter().find_map(|job| Some((job.job_id, unavailable_job_artifact(job)?)));
     let Some((job_id, (kind, diagnostic))) = damaged else {
         return Ok(());
@@ -878,7 +882,8 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let writer_lock = probe_writer_lock_state(&persistence.event_log_path());
     let validated = crate::plan_runner::validate_session_state_readonly(state_dir, persistence)?;
     let view = validated.state().view();
-    let jobs = resolve_job_statuses(std::path::Path::new(state_dir.as_str()), view)?;
+    let (jobs, provenance_log_tail_health) =
+        resolve_job_statuses(std::path::Path::new(state_dir.as_str()), view)?;
     let plan =
         crate::plan_runner::load_status_plan(std::path::Path::new(state_dir.as_str()), view)?;
     let context_status = validated.context_status();
@@ -900,6 +905,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
         context_warning: validated.context_warning(),
         event_log_tail_health: validated.event_log_tail_health(),
         context_log_tail_health: validated.context_log_tail_health(),
+        provenance_log_tail_health,
         accepted_events: checked_event_count(
             "accepted_events",
             validated.snapshot().accepted.len(),
