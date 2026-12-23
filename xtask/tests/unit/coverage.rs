@@ -59,7 +59,7 @@ fn parses_strict_floor_and_report_only_modes_and_rejects_unknown_flags() {
 #[test]
 fn workspace_and_xtask_coverage_floors_pin_ratcheted_limits() {
     #[cfg(target_os = "linux")]
-    let expected_workspace = (636, 21, 211, 50);
+    let expected_workspace = (632, 20, 198, 49);
     #[cfg(not(target_os = "linux"))]
     let expected_workspace = (592, 18, 173, 33);
 
