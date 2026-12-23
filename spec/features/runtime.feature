@@ -175,6 +175,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then ticking the recovered Coordinator to Completed produces the exact same canonical Context and replayable EventLog as an uninterrupted Session
       And deleting contexts.json or supplying a stale snapshot causes Coordinator recovery to fail closed with an incomplete Context recovery error
       And truncating contexts.json causes ContextStore loading to fail closed with a typed StoreError
+      And reopening existing durable event_log.jsonl or contexts.jsonl files syncs them before replay, requires sync-proof log writers, and refuses further writes after a failed rollback cut
 
   Rule: Coordinator acknowledges worker reports only after durable persistence and reconciles unowned recovered Jobs
 
@@ -350,6 +351,7 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then zero files are removed or modified
       When opening the artifact directory writable
       Then only the stale dead-process regular temporary artifact file is removed before aggregate usage accounting
+      And Unix PID liveness probing without /proc uses a direct signal-0 system call without spawning an unbounded external helper process
       And the valid artifact, live-process temporary file, link target, link entry, directory entry, and unrelated files remain intact
 
   Rule: Read-only runtime file openers fail closed immediately on POSIX FIFOs and non-regular files

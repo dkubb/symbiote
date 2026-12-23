@@ -352,6 +352,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       Given a durable run-plan Session targeting a real Git repository and a linked Git worktree with initial commits
       When run-plan executes a Task whose worker advances the worktree HEAD with a new commit alongside a non-mutating Task in the linked worktree
       Then sym status text and JSON outputs surface each Job's start commit OID, end commit OID, and change classification matching the actual Git commit hashes
+      And sym status surfaces provenance_log_tail_health as "missing", "clean", or "torn_trailing_line" without mutating disk state, while run-plan --resume and sym reconcile sync provenance.jsonl before trusting it and truncate and sync any unterminated trailing line while failing closed on corrupt complete lines
       And deleting or tampering with a persisted worktree commit artifact causes sym status to report unavailable commit provenance and classify the Session disposition as "corrupt", and run-plan --resume refuses that Session without writing
 
   Rule: Offline sym reconcile durably persists operator rationale alongside the witness ID and surfaces it in sym status
