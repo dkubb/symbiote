@@ -239,7 +239,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       When the persisted artifact file is overwritten with bytes whose digest mismatches the recorded digest
       Then sym status reports that Job with unavailable producer status "invalid"
       When the persisted artifact is replaced by an unsupported future FormatVersion payload whose digest matches the Job submission
-      Then sym status fails closed with an unsupported FormatVersion error
+      Then sym status and run-plan --resume both fail closed with an unsupported FormatVersion error
 
   Rule: Machine-readable CLI JSON and run-plan NDJSON outputs carry explicit format version 1
 
@@ -270,16 +270,18 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then plain run-plan --resume restores persisted capacity 3, submits the Created Job in agreement with sym status "active", and exits with code 4 instead of resumable code 3 because unowned external InDoubt Jobs remain
       And resuming with an explicit mismatched --capacity fails closed without mutating the state directory
       And sym status reports "active" for a non-cancelled InDoubt synthetic PlanFork Job that plain run-plan --resume retries automatically
-      And corrupt, truncated, or versioned bindings omitting capacity fail closed across sym status, sym reconcile, and run-plan --resume
+      And corrupt, truncated, deleted, or versioned bindings omitting capacity fail closed across sym status, sym reconcile, and run-plan --resume without appending Facts
+      And a state directory with an empty event log and no plan_bindings.json, left by a run stopped before SessionStarted, still reports disposition "not_started"
 
   Rule: sym status validates artifacts directory health and referenced leaf instruction and prompt artifact integrity
 
     @APP-29
     Scenario: sym status fails closed on unhealthy artifacts directories and reports corrupt disposition when referenced instruction or prompt leaf artifacts are missing or tampered
       Given a durable run-plan Session with a persisted ProducerDescriptor referencing instruction and prompt leaf artifacts and a pending second PlanTask
-      When the referenced instruction leaf artifact or prompt leaf artifact is deleted or overwritten with mismatched bytes
+      When the referenced ProducerDescriptor, instruction leaf artifact, or prompt leaf artifact is deleted or overwritten with mismatched bytes
       Then sym status reports that Job with unavailable producer status instead of resolved provenance and classifies the Session disposition as "corrupt" instead of "active"
-      And when a present-but-invalid leaf artifact blocks run-plan --resume fail-closed, sym status and run-plan --resume agree that the Session is not healthy
+      And run-plan --resume refuses the same Session before submitting Jobs or appending Facts, and leaves the state directory byte-for-byte unchanged
+      And unreferenced or temporary artifact files left by a crash before the second PlanTask was submitted change neither the "active" disposition nor the ability of run-plan --resume to complete the Session
       When the Session artifacts directory is replaced by a regular file or made unreadable
       Then both sym status and run-plan --resume fail closed with a runtime store error
 
@@ -350,7 +352,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       Given a durable run-plan Session targeting a real Git repository and a linked Git worktree with initial commits
       When run-plan executes a Task whose worker advances the worktree HEAD with a new commit alongside a non-mutating Task in the linked worktree
       Then sym status text and JSON outputs surface each Job's start commit OID, end commit OID, and change classification matching the actual Git commit hashes
-      And deleting or tampering with a persisted worktree commit artifact causes sym status to report unavailable commit provenance and classify the Session disposition as "corrupt"
+      And deleting or tampering with a persisted worktree commit artifact causes sym status to report unavailable commit provenance and classify the Session disposition as "corrupt", and run-plan --resume refuses that Session without writing
 
   Rule: Offline sym reconcile durably persists operator rationale alongside the witness ID and surfaces it in sym status
 
@@ -359,7 +361,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       Given a durable Session containing stranded InDoubt Jobs including a cancel-requested Job
       When the operator runs sym reconcile with explicit --evidence rationale targeting a retried Job and a cancel-requested Job
       Then sym status text and JSON outputs survive CLI exit and surface the persisted reconciliation rationale alongside the derived witness ID for the retried Job and without a witness ID for the cancelled Job
-      And deleting or tampering with the persisted reconciliation rationale artifact causes sym status to report unavailable reconciliation provenance and classify the Session disposition as "corrupt"
+      And deleting or tampering with the persisted reconciliation rationale artifact causes sym status to report unavailable reconciliation provenance and classify the Session disposition as "corrupt", and run-plan --resume refuses that Session without writing
 
   Rule: run-plan streams per-worker telemetry NDJSON and handles SIGINT and SIGTERM with clean in-flight cancellation
 
@@ -381,3 +383,16 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then run-plan recovers CoordinatorSteeringState Paused, submits zero new Jobs, and exits cleanly with blocked budget exit code 3
       When AdmissionsResumed is persisted and the operator invokes run-plan with --resume again
       Then the second Task executes with the queued SteeringGuidance delivered into its outbound worker Context, clears PendingSteeringGuidance, and finishes with exit code 0
+
+  Rule: A compiled PlanTask counts as done only when its provider answers outcome 1
+
+    @APP-40
+    Scenario: run-plan asks once more after an outcome that is neither done nor not done, never starts a dependent PlanTask without outcome 1, and preserves multi-outcome expansion Transitions
+      Given a durable run-plan Session in which one PlanTask depends on another
+      When a provider reads the prompt of a PlanTask
+      Then the prompt says that outcome 1 means done, that outcome 2 means not done, and that no other outcome is valid
+      When the provider of the first PlanTask answers another outcome and then outcome 1
+      Then run-plan quotes the earlier answer in one second prompt, and the dependent PlanTask runs after the corrected answer
+      When the provider answers another outcome twice, or answers outcome 2
+      Then the Job is Failed, the provider is not asked again, and the dependent PlanTask does not start
+      And a child Transition spliced from a PatternCatalog keeps accepting any valid GuardTag outcome

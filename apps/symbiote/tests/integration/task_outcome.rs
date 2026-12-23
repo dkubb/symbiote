@@ -102,6 +102,7 @@ fn run_plan(outcomes: &[u16]) -> Result<Run, Box<dyn Error>> {
     })
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-40`).
 #[test]
 fn a_task_that_keeps_answering_another_outcome_stops_the_plan() -> Result<(), Box<dyn Error>> {
     let run = run_plan(&[9, 9, 1])?;
@@ -113,6 +114,7 @@ fn a_task_that_keeps_answering_another_outcome_stops_the_plan() -> Result<(), Bo
     Ok(())
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-40`).
 #[test]
 fn a_task_that_corrects_its_outcome_is_done() -> Result<(), Box<dyn Error>> {
     let run = run_plan(&[9, 1])?;
@@ -126,6 +128,7 @@ fn a_task_that_corrects_its_outcome_is_done() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-40`).
 #[test]
 fn a_task_that_answers_not_done_stops_the_plan_at_once() -> Result<(), Box<dyn Error>> {
     let run = run_plan(&[2, 1])?;
@@ -136,6 +139,7 @@ fn a_task_that_answers_not_done_stops_the_plan_at_once() -> Result<(), Box<dyn E
     Ok(())
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-40`).
 #[test]
 fn the_prompt_says_which_outcome_means_done() -> Result<(), Box<dyn Error>> {
     let run = run_plan(&[1])?;
@@ -149,6 +153,7 @@ fn the_prompt_says_which_outcome_means_done() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-40`).
 #[test]
 fn expansion_steps_keep_any_outcome_for_guarded_branches() -> Result<(), Box<dyn Error>> {
     struct RecordingExpansionProvider<'a> {
