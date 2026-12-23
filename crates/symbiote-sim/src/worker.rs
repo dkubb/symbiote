@@ -129,8 +129,9 @@ pub struct SimWorker {
     ready_reports: VecDeque<WorkerReport<String>>,
     unacked_report: Option<WorkerReport<String>>,
     session: WorkerSessionContextSlot<String>,
-    expanded_capabilities: BTreeSet<CapabilityId>,
-    expanded_scopes: BTreeSet<(ScopeInstanceId, CapabilityId)>,
+    expanded_capabilities: BTreeMap<CapabilityId, JobId>,
+    expanded_scopes: BTreeMap<(ScopeInstanceId, CapabilityId), JobId>,
+    superseded_jobs: BTreeSet<JobId>,
     cancel_requested_jobs: BTreeSet<JobId>,
     cancel_tokens: BTreeMap<JobId, EventId>,
     retry_attempts: BTreeMap<(ScopeInstanceId, TransitionId), usize>,
@@ -161,8 +162,9 @@ impl SimWorker {
             ready_reports: VecDeque::new(),
             unacked_report: None,
             session: WorkerSessionContextSlot::new(),
-            expanded_capabilities: BTreeSet::new(),
-            expanded_scopes: BTreeSet::new(),
+            expanded_capabilities: BTreeMap::new(),
+            expanded_scopes: BTreeMap::new(),
+            superseded_jobs: BTreeSet::new(),
             cancel_requested_jobs: BTreeSet::new(),
             cancel_tokens: BTreeMap::new(),
             retry_attempts: BTreeMap::new(),
@@ -319,9 +321,26 @@ impl SimWorker {
             || !self.in_flight.is_empty()
     }
 
+    /// Return `true` when `job` has been reported as superseded via [`Self::notify_job_retried`].
+    #[inline]
+    #[must_use]
+    pub fn is_superseded(&self, job: JobId) -> bool {
+        self.superseded_jobs.contains(&job)
+    }
+
+    /// Release any once-only capability or scope expansions held by `job` so a
+    /// replacement `Job` can propose them again if `job`'s success report is
+    /// superseded, lost, or refused as stale.
+    pub fn release_expansions_held_by(&mut self, job: JobId) {
+        self.expanded_scopes.retain(|_, holder| *holder != job);
+        self.expanded_capabilities.retain(|_, holder| *holder != job);
+    }
+
     /// Notify this worker that `superseded` moved to `JobPhase::Retried` and optionally
     /// enqueue a resurfaced [`WorkerReport::LateNotification`] for isolation testing.
     pub fn notify_job_retried(&mut self, superseded: JobId) {
+        let _ = self.superseded_jobs.insert(superseded);
+        self.release_expansions_held_by(superseded);
         self.in_flight.retain(|entry| entry.job.job_id != superseded);
         self.ready_reports.push_back(WorkerReport::LateNotification {
             job: superseded,
@@ -494,6 +513,9 @@ impl SimWorker {
         let job_id = job.job_id;
         self.observed_cancel_races += 1;
         let stale_success = self.build_success_report(job, false);
+        // The stale success follows `CancelAcknowledged` and will be refused by
+        // `ObservedNoSuccess`, so release any once-only expansion lock it took.
+        self.release_expansions_held_by(job_id);
         let mut batch = Vec::with_capacity(4);
         if let Some(ack) = self.cancel_ack_report(job_id) {
             batch.push(ack);
@@ -657,15 +679,28 @@ impl SimWorker {
                 .ok()
                 .map(ExpansionProposal::Inline)
         } else if let Some(scope_exp) = self.scope_expansions.get(&cap) {
-            if self.expanded_scopes.insert((dispatched.scope, cap)) {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                self.expanded_scopes.entry((dispatched.scope, cap))
+            {
+                let _ = slot.insert(dispatched.job_id);
                 Some(scope_exp.clone())
             } else {
                 None
             }
         } else {
-            behavior
-                .expansion
-                .filter(|_| !behavior.expand_once || self.expanded_capabilities.insert(cap))
+            behavior.expansion.filter(|_| {
+                if !behavior.expand_once {
+                    return true;
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    self.expanded_capabilities.entry(cap)
+                {
+                    let _ = slot.insert(dispatched.job_id);
+                    true
+                } else {
+                    false
+                }
+            })
         };
 
         let outcome =

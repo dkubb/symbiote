@@ -380,4 +380,90 @@ mod sim_worker {
             }
         }
     }
+
+    mod release_expansions_held_by {
+        use symbiote_runtime::ExpansionProposal;
+
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn releasing_holder_always_allows_replacement_to_propose_once_only_expansion(
+                seed in any::<u64>(),
+                raw_holder in 1u64..=100,
+                raw_replacement in 101u64..=200,
+            ) {
+                let pat = symbiote_atlas::PatternId::try_new("prop/once".to_owned()).ok();
+                if let (Some(pat), Some(holder), Some(replacement)) = (
+                    pat,
+                    JobId::try_from_u64(raw_holder),
+                    JobId::try_from_u64(raw_replacement),
+                ) {
+                    let exp = ExpansionProposal::PatternRef { id: pat, version: None };
+                    let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                    worker.register_capability(
+                        CapabilityId::const_new::<1>(),
+                        CapabilityBehavior::ok("x").with_expansion(exp.clone(), true),
+                    );
+                    let mk = |job_id: JobId| DispatchedJob {
+                        job_id,
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::empty(),
+                        ),
+                        deadline_epoch_ms: None,
+                    };
+                    prop_assert_eq!(worker.dispatch(mk(holder)), Ok(()));
+                    let _ = worker.step_delivery();
+                    drop(worker.poll_report());
+                    let _ = worker.step_delivery();
+                    let first = worker.poll_report();
+                    let first_has_exp = matches!(
+                        first,
+                        Some(WorkerReport::Succeeded { expansion: Some(_), .. })
+                    );
+                    prop_assert!(first_has_exp);
+
+                    worker.release_expansions_held_by(holder);
+                    prop_assert_eq!(worker.dispatch(mk(replacement)), Ok(()));
+                    let _ = worker.step_delivery();
+                    drop(worker.poll_report());
+                    let _ = worker.step_delivery();
+                    let second = worker.poll_report();
+                    let second_has_exp = matches!(
+                        second,
+                        Some(WorkerReport::Succeeded { expansion: Some(ref got), .. })
+                            if *got == exp
+                    );
+                    prop_assert!(second_has_exp);
+                }
+            }
+        }
+    }
+
+    mod is_superseded {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn marks_exactly_notified_job_as_superseded(
+                seed in any::<u64>(),
+                raw_a in 1u64..=100,
+                raw_b in 101u64..=200,
+            ) {
+                if let (Some(a), Some(b)) =
+                    (JobId::try_from_u64(raw_a), JobId::try_from_u64(raw_b))
+                {
+                    let mut worker = SimWorker::new(SimSeed(seed), FaultProfile::clean());
+                    prop_assert!(!worker.is_superseded(a));
+                    prop_assert!(!worker.is_superseded(b));
+                    worker.notify_job_retried(a);
+                    prop_assert!(worker.is_superseded(a));
+                    prop_assert!(!worker.is_superseded(b));
+                }
+            }
+        }
+    }
 }

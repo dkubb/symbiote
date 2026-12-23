@@ -1157,4 +1157,117 @@ mod sim_worker {
             }
         }
     }
+
+    mod release_expansions_held_by {
+        use symbiote_atlas::PatternId;
+
+        use super::*;
+
+        #[test]
+        fn releases_capability_and_scope_expansions_on_superseded_and_stale_cancel_jobs() {
+            let pat = PatternId::try_new("remediation/once".to_owned()).ok();
+            let scope_pat = PatternId::try_new("remediation/scope-once".to_owned()).ok();
+            assert!(pat.is_some());
+            assert!(scope_pat.is_some());
+            let (Some(pat), Some(scope_pat)) = (pat, scope_pat) else {
+                return;
+            };
+            let cap_exp = ExpansionProposal::PatternRef { id: pat, version: None };
+            let scope_exp = ExpansionProposal::PatternRef { id: scope_pat, version: None };
+
+            // Case 1: Ack-first cancel race emits a stale Succeeded report that must NOT
+            // leak the once-only capability or scope expansion lock to subsequent jobs.
+            let mut cancel_worker = SimWorker::new(SimSeed(41), FaultProfile::clean())
+                .with_cancel_race_mode(CancelRaceMode::AlwaysAckFirst);
+            cancel_worker.register_capability(
+                CapabilityId::const_new::<1>(),
+                CapabilityBehavior::ok("c1").with_expansion(cap_exp.clone(), true),
+            );
+            cancel_worker
+                .register_scope_expansion(CapabilityId::const_new::<2>(), scope_exp.clone());
+
+            let cancel_event = EventId::try_new(1, 1).ok();
+            assert!(cancel_event.is_some());
+            let Some(cancel_event) = cancel_event else {
+                return;
+            };
+
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            assert_eq!(cancel_worker.dispatch(dispatched(1, 1, 1)), Ok(()));
+            assert_eq!(cancel_worker.dispatch(dispatched(2, 2, 2)), Ok(()));
+            assert_eq!(cancel_worker.step_delivery(), 2);
+            drop(cancel_worker.poll_report());
+            drop(cancel_worker.poll_report());
+            cancel_worker.send_cancel(j1, CancelSignal::Requested(cancel_event));
+            cancel_worker.send_cancel(j2, CancelSignal::Requested(cancel_event));
+            assert_eq!(cancel_worker.step_delivery(), 6);
+            while cancel_worker.poll_report().is_some() {}
+
+            // Replacement jobs for the same capability and scope must still receive the expansions.
+            assert_eq!(cancel_worker.dispatch(dispatched(3, 1, 1)), Ok(()));
+            assert_eq!(cancel_worker.dispatch(dispatched(4, 2, 2)), Ok(()));
+            assert_eq!(cancel_worker.step_delivery(), 2);
+            drop(cancel_worker.poll_report());
+            drop(cancel_worker.poll_report());
+            assert_eq!(cancel_worker.step_delivery(), 2);
+            let rep3 = cancel_worker.poll_report();
+            let rep4 = cancel_worker.poll_report();
+            assert!(matches!(
+                rep3,
+                Some(WorkerReport::Succeeded { job, expansion: Some(ref exp), .. })
+                    if job == JobId::const_new::<3>() && *exp == cap_exp
+            ));
+            assert!(matches!(
+                rep4,
+                Some(WorkerReport::Succeeded { job, expansion: Some(ref exp), .. })
+                    if job == JobId::const_new::<4>() && *exp == scope_exp
+            ));
+
+            // Case 2: Explicit release_expansions_held_by and notify_job_retried free only
+            // the targeted job's lock without disturbing other holders.
+            assert!(!cancel_worker.is_superseded(JobId::const_new::<3>()));
+            cancel_worker.release_expansions_held_by(JobId::const_new::<99>());
+            // Still held by job 3, so job 5 sees None.
+            assert_eq!(cancel_worker.dispatch(dispatched(5, 1, 1)), Ok(()));
+            assert_eq!(cancel_worker.step_delivery(), 1);
+            drop(cancel_worker.poll_report());
+            assert_eq!(cancel_worker.step_delivery(), 1);
+            assert!(matches!(
+                cancel_worker.poll_report(),
+                Some(WorkerReport::Succeeded { job, expansion: None, .. })
+                    if job == JobId::const_new::<5>()
+            ));
+
+            // Superseding job 3 via notify_job_retried marks it superseded and frees cap_exp.
+            cancel_worker.notify_job_retried(JobId::const_new::<3>());
+            assert!(cancel_worker.is_superseded(JobId::const_new::<3>()));
+            drop(cancel_worker.poll_report()); // LateNotification
+            assert_eq!(cancel_worker.dispatch(dispatched(6, 1, 1)), Ok(()));
+            assert_eq!(cancel_worker.step_delivery(), 1);
+            drop(cancel_worker.poll_report());
+            assert_eq!(cancel_worker.step_delivery(), 1);
+            assert!(matches!(
+                cancel_worker.poll_report(),
+                Some(WorkerReport::Succeeded { job, expansion: Some(ref exp), .. })
+                    if job == JobId::const_new::<6>() && *exp == cap_exp
+            ));
+        }
+    }
+
+    mod is_superseded {
+        use super::*;
+
+        #[test]
+        fn tracks_superseded_jobs_accurately() {
+            let mut worker = SimWorker::new(SimSeed(42), FaultProfile::clean());
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            assert!(!worker.is_superseded(j1));
+            assert!(!worker.is_superseded(j2));
+            worker.notify_job_retried(j1);
+            assert!(worker.is_superseded(j1));
+            assert!(!worker.is_superseded(j2));
+        }
+    }
 }
