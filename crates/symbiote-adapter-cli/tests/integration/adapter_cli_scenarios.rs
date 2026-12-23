@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use core::str::FromStr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
@@ -787,7 +788,11 @@ fn acli_09_concurrent_cli_worker_executes_parallel_jobs_without_blocking_poll() 
 /// Bound to `spec/features/adapter-cli.feature` (`@ACLI-10`).
 #[test]
 fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
-    struct ShellCancelTestSpawner(StdProcessRunner);
+    struct ShellCancelTestSpawner {
+        runner: StdProcessRunner,
+        /// The sibling ends once this file exists.
+        release: PathBuf,
+    }
 
     impl ProcessSpawner for ShellCancelTestSpawner {
         type Handle = StdSpawnedProcess;
@@ -796,13 +801,14 @@ fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
             let script = if spec.stdin.contains("CapabilityId: 2") {
                 "exec sleep 30"
             } else {
-                "sleep 0.05; printf '%s' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"sibling-ok\\\"]}\"}}'"
+                "until [ -e \"$0\" ]; do sleep 0.01; done; printf '%s' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"outcome\\\":1,\\\"context_delta\\\":[\\\"sibling-ok\\\"]}\"}}'"
             };
             let program = ProgramName::from_str("/bin/sh")
                 .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-            let args = CommandArgs::try_new(vec!["-c".to_owned(), script.to_owned()])
+            let release = self.release.display().to_string();
+            let args = CommandArgs::try_new(vec!["-c".to_owned(), script.to_owned(), release])
                 .map_err(|err| ProcessError::IoFailed(err.to_string()))?;
-            self.0.spawn(&CommandSpec {
+            self.runner.spawn(&CommandSpec {
                 program,
                 args,
                 stdin: CommandStdin::empty(),
@@ -811,6 +817,8 @@ fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
         }
     }
 
+    let release = std::env::temp_dir().join(format!("symbiote-acli-10-{}", std::process::id()));
+    drop(std::fs::remove_file(&release));
     let checked = fan_out_join(
         CapabilityId::const_new::<1>(),
         vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
@@ -828,7 +836,7 @@ fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
 
         let worker = ConcurrentCliWorkerPort::new(
             CliProviderConfig::codex(),
-            ShellCancelTestSpawner(StdProcessRunner::new()),
+            ShellCancelTestSpawner { runner: StdProcessRunner::new(), release: release.clone() },
             Vec::new(),
         )
         .with_task_router(router);
@@ -870,9 +878,13 @@ fn acli_10_concurrent_cli_worker_cancels_active_child_while_sibling_succeeds() {
 
         // Cancel the `sleep 30` child process while the sibling is still running.
         drop(coord.request_cancel(JobId::const_new::<2>()).ok()?);
+        std::fs::write(&release, "").ok()?;
 
-        let terminal = drive_concurrent_until_terminal(&mut coord, Duration::from_secs(5))?;
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Less than the `sleep 30`, so the cancel must have ended it.
+        let limit = Duration::from_secs(25);
+        let terminal = drive_concurrent_until_terminal(&mut coord, limit)?;
+        assert!(started.elapsed() < limit);
+        drop(std::fs::remove_file(&release));
         assert_eq!(terminal, TickOutcome::Idle);
         assert_eq!(
             coord.view().job(JobId::const_new::<2>()).map(symbiote_kernel::JobRecord::phase),

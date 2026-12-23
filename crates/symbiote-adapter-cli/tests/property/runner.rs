@@ -1,3 +1,6 @@
+use std::thread;
+use std::time::{Duration, Instant};
+
 use proptest::prelude::*;
 
 use super::{
@@ -6,6 +9,18 @@ use super::{
     ProcessError, ProcessExit, ProcessOutput, ProcessRunner, ProcessStopStatus, ProgramName,
     SessionEscapeStatus, StdinDeliveryState, TerminationProofBasis,
 };
+
+fn reap_real_child(child: &mut crate::runner::OsManagedChild) -> bool {
+    let clock = symbiote_runtime::SystemClock::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if super::kill_and_reap(child, &clock).is_ok() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
 
 mod command_stdin {
     use super::*;
@@ -973,8 +988,7 @@ mod os_process_control {
                         let spawned = control.spawn_child(&spec, &ChildEnvPolicy::minimal());
                         prop_assert!(spawned.is_ok());
                         if let Ok(mut child) = spawned {
-                            let clock = symbiote_runtime::ManualClock::new();
-                            super::super::super::super::kill_and_reap(&mut child, &clock);
+                            prop_assert!(super::super::super::reap_real_child(&mut child));
                         }
                     }
                 }
@@ -994,8 +1008,7 @@ mod os_process_control {
                         && let Ok(mut child) = control.spawn_child(&spec, &ChildEnvPolicy::minimal())
                     {
                         prop_assert!(control.start_stdin(&mut child, &spec.stdin).ok().flatten().is_none());
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1015,8 +1028,7 @@ mod os_process_control {
                     {
                         prop_assert!(control.start_stdout(&mut child).ok().flatten().is_some());
                         prop_assert!(control.start_stdout(&mut child).ok().flatten().is_none());
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1036,8 +1048,7 @@ mod os_process_control {
                     {
                         prop_assert!(control.start_stderr(&mut child).ok().flatten().is_some());
                         prop_assert!(control.start_stderr(&mut child).ok().flatten().is_none());
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1167,8 +1178,7 @@ mod os_managed_child {
                 fn observes_running_while_active(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
                         prop_assert_eq!(child.poll_leader_state().ok(), Some(LeaderPollStatus::Running));
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1184,8 +1194,7 @@ mod os_managed_child {
                 fn returns_none_while_active(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
                         prop_assert_eq!(child.try_wait_exit().ok(), Some(None));
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1201,8 +1210,7 @@ mod os_managed_child {
                 fn signals_process_group_without_error(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
                         prop_assert!(child.kill_process_group().is_ok());
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1218,8 +1226,7 @@ mod os_managed_child {
                 fn kills_direct_child_without_error(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
                         prop_assert!(child.kill_direct_child().is_ok());
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1235,8 +1242,7 @@ mod os_managed_child {
                 fn returns_false_for_live_sleep_child(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
                         prop_assert_eq!(child.probe_group_has_only_zombies().ok(), Some(false));
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1251,8 +1257,7 @@ mod os_managed_child {
                 #[test]
                 fn confirms_no_live_members_after_reap(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                         prop_assert_eq!(
                             child.probe_group_stopped().ok(),
                             Some(GroupProbeStatus::NoLiveMembers)
@@ -1271,8 +1276,7 @@ mod os_managed_child {
                 #[test]
                 fn reports_absent_after_reap(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                         prop_assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
                     }
                 }
@@ -1289,8 +1293,7 @@ mod os_managed_child {
                 fn reports_process_group_only_without_cgroup(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
                         prop_assert_eq!(child.containment_tier(), ContainmentTier::ProcessGroupOnly);
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                     }
                 }
             }
@@ -1305,8 +1308,7 @@ mod os_managed_child {
                 #[test]
                 fn succeeds_after_reap(_seed in any::<u8>()) {
                     if let Some(mut child) = spawn_sleep_child() {
-                        let clock = symbiote_runtime::ManualClock::new();
-                        super::super::super::super::kill_and_reap(&mut child, &clock);
+                        prop_assert!(super::super::super::reap_real_child(&mut child));
                         prop_assert!(child.finalize_containment().is_ok());
                     }
                 }

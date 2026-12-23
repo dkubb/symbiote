@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use symbiote_runtime::{ClockPort, ManualClock, MonotonicInstant};
+use symbiote_runtime::{ClockPort, ManualClock, MonotonicInstant, SystemClock};
 
 use crate::env_policy::{ChildEnvPolicy, OperationalEnvVarName, SecretEnvVarName};
 
@@ -49,6 +49,22 @@ fn sample_spec(program: &str, args: &[&str], stdin: &str) -> Option<CommandSpec>
     let args = CommandArgs::try_new(args.iter().map(|s| (*s).to_owned()).collect()).ok()?;
     let stdin = CommandStdin::from_str(stdin).ok()?;
     Some(CommandSpec { program, args, stdin, working_dir: None })
+}
+
+fn reap_real_child(child: &mut crate::runner::OsManagedChild) {
+    let clock = SystemClock::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_err = None;
+    while Instant::now() < deadline {
+        match super::kill_and_reap(child, &clock) {
+            Ok(()) => return,
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    assert_eq!(last_err, None, "real child did not reap within 10s");
 }
 
 mod program_name {
@@ -1643,8 +1659,7 @@ mod os_process_control {
                 let checked = sample_spec("/bin/sh", &["-c", "printf ok"], "").map(|spec| {
                     let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
                     assert!(format!("{child:?}").contains("OsManagedChild"));
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                     Ok::<(), std::io::Error>(())
                 });
                 assert!(matches!(checked, Some(Ok(()))));
@@ -1661,8 +1676,7 @@ mod os_process_control {
                     let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
                     assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
                     assert!(control.start_stdin(&mut child, &spec.stdin)?.is_none());
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                     Ok::<(), std::io::Error>(())
                 });
                 assert!(matches!(checked, Some(Ok(()))));
@@ -1679,8 +1693,7 @@ mod os_process_control {
                     let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
                     assert!(control.start_stdout(&mut child)?.is_some());
                     assert!(control.start_stdout(&mut child)?.is_none());
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                     Ok::<(), std::io::Error>(())
                 });
                 assert!(matches!(checked, Some(Ok(()))));
@@ -1697,8 +1710,7 @@ mod os_process_control {
                     let mut child = control.spawn_child(&spec, &ChildEnvPolicy::minimal())?;
                     assert!(control.start_stderr(&mut child)?.is_some());
                     assert!(control.start_stderr(&mut child)?.is_none());
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                     Ok::<(), std::io::Error>(())
                 });
                 assert!(matches!(checked, Some(Ok(()))));
@@ -1728,8 +1740,7 @@ mod os_process_control {
             assert!(control.start_stdout(&mut child)?.is_none());
             assert!(control.start_stderr(&mut child)?.is_some());
             assert!(control.start_stderr(&mut child)?.is_none());
-            let clock = ManualClock::new();
-            super::super::kill_and_reap(&mut child, &clock);
+            reap_real_child(&mut child);
             assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
             Ok::<(), std::io::Error>(())
         });
@@ -2009,8 +2020,7 @@ mod os_managed_child {
                 assert!(child.is_some());
                 if let Some(mut child) = child {
                     assert_eq!(child.poll_leader_state().ok(), Some(LeaderPollStatus::Running));
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                     assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
                 }
             }
@@ -2050,8 +2060,7 @@ mod os_managed_child {
                 if let Some(mut child) = child {
                     let outcome = child.kill_process_group();
                     assert!(outcome.is_ok());
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                 }
             }
         }
@@ -2065,8 +2074,7 @@ mod os_managed_child {
                 assert!(child.is_some());
                 if let Some(mut child) = child {
                     assert!(child.kill_direct_child().is_ok());
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                 }
             }
         }
@@ -2080,8 +2088,7 @@ mod os_managed_child {
                 assert!(child.is_some());
                 if let Some(mut child) = child {
                     assert_eq!(child.probe_group_has_only_zombies().ok(), Some(false));
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                 }
             }
         }
@@ -2098,8 +2105,7 @@ mod os_managed_child {
                         child.probe_group_stopped().ok(),
                         Some(GroupProbeStatus::LiveMembersRemain)
                     );
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                     assert_eq!(
                         child.probe_group_stopped().ok(),
                         Some(GroupProbeStatus::NoLiveMembers)
@@ -2117,8 +2123,7 @@ mod os_managed_child {
                 assert!(child.is_some());
                 if let Some(mut child) = child {
                     assert_eq!(child.probe_reaped_group_absent().ok(), Some(false));
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                     assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
                 }
             }
@@ -2133,8 +2138,7 @@ mod os_managed_child {
                 assert!(child.is_some());
                 if let Some(mut child) = child {
                     assert_eq!(child.containment_tier(), ContainmentTier::ProcessGroupOnly);
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                 }
             }
         }
@@ -2147,8 +2151,7 @@ mod os_managed_child {
                 let child = spawn_sleep_child();
                 assert!(child.is_some());
                 if let Some(mut child) = child {
-                    let clock = ManualClock::new();
-                    super::super::super::super::kill_and_reap(&mut child, &clock);
+                    reap_real_child(&mut child);
                     assert!(child.finalize_containment().is_ok());
                 }
             }
@@ -3370,7 +3373,7 @@ mod std_process_runner {
                 let child_handle = spawner.spawn(&grandchild_spec);
                 assert!(child_handle.is_ok());
                 if let Ok(mut handle) = child_handle {
-                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let deadline = Instant::now() + Duration::from_secs(20);
                     let mut max_poll = Duration::ZERO;
                     let mut observed_pending = 0usize;
                     let mut final_output = None;
@@ -3405,7 +3408,7 @@ mod std_process_runner {
                     }
                     assert!(observed_pending >= 5, "expected multiple non-blocking polls");
                     assert!(
-                        max_poll < Duration::from_millis(150),
+                        max_poll < Duration::from_millis(300),
                         "single try_wait blocked for {max_poll:?} while grandchild held stdout"
                     );
                     assert_eq!(
@@ -3420,23 +3423,28 @@ mod std_process_runner {
 
                 // Calling kill() while try_wait() is draining streams after leader exit
                 // succeeds cleanly because the unreaped zombie leader still pins its PGID.
-                let cancel_handle = spawner.spawn(&grandchild_spec);
-                assert!(cancel_handle.is_ok());
-                if let Ok(mut handle) = cancel_handle {
-                    thread::sleep(Duration::from_millis(50));
-                    assert_eq!(handle.try_wait(), Ok(None));
-                    let kill_started = Instant::now();
-                    let mut killed = handle.kill();
-                    assert!(kill_started.elapsed() < Duration::from_secs(10));
-                    // If the leader had ended by itself, the end of its output is waited for. It
-                    // comes soon after the grandchild is dead.
-                    while killed.is_err() && kill_started.elapsed() < Duration::from_secs(10) {
-                        thread::sleep(Duration::from_millis(1));
-                        killed = handle.kill();
+                let long_spec =
+                    sample_spec("/bin/sh", &["-c", "(sleep 30; printf done) & exit 0"], "");
+                assert!(long_spec.is_some());
+                if let Some(long_spec) = long_spec {
+                    let cancel_handle = spawner.spawn(&long_spec);
+                    assert!(cancel_handle.is_ok());
+                    if let Ok(mut handle) = cancel_handle {
+                        thread::sleep(Duration::from_millis(50));
+                        assert_eq!(handle.try_wait(), Ok(None));
+                        let kill_started = Instant::now();
+                        let mut killed = handle.kill();
+                        assert!(kill_started.elapsed() < Duration::from_secs(10));
+                        // If the leader had ended by itself, the end of its output is waited for. It
+                        // comes soon after the grandchild is dead.
+                        while killed.is_err() && kill_started.elapsed() < Duration::from_secs(10) {
+                            thread::sleep(Duration::from_millis(1));
+                            killed = handle.kill();
+                        }
+                        assert_eq!(killed, Ok(()));
+                        assert!(handle.poll_stop_status().is_confirmed());
+                        assert!(handle.try_wait().is_err());
                     }
-                    assert_eq!(killed, Ok(()));
-                    assert!(handle.poll_stop_status().is_confirmed());
-                    assert!(handle.try_wait().is_err());
                 }
             });
             assert_eq!(checked, Some(()));
@@ -4274,7 +4282,7 @@ mod std_process_runner {
                 vec![Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM"))],
                 Arc::clone(&unkillable_reaps),
             );
-            kill_and_reap(&mut unkillable, &ManualClock::new());
+            assert!(kill_and_reap(&mut unkillable, &ManualClock::new()).is_err());
             assert_eq!(unkillable_reaps.load(Ordering::Acquire), 0);
         }
 

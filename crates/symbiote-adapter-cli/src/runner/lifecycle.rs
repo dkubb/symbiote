@@ -903,7 +903,11 @@ pub(super) fn cleanup_managed_on_init_error<C: ManagedChildPort, Clk: ClockPort>
 }
 
 #[cfg(test)]
-pub(super) fn kill_and_reap<C: ManagedChildPort, Clk: ClockPort>(child: &mut C, clock: &Clk) {
+pub(super) fn kill_and_reap<C: ManagedChildPort, Clk: ClockPort>(
+    child: &mut C,
+    clock: &Clk,
+) -> Result<(), ProcessError> {
     let mut state = ChildReapState::Unreaped;
-    drop(reap_after_group_kill(child, &mut state, clock, &mut false));
+    reap_after_group_kill(child, &mut state, clock, &mut false)?;
+    Ok(())
 }
