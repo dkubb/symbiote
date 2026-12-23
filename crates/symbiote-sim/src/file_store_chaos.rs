@@ -1234,6 +1234,526 @@ pub fn run_durable_artifact_and_hostile_fs_track(
     })
 }
 
+/// Verification summary returned by [`run_power_loss_chaos_track`].
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerLossChaosReport {
+    /// Seed controlling directory durability mode, crash sampling, and replay checks.
+    pub seed: SimSeed,
+    /// Directory durability model exercised (`Posix` on even seeds, `Journaled` on odd seeds).
+    pub dir_order: crate::power_loss::DirOrder,
+    /// Number of sampled post-power-loss disk images recovered and driven to completion.
+    pub crash_images_recovered: usize,
+    /// Number of `StorageFull` (`ENOSPC`) sync-failure probes verified fail-closed with clean retry.
+    pub enospc_probes_verified: usize,
+    /// Total randomized causal linearizations verified across recovered sessions.
+    pub confluence_trials_passed: usize,
+}
+
+#[cfg(unix)]
+fn sorted_dir_names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(dir)
+        .ok()
+        .map_or_default(|rd| rd.flatten().map(|entry| entry.file_name()).collect());
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+fn fail_first_sync_storage_full<R>(body: impl FnOnce() -> R) -> R {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use symbiote_runtime::sync_probe::with_sync;
+
+    let fail_first = Rc::new(Cell::new(true));
+    let fail_flag = Rc::clone(&fail_first);
+    with_sync(
+        Rc::new(move |_| {
+            if fail_flag.replace(false) {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            } else {
+                Ok(())
+            }
+        }),
+        body,
+    )
+}
+
+#[cfg(unix)]
+fn probe_enospc_logs(
+    persistence: &SessionPersistence<crate::ports::SimTempIdPort>,
+    enospc_dir: &Path,
+    failure: &mut Option<&'static str>,
+) -> usize {
+    use symbiote_event_log::EventId;
+
+    use crate::oracle::{EnospcProbeOutcome, verify_enospc_probe_outcome};
+    use crate::power_loss::is_sync_explained_error;
+
+    let ev_store_opt = persistence.open_event_log().ok();
+    let eid_opt = EventId::try_new(1, 1).ok();
+    record_check(
+        failure,
+        all_true(&[ev_store_opt.is_some(), eid_opt.is_some()]),
+        "enospc_ev_setup",
+    );
+    let mut verified = ev_store_opt.zip(eid_opt).map_or(0, |(mut ev_store, eid)| {
+        let before = sorted_dir_names(enospc_dir);
+        let full_res =
+            fail_first_sync_storage_full(|| ev_store.persist_rejected(eid, "enospc-probe"));
+        let explained = full_res.as_ref().err().is_some_and(|err| {
+            is_sync_explained_error(&SimError::Runtime(RuntimeError::Store(*err)))
+        });
+        let no_leftover = sorted_dir_names(enospc_dir) == before;
+        let retry_ok = ev_store.persist_rejected(eid, "enospc-probe").is_ok();
+        drop(ev_store);
+        let reopen_ok = persistence
+            .open_event_log()
+            .and_then(|s| s.load_snapshot())
+            .is_ok_and(|snap| snap.rejected == vec![eid]);
+        let outcome = EnospcProbeOutcome {
+            full_disk_write: full_res,
+            no_leftover_files: no_leftover,
+            retry_after_free_ok: retry_ok,
+            reopen_parity_ok: reopen_ok,
+        };
+        record_check(
+            failure,
+            all_true(&[explained, verify_enospc_probe_outcome(outcome).is_ok()]),
+            "enospc_event_log_probe",
+        );
+        1
+    });
+
+    let ctx_open = persistence.open_context_log::<String>().ok();
+    let ctx_val = Context::try_new(vec!["enospc-ctx".to_owned()]).ok();
+    record_check(failure, all_true(&[ctx_open.is_some(), ctx_val.is_some()]), "enospc_ctx_setup");
+    verified += ctx_open.zip(ctx_val).map_or(0, |((mut ctx_log, _), ctx)| {
+        let cid = ContextId::const_new::<1>();
+        let before = sorted_dir_names(enospc_dir);
+        let full_res = fail_first_sync_storage_full(|| ctx_log.persist_context(cid, &ctx));
+        let no_leftover = sorted_dir_names(enospc_dir) == before;
+        let retry_ok = ctx_log.persist_context(cid, &ctx).is_ok();
+        drop(ctx_log);
+        let reopen_ok = persistence
+            .open_context_log::<String>()
+            .is_ok_and(|(_, store)| store.get(cid) == Some(&ctx));
+        let outcome = EnospcProbeOutcome {
+            full_disk_write: full_res,
+            no_leftover_files: no_leftover,
+            retry_after_free_ok: retry_ok,
+            reopen_parity_ok: reopen_ok,
+        };
+        record_check(
+            failure,
+            verify_enospc_probe_outcome(outcome).is_ok(),
+            "enospc_context_log_probe",
+        );
+        1
+    });
+    verified
+}
+
+#[cfg(unix)]
+fn probe_enospc_storage_full_on_persistence(
+    base_dir: &Path,
+    failure: &mut Option<&'static str>,
+) -> usize {
+    use core::num::NonZeroU32;
+    use std::rc::Rc;
+
+    use symbiote_runtime::sync_probe::with_sync;
+
+    use crate::oracle::{EnospcProbeOutcome, verify_enospc_probe_outcome};
+    use crate::ports::SimTempIdPort;
+
+    let enospc_dir = base_dir.join("enospc");
+    let temp_port = SimTempIdPort::new(&enospc_dir, NonZeroU32::MIN);
+    let opened = SessionPersistence::open_with_temp_id(&enospc_dir, temp_port).ok();
+    record_check(failure, opened.is_some(), "enospc_open_persistence");
+    opened.map_or(0, |persistence| {
+        let mut verified = probe_enospc_logs(&persistence, &enospc_dir, failure);
+
+        let mut contexts: ContextStore<String> = ContextStore::new();
+        let _ = Context::try_new(vec!["snap-item".to_owned()]).map(|c| contexts.intern(c));
+        let before = sorted_dir_names(&enospc_dir);
+        let full_res =
+            with_sync(Rc::new(|_| Err(io::Error::from(io::ErrorKind::StorageFull))), || {
+                persistence.save_contexts(&contexts)
+            });
+        let no_leftover = sorted_dir_names(&enospc_dir) == before;
+        let retry_ok = persistence.save_contexts(&contexts).is_ok();
+        let reopen_ok =
+            persistence.load_contexts::<String>().is_ok_and(|loaded| loaded == contexts);
+        let outcome = EnospcProbeOutcome {
+            full_disk_write: full_res,
+            no_leftover_files: no_leftover,
+            retry_after_free_ok: retry_ok,
+            reopen_parity_ok: reopen_ok,
+        };
+        record_check(
+            failure,
+            verify_enospc_probe_outcome(outcome).is_ok(),
+            "enospc_save_contexts_probe",
+        );
+        verified += 1;
+        verified
+    })
+}
+
+#[cfg(unix)]
+type PowerCrashCoordinator = Coordinator<
+    String,
+    FileEventLogStore,
+    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    SimWorker,
+    DeterministicEnv,
+    CausalFifoRanker,
+    FileContextLog,
+    InMemoryArtifactStore,
+>;
+
+#[cfg(unix)]
+fn reconcile_power_crash_in_flight_jobs(
+    coord: &mut PowerCrashCoordinator,
+    snap: &EventLogSnapshot,
+    failure: &mut Option<&'static str>,
+) {
+    let unowned: Vec<(symbiote_kernel::JobId, symbiote_kernel::JobPhase)> = snap
+        .accepted
+        .iter()
+        .filter_map(|acc| match acc.payload() {
+            Fact::JobCreated { job, .. } => coord.view().job(*job).map(|rec| (*job, rec.phase())),
+            Fact::SessionStarted { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => None,
+        })
+        .collect();
+    for (job_id, phase) in unowned {
+        let is_in_flight = matches!(
+            phase,
+            symbiote_kernel::JobPhase::Submitted | symbiote_kernel::JobPhase::Running
+        );
+        let needs_retry = is_in_flight || phase == symbiote_kernel::JobPhase::InDoubt;
+        if is_in_flight {
+            record_check(failure, coord.mark_in_doubt(job_id).is_ok(), "power_crash_mark_in_doubt");
+        }
+        if needs_retry {
+            let ev_id =
+                coord.view().current_retry_evidence(job_id).first().copied().or_else(|| {
+                    coord
+                        .record_retry_evidence(
+                            job_id,
+                            symbiote_kernel::RetrySafetyEvidence::explicit_policy(
+                                symbiote_kernel::RetryWitnessId::from(job_id),
+                            ),
+                        )
+                        .ok()
+                        .map(|acc| acc.id())
+                });
+            let retried_ok = ev_id.is_some_and(|eid| coord.retry_job(job_id, eid).is_ok());
+            record_check(failure, retried_ok, "power_crash_retry_in_doubt");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn recover_and_finish_power_crash(
+    crash: &crate::power_loss::PowerCrash,
+    crash_dir: &Path,
+    seed: u64,
+    expected_items: &[String],
+    failure: &mut Option<&'static str>,
+) -> usize {
+    use core::num::NonZeroU32;
+
+    use crate::ports::SimTempIdPort;
+
+    record_check(failure, crash.write_to(crash_dir).is_ok(), "power_crash_materialize");
+    let temp_port = SimTempIdPort::new(crash_dir, NonZeroU32::MIN);
+    let session_dir = crash_dir.join("session");
+    let opened = SessionPersistence::open_with_temp_id(&session_dir, temp_port).ok();
+    record_check(failure, opened.is_some(), "power_crash_reopen");
+    opened.map_or(0, |persistence| {
+        let state = persistence.open_event_log().ok().and_then(|ev| {
+            ev.load_snapshot().ok().and_then(|snap| {
+                persistence
+                    .open_context_log::<String>()
+                    .ok()
+                    .map(|(ctx_log, ctx_store)| (ev, snap, ctx_log, ctx_store))
+            })
+        });
+        record_check(failure, state.is_some(), "power_crash_load_logs");
+        state.map_or(0, |(ev_store, snap, ctx_log, ctx_store)| {
+            record_check(
+                failure,
+                snap.accepted.len() >= crash.acknowledged(),
+                "power_crash_acknowledged_facts_preserved",
+            );
+            if snap.accepted.is_empty() {
+                return 0;
+            }
+            let worker = DemoScenario::build_worker(SimSeed(seed ^ 0xbeef), FaultProfile::clean());
+            let recovered = Coordinator::recover_with_context_sink(
+                ev_store,
+                DemoScenario::build_catalog(),
+                worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                ctx_store,
+                ctx_log,
+            )
+            .ok();
+            record_check(failure, recovered.is_some(), "power_crash_coordinator_recover");
+            recovered.map_or(0, |mut coord| {
+                reconcile_power_crash_in_flight_jobs(&mut coord, &snap, failure);
+                let mut exit_tokens = Vec::new();
+                for _ in 0..MAX_FS_TICKS {
+                    match coord.tick().ok() {
+                        Some(TickOutcome::Completed(tokens)) => {
+                            exit_tokens = tokens;
+                            break;
+                        }
+                        Some(TickOutcome::Progressed(accepted)) => {
+                            notify_retried_worker(coord.worker_mut(), accepted.payload());
+                        }
+                        Some(
+                            TickOutcome::Blocked(_)
+                            | TickOutcome::ReportRefused { .. }
+                            | TickOutcome::ReportDropped { .. }
+                            | TickOutcome::Stuck(_)
+                            | TickOutcome::Idle,
+                        )
+                        | None => {
+                            let _ = coord.worker_mut().step_delivery();
+                        }
+                    }
+                }
+                let final_items = exit_tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|c| c.items().to_vec());
+                let final_snap = load_snapshot_for_sim(coord.store()).ok();
+                let conf = final_snap
+                    .as_ref()
+                    .and_then(|s| {
+                        verify_replay_confluence_with_contexts(
+                            s,
+                            coord.contexts(),
+                            seed ^ 0x4242,
+                            4,
+                        )
+                        .ok()
+                    })
+                    .map_or(0, |r| r.trials_passed);
+                record_check(
+                    failure,
+                    all_true(&[
+                        final_items == expected_items,
+                        check_no_stranded_jobs(coord.view()).is_ok(),
+                        check_worker_ownership_on_completion(coord.worker(), coord.view()).is_ok(),
+                        conf == 4,
+                    ]),
+                    "power_crash_resumed_completion",
+                );
+                conf
+            })
+        })
+    })
+}
+
+#[cfg(unix)]
+fn record_live_power_loss_crashes(
+    live_root: &Path,
+    dir_order: crate::power_loss::DirOrder,
+    seed: u64,
+    failure: &mut Option<&'static str>,
+) -> Vec<crate::power_loss::PowerCrash> {
+    use core::num::NonZeroU32;
+
+    use crate::ports::SimTempIdPort;
+    use crate::power_loss::PowerRecorder;
+
+    let session_dir = live_root.join("session");
+    let root_ok = fs::create_dir_all(&session_dir).is_ok();
+    let recorder_opt = PowerRecorder::with_order(live_root, dir_order, seed, 3).ok();
+    let workflow_opt = DemoScenario::build_workflow();
+    let init_opt = Context::try_new(vec!["goal".to_owned()]).ok();
+    record_check(
+        failure,
+        all_true(&[root_ok, recorder_opt.is_some(), workflow_opt.is_some(), init_opt.is_some()]),
+        "power_loss_live_setup",
+    );
+    recorder_opt.zip(workflow_opt.zip(init_opt)).map_or_else(
+        Vec::new,
+        |(recorder, (workflow, init_ctx))| {
+            let temp_port = std::sync::Arc::new(SimTempIdPort::new(&session_dir, NonZeroU32::MIN));
+            let opened = recorder
+                .run(|| SessionPersistence::open_with_temp_id(&session_dir, temp_port))
+                .ok();
+            record_check(failure, opened.is_some(), "power_loss_open_session");
+            let () = opened.map_or((), |persistence| {
+                let parts = recorder
+                    .run(|| {
+                        persistence.open_event_log().and_then(|ev| {
+                            persistence.open_context_log::<String>().and_then(
+                                |(ctx_log, ctx_store)| {
+                                    persistence
+                                        .open_artifact_store()
+                                        .map(|art| (ev, ctx_log, ctx_store, art))
+                                },
+                            )
+                        })
+                    })
+                    .ok();
+                record_check(failure, parts.is_some(), "power_loss_open_stores");
+                let () = parts.map_or((), |(ev_store, ctx_log, ctx_store, mut art_store)| {
+                    let worker = DemoScenario::build_worker(SimSeed(seed), FaultProfile::clean());
+                    let mut coord = Coordinator::with_context_sink(
+                        ev_store,
+                        DemoScenario::build_catalog(),
+                        worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+                        ctx_store,
+                        ctx_log,
+                    );
+                    let started = recorder
+                        .run(|| {
+                            coord.start_session(
+                                SessionId::const_new::<1>(),
+                                workflow.clone(),
+                                init_ctx.clone(),
+                                GuardTag::const_new::<1>(),
+                            )
+                        })
+                        .is_ok();
+                    record_check(failure, started, "power_loss_start_session");
+                    recorder.acknowledge(coord.view().event_log().accepted().len());
+                    let art_ok = recorder.run(|| art_store.put(b"power-loss-artifact")).is_ok();
+                    record_check(failure, art_ok, "power_loss_put_artifact");
+                    for _ in 0..MAX_FS_TICKS {
+                        match recorder.run(|| coord.tick()).ok() {
+                            Some(TickOutcome::Completed(_)) => {
+                                let snap_ok = recorder
+                                    .run(|| persistence.save_contexts(coord.contexts()))
+                                    .is_ok();
+                                record_check(failure, snap_ok, "power_loss_save_contexts");
+                                recorder.acknowledge(coord.view().event_log().accepted().len());
+                                break;
+                            }
+                            Some(TickOutcome::Progressed(accepted)) => {
+                                notify_retried_worker(coord.worker_mut(), accepted.payload());
+                                let accepted_len = coord.view().event_log().accepted().len();
+                                recorder.acknowledge(accepted_len);
+                                if accepted_len == 4 {
+                                    let snap_ok = recorder
+                                        .run(|| persistence.save_contexts(coord.contexts()))
+                                        .is_ok();
+                                    record_check(failure, snap_ok, "power_loss_mid_save_contexts");
+                                }
+                            }
+                            Some(
+                                TickOutcome::Blocked(_)
+                                | TickOutcome::ReportRefused { .. }
+                                | TickOutcome::ReportDropped { .. }
+                                | TickOutcome::Stuck(_)
+                                | TickOutcome::Idle,
+                            )
+                            | None => {
+                                let _ = coord.worker_mut().step_delivery();
+                            }
+                        }
+                    }
+                });
+            });
+            recorder.crashes().unwrap_or_default()
+        },
+    )
+}
+
+/// Execute the runtime `SessionPersistence` power-loss and `StorageFull`
+/// (`ENOSPC`) DST track using `sync_probe` and [`crate::ports::SimTempIdPort`].
+///
+/// Records every durable file/directory sync across a `DemoScenario` run under
+/// both `DirOrder::Posix` (even seeds) and `DirOrder::Journaled` (odd seeds),
+/// verifies three `StorageFull` rollback/retry/reopen probes via
+/// [`crate::oracle::verify_enospc_probe_outcome`], and recovers every sampled
+/// post-power-loss disk image to the exact canonical exit context and replay
+/// confluence.
+///
+/// # Errors
+///
+/// Returns [`SimError`] if any power-loss recovery drops an acknowledged fact,
+/// refuses a legal post-crash disk, fails replay confluence, or fails an ENOSPC
+/// rollback/retry oracle.
+#[cfg(unix)]
+pub fn run_power_loss_chaos_track(seed: u64) -> Result<PowerLossChaosReport, SimError> {
+    use crate::power_loss::DirOrder;
+
+    let mut failure = None;
+    let dir_order = if seed.is_multiple_of(2) { DirOrder::Posix } else { DirOrder::Journaled };
+    let expected_items: Vec<String> =
+        EXPECTED_DEMO_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+    let temp_opt = TempSessionDir::create_in(
+        &std::env::temp_dir(),
+        "power-loss",
+        seed,
+        &TEMP_DIR_SEQ,
+        MAX_TEMP_DIR_ATTEMPTS,
+    )
+    .ok();
+    record_check(&mut failure, temp_opt.is_some(), "power_loss_temp_dir");
+    let (recovered_count, enospc_verified, confluence_total) = temp_opt.map_or((0, 0, 0), |temp| {
+        let enospc_verified = probe_enospc_storage_full_on_persistence(temp.path(), &mut failure);
+        let crashes = record_live_power_loss_crashes(
+            &temp.path().join("live"),
+            dir_order,
+            seed,
+            &mut failure,
+        );
+        record_check(&mut failure, !crashes.is_empty(), "power_loss_crashes_sampled");
+        let mut confluence_total = 0usize;
+        for (idx, crash) in crashes.iter().enumerate() {
+            let crash_dir = temp.path().join(format!("crash-{idx}"));
+            confluence_total += recover_and_finish_power_crash(
+                crash,
+                &crash_dir,
+                seed.wrapping_add(u64::try_from(idx).unwrap_or(0)),
+                &expected_items,
+                &mut failure,
+            );
+        }
+        (crashes.len(), enospc_verified, confluence_total)
+    });
+
+    finish_oracle(failure).map(|()| PowerLossChaosReport {
+        seed: SimSeed(seed),
+        dir_order,
+        crash_images_recovered: recovered_count,
+        enospc_probes_verified: enospc_verified,
+        confluence_trials_passed: confluence_total,
+    })
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/file_store_chaos.rs"]
 mod tests;

@@ -45,6 +45,8 @@ mod oracle;
 mod plan_atlas_tracks;
 mod plan_chaos;
 mod ports;
+#[cfg(all(feature = "file-store", unix))]
+mod power_loss;
 #[cfg(feature = "adapters")]
 mod process_control_chaos;
 mod rng;
@@ -109,6 +111,8 @@ pub use crate::file_store_chaos::{
     DurableArtifactHostileFsReport, FileStoreChaosReport,
     run_durable_artifact_and_hostile_fs_track, run_file_store_chaos,
 };
+#[cfg(all(feature = "file-store", unix))]
+pub use crate::file_store_chaos::{PowerLossChaosReport, run_power_loss_chaos_track};
 pub use crate::generator::{
     GEN_CAPACITIES, GEN_DIRECT_EXIT_PATTERN, GEN_TERMINAL_SPLICE_PATTERN, GeneratedChaosReport,
     GeneratedWorld, compose_serial, generate_world, generate_world_with_seeds,
@@ -164,6 +168,10 @@ pub use crate::ports::{
 pub use crate::ports::{
     SimCgroupV2Fs, SimChildScript, SimHttpTransport, SimManagedChild, SimOutputPlan,
     SimProcessControlPort, SimProcessRunner, SimSetsidBehavior, SimStdinPlan,
+};
+#[cfg(all(feature = "file-store", unix))]
+pub use crate::power_loss::{
+    DirOrder, PowerCrash, PowerDisk, PowerNode, PowerRecorder, is_sync_explained_error,
 };
 #[cfg(feature = "adapters")]
 pub use crate::process_control_chaos::{

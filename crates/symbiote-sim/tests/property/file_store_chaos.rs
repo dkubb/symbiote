@@ -97,3 +97,22 @@ mod run_durable_artifact_and_hostile_fs_track {
         }
     }
 }
+
+#[cfg(unix)]
+mod run_power_loss_chaos_track {
+    use proptest::prelude::*;
+
+    use super::super::run_power_loss_chaos_track;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn reproduces_identical_power_loss_report_for_any_seed(seed in any::<u64>()) {
+            let a = run_power_loss_chaos_track(seed);
+            let b = run_power_loss_chaos_track(seed);
+            prop_assert_eq!(&a, &b);
+            prop_assert!(a.is_ok(), "seed {seed} failed: {a:?}");
+        }
+    }
+}

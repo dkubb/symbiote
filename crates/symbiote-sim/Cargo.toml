@@ -17,7 +17,7 @@ verify = true
 [features]
 default    = ["adapters", "file-store"]
 adapters   = ["dep:serde_json", "dep:symbiote-adapter-cli", "dep:symbiote-adapter-llm"]
-file-store = ["symbiote-runtime/serde"]
+file-store = ["symbiote-runtime/serde", "symbiote-runtime/sync-probe"]
 proptest   = ["dep:proptest", "symbiote-plan/proptest"]
 verus    = [
     "verin/verus",

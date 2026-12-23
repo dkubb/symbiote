@@ -171,3 +171,23 @@ mod run_durable_artifact_and_hostile_fs_track {
         }
     }
 }
+
+#[cfg(unix)]
+mod run_power_loss_chaos_track {
+    use super::super::run_power_loss_chaos_track;
+    use crate::power_loss::DirOrder;
+
+    #[test]
+    fn recovers_posix_and_journaled_post_crash_disks_and_enospc_probes() {
+        for (seed, expected_order) in [(1u64, DirOrder::Journaled), (2u64, DirOrder::Posix)] {
+            let rep = run_power_loss_chaos_track(seed);
+            assert!(rep.is_ok(), "power-loss seed {seed} failed: {rep:?}");
+            if let Ok(r) = rep {
+                assert_eq!(r.dir_order, expected_order);
+                assert_eq!(r.crash_images_recovered, 3);
+                assert_eq!(r.enospc_probes_verified, 3);
+                assert!(r.confluence_trials_passed >= 4);
+            }
+        }
+    }
+}
