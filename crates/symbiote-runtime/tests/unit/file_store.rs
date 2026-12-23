@@ -24,6 +24,7 @@ use crate::domain::{
     StoreCapacityResource, StoreCausalRefusalKind, StoreErrorKind, StoreIdentityTarget,
     StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
 };
+use crate::event_ledger::EventLedger;
 use crate::event_store::{
     ContextStoreSink, EventLogSnapshot, EventLogStore, StoreCausalViolation,
     StoreContextIntegrityError, StoreError,
@@ -1690,7 +1691,8 @@ mod file_event_log_store {
             // Live persist_rejected enforces both caps before writing to disk.
             let dir = TempSessionDir::new("rejected-caps").ok()?;
             let mut store = FileEventLogStore::open(dir.path()).ok()?;
-            store.max_rejected_events = symbiote_event_log::EventCapacity::const_new::<1>();
+            store.events =
+                EventLedger::with_limits(symbiote_event_log::EventCapacity::const_new::<1>(), 1024);
             assert_eq!(store.persist_rejected(r1, "abcd"), Ok(()));
             assert_eq!(
                 store.persist_rejected(r2, "x"),
@@ -1701,8 +1703,11 @@ mod file_event_log_store {
             );
             assert_eq!(store.rejected_reasons().len(), 1);
 
-            store.max_rejected_events = symbiote_event_log::EventCapacity::const_new::<10>();
-            store.max_rejected_reason_bytes = 6;
+            let bytes_dir = TempSessionDir::new("rejected-byte-cap").ok()?;
+            let mut store = FileEventLogStore::open(bytes_dir.path()).ok()?;
+            store.events =
+                EventLedger::with_limits(symbiote_event_log::EventCapacity::const_new::<10>(), 6);
+            assert_eq!(store.persist_rejected(r1, "abcd"), Ok(()));
             assert_eq!(
                 store.persist_rejected(r2, "efgh"),
                 Err(StoreError::CapacityExceeded {
@@ -1927,11 +1932,7 @@ mod file_event_log_store {
 
             let mut store = FileEventLogStore::open(dir.path()).ok()?;
             let cap1 = symbiote_event_log::EventCapacity::const_new::<1>();
-            store.causal_log = symbiote_event_log::EventLog::with_limits(
-                symbiote_event_log::EventCapacity::MAX,
-                cap1,
-            );
-            store.max_rejected_events = cap1;
+            store.events = EventLedger::with_limits(cap1, 1024);
             assert_eq!(store.persist_rejected(rej_id, "at cap"), Ok(()));
 
             let res = store.persist_accepted(&ev2_missing_cause);

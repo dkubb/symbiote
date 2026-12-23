@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 
 use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{Context, ContextId};
-use symbiote_event_log::{
-    Accepted, CausalDepth, EventCapacity, EventId, EventLog, Proposal, Refusal,
-};
+use symbiote_event_log::{Accepted, CausalDepth, EventCapacity, EventId, Refusal};
 use symbiote_kernel::{Fact, FailureKind, JobId};
 use symbiote_petri::GuardTag;
 
@@ -18,6 +16,7 @@ use crate::domain::{
     StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError,
     StoreRollbackPhase, StoreUnsupportedOperation, UnsupportedFormatVersion, WorkerReportDigest,
 };
+use crate::event_ledger::{AdmitMode, EventLedger, RejectedEntry};
 use crate::worker::ExpansionProposal;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one
@@ -64,29 +63,6 @@ pub(crate) fn bound_rejected_reason(reason: &str) -> &str {
         end = idx + ch.len_utf8();
     }
     raw_capped
-}
-
-pub(crate) fn check_rejected_bounds(
-    current_count: usize,
-    current_bytes: usize,
-    reason_len: usize,
-    max_events: EventCapacity,
-    max_bytes: usize,
-) -> Result<usize, StoreError> {
-    if current_count >= max_events.as_usize() {
-        return Err(StoreError::CapacityExceeded {
-            resource: StoreCapacityResource::RejectedEvents,
-            limit: max_events.as_usize(),
-        });
-    }
-    let next_bytes = current_bytes.saturating_add(reason_len);
-    if next_bytes > max_bytes {
-        return Err(StoreError::CapacityExceeded {
-            resource: StoreCapacityResource::RejectedReasonBytes,
-            limit: max_bytes,
-        });
-    }
-    Ok(next_bytes)
 }
 
 /// Durable snapshot of accepted [`Fact`]s and permanently rejected [`EventId`]s.
@@ -685,11 +661,7 @@ impl<Item> ContextStoreSink<Item> for NoopContextSink {
 /// [`MAX_REJECTED_REASON_TOTAL_BYTES`] bounds as durable file storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InMemoryEventLogStore {
-    causal_log: EventLog<Fact>,
-    rejected: Vec<(EventId, String)>,
-    rejected_reason_bytes: usize,
-    max_rejected_events: EventCapacity,
-    max_rejected_reason_bytes: usize,
+    events: EventLedger,
     report_cursor_records: usize,
     max_report_cursor_records: usize,
     accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
@@ -720,11 +692,7 @@ impl InMemoryEventLogStore {
         max_rejected_reason_bytes: usize,
     ) -> Self {
         Self {
-            causal_log: EventLog::with_limits(EventCapacity::MAX, max_rejected_events),
-            rejected: Vec::new(),
-            rejected_reason_bytes: 0,
-            max_rejected_events,
-            max_rejected_reason_bytes,
+            events: EventLedger::with_limits(max_rejected_events, max_rejected_reason_bytes),
             report_cursor_records: 0,
             max_report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             accepted_metadata: BTreeMap::new(),
@@ -744,30 +712,27 @@ impl InMemoryEventLogStore {
     #[inline]
     #[must_use]
     pub fn accepted(&self) -> &[Accepted<Fact>] {
-        self.causal_log.accepted()
+        self.events.accepted()
     }
 
     /// Borrow all persisted `(EventId, reason)` refusal pairs in append order.
     #[inline]
     #[must_use]
     pub fn rejected_reasons(&self) -> &[(EventId, String)] {
-        &self.rejected
+        self.events.rejected_reasons()
     }
 
     /// Return `true` when zero accepted or rejected events have been persisted.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.causal_log.is_empty() && self.rejected.is_empty()
+        self.events.is_empty()
     }
 }
 
 impl EventLogStore for InMemoryEventLogStore {
     fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-        Ok(EventLogSnapshot {
-            accepted: self.causal_log.accepted().to_vec(),
-            rejected: self.rejected.iter().map(|(id, _)| *id).collect(),
-        })
+        Ok(self.events.snapshot())
     }
 
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
@@ -781,50 +746,23 @@ impl EventLogStore for InMemoryEventLogStore {
     ) -> Result<(), StoreError> {
         validate_accepted_report_metadata(event, metadata).map_err(StoreError::InvalidRecord)?;
         let id = event.id();
-        if self.causal_log.contains_accepted(id) || self.causal_log.contains_rejected(id) {
+        if self.events.contains(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
-        let expected_depth = event.depth();
-        match self.causal_log.admit_with_persist(
-            Proposal::new(id, event.payload().clone()),
-            |_, _| Ok::<(), core::convert::Infallible>(()),
-            |decision| match decision {
-                Ok(validated) => {
-                    if validated.depth() != expected_depth {
-                        return Err(StoreError::CausalViolation(
-                            StoreCausalViolation::CausalDepthMismatch {
-                                id,
-                                expected: validated.depth(),
-                                actual: expected_depth,
-                            },
-                        ));
-                    }
-                    Ok(())
-                }
-                Err((_, refusal)) => {
-                    Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
-                        id,
-                        kind: causal_refusal_kind(refusal),
-                    }))
-                }
-            },
-        )? {
-            Ok(_) => {
-                if !metadata.is_empty() {
-                    drop(self.accepted_metadata.insert(id, metadata.clone()));
-                }
-                if let Some((job, next_expected)) = metadata.job_report_cursor {
-                    advance_cursor(&mut self.job_report_cursors, job, next_expected);
-                }
-                Ok(())
-            }
-            Err(refusal) => {
-                Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
-                    id,
-                    kind: causal_refusal_kind(&refusal),
-                }))
-            }
+        drop(self.events.admit(
+            id,
+            event.payload().clone(),
+            event.depth(),
+            AdmitMode::Live,
+            &mut || Ok(()),
+        )?);
+        if !metadata.is_empty() {
+            drop(self.accepted_metadata.insert(id, metadata.clone()));
         }
+        if let Some((job, next_expected)) = metadata.job_report_cursor {
+            advance_cursor(&mut self.job_report_cursors, job, next_expected);
+        }
+        Ok(())
     }
 
     fn accepted_report_metadata(&self, event_id: EventId) -> Option<AcceptedReportMetadata> {
@@ -842,26 +780,17 @@ impl EventLogStore for InMemoryEventLogStore {
         cursor: Option<(JobId, JobReportCursor)>,
     ) -> Result<(), StoreError> {
         validate_rejected_cursor(id, cursor).map_err(StoreError::InvalidRecord)?;
-        if self.causal_log.contains_accepted(id) {
-            return Err(StoreError::DuplicateEvent(id));
-        }
-        if self.causal_log.contains_rejected(id) {
-            if let Some((job, next_expected)) = cursor {
-                return self.persist_job_report_cursor(job, next_expected);
+        match self.events.rejected_entry(id)? {
+            RejectedEntry::AlreadyAccepted => return Err(StoreError::DuplicateEvent(id)),
+            RejectedEntry::AlreadyRejected => {
+                return cursor.map_or(Ok(()), |(job, next_expected)| {
+                    self.persist_job_report_cursor(job, next_expected)
+                });
             }
-            return Ok(());
+            RejectedEntry::Fresh(fresh) => {
+                fresh.reserve(bound_rejected_reason(reason).to_owned())?.commit();
+            }
         }
-        let bounded_reason = bound_rejected_reason(reason);
-        let next_reason_bytes = check_rejected_bounds(
-            self.rejected.len(),
-            self.rejected_reason_bytes,
-            bounded_reason.len(),
-            self.max_rejected_events,
-            self.max_rejected_reason_bytes,
-        )?;
-        let _ = self.causal_log.record_rejected(id);
-        self.rejected.push((id, bounded_reason.to_owned()));
-        self.rejected_reason_bytes = next_reason_bytes;
         if let Some((job, next_expected)) = cursor {
             advance_cursor(&mut self.job_report_cursors, job, next_expected);
         }

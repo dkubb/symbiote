@@ -17,18 +17,18 @@ use symbiote_context::{
     Context, ContextError, ContextId, ContextItemBytes, ContextStore, MAX_CONTEXT_STORE_ENTRIES,
     MAX_CONTEXT_TOTAL_BYTES,
 };
-use symbiote_event_log::{Accepted, EventCapacity, EventId, EventLog, Proposal};
+use symbiote_event_log::{Accepted, EventCapacity, EventId};
 use symbiote_kernel::{Fact, JobId};
 
 use crate::domain::{
     FormatVersion, InvalidRecordReason, JobReportCursor, LogTailHealth, StoreCapacityResource,
     StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
 };
+use crate::event_ledger::{AdmitMode, EventLedger, RejectedEntry};
 use crate::event_store::{
     AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore,
-    MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS, StoreCausalViolation,
-    StoreContextIntegrityError, StoreError, advance_cursor, bound_rejected_reason,
-    causal_refusal_kind, check_rejected_bounds, validate_accepted_report_metadata,
+    MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS, StoreContextIntegrityError,
+    StoreError, advance_cursor, bound_rejected_reason, validate_accepted_report_metadata,
     validate_rejected_cursor,
 };
 
@@ -152,13 +152,9 @@ pub struct FileEventLogStore {
     committed_len: u64,
     poisoned: bool,
     max_line_bytes: usize,
-    max_rejected_events: EventCapacity,
-    max_rejected_reason_bytes: usize,
     report_cursor_records: usize,
     max_report_cursor_records: usize,
-    causal_log: EventLog<Fact>,
-    rejected: Vec<(EventId, String)>,
-    rejected_reason_bytes: usize,
+    events: EventLedger,
     accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
     job_report_cursors: BTreeMap<JobId, JobReportCursor>,
 }
@@ -249,13 +245,9 @@ impl FileEventLogStore {
             committed_len: replayed.committed_len,
             poisoned: false,
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
-            max_rejected_events: EventCapacity::MAX,
-            max_rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
             report_cursor_records: replayed.report_cursor_records,
             max_report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
-            causal_log: replayed.causal_log,
-            rejected: replayed.rejected,
-            rejected_reason_bytes: replayed.rejected_reason_bytes,
+            events: replayed.events,
             accepted_metadata: replayed.accepted_metadata,
             job_report_cursors: replayed.job_report_cursors,
         }
@@ -333,13 +325,7 @@ impl FileEventLogStore {
             },
             TrailingLinePolicy::IgnoreIncomplete,
         )?;
-        Ok((
-            EventLogSnapshot {
-                accepted: replayed.causal_log.accepted().to_vec(),
-                rejected: replayed.rejected.into_iter().map(|(id, _)| id).collect(),
-            },
-            replayed.tail_health,
-        ))
+        Ok((replayed.events.snapshot(), replayed.tail_health))
     }
 
     const fn ensure_not_poisoned(&self) -> Result<(), StoreError> {
@@ -400,21 +386,21 @@ impl FileEventLogStore {
     #[inline]
     #[must_use]
     pub fn accepted(&self) -> &[Accepted<Fact>] {
-        self.causal_log.accepted()
+        self.events.accepted()
     }
 
     /// Borrow all durably persisted `(EventId, reason)` refusal pairs in append order.
     #[inline]
     #[must_use]
     pub fn rejected_reasons(&self) -> &[(EventId, String)] {
-        &self.rejected
+        self.events.rejected_reasons()
     }
 
     /// Return `true` when zero accepted or rejected events have been persisted.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.causal_log.is_empty() && self.rejected.is_empty()
+        self.events.is_empty()
     }
 
     /// Return `true` when a failed write rollback poisoned this store against further mutations.
@@ -427,10 +413,7 @@ impl FileEventLogStore {
 
 impl EventLogStore for FileEventLogStore {
     fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
-        Ok(EventLogSnapshot {
-            accepted: self.causal_log.accepted().to_vec(),
-            rejected: self.rejected.iter().map(|(id, _)| *id).collect(),
-        })
+        Ok(self.events.snapshot())
     }
 
     fn persist_accepted(&mut self, event: &Accepted<Fact>) -> Result<(), StoreError> {
@@ -445,66 +428,41 @@ impl EventLogStore for FileEventLogStore {
         self.ensure_not_poisoned()?;
         validate_accepted_report_metadata(event, metadata).map_err(StoreError::InvalidRecord)?;
         let id = event.id();
-        if self.causal_log.contains_accepted(id) || self.causal_log.contains_rejected(id) {
+        if self.events.contains(id) {
             return Err(StoreError::DuplicateEvent(id));
         }
-        let expected_depth = event.depth();
         let max_line_bytes = self.max_line_bytes;
         let file = &mut self.file;
         let committed_len = &mut self.committed_len;
         let poisoned = &mut self.poisoned;
-        match self.causal_log.admit_with_persist(
-            Proposal::new(id, event.payload().clone()),
-            |_, _| Ok::<(), core::convert::Infallible>(()),
-            |decision| match decision {
-                Ok(validated) => {
-                    if validated.depth() != expected_depth {
-                        return Err(StoreError::CausalViolation(
-                            StoreCausalViolation::CausalDepthMismatch {
-                                id,
-                                expected: validated.depth(),
-                                actual: expected_depth,
-                            },
-                        ));
-                    }
-                    let line = encode_jsonl_line(
-                        &EventLogLineRef::Accepted {
-                            format_version: FormatVersion::CURRENT,
-                            event,
-                            report_digest: metadata.report_digest.map(WorkerReportDigestWire::from),
-                            expansion_identity: metadata.expansion_identity.as_ref(),
-                            resolved_pattern: metadata.resolved_pattern.as_ref(),
-                            succeeded_outcome: metadata.succeeded_outcome,
-                            job_report_cursor: metadata.job_report_cursor,
-                        },
-                        max_line_bytes,
-                    )?;
-                    append_file_bytes(file, committed_len, poisoned, StoreKind::EventLog, &line)
-                }
-                Err((_, refusal)) => {
-                    Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
-                        id,
-                        kind: causal_refusal_kind(refusal),
-                    }))
-                }
+        drop(self.events.admit(
+            id,
+            event.payload().clone(),
+            event.depth(),
+            AdmitMode::Live,
+            &mut || {
+                let line = encode_jsonl_line(
+                    &EventLogLineRef::Accepted {
+                        format_version: FormatVersion::CURRENT,
+                        event,
+                        report_digest: metadata.report_digest.map(WorkerReportDigestWire::from),
+                        expansion_identity: metadata.expansion_identity.as_ref(),
+                        resolved_pattern: metadata.resolved_pattern.as_ref(),
+                        succeeded_outcome: metadata.succeeded_outcome,
+                        job_report_cursor: metadata.job_report_cursor,
+                    },
+                    max_line_bytes,
+                )?;
+                append_file_bytes(file, committed_len, poisoned, StoreKind::EventLog, &line)
             },
-        )? {
-            Ok(_) => {
-                if !metadata.is_empty() {
-                    drop(self.accepted_metadata.insert(id, metadata.clone()));
-                }
-                if let Some((job, next_expected)) = metadata.job_report_cursor {
-                    advance_cursor(&mut self.job_report_cursors, job, next_expected);
-                }
-                Ok(())
-            }
-            Err(refusal) => {
-                Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
-                    id,
-                    kind: causal_refusal_kind(&refusal),
-                }))
-            }
+        )?);
+        if !metadata.is_empty() {
+            drop(self.accepted_metadata.insert(id, metadata.clone()));
         }
+        if let Some((job, next_expected)) = metadata.job_report_cursor {
+            advance_cursor(&mut self.job_report_cursors, job, next_expected);
+        }
+        Ok(())
     }
 
     fn accepted_report_metadata(&self, event_id: EventId) -> Option<AcceptedReportMetadata> {
@@ -523,31 +481,31 @@ impl EventLogStore for FileEventLogStore {
     ) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
         validate_rejected_cursor(id, cursor).map_err(StoreError::InvalidRecord)?;
-        if self.causal_log.contains_accepted(id) {
-            return Err(StoreError::DuplicateEvent(id));
-        }
-        if self.causal_log.contains_rejected(id) {
-            if let Some((job, next_expected)) = cursor {
-                return self.persist_job_report_cursor(job, next_expected);
+        match self.events.rejected_entry(id)? {
+            RejectedEntry::AlreadyAccepted => return Err(StoreError::DuplicateEvent(id)),
+            RejectedEntry::AlreadyRejected => {
+                return cursor.map_or(Ok(()), |(job, next_expected)| {
+                    self.persist_job_report_cursor(job, next_expected)
+                });
             }
-            return Ok(());
+            RejectedEntry::Fresh(fresh) => {
+                let (bounded_reason, line) = encode_rejected_line_bounded(
+                    id,
+                    bound_rejected_reason(reason),
+                    cursor,
+                    self.max_line_bytes,
+                )?;
+                let slot = fresh.reserve(bounded_reason)?;
+                append_file_bytes(
+                    &mut self.file,
+                    &mut self.committed_len,
+                    &mut self.poisoned,
+                    StoreKind::EventLog,
+                    &line,
+                )?;
+                slot.commit();
+            }
         }
-        let prebounded_reason = bound_rejected_reason(reason);
-        let (bounded_reason, line) =
-            encode_rejected_line_bounded(id, prebounded_reason, cursor, self.max_line_bytes)?;
-        let next_reason_bytes = check_rejected_bounds(
-            self.rejected.len(),
-            self.rejected_reason_bytes,
-            bounded_reason.len(),
-            self.max_rejected_events,
-            self.max_rejected_reason_bytes,
-        )?;
-        self.append_with_op(line.len(), |file| {
-            file.write_all(&line).and_then(|()| file.sync_data())
-        })?;
-        let _ = self.causal_log.record_rejected(id);
-        self.rejected.push((id, bounded_reason));
-        self.rejected_reason_bytes = next_reason_bytes;
         if let Some((job, next_expected)) = cursor {
             advance_cursor(&mut self.job_report_cursors, job, next_expected);
         }
@@ -1623,10 +1581,7 @@ impl SessionPersistence {
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
     {
         let replayed = self.open_and_replay_existing_session_logs::<Item>().map_err(E::from)?;
-        let snapshot = EventLogSnapshot {
-            accepted: replayed.replayed_events.causal_log.accepted().to_vec(),
-            rejected: replayed.replayed_events.rejected.iter().map(|(id, _)| *id).collect(),
-        };
+        let snapshot = replayed.replayed_events.events.snapshot();
         guard(&replayed.canonical_dir, &snapshot, &replayed.replayed_contexts.store)?;
         Self::materialize_prepared_session_logs(
             replayed,

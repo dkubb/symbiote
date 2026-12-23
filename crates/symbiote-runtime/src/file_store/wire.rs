@@ -7,7 +7,7 @@ use std::path::Path;
 
 use symbiote_atlas::{PatternId, PatternVersion};
 use symbiote_context::{Context, ContextId, ContextItemBytes, ContextStore};
-use symbiote_event_log::{Accepted, CausalDepth, EventCapacity, EventId, EventLog};
+use symbiote_event_log::{Accepted, CausalDepth, EventCapacity, EventId};
 use symbiote_kernel::{Fact, JobId};
 use symbiote_petri::GuardTag;
 
@@ -15,9 +15,10 @@ use crate::domain::{
     CorruptLogReason, FormatVersion, InvalidRecordReason, JobReportCursor, LogTailHealth,
     PersistedArtifactKind, StoreCapacityResource, StoreIoOp, WorkerReportDigest,
 };
+use crate::event_ledger::{AdmitMode, EventLedger, RejectedEntry};
 use crate::event_store::{
-    AcceptedReportMetadata, ExpansionProposalIdentity, StoreError, advance_cursor,
-    check_rejected_bounds, validate_accepted_report_metadata, validate_rejected_cursor,
+    AcceptedReportMetadata, ExpansionProposalIdentity, MAX_REJECTED_REASON_TOTAL_BYTES, StoreError,
+    advance_cursor, validate_accepted_report_metadata, validate_rejected_cursor,
 };
 use crate::format_version::{FormatVersionProbeError, probe_json_format_version};
 
@@ -137,9 +138,7 @@ pub(super) enum EventLogLine {
 }
 
 pub(super) struct ReplayedLog {
-    pub(super) causal_log: EventLog<Fact>,
-    pub(super) rejected: Vec<(EventId, String)>,
-    pub(super) rejected_reason_bytes: usize,
+    pub(super) events: EventLedger,
     pub(super) report_cursor_records: usize,
     pub(super) accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
     pub(super) job_report_cursors: BTreeMap<JobId, JobReportCursor>,
@@ -149,14 +148,12 @@ pub(super) struct ReplayedLog {
 
 impl ReplayedLog {
     pub(super) const fn empty() -> Self {
-        Self::with_rejected_capacity(EventCapacity::MAX)
+        Self::with_rejected_limits(EventCapacity::MAX, MAX_REJECTED_REASON_TOTAL_BYTES)
     }
 
-    pub(super) const fn with_rejected_capacity(max_rejected: EventCapacity) -> Self {
+    const fn with_rejected_limits(max_rejected: EventCapacity, max_reason_bytes: usize) -> Self {
         Self {
-            causal_log: EventLog::with_limits(EventCapacity::MAX, max_rejected),
-            rejected: Vec::new(),
-            rejected_reason_bytes: 0,
+            events: EventLedger::with_limits(max_rejected, max_reason_bytes),
             report_cursor_records: 0,
             accepted_metadata: BTreeMap::new(),
             job_report_cursors: BTreeMap::new(),
@@ -254,7 +251,8 @@ fn parse_event_log_reader_with_policy_dyn(
     limits: EventLogReplayLimits,
     trailing_policy: TrailingLinePolicy,
 ) -> Result<ReplayedLog, StoreError> {
-    let mut replayed = ReplayedLog::with_rejected_capacity(limits.rejected_events);
+    let mut replayed =
+        ReplayedLog::with_rejected_limits(limits.rejected_events, limits.rejected_reason_bytes);
     let mut line_num = 0usize;
 
     loop {
@@ -295,29 +293,20 @@ fn apply_replayed_accepted_line(
     metadata: AcceptedReportMetadata,
     line_num: usize,
 ) -> Result<(), StoreError> {
-    if replayed.causal_log.contains_accepted(event.id)
-        || replayed.causal_log.contains_rejected(event.id)
-    {
+    if replayed.events.contains(event.id) {
         return Err(StoreError::CorruptLog {
             artifact: PersistedArtifactKind::EventLog,
             reason: CorruptLogReason::DuplicateEventId,
             line: Some(line_num),
         });
     }
-    let restored = replayed.causal_log.restore_accepted(event.id, event.payload).map_err(|_| {
-        StoreError::CorruptLog {
-            artifact: PersistedArtifactKind::EventLog,
-            reason: CorruptLogReason::InvalidCausalEvent,
-            line: Some(line_num),
-        }
-    })?;
-    if restored.depth() != event.depth {
-        return Err(StoreError::CorruptLog {
-            artifact: PersistedArtifactKind::EventLog,
-            reason: CorruptLogReason::CausalDepthMismatch,
-            line: Some(line_num),
-        });
-    }
+    let restored = replayed.events.admit(
+        event.id,
+        event.payload,
+        event.depth,
+        AdmitMode::Replay { line: line_num },
+        &mut || Ok(()),
+    )?;
     validate_accepted_report_metadata(&restored, &metadata).map_err(|_| {
         StoreError::CorruptLog {
             artifact: PersistedArtifactKind::EventLog,
@@ -370,24 +359,14 @@ pub(super) fn apply_replayed_event_log_line(
                     line: Some(line_num),
                 }
             })?;
-            if replayed.causal_log.contains_accepted(id)
-                || replayed.causal_log.contains_rejected(id)
-            {
+            let RejectedEntry::Fresh(fresh) = replayed.events.rejected_entry(id)? else {
                 return Err(StoreError::CorruptLog {
                     artifact: PersistedArtifactKind::EventLog,
                     reason: CorruptLogReason::DuplicateRejectedEventId,
                     line: Some(line_num),
                 });
-            }
-            replayed.rejected_reason_bytes = check_rejected_bounds(
-                replayed.rejected.len(),
-                replayed.rejected_reason_bytes,
-                reason.len(),
-                limits.rejected_events,
-                limits.rejected_reason_bytes,
-            )?;
-            let _ = replayed.causal_log.record_rejected(id);
-            replayed.rejected.push((id, reason));
+            };
+            fresh.reserve(reason)?.commit();
             if let Some((job, next_expected)) = job_report_cursor {
                 advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
             }

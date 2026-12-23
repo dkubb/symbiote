@@ -1042,7 +1042,7 @@ mod in_memory_event_log_store {
                 store.persist_accepted(&created),
                 Err(StoreError::CausalViolation(StoreCausalViolation::InvalidCausalEvent {
                     id: created.id(),
-                    kind: StoreCausalRefusalKind::CapacityExceeded,
+                    kind: StoreCausalRefusalKind::MissingCause,
                 }))
             );
             assert_eq!(store.accepted(), []);
@@ -1157,6 +1157,10 @@ mod in_memory_event_log_store {
                     &symbiote_event_log::Refusal::RepeatedRejectedId(id),
                 ),
                 StoreCausalRefusalKind::RepeatedRejectedId
+            );
+            assert_eq!(
+                super::super::causal_refusal_kind(&symbiote_event_log::Refusal::CapacityExceeded),
+                StoreCausalRefusalKind::CapacityExceeded
             );
             Some(())
         })();
