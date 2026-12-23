@@ -4810,4 +4810,227 @@ mod strict_default_oracles {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    #[test]
+    fn simulated_crash_sentinel_rejects_arbitrary_panics_and_renders_all_payloads() {
+        use std::panic::{catch_unwind, resume_unwind};
+
+        use crate::oracle::{
+            SimulatedCrash, panic_payload_text, run_until_simulated_crash, simulate_crash,
+        };
+
+        assert_eq!(run_until_simulated_crash(|| 42u8), Ok(42u8));
+        let crashed = run_until_simulated_crash(|| -> u8 { simulate_crash() });
+        assert!(crashed.is_err());
+        if let Err(token) = crashed {
+            let token_copy: SimulatedCrash = token;
+            assert_eq!(token, token_copy);
+            assert_ne!(format!("{token:?}"), "");
+        }
+
+        // Negative control: arbitrary product panics must propagate, NEVER count as SimulatedCrash.
+        let str_panic = catch_unwind(|| {
+            run_until_simulated_crash(|| -> u8 { resume_unwind(Box::new("bug-str")) })
+        });
+        assert_eq!(
+            str_panic.map_err(|payload| panic_payload_text(&*payload)),
+            Err("bug-str".to_owned())
+        );
+
+        let string_panic = catch_unwind(|| {
+            run_until_simulated_crash(|| -> u8 { resume_unwind(Box::new(format!("bug-{}", 99))) })
+        });
+        assert_eq!(
+            string_panic.map_err(|payload| panic_payload_text(&*payload)),
+            Err("bug-99".to_owned())
+        );
+
+        let non_string_panic = catch_unwind(|| {
+            run_until_simulated_crash(|| -> u8 { resume_unwind(Box::new(123u32)) })
+        });
+        assert_eq!(
+            non_string_panic.map_err(|payload| panic_payload_text(&*payload)),
+            Err("non-string panic payload".to_owned())
+        );
+    }
+
+    #[test]
+    fn partial_secret_echo_and_exact_redaction_oracles_reject_partial_leaks() {
+        use crate::oracle::{check_exact_redacted_format, check_no_partial_secret_echo};
+
+        let secret = "sk-live-9f8e7d6c5b4a";
+        // Clean output passes.
+        assert_eq!(
+            check_no_partial_secret_echo(&["clean <redacted 20 bytes>"], &[secret, "short"], 6),
+            Ok(())
+        );
+        // Zero fragment length checks full match only.
+        assert_eq!(check_no_partial_secret_echo(&["prefix sk-live"], &[secret], 0), Ok(()));
+        // Negative controls: prefix, suffix, and interior slice leaks all fail closed.
+        assert_eq!(
+            check_no_partial_secret_echo(&["ok", "leaked sk-liv"], &[secret], 6),
+            Err(OracleError::SecretEchoDetected { output_index: 1 })
+        );
+        assert_eq!(
+            check_no_partial_secret_echo(&["full: sk-live-9f8e7d6c5b4a"], &[secret], 6),
+            Err(OracleError::SecretEchoDetected { output_index: 0 })
+        );
+        assert_eq!(
+            check_no_partial_secret_echo(&["dropped first: k-live-9f8e7d6c5b4a"], &[secret], 6),
+            Err(OracleError::SecretEchoDetected { output_index: 0 })
+        );
+        assert_eq!(
+            check_no_partial_secret_echo(&["tail 6c5b4a"], &[secret], 6),
+            Err(OracleError::SecretEchoDetected { output_index: 0 })
+        );
+
+        // Exact redaction format check catches any Display or Debug drift.
+        assert_eq!(
+            check_exact_redacted_format(
+                "<redacted 20 bytes>",
+                "CommandStdin(<redacted 20 bytes>)",
+                "<redacted 20 bytes>",
+                "CommandStdin(<redacted 20 bytes>)",
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_exact_redacted_format(
+                "k-live-9f8e7d6c5b4a",
+                "CommandStdin(<redacted 20 bytes>)",
+                "<redacted 20 bytes>",
+                "CommandStdin(<redacted 20 bytes>)",
+            ),
+            Err(OracleError::SecretEchoDetected { output_index: 0 })
+        );
+        assert_eq!(
+            check_exact_redacted_format(
+                "<redacted 20 bytes>",
+                "CommandStdin(k-live-9f8e7d6c5b4a)",
+                "<redacted 20 bytes>",
+                "CommandStdin(<redacted 20 bytes>)",
+            ),
+            Err(OracleError::SecretEchoDetected { output_index: 1 })
+        );
+    }
+
+    #[test]
+    fn enospc_probe_oracle_requires_genuine_storage_full_and_clean_recovery() {
+        use symbiote_runtime::{StoreError, StoreIoErrorKind, StoreIoOp};
+
+        use crate::oracle::{
+            EnospcProbeOutcome, is_enospc_store_error, verify_enospc_probe_outcome,
+        };
+
+        let storage_full =
+            StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::StorageFull };
+        let other_io =
+            StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::PermissionDenied };
+
+        assert!(is_enospc_store_error(&storage_full));
+        assert!(!is_enospc_store_error(&other_io));
+        assert!(!is_enospc_store_error(&StoreError::LockHeld));
+
+        let passing = EnospcProbeOutcome {
+            full_disk_write: Err(storage_full),
+            no_leftover_files: true,
+            retry_after_free_ok: true,
+            reopen_parity_ok: true,
+        };
+        assert_eq!(verify_enospc_probe_outcome(passing), Ok(()));
+
+        // Negative controls: every single defect class must fail closed.
+        assert_eq!(
+            verify_enospc_probe_outcome(EnospcProbeOutcome { full_disk_write: Ok(()), ..passing }),
+            Err(OracleError::StateMismatch { field: "enospc_write_succeeded_on_full_disk" })
+        );
+        assert_eq!(
+            verify_enospc_probe_outcome(EnospcProbeOutcome {
+                full_disk_write: Err(other_io),
+                ..passing
+            }),
+            Err(OracleError::StateMismatch { field: "enospc_failed_for_non_storage_full_reason" })
+        );
+        assert_eq!(
+            verify_enospc_probe_outcome(EnospcProbeOutcome { no_leftover_files: false, ..passing }),
+            Err(OracleError::StateMismatch { field: "enospc_leftover_files_after_failure" })
+        );
+        assert_eq!(
+            verify_enospc_probe_outcome(EnospcProbeOutcome {
+                retry_after_free_ok: false,
+                ..passing
+            }),
+            Err(OracleError::StateMismatch { field: "enospc_retry_after_free_failed" })
+        );
+        assert_eq!(
+            verify_enospc_probe_outcome(EnospcProbeOutcome { reopen_parity_ok: false, ..passing }),
+            Err(OracleError::StateMismatch { field: "enospc_reopen_parity_mismatch" })
+        );
+    }
+
+    #[test]
+    fn process_group_probe_and_scoped_path_leak_oracles_isolate_errors_and_unrelated_writes() {
+        use std::path::PathBuf;
+
+        use crate::oracle::{
+            ProcessGroupProbeStatus, check_scoped_paths_not_created,
+            classify_process_group_probe_exit, collect_absent_relative_paths,
+        };
+
+        assert_eq!(classify_process_group_probe_exit(Some(0)), Ok(ProcessGroupProbeStatus::Alive));
+        assert_eq!(classify_process_group_probe_exit(Some(1)), Ok(ProcessGroupProbeStatus::Dead));
+        // Negative controls: usage error (e.g. dash exit 2) or signal death NEVER reads as Dead.
+        assert_eq!(
+            classify_process_group_probe_exit(Some(2)),
+            Err(OracleError::StateMismatch { field: "process_group_probe_error" })
+        );
+        assert_eq!(
+            classify_process_group_probe_exit(None),
+            Err(OracleError::StateMismatch { field: "process_group_probe_error" })
+        );
+
+        #[cfg(unix)]
+        {
+            use crate::oracle::probe_process_group_alive;
+
+            // Missing shell fails closed with spawn error instead of Dead.
+            assert_eq!(
+                probe_process_group_alive("/nonexistent-symbiote-probe-shell", 0),
+                Err(OracleError::StateMismatch { field: "process_group_probe_spawn" })
+            );
+            // POSIX `kill -0 -0` checks our own process group and reports Alive.
+            assert_eq!(probe_process_group_alive("/bin/sh", 0), Ok(ProcessGroupProbeStatus::Alive));
+            // Exit status 1 reports Dead.
+            let false_bin = if std::path::Path::new("/usr/bin/false").exists() {
+                "/usr/bin/false"
+            } else {
+                "/bin/false"
+            };
+            assert_eq!(probe_process_group_alive(false_bin, 0), Ok(ProcessGroupProbeStatus::Dead));
+        }
+
+        // Scoped path-leak checks ignore unrelated existing paths and catch targeted creations.
+        let pid = std::process::id();
+        let target_rel = format!("symbiote-sim-nonexistent-scoped-{pid}.tmp");
+        let argv = vec![
+            "   ".to_owned(),
+            format!("--state-dir={target_rel}"),
+            "/absolute/ignored/path".to_owned(),
+        ];
+        let absent = collect_absent_relative_paths(&argv);
+        assert!(absent.contains(&PathBuf::from(&target_rel)));
+        assert_eq!(check_scoped_paths_not_created(&absent), Ok(()));
+
+        // Negative control: creating a tracked path in temp_dir triggers failure without touching workspace.
+        let leak_path = std::env::temp_dir().join(format!("symbiote-sim-scoped-leak-{pid}.tmp"));
+        drop(std::fs::remove_file(&leak_path));
+        assert_eq!(check_scoped_paths_not_created(std::slice::from_ref(&leak_path)), Ok(()));
+        let created = std::fs::write(&leak_path, b"leak");
+        assert!(created.is_ok());
+        assert_eq!(
+            check_scoped_paths_not_created(std::slice::from_ref(&leak_path)),
+            Err(OracleError::StateMismatch { field: "scoped_path_leaked_outside_scratch" })
+        );
+        drop(std::fs::remove_file(&leak_path));
+    }
 }

@@ -133,14 +133,20 @@ pub use crate::nested_terminal_chaos::{
     NestedTerminalChaosScenario, NestedTerminalReport, PATTERN_NT_L2_SIDE_SPLICE,
     run_nested_terminal_chaos_scenario,
 };
+#[cfg(unix)]
+pub use crate::oracle::probe_process_group_alive;
 pub use crate::oracle::{
-    ConfluenceReport, FaultFiredCounts, FaultFiredFloor, InvariantOracle, OracleError,
-    StateFingerprint, check_cancel_lineage, check_disjoint_event_ids, check_fingerprint_match,
-    check_last_submission_ranked_prefix, check_min_faults_fired, check_no_secret_echo,
-    check_no_stranded_jobs, check_ranked_prefix, check_splice_isolation, check_step_invariants,
+    ConfluenceReport, EnospcProbeOutcome, FaultFiredCounts, FaultFiredFloor, InvariantOracle,
+    OracleError, ProcessGroupProbeStatus, SimulatedCrash, StateFingerprint, check_cancel_lineage,
+    check_disjoint_event_ids, check_exact_redacted_format, check_fingerprint_match,
+    check_last_submission_ranked_prefix, check_min_faults_fired, check_no_partial_secret_echo,
+    check_no_secret_echo, check_no_stranded_jobs, check_ranked_prefix,
+    check_scoped_paths_not_created, check_splice_isolation, check_step_invariants,
     check_step_invariants_with_contexts, check_store_parity, check_worker_clean_on_completion,
-    check_worker_ownership_on_completion, check_working_dir_contract, verify_producer_provenance,
-    verify_replay_confluence, verify_replay_confluence_with_contexts,
+    check_worker_ownership_on_completion, check_working_dir_contract,
+    classify_process_group_probe_exit, collect_absent_relative_paths, is_enospc_store_error,
+    panic_payload_text, run_until_simulated_crash, simulate_crash, verify_enospc_probe_outcome,
+    verify_producer_provenance, verify_replay_confluence, verify_replay_confluence_with_contexts,
 };
 pub use crate::plan_atlas_tracks::{
     AtlasRoutingReport, PlanDagOracleReport, PlanGrammarReport,

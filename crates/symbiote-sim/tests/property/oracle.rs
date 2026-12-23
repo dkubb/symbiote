@@ -328,6 +328,33 @@ mod strict_default_oracles {
             let all_met = (0..6).all(|i| obs[i] >= min[i]);
             prop_assert_eq!(check_min_faults_fired(counts, floor).is_ok(), all_met);
         }
+
+        #[test]
+        fn partial_secret_echo_catches_any_six_char_slice(
+            secret in "[A-Z0-9]{8,16}",
+            offset in 0usize..=10,
+        ) {
+            use super::super::check_no_partial_secret_echo;
+
+            let max_off = secret.len() - 6;
+            let start = offset.min(max_off);
+            let slice = &secret[start..start + 6];
+            let leaked = format!("prefix {slice} suffix");
+            let res = check_no_partial_secret_echo(&[leaked.as_str()], &[secret.as_str()], 6);
+            prop_assert!(res.is_err());
+        }
+
+        #[test]
+        fn process_group_probe_exit_classification_fails_closed_on_errors(code in -10i32..=10) {
+            use super::super::{ProcessGroupProbeStatus, classify_process_group_probe_exit};
+
+            let res = classify_process_group_probe_exit(Some(code));
+            match code {
+                0 => prop_assert_eq!(res, Ok(ProcessGroupProbeStatus::Alive)),
+                1 => prop_assert_eq!(res, Ok(ProcessGroupProbeStatus::Dead)),
+                _ => prop_assert!(res.is_err()),
+            }
+        }
     }
 }
 

@@ -850,6 +850,248 @@ pub fn check_no_secret_echo(outputs: &[&str], secrets: &[&str]) -> Result<(), Or
     Ok(())
 }
 
+/// Verify that neither a full secret nor any contiguous fragment of length
+/// `min_fragment_len` characters from any non-empty secret in `secrets` appears
+/// in `outputs`.
+///
+/// Catches partial-secret redaction leaks (such as truncated prefixes, suffixes,
+/// or off-by-one slices) that full-canary substring checks miss.
+///
+/// # Errors
+///
+/// Returns [`OracleError::SecretEchoDetected`] naming the first offending output index.
+pub fn check_no_partial_secret_echo(
+    outputs: &[&str],
+    secrets: &[&str],
+    min_fragment_len: usize,
+) -> Result<(), OracleError> {
+    check_no_secret_echo(outputs, secrets)?;
+    if min_fragment_len == 0 {
+        return Ok(());
+    }
+    for &secret in secrets {
+        let chars: Vec<char> = secret.chars().collect();
+        if chars.len() < min_fragment_len {
+            continue;
+        }
+        for window in chars.windows(min_fragment_len) {
+            let fragment: String = window.iter().collect();
+            for (idx, output) in outputs.iter().enumerate() {
+                if output.contains(fragment.as_str()) {
+                    return Err(OracleError::SecretEchoDetected { output_index: idx });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that a redacted value's `Display` and `Debug` representations match
+/// their exact documented redaction templates so no partial secret bytes can
+/// appear anywhere in either output.
+///
+/// # Errors
+///
+/// Returns [`OracleError::SecretEchoDetected`] with `output_index: 0` on
+/// `Display` mismatch or `output_index: 1` on `Debug` mismatch.
+pub fn check_exact_redacted_format(
+    display_text: &str,
+    debug_text: &str,
+    expected_display: &str,
+    expected_debug: &str,
+) -> Result<(), OracleError> {
+    if display_text != expected_display {
+        return Err(OracleError::SecretEchoDetected { output_index: 0 });
+    }
+    if debug_text != expected_debug {
+        return Err(OracleError::SecretEchoDetected { output_index: 1 });
+    }
+    Ok(())
+}
+
+/// Opaque proof token proving [`simulate_crash`] terminated a simulated process.
+///
+/// Only [`simulate_crash`] can construct this type, so
+/// [`run_until_simulated_crash`] distinguishes intentional crash injection from
+/// real product panics by type rather than fragile panic-message substrings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimulatedCrash(());
+
+/// Terminate the current simulated process immediately by unwinding with
+/// [`SimulatedCrash`].
+pub fn simulate_crash() -> ! {
+    std::panic::resume_unwind(Box::new(SimulatedCrash(())))
+}
+
+fn downcast_simulated_crash(payload: Box<dyn core::any::Any + Send>) -> SimulatedCrash {
+    match payload.downcast::<SimulatedCrash>() {
+        Ok(crashed) => *crashed,
+        Err(other) => std::panic::resume_unwind(other),
+    }
+}
+
+/// Execute `process` until it returns normally or terminates via
+/// [`simulate_crash`].
+///
+/// Any other panic payload is a real defect and is re-unwound untouched instead
+/// of being misclassified as a simulated crash.
+///
+/// # Errors
+///
+/// Returns [`SimulatedCrash`] only when [`simulate_crash`] unwound out of `process`.
+pub fn run_until_simulated_crash<T>(process: impl FnOnce() -> T) -> Result<T, SimulatedCrash> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(process))
+        .map_err(downcast_simulated_crash)
+}
+
+/// Render any panic payload to a diagnostic string, including non-string payloads.
+#[must_use]
+pub fn panic_payload_text(payload: &(dyn core::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Return `true` only when `err` represents a genuine full-disk (`ENOSPC` /
+/// [`symbiote_runtime::StoreIoErrorKind::StorageFull`]) persistence refusal.
+#[inline]
+#[must_use]
+pub const fn is_enospc_store_error(err: &symbiote_runtime::StoreError) -> bool {
+    matches!(
+        err,
+        symbiote_runtime::StoreError::Io {
+            kind: symbiote_runtime::StoreIoErrorKind::StorageFull,
+            ..
+        }
+    )
+}
+
+/// Observed results of a full-disk (`ENOSPC`) persistence probe verified by
+/// [`verify_enospc_probe_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnospcProbeOutcome {
+    /// Result returned by the write attempted while the volume was full.
+    pub full_disk_write: Result<(), symbiote_runtime::StoreError>,
+    /// Whether directory entries matched pre-write state (zero leaked temp files).
+    pub no_leftover_files: bool,
+    /// Whether retrying the write after freeing space succeeded cleanly.
+    pub retry_after_free_ok: bool,
+    /// Whether reopening the store from disk recovered the exact expected records.
+    pub reopen_parity_ok: bool,
+}
+
+/// Verify that a full-disk (`ENOSPC`) probe genuinely failed with
+/// [`symbiote_runtime::StoreIoErrorKind::StorageFull`], left no temporary
+/// files behind, succeeded on retry once space returned, and matched on fresh
+/// reopen.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] naming the exact violated check.
+pub const fn verify_enospc_probe_outcome(outcome: EnospcProbeOutcome) -> Result<(), OracleError> {
+    match outcome.full_disk_write {
+        Ok(()) => Err(OracleError::StateMismatch { field: "enospc_write_succeeded_on_full_disk" }),
+        Err(err) if !is_enospc_store_error(&err) => {
+            Err(OracleError::StateMismatch { field: "enospc_failed_for_non_storage_full_reason" })
+        }
+        Err(_) if !outcome.no_leftover_files => {
+            Err(OracleError::StateMismatch { field: "enospc_leftover_files_after_failure" })
+        }
+        Err(_) if !outcome.retry_after_free_ok => {
+            Err(OracleError::StateMismatch { field: "enospc_retry_after_free_failed" })
+        }
+        Err(_) if !outcome.reopen_parity_ok => {
+            Err(OracleError::StateMismatch { field: "enospc_reopen_parity_mismatch" })
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// Closed result of probing whether any member of a Unix process group is alive.
+///
+/// Shell or probe invocation errors are returned as `Err` rather than coerced
+/// into [`Self::Dead`], preventing broken probes from passing vacuously.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessGroupProbeStatus {
+    /// At least one member of the process group is still alive (`kill -0` exited 0).
+    Alive,
+    /// No member of the process group exists (`kill -0` exited 1).
+    Dead,
+}
+
+/// Classify the exit code of a POSIX `kill -0 -<pgid>` liveness probe.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] when `exit_code` is neither `Some(0)`
+/// nor `Some(1)`.
+pub const fn classify_process_group_probe_exit(
+    exit_code: Option<i32>,
+) -> Result<ProcessGroupProbeStatus, OracleError> {
+    match exit_code {
+        Some(0) => Ok(ProcessGroupProbeStatus::Alive),
+        Some(1) => Ok(ProcessGroupProbeStatus::Dead),
+        _ => Err(OracleError::StateMismatch { field: "process_group_probe_error" }),
+    }
+}
+
+/// Probe whether any member of the Unix process group led by `pgid` is alive
+/// using POSIX-portable `kill -0 -<pgid>` (compatible with both `dash` and
+/// `bash`).
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] if `shell` cannot spawn or exits
+/// with a status other than `0` (alive) or `1` (no such process group).
+#[cfg(unix)]
+pub fn probe_process_group_alive(
+    shell: &str,
+    pgid: u32,
+) -> Result<ProcessGroupProbeStatus, OracleError> {
+    let status = std::process::Command::new(shell)
+        .args(["-c", &format!("kill -0 -{pgid} 2>/dev/null")])
+        .status()
+        .map_err(|_| OracleError::StateMismatch { field: "process_group_probe_spawn" })?;
+    classify_process_group_probe_exit(status.code())
+}
+
+/// Collect every relative path referenced by `argv` (either as a standalone
+/// token or the value half of `--flag=value`) that does not currently exist on
+/// disk.
+///
+/// Scoping leak checks to these command-derived paths ensures concurrent
+/// unrelated processes writing in the working directory never cause false
+/// positives while catching stray writes by the invoked command.
+#[must_use]
+pub fn collect_absent_relative_paths(argv: &[String]) -> Vec<std::path::PathBuf> {
+    argv.iter()
+        .flat_map(|token| [Some(token.as_str()), token.split_once('=').map(|(_, value)| value)])
+        .flatten()
+        .filter(|text| !text.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_relative() && !path.exists())
+        .collect()
+}
+
+/// Fail closed if any previously absent scoped path in `absent_paths` was created.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] when any scoped path now exists.
+pub fn check_scoped_paths_not_created(
+    absent_paths: &[std::path::PathBuf],
+) -> Result<(), OracleError> {
+    if absent_paths.iter().any(|path| path.exists()) {
+        Err(OracleError::StateMismatch { field: "scoped_path_leaked_outside_scratch" })
+    } else {
+        Ok(())
+    }
+}
+
 /// Verify that an observed child-process working directory matches `expected`.
 ///
 /// # Errors
