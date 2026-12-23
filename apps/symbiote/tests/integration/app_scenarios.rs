@@ -6292,16 +6292,33 @@ fn app_38_streaming_telemetry_and_interrupt_clean_drain() {
     assert_eq!(checked, Some(()));
 }
 
+struct PromptCaptureHandle(Option<symbiote_adapter_cli::ProcessOutput>);
+
+impl symbiote_adapter_cli::SpawnedProcess for PromptCaptureHandle {
+    fn try_wait(
+        &mut self,
+    ) -> Result<Option<symbiote_adapter_cli::ProcessOutput>, symbiote_adapter_cli::ProcessError>
+    {
+        Ok(self.0.take())
+    }
+
+    fn kill(&mut self) -> Result<(), symbiote_adapter_cli::ProcessError> {
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
-struct PromptCaptureRunner {
+struct PromptCaptureSpawner {
     prompts: Arc<Mutex<Vec<String>>>,
 }
 
-impl symbiote_adapter_cli::ProcessRunner for PromptCaptureRunner {
-    fn run(
+impl symbiote_adapter_cli::ProcessSpawner for PromptCaptureSpawner {
+    type Handle = PromptCaptureHandle;
+
+    fn spawn(
         &mut self,
         spec: &symbiote_adapter_cli::CommandSpec,
-    ) -> Result<symbiote_adapter_cli::ProcessOutput, symbiote_adapter_cli::ProcessError> {
+    ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessError> {
         let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
         if let Ok(mut guard) = self.prompts.lock() {
             guard.push(prompt);
@@ -6317,11 +6334,11 @@ impl symbiote_adapter_cli::ProcessRunner for PromptCaptureRunner {
             "structured_output": body
         })
         .to_string();
-        Ok(symbiote_adapter_cli::ProcessOutput::new(
+        Ok(PromptCaptureHandle(Some(symbiote_adapter_cli::ProcessOutput::new(
             symbiote_adapter_cli::ProcessExit::SUCCESS,
             stdout,
             String::new(),
-        ))
+        ))))
     }
 }
 
@@ -6406,9 +6423,7 @@ fn app_39_run_plan_resume_preserves_durable_paused_state_and_queued_steering_gui
         let base_opts = build_app_39_base_options(plan_path, state_dir.clone(), cap);
         let part1 = execute_plan_with_spawner(
             &base_opts,
-            ThreadedProcessSpawner::new(PromptCaptureRunner {
-                prompts: Arc::clone(&part1_prompts),
-            }),
+            PromptCaptureSpawner { prompts: Arc::clone(&part1_prompts) },
             |_| {},
             |_| {},
         );
@@ -6442,9 +6457,7 @@ fn app_39_run_plan_resume_preserves_durable_paused_state_and_queued_steering_gui
         };
         let paused_res = execute_plan_with_spawner(
             &paused_resume_opts,
-            ThreadedProcessSpawner::new(PromptCaptureRunner {
-                prompts: Arc::clone(&paused_prompts),
-            }),
+            PromptCaptureSpawner { prompts: Arc::clone(&paused_prompts) },
             |_| {},
             |_| {},
         );
@@ -6473,10 +6486,8 @@ fn app_39_run_plan_resume_preserves_durable_paused_state_and_queued_steering_gui
         };
         let done = execute_plan_with_spawner(
             &resumed_opts,
-            ThreadedProcessSpawner::new(PromptCaptureRunner {
-                prompts: Arc::clone(&resumed_prompts),
-            }),
-            std::thread::sleep,
+            PromptCaptureSpawner { prompts: Arc::clone(&resumed_prompts) },
+            |_| {},
             |_| {},
         )
         .ok()?;
