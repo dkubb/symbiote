@@ -162,6 +162,11 @@ tasks:
   evidence: 1fe7a2686
   git_base_revision: ecb6f1dc5eb05d8a751ec32b49909c72d3b669f4
   git_head_revision: 734c52ff3db3b662cd9c8ed561517b6b63de0051
+- id: T-EFF-XTASK-MERGE-PR
+  title: Add cargo xtask merge-pr strict fast-forward PR merger and remove duplicate push CI trigger on main
+  description: 'Eliminate duplicate post-merge CI builds on main while preserving exact PR commit SHAs (including dag-chart merge commits joining parallel streams): (1) add verin domain types for pull request numbers, validated git branch/remote names, and GitHub PR state closed sets in xtask/src/domain.rs; (2) implement cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run] in xtask/src/merge_pr.rs (wired into xtask/src/main.rs and justfile) that fail-closed verifies PR OPEN/non-draft state, mergeability, review decision, mergeStateStatus, all statusCheckRollup entries green, parity with GitHub effective branch rules required status checks, exact remote head SHA match, and strict fast-forward ancestry before executing an exact-SHA fast-forward push (git push <remote> <head_sha>:refs/heads/<base>); (3) remove the redundant push: branches: [main] trigger from .github/workflows/ci.yml while keeping pull_request and workflow_dispatch (and leaving required_linear_history off on the GitHub Default ruleset); (4) document cargo xtask merge-pr in AGENTS.md and skills/symbiote-sdlc/references/gates.md in a separate SDLC commit; (5) cover all parsing, policy evaluation, and command execution paths with unit tests preserving xtask 4-axis coverage floor.'
+  status: pending
+  assignee: antigravity:coordinator
 - id: T-EVENT-LOG
   title: Implement symbiote-event-log causal EventLog with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-event-log + spec/features/event-log.feature. Model ProducerId, LocalSeq, EventId, CausalRecord trait, Proposal, sealed Accepted<E>, Refusal, and EventLog enforcing fresh IDs, causal closure, same-producer causal monotonicity, permanent rejected-ID consumption, and view-independent causal_depth using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
