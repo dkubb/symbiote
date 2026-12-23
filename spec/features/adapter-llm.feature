@@ -48,7 +48,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
     @ALLM-05
     Scenario: Coordinator fails a Job with timed-out failure on HTTP 408 or transport timeout
       Given a Coordinator wired with an OpenResponses WorkerPort over an injectable HTTP transport
-      When the HTTP transport returns HTTP 408 or a transport timeout
+      When the HTTP transport returns HTTP 408, a transport timeout, or a concurrent worker start failure after the job deadline
       Then the OpenResponses WorkerPort reports failure with timed-out kind
       And Coordinator admits Job failure and frees the admission capacity unit
 
@@ -97,7 +97,7 @@ Feature: Native OpenResponses and Gemini HTTP provider adapters for Symbiote
       Given a parallel WorkflowNet with two ready atomic Transitions and a Coordinator with capacity 2
       And a concurrent OpenResponses WorkerPort backed by an injectable HTTP transport spawner with one held exchange and one completing exchange
       When Coordinator requests cancellation on the held Job while both Jobs are Running
-      Then the concurrent OpenResponses WorkerPort cancels the held handle and emits correlated cancel acknowledgement for the requested CancelSignal and cancelled failure reports in monotonic per-job sequence order
+      Then the concurrent OpenResponses WorkerPort cancels the held handle only after stop confirmation, preserves finished responses when cancellation arrives after completion, routes abandoned unconfirmed handles into the panic-isolated orphan cleanup pool, and emits correlated cancel acknowledgement for the requested CancelSignal and cancelled failure reports in monotonic per-job sequence order
       And Coordinator transitions the cancelled Job to Cancelled while the concurrent sibling Job finishes as Succeeded
 
   Rule: OpenResponses workers embed the OpenAI-strict JSON Schema in input

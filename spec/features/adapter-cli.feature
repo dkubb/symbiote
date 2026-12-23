@@ -178,18 +178,19 @@ Feature: Local CLI provider adapter for agy and codex
     @ACLI-19
     Scenario: Process output records StdinDeliveryState and stop status carries ConfirmedTermination
       Given a standard process runner and validated instruction text
-      When the instruction text converts infallibly into command stdin and the process runner executes commands with empty stdin, consumed stdin, and early-exit broken-pipe stdin
-      Then the process output records StdinDeliveryState as NotProvided, Delivered, and ChildExitedEarly respectively
-      And process stop status returns confirmed termination carrying a sealed ConfirmedTermination witness only after process-group termination and reaping complete
+      When the instruction text converts infallibly into command stdin and the process runner executes commands with empty stdin, consumed stdin, unread stdin, and early-exit broken-pipe stdin
+      Then the process output records StdinDeliveryState as NotProvided, Delivered, and ChildExitedEarly respectively without hanging stdin writer threads when a child leaves stdin unread
+      And process output is returned only once the complete stdout and stderr streams finish draining rather than returning partial output after a grace period
+      And process stop status returns confirmed termination carrying a sealed ConfirmedTermination witness only after process-group termination and reaping complete, preserving finished child outputs when cancellation or kill arrives after completion
 
   Rule: Standard process runner exposes injectable ProcessControlPort and ManagedChildPort seams
 
     @ACLI-20
     Scenario: Injectable ProcessControlPort exercises kill, permission, probe, reap, abort, and init-cleanup faults
       Given a standard process runner constructed with an injectable clock and an injectable ProcessControlPort returning ManagedChildPort handles
-      When the ProcessControlPort injects transient and permanent kill errors, permission-denied zombie-only and live-member group kills, inconclusive and restricted-visibility group probes, reap-window failures, abort retry exhaustion, and stream setup init failures
-      Then zombie-only permission-denied and restricted-visibility post-reap absence confirm termination with sealed ConfirmedTermination witnesses
-      And live-member permission-denied, inconclusive probes, reap errors, abort exhaustion, and unconfirmed init-cleanup retain stop handles fail-closed without releasing capacity prematurely
+      When the ProcessControlPort injects transient and permanent kill errors, permission-denied zombie-only and exiting-member and live-member group kills, clock or control panics, inconclusive and restricted-visibility group probes, reap-window failures, abort retry exhaustion, and stream setup init failures
+      Then zombie-only or exiting-member permission-denied and restricted-visibility post-reap absence confirm termination with sealed ConfirmedTermination witnesses while panicking clock or control paths still kill and reap the child
+      And live-member permission-denied, inconclusive probes, reap errors, abort exhaustion, unconfirmed init-cleanup, and lost threaded runs retain stop handles fail-closed, keep temporary schema files alive until stop is confirmed, route abandoned handles into the panic-isolated exponential-backoff orphan pool with bounded admission limits, and never release capacity prematurely
 
   Rule: Termination witnesses and outputs report ContainmentTier honestly
 
@@ -205,7 +206,7 @@ Feature: Local CLI provider adapter for agy and codex
       Given a standard process runner backed by OS process control without delegated cgroup v2
       When a Unix child spawns a same-group grandchild and a setsid grandchild
       Then child termination stops the same-group grandchild cleanly
-      And ConfirmedTermination reports ProcessGroupOnly and UnverifiedProcessGroupOnly SessionEscapeStatus
+      And Linux pre-exec delegated cgroup v2 launchers enforce full subtree containment when verified while non-delegated or non-Linux hosts report ProcessGroupOnly and UnverifiedProcessGroupOnly SessionEscapeStatus
       And the test stops the escaped grandchild through its PID file without leaks
 
     @ACLI-23

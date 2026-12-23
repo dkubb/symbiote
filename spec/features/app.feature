@@ -371,6 +371,7 @@ Feature: Symbiote composition root and CLI/session policy binary
       Given a run-plan Session configured with a liveness timeout and shared Rust build cache mode
       When run-plan streams active worker progress and formats token and cost accounting alongside steering updates
       Then emitted telemetry and steering NDJSON lines carry format_version 1 with job identifier, elapsed milliseconds, observed bytes, and optional token and cost fields without breaking existing golden fixtures
+      And CLI run commands disclose the active process containment tier and observe unconfirmed abandoned-run soft limits
       When a live sym run-plan process with an in-flight worker receives SIGTERM
       Then sym pauses new admissions, terminates the in-flight worker process group cleanly without leaving orphaned child processes, emits steering and interrupted NDJSON records, and exits with status 130
 
