@@ -31,7 +31,7 @@ use crate::event_store::{
 };
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
-use crate::held_report::{HeldReport, HeldReportFate};
+use crate::held_report::{HeldReport, HeldReportFate, NumberRecord};
 use crate::report_cursors::{ReportCursors, may_have_number};
 use crate::worker::{
     CancelSignal, DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
@@ -354,13 +354,19 @@ mod persisted {
                 })
         }
 
-        /// Settle a report that adds no event, by storing that its sequence number is used.
+        /// Settle a report that adds no event, by storing that its sequence number is used unless
+        /// the store already covers that cursor.
         pub(super) fn settle_without_event<Item>(
             &mut self,
             report: &WorkerReport<Item>,
             seq: Option<JobReportSeq>,
         ) -> Result<Settled, RuntimeError> {
-            if let Some((job, cursor)) = next_cursor_for(report, seq) {
+            if let Some((job, cursor)) = next_cursor_for(report, seq)
+                && self
+                    .store
+                    .job_report_cursor(job)
+                    .is_none_or(|stored| stored.max_cursor(cursor) != stored)
+            {
                 self.store.persist_job_report_cursor(job, cursor).map_err(RuntimeError::Store)?;
             }
             Ok(Settled(()))
@@ -633,6 +639,38 @@ impl fmt::Display for ReportRefusalReason {
     }
 }
 
+/// Why a [`WorkerReport`] was dropped without persisting a `Fact` or refusal
+/// (carried by [`TickOutcome::ReportDropped`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportDropCause {
+    /// Its sequence number is already consumed and it is not known to be a repeat.
+    ///
+    /// Across a worker swap two workers can assign the same sequence number to
+    /// different reports; only the first counts, matching crash-recovery semantics.
+    NumberUsed {
+        /// Sequence number of the dropped report.
+        seq: JobReportSeq,
+        /// `true` when the log holds another accepted report under this number;
+        /// `false` when no digest is stored for it (refused, dropped, skipped, or legacy).
+        other_recorded: bool,
+    },
+}
+
+impl fmt::Display for ReportDropCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NumberUsed { seq, other_recorded: true } => {
+                write!(f, "another report used sequence number {} before", seq.as_u64())
+            }
+            Self::NumberUsed { seq, other_recorded: false } => write!(
+                f,
+                "sequence number {} is already consumed and the log cannot identify which report used it",
+                seq.as_u64()
+            ),
+        }
+    }
+}
+
 /// Exact observable outcome of one deterministic [`Coordinator::tick`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TickOutcome {
@@ -644,6 +682,13 @@ pub enum TickOutcome {
         id: EventId,
         /// Closed typed refusal reason recorded in [`EventLogStore`].
         reason: ReportRefusalReason,
+    },
+    /// A [`WorkerReport`] was intentionally dropped without persisting a `Fact` or refusal.
+    ReportDropped {
+        /// Target `JobId` carried by the dropped report.
+        job: JobId,
+        /// Typed reason explaining why the report was dropped.
+        cause: ReportDropCause,
     },
     /// Root `WorkflowNet` returned exit output and zero open `Job`s, ready work, or unmatched `Token`s remain.
     Completed(Vec<KernelToken>),
@@ -663,6 +708,7 @@ impl TickOutcome {
         match self {
             Self::Progressed(_) => TickKind::Progressed,
             Self::ReportRefused { .. } => TickKind::ReportRefused,
+            Self::ReportDropped { .. } => TickKind::ReportDropped,
             Self::Completed(_) => TickKind::Completed,
             Self::Blocked(_) => TickKind::Blocked,
             Self::Stuck(_) => TickKind::Stuck,
@@ -1289,7 +1335,10 @@ where
             &mut worker,
         ) {
             Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq }) => {
-                pending_reports.push_back(PendingWorkerReport::new(report, seq, true));
+                queue_held_report(
+                    &mut pending_reports,
+                    PendingWorkerReport::new(report, seq, true),
+                );
             }
             Ok(
                 UnackedReconcileOutcome::None
@@ -1951,9 +2000,10 @@ where
         )? {
             UnackedReconcileOutcome::DroppedCapped => 1,
             UnackedReconcileOutcome::RetainedUnresolved { report, seq } => {
-                if !self.pending_reports.iter().any(|p| p.report == report && p.seq == seq) {
-                    self.pending_reports.push_back(PendingWorkerReport::new(report, seq, true));
-                }
+                queue_held_report(
+                    &mut self.pending_reports,
+                    PendingWorkerReport::new(report, seq, true),
+                );
                 0
             }
             UnackedReconcileOutcome::None | UnackedReconcileOutcome::AcknowledgedPersisted => 0,
@@ -2029,14 +2079,50 @@ where
         settled.map(Some)
     }
 
+    /// Drop the report if its sequence number is already consumed or a cap permits dropping it.
+    fn drop_report(
+        &mut self,
+        pending: &PendingWorkerReport<Item>,
+    ) -> Result<Option<SettledReport>, RuntimeError> {
+        let capped = is_capped_droppable_report(self.persisted.view(), &pending.report);
+        let held = pending.seq.map_or(HeldReport::Unsequenced { recorded: false }, |seq| {
+            sequenced_report(&self.persisted, &self.persisted_report_metadata, &pending.report, seq)
+        });
+        let told = match held.fate(capped) {
+            HeldReportFate::Queue | HeldReportFate::LeaveHeld => return Ok(None),
+            HeldReportFate::ForgetReused(seq) => Some((seq, true)),
+            HeldReportFate::ForgetUsed(seq) => Some((seq, false)),
+            HeldReportFate::ForgetProcessed | HeldReportFate::ForgetCapped => None,
+        };
+        let settled = self.persisted.settle_without_event(&pending.report, pending.seq)?;
+        self.acknowledge_pending_report(pending, settled);
+        self.watch_forgotten(pending);
+        Ok(Some(told.map_or(SettledReport::Dropped, |(seq, other_recorded)| {
+            SettledReport::Processed(TickOutcome::ReportDropped {
+                job: pending.report.job_id(),
+                cause: ReportDropCause::NumberUsed { seq, other_recorded },
+            })
+        })))
+    }
+
+    /// Preserve orphan job watches whenever a worker forgets a held or displaced report
+    /// (via drop or refusal) that may have been the only reason the worker appeared to own it.
+    fn watch_forgotten(&mut self, forgotten: &PendingWorkerReport<Item>) {
+        if forgotten.reconcile_ownership {
+            let job = forgotten.report.job_id();
+            let _ = self.recovered_jobs.insert(job);
+            if self.worker.job_ownership(job).is_owned() {
+                let _ = self.owned_jobs.insert(job);
+            }
+        }
+    }
+
     fn settle_report(
         &mut self,
         pending: &mut PendingWorkerReport<Item>,
     ) -> Result<SettledReport, RuntimeError> {
-        if is_capped_droppable_report(self.persisted.view(), &pending.report) {
-            let settled = self.persisted.settle_without_event(&pending.report, pending.seq)?;
-            self.acknowledge_pending_report(pending, settled);
-            return Ok(SettledReport::Dropped);
+        if let Some(dropped) = self.drop_report(pending)? {
+            return Ok(dropped);
         }
         self.ensure_event_log_capacity()?;
         let (command, resolved_pattern) = translate_worker_report(
@@ -2100,8 +2186,17 @@ where
         if !holds_another {
             acknowledge(&mut self.worker, &completed.report, settled);
         }
-        if let Some((job, cursor)) = next_cursor_for(&completed.report, completed.seq) {
-            self.worker.restore_job_report_cursor(job, cursor);
+        let Some((job, next)) = next_cursor_for(&completed.report, completed.seq) else { return };
+        // If the worker still holds another report with a reused number waiting in the queue,
+        // wait until that report is settled before advancing its cursor so the drop is reported.
+        let reused =
+            job_with_reused_number(&self.persisted, &self.persisted_report_metadata, &self.worker);
+        if reused != Some(job) {
+            let stored = self.persisted.store().job_report_cursor(job);
+            self.worker.restore_job_report_cursor(
+                job,
+                stored.map_or(next, |stored| stored.max_cursor(next)),
+            );
         }
     }
 
@@ -2475,7 +2570,7 @@ fn check_cancel_terminal_overdue(
     now: Option<EpochMillis>,
     outcome: TickOutcome,
 ) -> Result<TickOutcome, RuntimeError> {
-    if matches!(outcome, TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. }) {
+    if outcome.kind().made_progress() {
         return Ok(outcome);
     }
     deadlines
@@ -2568,11 +2663,90 @@ pub(crate) const fn fact_worker_report_job(fact: &Fact) -> Option<JobId> {
     }
 }
 
-fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
+fn classify_sequenced_number_record(
+    view: ExecutionView<'_>,
+    stored: Option<JobReportCursor>,
+    lookup_metadata: &dyn Fn(EventId) -> Option<AcceptedReportMetadata>,
+    job: JobId,
+    seq: JobReportSeq,
+    report_digest: WorkerReportDigest,
+) -> HeldReport {
+    if !stored.is_some_and(|cursor| cursor.is_consumed(seq)) {
+        return HeldReport::Sequenced { seq, stored, record: NumberRecord::Unknown };
+    }
+    let place = Some((job, JobReportCursor::after_consumed(seq)));
+    let digest = view
+        .event_log()
+        .accepted()
+        .iter()
+        .rev()
+        .filter(|event| *event.id().producer() == WORKER_PRODUCER.as_u16())
+        .filter_map(|event| lookup_metadata(event.id()))
+        .find(|metadata| metadata.job_report_cursor == place)
+        .and_then(|metadata| metadata.report_digest);
+    let record = digest.map_or(NumberRecord::Unknown, |digest| {
+        if digest == report_digest { NumberRecord::Same } else { NumberRecord::Different }
+    });
+    HeldReport::Sequenced { seq, stored, record }
+}
+
+fn sequenced_report<Item: ContextItemBytes, S: EventLogStore>(
+    persisted: &PersistedState<S>,
+    in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    report: &WorkerReport<Item>,
+    seq: JobReportSeq,
+) -> HeldReport {
+    let job = report.job_id();
+    let stored = persisted.store().job_report_cursor(job);
+    let digest = compute_worker_report_digest(report);
+    classify_sequenced_number_record(
+        persisted.view(),
+        stored,
+        &|id| {
+            in_memory_metadata
+                .get(&id)
+                .cloned()
+                .or_else(|| persisted.store().accepted_report_metadata(id))
+        },
+        job,
+        seq,
+        digest,
+    )
+}
+
+fn job_with_reused_number<Item: Clone + ContextItemBytes, S: EventLogStore, W: WorkerPort<Item>>(
+    persisted: &PersistedState<S>,
+    in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
+    worker: &W,
+) -> Option<JobId> {
+    let report = worker.unacknowledged_report().map(normalize_worker_report)?;
+    let seq = worker.unacknowledged_report_seq()?;
+    let held = sequenced_report(persisted, in_memory_metadata, &report, seq);
+    matches!(held.fate(false), HeldReportFate::ForgetReused(_)).then(|| report.job_id())
+}
+
+fn queue_held_report<Item: PartialEq>(
+    pending_reports: &mut VecDeque<PendingWorkerReport<Item>>,
+    held: PendingWorkerReport<Item>,
+) {
+    if !pending_reports
+        .iter()
+        .any(|pending| (&pending.report, pending.seq) == (&held.report, held.seq))
+    {
+        pending_reports.push_back(held);
+    }
+}
+
+fn restore_worker_report_cursors<
+    Item: Clone + ContextItemBytes,
+    S: EventLogStore,
+    W: WorkerPort<Item>,
+>(
     persisted: &PersistedState<S>,
     in_memory_metadata: &BTreeMap<EventId, AcceptedReportMetadata>,
     worker: &mut W,
 ) {
+    let reused = job_with_reused_number(persisted, in_memory_metadata, &*worker);
     let view = persisted.view();
     let mut counts: BTreeMap<JobId, u64> = BTreeMap::new();
     for accepted in view.event_log().accepted() {
@@ -2599,7 +2773,7 @@ fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
     for (job, count) in counts {
         cursors.rebuild(job, count);
     }
-    for (job, cursor) in cursors.to_map() {
+    for (job, cursor) in cursors.to_map().into_iter().filter(|(job, _)| reused != Some(*job)) {
         worker.restore_job_report_cursor(job, cursor);
     }
 }
@@ -2994,13 +3168,13 @@ fn reconcile_persisted_unacknowledged_report<
     let Some(report) = worker.unacknowledged_report() else {
         return Ok(UnackedReconcileOutcome::None);
     };
+    let report = normalize_worker_report(report);
     let seq = worker.unacknowledged_report_seq();
     let waits_in_queue = seq.is_none()
         && matches!(report, WorkerReport::RetryEvidence { .. } | WorkerReport::InDoubt { .. })
         && pending_reports.iter().any(|pending| pending.seq.is_none() && pending.report == report);
     let held = if let Some(seq) = seq {
-        let stored = persisted.store().job_report_cursors().get(&report.job_id()).copied();
-        HeldReport::Sequenced { seq, stored }
+        sequenced_report(persisted, in_memory_metadata, &report, seq)
     } else if waits_in_queue {
         HeldReport::WaitsInQueue
     } else if let WorkerReport::InDoubt { job } = report {
@@ -3025,13 +3199,21 @@ fn reconcile_persisted_unacknowledged_report<
     };
     let outcome = match held.fate(is_capped_droppable_report(persisted.view(), &report)) {
         HeldReportFate::LeaveHeld => return Ok(UnackedReconcileOutcome::None),
-        HeldReportFate::Queue => {
-            return Ok(UnackedReconcileOutcome::RetainedUnresolved {
-                report: normalize_worker_report(report),
-                seq,
-            });
+        // The next tick settles a reused-number report and reports `TickOutcome::ReportDropped`.
+        HeldReportFate::Queue | HeldReportFate::ForgetReused(_) => {
+            return Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq });
         }
-        HeldReportFate::ForgetProcessed => UnackedReconcileOutcome::AcknowledgedPersisted,
+        HeldReportFate::ForgetProcessed | HeldReportFate::ForgetUsed(_) => {
+            UnackedReconcileOutcome::AcknowledgedPersisted
+        }
+        // A capped numbered report waits behind older pending reports for the same job so it
+        // cannot advance the cursor past them.
+        HeldReportFate::ForgetCapped
+            if seq.is_some()
+                && pending_reports.iter().any(|older| older.report.job_id() == report.job_id()) =>
+        {
+            return Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq });
+        }
         HeldReportFate::ForgetCapped => UnackedReconcileOutcome::DroppedCapped,
     };
     let settled = persisted.settle_without_event(&report, seq)?;

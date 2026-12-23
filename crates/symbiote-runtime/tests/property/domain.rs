@@ -121,7 +121,7 @@ mod tick_kind {
 
     proptest! {
         #[test]
-        fn index_and_wire_representation_round_trip(idx in 0usize..6) {
+        fn index_and_wire_representation_round_trip(idx in 0usize..7) {
             let kind = TickKind::members()[idx];
             prop_assert_eq!(kind.index(), idx);
             prop_assert_eq!(TickKind::verus_from_index(idx), Some(kind));
@@ -135,7 +135,7 @@ mod tick_kind {
 
         proptest! {
             #[test]
-            fn matches_progressed_or_report_refused(idx in 0usize..6) {
+            fn matches_progressed_or_report_refused(idx in 0usize..7) {
                 let kind = TickKind::members()[idx];
                 prop_assert_eq!(
                     kind.made_progress(),
@@ -150,7 +150,7 @@ mod tick_kind {
 
         proptest! {
             #[test]
-            fn matches_completed_or_stuck(idx in 0usize..6) {
+            fn matches_completed_or_stuck(idx in 0usize..7) {
                 let kind = TickKind::members()[idx];
                 prop_assert_eq!(
                     kind.is_terminal(),

@@ -8,6 +8,7 @@ use symbiote_adapter_llm::{CostMicros, TokenUsage};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{Fact, FailureKind, JobId, SessionId};
 use symbiote_plan::{CompiledPlan, TaskBinding, TaskId};
+use symbiote_runtime::ReportDropCause;
 use symbiote_runtime::{CoordinatorSteeringState, SteeringGuidance};
 
 use crate::format::CliOutputFormatVersion;
@@ -229,6 +230,16 @@ pub(super) fn format_report_refused_ndjson(id: EventId, reason: &str) -> String 
         "event": "report_refused",
         "event_id": id.to_string(),
         "reason": reason,
+    })
+    .to_string()
+}
+
+pub(super) fn format_report_dropped_ndjson(job: JobId, cause: &ReportDropCause) -> String {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+        "event": "report_dropped",
+        "job_id": job.as_u64(),
+        "reason": cause.to_string(),
     })
     .to_string()
 }

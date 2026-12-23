@@ -343,6 +343,31 @@ mod tick_outcome {
             };
             assert_eq!(refused.clone(), refused);
             assert_eq!(refused.kind(), TickKind::ReportRefused);
+            let dropped_other = TickOutcome::ReportDropped {
+                job: JobId::const_new::<1>(),
+                cause: crate::ReportDropCause::NumberUsed {
+                    seq: crate::JobReportSeq::INITIAL,
+                    other_recorded: true,
+                },
+            };
+            assert_eq!(dropped_other.clone(), dropped_other);
+            assert_eq!(dropped_other.kind(), TickKind::ReportDropped);
+            assert!(
+                crate::ReportDropCause::NumberUsed {
+                    seq: crate::JobReportSeq::INITIAL,
+                    other_recorded: true,
+                }
+                .to_string()
+                .contains("sequence number 1")
+            );
+            assert!(
+                crate::ReportDropCause::NumberUsed {
+                    seq: crate::JobReportSeq::INITIAL,
+                    other_recorded: false,
+                }
+                .to_string()
+                .contains("cannot identify")
+            );
             let completed = TickOutcome::Completed(Vec::new());
             assert_eq!(completed.clone(), completed);
             assert_eq!(completed.kind(), TickKind::Completed);
@@ -7091,6 +7116,293 @@ pub(in crate::coordinator) mod coordinator {
                 );
                 assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
                 assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn duplicate_sequenced_report_across_worker_swap_is_dropped_and_watches_unowned_job() {
+            use crate::{
+                JobReportCursor, JobReportSeq, OrderedWorkerPort, ReportDropCause,
+                SequencedWorkerReport,
+            };
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let s1 = JobReportSeq::INITIAL;
+
+                // Start session and submit j1, then recover with worker A holding Started(1).
+                let mut initial = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    OrderedWorkerPort::new(DurableMockWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    initial
+                        .start_session(SessionId::const_new::<95>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(initial.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(initial.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let binding = initial.session_binding()?;
+
+                let mut worker_a = OrderedWorkerPort::new(DurableMockWorker::default());
+                assert!(worker_a.bind_session_with_context(binding, &Context::empty()).is_ok());
+                worker_a.restore_job_seq(j1, s1);
+                assert!(
+                    worker_a
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s1,
+                            report: WorkerReport::Started { job: j1 },
+                        })
+                        .is_ok()
+                );
+                // Pull Started(1) into worker_a's unacknowledged slot before recovery.
+                assert_eq!(worker_a.poll_durable_report(), Some(WorkerReport::Started { job: j1 }));
+
+                let mut coord = Coordinator::recover(
+                    initial.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    worker_a,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    initial.contexts().clone(),
+                )
+                .ok()?;
+
+                // Swap in worker B holding a DIFFERENT report with the same seq 1 (InDoubt(1))
+                // and owning nothing else.
+                let mut worker_b = OrderedWorkerPort::new(DurableMockWorker::default());
+                assert!(worker_b.bind_session_with_context(binding, &Context::empty()).is_ok());
+                worker_b.restore_job_seq(j1, s1);
+                assert!(
+                    worker_b
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s1,
+                            report: WorkerReport::InDoubt { job: j1 },
+                        })
+                        .is_ok()
+                );
+                assert_eq!(worker_b.poll_durable_report(), Some(WorkerReport::InDoubt { job: j1 }));
+                *coord.worker_mut() = worker_b;
+
+                // Tick 1 accepts Started(1) (which was already queued first).
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
+                assert_eq!(
+                    coord.store().job_report_cursor(j1),
+                    Some(JobReportCursor::Next(JobReportSeq::const_new::<2>()))
+                );
+
+                // Tick 2 drops worker B's conflicting InDoubt(1) with ReportDropped(NumberUsed)
+                // instead of admitting it.
+                let dropped = coord.tick().ok()?;
+                assert_eq!(
+                    dropped,
+                    TickOutcome::ReportDropped {
+                        job: j1,
+                        cause: ReportDropCause::NumberUsed { seq: s1, other_recorded: true },
+                    }
+                );
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
+                assert_eq!(coord.worker().unacknowledged_report(), None);
+
+                // Tick 3: worker B owns nothing after forgetting InDoubt(1), so watch_forgotten
+                // marks the orphaned Running job InDoubt rather than wedging in Blocked.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn recovery_reports_conflicting_held_seq_and_silently_drops_exact_repeat() {
+            use crate::{JobReportSeq, OrderedWorkerPort, ReportDropCause, SequencedWorkerReport};
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let s1 = JobReportSeq::INITIAL;
+
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    OrderedWorkerPort::new(DurableMockWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<97>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert!(
+                    coord
+                        .worker_mut()
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s1,
+                            report: WorkerReport::Started { job: j1 },
+                        })
+                        .is_ok()
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let binding = coord.session_binding()?;
+
+                let mut worker_c = OrderedWorkerPort::new(DurableMockWorker::default());
+                assert!(worker_c.bind_session_with_context(binding, &Context::empty()).is_ok());
+                worker_c.restore_job_seq(j1, s1);
+                assert!(
+                    worker_c
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s1,
+                            report: WorkerReport::Reconciled { job: j1 },
+                        })
+                        .is_ok()
+                );
+                assert_eq!(
+                    worker_c.poll_durable_report(),
+                    Some(WorkerReport::Reconciled { job: j1 })
+                );
+                let mut rec_conflict = Coordinator::recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    worker_c,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(
+                    rec_conflict.mark_in_doubt(j1),
+                    Err(RuntimeError::PendingWorkerReport(j1))
+                );
+                assert_eq!(
+                    rec_conflict.tick().ok()?,
+                    TickOutcome::ReportDropped {
+                        job: j1,
+                        cause: ReportDropCause::NumberUsed { seq: s1, other_recorded: true },
+                    }
+                );
+
+                let mut worker_repeat = OrderedWorkerPort::new(DurableMockWorker::default());
+                assert!(
+                    worker_repeat.bind_session_with_context(binding, &Context::empty()).is_ok()
+                );
+                worker_repeat.restore_job_seq(j1, s1);
+                assert!(
+                    worker_repeat
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s1,
+                            report: WorkerReport::Started { job: j1 },
+                        })
+                        .is_ok()
+                );
+                assert_eq!(
+                    worker_repeat.poll_durable_report(),
+                    Some(WorkerReport::Started { job: j1 })
+                );
+                let rec_repeat = Coordinator::recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    worker_repeat,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(rec_repeat.worker().unacknowledged_report(), None);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn dropped_sequenced_report_does_not_hide_overdue_cancel_and_handles_unknown_digest() {
+            use crate::{JobReportSeq, OrderedWorkerPort, ReportDropCause, SequencedWorkerReport};
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let s1 = JobReportSeq::INITIAL;
+
+                // Use a minimal store whose persisted seq 1 was a refusal (so no accepted digest
+                // exists for seq 1): a queued second report with seq 1 gets other_recorded: false.
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    OrderedWorkerPort::new(DurableMockWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<96>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let binding = coord.session_binding()?;
+
+                // Worker A holds a refused Reconciled(1), then worker B holds Started(1) before tick.
+                let mut worker_a = OrderedWorkerPort::new(DurableMockWorker::default());
+                assert!(worker_a.bind_session_with_context(binding, &Context::empty()).is_ok());
+                worker_a.restore_job_seq(j1, s1);
+                assert!(
+                    worker_a
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s1,
+                            report: WorkerReport::Reconciled { job: j1 },
+                        })
+                        .is_ok()
+                );
+                assert_eq!(
+                    worker_a.poll_durable_report(),
+                    Some(WorkerReport::Reconciled { job: j1 })
+                );
+                let mut rec = Coordinator::recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    worker_a,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+
+                let mut worker_b = OrderedWorkerPort::new(DurableMockWorker::default());
+                assert!(worker_b.bind_session_with_context(binding, &Context::empty()).is_ok());
+                worker_b.restore_job_seq(j1, s1);
+                assert!(
+                    worker_b
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s1,
+                            report: WorkerReport::Started { job: j1 },
+                        })
+                        .is_ok()
+                );
+                assert_eq!(worker_b.poll_durable_report(), Some(WorkerReport::Started { job: j1 }));
+                *rec.worker_mut() = worker_b;
+
+                // Tick 1 refuses Reconciled(1) and stores cursor Next(2).
+                assert_eq!(rec.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                // Tick 2 drops Started(1) with other_recorded: false (first seq 1 was refused).
+                assert_eq!(
+                    rec.tick().ok()?,
+                    TickOutcome::ReportDropped {
+                        job: j1,
+                        cause: ReportDropCause::NumberUsed { seq: s1, other_recorded: false },
+                    }
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));
@@ -15578,7 +15890,9 @@ pub(in crate::coordinator) mod coordinator {
                     FlexContextSink::default(),
                 );
                 assert!(rec_ok.is_ok());
-                // Now commit Started(j1, seq=1), then recover with unacked Started(j1, seq=1) + cursor Err!
+                // Now commit Started(j1, seq=1), then verify a stored-cursor repeat succeeds
+                // without rewriting the cursor, while an unpersisted capped sequenced drop hits
+                // `persist_job_report_cursor` and returns Err.
                 c2.worker_mut().reports.push_back((
                     WorkerReport::Started { job: j1 },
                     Some(crate::JobReportSeq::INITIAL),
@@ -15589,18 +15903,39 @@ pub(in crate::coordinator) mod coordinator {
                     op: crate::StoreIoOp::WriteFile,
                     kind: crate::StoreIoErrorKind::Interrupted,
                 });
-                assert!(
+                let recover_flex = |store: FlexStore, w: FlexWorker, ctx: ContextStore<String>| {
                     FlexCoord::try_recover_with_context_sink(
-                        cur_err_store,
+                        store,
                         InMemoryPatternCatalog::new(),
-                        rec_w,
+                        w,
                         DeterministicEnv::new(),
                         SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
-                        c2.contexts().clone(),
+                        ctx,
                         FlexContextSink::default(),
                     )
-                    .is_err()
-                );
+                    .ok()
+                };
+                assert!(recover_flex(cur_err_store, rec_w, c2.contexts().clone()).is_some());
+                let mut cap_coord =
+                    recover_flex(c2.store().clone(), c2.worker().clone(), c2.contexts().clone())?;
+                assert!(cap_coord.request_cancel(j1).is_ok());
+                assert!(cap_coord.mark_in_doubt(j1).is_ok());
+                let mut cap_store = cap_coord.store().clone();
+                cap_store.cursor_errs.push_back(StoreError::Io {
+                    op: crate::StoreIoOp::WriteFile,
+                    kind: crate::StoreIoErrorKind::Interrupted,
+                });
+                let mut cap_w = cap_coord.worker().clone();
+                cap_w.unacked = Some((
+                    WorkerReport::RetryEvidence {
+                        job: j1,
+                        evidence: RetrySafetyEvidence::typed_semantics(
+                            RetryWitnessId::const_new::<1>(),
+                        ),
+                    },
+                    Some(crate::JobReportSeq::const_new::<2>()),
+                ));
+                assert!(recover_flex(cap_store, cap_w, cap_coord.contexts().clone()).is_none());
                 let missing_pid = PatternId::try_new("missing-flex".to_owned()).ok()?;
                 c2.worker_mut().reports.push_back((
                     WorkerReport::Succeeded {

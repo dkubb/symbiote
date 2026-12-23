@@ -940,7 +940,7 @@ where
                 }
                 Some(_) | None => {}
             },
-            TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
             TickOutcome::Blocked(_) => {
                 stats.blocked_ticks += 1;
             }

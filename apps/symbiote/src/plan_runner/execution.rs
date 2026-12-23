@@ -38,8 +38,8 @@ use crate::session::{
 use super::ndjson::{
     WorkerTelemetryEvent, format_completed_ndjson, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
-    format_in_doubt_halted_ndjson, format_interrupted_ndjson, format_report_refused_ndjson,
-    format_steering_applied_ndjson, format_worker_telemetry_ndjson,
+    format_in_doubt_halted_ndjson, format_interrupted_ndjson, format_report_dropped_ndjson,
+    format_report_refused_ndjson, format_steering_applied_ndjson, format_worker_telemetry_ndjson,
 };
 use super::routing::compiled_binding_for_job;
 use super::types::{
@@ -807,6 +807,12 @@ pub(super) fn apply_tick_outcome(
             counts.ticks += 1;
             *consecutive_blocked = 0;
             progress(&format_report_refused_ndjson(id, &reason.to_string()));
+            Ok(None)
+        }
+        TickOutcome::ReportDropped { job, cause } => {
+            counts.ticks += 1;
+            *consecutive_blocked = 0;
+            progress(&format_report_dropped_ndjson(job, &cause));
             Ok(None)
         }
         TickOutcome::Blocked(_) => {

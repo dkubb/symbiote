@@ -1,4 +1,4 @@
-use super::{HeldReport, HeldReportFate};
+use super::{HeldReport, HeldReportFate, NumberRecord};
 use crate::domain::{JobReportCursor, JobReportSeq};
 
 #[test]
@@ -9,19 +9,55 @@ fn processed_dominates_capped_across_sequenced_and_unsequenced_reports() {
 
     let cases = [
         (
-            HeldReport::Sequenced { seq: s1, stored: Some(c2) },
+            HeldReport::Sequenced { seq: s1, stored: Some(c2), record: NumberRecord::Same },
             false,
             HeldReportFate::ForgetProcessed,
         ),
         (
-            HeldReport::Sequenced { seq: s1, stored: Some(c2) },
+            HeldReport::Sequenced { seq: s1, stored: Some(c2), record: NumberRecord::Same },
             true,
             HeldReportFate::ForgetProcessed,
         ),
-        (HeldReport::Sequenced { seq: s2, stored: Some(c2) }, false, HeldReportFate::Queue),
-        (HeldReport::Sequenced { seq: s2, stored: Some(c2) }, true, HeldReportFate::ForgetCapped),
-        (HeldReport::Sequenced { seq: s1, stored: None }, false, HeldReportFate::Queue),
-        (HeldReport::Sequenced { seq: s1, stored: None }, true, HeldReportFate::ForgetCapped),
+        (
+            HeldReport::Sequenced { seq: s1, stored: Some(c2), record: NumberRecord::Different },
+            false,
+            HeldReportFate::ForgetReused(s1),
+        ),
+        (
+            HeldReport::Sequenced { seq: s1, stored: Some(c2), record: NumberRecord::Different },
+            true,
+            HeldReportFate::ForgetReused(s1),
+        ),
+        (
+            HeldReport::Sequenced { seq: s1, stored: Some(c2), record: NumberRecord::Unknown },
+            false,
+            HeldReportFate::ForgetUsed(s1),
+        ),
+        (
+            HeldReport::Sequenced { seq: s1, stored: Some(c2), record: NumberRecord::Unknown },
+            true,
+            HeldReportFate::ForgetUsed(s1),
+        ),
+        (
+            HeldReport::Sequenced { seq: s2, stored: Some(c2), record: NumberRecord::Unknown },
+            false,
+            HeldReportFate::Queue,
+        ),
+        (
+            HeldReport::Sequenced { seq: s2, stored: Some(c2), record: NumberRecord::Unknown },
+            true,
+            HeldReportFate::ForgetCapped,
+        ),
+        (
+            HeldReport::Sequenced { seq: s1, stored: None, record: NumberRecord::Unknown },
+            false,
+            HeldReportFate::Queue,
+        ),
+        (
+            HeldReport::Sequenced { seq: s1, stored: None, record: NumberRecord::Unknown },
+            true,
+            HeldReportFate::ForgetCapped,
+        ),
         (HeldReport::WaitsInQueue, false, HeldReportFate::LeaveHeld),
         (HeldReport::WaitsInQueue, true, HeldReportFate::LeaveHeld),
         (

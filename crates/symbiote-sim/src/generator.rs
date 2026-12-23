@@ -1121,7 +1121,7 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
                 )?;
                 maybe_check_mid_flight_confluence(&coord, fault_seed, clean, &mut counters)?;
             }
-            TickOutcome::ReportRefused { .. } => {
+            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {
                 counters.reports_refused += 1;
             }
             TickOutcome::Blocked { .. } => {

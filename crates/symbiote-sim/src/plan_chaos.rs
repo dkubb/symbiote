@@ -992,7 +992,7 @@ fn execute_compiled_plan<R: Ranker + Clone>(
                     )?;
                 }
             }
-            TickOutcome::ReportRefused { .. } => {
+            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {
                 metrics.reports_refused += 1;
             }
             TickOutcome::Blocked { .. } => {

@@ -4206,7 +4206,7 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
         // 2. Checked-in run_plan_ndjson_v1.jsonl golden fixture matches every Fact NDJSON variant.
         let ndjson_golden_lines: Vec<&str> =
             include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().collect();
-        assert_eq!(ndjson_golden_lines.len(), 23);
+        assert_eq!(ndjson_golden_lines.len(), 24);
         let mut golden_keys_by_event = std::collections::BTreeMap::<String, Vec<String>>::new();
         for line in &ndjson_golden_lines {
             let val: Value = serde_json::from_str(line).ok()?;

@@ -33,7 +33,7 @@ pub enum ArtifactStatus {
     Redacted,
 }
 
-/// Closed six-state classification of a single `Coordinator::tick` outcome.
+/// Closed seven-state classification of a single `Coordinator::tick` outcome.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TickKind {
@@ -43,6 +43,9 @@ pub enum TickKind {
     /// A worker report failed admission and its `EventId` was persisted as rejected.
     #[verin(wire = "report_refused")]
     ReportRefused,
+    /// A worker report was dropped without persisting a `Fact` or refusal.
+    #[verin(wire = "report_dropped")]
+    ReportDropped,
     /// Root `WorkflowNet` returned exit output and every `ScopeInstance` drained.
     #[verin(wire = "completed")]
     Completed,

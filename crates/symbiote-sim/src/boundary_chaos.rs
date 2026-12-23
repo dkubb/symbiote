@@ -265,12 +265,12 @@ impl BoundarySpliceRaceScenario {
                         let _ = coord.worker_mut().step_delivery();
                     }
                 }
-                TickOutcome::ReportRefused { .. } => {}
+                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
                     step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
+                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
                 }
             }
 
@@ -580,12 +580,12 @@ impl BoundaryLoopAndRetryChaosScenario {
                         coord.worker_mut().step_delivery();
                     }
                 }
-                TickOutcome::ReportRefused { .. } => {}
+                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
                     step_loop_worker_or_halt(&mut coord, outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
+                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
                 }
             }
 
@@ -891,12 +891,12 @@ impl BoundaryContextJoinScenario {
                         let _ = coord.worker_mut().step_delivery();
                     }
                 }
-                TickOutcome::ReportRefused { .. } => {}
+                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
                     step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
+                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
                 }
             }
 
@@ -1170,12 +1170,12 @@ impl BoundaryCompositeOverflowScenario {
                         let _ = coord.worker_mut().step_delivery();
                     }
                 }
-                TickOutcome::ReportRefused { .. } => {}
+                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
                 TickOutcome::Blocked(_) | TickOutcome::Idle => {
                     step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
                 }
                 TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(TickKind::Stuck));
+                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
                 }
             }
 

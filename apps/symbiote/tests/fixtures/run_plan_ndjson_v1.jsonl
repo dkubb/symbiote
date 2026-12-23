@@ -17,6 +17,7 @@
 {"depth":1,"event":"composite_entry_rejected","event_id":"1:17","format_version":1,"parent_scope_id":1,"reason":"context_limit_exceeded","transition_id":1}
 {"child_scope_id":2,"depth":1,"event":"composite_exited","event_id":"1:18","format_version":1,"parent_scope_id":1}
 {"event":"report_refused","event_id":"1:19","format_version":1,"reason":"duplicate event id"}
+{"event":"report_dropped","format_version":1,"job_id":1,"reason":"another report used sequence number 1 before"}
 {"accepted_events":6,"event":"session_recovered","format_version":1,"session_id":1}
 {"accepted_events":6,"blocked_polls":0,"event":"completed","format_version":1,"session_id":1,"ticks":4}
 {"event":"halted","format_version":1,"halt_kind":"stuck"}

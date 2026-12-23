@@ -21,8 +21,8 @@ use super::{
     SyntheticStepPresence, build_plan_router, compiled_binding_for_job, execute_plan_with_ports,
     execute_plan_with_spawner_clock_and_temp_id, finalize_plan_summary, format_completed_ndjson,
     format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
-    format_in_doubt_halted_ndjson, format_report_refused_ndjson, format_session_recovered_ndjson,
-    load_and_compile_plan, validate_concurrent_write_workdirs,
+    format_in_doubt_halted_ndjson, format_report_dropped_ndjson, format_report_refused_ndjson,
+    format_session_recovered_ndjson, load_and_compile_plan, validate_concurrent_write_workdirs,
 };
 
 fn execute_plan_with_spawner<S, P, O>(
@@ -609,7 +609,7 @@ mod format_fact_progress_ndjson {
         let checked = (|| -> Option<()> {
             let golden_lines: Vec<&str> =
                 include_str!("../fixtures/run_plan_ndjson_v1.jsonl").lines().collect();
-            assert_eq!(golden_lines.len(), 23);
+            assert_eq!(golden_lines.len(), 24);
 
             let e19 = symbiote_event_log::EventId::try_new(1, 19).ok()?;
             let in_doubt = InDoubtJobList::try_new(vec![InDoubtJobSummary {
@@ -622,12 +622,19 @@ mod format_fact_progress_ndjson {
 
             let actual = [
                 format_report_refused_ndjson(e19, "duplicate event id"),
+                format_report_dropped_ndjson(
+                    symbiote_kernel::JobId::const_new::<1>(),
+                    &symbiote_runtime::ReportDropCause::NumberUsed {
+                        seq: symbiote_runtime::JobReportSeq::INITIAL,
+                        other_recorded: true,
+                    },
+                ),
                 format_session_recovered_ndjson(symbiote_kernel::SessionId::const_new::<1>(), 6),
                 format_completed_ndjson(symbiote_kernel::SessionId::const_new::<1>(), 4, 0, 6),
                 format_halted_ndjson(crate::session::HaltKind::Stuck),
                 format_in_doubt_halted_ndjson(&in_doubt),
             ];
-            for (rendered, expected) in actual.iter().zip(&golden_lines[18..23]) {
+            for (rendered, expected) in actual.iter().zip(&golden_lines[18..24]) {
                 assert_eq!(rendered, expected);
                 let parsed: Value = serde_json::from_str(rendered).ok()?;
                 assert_eq!(parsed["format_version"], 1);
@@ -7264,6 +7271,69 @@ tasks:
             )
             .ok()?;
             assert!(matches!(completed, Some(Ok(tokens)) if tokens.is_empty()));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn apply_tick_outcome_emits_report_dropped_ndjson_and_resets_blocked() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("plan-report-dropped").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: One\n  status: pending\n",
+            )?;
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let opts = base_options(plan_path);
+            let coord = symbiote_runtime::Coordinator::new(
+                symbiote_runtime::InMemoryEventLogStore::new(),
+                symbiote_atlas::InMemoryPatternCatalog::<
+                    symbiote_kernel::CapabilityId,
+                    symbiote_petri::GuardTag,
+                >::new(),
+                ForkOnceWorker { reports: std::collections::VecDeque::new() },
+                symbiote_runtime::DeterministicEnv::new(),
+                symbiote_scheduler::SchedulerPolicy::new(
+                    opts.capacity.resolve_fresh(),
+                    symbiote_scheduler::CausalFifoRanker,
+                ),
+                symbiote_context::ContextStore::<String>::new(),
+            );
+            let params = PlanLoopParams {
+                options: &opts,
+                compiled: &compiled,
+                steps: &[],
+                effective_capacity: opts.capacity.resolve_fresh(),
+                max_ticks: opts.max_ticks,
+                poll_ms: opts.poll_ms,
+                max_blocked_polls: opts.max_blocked_polls,
+            };
+            let mut counts = super::super::execution::LoopProgress::default();
+            let mut consecutive_blocked = 2;
+            let mut lines = Vec::new();
+            let outcome = symbiote_runtime::TickOutcome::ReportDropped {
+                job: symbiote_kernel::JobId::const_new::<1>(),
+                cause: symbiote_runtime::ReportDropCause::NumberUsed {
+                    seq: symbiote_runtime::JobReportSeq::INITIAL,
+                    other_recorded: true,
+                },
+            };
+            let action = super::super::execution::apply_tick_outcome(
+                outcome,
+                coord.view(),
+                &params,
+                super::super::execution::LoopMode::Normal,
+                &mut counts,
+                &mut consecutive_blocked,
+                &mut |_, _| {},
+                &mut |_| {},
+                &mut |line| lines.push(line.to_owned()),
+            )
+            .ok()?;
+            assert!(action.is_none());
+            assert_eq!(consecutive_blocked, 0);
+            assert!(lines.iter().any(|l| l.contains("\"event\":\"report_dropped\"")));
             Some(())
         })();
         assert_eq!(checked, Some(()));

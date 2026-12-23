@@ -169,7 +169,10 @@ fn sim_03_in_doubt_reconciliation_guarded_retry_and_late_notification_isolation(
                     let _ = coord.worker_mut().step_delivery();
                 }
                 Ok(
-                    TickOutcome::ReportRefused { .. } | TickOutcome::Stuck(_) | TickOutcome::Idle,
+                    TickOutcome::ReportRefused { .. }
+                    | TickOutcome::ReportDropped { .. }
+                    | TickOutcome::Stuck(_)
+                    | TickOutcome::Idle,
                 )
                 | Err(_) => {}
             }

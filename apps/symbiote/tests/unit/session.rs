@@ -1424,6 +1424,169 @@ mod execute_session_with_worker {
         assert!(empty_summary.is_ok_and(|s| s.final_context.is_empty()));
     }
 
+    struct ConflictingSeqWorker {
+        reports: VecDeque<(Option<symbiote_runtime::JobReportSeq>, WorkerReport<String>)>,
+        current: Option<(Option<symbiote_runtime::JobReportSeq>, WorkerReport<String>)>,
+    }
+
+    impl WorkerPort<String> for ConflictingSeqWorker {
+        fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
+            let s1 = symbiote_runtime::JobReportSeq::INITIAL;
+            let s2 = symbiote_runtime::JobReportSeq::const_new::<2>();
+            self.reports.push_back((Some(s1), WorkerReport::Started { job: job.job_id }));
+            self.reports.push_back((Some(s1), WorkerReport::InDoubt { job: job.job_id }));
+            self.reports.push_back((
+                Some(s2),
+                WorkerReport::Succeeded {
+                    job: job.job_id,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: vec!["done".to_owned()],
+                    expansion: None,
+                },
+            ));
+            Ok(())
+        }
+
+        fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+            self.current = self.reports.pop_front();
+            self.current.as_ref().map(|(_, r)| r.clone())
+        }
+
+        fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+            if let Some((_, r)) = &self.current {
+                return Some(r.clone());
+            }
+            self.poll_report()
+        }
+
+        fn acknowledge_report(&mut self, job: symbiote_kernel::JobId) {
+            if self.current.as_ref().is_some_and(|(_, r)| r.job_id() == job) {
+                self.current = None;
+            }
+        }
+
+        fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+            self.current.as_ref().map(|(_, r)| r.clone())
+        }
+
+        fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+            self.current.as_ref().and_then(|(s, _)| *s)
+        }
+
+        fn send_cancel(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _signal: symbiote_runtime::CancelSignal,
+        ) {
+        }
+
+        fn poll_sequenced_report(
+            &mut self,
+        ) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+            None
+        }
+
+        fn job_ownership(
+            &self,
+            _job: symbiote_kernel::JobId,
+        ) -> symbiote_runtime::WorkerJobOwnership {
+            symbiote_runtime::WorkerJobOwnership::Owned
+        }
+
+        fn next_job_deadline(
+            &self,
+            _target: symbiote_runtime::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+
+        fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+            symbiote_runtime::WorkerRetentionState::Clean
+        }
+
+        fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+            None
+        }
+
+        fn session_initial_context(&self) -> Option<&symbiote_context::Context<String>> {
+            None
+        }
+
+        fn verify_session_binding(
+            &self,
+            _expected: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn bind_session(
+            &mut self,
+            _binding: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn verify_session_binding_with_context(
+            &self,
+            _expected: symbiote_runtime::SessionBinding,
+            _initial_context: &symbiote_context::Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn bind_session_with_context(
+            &mut self,
+            _binding: symbiote_runtime::SessionBinding,
+            _initial_context: &symbiote_context::Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _cursor: symbiote_runtime::JobReportCursor,
+        ) {
+        }
+
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: symbiote_kernel::JobId,
+            _guidance: &[symbiote_runtime::SteeringGuidance],
+        ) {
+        }
+
+        fn producer_provenance(
+            &self,
+            _job: &DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+    }
+
+    #[test]
+    fn warns_to_diagnostics_when_a_worker_report_is_dropped() {
+        let goal = GoalText::from_str("warn-dropped").ok();
+        let checked = goal.map(|g| {
+            let mut diag = Vec::new();
+            let summary = super::super::execute_session_with_diagnostics(
+                ProviderChoice::Agy,
+                &g,
+                MaxTicks::const_new::<64>(),
+                ConflictingSeqWorker { reports: VecDeque::new(), current: None },
+                &mut diag,
+            );
+            assert!(summary.is_ok(), "unexpected error: {summary:?}");
+            let text = String::from_utf8_lossy(&diag);
+            assert!(text.contains("dropped a report about job"), "missing warning: {text}");
+        });
+        assert_eq!(checked, Some(()));
+    }
+
     #[test]
     fn summarize_fails_closed_on_missing_or_overflowing_exit_context() {
         let state = ExecutionState::new();

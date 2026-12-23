@@ -662,6 +662,7 @@ mod faulty_event_log_store {
             let evidence_ev = match fresh.tick().ok()? {
                 TickOutcome::Progressed(acc) => acc.id(),
                 TickOutcome::ReportRefused { .. }
+                | TickOutcome::ReportDropped { .. }
                 | TickOutcome::Completed(_)
                 | TickOutcome::Blocked(_)
                 | TickOutcome::Stuck(_)
@@ -684,6 +685,7 @@ mod faulty_event_log_store {
                     }
                     TickOutcome::Progressed(_) => {}
                     TickOutcome::ReportRefused { .. }
+                    | TickOutcome::ReportDropped { .. }
                     | TickOutcome::Stuck(_)
                     | TickOutcome::Idle => return None,
                 }

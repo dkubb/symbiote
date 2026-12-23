@@ -403,7 +403,8 @@ fn submitted_job_from_outcome(outcome: &TickOutcome) -> Option<JobId> {
         | TickOutcome::Blocked(_)
         | TickOutcome::Stuck(_)
         | TickOutcome::Completed(_)
-        | TickOutcome::ReportRefused { .. } => None,
+        | TickOutcome::ReportRefused { .. }
+        | TickOutcome::ReportDropped { .. } => None,
     }
 }
 

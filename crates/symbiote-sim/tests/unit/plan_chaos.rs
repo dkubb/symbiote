@@ -287,7 +287,9 @@ mod run_plan_to_petri_chaos {
                         let _ = coord.worker_mut().step_delivery();
                     }
                     TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
-                    TickOutcome::Stuck(_) | TickOutcome::Idle => break,
+                    TickOutcome::Stuck(_)
+                    | TickOutcome::Idle
+                    | TickOutcome::ReportDropped { .. } => break,
                 }
             }
             assert_eq!(exit_tokens.len(), 1);
@@ -396,7 +398,9 @@ mod run_plan_to_petri_chaos {
                         let _ = coord.worker_mut().step_delivery();
                     }
                     TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. } => {}
-                    TickOutcome::Stuck(_) | TickOutcome::Idle => break,
+                    TickOutcome::Stuck(_)
+                    | TickOutcome::Idle
+                    | TickOutcome::ReportDropped { .. } => break,
                 }
             }
             assert_eq!(exit_tokens.len(), 1);

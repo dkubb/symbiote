@@ -732,7 +732,7 @@ fn drive_process_control_session(
                     )?);
                 }
             }
-            TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
             TickOutcome::Blocked { .. } => {
                 let _ = clock.advance(Duration::from_millis(250));
             }
@@ -1299,6 +1299,7 @@ pub fn run_clock_deadline_and_stop_contract_track(
                 Some(
                     TickOutcome::Blocked { .. }
                     | TickOutcome::ReportRefused { .. }
+                    | TickOutcome::ReportDropped { .. }
                     | TickOutcome::Stuck(_)
                     | TickOutcome::Idle,
                 )

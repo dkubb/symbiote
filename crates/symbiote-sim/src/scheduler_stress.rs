@@ -237,7 +237,7 @@ impl SchedulerStressScenario {
                                 &mut stats.store_faults_recovered,
                             )?;
                         }
-                        TickOutcome::ReportRefused { .. } => {}
+                        TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
                         TickOutcome::Blocked(counts) => {
                             let admitted_count = counts.admitted().as_usize();
                             let queued_count = counts.queued().as_usize();

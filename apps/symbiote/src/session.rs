@@ -250,8 +250,8 @@ pub struct SessionSummary {
 /// Closed two-state classification of a terminal non-completing `Session` halt.
 ///
 /// Excludes `TickOutcome::Blocked`, `TickOutcome::Progressed`,
-/// `TickOutcome::ReportRefused`, and `TickOutcome::Completed` by construction
-/// so in-flight waiting ticks cannot be represented as a fatal halt.
+/// `TickOutcome::ReportRefused`, `TickOutcome::ReportDropped`, and `TickOutcome::Completed`
+/// by construction so in-flight waiting ticks cannot be represented as a fatal halt.
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HaltKind {
@@ -844,6 +844,16 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
     max_ticks: MaxTicks,
     worker: W,
 ) -> Result<SessionSummary, AppError> {
+    execute_session_with_diagnostics(provider, goal, max_ticks, worker, &mut std::io::stderr())
+}
+
+fn execute_session_with_diagnostics<W: WorkerPort<String>>(
+    provider: ProviderChoice,
+    goal: &GoalText,
+    max_ticks: MaxTicks,
+    worker: W,
+    diagnostics: &mut dyn std::io::Write,
+) -> Result<SessionSummary, AppError> {
     let workflow = build_starter_workflow().ok_or(AppError::SessionHalted(HaltKind::Idle))?;
     let initial_context = checked_context(vec![goal.as_str().to_owned()])?;
 
@@ -876,6 +886,13 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
                     &exit_tokens,
                     coord.store().load_snapshot(),
                 );
+            }
+            TickOutcome::ReportDropped { job, cause } => {
+                drop(writeln!(
+                    diagnostics,
+                    "symbiote: warning: dropped a report about job {}: {cause}",
+                    job.as_u64()
+                ));
             }
             TickOutcome::Progressed(_)
             | TickOutcome::ReportRefused { .. }

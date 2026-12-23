@@ -287,7 +287,7 @@ fn run_disk_backed_demo(
                 }
                 handle_disk_progressed(&mut coord, &accepted, profile, capacity, &mut rng)?;
             }
-            TickOutcome::ReportRefused { .. } => {
+            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {
                 reports_refused += 1;
             }
             TickOutcome::Blocked { .. } => {
@@ -416,7 +416,7 @@ fn run_in_memory_twin(
                 | Fact::AdmissionsResumed { .. }
                 | Fact::SteeringGuidanceQueued { .. } => {}
             },
-            TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
             TickOutcome::Blocked { .. } => {
                 let _ = coord.worker_mut().step_delivery();
             }

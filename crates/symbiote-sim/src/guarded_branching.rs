@@ -387,7 +387,7 @@ impl GuardedBranchingScenario {
                                 &mut stats.store_faults_recovered,
                             )?;
                         }
-                        TickOutcome::ReportRefused { .. } => {}
+                        TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
                         TickOutcome::Blocked(_) | TickOutcome::Idle => {
                             step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
                         }

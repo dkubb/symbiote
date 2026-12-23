@@ -704,8 +704,11 @@ fn drive_simple_coord_to_context<W: WorkerPort<String>>(
             }
             TickOutcome::Blocked { .. }
             | TickOutcome::Progressed(_)
-            | TickOutcome::ReportRefused { .. } => {}
-            TickOutcome::Stuck(_) | TickOutcome::Idle => return None,
+            | TickOutcome::ReportRefused { .. }
+            | TickOutcome::ReportDropped { .. } => {}
+            TickOutcome::Stuck(_) | TickOutcome::Idle => {
+                return None;
+            }
         }
     }
     None
@@ -1266,7 +1269,7 @@ where
                     &mut counters,
                 )?;
             }
-            TickOutcome::ReportRefused { .. } => {}
+            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
             TickOutcome::Blocked { .. } => {
                 counters.blocked_ticks += 1;
             }

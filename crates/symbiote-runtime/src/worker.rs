@@ -301,7 +301,7 @@ pub trait WorkerPort<Item> {
     fn poll_report(&mut self) -> Option<WorkerReport<Item>>;
 
     /// Poll the next buffered [`WorkerReport`] without discarding it until
-    /// [`Self::acknowledge_report`] confirms durable persistence or permanent refusal.
+    /// [`Self::acknowledge_report`] confirms that the report is settled.
     #[must_use]
     fn poll_durable_report(&mut self) -> Option<WorkerReport<Item>>;
 
@@ -311,8 +311,9 @@ pub trait WorkerPort<Item> {
     #[must_use]
     fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<Item>>;
 
-    /// Acknowledge that the currently delivered [`WorkerReport`] for `job` was
-    /// durably persisted or permanently refused, allowing the worker to retire it.
+    /// Acknowledge that the currently delivered [`WorkerReport`] for `job` is settled
+    /// (durably persisted, permanently refused, or intentionally dropped via
+    /// [`crate::TickOutcome::ReportDropped`]), allowing the worker to retire it.
     ///
     /// Unknown or already-acknowledged `JobId`s must be treated as a safe no-op.
     fn acknowledge_report(&mut self, job: JobId);
@@ -1097,9 +1098,12 @@ impl<Item> WorkerSessionContextSlot<Item> {
 /// numbered report of a `Job` carries sequence number `1` even when an unnumbered
 /// worker reported earlier transitions on that `Job`. A numbered worker that takes
 /// over after earlier numbered reports continues after the last consumed number;
-/// repeating already-consumed numbers drops held reports at recovery and rejects
-/// later submissions with [`ReportOrderError::StaleReportSeq`] or
-/// [`ReportOrderError::SequenceExhausted`].
+/// repeating already-consumed numbers drops held reports at recovery or swap and
+/// rejects later submissions with [`ReportOrderError::StaleReportSeq`] or
+/// [`ReportOrderError::SequenceExhausted`]. When the log shows another report used
+/// the sequence number of a held report, a tick reports
+/// [`crate::TickOutcome::ReportDropped`] (or [`crate::RuntimeError::CancelTerminalOverdue`]
+/// if a cancellation wait is overdue), and updates the worker cursor only on that tick.
 #[derive(Debug, Clone)]
 pub struct OrderedWorkerPort<W, Item> {
     inner: W,

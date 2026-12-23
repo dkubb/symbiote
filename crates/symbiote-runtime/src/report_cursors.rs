@@ -332,6 +332,11 @@ impl ReportCursors {
     pub(crate) fn to_map(&self) -> BTreeMap<JobId, JobReportCursor> {
         self.by_job.values().copied().collect()
     }
+
+    /// Copy the cursor of one `Job`.
+    pub(crate) fn get(&self, job: JobId) -> Option<JobReportCursor> {
+        self.by_job.get(&job.as_u64()).map(|(_, cursor)| *cursor)
+    }
 }
 
 impl Clone for ReportCursors {

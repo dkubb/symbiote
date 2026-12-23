@@ -86,7 +86,7 @@ use self::ndjson::format_session_recovered_ndjson;
 #[cfg(test)]
 use self::ndjson::{
     format_completed_ndjson, format_halted_ndjson, format_in_doubt_halted_ndjson,
-    format_report_refused_ndjson,
+    format_report_dropped_ndjson, format_report_refused_ndjson,
 };
 use self::platform::PlanDirAnchor;
 #[cfg(all(test, unix))]

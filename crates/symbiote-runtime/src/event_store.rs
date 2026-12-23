@@ -605,9 +605,21 @@ pub trait EventLogStore {
     }
 
     /// Return all durably persisted per-job `(JobId -> next_cursor)` report cursors.
+    ///
+    /// A store that accepts cursors via [`Self::persist_accepted_with_metadata`],
+    /// [`Self::persist_rejected_with_cursor`], or [`Self::persist_job_report_cursor`] must
+    /// return them here so consumed sequence numbers are never processed twice.
     #[must_use]
     fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
         BTreeMap::new()
+    }
+
+    /// Return the durably persisted report cursor of `job`, if present.
+    ///
+    /// Must agree with [`Self::job_report_cursors`], which the default queries.
+    #[must_use]
+    fn job_report_cursor(&self, job: JobId) -> Option<JobReportCursor> {
+        self.job_report_cursors().get(&job).copied()
     }
 }
 
@@ -814,6 +826,10 @@ impl EventLogStore for InMemoryEventLogStore {
 
     fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
         self.report_cursors.to_map()
+    }
+
+    fn job_report_cursor(&self, job: JobId) -> Option<JobReportCursor> {
+        self.report_cursors.get(job)
     }
 }
 

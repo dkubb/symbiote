@@ -514,6 +514,7 @@ fn execute_compiled_plan_exact(
             }
             TickOutcome::Progressed(_)
             | TickOutcome::ReportRefused { .. }
+            | TickOutcome::ReportDropped { .. }
             | TickOutcome::Stuck(_) => {}
             TickOutcome::Blocked(_) | TickOutcome::Idle => {
                 record_check(

@@ -165,12 +165,13 @@ mod tick_kind {
     use super::*;
 
     #[test]
-    fn enforces_six_state_closed_set_wire_round_trip() {
+    fn enforces_seven_state_closed_set_wire_round_trip() {
         assert_eq!(
             TickKind::members(),
             &[
                 TickKind::Progressed,
                 TickKind::ReportRefused,
+                TickKind::ReportDropped,
                 TickKind::Completed,
                 TickKind::Blocked,
                 TickKind::Stuck,
@@ -186,7 +187,7 @@ mod tick_kind {
             assert_eq!(TickKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
             assert_eq!(kind.to_string(), kind.as_str());
         }
-        assert_eq!(TickKind::verus_from_index(6), None);
+        assert_eq!(TickKind::verus_from_index(7), None);
         assert_eq!(TickKind::verus_parse_bytes(b"unknown"), None);
         assert!(TickKind::parse("unknown").is_err());
         assert!(TickKind::from_str("unknown").is_err());
@@ -199,6 +200,7 @@ mod tick_kind {
         fn returns_true_only_for_progressed_and_report_refused() {
             assert!(TickKind::Progressed.made_progress());
             assert!(TickKind::ReportRefused.made_progress());
+            assert!(!TickKind::ReportDropped.made_progress());
             assert!(!TickKind::Completed.made_progress());
             assert!(!TickKind::Blocked.made_progress());
             assert!(!TickKind::Stuck.made_progress());
@@ -213,6 +215,7 @@ mod tick_kind {
         fn returns_true_only_for_completed_and_stuck() {
             assert!(!TickKind::Progressed.is_terminal());
             assert!(!TickKind::ReportRefused.is_terminal());
+            assert!(!TickKind::ReportDropped.is_terminal());
             assert!(TickKind::Completed.is_terminal());
             assert!(!TickKind::Blocked.is_terminal());
             assert!(TickKind::Stuck.is_terminal());
