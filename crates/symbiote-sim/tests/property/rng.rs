@@ -53,6 +53,52 @@ mod simulation_seed_triple {
             });
             prop_assert_eq!(shrunk, SimulationSeedTriple::new(tw, ts, tf));
         }
+
+        #[test]
+        fn shrink_same_failure_never_substitutes_different_error_class(
+            tw in 1u64..=64,
+            tf in 1u64..=64,
+            dw in 0u64..=64,
+            df in 0u64..=64,
+        ) {
+            let start = SimulationSeedTriple::new(tw + dw, 10, tf + df);
+            let res = start.shrink_same_failure(|t| {
+                if *t.workflow_seed() >= tw && *t.fault_seed() >= tf {
+                    Some(format!(
+                        "OracleMismatch {{ job: JobId({}) }} expected 1, got 2",
+                        t.workflow_seed() + t.fault_seed()
+                    ))
+                } else {
+                    Some("OracleMismatch { job: JobId(1) } expected 2, got 1".to_owned())
+                }
+            });
+            prop_assert_eq!(
+                res.map(|(triple, _)| triple),
+                Some(SimulationSeedTriple::new(tw, 0, tf))
+            );
+        }
+    }
+}
+
+mod normalize_failure_signature {
+    use super::super::normalize_failure_signature;
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn normalizes_job_id_and_preserves_distinct_error_codes(
+            id_a in 1u64..=10_000,
+            id_b in 1u64..=10_000,
+            code_a in 1u16..=500,
+            code_b in 1u16..=500,
+        ) {
+            let fa = format!("JobId({id_a}) failed with code {code_a}");
+            let fb = format!("JobId({id_b}) failed with code {code_b}");
+            prop_assert_eq!(
+                normalize_failure_signature(&fa) == normalize_failure_signature(&fb),
+                code_a == code_b
+            );
+        }
     }
 }
 

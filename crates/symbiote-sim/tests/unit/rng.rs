@@ -152,6 +152,67 @@ mod simulation_seed_triple {
             assert_eq!(zero_fails, SimulationSeedTriple::new(0, 0, 0));
         }
     }
+
+    mod shrink_same_failure {
+        use super::*;
+
+        #[test]
+        fn preserves_exact_failure_class_and_rejects_error_substitution() {
+            let start = SimulationSeedTriple::new(100, 50, 25);
+
+            // Non-failing seed returns None.
+            assert_eq!(start.shrink_same_failure(|_| None), None);
+
+            // Below threshold 10 on workflow or 7 on fault, a DIFFERENT failure class fires.
+            // The shrinker must NOT substitute the different failure class.
+            let shrunk = start.shrink_same_failure(|t| {
+                let w = *t.workflow_seed();
+                let f = *t.fault_seed();
+                if w >= 10 && f >= 7 {
+                    Some(format!("InvalidPhase {{ job: JobId({}) }} expected 1, got 2", w + f))
+                } else if w < 10 {
+                    Some("InvalidPhase { job: JobId(1) } expected 2, got 1".to_owned())
+                } else {
+                    Some("UnknownJob(JobId(1))".to_owned())
+                }
+            });
+            assert_eq!(
+                shrunk,
+                Some((
+                    SimulationSeedTriple::new(10, 0, 7),
+                    "InvalidPhase { job: JobId(17) } expected 1, got 2".to_owned(),
+                ))
+            );
+        }
+    }
+}
+
+mod normalize_failure_signature {
+    use super::super::normalize_failure_signature;
+
+    #[test]
+    fn elides_only_identifier_numbers_and_distinguishes_all_other_numbers() {
+        for (a, b) in [
+            ("InvalidPhase { job: JobId(68) }", "InvalidPhase { job: JobId(7) }"),
+            ("job 12 of scope 3 is lost", "job 9 of scope 41 is lost"),
+            (
+                "Repeated(EventId { producer: 1, seq: 20 })",
+                "Repeated(EventId { producer: 2, seq: 3 })",
+            ),
+            ("event 99 failed", "event 1 failed"),
+        ] {
+            assert_eq!(normalize_failure_signature(a), normalize_failure_signature(b));
+        }
+
+        for (a, b) in [
+            ("UnknownJob(JobId(68))", "InvalidPhase { job: JobId(68) }"),
+            ("panic: expected 1, got 2", "panic: expected 2, got 1"),
+            ("JobId(4) after 30 ms", "JobId(4) after 40 ms"),
+            ("Backend(\"os error 28\")", "Backend(\"os error 2\")"),
+        ] {
+            assert_ne!(normalize_failure_signature(a), normalize_failure_signature(b));
+        }
+    }
 }
 
 mod sim_seed {

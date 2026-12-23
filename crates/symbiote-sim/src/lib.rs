@@ -167,7 +167,9 @@ pub use crate::process_control_chaos::{
     build_process_control_workflow, run_clock_deadline_and_stop_contract_track,
     run_process_control_chaos, run_setsid_containment_chaos,
 };
-pub use crate::rng::{SeedDimension, SimRng, SimSeed, SimulationSeedTriple};
+pub use crate::rng::{
+    SeedDimension, SimRng, SimSeed, SimulationSeedTriple, normalize_failure_signature,
+};
 pub use crate::runtime_edge_tracks::{
     CoordinatorMisuseReport, OrderedReportsCancelTokenReport,
     run_coordinator_misuse_and_runtime_faults_track, run_ordered_reports_and_cancel_token_track,

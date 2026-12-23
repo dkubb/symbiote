@@ -167,14 +167,7 @@ impl SimulationSeedTriple {
         out
     }
 
-    /// Deterministically shrink `self` one dimension at a time (`Workflow`, then
-    /// `Schedule`, then `Fault`) using binary reduction while `still_fails`
-    /// returns `true`, returning the minimal failing [`SimulationSeedTriple`].
-    #[must_use]
-    pub fn shrink_failing<F>(self, mut still_fails: F) -> Self
-    where
-        F: FnMut(Self) -> bool,
-    {
+    fn shrink_failing_dyn(self, still_fails: &mut dyn FnMut(Self) -> bool) -> Self {
         let mut best = self;
         for &dim in SeedDimension::members() {
             let current = best.dimension_value(dim);
@@ -202,6 +195,79 @@ impl SimulationSeedTriple {
         }
         best
     }
+
+    /// Deterministically shrink `self` one dimension at a time (`Workflow`, then
+    /// `Schedule`, then `Fault`) using binary reduction while `still_fails`
+    /// returns `true`, returning the minimal failing [`SimulationSeedTriple`].
+    #[must_use]
+    pub fn shrink_failing<F>(self, mut still_fails: F) -> Self
+    where
+        F: FnMut(Self) -> bool,
+    {
+        self.shrink_failing_dyn(&mut still_fails)
+    }
+
+    fn shrink_same_failure_dyn(
+        self,
+        classify_failure: &mut dyn FnMut(Self) -> Option<String>,
+    ) -> Option<(Self, String)> {
+        let initial_failure = classify_failure(self)?;
+        let target_sig = normalize_failure_signature(&initial_failure);
+        let mut best_failure = initial_failure;
+        let best_triple = self.shrink_failing_dyn(&mut |cand| match classify_failure(cand) {
+            Some(err) if normalize_failure_signature(&err) == target_sig => {
+                best_failure = err;
+                true
+            }
+            Some(_) | None => false,
+        });
+        Some((best_triple, best_failure))
+    }
+
+    /// Deterministically shrink `self` one dimension at a time (`Workflow`, then
+    /// `Schedule`, then `Fault`) while `classify_failure` reproduces the **same**
+    /// normalized failure class ([`normalize_failure_signature`]).
+    ///
+    /// Returns `None` when `self` does not fail; otherwise returns the minimal
+    /// failing triple together with its matching failure message, refusing any
+    /// candidate that substitutes a different error class.
+    #[must_use]
+    pub fn shrink_same_failure<F>(self, mut classify_failure: F) -> Option<(Self, String)>
+    where
+        F: FnMut(Self) -> Option<String>,
+    {
+        self.shrink_same_failure_dyn(&mut classify_failure)
+    }
+}
+
+/// Return `true` when an ASCII digit run immediately following `prefix` belongs
+/// to a domain identifier (`*Id(`, `*Id { ...`, `job `, `event `, `scope `).
+fn precedes_id_number(prefix: &str) -> bool {
+    let in_id_delimiter = prefix
+        .rfind(['(', '{'])
+        .filter(|&at| !prefix[at..].contains([')', '}']))
+        .is_some_and(|at| prefix[..at].trim_end().ends_with("Id"));
+    in_id_delimiter || ["job ", "event ", "scope "].iter().any(|word| prefix.ends_with(word))
+}
+
+/// Normalize a diagnostic failure string for failure-class equivalence by
+/// eliding only numeric values belonging to domain identifiers while preserving
+/// every non-identifier number and error variant verbatim.
+#[must_use]
+pub fn normalize_failure_signature(failure: &str) -> String {
+    let mut out = String::with_capacity(failure.len());
+    let mut rest = failure;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        let (before, from) = rest.split_at(at);
+        let end = from.find(|c: char| !c.is_ascii_digit()).unwrap_or(from.len());
+        out.push_str(before);
+        if !precedes_id_number(&out) {
+            out.push_str(&from[..end]);
+        }
+        rest = &from[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl From<SimSeed> for SimulationSeedTriple {
