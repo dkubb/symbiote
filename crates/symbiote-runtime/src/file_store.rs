@@ -161,10 +161,12 @@ impl FileEventLogStore {
     /// Open or initialize a durable [`FileEventLogStore`] inside `dir`.
     ///
     /// Creates `dir` when absent, opens `event_log.jsonl` in read/append mode,
-    /// acquires an exclusive non-blocking OS file lock, and replays/validates
-    /// all existing lines (failing closed on lock contention, malformed JSON,
-    /// unknown fields, truncated trailing lines, duplicate [`EventId`]s, broken
-    /// causality, or mismatched [`symbiote_event_log::CausalDepth`]).
+    /// acquires an exclusive non-blocking OS file lock, replays/validates all
+    /// complete newline-terminated lines, and truncates and syncs any
+    /// incomplete trailing line without `\n` (failing closed on lock
+    /// contention, malformed complete JSON lines, unknown fields, duplicate
+    /// [`EventId`]s, broken causality, or mismatched
+    /// [`symbiote_event_log::CausalDepth`]).
     ///
     /// # Errors
     ///
