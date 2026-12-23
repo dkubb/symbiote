@@ -25,6 +25,7 @@ use crate::config::{
     EndpointUrl, GeminiCachedContentName, GeminiConfig, OpenResponsesConfig, SystemInstructions,
     TimeoutSecs, timeout_secs_saturating_from_u16,
 };
+use crate::exchange_end::UnconfirmedExchange;
 use crate::gateway::{
     GatewayError, PROVIDER_RESPONSE_SCHEMA_NAME, ResponsesResponseDto, build_responses_request,
     decode_open_responses_sse, extract_open_responses_output,
@@ -36,7 +37,7 @@ use crate::gemini::{
 use crate::transport::{
     BoxedSpawnedHttpRequest, HttpBody, HttpHeaders, HttpRequest, HttpResponse, HttpStopStatus,
     HttpTransport, HttpTransportSpawner, SpawnedHttpRequest, ThreadedHttpTransportSpawner,
-    TransportError, TransportFailure,
+    TransportError,
 };
 
 fn assemble_http_request(
@@ -107,7 +108,8 @@ verin::verus! {
                 TransportError::IoFailed(_)
                 | TransportError::UnconfirmedTermination(_)
                 | TransportError::InvalidResponse(_)
-                | TransportError::NoScriptedResponse => out == FailureKind::CapabilityError,
+                | TransportError::NoScriptedResponse
+                | TransportError::TransportPanicked => out == FailureKind::CapabilityError,
             },
     {
         match error {
@@ -117,7 +119,8 @@ verin::verus! {
             TransportError::IoFailed(_)
             | TransportError::UnconfirmedTermination(_)
             | TransportError::InvalidResponse(_)
-            | TransportError::NoScriptedResponse => FailureKind::CapabilityError,
+            | TransportError::NoScriptedResponse
+            | TransportError::TransportPanicked => FailureKind::CapabilityError,
         }
     }
 }
@@ -517,18 +520,6 @@ impl core::fmt::Debug for UnconfirmedHttpSlot {
     }
 }
 
-fn split_transport_failure(
-    failure: TransportFailure,
-) -> Result<TransportError, (TransportError, Option<BoxedSpawnedHttpRequest>)> {
-    match failure {
-        TransportFailure::Unconfirmed { error, stop_handle } => Err((error, stop_handle)),
-        TransportFailure::Terminal(err @ TransportError::UnconfirmedTermination(_)) => {
-            Err((err, None))
-        }
-        TransportFailure::Terminal(err) => Ok(err),
-    }
-}
-
 /// Return whether either time limit of a `Job` has passed on `clock`.
 fn is_expired(
     deadline: MonotonicInstant,
@@ -871,11 +862,11 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
                     reason: FailureKind::CapabilityError,
                 });
             }
-            Err(failure) => match split_transport_failure(failure) {
-                Err((err, unconfirmed_stop)) => {
+            Err(failure) => match failure.confirm_stop() {
+                Err(UnconfirmedExchange { error: err, stop_handle }) => {
                     let stop = UnconfirmedHttpStop::after_failed_exchange(
                         &err,
-                        unconfirmed_stop,
+                        stop_handle,
                         live_deadline,
                         deadline_epoch_ms,
                         &self.clock,
@@ -1816,16 +1807,18 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
                         deadline: live_deadline,
                         deadline_epoch_ms: job.deadline_epoch_ms,
                     }),
-                    Err(failure) => match split_transport_failure(failure) {
-                        Err((err, unconfirmed_stop)) => InFlightHttpJob::UnconfirmedInitStop(
-                            UnconfirmedHttpStop::after_failed_exchange(
-                                &err,
-                                unconfirmed_stop,
-                                live_deadline,
-                                job.deadline_epoch_ms,
-                                &self.clock,
-                            ),
-                        ),
+                    Err(failure) => match failure.confirm_stop() {
+                        Err(UnconfirmedExchange { error: err, stop_handle }) => {
+                            InFlightHttpJob::UnconfirmedInitStop(
+                                UnconfirmedHttpStop::after_failed_exchange(
+                                    &err,
+                                    stop_handle,
+                                    live_deadline,
+                                    job.deadline_epoch_ms,
+                                    &self.clock,
+                                ),
+                            )
+                        }
                         Ok(err) => {
                             self.reports.push_back(WorkerReport::Failed {
                                 job: job.job_id,

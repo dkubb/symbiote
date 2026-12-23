@@ -310,6 +310,7 @@ mod transport_error {
             TransportError::InsecureAuthorizationEndpoint,
             TransportError::RequestBodyTooLarge { actual: 4_194_305, max: 4_194_304 },
             TransportError::NoScriptedResponse,
+            TransportError::TransportPanicked,
         ];
         for err in variants {
             assert_ne!(err.to_string(), "");
@@ -3742,6 +3743,15 @@ mod transport_failure {
                 } if detail == "still alive"
             ));
         }
+
+        #[test]
+        fn failure_of_a_panicked_transport_never_confirms_a_stop() {
+            let error = TransportError::TransportPanicked;
+            let from_error = TransportFailure::from_error(error.clone());
+
+            assert!(from_error.confirm_stop().is_err_and(|exchange| exchange.error == error));
+            assert!(TransportFailure::Terminal(error).confirm_stop().is_err());
+        }
     }
 
     mod with_unconfirmed_stop {
@@ -4489,4 +4499,44 @@ mod spawned_http_request {
             );
         }
     }
+}
+
+/// The thread of a call must say that it skipped the call. Otherwise that looks like a panic,
+/// and the capacity of the `Job` is never freed.
+#[test]
+fn call_that_is_cancelled_before_its_thread_starts_is_a_confirmed_stop() {
+    let checked = (|| -> Option<()> {
+        let input = sample_request(Vec::new(), "{}")?;
+        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut start_rx = Some(start_rx);
+        let mut threads = 0_u8;
+        let mut spawner = ThreadedHttpTransportSpawner::new(FakeHttpTransport::new());
+        let mut handle = spawner
+            .spawn_inner_with_thread_spawner(&input, None, None, &mut |task| {
+                threads += 1;
+                // The first thread only waits for the end of the second one, which makes the call.
+                let gate = if threads == 2 { start_rx.take() } else { None };
+                thread::Builder::new().spawn(move || {
+                    if let Some(gate) = gate {
+                        let _ = gate.recv();
+                    }
+                    task();
+                })
+            })
+            .ok()?;
+        assert!(handle.cancel().is_err());
+        assert_eq!(start_tx.send(()), Ok(()));
+
+        let started = Instant::now();
+        let mut status = handle.poll_stop_status();
+        while status == crate::HttpStopStatus::StillRunning
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            thread::yield_now();
+            status = handle.poll_stop_status();
+        }
+        assert_eq!(status, crate::HttpStopStatus::ConfirmedStopped);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }

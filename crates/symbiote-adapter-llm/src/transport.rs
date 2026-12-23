@@ -32,6 +32,7 @@ use vstd::prelude::{Seq, View, int, reveal_strlit};
 use crate::config::{
     BearerToken, EndpointUrl, GeminiApiKey, MAX_TIMEOUT_SECS, TimeoutSecs, timeout_secs_from_u16,
 };
+use crate::exchange_end::ExchangeEnd;
 
 /// Canonical `curl` exit code for operation timeout (`CURLE_OPERATION_TIMEDOUT`).
 const CURL_EXIT_TIMED_OUT: ExitCode = ExitCode::const_new::<28>();
@@ -888,6 +889,8 @@ verin::verus! {
         },
         /// Scripted [`FakeHttpTransport`] had no queued response remaining.
         NoScriptedResponse,
+        /// The transport panicked during the exchange, so the exchange may still run.
+        TransportPanicked,
     }
 }
 
@@ -907,6 +910,9 @@ impl fmt::Display for TransportError {
                 write!(f, "encoded HTTP request stdin ({actual} bytes) exceeds maximum {max} bytes")
             }
             Self::NoScriptedResponse => write!(f, "no scripted HTTP response remaining"),
+            Self::TransportPanicked => {
+                write!(f, "HTTP transport panicked; its exchange may still run")
+            }
         }
     }
 }
@@ -933,17 +939,15 @@ pub enum TransportFailure {
 impl TransportFailure {
     /// Wrap a [`TransportError`] with no retained unconfirmed stop handle.
     ///
-    /// [`TransportError::UnconfirmedTermination`] maps to [`Self::Unconfirmed`]
-    /// with `stop_handle: None`; all other errors map to [`Self::Terminal`].
+    /// An error that leaves open whether the exchange still runs maps to
+    /// [`Self::Unconfirmed`] with `stop_handle: None`; all others to [`Self::Terminal`].
     #[inline]
     #[must_use]
     pub fn from_error(error: TransportError) -> Self {
-        match error {
-            TransportError::UnconfirmedTermination(detail) => Self::Unconfirmed {
-                error: TransportError::UnconfirmedTermination(detail),
-                stop_handle: None,
-            },
-            other => Self::Terminal(other),
+        if error.confirms_stop() {
+            Self::Terminal(error)
+        } else {
+            Self::Unconfirmed { error, stop_handle: None }
         }
     }
 
@@ -2178,10 +2182,6 @@ impl<S: ProcessSpawner, C: ClockPort> HttpTransportSpawner for CurlHttpTransport
     }
 }
 
-struct ThreadedHttpOutcome {
-    result: Result<HttpResponse, TransportFailure>,
-}
-
 fn reap_joined_http_worker(
     handle_rx: &mpsc::Receiver<thread::JoinHandle<()>>,
     exited_tx: &mpsc::SyncSender<()>,
@@ -2221,7 +2221,7 @@ enum ThreadedHttpStopState {
 /// [`CurlHttpTransport`] over [`symbiote_adapter_cli::StdProcessRunner`]
 /// (`HttpTransportSpawner`) when real OS process termination is required.
 pub struct ThreadedHttpHandle {
-    receiver: Option<mpsc::Receiver<ThreadedHttpOutcome>>,
+    receiver: Option<mpsc::Receiver<ExchangeEnd>>,
     state: ThreadedHttpStopState,
     exited_rx: mpsc::Receiver<()>,
     cancelled: Arc<AtomicBool>,
@@ -2256,31 +2256,23 @@ impl ThreadedHttpHandle {
         self.exited_rx.try_recv().is_ok()
     }
 
+    /// Take in how the call on the background thread ended, once the thread has ended.
+    ///
+    /// The thread sends an end for every call that returns, also for a skipped one. So if there
+    /// is none, the transport panicked, and nobody knows whether its exchange still runs.
     fn absorb_outcome_from_receiver(&mut self) -> Option<Result<HttpResponse, TransportError>> {
-        match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
-            Some(ThreadedHttpOutcome {
-                result: Err(TransportFailure::Unconfirmed { error, stop_handle: Some(stop) }),
-            }) => {
-                self.state = ThreadedHttpStopState::UnconfirmedWithHandle(stop);
-                Some(Err(error))
-            }
-            Some(ThreadedHttpOutcome {
-                result: Err(TransportFailure::Unconfirmed { error, stop_handle: None }),
-            }) => {
-                self.state = ThreadedHttpStopState::UnconfirmedPermanent;
-                Some(Err(error))
-            }
-            Some(ThreadedHttpOutcome { result: Err(TransportFailure::Terminal(error)) }) => {
+        let end = self.receiver.take().and_then(|rx| rx.try_recv().ok());
+        match end.unwrap_or(ExchangeEnd::panicked()) {
+            ExchangeEnd::Stopped(result) => {
                 self.state = ThreadedHttpStopState::ConfirmedStopped;
-                Some(Err(error))
+                result
             }
-            Some(ThreadedHttpOutcome { result: Ok(response) }) => {
-                self.state = ThreadedHttpStopState::ConfirmedStopped;
-                Some(Ok(response))
-            }
-            None => {
-                self.state = ThreadedHttpStopState::ConfirmedStopped;
-                None
+            ExchangeEnd::Unconfirmed(exchange) => {
+                self.state = exchange.stop_handle.map_or(
+                    ThreadedHttpStopState::UnconfirmedPermanent,
+                    ThreadedHttpStopState::UnconfirmedWithHandle,
+                );
+                Some(Err(exchange.error))
             }
         }
     }
@@ -2524,7 +2516,7 @@ impl<T: HttpTransport + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         let owned_request = request.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
-        let (tx, rx) = mpsc::sync_channel::<ThreadedHttpOutcome>(1);
+        let (tx, rx) = mpsc::sync_channel::<ExchangeEnd>(1);
         let (handle_tx, handle_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
 
@@ -2540,6 +2532,7 @@ impl<T: HttpTransport + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
 
         let worker_handle = spawn_thread(Box::new(move || {
             if cancelled_worker.load(AtomicOrdering::Acquire) {
+                drop(tx.send(ExchangeEnd::of_call(Ok(None))));
                 return;
             }
             let remaining_ms = remaining_budget_ms(started_at, &worker_clock, limit_ms);
@@ -2554,15 +2547,11 @@ impl<T: HttpTransport + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
                     Some(&cancelled_worker),
                 )
             };
-            let outcome = match call_result {
-                Ok(Some(response)) => Ok(response),
-                Ok(None) => return,
-                Err(failure) => Err(failure),
-            };
-            let must_deliver = matches!(outcome, Err(TransportFailure::Unconfirmed { .. }));
-            if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
-                drop(tx.send(ThreadedHttpOutcome { result: outcome }));
+            let mut end = ExchangeEnd::of_call(call_result);
+            if cancelled_worker.load(AtomicOrdering::Acquire) {
+                end = end.without_result();
             }
+            drop(tx.send(end));
         }))
         .map_err(|err| TransportError::IoFailed(err.to_string()))?;
         drop(handle_tx.send(worker_handle));

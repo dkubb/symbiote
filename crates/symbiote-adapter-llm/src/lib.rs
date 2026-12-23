@@ -8,6 +8,7 @@
 
 mod accounting;
 mod config;
+mod exchange_end;
 mod gateway;
 mod gemini;
 mod output_cover;
