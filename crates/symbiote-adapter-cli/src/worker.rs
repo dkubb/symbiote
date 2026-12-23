@@ -2122,6 +2122,12 @@ impl<H> LiveProcess<H> {
 }
 
 impl<H: SpawnedProcess> LiveProcess<H> {
+    /// Stop the run, and return the output if it had already finished.
+    fn kill_and_take_output(handle: &mut H) -> Result<Option<ProcessOutput>, ProcessError> {
+        handle.kill()?;
+        Ok(handle.poll_stop_status().into_output())
+    }
+
     fn check_expired<C: ClockPort>(
         deadline: MonotonicInstant,
         deadline_epoch_ms: Option<EpochMillis>,
@@ -2287,12 +2293,12 @@ impl<H: SpawnedProcess> LiveProcess<H> {
         deadline: MonotonicInstant,
         deadline_epoch_ms: Option<EpochMillis>,
     ) -> Option<(CompletedCliJob, MonotonicInstant)> {
-        if handle.kill().is_ok() {
+        if let Ok(output) = Self::kill_and_take_output(handle) {
             return Some(Self::complete_after_confirmed_stop(
                 job_id,
                 format,
                 reason,
-                None,
+                output.as_ref(),
                 clock,
                 deadline,
                 deadline_epoch_ms,
@@ -2861,7 +2867,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                 StopReason::Cancelled(signal).into_confirmed_completion(job)
             }
             InFlightCliJob::Process(live) => {
-                let effective_signal = match live.state {
+                let (effective_signal, output) = match live.state {
                     LiveProcessState::Stopping {
                         reason:
                             StopReason::PollFailure(_)
@@ -2876,7 +2882,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                     } => {
                         *held = merge_cancel_signal(Some(*held), signal);
                         let merged = *held;
-                        if live.handle.kill().is_err() {
+                        let Ok(output) = LiveProcess::kill_and_take_output(&mut live.handle) else {
                             *attempts_remaining = attempts_remaining.saturating_sub(1);
                             if *attempts_remaining == 0 {
                                 live.state = LiveProcessState::UnconfirmedStop {
@@ -2884,18 +2890,18 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                                 };
                             }
                             return;
-                        }
-                        merged
+                        };
+                        (merged, output)
                     }
                     LiveProcessState::Running => {
-                        if live.handle.kill().is_err() {
+                        let Ok(output) = LiveProcess::kill_and_take_output(&mut live.handle) else {
                             live.state = LiveProcessState::Stopping {
                                 reason: StopReason::Cancelled(signal),
                                 attempts_remaining: MAX_STOPPING_KILL_ATTEMPTS,
                             };
                             return;
-                        }
-                        signal
+                        };
+                        (signal, output)
                     }
                 };
                 let format =
@@ -2905,7 +2911,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                         job,
                         format,
                         &StopReason::Cancelled(effective_signal),
-                        None,
+                        output.as_ref(),
                         &self.clock,
                         live.deadline,
                         live.deadline_epoch_ms,

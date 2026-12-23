@@ -82,7 +82,8 @@ impl RunEnd {
         Self::Unconfirmed(UnconfirmedRun { error: ProcessError::RunnerPanicked, stop_handle: None })
     }
 
-    /// Drop the result of a cancelled call, but keep what is known about its process.
+    /// Drop the result of a call whose cancel came before its thread had looked at the result, but
+    /// keep what is known about its process. A cancel that comes later must not use this.
     pub(super) fn without_result(self) -> Self {
         match self {
             Self::Stopped(stopped, _) => Self::Stopped(stopped, None),

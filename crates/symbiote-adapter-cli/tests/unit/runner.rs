@@ -8966,6 +8966,44 @@ mod threaded_process_spawner {
         }
     }
 
+    /// Return the handle of a run whose thread has ended.
+    fn handle_after_the_end<R: ProcessRunner + Clone + Send + 'static>(
+        runner: R,
+    ) -> Option<crate::ThreadedProcessHandle> {
+        let spec = sample_spec("cli", &[], "")?;
+        let (ended_tx, ended_rx) = std::sync::mpsc::sync_channel(1);
+        let handle = ThreadedProcessSpawner::new(runner)
+            .spawn_with_join_signal(&spec, None, None, None, ended_tx)
+            .ok()?;
+        ended_rx.recv_timeout(Duration::from_secs(10)).ok()?;
+        Some(handle)
+    }
+
+    #[test]
+    fn output_of_a_confirmed_stop_is_given_once_after_a_kill() {
+        let checked = handle_after_the_end(LeavesStoppedWithOutput).and_then(|mut handle| {
+            assert_eq!(handle.kill(), Ok(()));
+            let output = handle.poll_stop_status().into_output()?;
+            assert_eq!(output.stdout, "out");
+            assert!(matches!(handle.poll_stop_status(), ProcessStopStatus::ConfirmedStopped(_)));
+            handle.try_wait().err()
+        });
+        assert_eq!(
+            checked,
+            Some(ProcessError::IoFailed("process handle already completed".to_owned()))
+        );
+    }
+
+    #[test]
+    fn error_of_a_finished_run_stays_for_the_poll_after_a_kill() {
+        let checked = handle_after_the_end(FakeProcessRunner::new()).and_then(|mut handle| {
+            assert_eq!(handle.kill(), Ok(()));
+            assert!(matches!(handle.poll_stop_status(), ProcessStopStatus::ConfirmedStopped(_)));
+            handle.try_wait().err()
+        });
+        assert_eq!(checked, Some(ProcessError::NoScriptedResponse));
+    }
+
     #[test]
     fn threaded_handle_preserves_unconfirmed_stop_from_runner() {
         use std::sync::atomic::{AtomicU8, Ordering};
