@@ -29,7 +29,7 @@ locally; CI runs `cargo xtask` directly without `just`):
     `cargo xtask verify`.
 - **PR / milestone gates:** `cargo xtask ci`, `cargo xtask verus`,
     `cargo xtask coverage`, `cargo xtask doc-build`, `cargo xtask deny`,
-    `cargo xtask rti`.
+    `cargo xtask rti`, `cargo xtask merge-pr`.
 - **Opt-in / scheduled deep checks:** `cargo xtask rti-all`,
     `cargo xtask dst`, `cargo xtask dst-cov`, `cargo xtask dst-mutants`,
     `cargo xtask primitive-audit`. Never wire heavy fuzzing or mutation sweeps

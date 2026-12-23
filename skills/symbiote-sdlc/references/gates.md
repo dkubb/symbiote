@@ -43,19 +43,26 @@ Rules:
   4-axis `coverage`, `verus`, and diff-scoped `rti` with 0 survivors, or an
   explicit ratified exception) or explicitly split into a named follow-up task.
 - **Pipelined Linux CI staging branches (PR-backed)**: Linux CI
-  (`.github/workflows/ci.yml`) is the authoritative cross-platform verification
-  gate covering Linux-only process-containment paths (`target_os = "linux"`),
-  but remote CI latency must not stall parallel fan-out. Push ready batches to
-  named staging branches (`dkubb/${verb}/${slug}`) and open a GitHub pull
-  request against `main` following `.github/CONTRIBUTING.md` so `pull_request`
+  (`.github/workflows/ci.yml`, triggered on `pull_request` and
+  `workflow_dispatch` with no duplicate `push` run on `main`) is the
+  authoritative cross-platform verification gate covering Linux-only
+  process-containment paths (`target_os = "linux"`), but remote CI latency must
+  not stall parallel fan-out. Push ready batches to named staging branches
+  (`dkubb/${verb}/${slug}`) and open a GitHub pull request against `main` (or
+  a stacked base branch) following `.github/CONTRIBUTING.md` so `pull_request`
   CI runs automatically and tracks the branch, commits, and checks in GitHub.
   Continue running downstream parallel worktrees ahead while CI executes. Once
-  the PR's CI checks turn green, fast-forward local `main` and push
-  `origin/main` **before** deleting the remote staging branch so GitHub
-  automatically marks the PR as `Merged` and links `#N` on `main` commits. If
-  CI fails on a staging branch, reproduce the failure, fold the fix into the
-  commit that introduced the defect, rebase downstream branches, and
-  `--force-with-lease` push until green before fast-forwarding `main`.
+  the PR's CI checks turn green, run
+  `cargo xtask merge-pr <PR> [--base <BRANCH>] [--dry-run]` to fail-closed
+  verify PR state, mergeability, required branch-rule checks, exact head SHA,
+  and strict fast-forward ancestry (including `dag-chart` merge commits joining
+  parallel streams) and push `<head_sha>:refs/heads/<base>` **before** deleting
+  the remote staging branch so GitHub automatically marks the PR as `Merged`
+  and links `#N` on base-branch commits without rewriting SHAs or triggering
+  duplicate CI runs. If CI fails on a staging branch, reproduce the failure,
+  fold the fix into the commit that introduced the defect, rebase downstream
+  branches, and `--force-with-lease` push until green before fast-forwarding
+  the base branch.
 - **Canonical branch naming (`dkubb/${verb}/${slug}`)**: name every task,
   worktree, and CI staging branch `dkubb/${verb}/${slug}`, where `${verb}` is
   drawn from the closed nine-verb set (`remove`, `fix`, `move`, `rename`,
