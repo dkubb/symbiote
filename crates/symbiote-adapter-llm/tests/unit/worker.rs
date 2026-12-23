@@ -415,7 +415,7 @@ mod open_responses_worker_port {
                 let origin = EpochMillis::from_millis(1_700_000_000_000);
                 let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
                 cfg.timeout_secs = TimeoutSecs::const_new::<10>();
-                let cap = TimeoutSecs::const_new::<1>();
+                let cap = TimeoutSecs::const_new::<2>();
                 let transport = BudgetRecordingTransport {
                     cap,
                     clock: Arc::clone(&clock),
@@ -435,22 +435,22 @@ mod open_responses_worker_port {
                     capability: CapabilityId::const_new::<1>(),
                 };
                 let durable_deadline = port.next_job_deadline(target);
-                assert_eq!(durable_deadline, Some(origin.saturating_add_millis(1_000)));
+                assert_eq!(durable_deadline, Some(origin.saturating_add_millis(2_000)));
                 assert_eq!(port.current_epoch_millis(), Some(origin));
 
-                // 800 ms elapse before execution starts -> transport gets 200 ms budget;
-                // +300 ms call time reaches 1_100 ms -> TimedOut.
+                // 1_800 ms elapse before execution starts -> transport gets 200 ms budget;
+                // +300 ms call time reaches 2_100 ms -> TimedOut.
                 let j1 = JobId::const_new::<1>();
                 let mut job1 = make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"]);
                 job1.deadline_epoch_ms = durable_deadline;
                 assert_eq!(port.dispatch(job1), Ok(()));
                 assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
-                let _ = clock.advance_millis(800);
+                let _ = clock.advance_millis(1_800);
                 assert_eq!(
                     port.poll_report(),
                     Some(WorkerReport::Failed { job: j1, reason: FailureKind::TimedOut })
                 );
-                assert_eq!(port.transport().observed, vec![(cap, 200)]);
+                assert_eq!(port.transport().observed, vec![(TimeoutSecs::const_new::<1>(), 200)]);
                 assert_eq!(port.transport().invocations, 1);
 
                 // Pre-expired job fails TimedOut without invoking transport.
@@ -2315,7 +2315,7 @@ mod concurrent_open_responses_worker_port {
             let origin = EpochMillis::from_millis(1_700_000_000_000);
             let clock = Arc::new(ManualClock::at_epoch(MonotonicInstant::ZERO, origin));
             cfg.timeout_secs = TimeoutSecs::const_new::<10>();
-            let cap = TimeoutSecs::const_new::<1>();
+            let cap = TimeoutSecs::const_new::<2>();
             let spawner = LaggyBudgetHttpSpawner {
                 cap,
                 clock: Arc::clone(&clock),
@@ -2335,15 +2335,15 @@ mod concurrent_open_responses_worker_port {
                 capability: CapabilityId::const_new::<1>(),
             };
             let durable_deadline = port.next_job_deadline(target);
-            assert_eq!(durable_deadline, Some(origin.saturating_add_millis(1_000)));
+            assert_eq!(durable_deadline, Some(origin.saturating_add_millis(2_000)));
 
-            // Persistence lag 800 ms + spawn lag 100 ms; live deadline stays at 1_000 ms.
-            let _ = clock.advance_millis(800);
+            // Persistence lag 1_800 ms + spawn lag 100 ms; live deadline stays at 2_000 ms.
+            let _ = clock.advance_millis(1_800);
             let j1 = JobId::const_new::<1>();
             let mut job1 = make_job(j1, CapabilityId::const_new::<1>(), vec!["seed"]);
             job1.deadline_epoch_ms = durable_deadline;
             assert_eq!(port.dispatch(job1), Ok(()));
-            assert_eq!(port.spawner().observed, vec![(cap, 200)]);
+            assert_eq!(port.spawner().observed, vec![(TimeoutSecs::const_new::<1>(), 200)]);
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j1 }));
 
             let _ = clock.advance_millis(200);

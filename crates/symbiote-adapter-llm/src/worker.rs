@@ -544,6 +544,7 @@ verin::verus! {
             remaining_ms == 0 ==> out@ == 1,
             remaining_ms >= ceiling@ * 1_000 ==> out@ == ceiling@,
             remaining_ms <= ceiling@ * 1_000 ==> out@ * 1_000 >= remaining_ms,
+            out@ > 1 ==> (out@ - 1) * 1_000 < remaining_ms,
     {
         let ceiling_ms = http_timeout_ms(ceiling);
         if remaining_ms >= ceiling_ms {
