@@ -1,6 +1,7 @@
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use symbiote_atlas::{composite_step, sequence};
 use symbiote_context::{Context, ContextId};
@@ -12,11 +13,15 @@ use symbiote_kernel::{
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::{
     ArtifactLookup, ArtifactStatus, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
-    MonotonicInstant, RuntimeEnv as _, StoreError, TempIdPort as _,
+    DrainWaitKind, DrainWaitPort as _, ManualClock, MonotonicInstant, RuntimeEnv as _, StoreError,
+    TempIdPort as _,
 };
 use symbiote_scheduler::Ranker as _;
 
-use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker, SimTempIdPort};
+use super::{
+    SimArtifactStore, SimClock, SimContextStoreSink, SimDrainWaitPort, SimEnv, SimRanker,
+    SimTempIdPort,
+};
 use crate::fault::Percent;
 use crate::rng::{SimRng, SimSeed};
 
@@ -88,6 +93,38 @@ fn build_non_empty_state(
             .map_err(|err| format!("create job: {err}"))?,
     );
     Ok(state)
+}
+
+mod sim_drain_wait_port {
+    use super::*;
+
+    mod new {
+        use super::*;
+
+        #[test]
+        fn advances_virtual_time_and_records_waits_without_blocking() {
+            let standalone = SimDrainWaitPort::default();
+            assert_eq!(standalone.total_wait_count(), 0);
+            assert_eq!(standalone.total_waited_millis(), 0);
+
+            let fresh = SimDrainWaitPort::new();
+            fresh.wait(DrainWaitKind::BlockedPoll, Duration::from_millis(10));
+            assert_eq!(fresh.wait_count(DrainWaitKind::BlockedPoll), 1);
+            assert_eq!(fresh.total_waited_millis(), 10);
+            assert_eq!(fresh.clock().now(), MonotonicInstant::from_millis(10));
+
+            let clock = Arc::new(ManualClock::at(MonotonicInstant::from_millis(50)));
+            let wait = SimDrainWaitPort::with_clock(Arc::clone(&clock));
+            wait.wait(DrainWaitKind::WorkerDrain, Duration::from_secs(5));
+            wait.wait(DrainWaitKind::OrphanCleanup, Duration::from_millis(25));
+            assert_eq!(wait.wait_count(DrainWaitKind::BlockedPoll), 0);
+            assert_eq!(wait.wait_count(DrainWaitKind::WorkerDrain), 1);
+            assert_eq!(wait.wait_count(DrainWaitKind::OrphanCleanup), 1);
+            assert_eq!(wait.total_wait_count(), 2);
+            assert_eq!(wait.total_waited_millis(), 5_025);
+            assert_eq!(clock.now(), MonotonicInstant::from_millis(5_075));
+        }
+    }
 }
 
 mod sim_temp_id_port {

@@ -136,7 +136,7 @@ impl<'de> serde::Deserialize<'de> for MonotonicInstant {
     }
 }
 
-fn duration_to_millis_ceil(duration: Duration) -> u64 {
+pub(crate) fn duration_to_millis_ceil(duration: Duration) -> u64 {
     if duration.is_zero() {
         return 0;
     }

@@ -277,8 +277,20 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
     ExemptPortImplementation {
         crate_name: "symbiote-runtime",
         type_name: "Arc",
+        port_trait: "DrainWaitPort",
+        rationale: "blanket `Arc<W>` forwarding implementation delegating to an inner `DrainWaitPort`",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "Arc",
         port_trait: "TempIdPort",
         rationale: "blanket `Arc<T>` forwarding implementation delegating to an inner `TempIdPort`",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "ClockDrainWait",
+        port_trait: "DrainWaitPort",
+        rationale: "generic forwarding adapter delegating drain waits to an injected `ClockPort`",
     },
     ExemptPortImplementation {
         crate_name: "symbiote-runtime",
@@ -303,6 +315,12 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
         type_name: "ManualClock",
         port_trait: "ClockPort",
         rationale: "deterministic manually-stepped `ClockPort` implementation with no system clock access",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote-runtime",
+        type_name: "ManualDrainWait",
+        port_trait: "DrainWaitPort",
+        rationale: "deterministic virtual-time `DrainWaitPort` backed by `ManualClock` with zero OS sleeps",
     },
     ExemptPortImplementation {
         crate_name: "symbiote-runtime",

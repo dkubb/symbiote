@@ -1,11 +1,11 @@
 //! Steppable `Runtime` `Coordinator` and injectable effect ports for Symbiote.
 //!
-//! This Tier 2 crate defines Verus-verified runtime domain types, eight
+//! This Tier 2 crate defines Verus-verified runtime domain types, nine
 //! injectable Sans-I/O effect ports (`EventLogStore`, `ContextStoreSink`,
-//! `WorkerPort`, `RuntimeEnv`, `ClockPort`, `TempIdPort`, `ArtifactStore`, and
-//! `SoftLimitObserver`) plus re-exported `PatternCatalog`, a deterministic
-//! steppable `Coordinator` with zero Tokio, network, or filesystem I/O, and
-//! optional `serde`-gated durable on-disk persistence stores.
+//! `WorkerPort`, `RuntimeEnv`, `ClockPort`, `DrainWaitPort`, `TempIdPort`,
+//! `ArtifactStore`, and `SoftLimitObserver`) plus re-exported `PatternCatalog`,
+//! a deterministic steppable `Coordinator` with zero Tokio, network, or
+//! filesystem I/O, and optional `serde`-gated durable on-disk persistence stores.
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +13,7 @@ mod artifact_store;
 mod clock;
 mod coordinator;
 mod domain;
+mod drain_wait;
 mod env;
 mod event_ledger;
 mod event_store;
@@ -57,6 +58,9 @@ pub use crate::domain::{
     StoreUnsupportedOperation, TickDiagnosisInput, TickKind, TickMode, UnsupportedFormatVersion,
     WorkerJobOwnership, WorkerReportDigest, WorkerRetentionState, WorkerSessionError,
     WorkerSessionSlot, check_report_seq, diagnose_tick_outcome, fnv1a_128_hex,
+};
+pub use crate::drain_wait::{
+    ClockDrainWait, DrainWaitKind, DrainWaitPort, ManualDrainWait, drain_until,
 };
 pub use crate::env::{DeterministicEnv, EnvError, RuntimeEnv};
 pub use crate::event_store::{

@@ -1,6 +1,7 @@
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use proptest::prelude::*;
 use symbiote_atlas::{composite_step, sequence};
@@ -13,11 +14,15 @@ use symbiote_kernel::{
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_runtime::{
     ArtifactLookup, ArtifactStatus, ArtifactStore as _, ClockPort as _, ContextStoreSink as _,
-    MonotonicInstant, RuntimeEnv as _, TempIdPort as _,
+    DrainWaitKind, DrainWaitPort as _, ManualClock, MonotonicInstant, RuntimeEnv as _,
+    TempIdPort as _,
 };
 use symbiote_scheduler::Ranker as _;
 
-use super::{SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker, SimTempIdPort};
+use super::{
+    SimArtifactStore, SimClock, SimContextStoreSink, SimDrainWaitPort, SimEnv, SimRanker,
+    SimTempIdPort,
+};
 use crate::fault::Percent;
 use crate::rng::{SimRng, SimSeed};
 
@@ -29,6 +34,37 @@ fn sample_job(job_id: JobId) -> CreatedJobSummary {
         transition: TransitionId::const_new::<1>(),
         capability: CapabilityId::const_new::<1>(),
         causal_depth: CausalDepth::ZERO,
+    }
+}
+
+mod sim_drain_wait_port {
+    use super::*;
+
+    mod drain_wait_port {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn advances_shared_clock_and_tracks_wait_totals_deterministically(
+                initial_ms in 0u64..100_000,
+                blocked_ms in 0u64..5_000,
+                drain_ms in 0u64..5_000,
+                orphan_ms in 0u64..5_000,
+            ) {
+                let clock = Arc::new(ManualClock::at(MonotonicInstant::from_millis(initial_ms)));
+                let port = SimDrainWaitPort::with_clock(Arc::clone(&clock));
+                port.wait(DrainWaitKind::BlockedPoll, Duration::from_millis(blocked_ms));
+                port.wait(DrainWaitKind::WorkerDrain, Duration::from_millis(drain_ms));
+                port.wait(DrainWaitKind::OrphanCleanup, Duration::from_millis(orphan_ms));
+                let expected = blocked_ms + drain_ms + orphan_ms;
+                prop_assert_eq!(port.wait_count(DrainWaitKind::BlockedPoll), 1);
+                prop_assert_eq!(port.wait_count(DrainWaitKind::WorkerDrain), 1);
+                prop_assert_eq!(port.wait_count(DrainWaitKind::OrphanCleanup), 1);
+                prop_assert_eq!(port.total_wait_count(), 3);
+                prop_assert_eq!(port.total_waited_millis(), expected);
+                prop_assert_eq!(clock.now().as_millis(), initial_ms + expected);
+            }
+        }
     }
 }
 

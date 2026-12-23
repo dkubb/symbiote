@@ -151,8 +151,8 @@ pub use crate::plan_chaos::{
     PlanChaosReport, generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos,
 };
 pub use crate::ports::{
-    SimArtifactStore, SimClock, SimContextStoreSink, SimEnv, SimRanker, SimSoftLimitObserver,
-    SimTempIdPort,
+    SimArtifactStore, SimClock, SimContextStoreSink, SimDrainWaitPort, SimEnv, SimRanker,
+    SimSoftLimitObserver, SimTempIdPort,
 };
 #[cfg(feature = "adapters")]
 pub use crate::ports::{

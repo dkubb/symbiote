@@ -14,10 +14,11 @@ use std::io;
 #[cfg(feature = "adapters")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 #[cfg(feature = "adapters")]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 #[cfg(feature = "adapters")]
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "adapters")]
 use symbiote_adapter_cli::{
@@ -37,10 +38,10 @@ use symbiote_kernel::{
 };
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError,
-    BoundedResourceKind, ClockPort, ContextStoreSink, DeterministicEnv, EnvError,
-    InMemoryArtifactStore, ManualClock, ManualTempIdPort, MonotonicInstant,
-    RecordingSoftLimitObserver, RuntimeEnv, SoftLimitCrossing, SoftLimitObserver, StoreError,
-    TempIdPort,
+    BoundedResourceKind, ClockPort, ContextStoreSink, DeterministicEnv, DrainWaitKind,
+    DrainWaitPort, EnvError, InMemoryArtifactStore, ManualClock, ManualDrainWait, ManualTempIdPort,
+    MonotonicInstant, RecordingSoftLimitObserver, RuntimeEnv, SoftLimitCrossing, SoftLimitObserver,
+    StoreError, TempIdPort,
 };
 use symbiote_scheduler::Ranker;
 
@@ -91,6 +92,66 @@ impl ClockPort for SimClock {
     #[inline]
     fn sleep(&self, duration: Duration) {
         self.inner.sleep(duration);
+    }
+}
+
+/// Deterministic virtual [`DrainWaitPort`] backed by [`ManualDrainWait`] that
+/// advances virtual time immediately with zero wall-clock sleeps while
+/// recording per-[`DrainWaitKind`] wait counts and elapsed virtual duration.
+#[derive(Debug, Default)]
+pub struct SimDrainWaitPort {
+    inner: ManualDrainWait,
+}
+
+impl SimDrainWaitPort {
+    /// Construct a [`SimDrainWaitPort`] backed by a fresh [`ManualClock`]
+    /// starting at `0 ms`.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self { inner: ManualDrainWait::standalone() }
+    }
+
+    /// Construct a [`SimDrainWaitPort`] advancing the shared virtual `clock`.
+    #[inline]
+    #[must_use]
+    pub const fn with_clock(clock: Arc<ManualClock>) -> Self {
+        Self { inner: ManualDrainWait::new(clock) }
+    }
+
+    /// Borrow the shared virtual [`ManualClock`].
+    #[inline]
+    #[must_use]
+    pub const fn clock(&self) -> &Arc<ManualClock> {
+        self.inner.clock()
+    }
+
+    /// Return the number of [`DrainWaitPort::wait`] invocations observed for `kind`.
+    #[inline]
+    #[must_use]
+    pub fn wait_count(&self, kind: DrainWaitKind) -> u64 {
+        self.inner.wait_count(kind)
+    }
+
+    /// Return the total number of [`DrainWaitPort::wait`] invocations across all kinds.
+    #[inline]
+    #[must_use]
+    pub fn total_wait_count(&self) -> u64 {
+        self.inner.total_wait_count()
+    }
+
+    /// Return the cumulative waited milliseconds observed across all waits.
+    #[inline]
+    #[must_use]
+    pub fn total_waited_millis(&self) -> u64 {
+        self.inner.total_waited_millis()
+    }
+}
+
+impl DrainWaitPort for SimDrainWaitPort {
+    #[inline]
+    fn wait(&self, kind: DrainWaitKind, duration: Duration) {
+        self.inner.wait(kind, duration);
     }
 }
 
