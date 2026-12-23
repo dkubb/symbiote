@@ -14,13 +14,28 @@ use super::containment::{
 use super::process_group::{GroupKillOutcome, GroupProbeStatus, LeaderPollStatus};
 use super::streams::{ChildOutputStream, ChildStdinStream};
 use super::types::{CliTimeoutSecs, CommandSpec, CommandStdin, ProcessExit};
+
 #[cfg(doc)]
 use super::{
     FakeProcessRunner, OsManagedChild, OsProcessControl, SharedProcessRunner, StdProcessRunner,
     ThreadedProcessHandle, ThreadedProcessSpawner,
 };
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::int;
 
 verin::verus! {
+    /// Specification number of seconds that `ceiling` allows, at most `3_600`.
+    pub(crate) open spec fn spec_ceiling_secs(ceiling: Option<CliTimeoutSecs>) -> int {
+        match ceiling {
+            Some(cap) => cap@ as int,
+            None => 3_600,
+        }
+    }
+
+    /// Return `budget_ms` as whole seconds, rounded up and clamped to `1..=ceiling`.
+    ///
+    /// `StdProcessRunner` uses the earlier of this timeout and the exact budget as its
+    /// deadline, so rounding down would stop the child before the budget is spent.
     #[expect(
         clippy::cast_possible_truncation,
         clippy::manual_div_ceil,
@@ -31,12 +46,11 @@ verin::verus! {
         ceiling: Option<CliTimeoutSecs>,
     ) -> (out: CliTimeoutSecs)
         ensures
-            1 <= out@ && out@ <= 3_600,
-            budget_ms == 0 ==> out@ == 1,
-            match ceiling {
-                Some(cap) => out@ <= cap@,
-                None => true,
-            },
+            1 <= out@ && out@ <= spec_ceiling_secs(ceiling),
+            budget_ms >= spec_ceiling_secs(ceiling) * 1_000
+                ==> out@ == spec_ceiling_secs(ceiling),
+            budget_ms <= spec_ceiling_secs(ceiling) * 1_000 ==> out@ * 1_000 >= budget_ms,
+            out@ > 1 ==> (out@ - 1) * 1_000 < budget_ms,
     {
         let max_cap = match ceiling {
             Some(cap) => cap,

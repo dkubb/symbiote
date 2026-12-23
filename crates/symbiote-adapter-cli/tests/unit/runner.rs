@@ -975,6 +975,8 @@ mod cli_timeout_secs {
         );
         assert_eq!(CliTimeoutSecs::saturating_from_u16(u16::MAX), CliTimeoutSecs::MAX);
         assert_eq!(timeout_secs_for_budget_ms(0, None).as_u16(), 1);
+        assert_eq!(timeout_secs_for_budget_ms(1_000, None).as_u16(), 1);
+        assert_eq!(timeout_secs_for_budget_ms(1_001, None).as_u16(), 2);
         assert_eq!(timeout_secs_for_budget_ms(1_500, None).as_u16(), 2);
         assert_eq!(timeout_secs_for_budget_ms(u64::MAX, None), CliTimeoutSecs::MAX);
         assert_eq!(
