@@ -614,4 +614,65 @@ mod decode_gemini_sse {
         let truncated = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}\n\n";
         assert_eq!(decode_gemini_sse(truncated), Err(GeminiGatewayError::IncompleteStream));
     }
+
+    const STOPPED: &str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+
+    #[test]
+    fn rejects_model_output_after_stop() {
+        for part in [r#"{"text":"unfinished"}"#, r#"{"functionCall":{"name":"f","args":{}}}"#] {
+            let late =
+                format!("data: {{\"candidates\":[{{\"content\":{{\"parts\":[{part}]}}}}]}}\n\n");
+            assert_eq!(
+                decode_gemini_sse(&format!("{STOPPED}{late}")),
+                Err(GeminiGatewayError::IncompleteStream)
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_chunks_without_model_output_after_stop() {
+        for late in [
+            r#"{"usageMetadata":{"promptTokenCount":7}}"#,
+            r#"{"candidates":[{}],"usageMetadata":{"promptTokenCount":7}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":""}]}}],"usageMetadata":{"promptTokenCount":7}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"thoughtSignature":"c2ln"}]}}],"usageMetadata":{"promptTokenCount":7}}"#,
+        ] {
+            let decoded = decode_gemini_sse(&format!("{STOPPED}data: {late}\n\n"));
+            assert_eq!(
+                decoded
+                    .as_ref()
+                    .map(|resp| resp.usage_metadata.map(|usage| usage.prompt_token_count)),
+                Ok(Some(7))
+            );
+            assert_eq!(
+                decoded.and_then(|resp| extract_gemini_output_text(&resp)),
+                Ok("done".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn later_stop_covers_output_after_an_earlier_stop() {
+        let more = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"more\"}]}}]}\n\n";
+        let stop = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
+        let usage = "data: {\"usageMetadata\":{\"promptTokenCount\":7}}\n\n";
+        assert_eq!(
+            decode_gemini_sse(&format!("{STOPPED}{more}{stop}"))
+                .and_then(|resp| extract_gemini_output_text(&resp)),
+            Ok("donemore".to_owned())
+        );
+        assert_eq!(
+            decode_gemini_sse(&format!("{STOPPED}{more}{usage}")),
+            Err(GeminiGatewayError::IncompleteStream)
+        );
+    }
+
+    #[test]
+    fn accepts_stop_repeated_on_every_chunk() {
+        let decoded = decode_gemini_sse(&STOPPED.repeat(2));
+        assert_eq!(
+            decoded.and_then(|resp| extract_gemini_output_text(&resp)),
+            Ok("donedone".to_owned())
+        );
+    }
 }

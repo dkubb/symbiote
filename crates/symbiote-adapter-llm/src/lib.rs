@@ -10,6 +10,7 @@ mod accounting;
 mod config;
 mod gateway;
 mod gemini;
+mod output_cover;
 mod sse;
 mod transport;
 mod worker;

@@ -21,6 +21,7 @@ use crate::accounting::{
 };
 use crate::config::GeminiConfig;
 use crate::gateway::{StrictJsonValue, decode_optional_string_field, decode_required_string_field};
+use crate::output_cover::StreamedOutput;
 use crate::sse::parse_sse_events;
 
 /// Canonical JSON media type sent in Gemini `generationConfig.responseMimeType`.
@@ -48,6 +49,15 @@ pub enum GeminiPartDto {
 }
 
 impl GeminiPartDto {
+    /// Return `true` when this part contributes non-empty text or a function call to model output.
+    pub(crate) const fn is_model_output(&self) -> bool {
+        match self {
+            Self::Text { text } => !text.is_empty(),
+            Self::FunctionCall { .. } => true,
+            Self::Other => false,
+        }
+    }
+
     /// Convert this part infallibly into its exact JSON wire [`Value`].
     #[must_use]
     pub fn to_json_value(&self) -> Value {
@@ -1032,29 +1042,36 @@ pub fn extract_gemini_tool_calls(
     Ok(tool_calls)
 }
 
+/// Terminal candidate finish reason indicating a complete model answer.
+const STOP_FINISH_REASON: &str = "STOP";
+
 /// Decode a complete Gemini `streamGenerateContent?alt=sse` response body into a
 /// merged [`GeminiGenerateContentResponseDto`].
 ///
 /// Decodes every SSE JSON chunk strictly (rejecting duplicate object keys),
 /// fails immediately on any chunk carrying `error` or `promptFeedback.blockReason`,
 /// concatenates candidate parts in order, retains cumulative `usageMetadata`,
-/// and requires a terminal `"STOP"` candidate finish reason so truncated
-/// streams fail closed with [`GeminiGatewayError::IncompleteStream`].
+/// and requires the last chunk carrying model output (non-empty text or a
+/// function call) to be covered by a `"STOP"` candidate finish reason, so
+/// truncated streams fail closed with [`GeminiGatewayError::IncompleteStream`].
+///
+/// Chunks after `"STOP"` without model output (such as a `usageMetadata`-only
+/// chunk) remain valid, and streams that repeat `"STOP"` on every chunk remain
+/// valid.
 ///
 /// # Errors
 ///
 /// Returns [`GeminiGatewayError`] when SSE framing is invalid, any chunk is
-/// malformed, an API/refusal/block error occurs, or the stream terminates
-/// without `"STOP"`.
+/// malformed, an API/refusal/block error occurs, or the stream ends without
+/// `"STOP"` on or after its last chunk of model output.
 pub fn decode_gemini_sse(
     raw_sse: &str,
 ) -> Result<GeminiGenerateContentResponseDto, GeminiGatewayError> {
     let events = parse_sse_events(raw_sse)
         .map_err(|err| GeminiGatewayError::MalformedStreamEvent(err.to_string()))?;
 
-    let mut merged_parts: Vec<GeminiPartDto> = Vec::new();
+    let mut output = StreamedOutput::new();
     let mut merged_role: Option<String> = None;
-    let mut terminal_finish_reason: Option<String> = None;
     let mut latest_usage: Option<GeminiUsageMetadataDto> = None;
 
     for sse in events {
@@ -1066,6 +1083,8 @@ pub fn decode_gemini_sse(
         if let Some(usage) = chunk.usage_metadata {
             latest_usage = Some(usage);
         }
+        let mut chunk_parts = Vec::new();
+        let mut chunk_has_stop = false;
         for candidate in chunk.candidates {
             if let Some(content) = candidate.content {
                 if let Some(role) = content.role {
@@ -1074,25 +1093,26 @@ pub fn decode_gemini_sse(
                     }
                     merged_role = Some(role);
                 }
-                merged_parts.extend(content.parts);
+                chunk_parts.extend(content.parts);
             }
             if let Some(reason) = candidate.finish_reason {
-                if reason != "STOP" {
+                if reason != STOP_FINISH_REASON {
                     if is_gemini_refusal_finish_reason(&reason) {
                         return Err(GeminiGatewayError::Refusal(reason));
                     }
                     return Err(GeminiGatewayError::IncompleteFinishReason(reason));
                 }
-                terminal_finish_reason = Some(reason);
+                chunk_has_stop = true;
             }
         }
+        output.add_chunk(chunk_parts, chunk_has_stop);
     }
 
-    let finish_reason = terminal_finish_reason.ok_or(GeminiGatewayError::IncompleteStream)?;
+    let parts = output.finish().ok_or(GeminiGatewayError::IncompleteStream)?;
     Ok(GeminiGenerateContentResponseDto {
         candidates: vec![GeminiCandidateDto {
-            content: Some(GeminiContentDto { role: merged_role, parts: merged_parts }),
-            finish_reason: Some(finish_reason),
+            content: Some(GeminiContentDto { role: merged_role, parts }),
+            finish_reason: Some(STOP_FINISH_REASON.to_owned()),
         }],
         usage_metadata: latest_usage,
         prompt_feedback: None,

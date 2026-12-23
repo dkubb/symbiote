@@ -1941,6 +1941,35 @@ fn allm_15_native_gemini_generate_content_session_with_cache_splice_and_accounti
     assert_eq!(checked, Some(()));
 }
 
+/// Assert that a Gemini stream with model output after its `STOP` chunk fails its `Job`.
+fn assert_late_gemini_output_fails_job(
+    cfg: GeminiConfig,
+    wf: WorkflowNet<CapabilityId, GuardTag>,
+    initial_ctx: Context<String>,
+    late_sse: String,
+) -> Option<()> {
+    let mut transport = FakeHttpTransport::new();
+    transport.push_json_ok(response_body(late_sse)?);
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        GeminiWorkerPort::new(cfg, transport, Vec::new()),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    let tag = GuardTag::const_new::<1>();
+    drop(coord.start_session(SessionId::const_new::<15>(), wf, initial_ctx, tag).ok()?);
+    assert_eq!(drive_any_until_quiescent(&mut coord, 16)?, TickOutcome::Idle);
+    assert!(coord.view().event_log().accepted().iter().any(|event| matches!(
+        event.payload(),
+        Fact::JobFailed { reason: FailureKind::CapabilityError, .. }
+    )));
+    assert_eq!(coord.worker().last_usage(), None);
+    assert_eq!(coord.worker().last_tool_calls(), &[]);
+    Some(())
+}
+
 /// Bound to `spec/features/adapter-llm.feature` (`@ALLM-16`).
 #[test]
 fn allm_16_native_gemini_sse_streaming_and_function_call_execution() {
@@ -1984,7 +2013,20 @@ fn allm_16_native_gemini_sse_streaming_and_function_call_execution() {
                     "candidatesTokenCount": 80
                 }
             });
-            let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\n");
+            let usage_only = json!({
+                "usageMetadata": {
+                    "promptTokenCount": 400,
+                    "cachedContentTokenCount": 120,
+                    "candidatesTokenCount": 80
+                }
+            });
+            let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: {usage_only}\n\n");
+            assert_late_gemini_output_fails_job(
+                cfg.clone(),
+                wf.clone(),
+                initial_ctx.clone(),
+                format!("{sse}data: {chunk1}\n\n"),
+            )?;
             let mut transport = FakeHttpTransport::new();
             transport.push_json_ok(response_body(sse)?);
 
@@ -2028,7 +2070,7 @@ fn allm_16_native_gemini_sse_streaming_and_function_call_execution() {
             assert_eq!(coord.worker().last_tool_calls().len(), 2);
             assert_eq!(
                 coord.worker().last_usage().map(symbiote_adapter_llm::TokenUsage::cached_input_tokens),
-                Some(TokenCount::const_new::<100>())
+                Some(TokenCount::const_new::<120>())
             );
             Some(())
         });
