@@ -345,7 +345,10 @@ fn handle_disk_progressed(
         | Fact::JobCancelled { .. }
         | Fact::LateNotificationRecorded { .. }
         | Fact::SpliceAdmitted { .. }
-        | Fact::SpliceRejected { .. } => {}
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. } => {}
     }
     Ok(())
 }
@@ -408,7 +411,10 @@ fn run_in_memory_twin(
                 | Fact::JobCancelled { .. }
                 | Fact::LateNotificationRecorded { .. }
                 | Fact::SpliceAdmitted { .. }
-                | Fact::SpliceRejected { .. } => {}
+                | Fact::SpliceRejected { .. }
+                | Fact::AdmissionsPaused { .. }
+                | Fact::AdmissionsResumed { .. }
+                | Fact::SteeringGuidanceQueued { .. } => {}
             },
             TickOutcome::ReportRefused { .. } => {}
             TickOutcome::Blocked { .. } => {

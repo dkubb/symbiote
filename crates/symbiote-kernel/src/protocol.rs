@@ -9,9 +9,10 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, EpochMillis, FailureKind, JobId,
-    JobLifecycle, JobPhase, KernelToken, RetrySafetyEvidence, RevisionId, ScopeDrainState,
-    ScopeInstanceId, ScopeOutputState, SessionId, SessionRunSalt, SpliceRejectionReason,
+    ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, ConsumedGuidanceCount,
+    CoordinatorSteeringState, EpochMillis, FailureKind, JobId, JobLifecycle, JobPhase, KernelToken,
+    RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
+    SessionRunSalt, SpliceRejectionReason, SteeringGuidance,
 };
 
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
@@ -174,6 +175,15 @@ pub enum Command {
         /// Accepted `EventId` of the `JobSucceeded` fact carrying the proposed expansion.
         source_result_event: EventId,
     },
+    /// Pause new `Job` admissions while allowing in-flight reports and structural transitions to drain.
+    PauseAdmissions,
+    /// Resume new `Job` admissions after a prior [`Command::PauseAdmissions`].
+    ResumeAdmissions,
+    /// Append one bounded [`SteeringGuidance`] value to the session's FIFO pending guidance queue.
+    QueueSteeringGuidance {
+        /// Bounded operator [`SteeringGuidance`] delivered to the next submitted `Job`.
+        guidance: SteeringGuidance,
+    },
 }
 
 /// Minimal domain `Fact` recorded in the `EventLog` after a `WitnessedTransition` fires.
@@ -268,6 +278,10 @@ pub enum Fact {
         /// stored in `ArtifactStore`.
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
         producer_descriptor_id: Option<ArtifactDigest>,
+        /// Optional count of pending [`SteeringGuidance`] entries durably consumed in FIFO order
+        /// by this `Job` submission (omitted when zero for wire compatibility).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        consumed_guidance_count: Option<ConsumedGuidanceCount>,
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
@@ -379,6 +393,23 @@ pub enum Fact {
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
+    /// Operator steering paused new `Job` admissions (`Running -> Paused`).
+    AdmissionsPaused {
+        /// Causal ancestor `EventId`s.
+        causes: Vec<EventId>,
+    },
+    /// Operator steering resumed new `Job` admissions (`Paused -> Running`).
+    AdmissionsResumed {
+        /// Causal ancestor `EventId`s.
+        causes: Vec<EventId>,
+    },
+    /// Bounded operator [`SteeringGuidance`] appended to the session's FIFO pending queue.
+    SteeringGuidanceQueued {
+        /// Bounded operator [`SteeringGuidance`] text.
+        guidance: SteeringGuidance,
+        /// Causal ancestor `EventId`s.
+        causes: Vec<EventId>,
+    },
 }
 
 impl CausalRecord for Fact {
@@ -401,7 +432,10 @@ impl CausalRecord for Fact {
             | Self::JobCancelled { causes, .. }
             | Self::LateNotificationRecorded { causes, .. }
             | Self::SpliceAdmitted { causes, .. }
-            | Self::SpliceRejected { causes, .. } => causes,
+            | Self::SpliceRejected { causes, .. }
+            | Self::AdmissionsPaused { causes }
+            | Self::AdmissionsResumed { causes }
+            | Self::SteeringGuidanceQueued { causes, .. } => causes,
         }
     }
 }
@@ -557,6 +591,20 @@ pub enum KernelError {
     EventIdConflict(EventId),
     /// `EventLog` reached its maximum accepted or rejected identifier capacity.
     EventLogCapacityExceeded,
+    /// `SubmitJob` was rejected because operator steering currently holds admissions `Paused`.
+    AdmissionsPaused,
+    /// Steering pause or resume violated the strict alternating `Running`/`Paused` transition law.
+    InvalidSteeringTransition {
+        /// Active [`CoordinatorSteeringState`] that rejected the transition.
+        current: CoordinatorSteeringState,
+        /// Requested target [`CoordinatorSteeringState`].
+        target: CoordinatorSteeringState,
+    },
+    /// `QueueSteeringGuidance` exceeded the bounded pending guidance capacity (`MAX_PENDING_STEERING_GUIDANCE`).
+    SteeringGuidanceQueueFull {
+        /// Maximum permitted queued [`SteeringGuidance`] entries.
+        max: usize,
+    },
 }
 
 impl fmt::Display for KernelError {
@@ -597,11 +645,7 @@ impl fmt::Display for KernelError {
                 write!(f, "cancellation has not been requested for job {}", job.as_u64())
             }
             Self::CancelRequestMismatch { job, expected, supplied } => {
-                write!(
-                    f,
-                    "cancellation token {supplied} does not match expected request {expected} for job {}",
-                    job.as_u64()
-                )
+                fmt_cancel_request_mismatch(f, *job, *expected, *supplied)
             }
             Self::ObservedCancellationForbidsSuccess(job) => {
                 write!(f, "observed cancellation forbids success for job {}", job.as_u64())
@@ -651,8 +695,38 @@ impl fmt::Display for KernelError {
                 write!(f, "event {id} conflicts with an already accepted event")
             }
             Self::EventLogCapacityExceeded => f.write_str("event log capacity exceeded"),
+            Self::AdmissionsPaused => {
+                f.write_str("job submission rejected while admissions are paused")
+            }
+            Self::InvalidSteeringTransition { current, target } => {
+                fmt_invalid_steering_transition(f, *current, *target)
+            }
+            Self::SteeringGuidanceQueueFull { max } => {
+                write!(f, "steering guidance queue reached maximum capacity of {max}")
+            }
         }
     }
+}
+
+fn fmt_invalid_steering_transition(
+    f: &mut fmt::Formatter<'_>,
+    current: CoordinatorSteeringState,
+    target: CoordinatorSteeringState,
+) -> fmt::Result {
+    write!(f, "invalid steering transition from {} to {}", current.as_str(), target.as_str())
+}
+
+fn fmt_cancel_request_mismatch(
+    f: &mut fmt::Formatter<'_>,
+    job: JobId,
+    expected: EventId,
+    supplied: EventId,
+) -> fmt::Result {
+    write!(
+        f,
+        "cancellation token {supplied} does not match expected request {expected} for job {}",
+        job.as_u64()
+    )
 }
 
 fn fmt_missing_exit_token(

@@ -456,3 +456,38 @@ mod assign_place_ports_greedy {
         }
     }
 }
+
+mod check_steering_transition {
+    use proptest::prelude::*;
+
+    use super::super::{
+        SteeringAction, check_steering_guidance_queue_allowed, check_steering_transition,
+    };
+    use crate::domain::{CoordinatorSteeringState, MAX_PENDING_STEERING_GUIDANCE};
+
+    proptest! {
+        #[test]
+        fn steering_transition_and_guidance_capacity_match_spec(
+            state_idx in 0usize..CoordinatorSteeringState::members().len(),
+            is_pause in any::<bool>(),
+            queue_len in 0usize..=128,
+        ) {
+            let current = CoordinatorSteeringState::members()[state_idx];
+            let action = if is_pause { SteeringAction::Pause } else { SteeringAction::Resume };
+            let next = check_steering_transition(current, action);
+            match (current, action) {
+                (CoordinatorSteeringState::Running, SteeringAction::Pause) => {
+                    prop_assert_eq!(next, Some(CoordinatorSteeringState::Paused));
+                }
+                (CoordinatorSteeringState::Paused, SteeringAction::Resume) => {
+                    prop_assert_eq!(next, Some(CoordinatorSteeringState::Running));
+                }
+                _ => prop_assert_eq!(next, None),
+            }
+            prop_assert_eq!(
+                check_steering_guidance_queue_allowed(queue_len),
+                queue_len < MAX_PENDING_STEERING_GUIDANCE
+            );
+        }
+    }
+}

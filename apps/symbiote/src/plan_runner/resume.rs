@@ -305,7 +305,10 @@ pub(super) fn verify_snapshot_contexts_present(
             | Fact::JobCancelled { .. }
             | Fact::LateNotificationRecorded { .. }
             | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. } => {}
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
     }
     for ctx_id in referenced {

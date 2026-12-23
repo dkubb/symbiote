@@ -573,6 +573,48 @@
       }
     },
     "facts": {
+      "AdmissionsPaused": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "AdmissionsResumed": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      },
       "CancelAcknowledged": {
         "shapes": [
           {
@@ -950,6 +992,7 @@
                 ],
                 "type": "array"
               },
+              "consumed_guidance_count": "integer",
               "deadline_epoch_ms": "integer",
               "job": "integer",
               "producer_descriptor_id": "string"
@@ -1707,6 +1750,28 @@
                 },
                 "type": "object"
               }
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "SteeringGuidanceQueued": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "guidance": "string"
             },
             "type": "object"
           }

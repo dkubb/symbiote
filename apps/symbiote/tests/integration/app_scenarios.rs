@@ -4066,6 +4066,7 @@ fn build_app_26_fact_ndjson_lines(compiled: &symbiote_plan::CompiledPlan) -> Opt
             job: j1,
             deadline_epoch_ms: None,
             producer_descriptor_id: Some(descriptor_digest),
+            consumed_guidance_count: None,
             causes: vec![e1],
         },
         Fact::JobRunning { job: j1, causes: vec![e1] },

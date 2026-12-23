@@ -595,3 +595,62 @@ mod artifact_digest {
         }
     }
 }
+
+mod coordinator_steering_state {
+    use proptest::prelude::*;
+
+    use crate::domain::CoordinatorSteeringState;
+
+    proptest! {
+        #[test]
+        fn allows_admissions_and_is_paused_partition_all_members(
+            idx in 0usize..CoordinatorSteeringState::members().len(),
+        ) {
+            let state = CoordinatorSteeringState::members()[idx];
+            prop_assert_ne!(state.allows_admissions(), state.is_paused());
+            prop_assert_eq!(CoordinatorSteeringState::parse(state.as_str()), Ok(state));
+        }
+    }
+}
+
+mod steering_guidance {
+    use proptest::prelude::*;
+
+    use crate::domain::{MAX_STEERING_GUIDANCE_BYTES, SteeringGuidance};
+
+    proptest! {
+        #[test]
+        fn accepts_trimmed_non_empty_within_bounds_and_rejects_empty_or_oversized(
+            raw in "[a-zA-Z0-9 _-]{0,80}",
+        ) {
+            let trimmed = raw.trim_ascii().to_owned();
+            if trimmed.is_empty() {
+                prop_assert!(SteeringGuidance::try_new(raw).is_err());
+            } else {
+                let parsed = SteeringGuidance::try_new(raw);
+                prop_assert_eq!(parsed.as_ref().map(SteeringGuidance::as_str), Ok(trimmed.as_str()));
+            }
+            let oversized = "x".repeat(MAX_STEERING_GUIDANCE_BYTES + 1);
+            prop_assert!(SteeringGuidance::try_new(oversized).is_err());
+        }
+    }
+}
+
+mod consumed_guidance_count {
+    use proptest::prelude::*;
+
+    use crate::domain::{ConsumedGuidanceCount, MAX_PENDING_STEERING_GUIDANCE};
+
+    proptest! {
+        #[test]
+        fn from_len_matches_positive_bound_domain(raw in 0usize..=128) {
+            let parsed = ConsumedGuidanceCount::from_len(raw);
+            if (1..=MAX_PENDING_STEERING_GUIDANCE).contains(&raw) {
+                prop_assert_eq!(parsed.map(ConsumedGuidanceCount::as_usize), Some(raw));
+                prop_assert_eq!(parsed.map(ConsumedGuidanceCount::as_u8), u8::try_from(raw).ok());
+            } else {
+                prop_assert_eq!(parsed, None);
+            }
+        }
+    }
+}

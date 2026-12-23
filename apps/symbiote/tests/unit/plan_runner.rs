@@ -2058,6 +2058,7 @@ tasks:
                 job: j1,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
+                consumed_guidance_count: None,
                 causes: vec![e1],
             },
             Fact::JobRunning { job: j1, causes: vec![e1] },
@@ -7922,6 +7923,7 @@ mod worktree_provenance {
                 job: j1,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
+                consumed_guidance_count: None,
                 causes: vec![],
             };
             let mut tracker = super::super::execution::WorktreeProvenanceTracker::new(
@@ -8055,6 +8057,7 @@ mod worktree_provenance {
                         job: unknown_job,
                         deadline_epoch_ms: None,
                         producer_descriptor_id: None,
+                        consumed_guidance_count: None,
                         causes: vec![],
                     },
                 )

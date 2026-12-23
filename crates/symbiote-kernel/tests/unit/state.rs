@@ -3209,6 +3209,7 @@ pub(super) mod execution_state {
                                 job: JobId::const_new::<99>(),
                                 deadline_epoch_ms: None,
                                 producer_descriptor_id: None,
+                                consumed_guidance_count: None,
                                 causes: Vec::new(),
                             },
                         ),
@@ -6568,6 +6569,276 @@ pub(super) mod execution_view {
                     state.view().scope_output_state(ROOT_SCOPE_ID),
                     Some(ScopeOutputState::Returned)
                 );
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod steering_state {
+        use symbiote_context::{Context, ContextStore};
+
+        use super::*;
+        use crate::domain::{
+            ConsumedGuidanceCount, CoordinatorSteeringState, MAX_PENDING_STEERING_GUIDANCE,
+            SteeringGuidance,
+        };
+        use crate::protocol::{Fact, KernelError};
+
+        fn two_step_steering_fixture()
+        -> Option<(ExecutionState, ContextStore<String>, ContextId, GuardTag, JobId, JobId)>
+        {
+            let (p1, p2, p3) =
+                (PlaceId::const_new::<1>(), PlaceId::const_new::<2>(), PlaceId::const_new::<3>());
+            let t1 = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok()?;
+            let t2 = Transition::try_atomic(
+                TransitionId::const_new::<2>(),
+                vec![InputPort::dependency(p2, None)],
+                vec![p3],
+                CapabilityId::const_new::<2>(),
+            )
+            .ok()?;
+            let wf = WorkflowNet::try_new(
+                PetriNet::try_new(vec![p1, p2, p3], vec![t1, t2]).ok()?,
+                p1,
+                p3,
+                Vec::new(),
+            )
+            .ok()?;
+            let mut store = ContextStore::<String>::new();
+            let c1 = store.intern(Context::empty()).ok()?;
+            let c2 = store.intern(Context::try_new(vec!["step1".to_owned()]).ok()?).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+            let ev = |n| EventId::try_new(1, n).ok();
+
+            let mut state = ExecutionState::new();
+            assert_eq!(
+                state.apply(Proposal::new(ev(1)?, Command::PauseAdmissions)),
+                Err(Refusal::DomainRejected(KernelError::SessionNotStarted))
+            );
+            assert_eq!(state.view().steering_state(), CoordinatorSteeringState::Running);
+            assert_eq!(state.view().pending_guidance(), []);
+            assert_eq!(state.view().job_consumed_guidance(j1), []);
+            drop(
+                state
+                    .apply_with_contexts(
+                        Proposal::new(
+                            ev(2)?,
+                            Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: wf,
+                                initial_context_id: c1,
+                                entry_outcome: tag,
+                                run_salt: None,
+                            },
+                        ),
+                        &store,
+                    )
+                    .ok()?,
+            );
+            Some((state, store, c2, tag, j1, j2))
+        }
+
+        fn advance_through_paused_j2_creation(
+            state: &mut ExecutionState,
+            store: &ContextStore<String>,
+            c2: ContextId,
+            tag: GuardTag,
+            j1: JobId,
+            j2: JobId,
+        ) -> Option<(SteeringGuidance, SteeringGuidance)> {
+            let ev = |n| EventId::try_new(1, n).ok();
+            assert_eq!(
+                state.apply(Proposal::new(ev(3)?, Command::ResumeAdmissions)),
+                Err(Refusal::DomainRejected(KernelError::InvalidSteeringTransition {
+                    current: CoordinatorSteeringState::Running,
+                    target: CoordinatorSteeringState::Running,
+                }))
+            );
+            let create1 = Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: j1,
+                transition: TransitionId::const_new::<1>(),
+                selected_indices: vec![0],
+            };
+            drop(state.apply_with_contexts(Proposal::new(ev(4)?, create1), store).ok()?);
+            let sub1 = state
+                .apply_with_contexts(
+                    Proposal::new(
+                        ev(5)?,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ),
+                    store,
+                )
+                .ok()?;
+            assert!(matches!(
+                sub1.payload(),
+                Fact::JobSubmitted { consumed_guidance_count: None, .. }
+            ));
+            drop(
+                state
+                    .apply_with_contexts(Proposal::new(ev(6)?, Command::PauseAdmissions), store)
+                    .ok()?,
+            );
+            assert_eq!(
+                state.apply(Proposal::new(ev(7)?, Command::PauseAdmissions)),
+                Err(Refusal::DomainRejected(KernelError::InvalidSteeringTransition {
+                    current: CoordinatorSteeringState::Paused,
+                    target: CoordinatorSteeringState::Paused,
+                }))
+            );
+            let g1 = SteeringGuidance::try_new("keep diff narrow".to_owned()).ok()?;
+            let g2 = SteeringGuidance::try_new("verify replay".to_owned()).ok()?;
+            drop(
+                state
+                    .apply_with_contexts(
+                        Proposal::new(
+                            ev(8)?,
+                            Command::QueueSteeringGuidance { guidance: g1.clone() },
+                        ),
+                        store,
+                    )
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply_with_contexts(
+                        Proposal::new(
+                            ev(9)?,
+                            Command::QueueSteeringGuidance { guidance: g2.clone() },
+                        ),
+                        store,
+                    )
+                    .ok()?,
+            );
+            drop(state.apply(Proposal::new(ev(10)?, Command::MarkRunning { job: j1 })).ok()?);
+            let succ1 = Command::ReportSuccess {
+                job: j1,
+                outcome: tag,
+                output_context_id: c2,
+                proposed_expansion: None,
+            };
+            drop(state.apply_with_contexts(Proposal::new(ev(11)?, succ1), store).ok()?);
+            let create2 = Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job: j2,
+                transition: TransitionId::const_new::<2>(),
+                selected_indices: vec![0],
+            };
+            drop(state.apply_with_contexts(Proposal::new(ev(12)?, create2), store).ok()?);
+            Some((g1, g2))
+        }
+
+        #[test]
+        fn persists_pause_resume_and_guidance_consumption_through_replay() {
+            let checked = (|| -> Option<()> {
+                let (mut state, store, c2, tag, j1, j2) = two_step_steering_fixture()?;
+                let (g1, g2) =
+                    advance_through_paused_j2_creation(&mut state, &store, c2, tag, j1, j2)?;
+                let ev = |n| EventId::try_new(1, n).ok();
+
+                assert_eq!(
+                    state.apply(Proposal::new(
+                        ev(13)?,
+                        Command::SubmitJob {
+                            job: j2,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::AdmissionsPaused))
+                );
+                let paused_replayed =
+                    ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)
+                        .ok()?;
+                assert_eq!(
+                    paused_replayed.view().steering_state(),
+                    CoordinatorSteeringState::Paused
+                );
+                assert_eq!(paused_replayed.view().pending_guidance(), &[g1.clone(), g2.clone()]);
+
+                drop(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(ev(14)?, Command::ResumeAdmissions),
+                            &store,
+                        )
+                        .ok()?,
+                );
+                let sub2 = state
+                    .apply_with_contexts(
+                        Proposal::new(
+                            ev(15)?,
+                            Command::SubmitJob {
+                                job: j2,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ),
+                        &store,
+                    )
+                    .ok()?;
+                assert!(matches!(
+                    sub2.payload(),
+                    Fact::JobSubmitted { consumed_guidance_count: Some(c), .. }
+                        if *c == ConsumedGuidanceCount::const_new::<2>()
+                ));
+                assert_eq!(state.view().pending_guidance(), []);
+                assert_eq!(state.view().job_consumed_guidance(j2), &[g1.clone(), g2.clone()]);
+
+                drop(
+                    state
+                        .apply_with_contexts(
+                            Proposal::new(ev(16)?, Command::PauseAdmissions),
+                            &store,
+                        )
+                        .ok()?,
+                );
+                for idx in 0..MAX_PENDING_STEERING_GUIDANCE {
+                    let entry = SteeringGuidance::try_new(format!("q-{idx}")).ok()?;
+                    drop(
+                        state
+                            .apply(Proposal::new(
+                                ev(17 + idx as u64)?,
+                                Command::QueueSteeringGuidance { guidance: entry },
+                            ))
+                            .ok()?,
+                    );
+                }
+                let overflow = SteeringGuidance::try_new("overflow".to_owned()).ok()?;
+                assert_eq!(
+                    state.apply(Proposal::new(
+                        ev(17 + MAX_PENDING_STEERING_GUIDANCE as u64)?,
+                        Command::QueueSteeringGuidance { guidance: overflow },
+                    )),
+                    Err(Refusal::DomainRejected(KernelError::SteeringGuidanceQueueFull {
+                        max: MAX_PENDING_STEERING_GUIDANCE,
+                    }))
+                );
+                let final_replayed =
+                    ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)
+                        .ok()?;
+                assert_eq!(
+                    final_replayed.view().steering_state(),
+                    CoordinatorSteeringState::Paused
+                );
+                assert_eq!(
+                    final_replayed.view().pending_guidance().len(),
+                    MAX_PENDING_STEERING_GUIDANCE
+                );
+                assert_eq!(final_replayed.view().job_consumed_guidance(j2), &[g1, g2]);
                 Some(())
             })();
             assert_eq!(checked, Some(()));

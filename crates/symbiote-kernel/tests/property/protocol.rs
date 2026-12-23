@@ -12,6 +12,7 @@ proptest! {
                 job,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
+                consumed_guidance_count: None,
                 causes: vec![eid],
             };
             prop_assert_eq!(fact.causes(), &[eid]);

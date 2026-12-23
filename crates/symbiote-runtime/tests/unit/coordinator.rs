@@ -6605,6 +6605,7 @@ pub(in crate::coordinator) mod coordinator {
                             job: j1,
                             deadline_epoch_ms: None,
                             producer_descriptor_id: None,
+                            consumed_guidance_count: None,
                             causes: Vec::new(),
                         },
                         JobPhase::Submitted,

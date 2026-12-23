@@ -1059,7 +1059,10 @@ fn finalize_concurrent_run<W: WorkerPort<String>>(
             | Fact::JobSucceeded { .. }
             | Fact::LateNotificationRecorded { .. }
             | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. } => {}
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
     }
     let final_context_items = exit_tokens
@@ -1164,7 +1167,10 @@ where
         | Fact::JobCancelled { .. }
         | Fact::LateNotificationRecorded { .. }
         | Fact::SpliceAdmitted { .. }
-        | Fact::SpliceRejected { .. } => {}
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. } => {}
     }
     Ok(())
 }

@@ -2557,7 +2557,10 @@ pub(crate) const fn fact_worker_report_job(fact: &Fact) -> Option<JobId> {
         | Fact::JobRetried { .. }
         | Fact::CancelRequested { .. }
         | Fact::SpliceAdmitted { .. }
-        | Fact::SpliceRejected { .. } => None,
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. } => None,
     }
 }
 
@@ -3412,7 +3415,10 @@ fn collect_fact_context_ids(fact: &Fact, out: &mut Vec<ContextId>) {
         | Fact::JobCancelled { .. }
         | Fact::LateNotificationRecorded { .. }
         | Fact::SpliceAdmitted { .. }
-        | Fact::SpliceRejected { .. } => {}
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. } => {}
     }
 }
 

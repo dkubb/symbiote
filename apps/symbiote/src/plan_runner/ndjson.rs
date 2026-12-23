@@ -81,6 +81,30 @@ fn job_fact_progress_json(
     })
 }
 
+fn steering_fact_progress_json(
+    event: &'static str,
+    event_id: &str,
+    depth: u32,
+    guidance: Option<&str>,
+) -> Value {
+    let format_version = CliOutputFormatVersion::CURRENT.as_u8();
+    match guidance {
+        Some(g) => json!({
+            "format_version": format_version,
+            "event": event,
+            "event_id": event_id,
+            "depth": depth,
+            "guidance": g,
+        }),
+        None => json!({
+            "format_version": format_version,
+            "event": event,
+            "event_id": event_id,
+            "depth": depth,
+        }),
+    }
+}
+
 /// Format one `Accepted` [`Fact`] as a single-line NDJSON progress notification,
 /// attaching optional [`CliFailureDiagnostic`] detail for `Fact::JobFailed`.
 #[must_use]
@@ -175,6 +199,18 @@ pub fn format_fact_progress_ndjson_with_diagnostic(
             "event_id": event_id, "depth": depth,
             "parent_scope_id": parent_scope.as_u64(), "child_scope_id": child_scope.as_u64(),
         }),
+        Fact::AdmissionsPaused { .. } => {
+            steering_fact_progress_json("admissions_paused", &event_id, depth, None)
+        }
+        Fact::AdmissionsResumed { .. } => {
+            steering_fact_progress_json("admissions_resumed", &event_id, depth, None)
+        }
+        Fact::SteeringGuidanceQueued { guidance, .. } => steering_fact_progress_json(
+            "steering_guidance_queued",
+            &event_id,
+            depth,
+            Some(guidance.as_str()),
+        ),
     };
     payload.to_string()
 }

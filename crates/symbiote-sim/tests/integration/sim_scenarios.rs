@@ -160,7 +160,10 @@ fn sim_03_in_doubt_reconciliation_guarded_retry_and_late_notification_isolation(
                     | Fact::JobFailed { .. }
                     | Fact::JobCancelled { .. }
                     | Fact::SpliceAdmitted { .. }
-                    | Fact::SpliceRejected { .. } => {}
+                    | Fact::SpliceRejected { .. }
+                    | Fact::AdmissionsPaused { .. }
+                    | Fact::AdmissionsResumed { .. }
+                    | Fact::SteeringGuidanceQueued { .. } => {}
                 },
                 Ok(TickOutcome::Blocked(_)) => {
                     let _ = coord.worker_mut().step_delivery();

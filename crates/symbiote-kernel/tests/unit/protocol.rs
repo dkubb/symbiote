@@ -73,6 +73,7 @@ fn sample_facts_for_causes(
             job,
             deadline_epoch_ms: None,
             producer_descriptor_id: None,
+            consumed_guidance_count: None,
             causes: vec![e1],
         },
         Fact::JobRunning { job, causes: vec![e1] },
@@ -112,6 +113,8 @@ fn sample_facts_for_causes(
             reason: SpliceRejectionReason::PlaceLimitExceeded,
             causes: vec![e1, e2],
         },
+        Fact::AdmissionsPaused { causes: vec![e1] },
+        Fact::AdmissionsResumed { causes: vec![e2] },
     ]
 }
 
@@ -126,8 +129,10 @@ fn fact_causal_record_exposes_declared_causes_for_all_variants() {
         .and_then(|tr| PetriNet::try_new(vec![p1, p2], vec![tr]).ok())
         .and_then(|net| WorkflowNet::try_new(net, p1, p2, Vec::new()).ok());
     let events = EventId::try_new(1, 1).ok().zip(EventId::try_new(1, 2).ok());
-    let checked = wf.zip(events).map(|(wf, (e1, e2))| {
-        let facts = sample_facts_for_causes(wf, e1, e2);
+    let guidance = crate::domain::SteeringGuidance::try_new("focus".to_owned()).ok();
+    let checked = wf.zip(events).zip(guidance).map(|((wf, (e1, e2)), guidance)| {
+        let mut facts = sample_facts_for_causes(wf, e1, e2);
+        facts.push(Fact::SteeringGuidanceQueued { guidance, causes: vec![e1] });
         assert_eq!(facts[0].causes(), &[]);
         for fact in &facts[1..] {
             assert_ne!(fact.causes(), []);
@@ -202,6 +207,14 @@ fn kernel_error_display_covers_all_variants() {
             KernelError::ReplayLogMismatch(e1),
             KernelError::EventIdConflict(e1),
             KernelError::EventLogCapacityExceeded,
+            KernelError::AdmissionsPaused,
+            KernelError::InvalidSteeringTransition {
+                current: crate::domain::CoordinatorSteeringState::Paused,
+                target: crate::domain::CoordinatorSteeringState::Paused,
+            },
+            KernelError::SteeringGuidanceQueueFull {
+                max: crate::domain::MAX_PENDING_STEERING_GUIDANCE,
+            },
         ];
 
         for err in errors {
@@ -292,11 +305,13 @@ fn command_and_fact_serde_round_trip() -> Result<(), Box<dyn std::error::Error>>
         job: deadline_job,
         deadline_epoch_ms: Some(deadline),
         producer_descriptor_id: None,
+        consumed_guidance_count: None,
         causes: vec![e1],
     };
     let submitted_json = serde_json::to_string(&submitted_with_deadline)?;
     assert!(submitted_json.contains("deadline_epoch_ms"));
     assert!(!submitted_json.contains("producer_descriptor_id"));
+    assert!(!submitted_json.contains("consumed_guidance_count"));
     assert_eq!(serde_json::from_str::<Fact>(&submitted_json)?, submitted_with_deadline);
 
     let descriptor_id = crate::domain::ArtifactDigest::from_bytes(b"producer-descriptor-v1")?;
@@ -304,21 +319,25 @@ fn command_and_fact_serde_round_trip() -> Result<(), Box<dyn std::error::Error>>
         job: deadline_job,
         deadline_epoch_ms: Some(deadline),
         producer_descriptor_id: Some(descriptor_id),
+        consumed_guidance_count: Some(crate::domain::ConsumedGuidanceCount::const_new::<2>()),
         causes: vec![e1],
     };
     let provenance_json = serde_json::to_string(&submitted_with_provenance)?;
     assert!(provenance_json.contains("producer_descriptor_id"));
+    assert!(provenance_json.contains("consumed_guidance_count"));
     assert_eq!(serde_json::from_str::<Fact>(&provenance_json)?, submitted_with_provenance);
 
     let submitted_legacy = Fact::JobSubmitted {
         job: deadline_job,
         deadline_epoch_ms: None,
         producer_descriptor_id: None,
+        consumed_guidance_count: None,
         causes: vec![e1],
     };
     let legacy_json = serde_json::to_string(&submitted_legacy)?;
     assert!(!legacy_json.contains("deadline_epoch_ms"));
     assert!(!legacy_json.contains("producer_descriptor_id"));
+    assert!(!legacy_json.contains("consumed_guidance_count"));
     assert_eq!(serde_json::from_str::<Fact>(&legacy_json)?, submitted_legacy);
     Ok(())
 }

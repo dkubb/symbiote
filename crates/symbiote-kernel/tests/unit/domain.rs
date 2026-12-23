@@ -1656,3 +1656,202 @@ mod job_lifecycle {
         }
     }
 }
+
+mod coordinator_steering_state {
+    use core::str::FromStr as _;
+
+    use verin::ClosedSet as _;
+
+    use crate::domain::CoordinatorSteeringState;
+
+    mod allows_admissions {
+        use super::*;
+
+        #[test]
+        fn partitions_running_and_paused_wire_forms() {
+            assert_eq!(CoordinatorSteeringState::default(), CoordinatorSteeringState::Running);
+            assert!(CoordinatorSteeringState::Running.allows_admissions());
+            assert!(!CoordinatorSteeringState::Paused.allows_admissions());
+            assert_eq!(
+                CoordinatorSteeringState::parse("running"),
+                Ok(CoordinatorSteeringState::Running)
+            );
+            assert_eq!(
+                CoordinatorSteeringState::from_str("paused"),
+                Ok(CoordinatorSteeringState::Paused)
+            );
+            assert!(CoordinatorSteeringState::parse("invalid").is_err());
+        }
+    }
+
+    mod is_paused {
+        use super::*;
+
+        #[test]
+        fn matches_negation_of_allows_admissions() {
+            for (idx, &state) in CoordinatorSteeringState::members().iter().enumerate() {
+                assert_eq!(state.index(), idx);
+                assert_eq!(*state.refined_index().as_inner(), idx);
+                assert_eq!(CoordinatorSteeringState::verus_from_index(idx), Some(state));
+                assert_eq!(
+                    CoordinatorSteeringState::verus_parse_bytes(state.as_str().as_bytes()),
+                    Some(state)
+                );
+                assert_eq!(state.to_string(), state.as_str());
+                assert_eq!(state.is_paused(), !state.allows_admissions());
+                #[cfg(feature = "serde")]
+                {
+                    let encoded = serde_json::to_string(&state).ok();
+                    assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<CoordinatorSteeringState>(s).ok()),
+                        Some(state)
+                    );
+                }
+            }
+            assert_eq!(CoordinatorSteeringState::verus_from_index(2), None);
+            assert_eq!(CoordinatorSteeringState::verus_parse_bytes(b"other"), None);
+            assert!(CoordinatorSteeringState::from_str("other").is_err());
+            #[cfg(feature = "serde")]
+            {
+                assert!(serde_json::from_str::<CoordinatorSteeringState>("\"other\"").is_err());
+                assert!(serde_json::from_str::<CoordinatorSteeringState>("123").is_err());
+            }
+        }
+    }
+}
+
+mod steering_guidance {
+    use core::str::FromStr as _;
+
+    use crate::domain::{MAX_STEERING_GUIDANCE_BYTES, SteeringGuidance};
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn trims_ascii_whitespace_and_rejects_empty_or_oversized() {
+            let valid = SteeringGuidance::try_new("  focus tests  ".to_owned());
+            assert_eq!(valid.as_ref().map(SteeringGuidance::as_str), Ok("focus tests"));
+            assert_eq!(valid.as_ref().map(ToString::to_string).as_deref(), Ok("focus tests"));
+            assert_eq!(SteeringGuidance::from_str("  focus tests  "), valid);
+            #[cfg(feature = "serde")]
+            {
+                if let Ok(ref guidance) = valid {
+                    let encoded = serde_json::to_string(guidance).ok();
+                    assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<SteeringGuidance>(s).ok()),
+                        Some(guidance.clone())
+                    );
+                }
+                assert!(serde_json::from_str::<SteeringGuidance>("\"   \"").is_err());
+                assert!(serde_json::from_str::<SteeringGuidance>("123").is_err());
+            }
+            assert_eq!(valid.map(SteeringGuidance::into_inner).as_deref(), Ok("focus tests"));
+            assert!(SteeringGuidance::try_new("   ".to_owned()).is_err());
+            assert!(SteeringGuidance::from_str("   ").is_err());
+            assert!(SteeringGuidance::try_new("a".repeat(MAX_STEERING_GUIDANCE_BYTES)).is_ok());
+            assert!(
+                SteeringGuidance::try_new("a".repeat(MAX_STEERING_GUIDANCE_BYTES + 1)).is_err()
+            );
+        }
+    }
+}
+
+mod consumed_guidance_count {
+    use core::num::NonZeroU8;
+
+    use crate::domain::{ConsumedGuidanceCount, MAX_PENDING_STEERING_GUIDANCE};
+
+    mod from_len {
+        use super::*;
+
+        #[test]
+        fn accepts_positive_counts_up_to_max_and_rejects_zero_or_overflow() {
+            assert_eq!(ConsumedGuidanceCount::from_len(0), None);
+            assert_eq!(ConsumedGuidanceCount::from_len(MAX_PENDING_STEERING_GUIDANCE + 1), None);
+            let one = ConsumedGuidanceCount::from_len(1);
+            assert_eq!(one.map(ConsumedGuidanceCount::as_u8), Some(1));
+            assert_eq!(one.map(ConsumedGuidanceCount::as_usize), Some(1));
+            let max = ConsumedGuidanceCount::from_len(MAX_PENDING_STEERING_GUIDANCE);
+            assert_eq!(max.map(ConsumedGuidanceCount::as_u8), Some(64));
+            assert_eq!(max.map(ConsumedGuidanceCount::as_usize), Some(64));
+            assert_eq!(max.map(|c| c.to_string()).as_deref(), Some("64"));
+            assert_eq!(max.map(ConsumedGuidanceCount::into_inner), NonZeroU8::new(64));
+            if let Some(nz1) = NonZeroU8::new(1) {
+                assert_eq!(
+                    ConsumedGuidanceCount::try_from(nz1),
+                    Ok(ConsumedGuidanceCount::const_new::<1>())
+                );
+            }
+            if let Some(nz65) = NonZeroU8::new(65) {
+                assert!(ConsumedGuidanceCount::try_new(nz65).is_err());
+            }
+            #[cfg(feature = "serde")]
+            {
+                if let Some(c) = max {
+                    let encoded = serde_json::to_string(&c).ok();
+                    assert_eq!(encoded.as_deref(), Some("64"));
+                    assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<ConsumedGuidanceCount>(s).ok()),
+                        Some(c)
+                    );
+                }
+                assert!(serde_json::from_str::<ConsumedGuidanceCount>("0").is_err());
+                assert!(serde_json::from_str::<ConsumedGuidanceCount>("65").is_err());
+                assert!(serde_json::from_str::<ConsumedGuidanceCount>("\"1\"").is_err());
+            }
+        }
+    }
+}
+
+mod pending_steering_guidance {
+    use crate::domain::{
+        ConsumedGuidanceCount, MAX_PENDING_STEERING_GUIDANCE, PendingSteeringGuidance,
+        SteeringGuidance,
+    };
+
+    mod try_push {
+        use super::*;
+
+        #[test]
+        fn preserves_fifo_order_bounds_capacity_and_drains_cleanly() {
+            let checked = (|| -> Option<()> {
+                let mut queue = PendingSteeringGuidance::default();
+                assert!(queue.is_empty());
+                assert_eq!(queue.len(), 0);
+                assert!(queue.can_push());
+                assert_eq!(queue.consumed_count(), None);
+                assert_eq!(queue.as_slice(), []);
+
+                for idx in 0..MAX_PENDING_STEERING_GUIDANCE {
+                    let entry = SteeringGuidance::try_new(format!("g-{idx}")).ok()?;
+                    assert!(queue.try_push(entry));
+                    assert_eq!(queue.len(), idx + 1);
+                }
+                assert!(!queue.can_push());
+                assert_eq!(queue.consumed_count(), Some(ConsumedGuidanceCount::const_new::<64>()));
+                let overflow = SteeringGuidance::try_new("overflow".to_owned()).ok()?;
+                assert!(!queue.try_push(overflow));
+                assert_eq!(queue.len(), MAX_PENDING_STEERING_GUIDANCE);
+
+                let cloned = queue.clone();
+                assert_eq!(cloned, queue);
+
+                let drained = queue.take_all();
+                assert_eq!(drained.len(), MAX_PENDING_STEERING_GUIDANCE);
+                assert_eq!(drained.first().map(SteeringGuidance::as_str), Some("g-0"));
+                assert_eq!(drained.last().map(SteeringGuidance::as_str), Some("g-63"));
+                assert!(queue.is_empty());
+                assert_eq!(queue.consumed_count(), None);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+}

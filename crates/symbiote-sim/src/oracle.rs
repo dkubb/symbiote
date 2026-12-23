@@ -279,7 +279,10 @@ impl StateFingerprint {
                 | Fact::JobFailed { .. }
                 | Fact::JobCancelled { .. }
                 | Fact::SpliceAdmitted { .. }
-                | Fact::SpliceRejected { .. } => {}
+                | Fact::SpliceRejected { .. }
+                | Fact::AdmissionsPaused { .. }
+                | Fact::AdmissionsResumed { .. }
+                | Fact::SteeringGuidanceQueued { .. } => {}
             }
         }
         Self {
@@ -577,7 +580,10 @@ fn check_cancel_lineage_facts<'a>(
             | Fact::JobCancelled { .. }
             | Fact::LateNotificationRecorded { .. }
             | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. } => {}
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
     }
     Ok(())
@@ -623,7 +629,10 @@ fn check_splice_isolation_facts<'a>(
             | Fact::JobFailed { .. }
             | Fact::JobCancelled { .. }
             | Fact::LateNotificationRecorded { .. }
-            | Fact::SpliceRejected { .. } => {}
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
     }
     Ok(())
@@ -671,7 +680,10 @@ fn collect_materialized_job_ids(view: ExecutionView<'_>) -> BTreeSet<JobId> {
             | Fact::JobCancelled { .. }
             | Fact::LateNotificationRecorded { .. }
             | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. } => {}
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
     }
     job_ids
@@ -971,7 +983,10 @@ impl FactDerivedProjection {
                 | Fact::JobSucceeded { .. }
                 | Fact::JobFailed { .. }
                 | Fact::JobCancelled { .. }
-                | Fact::SpliceRejected { .. } => {}
+                | Fact::SpliceRejected { .. }
+                | Fact::AdmissionsPaused { .. }
+                | Fact::AdmissionsResumed { .. }
+                | Fact::SteeringGuidanceQueued { .. } => {}
             }
         }
         for ids in late_notifications.values_mut() {
@@ -1184,7 +1199,10 @@ const fn classify_worker_report_fact(fact: &Fact) -> Option<WorkerReportFactKind
         | Fact::JobRetried { .. }
         | Fact::CancelRequested { .. }
         | Fact::SpliceAdmitted { .. }
-        | Fact::SpliceRejected { .. } => None,
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. } => None,
     }
 }
 

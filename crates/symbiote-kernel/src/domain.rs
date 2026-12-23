@@ -1,14 +1,14 @@
 //! Bounded `verin` domain types, closed sets, and retry-authorization attestations for `symbiote-kernel`.
 
 use core::fmt;
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU64};
 use core::str::FromStr;
 
 use symbiote_context::ContextId;
 use symbiote_event_log::EventId;
 use symbiote_petri::{ColoredToken, GuardTag, SpliceError};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, SpecBitAnd, View, int};
+use vstd::prelude::{Seq, SpecBitAnd, View, int, nat, old};
 
 /// Bounded identifier for a top-level `Session` in `1..=9223372036854775807`.
 ///
@@ -2194,6 +2194,278 @@ impl<'de> serde::Deserialize<'de> for JobLifecycle {
         D: serde::Deserializer<'de>,
     {
         JobLifecycleWire::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// Closed two-state operator admission steering mode persisted in the kernel `EventLog`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoordinatorSteeringState {
+    /// Normal admission mode: ready `Created` `Job`s may be submitted.
+    #[default]
+    #[verin(wire = "running")]
+    Running,
+    /// Paused admission mode: in-flight `Job` reports, cancellations, pending `Splice`s,
+    /// composite exits/entries, and atomic materializations continue draining while
+    /// new `Job` submissions wait until `Command::ResumeAdmissions`.
+    #[verin(wire = "paused")]
+    Paused,
+}
+
+/// Bounded non-empty operator steering guidance text (`1..=4_096` UTF-8 bytes after ASCII trim).
+#[verin::domain(normalize(trim_ascii), bytes(1..=4_096))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SteeringGuidance(String);
+
+/// Bounded positive count of pending [`SteeringGuidance`] entries consumed by one
+/// `Fact::JobSubmitted` (`1..=64`).
+///
+/// Backed by [`NonZeroU8`] so zero is unrepresentable in layout representation and
+/// `Option<ConsumedGuidanceCount>` occupies the exact same 1 byte as `u8`.
+#[verin::domain(1..=64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConsumedGuidanceCount(NonZeroU8);
+
+const _: () = assert!(core::mem::size_of::<ConsumedGuidanceCount>() == core::mem::size_of::<u8>());
+const _: () = assert!(
+    core::mem::size_of::<Option<ConsumedGuidanceCount>>()
+        == core::mem::size_of::<ConsumedGuidanceCount>()
+);
+
+verin::verus! {
+    /// Maximum UTF-8 byte length permitted in a single [`SteeringGuidance`] (`4_096`).
+    pub const MAX_STEERING_GUIDANCE_BYTES: usize = 4_096;
+
+    /// Maximum number of queued [`SteeringGuidance`] values buffered in one `Session` (`64`).
+    pub const MAX_PENDING_STEERING_GUIDANCE: usize = 64;
+
+    impl CoordinatorSteeringState {
+        /// Spec predicate returning `true` when this steering mode permits submitting new `Job`s.
+        pub open spec fn spec_allows_admissions(self) -> bool {
+            self == CoordinatorSteeringState::Running
+        }
+
+        /// Return `true` when new `Created` `Job`s may be submitted.
+        #[inline]
+        #[must_use]
+        pub const fn allows_admissions(self) -> (out: bool)
+            ensures
+                out == self.spec_allows_admissions(),
+        {
+            matches!(self, Self::Running)
+        }
+
+        /// Return `true` when new `Job` admissions are paused.
+        #[inline]
+        #[must_use]
+        pub const fn is_paused(self) -> (out: bool)
+            ensures
+                out == !self.spec_allows_admissions(),
+        {
+            matches!(self, Self::Paused)
+        }
+    }
+
+    /// Formal proof that [`CoordinatorSteeringState::Running`] and
+    /// [`CoordinatorSteeringState::Paused`] cleanly partition admission control.
+    pub proof fn lemma_steering_state_partition(state: CoordinatorSteeringState)
+        ensures
+            state.spec_allows_admissions() != (state == CoordinatorSteeringState::Paused),
+            CoordinatorSteeringState::Running.spec_allows_admissions(),
+            !CoordinatorSteeringState::Paused.spec_allows_admissions(),
+    {
+    }
+
+    impl ConsumedGuidanceCount {
+        /// Return the underlying raw `u8` count in `1..=64`.
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                1 <= out && out <= 64,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying count widened to `usize` (`1..=64`).
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@ as usize,
+                1 <= out && out <= 64,
+        {
+            self.as_u8() as usize
+        }
+
+        /// Convert a pending guidance queue length (`0..=64`) into `None` when empty or
+        /// `Some(ConsumedGuidanceCount)` when `1..=64`, returning `None` out of bounds.
+        #[inline]
+        #[must_use]
+        pub fn from_len(len: usize) -> (out: Option<Self>)
+            ensures
+                (1 <= len && len <= 64) <==> out is Some,
+                out matches Some(count) ==> count@ as usize == len,
+        {
+            if len == 0 || len > 64 {
+                return None;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded by `1 <= len <= 64`, verified by Verus"
+            )]
+            let raw = len as u8;
+            let nz = NonZeroU8::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    /// Bounded FIFO queue of unconsumed [`SteeringGuidance`] values (`0..=64`)
+    /// enforced by Verus `#[verifier::type_invariant]`.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct PendingSteeringGuidance {
+        items: Vec<SteeringGuidance>,
+    }
+
+    impl PendingSteeringGuidance {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.items@.len() <= MAX_PENDING_STEERING_GUIDANCE
+        }
+
+        /// Specification view of the buffered [`SteeringGuidance`] sequence.
+        pub closed spec fn spec_items(self) -> Seq<SteeringGuidance> {
+            self.items@
+        }
+
+        /// Specification predicate: `true` when at least one slot remains below capacity.
+        pub open spec fn spec_can_push(self) -> bool {
+            self.spec_items().len() < MAX_PENDING_STEERING_GUIDANCE
+        }
+
+        /// Construct an empty [`PendingSteeringGuidance`] queue.
+        #[inline]
+        #[must_use]
+        pub const fn new() -> (out: Self)
+            ensures
+                out.spec_items().len() == 0,
+        {
+            Self { items: Vec::new() }
+        }
+
+        /// Return the current buffered guidance count (`0..=64`).
+        #[inline]
+        #[must_use]
+        pub fn len(&self) -> (out: usize)
+            ensures
+                out as nat == self.spec_items().len(),
+                out <= MAX_PENDING_STEERING_GUIDANCE,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.len()
+        }
+
+        /// Return `true` when zero guidance entries are buffered.
+        #[inline]
+        #[must_use]
+        pub fn is_empty(&self) -> (out: bool)
+            ensures
+                out <==> self.spec_items().len() == 0,
+        {
+            self.len() == 0
+        }
+
+        /// Return `true` when another [`SteeringGuidance`] entry fits within [`MAX_PENDING_STEERING_GUIDANCE`].
+        #[inline]
+        #[must_use]
+        pub fn can_push(&self) -> (out: bool)
+            ensures
+                out == self.spec_can_push(),
+                out <==> self.spec_items().len() < MAX_PENDING_STEERING_GUIDANCE,
+        {
+            self.len() < MAX_PENDING_STEERING_GUIDANCE
+        }
+
+        /// Append one [`SteeringGuidance`] entry in FIFO order if below [`MAX_PENDING_STEERING_GUIDANCE`].
+        pub fn try_push(&mut self, guidance: SteeringGuidance) -> (out: bool)
+            ensures
+                out == old(self).spec_can_push(),
+                out ==> (
+                    final(self).spec_items().len() == old(self).spec_items().len() + 1
+                    && final(self).spec_items().len() <= MAX_PENDING_STEERING_GUIDANCE
+                ),
+                !out ==> final(self).spec_items() == old(self).spec_items(),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&*self);
+            }
+            if self.items.len() >= MAX_PENDING_STEERING_GUIDANCE {
+                return false;
+            }
+            let mut owned = Self::new();
+            core::mem::swap(self, &mut owned);
+            let mut items = owned.items;
+            items.push(guidance);
+            *self = Self { items };
+            true
+        }
+
+        /// Borrow the buffered [`SteeringGuidance`] entries in FIFO order.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> (out: &[SteeringGuidance])
+            ensures
+                out@ == self.spec_items(),
+                out@.len() <= MAX_PENDING_STEERING_GUIDANCE,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            self.items.as_slice()
+        }
+
+        /// Project the current queue length as `None` (empty) or `Some(ConsumedGuidanceCount)` (`1..=64`).
+        #[inline]
+        #[must_use]
+        pub fn consumed_count(&self) -> (out: Option<ConsumedGuidanceCount>)
+            ensures
+                (self.spec_items().len() > 0) <==> out is Some,
+                out matches Some(count) ==> count@ as nat == self.spec_items().len(),
+        {
+            ConsumedGuidanceCount::from_len(self.len())
+        }
+
+        /// Drain and return all buffered [`SteeringGuidance`] entries in FIFO order, leaving the queue empty.
+        pub fn take_all(&mut self) -> (out: Vec<SteeringGuidance>)
+            ensures
+                out@ == old(self).spec_items(),
+                out@.len() <= MAX_PENDING_STEERING_GUIDANCE,
+                final(self).spec_items().len() == 0,
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&*self);
+            }
+            let mut owned = Self::new();
+            core::mem::swap(self, &mut owned);
+            owned.items
+        }
+    }
+}
+
+impl Default for PendingSteeringGuidance {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for PendingSteeringGuidance {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { items: self.items.clone() }
     }
 }
 

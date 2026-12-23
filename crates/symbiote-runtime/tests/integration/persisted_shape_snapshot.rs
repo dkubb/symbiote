@@ -14,9 +14,10 @@ use symbiote_atlas::{ModelName, PatternId, PatternVersion, composite_step, seque
 use symbiote_context::{Context, ContextId};
 use symbiote_event_log::{EventId, EventLog, Proposal};
 use symbiote_kernel::{
-    ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, EpochMillis, Fact, FailureKind,
-    INITIAL_REVISION_ID, JobId, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence, RetrySafetyKind,
-    RetryWitnessId, RevisionId, ScopeInstanceId, SessionId, SessionRunSalt, SpliceRejectionReason,
+    ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, ConsumedGuidanceCount,
+    EpochMillis, Fact, FailureKind, INITIAL_REVISION_ID, JobId, KernelToken, ROOT_SCOPE_ID,
+    RetrySafetyEvidence, RetrySafetyKind, RetryWitnessId, RevisionId, ScopeInstanceId, SessionId,
+    SessionRunSalt, SpliceRejectionReason, SteeringGuidance,
 };
 use symbiote_petri::{
     GuardTag, InputPort, PetriNet, PlaceId, PortKind, Transition, TransitionId, WorkflowNet,
@@ -82,13 +83,21 @@ fn expected_fact_shape(fact: &Fact) -> (&'static str, Vec<&'static str>) {
         Fact::CompositeExited { .. } => {
             ("CompositeExited", vec!["causes", "child_scope", "exit_token", "parent_scope"])
         }
-        Fact::JobSubmitted { deadline_epoch_ms, producer_descriptor_id, .. } => {
+        Fact::JobSubmitted {
+            deadline_epoch_ms,
+            producer_descriptor_id,
+            consumed_guidance_count,
+            ..
+        } => {
             let mut keys = vec!["causes", "job"];
             if deadline_epoch_ms.is_some() {
                 keys.push("deadline_epoch_ms");
             }
             if producer_descriptor_id.is_some() {
                 keys.push("producer_descriptor_id");
+            }
+            if consumed_guidance_count.is_some() {
+                keys.push("consumed_guidance_count");
             }
             keys.sort_unstable();
             ("JobSubmitted", keys)
@@ -117,6 +126,11 @@ fn expected_fact_shape(fact: &Fact) -> (&'static str, Vec<&'static str>) {
         }
         Fact::SpliceRejected { .. } => {
             ("SpliceRejected", vec!["causes", "reason", "scope", "source_result_event"])
+        }
+        Fact::AdmissionsPaused { .. } => ("AdmissionsPaused", vec!["causes"]),
+        Fact::AdmissionsResumed { .. } => ("AdmissionsResumed", vec!["causes"]),
+        Fact::SteeringGuidanceQueued { .. } => {
+            ("SteeringGuidanceQueued", vec!["causes", "guidance"])
         }
     }
 }
@@ -193,12 +207,14 @@ fn build_all_fact_samples() -> Option<Vec<Fact>> {
             job: JobId::const_new::<1>(),
             deadline_epoch_ms: None,
             producer_descriptor_id: None,
+            consumed_guidance_count: None,
             causes: vec![ev1],
         },
         Fact::JobSubmitted {
             job: JobId::const_new::<1>(),
             deadline_epoch_ms: Some(EpochMillis::from_millis(1_700_000_000_000)),
             producer_descriptor_id: Some(digest),
+            consumed_guidance_count: Some(ConsumedGuidanceCount::const_new::<2>()),
             causes: vec![ev1],
         },
         Fact::JobRunning { job: JobId::const_new::<1>(), causes: vec![ev1] },
@@ -246,6 +262,12 @@ fn build_all_fact_samples() -> Option<Vec<Fact>> {
             reason: SpliceRejectionReason::PlaceLimitExceeded,
             causes: vec![ev2],
         },
+        Fact::AdmissionsPaused { causes: vec![ev1] },
+        Fact::AdmissionsResumed { causes: vec![ev2] },
+        Fact::SteeringGuidanceQueued {
+            guidance: SteeringGuidance::try_new("focus".to_owned()).ok()?,
+            causes: vec![ev1],
+        },
     ]);
     Some(samples)
 }
@@ -280,7 +302,7 @@ fn fact_persisted_shape_snapshot_covers_every_variant_exhaustively() {
                 }
             }
         }
-        assert_eq!(seen_variants.len(), 18);
+        assert_eq!(seen_variants.len(), 21);
     });
     assert_eq!(checked, Some(()));
 }
@@ -740,12 +762,14 @@ fn append_lifecycle_and_splice_manifest_samples(
             job: JobId::const_new::<1>(),
             deadline_epoch_ms: None,
             producer_descriptor_id: None,
+            consumed_guidance_count: None,
             causes: vec![ev1],
         },
         Fact::JobSubmitted {
             job: JobId::const_new::<1>(),
             deadline_epoch_ms: Some(EpochMillis::from_millis(1_700_000_000_000)),
             producer_descriptor_id: Some(digest),
+            consumed_guidance_count: Some(ConsumedGuidanceCount::const_new::<2>()),
             causes: vec![ev1],
         },
         Fact::JobRunning { job: JobId::const_new::<1>(), causes: vec![ev1] },
@@ -815,6 +839,11 @@ fn append_lifecycle_and_splice_manifest_samples(
             causes: vec![ev2],
         });
     }
+    samples.push(Fact::AdmissionsPaused { causes: vec![ev1] });
+    samples.push(Fact::AdmissionsResumed { causes: vec![ev2] });
+    if let Ok(guidance) = SteeringGuidance::try_new("focus".to_owned()) {
+        samples.push(Fact::SteeringGuidanceQueued { guidance, causes: vec![ev1] });
+    }
 }
 
 fn attach_nested_closed_sets_for_fact_variant(
@@ -857,7 +886,7 @@ fn build_fact_variant_shapes() -> Option<Map<String, Value>> {
         let key = serde_json::to_string(&shape).ok()?;
         drop(per_variant.entry(variant_name.to_owned()).or_default().insert(key, shape));
     }
-    assert_eq!(per_variant.len(), 18);
+    assert_eq!(per_variant.len(), 21);
 
     let mut out = Map::new();
     for (variant, shapes) in per_variant {
@@ -1190,7 +1219,7 @@ fn build_all_facts_v2_jsonl() -> Option<String> {
 }
 
 #[test]
-fn v2_all_facts_event_log_fixture_covers_all_18_variants_and_round_trips() {
+fn v2_all_facts_event_log_fixture_covers_all_21_variants_and_round_trips() {
     let checked = (|| -> Option<()> {
         let expected_jsonl = build_all_facts_v2_jsonl()?;
         assert_eq!(
@@ -1244,7 +1273,7 @@ fn v2_all_facts_event_log_fixture_covers_all_18_variants_and_round_trips() {
             }
         }
 
-        assert_eq!(seen_variants.len(), 18);
+        assert_eq!(seen_variants.len(), 21);
         assert_eq!(seen_ports.len(), PortKind::members().len());
         assert_eq!(seen_comp_rejects.len(), CompositeEntryRejectionReason::members().len());
         assert_eq!(seen_retry_kinds.len(), RetrySafetyKind::members().len());

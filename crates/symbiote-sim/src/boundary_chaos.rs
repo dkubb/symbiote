@@ -331,7 +331,10 @@ impl BoundarySpliceRaceScenario {
                 | Fact::JobSucceeded { .. }
                 | Fact::JobFailed { .. }
                 | Fact::JobCancelled { .. }
-                | Fact::LateNotificationRecorded { .. } => {}
+                | Fact::LateNotificationRecorded { .. }
+                | Fact::AdmissionsPaused { .. }
+                | Fact::AdmissionsResumed { .. }
+                | Fact::SteeringGuidanceQueued { .. } => {}
             }
         }
         let final_wf = coord.view().scope_workflow(ROOT_SCOPE_ID);
@@ -1259,7 +1262,10 @@ impl BoundaryCompositeOverflowScenario {
                 | Fact::JobSucceeded { .. }
                 | Fact::JobCancelled { .. }
                 | Fact::LateNotificationRecorded { .. }
-                | Fact::SpliceRejected { .. } => {}
+                | Fact::SpliceRejected { .. }
+                | Fact::AdmissionsPaused { .. }
+                | Fact::AdmissionsResumed { .. }
+                | Fact::SteeringGuidanceQueued { .. } => {}
             }
         }
 
@@ -1459,7 +1465,10 @@ impl LoopCancelProbes {
             | Fact::JobCancelled { .. }
             | Fact::LateNotificationRecorded { .. }
             | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. } => {}
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
         Ok(())
     }
@@ -1532,7 +1541,10 @@ fn summarize_loop_facts(facts: &[(u32, &Fact)]) -> LoopFactSummary {
             | Fact::CancelRequested { .. }
             | Fact::JobSucceeded { .. }
             | Fact::JobCancelled { .. }
-            | Fact::SpliceRejected { .. } => {}
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
     }
 

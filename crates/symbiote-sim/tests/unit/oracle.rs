@@ -772,7 +772,10 @@ mod check_store_parity {
             | Fact::JobRetried { .. }
             | Fact::CancelRequested { .. }
             | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. } => None,
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => None,
         }) else {
             return AcceptedReportMetadata::default();
         };

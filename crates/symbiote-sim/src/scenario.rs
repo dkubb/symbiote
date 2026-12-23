@@ -600,7 +600,10 @@ impl DemoScenario {
                             | Fact::JobSucceeded { .. }
                             | Fact::JobFailed { .. }
                             | Fact::JobCancelled { .. }
-                            | Fact::LateNotificationRecorded { .. } => {}
+                            | Fact::LateNotificationRecorded { .. }
+                            | Fact::AdmissionsPaused { .. }
+                            | Fact::AdmissionsResumed { .. }
+                            | Fact::SteeringGuidanceQueued { .. } => {}
                         }
                     }
 

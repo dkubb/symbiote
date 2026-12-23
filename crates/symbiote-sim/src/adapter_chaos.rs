@@ -795,6 +795,32 @@ struct AdapterLoopConfig {
     max_ticks: usize,
 }
 
+const fn adapter_loop_fact_job(fact: &Fact) -> Option<(JobId, bool)> {
+    match fact {
+        Fact::JobSubmitted { job, .. } => Some((*job, true)),
+        Fact::JobRunning { job, .. } => Some((*job, false)),
+        Fact::SessionStarted { .. }
+        | Fact::JobCreated { .. }
+        | Fact::CompositeEntered { .. }
+        | Fact::CompositeEntryRejected { .. }
+        | Fact::CompositeExited { .. }
+        | Fact::JobInDoubt { .. }
+        | Fact::RetryEvidenceRecorded { .. }
+        | Fact::JobRetried { .. }
+        | Fact::CancelRequested { .. }
+        | Fact::CancelAcknowledged { .. }
+        | Fact::JobSucceeded { .. }
+        | Fact::JobFailed { .. }
+        | Fact::JobCancelled { .. }
+        | Fact::LateNotificationRecorded { .. }
+        | Fact::SpliceAdmitted { .. }
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. } => None,
+    }
+}
+
 fn drive_adapter_loop<W, Stage, Count>(
     cfg: AdapterLoopConfig,
     workflow: WorkflowNet<CapabilityId, GuardTag>,
@@ -866,13 +892,13 @@ where
                     &exit_tokens,
                 );
             }
-            TickOutcome::Progressed(accepted) => match accepted.payload().clone() {
-                Fact::JobSubmitted { job, .. } => {
+            TickOutcome::Progressed(accepted) => match adapter_loop_fact_job(accepted.payload()) {
+                Some((job, true)) => {
                     let _ = coord.view().job(job).map(|r| {
                         stage_response(job, r.capability, &mut rng, &mut pre_cancel_on_running);
                     });
                 }
-                Fact::JobRunning { job, .. } if pre_cancel_on_running.remove(&job) => {
+                Some((job, false)) if pre_cancel_on_running.remove(&job) => {
                     drop(retry_coord_write(
                         &mut coord,
                         capacity,
@@ -880,23 +906,7 @@ where
                         &mut stats.store_faults_recovered,
                     )?);
                 }
-                Fact::SessionStarted { .. }
-                | Fact::JobCreated { .. }
-                | Fact::CompositeEntered { .. }
-                | Fact::CompositeEntryRejected { .. }
-                | Fact::CompositeExited { .. }
-                | Fact::JobRunning { .. }
-                | Fact::JobInDoubt { .. }
-                | Fact::RetryEvidenceRecorded { .. }
-                | Fact::JobRetried { .. }
-                | Fact::CancelRequested { .. }
-                | Fact::CancelAcknowledged { .. }
-                | Fact::JobSucceeded { .. }
-                | Fact::JobFailed { .. }
-                | Fact::JobCancelled { .. }
-                | Fact::LateNotificationRecorded { .. }
-                | Fact::SpliceAdmitted { .. }
-                | Fact::SpliceRejected { .. } => {}
+                Some(_) | None => {}
             },
             TickOutcome::ReportRefused { .. } => {}
             TickOutcome::Blocked(_) => {
@@ -1040,7 +1050,10 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
                     | Fact::CancelAcknowledged { .. }
                     | Fact::JobSucceeded { .. }
                     | Fact::LateNotificationRecorded { .. }
-                    | Fact::SpliceRejected { .. } => {}
+                    | Fact::SpliceRejected { .. }
+                    | Fact::AdmissionsPaused { .. }
+                    | Fact::AdmissionsResumed { .. }
+                    | Fact::SteeringGuidanceQueued { .. } => {}
                 }
             }
             let final_context_items = exit_tokens

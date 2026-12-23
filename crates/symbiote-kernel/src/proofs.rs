@@ -7,9 +7,9 @@ use symbiote_petri::GuardTag;
 use vstd::prelude::{Seq, SpecNeg, int, nat, old};
 
 use crate::domain::{
-    EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase, LateNotificationCount,
-    RetryEvidenceCount, RevisionId, ScopeOutputState, SessionLateNotificationCount,
-    SpliceAdmissibility,
+    CoordinatorSteeringState, EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase,
+    LateNotificationCount, MAX_PENDING_STEERING_GUIDANCE, RetryEvidenceCount, RevisionId,
+    ScopeOutputState, SessionLateNotificationCount, SpliceAdmissibility,
 };
 
 const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
@@ -2716,6 +2716,85 @@ verin::verus! {
             pre_seed + spec_step_sum(context_deltas) <= KERNEL_MAX_EVENTS + 1,
     {
         lemma_unit_step_sum_bounded(context_deltas);
+    }
+
+    /// Closed operator steering admission transition targeting [`CoordinatorSteeringState`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum SteeringAction {
+        /// Pause new `Job` admissions (`Running -> Paused`).
+        Pause,
+        /// Resume new `Job` admissions (`Paused -> Running`).
+        Resume,
+    }
+
+    /// Canonical specification of valid [`CoordinatorSteeringState`] transitions.
+    pub open spec fn spec_steering_transition(
+        current: CoordinatorSteeringState,
+        action: SteeringAction,
+    ) -> Option<CoordinatorSteeringState> {
+        match (current, action) {
+            (CoordinatorSteeringState::Running, SteeringAction::Pause) => {
+                Some(CoordinatorSteeringState::Paused)
+            }
+            (CoordinatorSteeringState::Paused, SteeringAction::Resume) => {
+                Some(CoordinatorSteeringState::Running)
+            }
+            _ => None,
+        }
+    }
+
+    /// Executable Verus-verified steering state transition law.
+    #[inline]
+    #[must_use]
+    pub const fn check_steering_transition(
+        current: CoordinatorSteeringState,
+        action: SteeringAction,
+    ) -> (out: Option<CoordinatorSteeringState>)
+        ensures
+            out == spec_steering_transition(current, action),
+            out matches Some(next) ==> next != current,
+    {
+        match (current, action) {
+            (CoordinatorSteeringState::Running, SteeringAction::Pause) => {
+                Some(CoordinatorSteeringState::Paused)
+            }
+            (CoordinatorSteeringState::Paused, SteeringAction::Resume) => {
+                Some(CoordinatorSteeringState::Running)
+            }
+            _ => None,
+        }
+    }
+
+    /// Canonical specification of whether another [`crate::SteeringGuidance`] entry fits
+    /// below [`MAX_PENDING_STEERING_GUIDANCE`].
+    pub open spec fn spec_steering_guidance_queue_allowed(current_len: usize) -> bool {
+        current_len < MAX_PENDING_STEERING_GUIDANCE
+    }
+
+    /// Executable Verus-verified capacity check for queueing [`crate::SteeringGuidance`].
+    #[inline]
+    #[must_use]
+    pub const fn check_steering_guidance_queue_allowed(current_len: usize) -> (out: bool)
+        ensures
+            out == spec_steering_guidance_queue_allowed(current_len),
+            out ==> current_len + 1 <= MAX_PENDING_STEERING_GUIDANCE,
+    {
+        current_len < MAX_PENDING_STEERING_GUIDANCE
+    }
+
+    /// Formal proof that steering transitions strictly alternate between `Running` and `Paused`
+    /// without redundant self-loops, and that `Paused` always forbids new `Job` submissions.
+    pub proof fn lemma_steering_transition_strict_alternation(
+        current: CoordinatorSteeringState,
+        action: SteeringAction,
+    )
+        ensures
+            match spec_steering_transition(current, action) {
+                Some(next) => next != current && next.spec_allows_admissions() != current.spec_allows_admissions(),
+                None => true,
+            },
+            !CoordinatorSteeringState::Paused.spec_allows_admissions(),
+    {
     }
 
     /// Prove that any subset of jobs (such as `InDoubt` jobs) is bounded by total jobs

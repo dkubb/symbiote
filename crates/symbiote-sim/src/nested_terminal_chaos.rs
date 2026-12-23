@@ -485,7 +485,10 @@ impl NestedTerminalChaosScenario {
             | Fact::JobCancelled { .. }
             | Fact::LateNotificationRecorded { .. }
             | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. } => {}
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
 
         while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
@@ -597,7 +600,10 @@ impl NestedTerminalChaosScenario {
                         | Fact::JobSucceeded { .. }
                         | Fact::JobFailed { .. }
                         | Fact::JobCancelled { .. }
-                        | Fact::LateNotificationRecorded { .. } => {}
+                        | Fact::LateNotificationRecorded { .. }
+                        | Fact::AdmissionsPaused { .. }
+                        | Fact::AdmissionsResumed { .. }
+                        | Fact::SteeringGuidanceQueued { .. } => {}
                     }
                 }
 

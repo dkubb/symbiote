@@ -2151,6 +2151,7 @@ fn kernel_09_replay_rejects_missing_tokens_and_unknown_refs() -> TestResult {
             job: JobId::const_new::<77>(),
             deadline_epoch_ms: None,
             producer_descriptor_id: None,
+            consumed_guidance_count: None,
             causes: vec![ev(1, 1)?],
         },
     )?;
@@ -6527,9 +6528,124 @@ fn kernel_21_job_submission_preserves_producer_descriptor_id_and_legacy_decode()
                 job: j1,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
+                consumed_guidance_count: None,
                 causes: vec![ev(1, 2)?],
             }
         );
     }
+    Ok(())
+}
+
+// @KERNEL-22
+#[test]
+fn kernel_22_durable_steering_pause_resume_and_guidance_replay() -> TestResult {
+    use symbiote_kernel::{
+        ConsumedGuidanceCount, CoordinatorSteeringState, MAX_PENDING_STEERING_GUIDANCE,
+        SteeringGuidance,
+    };
+
+    let (p1, p2, p3) =
+        (PlaceId::const_new::<1>(), PlaceId::const_new::<2>(), PlaceId::const_new::<3>());
+    let t1 = Transition::try_atomic(
+        TransitionId::const_new::<1>(),
+        vec![InputPort::dependency(p1, None)],
+        vec![p2],
+        CapabilityId::const_new::<1>(),
+    )?;
+    let t2 = Transition::try_atomic(
+        TransitionId::const_new::<2>(),
+        vec![InputPort::dependency(p2, None)],
+        vec![p3],
+        CapabilityId::const_new::<2>(),
+    )?;
+    let wf =
+        WorkflowNet::try_new(PetriNet::try_new(vec![p1, p2, p3], vec![t1, t2])?, p1, p3, vec![])?;
+
+    let mut d = Driver::new();
+    let (c1, c2, tag) =
+        (ContextId::const_new::<1>(), ContextId::const_new::<2>(), GuardTag::const_new::<1>());
+    let (j1, j2) = (JobId::const_new::<1>(), JobId::const_new::<2>());
+
+    d.start(22, wf, c1, tag)?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: TransitionId::const_new::<1>(),
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+    d.ok(Command::MarkRunning { job: j1 })?;
+
+    // Pause admissions, queue bounded guidance, drain j1, materialize j2.
+    d.ok(Command::PauseAdmissions)?;
+    let g1 = SteeringGuidance::try_new("keep changes minimal".to_owned())?;
+    let g2 = SteeringGuidance::try_new("verify replay parity".to_owned())?;
+    d.ok(Command::QueueSteeringGuidance { guidance: g1.clone() })?;
+    d.ok(Command::QueueSteeringGuidance { guidance: g2.clone() })?;
+    d.ok(Command::ReportSuccess {
+        job: j1,
+        outcome: tag,
+        output_context_id: c2,
+        proposed_expansion: None,
+    })?;
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j2,
+        transition: TransitionId::const_new::<2>(),
+        selected_indices: vec![0],
+    })?;
+
+    // Submission while paused fails closed.
+    assert_eq!(
+        d.reject(Command::SubmitJob {
+            job: j2,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+        })?,
+        Refusal::DomainRejected(KernelError::AdmissionsPaused)
+    );
+
+    // Replay while paused reconstructs Paused state and exact FIFO guidance queue.
+    let paused_replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    assert_eq!(paused_replayed.view().steering_state(), CoordinatorSteeringState::Paused);
+    assert_eq!(paused_replayed.view().pending_guidance(), &[g1.clone(), g2.clone()]);
+
+    // Resume and submit j2: consumes both queued guidance entries atomically.
+    d.ok(Command::ResumeAdmissions)?;
+    let sub2 = d.ok(Command::SubmitJob {
+        job: j2,
+        deadline_epoch_ms: None,
+        producer_descriptor_id: None,
+    })?;
+    assert!(matches!(
+        sub2.payload(),
+        Fact::JobSubmitted {
+            job,
+            consumed_guidance_count: Some(count),
+            ..
+        } if *job == j2 && *count == ConsumedGuidanceCount::const_new::<2>()
+    ));
+    assert_eq!(d.state.view().pending_guidance(), []);
+    assert_eq!(d.state.view().job_consumed_guidance(j2), &[g1.clone(), g2.clone()]);
+
+    let resumed_replayed = ExecutionState::replay(d.state.event_log().accepted())?;
+    assert_eq!(resumed_replayed.view().steering_state(), CoordinatorSteeringState::Running);
+    assert_eq!(resumed_replayed.view().pending_guidance(), []);
+    assert_eq!(resumed_replayed.view().job_consumed_guidance(j2), &[g1, g2]);
+
+    // Queue capacity overflow fails closed at MAX_PENDING_STEERING_GUIDANCE.
+    for idx in 0..MAX_PENDING_STEERING_GUIDANCE {
+        d.ok(Command::QueueSteeringGuidance {
+            guidance: SteeringGuidance::try_new(format!("bound-{idx}"))?,
+        })?;
+    }
+    assert_eq!(
+        d.reject(Command::QueueSteeringGuidance {
+            guidance: SteeringGuidance::try_new("overflow".to_owned())?,
+        })?,
+        Refusal::DomainRejected(KernelError::SteeringGuidanceQueueFull {
+            max: MAX_PENDING_STEERING_GUIDANCE,
+        })
+    );
     Ok(())
 }

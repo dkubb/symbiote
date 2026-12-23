@@ -960,7 +960,10 @@ fn finalize_generated_run<R: Ranker>(
             | Fact::JobSucceeded { .. }
             | Fact::JobFailed { .. }
             | Fact::JobCancelled { .. }
-            | Fact::LateNotificationRecorded { .. } => {}
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
         }
     }
     let final_context_items = exit_tokens
@@ -1204,7 +1207,10 @@ fn handle_progressed_fact<R: Ranker>(
         | Fact::JobCancelled { .. }
         | Fact::LateNotificationRecorded { .. }
         | Fact::SpliceAdmitted { .. }
-        | Fact::SpliceRejected { .. } => {}
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. } => {}
     }
     Ok(())
 }

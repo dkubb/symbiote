@@ -18,20 +18,22 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, EpochMillis, ExpansionState,
-    FailureKind, INITIAL_REVISION_ID, JobId, JobLifecycle, JobPhase, KernelToken,
-    LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB, MAX_LATE_NOTIFICATIONS_PER_SESSION,
-    MAX_RETRY_EVIDENCE_PER_JOB, ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence, RevisionId,
+    ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, CoordinatorSteeringState,
+    EpochMillis, ExpansionState, FailureKind, INITIAL_REVISION_ID, JobId, JobLifecycle, JobPhase,
+    KernelToken, LateNotificationCount, MAX_LATE_NOTIFICATIONS_PER_JOB,
+    MAX_LATE_NOTIFICATIONS_PER_SESSION, MAX_PENDING_STEERING_GUIDANCE, MAX_RETRY_EVIDENCE_PER_JOB,
+    PendingSteeringGuidance, ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence, RevisionId,
     ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount,
-    SessionRunSalt, SpliceAdmissibility, SpliceRejectionReason,
+    SessionRunSalt, SpliceAdmissibility, SpliceRejectionReason, SteeringGuidance,
 };
 use crate::proofs::{
     ContinuationArena, ContinuationSlot, DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction,
-    LifecycleAction, ScopeAction, ScopeRole, assign_place_ports_greedy,
+    LifecycleAction, ScopeAction, ScopeRole, SteeringAction, assign_place_ports_greedy,
     check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
     check_retry_evidence_allowed, check_revision_strictly_increasing, check_scope_action,
     check_session_late_notification_allowed, check_splice_admissibility,
-    checked_provenance_join_len, dedup_contributions_in_port_order,
+    check_steering_guidance_queue_allowed, check_steering_transition, checked_provenance_join_len,
+    dedup_contributions_in_port_order,
 };
 use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
@@ -312,6 +314,7 @@ struct JobState {
     retry_evidence_count: RetryEvidenceCount,
     late_notifications: SortedEventIds,
     late_notification_count: LateNotificationCount,
+    consumed_guidance: Vec<SteeringGuidance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,6 +432,7 @@ struct UpdatePhaseEffect {
     next_lifecycle: JobLifecycle,
     deadline_epoch_ms: Option<EpochMillis>,
     producer_descriptor_id: Option<ArtifactDigest>,
+    consumes_pending_guidance: bool,
 }
 
 #[derive(Debug)]
@@ -471,6 +475,12 @@ enum TransitionEffect {
         scope: ScopeInstanceId,
         source_result_event: EventId,
     },
+    SetSteeringState {
+        next_state: CoordinatorSteeringState,
+    },
+    QueueSteeringGuidance {
+        guidance: SteeringGuidance,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,6 +522,7 @@ impl WitnessedTransition {
 pub struct ExecutionState {
     log: EventLog<Fact>,
     session: Option<SessionId>,
+    session_start_event: Option<EventId>,
     run_salt: Option<SessionRunSalt>,
     highest_revision: RevisionId,
     latest_revision_event: Option<EventId>,
@@ -520,6 +531,12 @@ pub struct ExecutionState {
     session_late_notification_count: SessionLateNotificationCount,
     pending_expansions: BTreeMap<EventId, PendingExpansion>,
     token_lineage: BTreeMap<EventId, TokenLineage>,
+    steering_state: CoordinatorSteeringState,
+    latest_steering_event: Option<EventId>,
+    submissions_since_steering_event: BTreeSet<EventId>,
+    pending_guidance: PendingSteeringGuidance,
+    latest_guidance_event: Option<EventId>,
+    empty_guidance_submissions: BTreeSet<EventId>,
 }
 
 impl Default for ExecutionState {
@@ -535,6 +552,7 @@ impl ExecutionState {
         Self {
             log: EventLog::new(),
             session: None,
+            session_start_event: None,
             run_salt: None,
             highest_revision: INITIAL_REVISION_ID,
             latest_revision_event: None,
@@ -543,6 +561,12 @@ impl ExecutionState {
             session_late_notification_count: SessionLateNotificationCount::ZERO,
             pending_expansions: BTreeMap::new(),
             token_lineage: BTreeMap::new(),
+            steering_state: CoordinatorSteeringState::Running,
+            latest_steering_event: None,
+            submissions_since_steering_event: BTreeSet::new(),
+            pending_guidance: PendingSteeringGuidance::new(),
+            latest_guidance_event: None,
+            empty_guidance_submissions: BTreeSet::new(),
         }
     }
 
@@ -552,6 +576,7 @@ impl ExecutionState {
         Self {
             log: EventLog::with_max_events(max_events),
             session: None,
+            session_start_event: None,
             run_salt: None,
             highest_revision: INITIAL_REVISION_ID,
             latest_revision_event: None,
@@ -560,6 +585,12 @@ impl ExecutionState {
             session_late_notification_count: SessionLateNotificationCount::ZERO,
             pending_expansions: BTreeMap::new(),
             token_lineage: BTreeMap::new(),
+            steering_state: CoordinatorSteeringState::Running,
+            latest_steering_event: None,
+            submissions_since_steering_event: BTreeSet::new(),
+            pending_guidance: PendingSteeringGuidance::new(),
+            latest_guidance_event: None,
+            empty_guidance_submissions: BTreeSet::new(),
         }
     }
 
@@ -979,6 +1010,15 @@ impl ExecutionState {
             Command::RejectSplice { scope, source_result_event } => {
                 self.validate_reject_splice(event_id, scope, source_result_event)
             }
+            Command::PauseAdmissions => {
+                self.validate_steering_transition(event_id, SteeringAction::Pause)
+            }
+            Command::ResumeAdmissions => {
+                self.validate_steering_transition(event_id, SteeringAction::Resume)
+            }
+            Command::QueueSteeringGuidance { guidance } => {
+                self.validate_queue_steering_guidance(event_id, guidance)
+            }
         }
     }
 
@@ -1253,6 +1293,9 @@ impl ExecutionState {
         deadline_epoch_ms: Option<EpochMillis>,
         producer_descriptor_id: Option<ArtifactDigest>,
     ) -> Result<WitnessedTransition, KernelError> {
+        if !self.steering_state.allows_admissions() {
+            return Err(KernelError::AdmissionsPaused);
+        }
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
@@ -1264,13 +1307,18 @@ impl ExecutionState {
                 phase: job_state.record.phase(),
             });
         };
-        let causes = vec![job_state.latest_event];
+        let consumed_guidance_count = self.pending_guidance.consumed_count();
+        let mut raw_causes = vec![job_state.latest_event];
+        raw_causes.extend(self.latest_steering_event);
+        raw_causes.extend(self.latest_guidance_event);
+        let causes = dedup_causes(&raw_causes);
         Ok(WitnessedTransition {
             event_id,
             fact: Fact::JobSubmitted {
                 job,
                 deadline_epoch_ms,
                 producer_descriptor_id: producer_descriptor_id.clone(),
+                consumed_guidance_count,
                 causes,
             },
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
@@ -1278,6 +1326,7 @@ impl ExecutionState {
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms,
                 producer_descriptor_id,
+                consumes_pending_guidance: consumed_guidance_count.is_some(),
             }),
         })
     }
@@ -1311,6 +1360,7 @@ impl ExecutionState {
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
+                consumes_pending_guidance: false,
             }),
         })
     }
@@ -1441,6 +1491,7 @@ impl ExecutionState {
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
+                consumes_pending_guidance: false,
             }),
         })
     }
@@ -1488,6 +1539,7 @@ impl ExecutionState {
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
+                consumes_pending_guidance: false,
             }),
         })
     }
@@ -1594,6 +1646,7 @@ impl ExecutionState {
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
+                consumes_pending_guidance: false,
             }),
         })
     }
@@ -1767,6 +1820,60 @@ impl ExecutionState {
         })
     }
 
+    fn validate_steering_transition(
+        &self,
+        event_id: EventId,
+        action: SteeringAction,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let Some(next_state) = check_steering_transition(self.steering_state, action) else {
+            let target = match action {
+                SteeringAction::Pause => CoordinatorSteeringState::Paused,
+                SteeringAction::Resume => CoordinatorSteeringState::Running,
+            };
+            return Err(KernelError::InvalidSteeringTransition {
+                current: self.steering_state,
+                target,
+            });
+        };
+        let mut raw_causes = Vec::new();
+        raw_causes.extend(self.latest_steering_event.or(self.session_start_event));
+        if action == SteeringAction::Pause {
+            raw_causes.extend(self.submissions_since_steering_event.iter().copied());
+        }
+        let causes = dedup_causes(&raw_causes);
+        let fact = match action {
+            SteeringAction::Pause => Fact::AdmissionsPaused { causes },
+            SteeringAction::Resume => Fact::AdmissionsResumed { causes },
+        };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::SetSteeringState { next_state },
+        })
+    }
+
+    fn validate_queue_steering_guidance(
+        &self,
+        event_id: EventId,
+        guidance: SteeringGuidance,
+    ) -> Result<WitnessedTransition, KernelError> {
+        if !check_steering_guidance_queue_allowed(self.pending_guidance.len()) {
+            return Err(KernelError::SteeringGuidanceQueueFull {
+                max: MAX_PENDING_STEERING_GUIDANCE,
+            });
+        }
+        let mut raw_causes = Vec::new();
+        raw_causes.extend(self.latest_guidance_event.or(self.session_start_event));
+        raw_causes.extend(self.empty_guidance_submissions.iter().copied());
+        let causes = dedup_causes(&raw_causes);
+        let fact = Fact::SteeringGuidanceQueued { guidance: guidance.clone(), causes };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::QueueSteeringGuidance { guidance },
+        })
+    }
+
     fn scope(&self, scope: ScopeInstanceId) -> Result<&ScopeState, KernelError> {
         self.scopes.get(&scope).ok_or(KernelError::UnknownScope(scope))
     }
@@ -1828,6 +1935,26 @@ impl ExecutionState {
         Ok(Command::CreateJob { scope, job, transition, selected_indices })
     }
 
+    fn composite_exited_command(
+        &self,
+        event_id: EventId,
+        child_scope: ScopeInstanceId,
+        exit_token: KernelToken,
+    ) -> Result<Command, KernelError> {
+        let exit_token_index = self.find_replay_exit_index(event_id, child_scope, exit_token)?;
+        Ok(Command::ExitComposite { child_scope, exit_token_index })
+    }
+
+    fn cancel_acknowledged_command(
+        event_id: EventId,
+        job: JobId,
+        causes: &[EventId],
+    ) -> Result<Command, KernelError> {
+        let cancel_event =
+            causes.first().copied().ok_or(KernelError::ReplayLogMismatch(event_id))?;
+        Ok(Command::AcknowledgeCancel { job, cancel_event })
+    }
+
     fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
         match fact {
             Fact::SessionStarted {
@@ -1837,13 +1964,13 @@ impl ExecutionState {
                 entry_outcome,
                 run_salt,
                 ..
-            } => Ok(Command::StartSession {
-                session: *session,
-                workflow: workflow.clone(),
-                initial_context_id: *initial_context_id,
-                entry_outcome: *entry_outcome,
-                run_salt: *run_salt,
-            }),
+            } => Ok(Self::start_session_command(
+                *session,
+                workflow,
+                *initial_context_id,
+                *entry_outcome,
+                *run_salt,
+            )),
             Fact::JobCreated { scope, job, transition, input_tokens, .. } => {
                 self.job_created_command(event_id, *scope, *job, *transition, input_tokens)
             }
@@ -1876,9 +2003,7 @@ impl ExecutionState {
                 *reason,
             ),
             Fact::CompositeExited { child_scope, exit_token, .. } => {
-                let exit_token_index =
-                    self.find_replay_exit_index(event_id, *child_scope, *exit_token)?;
-                Ok(Command::ExitComposite { child_scope: *child_scope, exit_token_index })
+                self.composite_exited_command(event_id, *child_scope, *exit_token)
             }
             Fact::JobSubmitted { job, deadline_epoch_ms, producer_descriptor_id, .. } => {
                 Ok(Self::job_submitted_command(
@@ -1897,9 +2022,7 @@ impl ExecutionState {
             }
             Fact::CancelRequested { job, .. } => Ok(Command::RequestCancel { job: *job }),
             Fact::CancelAcknowledged { job, causes } => {
-                let cancel_event =
-                    causes.first().copied().ok_or(KernelError::ReplayLogMismatch(event_id))?;
-                Ok(Command::AcknowledgeCancel { job: *job, cancel_event })
+                Self::cancel_acknowledged_command(event_id, *job, causes)
             }
             Fact::JobSucceeded { job, outcome, output_context_id, proposed_expansion, .. } => {
                 Ok(Self::job_succeeded_command(
@@ -1925,6 +2048,27 @@ impl ExecutionState {
                 scope: *scope,
                 source_result_event: *source_result_event,
             }),
+            Fact::AdmissionsPaused { .. } => Ok(Command::PauseAdmissions),
+            Fact::AdmissionsResumed { .. } => Ok(Command::ResumeAdmissions),
+            Fact::SteeringGuidanceQueued { guidance, .. } => {
+                Ok(Command::QueueSteeringGuidance { guidance: guidance.clone() })
+            }
+        }
+    }
+
+    fn start_session_command(
+        session: SessionId,
+        workflow: &WorkflowNet<CapabilityId, GuardTag>,
+        initial_context_id: ContextId,
+        entry_outcome: GuardTag,
+        run_salt: Option<SessionRunSalt>,
+    ) -> Command {
+        Command::StartSession {
+            session,
+            workflow: workflow.clone(),
+            initial_context_id,
+            entry_outcome,
+            run_salt,
         }
     }
 
@@ -2095,6 +2239,16 @@ impl ExecutionState {
             TransitionEffect::RejectSplice { scope, source_result_event } => {
                 self.apply_reject_splice(event_id, scope, source_result_event);
             }
+            TransitionEffect::SetSteeringState { next_state } => {
+                self.steering_state = next_state;
+                self.latest_steering_event = Some(event_id);
+                self.submissions_since_steering_event.clear();
+            }
+            TransitionEffect::QueueSteeringGuidance { guidance } => {
+                let _ = self.pending_guidance.try_push(guidance);
+                self.latest_guidance_event = Some(event_id);
+                self.empty_guidance_submissions.clear();
+            }
         }
     }
 
@@ -2127,15 +2281,31 @@ impl ExecutionState {
     }
 
     fn apply_update_phase(&mut self, event_id: EventId, eff: UpdatePhaseEffect) {
+        let mut submitted = false;
+        let consumed = if eff.consumes_pending_guidance {
+            self.pending_guidance.take_all()
+        } else {
+            Vec::new()
+        };
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
             let was_created = job_state.record.phase() == JobPhase::Created;
             job_state.record.lifecycle = eff.next_lifecycle;
             if was_created && eff.next_lifecycle.phase() == JobPhase::Submitted {
+                submitted = true;
                 job_state.record.deadline_epoch_ms = eff.deadline_epoch_ms;
                 job_state.record.producer_descriptor_id = eff.producer_descriptor_id;
+                job_state.consumed_guidance = consumed;
             }
             job_state.latest_event = event_id;
         });
+        if submitted {
+            let _ = self.submissions_since_steering_event.insert(event_id);
+            if eff.consumes_pending_guidance {
+                self.latest_guidance_event = Some(event_id);
+            } else {
+                let _ = self.empty_guidance_submissions.insert(event_id);
+            }
+        }
     }
 
     fn apply_start_session(
@@ -2149,6 +2319,7 @@ impl ExecutionState {
     ) {
         let marking = workflow.initial_marking(entry_token);
         self.session = Some(session);
+        self.session_start_event = Some(event_id);
         self.run_salt = run_salt;
         self.highest_revision = INITIAL_REVISION_ID;
         self.latest_revision_event = None;
@@ -2257,6 +2428,7 @@ impl ExecutionState {
                 retry_evidence_count: RetryEvidenceCount::ZERO,
                 late_notifications: SortedEventIds::default(),
                 late_notification_count: LateNotificationCount::ZERO,
+                consumed_guidance: Vec::new(),
             },
         ));
     }
@@ -2471,7 +2643,9 @@ impl ExecutionState {
             | TransitionEffect::RetryJob { .. }
             | TransitionEffect::RecordLateNotification { .. }
             | TransitionEffect::AdmitSplice(_)
-            | TransitionEffect::RejectSplice { .. } => Ok(None),
+            | TransitionEffect::RejectSplice { .. }
+            | TransitionEffect::SetSteeringState { .. }
+            | TransitionEffect::QueueSteeringGuidance { .. } => Ok(None),
         }
     }
 
@@ -2534,6 +2708,29 @@ impl<'a> ExecutionView<'a> {
     #[must_use]
     pub const fn run_salt(&self) -> Option<SessionRunSalt> {
         self.state.run_salt
+    }
+
+    /// Return the active durable [`CoordinatorSteeringState`] controlling `Job` admissions.
+    #[inline]
+    #[must_use]
+    pub const fn steering_state(&self) -> CoordinatorSteeringState {
+        self.state.steering_state
+    }
+
+    /// Borrow the FIFO slice of unconsumed [`SteeringGuidance`] entries queued for the next
+    /// submitted `Job`.
+    #[inline]
+    #[must_use]
+    pub fn pending_guidance(&self) -> &'a [SteeringGuidance] {
+        self.state.pending_guidance.as_slice()
+    }
+
+    /// Borrow the FIFO slice of [`SteeringGuidance`] entries durably consumed when `job`
+    /// was submitted, or an empty slice when unknown or none were consumed.
+    #[inline]
+    #[must_use]
+    pub fn job_consumed_guidance(&self, job: JobId) -> &'a [SteeringGuidance] {
+        self.state.jobs.get(&job).map_or(&[], |j| j.consumed_guidance.as_slice())
     }
 
     /// Return the exact, replay-order-independent count of admitted `Job`s.

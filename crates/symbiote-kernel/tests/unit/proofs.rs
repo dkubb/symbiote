@@ -752,3 +752,41 @@ mod continuation_arena {
         assert_eq!(arena.values().copied().collect::<Vec<_>>(), vec![25, 30]);
     }
 }
+
+mod check_steering_transition {
+    use super::super::{SteeringAction, check_steering_transition};
+    use crate::domain::CoordinatorSteeringState;
+
+    #[test]
+    fn strictly_alternates_running_and_paused_without_self_loops() {
+        assert_eq!(
+            check_steering_transition(CoordinatorSteeringState::Running, SteeringAction::Pause),
+            Some(CoordinatorSteeringState::Paused)
+        );
+        assert_eq!(
+            check_steering_transition(CoordinatorSteeringState::Paused, SteeringAction::Pause),
+            None
+        );
+        assert_eq!(
+            check_steering_transition(CoordinatorSteeringState::Paused, SteeringAction::Resume),
+            Some(CoordinatorSteeringState::Running)
+        );
+        assert_eq!(
+            check_steering_transition(CoordinatorSteeringState::Running, SteeringAction::Resume),
+            None
+        );
+    }
+}
+
+mod check_steering_guidance_queue_allowed {
+    use super::super::check_steering_guidance_queue_allowed;
+    use crate::domain::MAX_PENDING_STEERING_GUIDANCE;
+
+    #[test]
+    fn allows_strictly_below_max_pending_capacity() {
+        assert!(check_steering_guidance_queue_allowed(0));
+        assert!(check_steering_guidance_queue_allowed(MAX_PENDING_STEERING_GUIDANCE - 1));
+        assert!(!check_steering_guidance_queue_allowed(MAX_PENDING_STEERING_GUIDANCE));
+        assert!(!check_steering_guidance_queue_allowed(MAX_PENDING_STEERING_GUIDANCE + 1));
+    }
+}
