@@ -146,7 +146,7 @@ impl PlanDirAnchor {
     }
 
     pub(super) fn sync_all(&self, dir: &Path) -> Result<(), AppError> {
-        self.sync_all_with(dir, File::sync_all)
+        self.sync_all_with(dir, symbiote_runtime::sync_probe::sync_all)
     }
 }
 

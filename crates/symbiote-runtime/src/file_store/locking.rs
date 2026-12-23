@@ -25,7 +25,7 @@ pub(super) fn append_file_bytes(
     line: &[u8],
 ) -> Result<(), StoreError> {
     match append_with_rollback(file.as_file_mut(), *committed_len, store_kind, |f| {
-        f.write_all(line).and_then(|()| f.sync_data())
+        f.write_all(line).and_then(|()| crate::sync_probe::sync_data(f))
     }) {
         Ok(()) => {
             *committed_len =
@@ -485,7 +485,7 @@ pub(super) struct PairMaterializeOps<S, T, R> {
 }
 
 pub(super) fn truncate_and_sync_file(file: &mut File, len: u64) -> io::Result<()> {
-    file.set_len(len).and_then(|()| file.sync_data())
+    file.set_len(len).and_then(|()| crate::sync_probe::sync_data(file))
 }
 
 pub(super) enum CreateLockedError {
@@ -1097,7 +1097,7 @@ fn append_with_rollback_dyn(
         Ok(()) => Ok(()),
         Err(write_err) => {
             let original = io_store_error(StoreIoOp::WriteFile, &write_err);
-            match file.set_len(prev_len).and_then(|()| file.sync_data()) {
+            match file.set_len(prev_len).and_then(|()| crate::sync_probe::sync_data(file)) {
                 Ok(()) => Err(AppendRollbackError::RolledBack(original)),
                 Err(_) => Err(AppendRollbackError::Poisoned(StoreError::Poisoned(store_kind))),
             }

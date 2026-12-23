@@ -802,7 +802,7 @@ impl<Item> FileContextLog<Item> {
             self.max_line_bytes,
         )?;
         self.append_with_op(line.len(), |file| {
-            file.write_all(&line).and_then(|()| file.sync_data())
+            file.write_all(&line).and_then(|()| crate::sync_probe::sync_data(file))
         })
     }
 
@@ -895,7 +895,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
             }
         }
         self.append_with_op(line.len(), |file| {
-            file.write_all(&line).and_then(|()| file.sync_data())
+            file.write_all(&line).and_then(|()| crate::sync_probe::sync_data(file))
         })?;
         drop(self.persisted_entries.insert(id, context.clone()));
         self.persisted_index.entry(hash).or_default().push(id);

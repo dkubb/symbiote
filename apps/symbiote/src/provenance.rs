@@ -881,7 +881,11 @@ fn sync_provenance_dir_with(
 
 #[cfg(unix)]
 fn sync_provenance_dir(state_dir: &Path) -> Result<(), AppError> {
-    sync_provenance_dir_with(state_dir, &mut |p| File::open(p), &mut File::sync_all)
+    sync_provenance_dir_with(
+        state_dir,
+        &mut |p| File::open(p),
+        &mut symbiote_runtime::sync_probe::sync_all,
+    )
 }
 
 #[cfg(not(unix))]
@@ -943,7 +947,7 @@ fn append_provenance_line(
     let mut open = |p: &Path| OpenOptions::new().create(true).append(true).open(p);
     let mut meta = File::metadata;
     let mut write = |f: &mut File, data: &[u8]| f.write_all(data);
-    let mut sync_file = File::sync_data;
+    let mut sync_file = symbiote_runtime::sync_probe::sync_data;
     let mut sync_dir = sync_provenance_dir;
     let mut ops = ProvenanceAppendOps {
         open: &mut open,

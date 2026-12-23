@@ -339,7 +339,7 @@ impl DirAnchor {
     }
 
     pub(super) fn sync_all(&self, dir: &Path) -> Result<(), StoreError> {
-        self.sync_all_with_dyn(dir, &mut File::sync_all)
+        self.sync_all_with_dyn(dir, &mut crate::sync_probe::sync_all)
     }
 }
 
@@ -373,7 +373,7 @@ impl DirAnchor {
 #[cfg(unix)]
 pub(super) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     File::open(dir)
-        .and_then(|dir_file| dir_file.sync_all())
+        .and_then(|dir_file| crate::sync_probe::sync_all(&dir_file))
         .map_err(|err| io_store_error(StoreIoOp::SyncDirectory, &err))
 }
 

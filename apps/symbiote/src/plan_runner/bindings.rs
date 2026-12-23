@@ -876,7 +876,7 @@ where
 }
 
 pub(super) fn write_and_sync_plan_file(file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    file.write_all(bytes).and_then(|()| file.sync_all())
+    file.write_all(bytes).and_then(|()| symbiote_runtime::sync_probe::sync_all(file))
 }
 
 pub(super) struct PlanBindingsSaveOps<W, S, R> {

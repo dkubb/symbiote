@@ -221,7 +221,7 @@ fn write_sync_and_rename_with_remove_dyn(
 ) -> Result<(), StoreError> {
     let write_res = tmp_file
         .write_all(bytes)
-        .and_then(|()| tmp_file.sync_all())
+        .and_then(|()| crate::sync_probe::sync_all(&tmp_file))
         .map_err(|err| io_store_error(StoreIoOp::WriteFile, &err));
     drop(tmp_file);
 

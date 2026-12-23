@@ -621,7 +621,7 @@ impl<T: TempIdPort> FileArtifactStore<T> {
             &target,
             &self.dir,
             bytes,
-            &mut |file, data| file.write_all(data).and_then(|()| file.sync_all()),
+            &mut |file, data| file.write_all(data).and_then(|()| crate::sync_probe::sync_all(file)),
             &mut |src, dst| fs::rename(src, dst),
             sync_dir_fn,
         )?;
