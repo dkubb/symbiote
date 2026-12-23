@@ -6164,6 +6164,7 @@ mod std_process_runner {
                     exited_at: Some(MonotonicInstant::ZERO),
                     reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
                     leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
+                    kill_refused: false,
                 }),
                 streams: StreamSlots::empty(),
                 clock: ManualClock::new(),
@@ -6183,6 +6184,7 @@ mod std_process_runner {
                     exited_at: Some(MonotonicInstant::ZERO),
                     reap_state: ChildReapState::FullyReaped(ProcessExit::SUCCESS),
                     leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
+                    kill_refused: false,
                 }),
                 streams: StreamSlots::empty(),
                 clock: ManualClock::new(),
@@ -6235,6 +6237,7 @@ mod std_process_runner {
                 reap_state: super::super::super::ChildReapState::GroupKillSentUnreaped,
                 leader_end: crate::runner::lifecycle::LeaderEnd::Unknown,
                 exited_at: None,
+                kill_refused: false,
             }
         }
 
@@ -6878,9 +6881,11 @@ mod std_process_runner {
                 if let Ok(h) = runner.spawn(&spec) {
                     drop(h);
                 }
+                let mut sys_state = MatrixChildState::new(Arc::clone(&clock));
+                sys_state.group_kills.push_back(Err(std::io::Error::other("no kill yet")));
                 let mut sys_managed = ManagedProcess {
                     lifecycle: ManagedLifecycle::Active(ActiveChild::running(MatrixManagedChild(
-                        Arc::new(Mutex::new(MatrixChildState::new(Arc::clone(&clock)))),
+                        Arc::new(Mutex::new(sys_state)),
                     ))),
                     streams: StreamSlots::empty(),
                     clock: SystemClock::new(),
@@ -6890,9 +6895,101 @@ mod std_process_runner {
                     leader_probe_interval_ms: 25,
                     last_leader_probe: None,
                 };
-                assert!(crate::Orphan::try_confirm_stopped(&mut sys_managed));
+                // Neither a kill that fails nor a status that can't be known is a stop.
+                assert!(!crate::Orphan::try_confirm_stopped(
+                    &mut sys_managed,
+                    crate::FailedTries::Few
+                ));
+                assert!(crate::Orphan::try_confirm_stopped(
+                    &mut sys_managed,
+                    crate::FailedTries::Few
+                ));
             });
             assert_eq!(checked, Some(()));
+        }
+
+        /// The system shows the group only as long as its leader isn't reaped, and no kill gets
+        /// through. Then only the question for exhausted kills finds out that nothing runs.
+        #[test]
+        fn orphan_with_restricted_visibility_is_confirmed_after_many_tries() {
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::{MonotonicInstant, SystemClock};
+
+            use super::super::super::{
+                ActiveChild, LeaderPollStatus, ManagedLifecycle, ManagedProcess, StreamSlots,
+            };
+            use crate::FailedTries;
+
+            let clock = Arc::new(symbiote_runtime::ManualClock::new());
+            let mut state = MatrixChildState::new(Arc::clone(&clock));
+            for _ in 0..2 {
+                state.group_kills.push_back(Err(std::io::ErrorKind::PermissionDenied.into()));
+                state.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+                state.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            }
+            let mut orphan = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::running(MatrixManagedChild(
+                    Arc::new(Mutex::new(state)),
+                ))),
+                streams: StreamSlots::empty(),
+                clock: SystemClock::new(),
+                deadline: MonotonicInstant::ZERO,
+                timeout: CliTimeoutSecs::const_new::<1>(),
+                post_exit_grace_ms: 100,
+                leader_probe_interval_ms: 25,
+                last_leader_probe: None,
+            };
+            assert!(!crate::Orphan::try_confirm_stopped(&mut orphan, FailedTries::Few));
+            assert!(crate::Orphan::try_confirm_stopped(&mut orphan, FailedTries::Many));
+        }
+
+        /// Kills fail for a while, and not because they are refused. The leader must not be reaped
+        /// then, or no kill could reach the descendant that is left once they get through.
+        #[test]
+        fn orphan_whose_kills_fail_is_killed_again_when_they_work() {
+            use std::sync::{Arc, Mutex};
+
+            use symbiote_runtime::{MonotonicInstant, SystemClock};
+
+            use super::super::super::{
+                ActiveChild, LeaderPollStatus, ManagedLifecycle, ManagedProcess, StreamSlots,
+            };
+            use crate::FailedTries;
+
+            const FAILED_TRIES: usize = 3;
+            let clock = Arc::new(symbiote_runtime::ManualClock::new());
+            let mut state = MatrixChildState::new(Arc::clone(&clock));
+            for _ in 0..FAILED_TRIES {
+                state.group_kills.push_back(Err(std::io::ErrorKind::TimedOut.into()));
+                state.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
+                state.group_probes.push_back(Ok(GroupProbeStatus::RestrictedVisibility));
+            }
+            // The descendant lives until a kill gets through.
+            state.absent_probes.push_back(Ok(false));
+            let child = Arc::new(Mutex::new(state));
+            let mut orphan = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::running(MatrixManagedChild(
+                    Arc::clone(&child),
+                ))),
+                streams: StreamSlots::empty(),
+                clock: SystemClock::new(),
+                deadline: MonotonicInstant::ZERO,
+                timeout: CliTimeoutSecs::const_new::<1>(),
+                post_exit_grace_ms: 100,
+                leader_probe_interval_ms: 25,
+                last_leader_probe: None,
+            };
+            for _ in 0..FAILED_TRIES {
+                assert!(!crate::Orphan::try_confirm_stopped(&mut orphan, FailedTries::Many));
+            }
+            // Now the kill gets through, and it must be sent.
+            let marked = child.lock().map(|mut state| {
+                state.group_kills.push_back(Ok(GroupKillOutcome::Signaled));
+            });
+            assert!(marked.is_ok());
+            assert!(crate::Orphan::try_confirm_stopped(&mut orphan, FailedTries::Many));
+            assert_eq!(child.lock().map(|state| state.group_kills.len()).ok(), Some(0));
         }
 
         /// A later time would give the output more than its own.
@@ -10148,7 +10245,8 @@ mod threaded_process_spawner {
         let polls = Arc::new(AtomicU8::new(0));
         let mut boxed =
             BoxedSpawnedProcess::new(Box::new(DelayedBoxedProc { polls: Arc::clone(&polls) }));
-        let confirmed = (0..10).any(|_| crate::Orphan::try_confirm_stopped(&mut boxed));
+        let confirmed = (0..10)
+            .any(|_| crate::Orphan::try_confirm_stopped(&mut boxed, crate::FailedTries::Few));
         assert!(confirmed);
         assert!(polls.load(AtomicOrdering::Acquire) >= 2);
 
@@ -12822,6 +12920,85 @@ mod panicking_ports {
             assert!(!output.send_bytes(Vec::new()), "the stream is still open");
             // The failure is dropped now. Let the orphan cleanup end its child.
             stops.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// A kill that returned isn't a stop. Only the status of the handle can say that.
+mod orphaned_process {
+    use super::*;
+    use crate::{BoxedSpawnedProcess, FailedTries, Orphan as _};
+
+    struct Says {
+        kill: Result<(), ProcessError>,
+        status: fn() -> ProcessStopStatus,
+        tried: bool,
+        /// The other way to ask gives no answer.
+        answers_after: FailedTries,
+    }
+
+    impl Says {
+        fn asked(&self, failed: FailedTries) -> ProcessStopStatus {
+            if self.tried && self.answers_after == failed {
+                (self.status)()
+            } else {
+                ProcessStopStatus::Inconclusive
+            }
+        }
+    }
+
+    impl SpawnedProcess for Says {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            self.tried = true;
+            self.kill.clone()
+        }
+
+        fn poll_stop_status(&mut self) -> ProcessStopStatus {
+            self.asked(FailedTries::Few)
+        }
+
+        fn poll_stop_status_after_kill_exhaustion(&mut self) -> ProcessStopStatus {
+            self.asked(FailedTries::Many)
+        }
+    }
+
+    #[test]
+    fn has_stopped_only_if_its_status_says_so() {
+        const fn witness() -> ConfirmedTermination {
+            ConfirmedTermination::from_reaped_group(
+                ContainmentTier::ProcessGroupOnly,
+                SessionEscapeStatus::UnverifiedProcessGroupOnly,
+            )
+        }
+        for kill in [Ok(()), Err(ProcessError::IoFailed("EPERM".to_owned()))] {
+            for (status, has_stopped) in [
+                ((|| ProcessStopStatus::StillRunning) as fn() -> ProcessStopStatus, false),
+                (|| ProcessStopStatus::Inconclusive, false),
+                (|| ProcessStopStatus::ConfirmedStopped(witness()), true),
+                (
+                    || ProcessStopStatus::ConfirmedWithOutput {
+                        output: ProcessOutput::new(ProcessExit::SUCCESS, "answer", ""),
+                        termination: witness(),
+                    },
+                    true,
+                ),
+            ] {
+                for (answers_after, failed) in [
+                    (FailedTries::Few, FailedTries::Few),
+                    (FailedTries::Many, FailedTries::Many),
+                    (FailedTries::Many, FailedTries::Few),
+                ] {
+                    let says = Says { kill: kill.clone(), status, tried: false, answers_after };
+                    let mut orphan = BoxedSpawnedProcess::new(Box::new(says));
+                    let expected = has_stopped && answers_after == failed;
+                    let shown = format!("{kill:?} {:?} {answers_after:?} {failed:?}", status());
+                    assert_eq!(orphan.try_confirm_stopped(failed), expected, "{shown}");
+                }
+            }
         }
     }
 }

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use symbiote_adapter_cli::{
-    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode,
+    ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode, FailedTries,
     MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, Orphan, ProcessError, ProcessExit,
     ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
     SpawnedProcess, adopt_orphan,
@@ -966,12 +966,13 @@ impl TransportFailure {
 }
 
 impl Orphan for BoxedSpawnedHttpRequest {
-    fn try_confirm_stopped(&mut self) -> bool {
-        self.cancel().is_ok()
-            || matches!(
-                self.poll_stop_status(),
-                HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_)
-            )
+    fn try_confirm_stopped(&mut self, failed: FailedTries) -> bool {
+        let _tried = self.cancel();
+        let asked = match failed {
+            FailedTries::Few => ExchangeStopped::by_status(self),
+            FailedTries::Many => ExchangeStopped::by_status_after_cancel_exhaustion(self),
+        };
+        asked.is_ok()
     }
 }
 

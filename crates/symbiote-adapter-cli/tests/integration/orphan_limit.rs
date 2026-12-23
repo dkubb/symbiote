@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use symbiote_adapter_cli::{
     ChildEnvPolicy, ChildOutputStream, ChildStdinStream, CommandArgs, CommandSpec, CommandStdin,
-    Orphan, OsManagedChild, ProcessControlPort, ProcessError, ProcessRunner as _,
+    FailedTries, Orphan, OsManagedChild, ProcessControlPort, ProcessError, ProcessRunner as _,
     ProcessSpawner as _, ProgramName, StdProcessRunner, adopt_orphan,
 };
 use symbiote_runtime::SystemClock;
@@ -24,7 +24,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 struct Runs(Arc<AtomicBool>);
 
 impl Orphan for Runs {
-    fn try_confirm_stopped(&mut self) -> bool {
+    fn try_confirm_stopped(&mut self, _: FailedTries) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }

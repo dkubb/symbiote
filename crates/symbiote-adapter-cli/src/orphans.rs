@@ -28,6 +28,15 @@ verin::verus! {
     /// The longest pause between two tries.
     const LONGEST_PAUSE_MS: u64 = 10_000;
 
+    /// How often an orphan was tried without success.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FailedTries {
+        /// Another try can still end it in the normal way.
+        Few,
+        /// So often that more tries won't help.
+        Many,
+    }
+
     /// The pause after the next try of an orphan that fails.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct RetryPause(u64);
@@ -64,6 +73,14 @@ verin::verus! {
             Self(if twice > LONGEST_PAUSE_MS { LONGEST_PAUSE_MS } else { twice })
         }
 
+        /// The pause grows with each try that fails. Once it is the longest, there were many.
+        const fn failed_tries(self) -> (out: FailedTries)
+            ensures
+                out is Many <==> self.spec_millis() == LONGEST_PAUSE_MS,
+        {
+            if self.0 == LONGEST_PAUSE_MS { FailedTries::Many } else { FailedTries::Few }
+        }
+
         const fn as_millis(self) -> (out: u64)
             ensures
                 out == self.spec_millis(),
@@ -87,8 +104,12 @@ verin::verus! {
 
 /// A run that nobody holds any more, but that may still go on.
 pub trait Orphan: Send {
-    /// Try to end it. Returns `true` only if nothing of it runs any more.
-    fn try_confirm_stopped(&mut self) -> bool;
+    /// Try to end it. Returns `true` only if its own status then says that nothing of it runs any
+    /// more. An attempt that returned without an error is not enough.
+    ///
+    /// After [`FailedTries::Many`] it must ask in the way that is meant for exhausted kills. Some
+    /// runs can only be confirmed in that way.
+    fn try_confirm_stopped(&mut self, failed: FailedTries) -> bool;
 }
 
 struct Kept {
@@ -199,7 +220,8 @@ impl<Clk: ClockPort + 'static> OrphanPool<Clk> {
 
     fn try_to_end(&self, mut kept: Kept) {
         // The orphan is injected. If it panics, it is kept, and the others get their turn.
-        let ended = without_unwinding(|| kept.orphan.try_confirm_stopped()).unwrap_or(false);
+        let failed = kept.pause.failed_tries();
+        let ended = without_unwinding(|| kept.orphan.try_confirm_stopped(failed)).unwrap_or(false);
         if ended {
             let _dropped = without_unwinding(move || drop(kept));
             self.lock_queue().one_is_tried = false;

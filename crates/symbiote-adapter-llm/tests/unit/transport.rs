@@ -4407,3 +4407,77 @@ fn call_that_is_cancelled_before_its_thread_starts_is_a_confirmed_stop() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// A cancel that returned isn't a stop. Only the status of the handle can say that.
+mod orphaned_exchange {
+    use symbiote_adapter_cli::{FailedTries, Orphan as _};
+
+    use super::super::{BoxedSpawnedHttpRequest, HttpStopStatus};
+    use super::*;
+
+    struct Says {
+        cancel: Result<(), TransportError>,
+        status: HttpStopStatus,
+        tried: bool,
+        /// The other way to ask gives no answer.
+        answers_after: FailedTries,
+    }
+
+    impl Says {
+        fn asked(&self, failed: FailedTries) -> HttpStopStatus {
+            if self.tried && self.answers_after == failed {
+                self.status.clone()
+            } else {
+                HttpStopStatus::Inconclusive
+            }
+        }
+    }
+
+    impl SpawnedHttpRequest for Says {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            Ok(None)
+        }
+
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            self.tried = true;
+            self.cancel.clone()
+        }
+
+        fn poll_stop_status(&mut self) -> HttpStopStatus {
+            self.asked(FailedTries::Few)
+        }
+
+        fn poll_stop_status_after_cancel_exhaustion(&mut self) -> HttpStopStatus {
+            self.asked(FailedTries::Many)
+        }
+    }
+
+    #[test]
+    fn has_stopped_only_if_its_status_says_so() {
+        let body = HttpResponseBody::from_str("{}").ok();
+        assert!(body.is_some());
+        let response = body.map(|body| HttpResponse { status_code: HttpStatusCode::OK, body });
+        let with_response = response.map(HttpStopStatus::ConfirmedWithResponse);
+        for cancel in [Ok(()), Err(TransportError::IoFailed("EPERM".to_owned()))] {
+            for (status, has_stopped) in [
+                (HttpStopStatus::StillRunning, false),
+                (HttpStopStatus::Inconclusive, false),
+                (HttpStopStatus::ConfirmedStopped, true),
+                (with_response.clone().unwrap_or(HttpStopStatus::ConfirmedStopped), true),
+            ] {
+                for (answers_after, failed) in [
+                    (FailedTries::Few, FailedTries::Few),
+                    (FailedTries::Many, FailedTries::Many),
+                    (FailedTries::Many, FailedTries::Few),
+                ] {
+                    let (cancel, status) = (cancel.clone(), status.clone());
+                    let shown = format!("{cancel:?} {status:?} {answers_after:?} {failed:?}");
+                    let says = Says { cancel, status, tried: false, answers_after };
+                    let mut orphan = BoxedSpawnedHttpRequest::new(Box::new(says));
+                    let expected = has_stopped && answers_after == failed;
+                    assert_eq!(orphan.try_confirm_stopped(failed), expected, "{shown}");
+                }
+            }
+        }
+    }
+}

@@ -8,7 +8,7 @@ use symbiote_runtime::{
     BoundedResourceKind, ClockPort as _, ManualClock, RecordingSoftLimitObserver, SoftLimitCrossing,
 };
 
-use super::{Next, Orphan, OrphanPool, Task};
+use super::{FailedTries, Next, Orphan, OrphanPool, Task};
 
 type Pool = Arc<OrphanPool<Arc<ManualClock>>>;
 
@@ -19,6 +19,8 @@ const HARD: usize = 2_048;
 #[derive(Debug, Default)]
 struct Seen {
     tries_at: Mutex<Vec<u64>>,
+    /// How many tries were told that many had failed before.
+    told_many: AtomicUsize,
     drops: AtomicUsize,
 }
 
@@ -52,7 +54,10 @@ struct Scripted {
 }
 
 impl Orphan for Scripted {
-    fn try_confirm_stopped(&mut self) -> bool {
+    fn try_confirm_stopped(&mut self, failed: FailedTries) -> bool {
+        if failed == FailedTries::Many {
+            let _ = self.seen.told_many.fetch_add(1, Ordering::AcqRel);
+        }
         if let Ok(mut tries) = self.seen.tries_at.lock() {
             tries.push(self.clock.now().as_millis());
         }
@@ -125,6 +130,8 @@ fn pause_doubles_after_each_try_up_to_ten_seconds() {
         [10, 20, 40, 80, 160, 320, 640, 1_280, 2_560, 5_120, 10_000, 10_000, 10_000]
     );
     assert_eq!((tries.first(), seen.drops(), orphans(&pool)), (Some(&0), 1, 0));
+    // The first ten of the 14 tries were normal ones.
+    assert_eq!(seen.told_many.load(Ordering::Acquire), 4);
 }
 
 #[test]

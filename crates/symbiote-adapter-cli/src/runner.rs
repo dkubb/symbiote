@@ -32,7 +32,7 @@ use crate::cgroup::{
     prepare_os_cgroup_leaf,
 };
 use crate::env_policy::ChildEnvPolicy;
-use crate::orphans::{Orphan, admits_new_run, adopt_orphan};
+use crate::orphans::{FailedTries, Orphan, admits_new_run, adopt_orphan};
 use crate::unwinding::without_unwinding;
 
 pub use self::containment::{
@@ -102,14 +102,24 @@ use self::streams::{OutputStreamSlot, StreamChunk, StreamSlot};
 use self::types::ValidCommandStdin;
 
 impl Orphan for BoxedSpawnedProcess {
-    fn try_confirm_stopped(&mut self) -> bool {
-        self.kill().is_ok() || self.poll_stop_status().is_confirmed()
+    fn try_confirm_stopped(&mut self, failed: FailedTries) -> bool {
+        let _tried = self.kill();
+        let status = match failed {
+            FailedTries::Few => self.poll_stop_status(),
+            FailedTries::Many => self.poll_stop_status_after_kill_exhaustion(),
+        };
+        status.is_confirmed()
     }
 }
 
 impl<C: ManagedChildPort + Send> Orphan for ManagedProcess<C, SystemClock> {
-    fn try_confirm_stopped(&mut self) -> bool {
-        self.abort().is_ok() || self.poll_stop_status().is_confirmed()
+    fn try_confirm_stopped(&mut self, failed: FailedTries) -> bool {
+        let _tried = self.abort();
+        let status = match failed {
+            FailedTries::Few => self.poll_stop_status(),
+            FailedTries::Many => self.poll_stop_status_after_kill_exhaustion(),
+        };
+        status.is_confirmed()
     }
 }
 

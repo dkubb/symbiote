@@ -95,6 +95,10 @@ pub(super) struct ActiveChild<C> {
     pub(super) leader_end: LeaderEnd,
     /// When the leader was first seen to have exited, from which the time for its output counts.
     pub(super) exited_at: Option<MonotonicInstant>,
+    /// Whether the last kill was answered "not permitted". Only then may the leader be reaped
+    /// without a kill that got through. After that its group id can belong to another group, so
+    /// no kill can be sent any more. A kill that failed otherwise may get through later.
+    pub(super) kill_refused: bool,
 }
 
 impl<C> ActiveChild<C> {
@@ -104,6 +108,7 @@ impl<C> ActiveChild<C> {
             reap_state: ChildReapState::Unreaped,
             leader_end: LeaderEnd::Unknown,
             exited_at: None,
+            kill_refused: false,
         }
     }
 }
@@ -193,7 +198,7 @@ impl<C: ManagedChildPort> ActiveChild<C> {
         if self.leader_end == LeaderEnd::Unknown {
             self.leader_end = LeaderEnd::Signalled;
         }
-        reap_after_group_kill(&mut self.child, &mut self.reap_state, clock)
+        reap_after_group_kill(&mut self.child, &mut self.reap_state, clock, &mut self.kill_refused)
     }
 }
 
@@ -635,6 +640,8 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         allow_reap_without_group_kill: bool,
     ) -> ProcessStopStatus {
         if let ManagedLifecycle::Active(active) = &mut self.lifecycle {
+            let allow_reap_without_group_kill =
+                allow_reap_without_group_kill && active.kill_refused;
             match poll_active_stop_status(
                 active,
                 &self.streams,
@@ -681,19 +688,30 @@ fn pause_reap_attempt<Clk: ClockPort>(attempt: usize, clock: &Clk) {
     }
 }
 
+/// Kill the group of `child`, and keep whether the kill was refused.
+fn kill_group<C: ManagedChildPort>(
+    child: &mut C,
+    kill_refused: &mut bool,
+) -> Result<(), ProcessError> {
+    let killed = execute_group_kill(child);
+    *kill_refused = killed.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied);
+    killed.map_err(|err| ProcessError::IoFailed(err.to_string()))
+}
+
 fn reap_after_group_kill<C: ManagedChildPort, Clk: ClockPort>(
     child: &mut C,
     reap_state: &mut ChildReapState,
     clock: &Clk,
+    kill_refused: &mut bool,
 ) -> Result<(ProcessExit, ConfirmedTermination), ProcessError> {
     match *reap_state {
         ChildReapState::Unreaped | ChildReapState::GroupKillSentUnreaped => {
-            execute_group_kill(child).map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            kill_group(child, kill_refused)?;
             *reap_state = ChildReapState::GroupKillSentUnreaped;
         }
         ChildReapState::LeaderReapedUnkilled(exit)
         | ChildReapState::LeaderReapedAfterGroupKill(exit) => {
-            execute_group_kill(child).map_err(|err| ProcessError::IoFailed(err.to_string()))?;
+            kill_group(child, kill_refused)?;
             *reap_state = ChildReapState::LeaderReapedAfterGroupKill(exit);
         }
         ChildReapState::LeaderReapedAwaitingGroup(_) | ChildReapState::FullyReaped(_) => {}
@@ -887,5 +905,5 @@ pub(super) fn cleanup_managed_on_init_error<C: ManagedChildPort, Clk: ClockPort>
 #[cfg(test)]
 pub(super) fn kill_and_reap<C: ManagedChildPort, Clk: ClockPort>(child: &mut C, clock: &Clk) {
     let mut state = ChildReapState::Unreaped;
-    drop(reap_after_group_kill(child, &mut state, clock));
+    drop(reap_after_group_kill(child, &mut state, clock, &mut false));
 }
