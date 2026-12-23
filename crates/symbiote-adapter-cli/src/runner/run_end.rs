@@ -35,6 +35,7 @@ impl ProcessError {
             Self::SpawnFailed { .. }
             | Self::IoFailed(_)
             | Self::TimedOut { .. }
+            | Self::IncompleteOutput(_)
             | Self::NoScriptedResponse => true,
             Self::UnconfirmedTermination(_) | Self::RunnerPanicked => false,
         }

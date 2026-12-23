@@ -1859,6 +1859,9 @@ fn map_process_error(err: &ProcessError) -> TransportError {
         ProcessError::UnconfirmedTermination(detail) => TransportError::UnconfirmedTermination(
             format!("curl process termination unconfirmed: {detail}"),
         ),
+        ProcessError::IncompleteOutput(_) => {
+            TransportError::IoFailed("curl process output is incomplete".to_owned())
+        }
         ProcessError::NoScriptedResponse => {
             TransportError::IoFailed("curl runner had no scripted response".to_owned())
         }

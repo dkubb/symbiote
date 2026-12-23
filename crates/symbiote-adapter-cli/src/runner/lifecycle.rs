@@ -152,8 +152,8 @@ impl<C: ManagedChildPort> ActiveChild<C> {
         Ok(true)
     }
 
-    /// Keep the time of the exit if the leader was reaped just now.
-    fn note_reaped_exit<Clk: ClockPort>(&mut self, clock: &Clk) {
+    /// Keep the time of the exit if the leader was reaped just now. Returns whether it is reaped.
+    fn note_reaped_exit<Clk: ClockPort>(&mut self, clock: &Clk) -> bool {
         let reaped = !matches!(
             self.reap_state,
             ChildReapState::Unreaped | ChildReapState::GroupKillSentUnreaped
@@ -161,6 +161,7 @@ impl<C: ManagedChildPort> ActiveChild<C> {
         if reaped {
             let _seen = self.first_seen_exit(clock);
         }
+        reaped
     }
 
     /// Return the exit of a leader that ended by itself and was reaped.
@@ -223,6 +224,14 @@ fn finalize_and_confirm_absent<C: ManagedChildPort>(child: &mut C) -> ProcessSto
     }
 }
 
+const fn reaped_leader_state(exit: ProcessExit, can_reap_restricted: bool) -> ChildReapState {
+    if can_reap_restricted {
+        ChildReapState::LeaderReapedAfterGroupKill(exit)
+    } else {
+        ChildReapState::LeaderReapedUnkilled(exit)
+    }
+}
+
 fn probe_reaped_leader_stop<C: ManagedChildPort>(
     child: &mut C,
     exit: ProcessExit,
@@ -230,11 +239,7 @@ fn probe_reaped_leader_stop<C: ManagedChildPort>(
     reap_state: &mut ChildReapState,
 ) -> ProcessStopStatus {
     // The leader is gone for good. Keep that first, because the probes below may panic.
-    *reap_state = if can_reap_restricted {
-        ChildReapState::LeaderReapedAfterGroupKill(exit)
-    } else {
-        ChildReapState::LeaderReapedUnkilled(exit)
-    };
+    *reap_state = reaped_leader_state(exit, can_reap_restricted);
     match child.probe_group_stopped() {
         Ok(GroupProbeStatus::NoLiveMembers) => {
             *reap_state = ChildReapState::FullyReaped(exit);
@@ -319,11 +324,17 @@ impl<C, Clk> ManagedProcess<C, Clk> {
     }
 }
 
+/// The readers are told as soon as the exit is known, before a probe of the group, because a probe
+/// can take as long as the whole time of the output.
 fn poll_active_stop_status<C: ManagedChildPort, Clk: ClockPort>(
     active: &mut ActiveChild<C>,
+    streams: &StreamSlots,
     clock: &Clk,
     allow_reap_without_group_kill: bool,
 ) -> ProcessStopStatus {
+    if active.exited_at.is_some() {
+        streams.tell_leader_exit();
+    }
     let ActiveChild { child, reap_state, .. } = active;
     match *reap_state {
         ChildReapState::FullyReaped(_) => finalize_and_confirm_group(child),
@@ -344,8 +355,13 @@ fn poll_active_stop_status<C: ManagedChildPort, Clk: ClockPort>(
             let leader = child.poll_leader_state();
             // The time of the output runs from now on, also if the leader can't be reaped yet. If it
             // was reaped just now, that is kept first, because the clock may panic.
-            if matches!(leader, Ok(LeaderPollStatus::ExitedUnreaped)) {
+            if let Ok(LeaderPollStatus::Reaped(exit)) = leader {
+                *reap_state = reaped_leader_state(exit, can_reap_restricted);
+            }
+            if matches!(leader, Ok(LeaderPollStatus::ExitedUnreaped | LeaderPollStatus::Reaped(_)))
+            {
                 let _seen = active.note_exit(clock);
+                streams.tell_leader_exit();
             }
             let ActiveChild { child, reap_state, .. } = active;
             match leader {
@@ -392,7 +408,7 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
     pub(super) fn abort(&mut self) -> Result<(), ProcessError> {
         if let ManagedLifecycle::Active(active) = &mut self.lifecycle {
             let (_, witness) = active.terminate(&self.clock).inspect_err(|_| {
-                active.note_reaped_exit(&self.clock);
+                let _reaped = active.note_reaped_exit(&self.clock);
             })?;
             self.lifecycle = ManagedLifecycle::Confirmed { witness, result: None };
         }
@@ -415,14 +431,14 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         };
         let exited_at = seen.unwrap_or_else(|| self.clock.now());
         let until = output_wait_ends_at(exited_at, self.post_exit_grace_ms, deadline);
+        self.streams.tell_leader_exit();
         self.lifecycle = ManagedLifecycle::Draining { witness, exit, until };
     }
 
     /// Take in the rest of the output, without waiting. Returns `false` while more may come.
     ///
-    /// At the time limit the result is that it was reached, also if the output is complete. An
-    /// output that has not ended when its own time is over is dropped: it may be only a part of an
-    /// answer.
+    /// At the time limit the result is that it was reached, also if the output is complete. When
+    /// the own time of the output is over, it counts only if all that the leader wrote is there.
     fn drain(&mut self) -> bool {
         let ManagedLifecycle::Draining { witness, exit, until } = self.lifecycle else {
             return true;
@@ -436,7 +452,14 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
             Ok(StreamPollStatus { stdin: StdinPoll::Resolved(stdin), outputs_ready: true }) => {
                 Some(Ok(self.take_output(exit, witness, stdin)))
             }
-            Ok(_) if !now.has_reached(until) => return false,
+            Ok(_) if !now.has_reached(until) || self.streams.answer_may_still_be_whole() => {
+                return false;
+            }
+            Ok(StreamPollStatus { stdin: StdinPoll::Resolved(stdin), .. })
+                if self.streams.has_whole_answer() =>
+            {
+                Some(Ok(self.take_output(exit, witness, stdin)))
+            }
             Ok(_) => None,
             Err(err) => Some(Err(err)),
         };
@@ -530,13 +553,17 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
             }
             exited_at
         };
+        self.streams.tell_leader_exit();
 
         if self.clock.now().has_reached(self.deadline) {
             return Err(self.abort_on_timeout());
         }
 
         let wait_ends_at = output_wait_ends_at(exited_at, self.post_exit_grace_ms, self.deadline);
-        if !stream_status.all_ready() && !self.clock.now().has_reached(wait_ends_at) {
+        if !stream_status.all_ready()
+            && (!self.clock.now().has_reached(wait_ends_at)
+                || self.streams.answer_may_still_be_whole())
+        {
             return Ok(None);
         }
 
@@ -554,6 +581,13 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 "stdin write did not complete before post-exit drain deadline".to_owned(),
             ));
         };
+        // Other systems have no reader that can tell.
+        if cfg!(unix) && !self.streams.has_whole_answer() {
+            self.streams.clear();
+            return Err(ProcessError::IncompleteOutput(
+                "the time for it was over before all of stdout was read".to_owned(),
+            ));
+        }
         Ok(Some(self.take_output(exit, witness, stdin_delivery)))
     }
 
@@ -568,8 +602,14 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
                 // If this can't be known, the output must not count. The kill goes on.
                 drop(active.poll_leader_exit(&self.clock));
             }
+            // The time of the output runs from now on, also if the group can't be ended yet.
+            if active.exited_at.is_some() {
+                self.streams.tell_leader_exit();
+            }
             let (_, witness) = active.terminate(&self.clock).inspect_err(|_| {
-                active.note_reaped_exit(&self.clock);
+                if active.note_reaped_exit(&self.clock) {
+                    self.streams.tell_leader_exit();
+                }
             })?;
             self.leave_active(witness);
         }
@@ -595,10 +635,18 @@ impl<C: ManagedChildPort, Clk: ClockPort> ManagedProcess<C, Clk> {
         allow_reap_without_group_kill: bool,
     ) -> ProcessStopStatus {
         if let ManagedLifecycle::Active(active) = &mut self.lifecycle {
-            match poll_active_stop_status(active, &self.clock, allow_reap_without_group_kill) {
+            match poll_active_stop_status(
+                active,
+                &self.streams,
+                &self.clock,
+                allow_reap_without_group_kill,
+            ) {
                 ProcessStopStatus::ConfirmedStopped(witness) => self.leave_active(witness),
                 status => {
-                    active.note_reaped_exit(&self.clock);
+                    let _reaped = active.note_reaped_exit(&self.clock);
+                    if active.exited_at.is_some() {
+                        self.streams.tell_leader_exit();
+                    }
                     return status;
                 }
             }

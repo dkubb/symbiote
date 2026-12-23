@@ -7,6 +7,7 @@
 mod bounded_output;
 mod containment;
 mod lifecycle;
+mod output_reader;
 mod ports;
 mod process_group;
 mod run_end;
@@ -65,6 +66,8 @@ use self::lifecycle::{
     BOUNDED_REAP_ATTEMPTS, ChildReapState, MAX_SYNC_CLEANUP_RETRIES, confirm_managed_abort,
     execute_group_kill, kill_and_reap,
 };
+#[cfg(test)]
+use self::output_reader::read_bounded_stream_chunks;
 use self::ports::build_std_command;
 #[cfg(any(target_os = "linux", all(unix, test)))]
 use self::ports::spawn_in_cgroup_leaf;
@@ -95,7 +98,7 @@ pub(crate) use self::run_end::RunStopped;
 pub(crate) use self::run_end::UnconfirmedRun;
 use self::streams::{LEADER_STATE_PROBE_INTERVAL_MS, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots};
 #[cfg(test)]
-use self::streams::{OutputStreamSlot, StreamChunk, StreamSlot, read_bounded_stream_chunks};
+use self::streams::{OutputStreamSlot, StreamChunk, StreamSlot};
 #[cfg(test)]
 use self::types::ValidCommandStdin;
 
@@ -471,6 +474,16 @@ impl OsProcessControl {
     }
 }
 
+#[cfg(unix)]
+fn read_output_of(pipe: impl Into<std::os::fd::OwnedFd>) -> io::Result<ChildOutputStream> {
+    ChildOutputStream::from_pipe(pipe)
+}
+
+#[cfg(not(unix))]
+fn read_output_of<P: io::Read + Send + 'static>(pipe: P) -> io::Result<ChildOutputStream> {
+    ChildOutputStream::from_reader(pipe)
+}
+
 impl ProcessControlPort for OsProcessControl {
     type Child = OsManagedChild;
 
@@ -518,14 +531,14 @@ impl ProcessControlPort for OsProcessControl {
 
     fn start_stdout(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>> {
         match child.child.stdout.take() {
-            Some(pipe) => ChildOutputStream::from_reader(pipe).map(Some),
+            Some(pipe) => read_output_of(pipe).map(Some),
             None => Ok(None),
         }
     }
 
     fn start_stderr(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>> {
         match child.child.stderr.take() {
-            Some(pipe) => ChildOutputStream::from_reader(pipe).map(Some),
+            Some(pipe) => read_output_of(pipe).map(Some),
             None => Ok(None),
         }
     }

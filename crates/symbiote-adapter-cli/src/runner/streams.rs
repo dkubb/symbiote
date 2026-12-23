@@ -9,6 +9,9 @@ use std::thread;
 use super::StdProcessRunner;
 use super::bounded_output::{BoundedOutput, OutputLimitExceeded};
 use super::containment::{ProcessError, StdinDeliveryState};
+use super::output_reader::{LeaderExit, LeaderOutputRead, read_bounded_stream_chunks};
+#[cfg(unix)]
+use super::output_reader::{never_wait, read_watched_stream_chunks};
 use super::types::MAX_PROCESS_OUTPUT_BYTES;
 
 /// Bounded grace period waited after the direct child exits when a background
@@ -21,47 +24,17 @@ pub(super) const LEADER_STATE_PROBE_INTERVAL_MS: u64 = 25;
 
 pub(super) enum StreamChunk {
     Data(Vec<u8>),
+    /// All output of the leader is here. A descendant can still write.
+    LeaderOutputRead(LeaderOutputRead),
+    /// The pipe can't be asked, so nobody knows what is missing.
+    #[cfg(any(unix, test))]
+    CannotTell(io::Error),
     Eof,
     Err(io::Error),
 }
 
-fn output_limit_exceeded_detail(max_bytes: usize) -> String {
+pub(super) fn output_limit_exceeded_detail(max_bytes: usize) -> String {
     format!("process output stream exceeded {max_bytes} byte limit")
-}
-
-pub(super) fn read_bounded_stream_chunks<R: io::Read>(
-    mut pipe: R,
-    max_bytes: usize,
-    tx: &mpsc::Sender<StreamChunk>,
-) {
-    let mut total = 0usize;
-    let mut buf = [0u8; 8192];
-    loop {
-        match pipe.read(&mut buf) {
-            Ok(0) => {
-                drop(tx.send(StreamChunk::Eof));
-                return;
-            }
-            Ok(n) => {
-                total = total.saturating_add(n);
-                if total > max_bytes {
-                    drop(tx.send(StreamChunk::Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        output_limit_exceeded_detail(max_bytes),
-                    ))));
-                    return;
-                }
-                if tx.send(StreamChunk::Data(buf[..n].to_vec())).is_err() {
-                    return;
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => {
-                drop(tx.send(StreamChunk::Err(err)));
-                return;
-            }
-        }
-    }
 }
 
 fn spawn_pipe_reader<R: io::Read + Send + 'static>(pipe: R) -> io::Result<OutputStreamSlot> {
@@ -70,6 +43,18 @@ fn spawn_pipe_reader<R: io::Read + Send + 'static>(pipe: R) -> io::Result<Output
         read_bounded_stream_chunks(pipe, MAX_PROCESS_OUTPUT_BYTES, &tx);
     })?;
     Ok(OutputStreamSlot::pending(rx))
+}
+
+#[cfg(unix)]
+fn spawn_watched_pipe_reader(pipe: io::PipeReader) -> io::Result<OutputStreamSlot> {
+    let (tx, rx) = mpsc::channel::<StreamChunk>();
+    let leader = LeaderExit::default();
+    let watch = leader.watch();
+    thread::Builder::new()
+        .spawn(move || {
+            read_watched_stream_chunks(pipe, MAX_PROCESS_OUTPUT_BYTES, &tx, &watch);
+        })
+        .map(|_handle| OutputStreamSlot::watched(rx, leader))
 }
 
 fn spawn_stdin_writer<W: io::Write + Send + 'static>(
@@ -90,19 +75,102 @@ pub(super) enum StreamSlot<T> {
     Ready(io::Result<T>),
 }
 
+/// The most that a pipe holds, with one piece that its reader has read but not passed on yet.
+/// 1 MiB is the supported size of a pipe. It is the most that Linux lets a process without
+/// privileges grow its pipe to, unless the system was changed; a privileged child can go further.
+/// macOS keeps 64 KiB at most. A larger pipe can make a whole answer look incomplete, never a part
+/// look whole.
+pub(super) const PIPE_HOLDS_AT_MOST: usize = 1_024 * 1_024 + 8_192;
+
 /// One output stream of a child process, and how far it was read.
 pub(super) enum OutputStreamSlot {
     /// More output may come.
-    Reading { rx: mpsc::Receiver<StreamChunk>, kept: BoundedOutput },
+    Reading {
+        rx: mpsc::Receiver<StreamChunk>,
+        kept: BoundedOutput,
+        leader: LeaderExit,
+        /// Whether all output of the leader is in `kept`.
+        leader_output_read: bool,
+        /// Whether the reader can say that all output of the leader is there.
+        can_tell: bool,
+        /// How much was kept when the time for the output was first seen to be over.
+        kept_when_time_was_over: Option<usize>,
+    },
     /// The end of the stream was seen.
     Complete(BoundedOutput),
     /// The output is not complete, and never will be.
-    Failed { detail: String, kept: BoundedOutput },
+    Failed { error: ProcessError, kept: BoundedOutput },
 }
 
 impl OutputStreamSlot {
-    pub(super) const fn pending(rx: mpsc::Receiver<StreamChunk>) -> Self {
-        Self::Reading { rx, kept: BoundedOutput::new() }
+    /// A stream whose reader can't say when all output of the leader has been read.
+    pub(super) fn pending(rx: mpsc::Receiver<StreamChunk>) -> Self {
+        Self::reading(rx, LeaderExit::default(), false)
+    }
+
+    pub(super) const fn watched(rx: mpsc::Receiver<StreamChunk>, leader: LeaderExit) -> Self {
+        Self::reading(rx, leader, true)
+    }
+
+    const fn reading(rx: mpsc::Receiver<StreamChunk>, leader: LeaderExit, can_tell: bool) -> Self {
+        Self::Reading {
+            rx,
+            kept: BoundedOutput::new(),
+            leader,
+            leader_output_read: false,
+            can_tell,
+            kept_when_time_was_over: None,
+        }
+    }
+
+    /// Whether the rest of the output of the leader may still come, now that its time is over.
+    ///
+    /// The time is measured by the clock, and the whole process can be stopped while it runs on.
+    /// Then the reader had no time to read what was in the pipe. So the time being over says
+    /// nothing, as long as the reader can still tell. Only more output after it than a pipe holds
+    /// shows that the reader had time, and that output kept coming. A reader that never gets time
+    /// again is ended by the time limit of the run, and one that has ended makes the stream fail.
+    fn may_still_be_whole(&mut self) -> bool {
+        if let Self::Reading {
+            kept,
+            leader_output_read: false,
+            can_tell: true,
+            kept_when_time_was_over,
+            ..
+        } = self
+        {
+            let _since = kept_when_time_was_over.get_or_insert(kept.len());
+            !self.kept_coming()
+        } else {
+            false
+        }
+    }
+
+    /// Whether the reader passed on more than a pipe holds, without the mark, after the time for
+    /// the output was first seen to be over. That decides: a mark or an end that comes after it
+    /// is not taken in any more.
+    const fn kept_coming(&self) -> bool {
+        match self {
+            Self::Reading {
+                kept,
+                leader_output_read: false,
+                can_tell: true,
+                kept_when_time_was_over: Some(since),
+                ..
+            } => kept.len().saturating_sub(*since) > PIPE_HOLDS_AT_MOST,
+            _ => false,
+        }
+    }
+
+    fn tell_leader_exit(&self) {
+        if let Self::Reading { leader, .. } = self {
+            leader.tell();
+        }
+    }
+
+    /// Return `false` if output of the leader may be missing.
+    const fn has_leader_output(&self) -> bool {
+        matches!(self, Self::Complete(_) | Self::Reading { leader_output_read: true, .. })
     }
 
     pub(super) fn ready_ok(bytes: Vec<u8>) -> Self {
@@ -111,7 +179,7 @@ impl OutputStreamSlot {
     }
 
     pub(super) const fn ready_err(detail: String) -> Self {
-        Self::Failed { detail, kept: BoundedOutput::new() }
+        Self::Failed { error: ProcessError::IoFailed(detail), kept: BoundedOutput::new() }
     }
 
     fn over_limit() -> Self {
@@ -120,11 +188,24 @@ impl OutputStreamSlot {
 
     /// Take in what the stream sent by now. Returns `true` once the output is complete.
     ///
-    /// A failure is a state, so each later call reports it again.
+    /// A failure is a state, so each later call reports it again. Once the output kept coming
+    /// after its time, nothing more is taken in, so that the first decision holds.
     pub(super) fn poll(&mut self, stream_name: &str) -> Result<bool, ProcessError> {
         loop {
+            if self.kept_coming() {
+                return Ok(false);
+            }
             let next = match self {
-                Self::Reading { rx, kept } => match rx.try_recv() {
+                Self::Reading { rx, kept, leader_output_read, .. } => match rx.try_recv() {
+                    Ok(StreamChunk::LeaderOutputRead(_)) => {
+                        *leader_output_read = true;
+                        continue;
+                    }
+                    #[cfg(any(unix, test))]
+                    Ok(StreamChunk::CannotTell(err)) => Self::Failed {
+                        error: ProcessError::IncompleteOutput(format!("{stream_name}: {err}")),
+                        kept: core::mem::take(kept),
+                    },
                     Ok(StreamChunk::Data(chunk)) => {
                         match core::mem::take(kept).with_chunk(&chunk) {
                             Ok(longer) => {
@@ -136,18 +217,19 @@ impl OutputStreamSlot {
                     }
                     Ok(StreamChunk::Eof) => Self::Complete(core::mem::take(kept)),
                     Ok(StreamChunk::Err(err)) => {
-                        Self::Failed { detail: err.to_string(), kept: core::mem::take(kept) }
+                        let error = ProcessError::IoFailed(err.to_string());
+                        Self::Failed { error, kept: core::mem::take(kept) }
                     }
                     Err(TryRecvError::Empty) => return Ok(false),
                     Err(TryRecvError::Disconnected) => Self::Failed {
-                        detail: format!("{stream_name} stream thread disconnected"),
+                        error: ProcessError::IoFailed(format!(
+                            "{stream_name} stream thread disconnected"
+                        )),
                         kept: core::mem::take(kept),
                     },
                 },
                 Self::Complete(_) => return Ok(true),
-                Self::Failed { detail, .. } => {
-                    return Err(ProcessError::IoFailed(detail.clone()));
-                }
+                Self::Failed { error, .. } => return Err(error.clone()),
             };
             *self = next;
         }
@@ -206,6 +288,25 @@ impl StreamSlots {
         self.stdin = None;
         self.stdout = None;
         self.stderr = None;
+    }
+
+    /// Tell the readers that the leader was seen to have exited.
+    pub(super) fn tell_leader_exit(&self) {
+        for stream in [&self.stdout, &self.stderr].into_iter().flatten() {
+            stream.tell_leader_exit();
+        }
+    }
+
+    /// Return `false` if a part of the answer may be missing. The answer is on `stdout`, so a cut
+    /// off `stderr` doesn't matter.
+    pub(super) fn has_whole_answer(&self) -> bool {
+        self.stdout.as_ref().is_none_or(OutputStreamSlot::has_leader_output)
+    }
+
+    /// Whether to wait on after the time of the output, because its reader may still bring the
+    /// whole answer. See [`OutputStreamSlot::may_still_be_whole`].
+    pub(super) fn answer_may_still_be_whole(&mut self) -> bool {
+        cfg!(unix) && self.stdout.as_mut().is_some_and(OutputStreamSlot::may_still_be_whole)
     }
 
     pub(super) fn poll_all(&mut self) -> Result<StreamPollStatus, ProcessError> {
@@ -327,6 +428,14 @@ impl ChildOutputSender {
         self.0.send(StreamChunk::Data(chunk)).is_ok()
     }
 
+    /// Say that all output of the leader was sent, though the stream stays open.
+    ///
+    /// Returns `true` while the receiving stream is still open.
+    #[must_use]
+    pub fn leader_output_was_read(&self) -> bool {
+        self.0.send(StreamChunk::LeaderOutputRead(LeaderOutputRead::scripted())).is_ok()
+    }
+
     /// Close the paired [`ChildOutputStream`] cleanly with EOF.
     pub fn finish(self) {
         drop(self.0.send(StreamChunk::Eof));
@@ -355,11 +464,36 @@ impl ChildOutputStream {
     /// Spawn a background reader thread draining `pipe` up to
     /// [`MAX_PROCESS_OUTPUT_BYTES`].
     ///
+    /// Such a reader can't tell whether something is missing while the stream is open. So on Unix
+    /// the output counts only once its end has come.
+    ///
     /// # Errors
     ///
     /// Returns [`io::Error`] if spawning the output reader thread fails.
     pub fn from_reader<R: io::Read + Send + 'static>(pipe: R) -> io::Result<Self> {
         spawn_pipe_reader(pipe).map(Self)
+    }
+
+    /// Spawn a background reader thread for a pipe of the system.
+    ///
+    /// Unlike [`Self::from_reader`] it can tell when all output of the direct child was read, also
+    /// if a descendant still holds the pipe. And it ends soon after this stream is dropped.
+    ///
+    /// It takes the pipe itself and not a reader. A reader with a buffer of its own could hold
+    /// back output while the pipe is empty. The pipe is set not to wait, also for its clones.
+    ///
+    /// The thread must be the only one that reads the pipe, or output that another reader took
+    /// would be missing from an answer that counts as whole. So only the runner, which owns the
+    /// pipe of its child, makes such a stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the pipe can't be set not to wait, or if spawning the output reader
+    /// thread fails.
+    #[cfg(unix)]
+    pub(crate) fn from_pipe(pipe: impl Into<std::os::fd::OwnedFd>) -> io::Result<Self> {
+        let pipe = io::PipeReader::from(pipe.into());
+        never_wait(&pipe).and_then(|()| spawn_watched_pipe_reader(pipe)).map(Self)
     }
 
     /// Construct an already-completed [`ChildOutputStream`] containing `bytes`,
@@ -382,7 +516,7 @@ impl ChildOutputStream {
     #[must_use]
     pub fn paired() -> (ChildOutputSender, Self) {
         let (tx, rx) = mpsc::channel::<StreamChunk>();
-        (ChildOutputSender(tx), Self(OutputStreamSlot::pending(rx)))
+        (ChildOutputSender(tx), Self(OutputStreamSlot::watched(rx, LeaderExit::default())))
     }
 
     pub(super) fn into_slot(self) -> OutputStreamSlot {

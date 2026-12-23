@@ -350,6 +350,10 @@ mod transport_error {
             TransportError::TransportPanicked
         );
         assert_eq!(
+            map_process_error(&ProcessError::IncompleteOutput("stdout".to_owned())),
+            TransportError::IoFailed("curl process output is incomplete".to_owned())
+        );
+        assert_eq!(
             map_process_error(&ProcessError::NoScriptedResponse),
             TransportError::IoFailed("curl runner had no scripted response".to_owned())
         );

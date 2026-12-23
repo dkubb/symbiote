@@ -540,6 +540,9 @@ fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
         ProcessError::RunnerPanicked => {
             (CliFailureKind::PollFailed, make_summary_detail("process runner panicked"))
         }
+        ProcessError::IncompleteOutput(_) => {
+            (CliFailureKind::PollFailed, make_summary_detail("process output is incomplete"))
+        }
         ProcessError::IoFailed(_)
         | ProcessError::UnconfirmedTermination(_)
         | ProcessError::NoScriptedResponse => (CliFailureKind::PollFailed, None),

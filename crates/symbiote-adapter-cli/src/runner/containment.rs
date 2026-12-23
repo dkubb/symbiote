@@ -780,6 +780,9 @@ pub enum ProcessError {
     /// Child process termination could not be confirmed after bounded cleanup
     /// retries; callers must retain scheduler capacity until stop is confirmed.
     UnconfirmedTermination(String),
+    /// The process ended, but nobody knows whether all of its output was read. So what was read is
+    /// no answer.
+    IncompleteOutput(String),
     /// Scripted [`super::FakeProcessRunner`] had no queued outcome for the invocation.
     NoScriptedResponse,
     /// The runner panicked during the invocation, so its child process may still run.
@@ -799,6 +802,7 @@ impl fmt::Display for ProcessError {
             Self::UnconfirmedTermination(detail) => {
                 write!(f, "unconfirmed process termination: {detail}")
             }
+            Self::IncompleteOutput(detail) => write!(f, "process output is incomplete: {detail}"),
             Self::NoScriptedResponse => write!(f, "no scripted process response remaining"),
             Self::RunnerPanicked => {
                 write!(f, "process runner panicked; its process may still run")

@@ -432,6 +432,7 @@ dependencies = [
 name = "symbiote-adapter-cli"
 version = "0.0.0"
 dependencies = [
+ "nix",
  "proptest",
  "schemars",
  "serde",

@@ -19,6 +19,15 @@ use super::{
     TerminationProofBasis, ThreadedProcessSpawner, WorkingDir,
 };
 
+/// More output than a pipe holds: 1 MiB, and one piece of 8 KiB that the reader has read but not
+/// passed on, and one byte. When it comes after the time for the output was seen to be over, its
+/// reader had time, and the output kept coming. The number is written here, not taken from the
+/// code, so that a wrong limit there fails.
+#[cfg(unix)]
+fn more_than_a_pipe_holds() -> Vec<u8> {
+    vec![b'.'; 1_056_769]
+}
+
 fn poll_until_done<H: SpawnedProcess>(
     handle: &mut H,
     timeout: Duration,
@@ -1043,6 +1052,7 @@ mod process_error {
             ProcessError::IoFailed("broken pipe".to_owned()),
             ProcessError::TimedOut { timeout: CliTimeoutSecs::DEFAULT },
             ProcessError::UnconfirmedTermination("EPERM".to_owned()),
+            ProcessError::IncompleteOutput("stdout".to_owned()),
             ProcessError::NoScriptedResponse,
             ProcessError::RunnerPanicked,
         ];
@@ -1461,6 +1471,33 @@ mod child_output_stream {
         let mut slots_disc =
             StreamSlots { stdin: Some(StreamSlot::Pending(drx)), stdout: None, stderr: None };
         assert!(matches!(slots_disc.poll_all(), Err(ProcessError::IoFailed(_))));
+    }
+
+    #[test]
+    fn outputs_are_ready_only_after_both_streams_ended() {
+        use std::sync::mpsc;
+
+        use super::super::{OutputStreamSlot, StreamChunk, StreamSlots};
+
+        for stderr_ends_first in [false, true] {
+            let (stdout_tx, stdout_rx) = mpsc::channel::<StreamChunk>();
+            let (stderr_tx, stderr_rx) = mpsc::channel::<StreamChunk>();
+            let mut slots = StreamSlots {
+                stdin: None,
+                stdout: Some(OutputStreamSlot::pending(stdout_rx)),
+                stderr: Some(OutputStreamSlot::pending(stderr_rx)),
+            };
+            let mut senders = [stdout_tx, stderr_tx];
+            if stderr_ends_first {
+                senders.reverse();
+            }
+
+            assert!(matches!(slots.poll_all(), Ok(status) if !status.all_ready()));
+            assert!(senders[0].send(StreamChunk::Eof).is_ok());
+            assert!(matches!(slots.poll_all(), Ok(status) if !status.all_ready()));
+            assert!(senders[1].send(StreamChunk::Eof).is_ok());
+            assert!(matches!(slots.poll_all(), Ok(status) if status.all_ready()));
+        }
     }
 }
 
@@ -3962,12 +3999,130 @@ mod std_process_runner {
                         tx.finish();
                     } else {
                         let _ = managed.clock.advance_millis(1);
+                        #[cfg(unix)]
+                        {
+                            assert_eq!(managed.try_wait(), Ok(None));
+                            assert!(tx.send_bytes(more_than_a_pipe_holds()));
+                        }
                     }
                     assert_eq!(managed.kill(), Ok(()));
                     let output = managed.poll_stop_status().into_output();
                     let expected = arrives_in_time.then(|| OUTPUT.to_owned());
                     assert_eq!(output.map(|output| output.stdout), expected);
                     assert!(managed.try_wait().is_err());
+                }
+            }
+
+            /// A descendant holds the stream open. The mark says that the leader's part is here.
+            #[test]
+            fn counts_at_the_end_of_its_time_only_if_all_of_the_leader_was_read() {
+                let grace_ms = super::super::super::super::POST_EXIT_STREAM_DRAIN_GRACE_MS;
+                for (killed, all_read) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let (tx, mut managed) = waits_for_output(5, killed);
+                    assert!(tx.send_bytes(OUTPUT.as_bytes().to_vec()));
+                    if all_read {
+                        assert!(tx.leader_output_was_read());
+                    }
+                    let _ = managed.clock.advance_millis(grace_ms - 1);
+                    assert_eq!(managed.try_wait(), Ok(None));
+                    let _ = managed.clock.advance_millis(1);
+                    #[cfg(unix)]
+                    if !all_read {
+                        assert_eq!(managed.try_wait(), Ok(None));
+                        assert!(tx.send_bytes(more_than_a_pipe_holds()));
+                    }
+                    let output = if killed {
+                        assert_eq!(managed.kill(), Ok(()));
+                        managed.poll_stop_status().into_output()
+                    } else {
+                        let end = managed.try_wait();
+                        let incomplete = matches!(end, Err(ProcessError::IncompleteOutput(_)));
+                        assert_eq!(incomplete, !all_read && cfg!(unix));
+                        end.ok().flatten()
+                    };
+                    // Other systems have no reader that can tell.
+                    let counts = all_read || !killed && !cfg!(unix);
+                    let expected = counts.then(|| OUTPUT.to_owned());
+                    assert_eq!(output.map(|output| output.stdout), expected, "{killed}");
+                }
+            }
+
+            /// The exit is seen by a kill that fails until the time of the output is over, or by one
+            /// question. That finds nothing left, or a descendant that still runs. The reader must
+            /// have been told of the exit by then, or complete output would not count.
+            #[test]
+            fn counts_at_the_end_of_its_time_however_the_exit_was_seen() {
+                use super::super::super::super::output_reader::{
+                    LeaderExit, ReadyPipe, read_watched_stream_chunks,
+                };
+                use super::super::super::super::streams::StreamChunk;
+
+                /// Nothing is there, and the stream stays open.
+                struct Empty;
+
+                impl std::io::Read for Empty {
+                    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                        Err(std::io::Error::other("read without output"))
+                    }
+                }
+
+                impl ReadyPipe for Empty {
+                    fn is_ready(&self, wait_ms: u8) -> std::io::Result<bool> {
+                        thread::sleep(Duration::from_millis(wait_ms.into()));
+                        Ok(false)
+                    }
+                }
+
+                for (killed, descendant_runs) in [(true, false), (false, false), (false, true)] {
+                    let exit = LeaderExit::default();
+                    let watch = exit.watch();
+                    let (read, from_reader) = std::sync::mpsc::channel();
+                    let reader = thread::spawn(move || {
+                        read_watched_stream_chunks(Empty, 1_024, &read, &watch);
+                    });
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let mut managed = child_with(
+                        LeaderPollStatus::ExitedUnreaped,
+                        OutputStreamSlot::watched(rx, exit),
+                    );
+                    assert!(tx.send(StreamChunk::Data(OUTPUT.as_bytes().to_vec())).is_ok());
+                    if let super::super::super::super::ManagedLifecycle::Active(active) =
+                        &mut managed.lifecycle
+                    {
+                        if killed {
+                            let failed = std::io::Error::other("no kill yet");
+                            active.child.kill_outcomes.push_front(Err(failed));
+                        }
+                        if descendant_runs {
+                            let runs = Ok(GroupProbeStatus::LiveMembersRemain);
+                            active.child.group_checks.push_front(runs);
+                        }
+                    }
+                    if killed {
+                        assert!(managed.kill().is_err());
+                    } else {
+                        assert!(!managed.poll_stop_status().is_confirmed());
+                    }
+                    assert_eq!(managed.is_active(), killed || descendant_runs);
+                    let mark = from_reader.recv_timeout(Duration::from_secs(10));
+                    assert!(matches!(mark, Ok(StreamChunk::LeaderOutputRead(_))));
+                    assert!(mark.is_ok_and(|mark| tx.send(mark).is_ok()));
+                    let grace_ms = super::super::super::super::POST_EXIT_STREAM_DRAIN_GRACE_MS;
+                    let _ = managed.clock.advance_millis(grace_ms);
+                    assert_eq!(managed.kill(), Ok(()));
+                    let output = managed.poll_stop_status().into_output();
+                    assert_eq!(output.map(|output| output.stdout), Some(OUTPUT.to_owned()));
+                    // The stream is gone, so the reader ends.
+                    let started = Instant::now();
+                    while !reader.is_finished() {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(10),
+                            "the reader still runs"
+                        );
+                        thread::sleep(Duration::from_millis(1));
+                    }
                 }
             }
 
@@ -5753,6 +5908,17 @@ mod std_process_runner {
                 Err(ProcessError::IoFailed(ref detail)) if detail.contains("read boom")
             ));
 
+            // An error of the question whether there is more names the stream, and it stays.
+            let (tx_unknown, rx_unknown) = mpsc::channel::<StreamChunk>();
+            assert!(
+                tx_unknown.send(StreamChunk::CannotTell(io::Error::other("poll boom"))).is_ok()
+            );
+            let mut unknown_slot = OutputStreamSlot::pending(rx_unknown);
+            for _ in 0..2 {
+                let incomplete = ProcessError::IncompleteOutput("stdout: poll boom".to_owned());
+                assert_eq!(unknown_slot.poll("stdout"), Err(incomplete));
+            }
+
             // Dropping receiver causes reader to exit cleanly without panicking.
             let (tx_drop, rx_drop) = mpsc::channel::<StreamChunk>();
             drop(rx_drop);
@@ -5897,7 +6063,8 @@ mod std_process_runner {
             };
 
             for in_between in ["nothing", "a failed kill", "a stop probe"] {
-                let (_tx, stdout) = ChildOutputStream::paired();
+                let (tx, stdout) = ChildOutputStream::paired();
+                assert!(tx.leader_output_was_read());
                 let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
                 let child = FakeManagedChild::new(
                     vec![Ok(LeaderPollStatus::Reaped(ProcessExit::SUCCESS))],
@@ -6784,6 +6951,18 @@ mod std_process_runner {
 
             let (_tx, mut managed) = start(500);
             assert!(matches!(managed.try_wait(), Err(ProcessError::TimedOut { .. })));
+
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let (tx, mut managed) = start(0);
+            assert_eq!(managed.try_wait(), Ok(None));
+            let _ = managed.clock.advance_millis(100);
+            #[cfg(unix)]
+            {
+                assert_eq!(managed.try_wait(), Ok(None));
+                assert!(tx.send_bytes(more_than_a_pipe_holds()));
+            }
+            let incomplete = matches!(managed.try_wait(), Err(ProcessError::IncompleteOutput(_)));
+            assert_eq!(incomplete, cfg!(unix));
         }
 
         #[test]
@@ -6929,7 +7108,8 @@ mod std_process_runner {
             );
             assert!(matches!(m_abort.try_wait(), Err(ProcessError::IoFailed(_))));
 
-            let (_tx_dr, out_dr) = ChildOutputStream::paired();
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let (tx_dr, out_dr) = ChildOutputStream::paired();
             let mut st_dr = MatrixChildState::new(Arc::clone(&clock));
             st_dr.leader_polls.push_back((0, Ok(LeaderPollStatus::ExitedUnreaped)));
             st_dr.group_kills.push_back(Err(io::Error::other("kill-while-draining")));
@@ -6944,6 +7124,11 @@ mod std_process_runner {
             assert_eq!(m_dr.try_wait(), Ok(None));
             assert!(m_dr.kill().is_err());
             let _ = clock.advance_millis(150);
+            #[cfg(unix)]
+            {
+                assert_eq!(m_dr.try_wait(), Ok(None));
+                assert!(tx_dr.send_bytes(more_than_a_pipe_holds()));
+            }
             assert!(matches!(m_dr.try_wait(), Err(ProcessError::IoFailed(_))));
 
             let (_stdin_tx, stdin_rx) = mpsc::sync_channel::<io::Result<()>>(1);
@@ -12298,6 +12483,283 @@ mod panicking_ports {
         assert_eq!(without_unwinding(|| 1), Some(1));
     }
 
+    /// An exited leader whose group is probed for longer than the time of the output.
+    struct SlowProbe {
+        clock: Arc<ManualClock>,
+        leader: LeaderPollStatus,
+        /// Called during the probe, before the clock moves on.
+        during_probe: Box<dyn FnMut() + Send>,
+    }
+
+    impl ManagedChildPort for SlowProbe {
+        fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+            Ok(self.leader)
+        }
+        fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+            Ok(Some(ProcessExit::SUCCESS))
+        }
+        fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+            Ok(GroupKillOutcome::Signaled)
+        }
+        fn kill_direct_child(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+            (self.during_probe)();
+            let _ = self.clock.advance_millis(POST_EXIT_STREAM_DRAIN_GRACE_MS + 50);
+            Ok(GroupProbeStatus::NoLiveMembers)
+        }
+        fn probe_reaped_group_absent(&mut self) -> std::io::Result<bool> {
+            Ok(true)
+        }
+        fn finalize_containment(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The whole process stops after the exit was seen, before the reader read anything. The
+    /// answer is in a real pipe, which a descendant may still hold open. When the reader gets time
+    /// after the time for the output is over, it may still read all of it.
+    #[cfg(unix)]
+    #[test]
+    fn whole_answer_in_the_pipe_counts_when_its_reader_comes_after_a_pause() {
+        use std::io::Write as _;
+
+        use crate::runner::output_reader::{LeaderExit, read_watched_stream_chunks};
+        use crate::runner::streams::OutputStreamSlot;
+
+        const WHOLE: &[u8] = b"Delete nothing but the old logs";
+
+        struct Exited;
+        impl ManagedChildPort for Exited {
+            fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                Ok(LeaderPollStatus::ExitedUnreaped)
+            }
+            fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                Ok(Some(ProcessExit::SUCCESS))
+            }
+            fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                Ok(GroupKillOutcome::Signaled)
+            }
+            fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+                Ok(GroupProbeStatus::NoLiveMembers)
+            }
+        }
+
+        for descendant_holds_the_pipe in [true, false] {
+            let (pipe, mut writer) = std::io::pipe().expect("a pipe");
+            writer.write_all(WHOLE).expect("room in the pipe");
+            let held = descendant_holds_the_pipe.then_some(writer);
+            let exit = LeaderExit::default();
+            let watch = exit.watch();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let clock = Arc::new(ManualClock::new());
+            let mut process = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::running(Exited)),
+                streams: StreamSlots {
+                    stdin: None,
+                    stdout: Some(OutputStreamSlot::watched(rx, exit)),
+                    stderr: None,
+                },
+                clock: Arc::clone(&clock),
+                deadline: MonotonicInstant::from_millis(60_000),
+                timeout: CliTimeoutSecs::DEFAULT,
+                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: 0,
+                last_leader_probe: None,
+            };
+            assert_eq!(process.try_wait(), Ok(None));
+            let _ = clock.advance_millis(POST_EXIT_STREAM_DRAIN_GRACE_MS + 50);
+            // The runner gets time first, and looks twice before the reader has read anything.
+            assert_eq!(process.try_wait(), Ok(None));
+            assert_eq!(process.try_wait(), Ok(None));
+            let reader = thread::spawn(move || {
+                read_watched_stream_chunks(pipe, 1_024, &tx, &watch);
+            });
+            let since = Instant::now();
+            let end = loop {
+                assert!(since.elapsed() < Duration::from_secs(30), "the reader did not come");
+                if let Some(end) = process.try_wait().transpose() {
+                    break end;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(end.map(|output| output.stdout), Ok(String::from_utf8_lossy(WHOLE).into()));
+            drop(held);
+            reader.join().expect("the reader ends");
+        }
+    }
+
+    /// The readers are told of the exit before the group is probed, so a slow probe can't use up
+    /// the time of the output.
+    #[test]
+    fn readers_are_told_before_a_slow_probe_of_the_group() {
+        use crate::runner::output_reader::{LeaderExit, ReadyPipe, read_watched_stream_chunks};
+        use crate::runner::streams::{OutputStreamSlot, StreamChunk};
+
+        /// Nothing is there, and the stream stays open.
+        struct Empty;
+
+        impl std::io::Read for Empty {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read without output"))
+            }
+        }
+
+        impl ReadyPipe for Empty {
+            fn is_ready(&self, wait_ms: u8) -> std::io::Result<bool> {
+                thread::sleep(Duration::from_millis(wait_ms.into()));
+                Ok(false)
+            }
+        }
+
+        let leaders =
+            [LeaderPollStatus::ExitedUnreaped, LeaderPollStatus::Reaped(ProcessExit::SUCCESS)];
+        for leader in leaders {
+            let exit = LeaderExit::default();
+            let watch = exit.watch();
+            let (read, from_reader) = std::sync::mpsc::channel();
+            let reader =
+                thread::spawn(move || read_watched_stream_chunks(Empty, 1_024, &read, &watch));
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(tx.send(StreamChunk::Data(b"answer".to_vec())).is_ok());
+            let clock = Arc::new(ManualClock::new());
+            // Only a reader that was told by now can send its mark in time. `tx` stays here, as
+            // the reader thread would keep it.
+            let forward = tx.clone();
+            let during_probe = Box::new(move || {
+                if let Ok(mark) = from_reader.recv_timeout(Duration::from_secs(10)) {
+                    drop(forward.send(mark));
+                }
+            });
+            let child = SlowProbe { clock: Arc::clone(&clock), leader, during_probe };
+            let mut process = ManagedProcess {
+                lifecycle: ManagedLifecycle::Active(ActiveChild::running(child)),
+                streams: StreamSlots {
+                    stdin: None,
+                    stdout: Some(OutputStreamSlot::watched(rx, exit)),
+                    stderr: None,
+                },
+                clock,
+                deadline: MonotonicInstant::from_millis(60_000),
+                timeout: CliTimeoutSecs::DEFAULT,
+                post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+                leader_probe_interval_ms: 0,
+                last_leader_probe: None,
+            };
+            let output = process.poll_stop_status().into_output();
+            assert_eq!(output.map(|output| output.stdout), Some("answer".to_owned()), "{leader:?}");
+            drop((process, tx));
+            // The stream is gone, so the reader ends.
+            let started = Instant::now();
+            while !reader.is_finished() {
+                assert!(started.elapsed() < Duration::from_secs(10), "the reader still runs");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(reader.join().is_ok());
+        }
+    }
+
+    /// The kill is the first to see the exit, and something outside the group still holds the
+    /// pipe. The reader owns the pipe, as only the runner can give it one.
+    #[cfg(unix)]
+    #[test]
+    fn whole_output_counts_when_a_kill_comes_before_the_first_poll() {
+        use std::io::Write as _;
+
+        use crate::{
+            ChildEnvPolicy, ChildOutputStream, ChildStdinStream, CommandSpec, CommandStdin,
+            ProcessControlPort, ProcessSpawner as _, SpawnedProcess as _, StdProcessRunner,
+        };
+
+        const WHOLE: &str = "Delete nothing but the old logs";
+
+        /// A leader that has written everything and exited with 0.
+        struct Exited;
+
+        impl ManagedChildPort for Exited {
+            fn poll_leader_state(&mut self) -> std::io::Result<LeaderPollStatus> {
+                Ok(LeaderPollStatus::ExitedUnreaped)
+            }
+            fn try_wait_exit(&mut self) -> std::io::Result<Option<ProcessExit>> {
+                Ok(Some(ProcessExit::SUCCESS))
+            }
+            fn kill_process_group(&mut self) -> std::io::Result<GroupKillOutcome> {
+                Ok(GroupKillOutcome::Signaled)
+            }
+            fn kill_direct_child(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn probe_group_stopped(&mut self) -> std::io::Result<GroupProbeStatus> {
+                Ok(GroupProbeStatus::NoLiveMembers)
+            }
+        }
+
+        /// Gives its stream to the one child that it starts.
+        struct Stdout(Option<ChildOutputStream>);
+
+        impl ProcessControlPort for Stdout {
+            type Child = Exited;
+
+            fn spawn_child(
+                &mut self,
+                _: &CommandSpec,
+                _: &ChildEnvPolicy,
+            ) -> std::io::Result<Exited> {
+                Ok(Exited)
+            }
+            fn start_stdin(
+                &mut self,
+                _: &mut Exited,
+                _: &CommandStdin,
+            ) -> std::io::Result<Option<ChildStdinStream>> {
+                Ok(None)
+            }
+            fn start_stdout(
+                &mut self,
+                _: &mut Exited,
+            ) -> std::io::Result<Option<ChildOutputStream>> {
+                Ok(self.0.take())
+            }
+            fn start_stderr(
+                &mut self,
+                _: &mut Exited,
+            ) -> std::io::Result<Option<ChildOutputStream>> {
+                Ok(None)
+            }
+        }
+
+        let checked = (|| -> Option<()> {
+            let (pipe, mut writer) = std::io::pipe().ok()?;
+            writer.write_all(WHOLE.as_bytes()).ok()?;
+            let control = Stdout(Some(ChildOutputStream::from_pipe(pipe).ok()?));
+            let mut runner = StdProcessRunner::with_clock_and_control(
+                symbiote_runtime::SystemClock::new(),
+                control,
+            );
+            let spec = CommandSpec {
+                program: "cli".parse().ok()?,
+                args: crate::CommandArgs::try_new(Vec::new()).ok()?,
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let mut handle = runner.spawn(&spec).ok()?;
+            let started = Instant::now();
+            while handle.kill().is_err() {
+                assert!(started.elapsed() < Duration::from_secs(10), "the kill is never confirmed");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let output = handle.poll_stop_status().into_output();
+            assert_eq!(output.map(|output| output.stdout), Some(WHOLE.to_owned()));
+            drop(writer);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     /// The time to wait for the output of an exited leader does not start again later.
     #[test]
     fn output_grace_counts_from_the_first_stop_check_that_saw_the_exit() {
@@ -12319,7 +12781,8 @@ mod panicking_ports {
             let mut child = FusedChild::new(&Fuse::default(), leader, group);
             child.absent = false;
             let stops = Arc::clone(&child.stops);
-            let (_sender, stdout) = ChildOutputStream::paired();
+            let (sender, stdout) = ChildOutputStream::paired();
+            assert!(sender.leader_output_was_read());
             let mut process = ManagedProcess {
                 lifecycle: ManagedLifecycle::Active(ActiveChild {
                     reap_state,

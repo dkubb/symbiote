@@ -2572,6 +2572,11 @@ mod concurrent_cli_worker_port {
                 ProcessError::NoScriptedResponse,
                 CliFailureClass::PollFailed,
             ),
+            (
+                JobId::const_new::<4>(),
+                ProcessError::IncompleteOutput("stdout".to_owned()),
+                CliFailureClass::PollFailed,
+            ),
         ];
         let panicked = crate::worker::diagnostic_from_process_error(&ProcessError::RunnerPanicked);
         assert_eq!(panicked.summary(), "process runner panicked");
@@ -2594,7 +2599,7 @@ mod concurrent_cli_worker_port {
         let mut spawner_port =
             ConcurrentCliWorkerPort::new(CliProviderConfig::codex(), direct_spawner, Vec::new());
 
-        for (job_id, _, expected_class) in &errors {
+        for (job_id, err, expected_class) in &errors {
             let job = make_job(*job_id, CapabilityId::const_new::<1>(), vec![]);
 
             assert_eq!(sync_port.dispatch(job.clone()), Ok(()));
@@ -2621,10 +2626,15 @@ mod concurrent_cli_worker_port {
             let threaded_diag = threaded_port.failure_diagnostic(*job_id);
             let spawner_diag = spawner_port.failure_diagnostic(*job_id);
             assert_eq!(sync_diag.map(CliFailureDiagnostic::class), Some(*expected_class));
-            assert_eq!(sync_diag.and_then(CliFailureDiagnostic::detail), None);
+            let detail = match err {
+                ProcessError::IncompleteOutput(_) => Some("process output is incomplete"),
+                _ => None,
+            };
+            let shown = sync_diag.and_then(CliFailureDiagnostic::detail);
+            assert_eq!(shown.map(CliFailureSummary::as_str), detail);
             assert_eq!(
                 sync_diag.map(CliFailureDiagnostic::summary),
-                Some(expected_class.default_summary())
+                Some(detail.unwrap_or(expected_class.default_summary()))
             );
             assert!(sync_diag.is_some_and(|d| {
                 !d.summary().contains("sk-spawn-secret") && !d.summary().contains("sk-io-secret")
