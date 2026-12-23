@@ -27,7 +27,7 @@ use symbiote_scheduler::{
 
 use crate::cli::{CatalogMode, MaxBlockedPolls, MaxTicks, PollIntervalMs, RunPlanOptions};
 use crate::provenance::{
-    GitCommitOid, WorktreeCommitProvenance, WorktreeCommitSpan, load_provenance_index_readonly,
+    DurableProvenanceIndex, GitCommitOid, WorktreeCommitProvenance, WorktreeCommitSpan,
     load_worktree_commit_span, probe_git_head_oid, record_worktree_commit_provenance,
 };
 use crate::session::{
@@ -179,13 +179,12 @@ impl<'a> WorktreeProvenanceTracker<'a> {
     }
 }
 
-pub(super) fn load_active_worktree_starts(
-    state_dir: &Path,
+pub(super) fn active_worktree_starts(
+    provenance: &DurableProvenanceIndex,
     artifacts: &dyn ArtifactStore,
-) -> Result<BTreeMap<JobId, GitCommitOid>, AppError> {
-    let index = load_provenance_index_readonly(state_dir)?;
+) -> BTreeMap<JobId, GitCommitOid> {
     let mut starts = BTreeMap::new();
-    for (&job_id, digest) in index.worktree_commits() {
+    for (&job_id, digest) in provenance.index().worktree_commits() {
         if let WorktreeCommitProvenance::Resolved { span, .. } =
             load_worktree_commit_span(artifacts, digest)
             && !span.is_complete()
@@ -193,7 +192,7 @@ pub(super) fn load_active_worktree_starts(
             drop(starts.insert(job_id, span.start_commit));
         }
     }
-    Ok(starts)
+    starts
 }
 
 pub(super) enum TerminalViewOutcome {

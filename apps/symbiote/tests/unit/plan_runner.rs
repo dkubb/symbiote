@@ -8022,9 +8022,10 @@ mod worktree_provenance {
                 .ok()?;
             drop(tracker);
 
-            let restored =
-                super::super::execution::load_active_worktree_starts(&state_dir, &artifacts)
-                    .ok()?;
+            let restored = super::super::execution::active_worktree_starts(
+                &crate::provenance::DurableProvenanceIndex::load(&state_dir).ok()?,
+                &artifacts,
+            );
             assert_eq!(
                 restored.get(&j1).map(crate::provenance::GitCommitOid::as_str),
                 Some(c1.as_str())
@@ -8058,9 +8059,10 @@ mod worktree_provenance {
                 .ok()?;
             drop(resumed);
 
-            let after =
-                super::super::execution::load_active_worktree_starts(&state_dir, &artifacts)
-                    .ok()?;
+            let after = super::super::execution::active_worktree_starts(
+                &crate::provenance::DurableProvenanceIndex::load(&state_dir).ok()?,
+                &artifacts,
+            );
             assert_eq!(after.len(), 1);
             Some(())
         })();
@@ -8224,7 +8226,7 @@ mod worktree_provenance {
     }
 
     #[test]
-    fn load_active_worktree_starts_skips_completed_and_missing_artifacts() {
+    fn active_worktree_starts_skips_completed_and_missing_artifacts() {
         let checked = (|| -> Option<()> {
             let tmp = TempPlanDir::new("wt-active-starts-filter").ok()?;
             let state_dir = tmp.path.join("state");
@@ -8265,18 +8267,67 @@ mod worktree_provenance {
             .ok()?;
             fs::remove_file(state_dir.join("artifacts").join(missing_digest.as_str())).ok()?;
 
-            let starts =
-                super::super::execution::load_active_worktree_starts(&state_dir, &artifacts)
-                    .ok()?;
+            let starts = super::super::execution::active_worktree_starts(
+                &crate::provenance::DurableProvenanceIndex::load(&state_dir).ok()?,
+                &artifacts,
+            );
             assert_eq!(starts.len(), 1);
             assert_eq!(starts.get(&j1), Some(&c1));
 
             fs::write(state_dir.join(crate::provenance::PROVENANCE_LOG_FILE_NAME), b"corrupt\n")
                 .ok()?;
-            assert!(
-                super::super::execution::load_active_worktree_starts(&state_dir, &artifacts)
-                    .is_err()
-            );
+            assert!(crate::provenance::DurableProvenanceIndex::load(&state_dir).is_err());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_adds_no_event_if_provenance_log_cannot_be_synced() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("provenance-sync").ok()?;
+            let plan_path = tmp.write_plan(
+                "two.yaml",
+                "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+            )?;
+            let state_dir = tmp.state_dir("state")?;
+            let mut opts = base_options(plan_path);
+            opts.state_dir = Some(state_dir.clone());
+            opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
+            opts.max_ticks = MaxTicks::const_new::<4>();
+            let run = |opts: &RunPlanOptions| {
+                let mut runner = FakeProcessRunner::new();
+                for _ in 0..2 {
+                    runner.push_stdout(
+                        r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":["a"]}}"#,
+                    );
+                }
+                let spawner = ThreadedProcessSpawner::new(runner);
+                execute_plan_with_spawner(opts, spawner, std::thread::sleep, |_| {})
+            };
+            assert!(matches!(run(&opts), Err(AppError::TickBudgetExceeded { .. })));
+
+            let dir = Path::new(state_dir.as_str());
+            let log = dir.join(crate::provenance::PROVENANCE_LOG_FILE_NAME);
+            let append = fs::OpenOptions::new().create(true).append(true).open(&log).ok()?;
+            let inode = append.metadata().ok()?.ino();
+            let events = fs::read(dir.join("event_log.jsonl")).ok()?;
+            let fail_provenance = std::rc::Rc::new(move |file: &fs::File| {
+                if file.metadata()?.ino() == inode {
+                    return Err(std::io::Error::other("sync failed"));
+                }
+                file.sync_data()
+            });
+            opts.resume = ResumeMode::Resume;
+            opts.max_ticks = MaxTicks::const_new::<64>();
+            let resumed = symbiote_runtime::sync_probe::with_sync(fail_provenance, || run(&opts));
+            assert!(matches!(resumed, Err(AppError::Io { operation: "sync provenance log", .. })));
+            assert_eq!(fs::read(dir.join("event_log.jsonl")).ok()?, events);
+            assert!(run(&opts).is_ok());
+            assert!(fs::read(dir.join("event_log.jsonl")).ok()?.len() > events.len());
             Some(())
         })();
         assert_eq!(checked, Some(()));

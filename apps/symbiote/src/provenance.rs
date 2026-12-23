@@ -23,6 +23,7 @@ use crate::reconcile::derive_retry_witness_id;
 use crate::session::AppError;
 use crate::status::{
     OpenReadOnlyRegularError, StatusDiagnostic, bound_diagnostic, open_readonly_regular_file,
+    open_readwrite_regular_file,
 };
 
 /// File name of the append-only JSONL provenance index inside a `Session` directory.
@@ -838,8 +839,49 @@ fn read_provenance_index_from_reader(
 pub(crate) fn load_provenance_index_readonly(
     state_dir: &Path,
 ) -> Result<ProvenanceIndex, AppError> {
+    load_provenance_index_with(state_dir, &mut open_readonly_regular_file, &mut |_| Ok(()))
+}
+
+/// A [`ProvenanceIndex`] whose backing log file was synced before its lines were trusted.
+///
+/// A killed writer may have left lines only in the OS page cache. Writable resume and
+/// reconciliation flows require this type so they cannot act on unsynced provenance state.
+#[derive(Debug)]
+pub(crate) struct DurableProvenanceIndex(ProvenanceIndex);
+
+impl DurableProvenanceIndex {
+    /// Open `<state_dir>/provenance.jsonl` read/write when present, sync it via
+    /// [`symbiote_runtime::sync_probe::sync_data`], and replay all lines from that handle.
+    ///
+    /// Returns an empty index when `provenance.jsonl` is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] when opening, syncing, reading, or validating the log fails.
+    pub(crate) fn load(state_dir: &Path) -> Result<Self, AppError> {
+        load_provenance_index_with(
+            state_dir,
+            &mut open_readwrite_regular_file,
+            &mut symbiote_runtime::sync_probe::sync_data,
+        )
+        .map(Self)
+    }
+
+    /// Borrow the durably synced [`ProvenanceIndex`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn index(&self) -> &ProvenanceIndex {
+        &self.0
+    }
+}
+
+fn load_provenance_index_with(
+    state_dir: &Path,
+    open_file: &mut dyn FnMut(&Path) -> Result<File, OpenReadOnlyRegularError>,
+    before_read: &mut dyn FnMut(&File) -> std::io::Result<()>,
+) -> Result<ProvenanceIndex, AppError> {
     let path = state_dir.join(PROVENANCE_LOG_FILE_NAME);
-    let mut file = match open_readonly_regular_file(&path) {
+    let mut file = match open_file(&path) {
         Ok(file) => file,
         Err(OpenReadOnlyRegularError::NotFound) => return Ok(ProvenanceIndex::default()),
         Err(OpenReadOnlyRegularError::NonRegular) => {
@@ -855,6 +897,10 @@ pub(crate) fn load_provenance_index_readonly(
             });
         }
     };
+    before_read(&file).map_err(|err| AppError::Io {
+        operation: "sync provenance log",
+        detail: format!("`{}`: {err}", path.display()),
+    })?;
     read_provenance_index_from_reader(
         &path,
         &mut file,

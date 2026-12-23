@@ -12,11 +12,11 @@ use symbiote_runtime::{
 };
 
 use super::{
-    GitCommitOid, MAX_PROVENANCE_ARTIFACT_BYTES, MAX_RECONCILE_PROVENANCE_PER_JOB,
-    PROVENANCE_LOG_FILE_NAME, ProvenanceFormatVersion, ReconcileProvenanceList,
-    ReconcileRationaleProvenance, WorktreeCommitChange, WorktreeCommitProvenance,
-    WorktreeCommitSpan, is_safe_git_ref_name, load_provenance_index_readonly,
-    load_reconcile_rationale_artifact, load_worktree_commit_span,
+    DurableProvenanceIndex, GitCommitOid, MAX_PROVENANCE_ARTIFACT_BYTES,
+    MAX_RECONCILE_PROVENANCE_PER_JOB, PROVENANCE_LOG_FILE_NAME, ProvenanceFormatVersion,
+    ReconcileProvenanceList, ReconcileRationaleProvenance, WorktreeCommitChange,
+    WorktreeCommitProvenance, WorktreeCommitSpan, is_safe_git_ref_name,
+    load_provenance_index_readonly, load_reconcile_rationale_artifact, load_worktree_commit_span,
     parse_provenance_index_bytes_with_max_lines, probe_git_head_oid, read_bounded_reader_utf8,
     read_provenance_index_from_reader,
 };
@@ -574,7 +574,76 @@ mod artifact_decoders {
 }
 
 mod provenance_index {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use symbiote_runtime::sync_probe::{sync_data, with_sync};
+
     use super::*;
+
+    #[test]
+    fn a_durable_index_is_synced_before_it_is_read() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempProvDir::new("durable").ok()?;
+            let log_path = tmp.path().join(PROVENANCE_LOG_FILE_NAME);
+            let digest = ArtifactDigest::from_bytes(b"wt1").ok()?;
+            let line = format!(
+                "{}\n",
+                json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": digest.as_str()})
+            );
+            fs::write(&log_path, &line).ok()?;
+
+            // Seeking the synced handle to EOF proves sync runs strictly before reading
+            // on the exact same open file descriptor.
+            let synced = Rc::new(RefCell::new(Vec::new()));
+            let seen = Rc::clone(&synced);
+            let skip_at_sync = Rc::new(move |mut file: &fs::File| {
+                seen.borrow_mut().push(file.metadata()?.len());
+                io::Seek::seek(&mut file, io::SeekFrom::End(0)).map(drop)
+            });
+            let loaded =
+                with_sync(skip_at_sync, || DurableProvenanceIndex::load(tmp.path())).ok()?;
+            assert_eq!(*synced.borrow(), [u64::try_from(line.len()).ok()?]);
+            assert_eq!(loaded.index().worktree_digest(JobId::const_new::<1>()), None);
+
+            let loaded =
+                with_sync(Rc::new(sync_data), || DurableProvenanceIndex::load(tmp.path())).ok()?;
+            assert_eq!(loaded.index().worktree_digest(JobId::const_new::<1>()), Some(&digest));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn a_failed_sync_refuses_the_durable_index_and_a_readonly_load_syncs_nothing() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempProvDir::new("durable-fail").ok()?;
+            let fail = || Rc::new(|_: &fs::File| Err(io::Error::other("sync failed")));
+            assert!(with_sync(fail(), || DurableProvenanceIndex::load(tmp.path())).is_ok());
+
+            fs::write(tmp.path().join(PROVENANCE_LOG_FILE_NAME), b"").ok()?;
+            assert!(matches!(
+                with_sync(fail(), || DurableProvenanceIndex::load(tmp.path())),
+                Err(AppError::Io { operation: "sync provenance log", .. })
+            ));
+            let digest = ArtifactDigest::from_bytes(b"wt1").ok()?;
+            let line = json!({"format_version": 1, "kind": "worktree_commits", "job_id": 1, "artifact_digest": digest.as_str()});
+            fs::write(tmp.path().join(PROVENANCE_LOG_FILE_NAME), format!("{line}\n")).ok()?;
+            let syncs = Rc::new(RefCell::new(0_u32));
+            let seen = Rc::clone(&syncs);
+            let count = Rc::new(move |_: &fs::File| {
+                *seen.borrow_mut() += 1;
+                Ok(())
+            });
+            let looked = with_sync(count, || load_provenance_index_readonly(tmp.path())).ok()?;
+            assert_eq!(looked.worktree_digest(JobId::const_new::<1>()), Some(&digest));
+            assert_eq!(*syncs.borrow(), 0);
+            let refused = with_sync(fail(), || DurableProvenanceIndex::load(tmp.path()));
+            assert!(matches!(refused, Err(AppError::Io { operation: "sync provenance log", .. })));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 
     #[test]
     fn loads_valid_index_deduplicates_reconciliations_and_fails_closed_on_corruption() {

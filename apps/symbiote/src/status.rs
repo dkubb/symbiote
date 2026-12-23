@@ -364,11 +364,15 @@ pub(crate) enum OpenReadOnlyRegularError {
     Io(std::io::Error),
 }
 
-pub(crate) fn open_readonly_nonblocking_verified(
+fn open_regular_file_nonblocking_verified(
     path: &std::path::Path,
+    writable: bool,
 ) -> Result<std::fs::File, OpenReadOnlyRegularError> {
     let mut opts = std::fs::OpenOptions::new();
     let _ = opts.read(true);
+    if writable {
+        let _ = opts.write(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -388,8 +392,16 @@ pub(crate) fn open_readonly_nonblocking_verified(
     Ok(file)
 }
 
-pub(crate) fn open_readonly_regular_file(
+#[cfg(test)]
+pub(crate) fn open_readonly_nonblocking_verified(
     path: &std::path::Path,
+) -> Result<std::fs::File, OpenReadOnlyRegularError> {
+    open_regular_file_nonblocking_verified(path, false)
+}
+
+fn open_regular_file_with_mode(
+    path: &std::path::Path,
+    writable: bool,
 ) -> Result<std::fs::File, OpenReadOnlyRegularError> {
     let lmeta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -412,7 +424,19 @@ pub(crate) fn open_readonly_regular_file(
     } else if !lmeta.is_file() {
         return Err(OpenReadOnlyRegularError::NonRegular);
     }
-    open_readonly_nonblocking_verified(path)
+    open_regular_file_nonblocking_verified(path, writable)
+}
+
+pub(crate) fn open_readonly_regular_file(
+    path: &std::path::Path,
+) -> Result<std::fs::File, OpenReadOnlyRegularError> {
+    open_regular_file_with_mode(path, false)
+}
+
+pub(crate) fn open_readwrite_regular_file(
+    path: &std::path::Path,
+) -> Result<std::fs::File, OpenReadOnlyRegularError> {
+    open_regular_file_with_mode(path, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -31,6 +31,7 @@ use crate::cli::{
     CatalogMode, ExecutionMode, MAX_PLAN_CAPACITY, PlanCapacity, ResumeMode, RunPlanOptions,
     StateDirPath,
 };
+use crate::provenance::DurableProvenanceIndex;
 use crate::session::{AppError, build_cli_provider_config, checked_event_count};
 use crate::status::{ContextLogTailHealth, OpenReadOnlyRegularError, open_readonly_regular_file};
 
@@ -77,9 +78,8 @@ use self::execution::{
     BudgetStopDisposition, check_normal_in_doubt_halt, classify_budget_stop, finalize_plan_summary,
 };
 use self::execution::{
-    PlanLoopParams, WorktreeProvenanceTracker, catalog_for_mode, catalog_ids_for_mode,
-    drive_plan_coordinator, execute_fresh_in_memory, initial_plan_context,
-    load_active_worktree_starts,
+    PlanLoopParams, WorktreeProvenanceTracker, active_worktree_starts, catalog_for_mode,
+    catalog_ids_for_mode, drive_plan_coordinator, execute_fresh_in_memory, initial_plan_context,
 };
 use self::ndjson::format_session_recovered_ndjson;
 #[cfg(test)]
@@ -520,7 +520,10 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
     let canonical_dir = store.dir().to_path_buf();
     let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
     let mut provenance_artifacts = artifact_store.clone();
-    let active_starts = load_active_worktree_starts(&canonical_dir, &provenance_artifacts)?;
+    let active_starts = active_worktree_starts(
+        &DurableProvenanceIndex::load(&canonical_dir)?,
+        &provenance_artifacts,
+    );
     let mut coord = Coordinator::recover_with_context_sink(
         store,
         catalog_for_mode(resolved_config.catalog),

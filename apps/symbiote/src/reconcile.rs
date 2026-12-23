@@ -30,7 +30,7 @@ use symbiote_runtime::{
 use crate::cli::{ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath};
 use crate::plan_runner::BoundedListError;
 use crate::provenance::{
-    load_provenance_index_readonly, record_reconcile_rationale_provenance,
+    DurableProvenanceIndex, load_provenance_index_readonly, record_reconcile_rationale_provenance,
     store_reconcile_rationale_artifact,
 };
 use crate::session::{AppError, EventCount, checked_event_count};
@@ -689,6 +689,7 @@ fn reconcile_session_jobs_with_max_events(
     validate_retry_evidence_headroom(coord.view(), session_id, &targets, &options.evidence)?;
     validate_reconcile_capacity(coord.view(), session_id, &targets, &options.evidence, max_events)?;
     let canonical_dir = coord.store().dir().to_path_buf();
+    drop(DurableProvenanceIndex::load(&canonical_dir)?);
     let mut artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
     let rationale_digest =
         store_reconcile_rationale_artifact(&mut artifact_store, &options.evidence)?;
