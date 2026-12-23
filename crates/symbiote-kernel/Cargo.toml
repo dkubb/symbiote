@@ -22,13 +22,14 @@ schemars = ["verin/schemars", "symbiote-petri/schemars"]
 proptest = ["verin/proptest", "symbiote-petri/proptest", "symbiote-event-log/proptest", "symbiote-context/proptest", "dep:proptest"]
 
 [dependencies]
+proptest           = { version = "1.6", default-features = false, features = ["std"], optional = true }
+serde              = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
 symbiote-context   = { path = "../symbiote-context", default-features = false }
 symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
 symbiote-petri     = { path = "../symbiote-petri", default-features = false }
+thiserror          = { workspace = true }
 verin              = { workspace = true }
 vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
-serde              = { version = "1.0", default-features = false, features = ["alloc", "derive"], optional = true }
-proptest           = { version = "1.6", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 proptest   = { version = "1.6", default-features = false, features = ["std"] }

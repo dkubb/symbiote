@@ -424,6 +424,7 @@ dependencies = [
  "symbiote-runtime",
  "symbiote-scheduler",
  "symbiote-sim",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -445,6 +446,7 @@ dependencies = [
  "symbiote-provider-contract",
  "symbiote-runtime",
  "symbiote-scheduler",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -465,6 +467,7 @@ dependencies = [
  "symbiote-provider-contract",
  "symbiote-runtime",
  "symbiote-scheduler",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -478,6 +481,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symbiote-petri",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -489,6 +493,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -500,6 +505,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -515,6 +521,7 @@ dependencies = [
  "symbiote-context",
  "symbiote-event-log",
  "symbiote-petri",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -527,6 +534,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -540,6 +548,7 @@ dependencies = [
  "serde_json",
  "symbiote-kernel",
  "symbiote-petri",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -557,6 +566,7 @@ dependencies = [
  "symbiote-kernel",
  "symbiote-petri",
  "symbiote-runtime",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -575,6 +585,7 @@ dependencies = [
  "symbiote-kernel",
  "symbiote-petri",
  "symbiote-scheduler",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -590,6 +601,7 @@ dependencies = [
  "symbiote-event-log",
  "symbiote-kernel",
  "symbiote-petri",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -610,6 +622,7 @@ dependencies = [
  "symbiote-plan",
  "symbiote-runtime",
  "symbiote-scheduler",
+ "thiserror",
  "verin",
  "vstd",
 ]
@@ -645,6 +658,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

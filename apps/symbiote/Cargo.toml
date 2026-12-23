@@ -79,6 +79,7 @@ symbiote-plan        = { path = "../../crates/symbiote-plan" }
 symbiote-runtime     = { path = "../../crates/symbiote-runtime" }
 symbiote-scheduler   = { path = "../../crates/symbiote-scheduler" }
 symbiote-sim         = { path = "../../crates/symbiote-sim", optional = true }
+thiserror            = { workspace = true }
 verin                = { workspace = true }
 vstd                 = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 

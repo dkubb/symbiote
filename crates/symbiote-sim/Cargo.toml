@@ -40,15 +40,16 @@ serde_json           = { version = "1.0", default-features = false, features = [
 symbiote-adapter-cli = { path = "../symbiote-adapter-cli", optional = true }
 symbiote-adapter-llm = { path = "../symbiote-adapter-llm", optional = true }
 symbiote-atlas       = { path = "../symbiote-atlas", default-features = false, features = ["routing"] }
-symbiote-context   = { path = "../symbiote-context", default-features = false }
-symbiote-event-log = { path = "../symbiote-event-log", default-features = false }
-symbiote-kernel    = { path = "../symbiote-kernel", default-features = false }
-symbiote-petri     = { path = "../symbiote-petri", default-features = false }
-symbiote-plan      = { path = "../symbiote-plan", default-features = false }
-symbiote-runtime   = { path = "../symbiote-runtime", default-features = false }
-symbiote-scheduler = { path = "../symbiote-scheduler", default-features = false }
-verin              = { workspace = true }
-vstd               = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
+symbiote-context     = { path = "../symbiote-context", default-features = false }
+symbiote-event-log   = { path = "../symbiote-event-log", default-features = false }
+symbiote-kernel      = { path = "../symbiote-kernel", default-features = false }
+symbiote-petri       = { path = "../symbiote-petri", default-features = false }
+symbiote-plan        = { path = "../symbiote-plan", default-features = false }
+symbiote-runtime     = { path = "../symbiote-runtime", default-features = false }
+symbiote-scheduler   = { path = "../symbiote-scheduler", default-features = false }
+thiserror            = { workspace = true }
+verin                = { workspace = true }
+vstd                 = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }

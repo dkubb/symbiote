@@ -38,6 +38,7 @@ symbiote-context = { path = "../symbiote-context", features = ["serde"] }
 symbiote-kernel  = { path = "../symbiote-kernel", features = ["serde", "schemars"] }
 symbiote-petri   = { path = "../symbiote-petri", features = ["serde", "schemars"] }
 symbiote-runtime = { path = "../symbiote-runtime", features = ["serde"] }
+thiserror        = { workspace = true }
 verin            = { workspace = true, features = ["serde", "schemars"] }
 vstd             = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
