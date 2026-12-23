@@ -4211,7 +4211,13 @@ mod session_persistence {
                 let lock_err_path = d.path().join("lock_err.jsonl");
                 anchor.arm_lock_error();
                 assert_eq!(
-                    LockedFile::create_new_locked_in_dir(&anchor, d.path(), &lock_err_path).err(),
+                    LockedFile::create_new_locked_in_dir(
+                        &anchor,
+                        d.path(),
+                        &lock_err_path,
+                        &crate::temp_id::OsTempIdPort::new(),
+                    )
+                    .err(),
                     Some(StoreError::Io {
                         op: StoreIoOp::LockDirectory,
                         kind: StoreIoErrorKind::Other,
@@ -4234,6 +4240,7 @@ mod session_persistence {
                         &anchor,
                         d.path(),
                         &cleanup_lock_path,
+                        &crate::temp_id::OsTempIdPort::new(),
                         &mut |_| {},
                         &mut |_, _| Err(StoreError::LockHeld),
                         &mut super::super::super::hard_link_path,
@@ -5561,7 +5568,10 @@ mod durable_context_store {
                 let file_target = base.path().join("regular-file");
                 fs::write(&file_target, b"x").ok()?;
                 assert!(DurableContextStore::<String>::open(&file_target).is_err());
-                let bad_persistence = SessionPersistence { dir: file_target.clone() };
+                let bad_persistence = SessionPersistence {
+                    dir: file_target.clone(),
+                    temp_id: crate::temp_id::OsTempIdPort::new(),
+                };
                 assert!(
                     bad_persistence
                         .open_session_logs_with_guard::<String, StoreError, _>(|_, _| Ok(()))
@@ -6079,6 +6089,70 @@ mod reopen_durability_sync {
                 persistence.open_session_logs::<String>().ok()?;
             assert_eq!(reopened_ev.load_snapshot().ok()?.rejected, [rej_id]);
             assert_eq!(recovered_ctxs.get(ctx_id), Some(&ctx));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod session_persistence_temp_id_seam {
+    use core::num::NonZeroU32;
+    use std::sync::Arc;
+
+    use crate::artifact_store::{ArtifactLookup, ArtifactStore as _};
+    use crate::temp_id::{ManualTempIdPort, TempIdPort as _};
+
+    use super::*;
+
+    #[test]
+    fn open_with_temp_id_routes_all_temp_files_through_injected_port() {
+        let checked = (|| -> Option<()> {
+            let root = TempSessionDir::new("session-persistence-temp-id").ok()?;
+            let temp_id = Arc::new(
+                ManualTempIdPort::new(root.path(), NonZeroU32::MIN.saturating_add(76))
+                    .with_initial_seq(500),
+            );
+
+            // 1. Direct FileEventLogStore::open_with_temp_id and DurableContextStore::open_with_temp_id.
+            let direct_dir = root.path().join("direct");
+            let ev_store =
+                FileEventLogStore::open_with_temp_id(&direct_dir, temp_id.as_ref()).ok()?;
+            assert_eq!(temp_id.peek_next_seq(), 501);
+            drop(ev_store);
+            let durable_ctx =
+                DurableContextStore::<String>::open_with_temp_id(&direct_dir, temp_id.as_ref())
+                    .ok()?;
+            assert_eq!(temp_id.peek_next_seq(), 502);
+            drop(durable_ctx);
+
+            // 2. SessionPersistence::open_with_temp_id routes paired logs, contexts snapshot, and artifacts.
+            let session_dir = root.path().join("session");
+            let persistence =
+                SessionPersistence::open_with_temp_id(&session_dir, Arc::clone(&temp_id)).ok()?;
+            assert_eq!(persistence.temp_id().owner_id().get(), 77);
+            let (ev, ctx_log, mut contexts) = persistence.open_session_logs::<String>().ok()?;
+            assert_eq!(temp_id.peek_next_seq(), 504);
+            drop((ev, ctx_log));
+
+            let ctx = Context::try_new(vec!["deterministic".to_owned()]).ok()?;
+            let _id = contexts.intern(ctx).ok()?;
+            persistence.save_contexts(&contexts).ok()?;
+            assert_eq!(temp_id.peek_next_seq(), 505);
+
+            let mut artifacts = persistence.open_artifact_store().ok()?;
+            assert_eq!(artifacts.temp_id().owner_id().get(), 77);
+            let digest = artifacts.put(b"artifact-bytes").ok()?;
+            assert_eq!(temp_id.peek_next_seq(), 506);
+
+            let ro_persistence =
+                SessionPersistence::open_readonly_with_temp_id(&session_dir, Arc::clone(&temp_id))
+                    .ok()?;
+            let ro_artifacts = ro_persistence.open_readonly_artifact_store();
+            assert_eq!(
+                ro_artifacts.get(&digest),
+                ArtifactLookup::Available(b"artifact-bytes".to_vec())
+            );
+            assert_eq!(temp_id.peek_next_seq(), 506);
             Some(())
         })();
         assert_eq!(checked, Some(()));

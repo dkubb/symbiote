@@ -9,6 +9,9 @@ use crate::domain::{
 };
 use crate::event_store::StoreError;
 use crate::sync_probe::Synced;
+#[cfg(test)]
+use crate::temp_id::OsTempIdPort;
+use crate::temp_id::TempIdPort;
 
 use super::platform::{
     DirAnchor, DirLockGuard, FileIdentityOutcome, PathIdentityCheck,
@@ -16,7 +19,7 @@ use super::platform::{
     finalize_published_locked_file_locked, locked_file_matches_path, locked_file_path_identity,
     sync_dir,
 };
-use super::snapshot::next_temp_path;
+use super::snapshot::next_temp_path_with;
 
 pub(super) fn io_store_error(op: StoreIoOp, err: &io::Error) -> StoreError {
     StoreError::Io { op, kind: StoreIoErrorKind::from_io_error_kind(err.kind()) }
@@ -541,10 +544,15 @@ impl LockedFile {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper coordinates dir anchor, paths, injected TempIdPort, and injectable filesystem ops"
+    )]
     pub(super) fn create_new_locked_in_dir_result_with_ops(
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
+        temp_id: &dyn TempIdPort,
         before_publish: &mut dyn FnMut(&Path),
         lock_fn: &mut dyn FnMut(&File, &Path) -> Result<(), StoreError>,
         link_fn: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
@@ -552,7 +560,7 @@ impl LockedFile {
     ) -> Result<Self, CreateLockedError> {
         dir_anchor.ensure_matches(parent_dir).map_err(CreateLockedError::Fatal)?;
         let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("session_log");
-        let tmp_path = next_temp_path(parent_dir, file_name);
+        let tmp_path = next_temp_path_with(parent_dir, file_name, temp_id);
         let file =
             OpenOptions::new().create_new(true).read(true).append(true).open(&tmp_path).map_err(
                 |err| CreateLockedError::Fatal(io_store_error(StoreIoOp::OpenFile, &err)),
@@ -696,6 +704,7 @@ impl LockedFile {
             &dir_anchor,
             parent_dir,
             path,
+            &OsTempIdPort::new(),
             &mut before_publish,
             &mut lock_fn,
             &mut link_fn,
@@ -740,11 +749,13 @@ impl LockedFile {
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
+        temp_id: &dyn TempIdPort,
     ) -> Result<Self, StoreError> {
         Self::create_new_locked_in_dir_result_with_ops(
             dir_anchor,
             parent_dir,
             path,
+            temp_id,
             &mut |_| {},
             &mut Self::lock_ref,
             &mut hard_link_path,
@@ -760,12 +771,13 @@ impl LockedFile {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal helper threads anchor, paths, and injectable filesystem ops cleanly"
+        reason = "internal helper threads anchor, paths, injected TempIdPort, and injectable filesystem ops cleanly"
     )]
     fn open_or_create_locked_in_dir_with_ops_dyn(
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
+        temp_id: &dyn TempIdPort,
         before_lock: &mut dyn FnMut(),
         before_publish: &mut dyn FnMut(&Path),
         lock_fn: &mut dyn FnMut(&File, &Path) -> Result<(), StoreError>,
@@ -784,6 +796,7 @@ impl LockedFile {
             dir_anchor,
             parent_dir,
             path,
+            temp_id,
             before_publish,
             lock_fn,
             link_fn,
@@ -807,11 +820,13 @@ impl LockedFile {
         dir_anchor: &DirAnchor,
         parent_dir: &Path,
         path: &Path,
+        temp_id: &dyn TempIdPort,
     ) -> Result<Self, StoreError> {
         Self::open_or_create_locked_in_dir_with_ops_dyn(
             dir_anchor,
             parent_dir,
             path,
+            temp_id,
             &mut || {},
             &mut |_| {},
             &mut Self::lock_ref,
@@ -835,6 +850,7 @@ impl LockedFile {
             &dir_anchor,
             parent_dir,
             path,
+            &OsTempIdPort::new(),
             before_lock,
             before_publish,
             lock_fn,
@@ -947,11 +963,12 @@ impl LockedFile {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal helper coordinates pair materialization and injectable durability hooks"
+        reason = "internal helper coordinates pair materialization, injected TempIdPort, and durability hooks"
     )]
     pub(super) fn materialize_and_repair_pair_with_ops_dyn(
         spec: &PairMaterializeSpec<'_>,
         dir_anchor: &DirAnchor,
+        temp_id: &dyn TempIdPort,
         event_existing: Option<Self>,
         context_existing: Option<Self>,
         before_context_create: &mut dyn FnMut(&Path),
@@ -963,12 +980,17 @@ impl LockedFile {
         let created_context = context_existing.is_none();
         let event_file = match event_existing {
             Some(file) => file,
-            None => Self::create_new_locked_in_dir(dir_anchor, spec.dir, spec.event_path)?,
+            None => Self::create_new_locked_in_dir(dir_anchor, spec.dir, spec.event_path, temp_id)?,
         };
         before_context_create(spec.dir);
         let context_file = match context_existing {
             Some(file) => file,
-            None => match Self::create_new_locked_in_dir(dir_anchor, spec.dir, spec.context_path) {
+            None => match Self::create_new_locked_in_dir(
+                dir_anchor,
+                spec.dir,
+                spec.context_path,
+                temp_id,
+            ) {
                 Ok(locked) => locked,
                 Err(err) => {
                     return Err(if created_event {

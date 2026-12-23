@@ -70,7 +70,10 @@ pub fn save_context_store<Item: Clone + Eq + serde::Serialize>(
 /// Returns [`StoreError::RecordTooLarge`] when serialization exceeds
 /// [`MAX_CONTEXTS_FILE_BYTES`], or [`StoreError`] when `path` is
 /// invalid or disk write, sync, or atomic rename fails.
-pub fn save_context_store_with_temp_id<Item: Clone + Eq + serde::Serialize, T: TempIdPort>(
+pub fn save_context_store_with_temp_id<
+    Item: Clone + Eq + serde::Serialize,
+    T: TempIdPort + ?Sized,
+>(
     path: impl AsRef<Path>,
     store: &ContextStore<Item>,
     temp_id: &T,
@@ -79,7 +82,7 @@ pub fn save_context_store_with_temp_id<Item: Clone + Eq + serde::Serialize, T: T
         path.as_ref(),
         store,
         MAX_CONTEXTS_FILE_BYTES,
-        temp_id,
+        &temp_id,
     )
 }
 
@@ -92,14 +95,11 @@ pub(super) fn save_context_store_with_limit<Item: Clone + Eq + serde::Serialize>
     save_context_store_with_limit_and_temp_id(path, store, max_bytes, &OsTempIdPort::new())
 }
 
-pub(super) fn save_context_store_with_limit_and_temp_id<
-    Item: Clone + Eq + serde::Serialize,
-    T: TempIdPort,
->(
+pub(super) fn save_context_store_with_limit_and_temp_id<Item: Clone + Eq + serde::Serialize>(
     path: &Path,
     store: &ContextStore<Item>,
     max_bytes: usize,
-    temp_id: &T,
+    temp_id: &dyn TempIdPort,
 ) -> Result<(), StoreError> {
     let (parent, file_name) = resolve_context_target(path)?;
 
@@ -162,14 +162,10 @@ pub(super) fn encode_context_snapshot<T: serde::Serialize>(
     finalize_context_snapshot_bytes(serde_json::to_vec(snapshot), max_bytes)
 }
 
-pub(super) fn next_temp_path(parent: &Path, file_name: &str) -> PathBuf {
-    next_temp_path_with(parent, file_name, &OsTempIdPort::new())
-}
-
-pub(super) fn next_temp_path_with<T: TempIdPort>(
+pub(super) fn next_temp_path_with(
     parent: &Path,
     file_name: &str,
-    temp_id: &T,
+    temp_id: &dyn TempIdPort,
 ) -> PathBuf {
     let owner_id = temp_id.owner_id().get();
     let seq = temp_id.next_seq();

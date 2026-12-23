@@ -33,6 +33,7 @@ use crate::event_store::{
 };
 use crate::report_cursors::ReportCursors;
 use crate::sync_probe::{Synced, truncate_and_sync_file};
+use crate::temp_id::{OsTempIdPort, TempIdPort};
 
 pub use self::artifact::{ARTIFACTS_DIR_NAME, FileArtifactStore};
 pub use self::snapshot::{load_context_store, save_context_store, save_context_store_with_temp_id};
@@ -173,11 +174,21 @@ impl FileEventLogStore {
     /// Returns [`StoreError`] when `dir` is invalid, another active
     /// writer holds the lock, I/O fails, or existing log content fails validation.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::open_path(dir.as_ref())
+        Self::open_with_temp_id(dir, &OsTempIdPort::new())
     }
 
-    fn open_path(dir: &Path) -> Result<Self, StoreError> {
-        Self::open_path_with_ops_dyn(dir, &mut DirAnchor::sync_all, &mut |_| {})
+    /// Open or initialize a durable [`FileEventLogStore`] inside `dir`,
+    /// routing atomic initial log creation temp-file naming through `temp_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when `dir` is invalid, another active
+    /// writer holds the lock, I/O fails, or existing log content fails validation.
+    pub fn open_with_temp_id(
+        dir: impl AsRef<Path>,
+        temp_id: &dyn TempIdPort,
+    ) -> Result<Self, StoreError> {
+        Self::open_path_with_ops_dyn(dir.as_ref(), temp_id, &mut DirAnchor::sync_all, &mut |_| {})
     }
 
     #[cfg(all(test, unix))]
@@ -190,11 +201,17 @@ impl FileEventLogStore {
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         H: FnMut(&Path),
     {
-        Self::open_path_with_ops_dyn(dir.as_ref(), &mut sync_dir_fn, &mut before_finish)
+        Self::open_path_with_ops_dyn(
+            dir.as_ref(),
+            &OsTempIdPort::new(),
+            &mut sync_dir_fn,
+            &mut before_finish,
+        )
     }
 
     fn open_path_with_ops_dyn(
         dir: &Path,
+        temp_id: &dyn TempIdPort,
         sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         before_finish: &mut dyn FnMut(&Path),
     ) -> Result<Self, StoreError> {
@@ -203,8 +220,12 @@ impl FileEventLogStore {
         let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(&dir)?;
         let path = dir.join(EVENT_LOG_FILE_NAME);
         let lock_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
-        let mut file =
-            LockedFile::open_or_create_locked_in_dir(&dir_anchor, &canonical_dir, &lock_path)?;
+        let mut file = LockedFile::open_or_create_locked_in_dir(
+            &dir_anchor,
+            &canonical_dir,
+            &lock_path,
+            temp_id,
+        )?;
         sync_dir_fn(&dir_anchor, &canonical_dir)?;
         let replayed = parse_event_log_reader_with_policy(
             BufReader::new(file.as_file()),
@@ -522,11 +543,21 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     /// Returns [`StoreError`] when `dir` is invalid, another writer holds
     /// the lock, I/O fails, or existing log content fails validation.
     pub fn open(dir: impl AsRef<Path>) -> Result<(Self, ContextStore<Item>), StoreError> {
-        Self::open_path(dir.as_ref())
+        Self::open_with_temp_id(dir, &OsTempIdPort::new())
     }
 
-    fn open_path(dir: &Path) -> Result<(Self, ContextStore<Item>), StoreError> {
-        Self::open_path_with_ops_dyn(dir, &mut DirAnchor::sync_all, &mut |_| {})
+    /// Open or initialize `<dir>/contexts.jsonl` with an exclusive OS file lock,
+    /// routing atomic initial log creation temp-file naming through `temp_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when `dir` is invalid, another writer holds
+    /// the lock, I/O fails, or existing log content fails validation.
+    pub fn open_with_temp_id(
+        dir: impl AsRef<Path>,
+        temp_id: &dyn TempIdPort,
+    ) -> Result<(Self, ContextStore<Item>), StoreError> {
+        Self::open_path_with_ops_dyn(dir.as_ref(), temp_id, &mut DirAnchor::sync_all, &mut |_| {})
     }
 
     #[cfg(all(test, unix))]
@@ -539,11 +570,17 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         H: FnMut(&Path),
     {
-        Self::open_path_with_ops_dyn(dir.as_ref(), &mut sync_dir_fn, &mut before_finish)
+        Self::open_path_with_ops_dyn(
+            dir.as_ref(),
+            &OsTempIdPort::new(),
+            &mut sync_dir_fn,
+            &mut before_finish,
+        )
     }
 
     fn open_path_with_ops_dyn(
         dir: &Path,
+        temp_id: &dyn TempIdPort,
         sync_dir_fn: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         before_finish: &mut dyn FnMut(&Path),
     ) -> Result<(Self, ContextStore<Item>), StoreError> {
@@ -552,8 +589,12 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
         let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(&dir)?;
         let path = dir.join(CONTEXT_LOG_FILE_NAME);
         let lock_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
-        let mut file =
-            LockedFile::open_or_create_locked_in_dir(&dir_anchor, &canonical_dir, &lock_path)?;
+        let mut file = LockedFile::open_or_create_locked_in_dir(
+            &dir_anchor,
+            &canonical_dir,
+            &lock_path,
+            temp_id,
+        )?;
         sync_dir_fn(&dir_anchor, &canonical_dir)?;
         let replayed = parse_context_log_reader_with_policy::<_, Item>(
             BufReader::new(file.as_file()),
@@ -842,11 +883,21 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
     /// Returns [`StoreError`] when the context log cannot be opened, locked, or
     /// validated.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::open_path(dir.as_ref())
+        Self::open_with_temp_id(dir, &OsTempIdPort::new())
     }
 
-    fn open_path(dir: &Path) -> Result<Self, StoreError> {
-        let (log, store) = FileContextLog::<Item>::open_path(dir)?;
+    /// Open or initialize `<dir>/contexts.jsonl` using an injected [`TempIdPort`]
+    /// for atomic initial log creation temp-file naming.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the context log cannot be opened, locked, or
+    /// validated.
+    pub fn open_with_temp_id(
+        dir: impl AsRef<Path>,
+        temp_id: &dyn TempIdPort,
+    ) -> Result<Self, StoreError> {
+        let (log, store) = FileContextLog::<Item>::open_with_temp_id(dir, temp_id)?;
         Ok(Self { log, store })
     }
 }
@@ -988,27 +1039,259 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
 /// Durable on-disk persistence bundle for one `Session` directory.
 ///
 /// Manages `<dir>/event_log.jsonl` (via [`FileEventLogStore`]),
-/// `<dir>/contexts.jsonl` (via [`FileContextLog`]), and
-/// `<dir>/contexts.json` (via [`save_context_store`] and [`load_context_store`]).
+/// `<dir>/contexts.jsonl` (via [`FileContextLog`]), `<dir>/artifacts`
+/// (via [`FileArtifactStore`]), and `<dir>/contexts.json` (via
+/// [`save_context_store_with_temp_id`] and [`load_context_store`]), routing
+/// temporary file naming through an injectable [`TempIdPort`] (defaulting to
+/// [`OsTempIdPort`] via [`SessionPersistence::open`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionPersistence {
+pub struct SessionPersistence<T = OsTempIdPort> {
     dir: PathBuf,
+    temp_id: T,
 }
 
-impl SessionPersistence {
+fn open_session_dir_path(dir: &Path) -> Result<PathBuf, StoreError> {
+    ensure_session_dir(dir)?;
+    Ok(dir.to_path_buf())
+}
+
+fn open_readonly_session_dir_path(dir: &Path) -> Result<PathBuf, StoreError> {
+    ensure_existing_session_dir(dir)?;
+    Ok(dir.to_path_buf())
+}
+
+fn open_and_replay_existing_session_logs_for_dir<Item>(
+    dir: &Path,
+) -> Result<ReplayedExistingSessionLogs<Item>, StoreError>
+where
+    Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+{
+    ensure_session_dir(dir)?;
+    let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(dir)?;
+    let event_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
+    let context_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
+
+    let event_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
+        &dir_anchor,
+        &canonical_dir,
+        &event_path,
+        &mut || {},
+    )?;
+    let context_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
+        &dir_anchor,
+        &canonical_dir,
+        &context_path,
+        &mut || {},
+    )?;
+
+    let replayed_events = match &event_existing {
+        Some(file) => parse_event_log_reader_with_policy(
+            BufReader::new(file.as_file()),
+            &event_path,
+            EventLogReplayLimits {
+                line_bytes: MAX_EVENT_LOG_LINE_BYTES,
+                rejected_events: EventCapacity::MAX,
+                rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
+                report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
+            },
+            TrailingLinePolicy::IgnoreIncomplete,
+        )?,
+        None => ReplayedLog::empty(),
+    };
+    let replayed_contexts = match &context_existing {
+        Some(file) => parse_context_log_reader_with_policy::<_, Item>(
+            BufReader::new(file.as_file()),
+            &context_path,
+            MAX_CONTEXT_LOG_LINE_BYTES,
+            MAX_CONTEXT_LOG_ENTRIES,
+            MAX_CONTEXT_LOG_LINES,
+            TrailingLinePolicy::IgnoreIncomplete,
+        )?,
+        None => ReplayedContextLog::empty(),
+    };
+
+    Ok(ReplayedExistingSessionLogs {
+        canonical_dir,
+        dir_anchor,
+        event_path,
+        context_path,
+        event_existing,
+        context_existing,
+        replayed_events,
+        replayed_contexts,
+    })
+}
+
+fn materialize_prepared_session_logs_for_dir<Item>(
+    replayed: ReplayedExistingSessionLogs<Item>,
+    temp_id: &dyn TempIdPort,
+    before_context_create: &mut dyn FnMut(&Path),
+    sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+    truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
+    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<PreparedSessionLogs<Item>, StoreError> {
+    let ReplayedExistingSessionLogs {
+        canonical_dir,
+        dir_anchor,
+        event_path,
+        context_path,
+        event_existing,
+        context_existing,
+        replayed_events,
+        replayed_contexts,
+    } = replayed;
+    dir_anchor.ensure_matches(&canonical_dir)?;
+    if let Some(ref file) = event_existing {
+        ensure_locked_file_still_at_path(file.as_file(), &event_path)?;
+    }
+    if let Some(ref file) = context_existing {
+        ensure_locked_file_still_at_path(file.as_file(), &context_path)?;
+    }
+
+    let spec = PairMaterializeSpec {
+        dir: &canonical_dir,
+        event_path: &event_path,
+        context_path: &context_path,
+        event_truncate_len: replayed_events
+            .tail_health
+            .is_torn()
+            .then_some(replayed_events.committed_len),
+        context_truncate_len: replayed_contexts
+            .tail_health
+            .is_torn()
+            .then_some(replayed_contexts.committed_len),
+    };
+    let pair = LockedFile::materialize_and_repair_pair_with_ops_dyn(
+        &spec,
+        &dir_anchor,
+        temp_id,
+        event_existing,
+        context_existing,
+        before_context_create,
+        sync_dir,
+        truncate,
+        remove,
+    )?;
+
+    Ok(PreparedSessionLogs {
+        canonical_dir,
+        dir_anchor,
+        event_path,
+        context_path,
+        pair,
+        replayed_events,
+        replayed_contexts,
+    })
+}
+
+fn prepare_session_logs_with_hook_and_ops_for_dir<Item, E, F>(
+    dir: &Path,
+    temp_id: &dyn TempIdPort,
+    guard: F,
+    before_context_create: &mut dyn FnMut(&Path),
+    sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+    truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
+    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<PreparedSessionLogs<Item>, E>
+where
+    Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+    E: From<StoreError>,
+    F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+{
+    let replayed = open_and_replay_existing_session_logs_for_dir::<Item>(dir).map_err(E::from)?;
+    let snapshot = replayed.replayed_events.events.snapshot();
+    guard(&replayed.canonical_dir, &snapshot, &replayed.replayed_contexts.store)?;
+    materialize_prepared_session_logs_for_dir(
+        replayed,
+        temp_id,
+        before_context_create,
+        sync_dir,
+        truncate,
+        remove,
+    )
+    .map_err(E::from)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinates non-T-generic commit/rollback closures and durability ops"
+)]
+fn open_session_logs_with_commit_ops_for_dir<Item, E, G, C, RB, T>(
+    dir: &Path,
+    temp_id: &dyn TempIdPort,
+    guard: G,
+    commit: C,
+    rollback_commit: RB,
+    sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+    truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
+    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+    commit_remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+where
+    Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+    E: From<StoreError> + core::fmt::Display,
+    G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
+    C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
+    RB: FnOnce(T) -> Result<(), E>,
+{
+    let prepared = prepare_session_logs_with_hook_and_ops_for_dir(
+        dir,
+        temp_id,
+        guard,
+        &mut |_| {},
+        sync_dir,
+        truncate,
+        remove,
+    )?;
+    let verify_logs = || prepared.verify_identities();
+    let (commit_res, primary_store_kind) = match commit(&prepared.canonical_dir, &verify_logs) {
+        Ok(committed) => match prepared.verify_identities() {
+            Ok(()) => {
+                drop(committed);
+                (Ok(()), None)
+            }
+            Err(verify_err) => {
+                let kind = verify_err.kind();
+                let err = match rollback_commit(committed) {
+                    Ok(()) => E::from(verify_err),
+                    Err(_) => E::from(StoreError::RollbackFailed {
+                        primary: Some(kind),
+                        phase: StoreRollbackPhase::CommitRollback,
+                    }),
+                };
+                (Err(err), Some(kind))
+            }
+        },
+        Err(err) => (Err(err), None),
+    };
+    if let Err(err) = commit_res {
+        return Err(
+            match prepared.pair.rollback_created_with(
+                &prepared.dir_anchor,
+                &prepared.canonical_dir,
+                &prepared.event_path,
+                &prepared.context_path,
+                commit_remove,
+                sync_dir,
+            ) {
+                Ok(()) => err,
+                Err(phase) => {
+                    E::from(StoreError::RollbackFailed { primary: primary_store_kind, phase })
+                }
+            },
+        );
+    }
+    Ok(prepared.into_stores())
+}
+
+impl SessionPersistence<OsTempIdPort> {
     /// Validate and initialize (creating if absent) a durable `Session` directory at `dir`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when `dir` is empty or cannot be created.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::open_path(dir.as_ref())
-    }
-
-    fn open_path(dir: &Path) -> Result<Self, StoreError> {
-        let dir = dir.to_path_buf();
-        ensure_session_dir(&dir)?;
-        Ok(Self { dir })
+        Self::open_with_temp_id(dir, OsTempIdPort::new())
     }
 
     /// Validate an existing `Session` directory at `dir` without creating it or
@@ -1018,48 +1301,34 @@ impl SessionPersistence {
     ///
     /// Returns [`StoreError`] when `dir` is empty, does not exist, or is not a directory.
     pub fn open_readonly(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::open_readonly_path(dir.as_ref())
+        Self::open_readonly_with_temp_id(dir, OsTempIdPort::new())
+    }
+}
+
+impl<T: TempIdPort> SessionPersistence<T> {
+    /// Validate and initialize (creating if absent) a durable `Session`
+    /// directory at `dir` backed by an explicit [`TempIdPort`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when `dir` is empty or cannot be created.
+    pub fn open_with_temp_id(dir: impl AsRef<Path>, temp_id: T) -> Result<Self, StoreError> {
+        let dir = open_session_dir_path(dir.as_ref())?;
+        Ok(Self { dir, temp_id })
     }
 
-    fn open_readonly_path(dir: &Path) -> Result<Self, StoreError> {
-        let dir = dir.to_path_buf();
-        ensure_existing_session_dir(&dir)?;
-        Ok(Self { dir })
-    }
-
-    /// Borrow the `Session` directory path.
-    #[inline]
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Return the path to `<dir>/event_log.jsonl`.
-    #[inline]
-    #[must_use]
-    pub fn event_log_path(&self) -> PathBuf {
-        self.dir.join(EVENT_LOG_FILE_NAME)
-    }
-
-    /// Return the path to `<dir>/contexts.json`.
-    #[inline]
-    #[must_use]
-    pub fn contexts_path(&self) -> PathBuf {
-        self.dir.join(CONTEXTS_FILE_NAME)
-    }
-
-    /// Return the path to `<dir>/contexts.jsonl`.
-    #[inline]
-    #[must_use]
-    pub fn context_log_path(&self) -> PathBuf {
-        self.dir.join(CONTEXT_LOG_FILE_NAME)
-    }
-
-    /// Return the path to `<dir>/artifacts`.
-    #[inline]
-    #[must_use]
-    pub fn artifacts_dir(&self) -> PathBuf {
-        self.dir.join(ARTIFACTS_DIR_NAME)
+    /// Validate an existing `Session` directory at `dir` without creating it or
+    /// acquiring any writer locks, carrying an explicit [`TempIdPort`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when `dir` is empty, does not exist, or is not a directory.
+    pub fn open_readonly_with_temp_id(
+        dir: impl AsRef<Path>,
+        temp_id: T,
+    ) -> Result<Self, StoreError> {
+        let dir = open_readonly_session_dir_path(dir.as_ref())?;
+        Ok(Self { dir, temp_id })
     }
 
     /// Open or initialize the durable writable [`FileArtifactStore`] under `<dir>/artifacts`.
@@ -1067,16 +1336,26 @@ impl SessionPersistence {
     /// # Errors
     ///
     /// Returns [`StoreError`] when `<dir>/artifacts` cannot be created or synced.
-    pub fn open_artifact_store(&self) -> Result<FileArtifactStore, StoreError> {
-        FileArtifactStore::open(self.artifacts_dir())
+    pub fn open_artifact_store(&self) -> Result<FileArtifactStore<T>, StoreError>
+    where
+        T: Clone,
+    {
+        FileArtifactStore::open_with_temp_id(self.artifacts_dir(), self.temp_id.clone())
     }
 
     /// Open a lock-free read-only [`FileArtifactStore`] over `<dir>/artifacts` without
     /// creating directories or mutating disk state.
     #[inline]
     #[must_use]
-    pub fn open_readonly_artifact_store(&self) -> FileArtifactStore {
-        FileArtifactStore::open_readonly(self.artifacts_dir())
+    pub fn open_readonly_artifact_store(&self) -> FileArtifactStore<T>
+    where
+        T: Clone,
+    {
+        FileArtifactStore::open_readonly_with_max_bytes_and_temp_id(
+            self.artifacts_dir(),
+            FileArtifactStore::DEFAULT_MAX_ARTIFACT_BYTES,
+            self.temp_id.clone(),
+        )
     }
 
     /// Open and replay the session's durable [`FileEventLogStore`].
@@ -1085,7 +1364,7 @@ impl SessionPersistence {
     ///
     /// Returns [`StoreError`] when the log file cannot be opened or fails validation.
     pub fn open_event_log(&self) -> Result<FileEventLogStore, StoreError> {
-        FileEventLogStore::open(&self.dir)
+        FileEventLogStore::open_with_temp_id(&self.dir, &self.temp_id)
     }
 
     /// Open and replay the session's append-only [`FileContextLog`] alongside
@@ -1099,7 +1378,7 @@ impl SessionPersistence {
     >(
         &self,
     ) -> Result<(FileContextLog<Item>, ContextStore<Item>), StoreError> {
-        FileContextLog::<Item>::open(&self.dir)
+        FileContextLog::<Item>::open_with_temp_id(&self.dir, &self.temp_id)
     }
 
     /// Acquire exclusive writer locks on both `event_log.jsonl` and
@@ -1169,7 +1448,7 @@ impl SessionPersistence {
     /// sync, `commit`, or post-commit verification fails. If rolling back the
     /// committed artifact or newly created logs also fails, returns
     /// `E::from(StoreError::RollbackFailed { .. })`.
-    pub fn open_session_logs_with_commit<Item, E, G, C, RB, T>(
+    pub fn open_session_logs_with_commit<Item, E, G, C, RB, Out>(
         &self,
         guard: G,
         commit: C,
@@ -1179,8 +1458,8 @@ impl SessionPersistence {
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError> + core::fmt::Display,
         G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
-        RB: FnOnce(T) -> Result<(), E>,
+        C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<Out, E>,
+        RB: FnOnce(Out) -> Result<(), E>,
     {
         self.open_session_logs_with_commit_ops(
             guard,
@@ -1195,76 +1474,7 @@ impl SessionPersistence {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper coordinates commit/rollback closures and injectable durability ops"
-    )]
-    fn open_session_logs_with_commit_ops_dyn<Item, E, G, C, RB, T>(
-        &self,
-        guard: G,
-        commit: C,
-        rollback_commit: RB,
-        sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
-        remove: &mut dyn FnMut(&Path) -> io::Result<()>,
-        commit_remove: &mut dyn FnMut(&Path) -> io::Result<()>,
-    ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
-    where
-        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
-        E: From<StoreError> + core::fmt::Display,
-        G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
-        RB: FnOnce(T) -> Result<(), E>,
-    {
-        let prepared = self.prepare_session_logs_with_hook_and_ops_dyn(
-            guard,
-            &mut |_| {},
-            sync_dir,
-            truncate,
-            remove,
-        )?;
-        let verify_logs = || prepared.verify_identities();
-        let (commit_res, primary_store_kind) = match commit(&prepared.canonical_dir, &verify_logs) {
-            Ok(committed) => match prepared.verify_identities() {
-                Ok(()) => {
-                    drop(committed);
-                    (Ok(()), None)
-                }
-                Err(verify_err) => {
-                    let kind = verify_err.kind();
-                    let err = match rollback_commit(committed) {
-                        Ok(()) => E::from(verify_err),
-                        Err(_) => E::from(StoreError::RollbackFailed {
-                            primary: Some(kind),
-                            phase: StoreRollbackPhase::CommitRollback,
-                        }),
-                    };
-                    (Err(err), Some(kind))
-                }
-            },
-            Err(err) => (Err(err), None),
-        };
-        if let Err(err) = commit_res {
-            return Err(
-                match prepared.pair.rollback_created_with(
-                    &prepared.dir_anchor,
-                    &prepared.canonical_dir,
-                    &prepared.event_path,
-                    &prepared.context_path,
-                    commit_remove,
-                    sync_dir,
-                ) {
-                    Ok(()) => err,
-                    Err(phase) => {
-                        E::from(StoreError::RollbackFailed { primary: primary_store_kind, phase })
-                    }
-                },
-            );
-        }
-        Ok(prepared.into_stores())
-    }
-
-    fn open_session_logs_with_commit_ops<Item, E, G, C, RB, T, S, TR, R, CR>(
+    fn open_session_logs_with_commit_ops<Item, E, G, C, RB, Out, S, TR, R, CR>(
         &self,
         guard: G,
         commit: C,
@@ -1276,14 +1486,16 @@ impl SessionPersistence {
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError> + core::fmt::Display,
         G: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-        C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
-        RB: FnOnce(T) -> Result<(), E>,
+        C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<Out, E>,
+        RB: FnOnce(Out) -> Result<(), E>,
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
         TR: FnMut(&mut File, u64) -> io::Result<Synced>,
         R: FnMut(&Path) -> io::Result<()>,
         CR: FnMut(&Path) -> io::Result<()>,
     {
-        self.open_session_logs_with_commit_ops_dyn(
+        open_session_logs_with_commit_ops_for_dir(
+            &self.dir,
+            &self.temp_id,
             guard,
             commit,
             rollback_commit,
@@ -1295,11 +1507,11 @@ impl SessionPersistence {
     }
 
     #[cfg(all(test, unix))]
-    fn open_session_logs_with_hook_and_ops<Item, E, F, B, S, T, R>(
+    fn open_session_logs_with_hook_and_ops<Item, E, F, B, S, TR, R>(
         &self,
         guard: F,
         mut before_context_create: B,
-        mut ops: PairMaterializeOps<S, T, R>,
+        mut ops: PairMaterializeOps<S, TR, R>,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
@@ -1307,10 +1519,12 @@ impl SessionPersistence {
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
         B: FnMut(&Path),
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        T: FnMut(&mut File, u64) -> io::Result<Synced>,
+        TR: FnMut(&mut File, u64) -> io::Result<Synced>,
         R: FnMut(&Path) -> io::Result<()>,
     {
-        self.prepare_session_logs_with_hook_and_ops_dyn(
+        prepare_session_logs_with_hook_and_ops_for_dir(
+            &self.dir,
+            &self.temp_id,
             guard,
             &mut before_context_create,
             &mut ops.sync_dir,
@@ -1320,20 +1534,22 @@ impl SessionPersistence {
         .map(PreparedSessionLogs::into_stores)
     }
 
-    fn open_session_logs_with_ops<Item, E, F, S, T, R>(
+    fn open_session_logs_with_ops<Item, E, F, S, TR, R>(
         &self,
         guard: F,
-        mut ops: PairMaterializeOps<S, T, R>,
+        mut ops: PairMaterializeOps<S, TR, R>,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
     where
         Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
         E: From<StoreError>,
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        T: FnMut(&mut File, u64) -> io::Result<Synced>,
+        TR: FnMut(&mut File, u64) -> io::Result<Synced>,
         R: FnMut(&Path) -> io::Result<()>,
     {
-        self.prepare_session_logs_with_hook_and_ops_dyn(
+        prepare_session_logs_with_hook_and_ops_for_dir(
+            &self.dir,
+            &self.temp_id,
             guard,
             &mut |_| {},
             &mut ops.sync_dir,
@@ -1341,154 +1557,6 @@ impl SessionPersistence {
             &mut ops.remove,
         )
         .map(PreparedSessionLogs::into_stores)
-    }
-
-    fn open_and_replay_existing_session_logs<Item>(
-        &self,
-    ) -> Result<ReplayedExistingSessionLogs<Item>, StoreError>
-    where
-        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
-    {
-        ensure_session_dir(&self.dir)?;
-        let (canonical_dir, dir_anchor) = canonicalize_and_anchor_dir(&self.dir)?;
-        let event_path = canonical_dir.join(EVENT_LOG_FILE_NAME);
-        let context_path = canonical_dir.join(CONTEXT_LOG_FILE_NAME);
-
-        let event_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
-            &dir_anchor,
-            &canonical_dir,
-            &event_path,
-            &mut || {},
-        )?;
-        let context_existing = LockedFile::try_open_existing_locked_in_dir_with_hook(
-            &dir_anchor,
-            &canonical_dir,
-            &context_path,
-            &mut || {},
-        )?;
-
-        let replayed_events = match &event_existing {
-            Some(file) => parse_event_log_reader_with_policy(
-                BufReader::new(file.as_file()),
-                &event_path,
-                EventLogReplayLimits {
-                    line_bytes: MAX_EVENT_LOG_LINE_BYTES,
-                    rejected_events: EventCapacity::MAX,
-                    rejected_reason_bytes: MAX_REJECTED_REASON_TOTAL_BYTES,
-                    report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
-                },
-                TrailingLinePolicy::IgnoreIncomplete,
-            )?,
-            None => ReplayedLog::empty(),
-        };
-        let replayed_contexts = match &context_existing {
-            Some(file) => parse_context_log_reader_with_policy::<_, Item>(
-                BufReader::new(file.as_file()),
-                &context_path,
-                MAX_CONTEXT_LOG_LINE_BYTES,
-                MAX_CONTEXT_LOG_ENTRIES,
-                MAX_CONTEXT_LOG_LINES,
-                TrailingLinePolicy::IgnoreIncomplete,
-            )?,
-            None => ReplayedContextLog::empty(),
-        };
-
-        Ok(ReplayedExistingSessionLogs {
-            canonical_dir,
-            dir_anchor,
-            event_path,
-            context_path,
-            event_existing,
-            context_existing,
-            replayed_events,
-            replayed_contexts,
-        })
-    }
-
-    fn materialize_prepared_session_logs<Item>(
-        replayed: ReplayedExistingSessionLogs<Item>,
-        before_context_create: &mut dyn FnMut(&Path),
-        sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
-        remove: &mut dyn FnMut(&Path) -> io::Result<()>,
-    ) -> Result<PreparedSessionLogs<Item>, StoreError> {
-        let ReplayedExistingSessionLogs {
-            canonical_dir,
-            dir_anchor,
-            event_path,
-            context_path,
-            event_existing,
-            context_existing,
-            replayed_events,
-            replayed_contexts,
-        } = replayed;
-        dir_anchor.ensure_matches(&canonical_dir)?;
-        if let Some(ref file) = event_existing {
-            ensure_locked_file_still_at_path(file.as_file(), &event_path)?;
-        }
-        if let Some(ref file) = context_existing {
-            ensure_locked_file_still_at_path(file.as_file(), &context_path)?;
-        }
-
-        let spec = PairMaterializeSpec {
-            dir: &canonical_dir,
-            event_path: &event_path,
-            context_path: &context_path,
-            event_truncate_len: replayed_events
-                .tail_health
-                .is_torn()
-                .then_some(replayed_events.committed_len),
-            context_truncate_len: replayed_contexts
-                .tail_health
-                .is_torn()
-                .then_some(replayed_contexts.committed_len),
-        };
-        let pair = LockedFile::materialize_and_repair_pair_with_ops_dyn(
-            &spec,
-            &dir_anchor,
-            event_existing,
-            context_existing,
-            before_context_create,
-            sync_dir,
-            truncate,
-            remove,
-        )?;
-
-        Ok(PreparedSessionLogs {
-            canonical_dir,
-            dir_anchor,
-            event_path,
-            context_path,
-            pair,
-            replayed_events,
-            replayed_contexts,
-        })
-    }
-
-    fn prepare_session_logs_with_hook_and_ops_dyn<Item, E, F>(
-        &self,
-        guard: F,
-        before_context_create: &mut dyn FnMut(&Path),
-        sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
-        remove: &mut dyn FnMut(&Path) -> io::Result<()>,
-    ) -> Result<PreparedSessionLogs<Item>, E>
-    where
-        Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
-        E: From<StoreError>,
-        F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
-    {
-        let replayed = self.open_and_replay_existing_session_logs::<Item>().map_err(E::from)?;
-        let snapshot = replayed.replayed_events.events.snapshot();
-        guard(&replayed.canonical_dir, &snapshot, &replayed.replayed_contexts.store)?;
-        Self::materialize_prepared_session_logs(
-            replayed,
-            before_context_create,
-            sync_dir,
-            truncate,
-            remove,
-        )
-        .map_err(E::from)
     }
 
     /// Open and replay the session's coupled [`DurableContextStore`] owning both
@@ -1502,7 +1570,7 @@ impl SessionPersistence {
     >(
         &self,
     ) -> Result<DurableContextStore<Item>, StoreError> {
-        DurableContextStore::<Item>::open(&self.dir)
+        DurableContextStore::<Item>::open_with_temp_id(&self.dir, &self.temp_id)
     }
 
     /// Atomically persist `contexts` to `<dir>/contexts.json`.
@@ -1514,7 +1582,51 @@ impl SessionPersistence {
         &self,
         contexts: &ContextStore<Item>,
     ) -> Result<(), StoreError> {
-        save_context_store(self.contexts_path(), contexts)
+        save_context_store_with_temp_id(self.contexts_path(), contexts, &self.temp_id)
+    }
+}
+
+impl<T> SessionPersistence<T> {
+    /// Borrow the injected [`TempIdPort`].
+    #[inline]
+    #[must_use]
+    pub const fn temp_id(&self) -> &T {
+        &self.temp_id
+    }
+
+    /// Borrow the `Session` directory path.
+    #[inline]
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Return the path to `<dir>/event_log.jsonl`.
+    #[inline]
+    #[must_use]
+    pub fn event_log_path(&self) -> PathBuf {
+        self.dir.join(EVENT_LOG_FILE_NAME)
+    }
+
+    /// Return the path to `<dir>/contexts.json`.
+    #[inline]
+    #[must_use]
+    pub fn contexts_path(&self) -> PathBuf {
+        self.dir.join(CONTEXTS_FILE_NAME)
+    }
+
+    /// Return the path to `<dir>/contexts.jsonl`.
+    #[inline]
+    #[must_use]
+    pub fn context_log_path(&self) -> PathBuf {
+        self.dir.join(CONTEXT_LOG_FILE_NAME)
+    }
+
+    /// Return the path to `<dir>/artifacts`.
+    #[inline]
+    #[must_use]
+    pub fn artifacts_dir(&self) -> PathBuf {
+        self.dir.join(ARTIFACTS_DIR_NAME)
     }
 
     /// Load the durable [`ContextStore`] snapshot from `<dir>/contexts.json`.

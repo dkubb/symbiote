@@ -277,6 +277,194 @@ impl FileArtifactStore<OsTempIdPort> {
     }
 }
 
+fn initialize_writable_artifact_dir(dir: &Path, owner_id: u32) -> Result<(usize, u64), StoreError> {
+    ensure_session_dir(dir)?;
+    check_artifact_directory_health_path(dir)?;
+    let _swept = sweep_stale_temp_files(dir, owner_id)?;
+    sync_dir(dir)?;
+    scan_directory_usage(dir)
+}
+
+fn check_artifact_directory_health_path(dir: &Path) -> Result<(), StoreError> {
+    if dir.as_os_str().is_empty() {
+        return Err(StoreError::InvalidPath(StorePathError::EmptyPath));
+    }
+    match fs::symlink_metadata(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_store_error(StoreIoOp::InspectDirectory, &err)),
+        Ok(_) => {}
+    }
+    let meta =
+        fs::metadata(dir).map_err(|err| io_store_error(StoreIoOp::InspectDirectory, &err))?;
+    if !meta.is_dir() {
+        return Err(StoreError::InvalidPath(StorePathError::NotADirectory));
+    }
+    let _entries =
+        fs::read_dir(dir).map_err(|err| io_store_error(StoreIoOp::ReadDirectory, &err))?;
+    #[cfg(unix)]
+    {
+        let _dot = fs::symlink_metadata(dir.join("."))
+            .map_err(|err| io_store_error(StoreIoOp::InspectDirectory, &err))?;
+    }
+    Ok(())
+}
+
+fn read_bounded_artifact_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ArtifactStatus> {
+    let mut file = match open_readonly_regular_file(path) {
+        Ok(file) => file,
+        Err(OpenReadOnlyRegularError::NotFound | OpenReadOnlyRegularError::DanglingSymlink(_)) => {
+            return Err(ArtifactStatus::DurablyMissing);
+        }
+        Err(OpenReadOnlyRegularError::NonRegular) => return Err(ArtifactStatus::Invalid),
+        Err(OpenReadOnlyRegularError::Io(_)) => {
+            return Err(ArtifactStatus::TransientlyUnavailable);
+        }
+    };
+    FileArtifactStore::read_bounded_bytes(&mut file, max_bytes)
+}
+
+fn map_artifact_admission_error(
+    dir: &Path,
+    max_bytes: usize,
+    max_artifacts: usize,
+    max_total_bytes: u64,
+    err: ArtifactAdmissionError,
+    size: usize,
+) -> ArtifactStoreError {
+    match err {
+        ArtifactAdmissionError::PayloadTooLarge => {
+            ArtifactStoreError::PayloadTooLarge { size, max_bytes }
+        }
+        ArtifactAdmissionError::FileCountLimitExceeded => ArtifactStoreError::Backend(format!(
+            "artifact store `{}` reached maximum {} files",
+            dir.display(),
+            max_artifacts
+        )),
+        ArtifactAdmissionError::TotalBytesLimitExceeded => ArtifactStoreError::Backend(format!(
+            "artifact store `{}` would exceed maximum {} total bytes",
+            dir.display(),
+            max_total_bytes
+        )),
+    }
+}
+
+struct ArtifactPutState<'a> {
+    dir: &'a Path,
+    max_bytes: usize,
+    max_artifacts: usize,
+    max_total_bytes: u64,
+    stored_artifacts: &'a mut usize,
+    stored_total_bytes: &'a mut u64,
+    mode: ArtifactStoreAccessMode,
+    temp_id: &'a dyn TempIdPort,
+    synced_digests: &'a mut BTreeSet<ArtifactDigest>,
+}
+
+fn put_artifact_dyn(
+    state: &mut ArtifactPutState<'_>,
+    bytes: &[u8],
+    compute_digest: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
+    sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
+) -> Result<ArtifactDigest, ArtifactStoreError> {
+    if matches!(state.mode, ArtifactStoreAccessMode::ReadOnly) {
+        return Err(ArtifactStoreError::Backend(format!(
+            "artifact store `{}` is opened read-only",
+            state.dir.display()
+        )));
+    }
+    if bytes.len() > state.max_bytes {
+        return Err(ArtifactStoreError::PayloadTooLarge {
+            size: bytes.len(),
+            max_bytes: state.max_bytes,
+        });
+    }
+    let digest = compute_digest(bytes).map_err(ArtifactStoreError::InvalidDigest)?;
+    ensure_session_dir(state.dir).map_err(|err| ArtifactStoreError::Backend(err.to_string()))?;
+    let target = state.dir.join(digest.storage_file_name());
+    match read_bounded_artifact_file(&target, state.max_bytes) {
+        Ok(existing) if existing == bytes => {
+            if !state.synced_digests.contains(&digest) {
+                sync_dir_fn(state.dir)
+                    .map_err(|err| ArtifactStoreError::Backend(err.to_string()))?;
+                let _ = state.synced_digests.insert(digest.clone());
+            }
+            return Ok(digest);
+        }
+        Ok(_) => {
+            return Err(ArtifactStoreError::Backend(format!(
+                "existing artifact `{}` does not match content for digest {digest}",
+                target.display()
+            )));
+        }
+        Err(ArtifactStatus::DurablyMissing) => {}
+        Err(status) => {
+            return Err(ArtifactStoreError::Backend(format!(
+                "existing artifact path `{}` is unreadable or invalid ({status})",
+                target.display()
+            )));
+        }
+    }
+
+    let payload_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let max_bytes_u64 = u64::try_from(state.max_bytes).unwrap_or(u64::MAX);
+    let usage = check_artifact_store_admission(
+        *state.stored_artifacts,
+        *state.stored_total_bytes,
+        payload_u64,
+        max_bytes_u64,
+        state.max_artifacts,
+        state.max_total_bytes,
+    )
+    .map_err(|err| {
+        map_artifact_admission_error(
+            state.dir,
+            state.max_bytes,
+            state.max_artifacts,
+            state.max_total_bytes,
+            err,
+            bytes.len(),
+        )
+    })?;
+
+    let pid = state.temp_id.owner_id().get();
+    let seq = state.temp_id.next_seq();
+    let tmp_path = state.dir.join(format!(".tmp-{}-{pid}-{seq}", digest.storage_file_name()));
+    let tmp_file =
+        OpenOptions::new().write(true).create_new(true).open(&tmp_path).map_err(|err| {
+            ArtifactStoreError::Backend(format!(
+                "failed to create temp artifact `{}`: {err}",
+                tmp_path.display()
+            ))
+        })?;
+    FileArtifactStore::publish_temp_artifact_with(
+        tmp_file,
+        &tmp_path,
+        &target,
+        state.dir,
+        bytes,
+        &mut |file, data| file.write_all(data).and_then(|()| crate::sync_probe::sync_all(file)),
+        &mut |src, dst| fs::rename(src, dst),
+        sync_dir_fn,
+    )?;
+    *state.stored_artifacts = usage.next_files;
+    *state.stored_total_bytes = usage.next_total_bytes;
+    let _ = state.synced_digests.insert(digest.clone());
+    Ok(digest)
+}
+
+fn get_artifact_dyn(dir: &Path, max_bytes: usize, digest: &ArtifactDigest) -> ArtifactLookup {
+    let target = dir.join(digest.storage_file_name());
+    let bytes = match read_bounded_artifact_file(&target, max_bytes) {
+        Ok(bytes) => bytes,
+        Err(status) => return ArtifactLookup::Unavailable(status),
+    };
+    if digest.verify_bytes(&bytes) {
+        ArtifactLookup::Available(bytes)
+    } else {
+        ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
+    }
+}
+
 impl<T: TempIdPort> FileArtifactStore<T> {
     /// Open or initialize a writable [`FileArtifactStore`] rooted at `dir`
     /// with default limits and an explicit [`TempIdPort`].
@@ -310,26 +498,19 @@ impl<T: TempIdPort> FileArtifactStore<T> {
         temp_id: T,
     ) -> Result<Self, StoreError> {
         let dir = dir.as_ref().to_path_buf();
-        ensure_session_dir(&dir)?;
-        let owner_id = temp_id.owner_id().get();
-        let mut store = Self {
+        let (stored_artifacts, stored_total_bytes) =
+            initialize_writable_artifact_dir(&dir, temp_id.owner_id().get())?;
+        Ok(Self {
             dir,
             max_bytes,
             max_artifacts,
             max_total_bytes,
-            stored_artifacts: 0,
-            stored_total_bytes: 0,
+            stored_artifacts,
+            stored_total_bytes,
             mode: ArtifactStoreAccessMode::ReadWrite,
             temp_id,
             synced_digests: BTreeSet::new(),
-        };
-        store.check_directory_health()?;
-        let _swept = sweep_stale_temp_files(&store.dir, owner_id)?;
-        sync_dir(&store.dir)?;
-        let (stored_artifacts, stored_total_bytes) = scan_directory_usage(&store.dir)?;
-        store.stored_artifacts = stored_artifacts;
-        store.stored_total_bytes = stored_total_bytes;
-        Ok(store)
+        })
     }
 }
 
@@ -376,27 +557,7 @@ impl<T> FileArtifactStore<T> {
     /// Returns [`StoreError`] when the root path is empty, exists as a
     /// non-directory or dangling link, or cannot be read and traversed.
     pub fn check_directory_health(&self) -> Result<(), StoreError> {
-        if self.dir.as_os_str().is_empty() {
-            return Err(StoreError::InvalidPath(StorePathError::EmptyPath));
-        }
-        match fs::symlink_metadata(&self.dir) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(io_store_error(StoreIoOp::InspectDirectory, &err)),
-            Ok(_) => {}
-        }
-        let meta = fs::metadata(&self.dir)
-            .map_err(|err| io_store_error(StoreIoOp::InspectDirectory, &err))?;
-        if !meta.is_dir() {
-            return Err(StoreError::InvalidPath(StorePathError::NotADirectory));
-        }
-        let _entries = fs::read_dir(&self.dir)
-            .map_err(|err| io_store_error(StoreIoOp::ReadDirectory, &err))?;
-        #[cfg(unix)]
-        {
-            let _dot = fs::symlink_metadata(self.dir.join("."))
-                .map_err(|err| io_store_error(StoreIoOp::InspectDirectory, &err))?;
-        }
-        Ok(())
+        check_artifact_directory_health_path(&self.dir)
     }
 
     /// Borrow the root directory path holding content-addressed artifact files.
@@ -460,50 +621,20 @@ impl<T> FileArtifactStore<T> {
         matches!(self.mode, ArtifactStoreAccessMode::ReadOnly)
     }
 
-    fn read_bounded_file(&self, path: &Path) -> Result<Vec<u8>, ArtifactStatus> {
-        let mut file = match open_readonly_regular_file(path) {
-            Ok(file) => file,
-            Err(
-                OpenReadOnlyRegularError::NotFound | OpenReadOnlyRegularError::DanglingSymlink(_),
-            ) => {
-                return Err(ArtifactStatus::DurablyMissing);
-            }
-            Err(OpenReadOnlyRegularError::NonRegular) => return Err(ArtifactStatus::Invalid),
-            Err(OpenReadOnlyRegularError::Io(_)) => {
-                return Err(ArtifactStatus::TransientlyUnavailable);
-            }
-        };
-        FileArtifactStore::read_bounded_bytes(&mut file, self.max_bytes)
-    }
-
+    #[cfg(test)]
     fn map_admission_error(&self, err: ArtifactAdmissionError, size: usize) -> ArtifactStoreError {
-        match err {
-            ArtifactAdmissionError::PayloadTooLarge => {
-                ArtifactStoreError::PayloadTooLarge { size, max_bytes: self.max_bytes }
-            }
-            ArtifactAdmissionError::FileCountLimitExceeded => ArtifactStoreError::Backend(format!(
-                "artifact store `{}` reached maximum {} files",
-                self.dir.display(),
-                self.max_artifacts
-            )),
-            ArtifactAdmissionError::TotalBytesLimitExceeded => {
-                ArtifactStoreError::Backend(format!(
-                    "artifact store `{}` would exceed maximum {} total bytes",
-                    self.dir.display(),
-                    self.max_total_bytes
-                ))
-            }
-        }
+        map_artifact_admission_error(
+            &self.dir,
+            self.max_bytes,
+            self.max_artifacts,
+            self.max_total_bytes,
+            err,
+            size,
+        )
     }
 }
 
 impl<T: TempIdPort> FileArtifactStore<T> {
-    fn allocate_temp_path(&self, digest: &ArtifactDigest) -> PathBuf {
-        let pid = self.temp_id.owner_id().get();
-        let seq = self.temp_id.next_seq();
-        self.dir.join(format!(".tmp-{}-{pid}-{seq}", digest.storage_file_name()))
-    }
-
     /// Store `bytes` durably under an explicitly algorithm-labeled
     /// [`ArtifactDigest`] using `algorithm`.
     ///
@@ -516,18 +647,11 @@ impl<T: TempIdPort> FileArtifactStore<T> {
         algorithm: DigestAlgorithm,
         bytes: &[u8],
     ) -> Result<ArtifactDigest, ArtifactStoreError> {
-        match algorithm {
-            DigestAlgorithm::Fnv1a128 => self.put_with_digest_and_sync_dir(
-                bytes,
-                ArtifactDigest::fnv1a128_from_bytes,
-                &mut sync_dir,
-            ),
-            DigestAlgorithm::Sha256 => self.put_with_digest_and_sync_dir(
-                bytes,
-                ArtifactDigest::sha256_from_bytes,
-                &mut sync_dir,
-            ),
-        }
+        let compute_digest = match algorithm {
+            DigestAlgorithm::Fnv1a128 => ArtifactDigest::fnv1a128_from_bytes,
+            DigestAlgorithm::Sha256 => ArtifactDigest::sha256_from_bytes,
+        };
+        self.put_with_digest_and_sync_dir(bytes, compute_digest, &mut sync_dir)
     }
 
     /// Store `bytes` durably under an explicitly algorithm-labeled cryptographic
@@ -555,80 +679,22 @@ impl<T: TempIdPort> FileArtifactStore<T> {
         compute_digest: fn(&[u8]) -> Result<ArtifactDigest, ArtifactDigestError>,
         sync_dir_fn: &mut dyn FnMut(&Path) -> Result<(), StoreError>,
     ) -> Result<ArtifactDigest, ArtifactStoreError> {
-        if self.is_read_only() {
-            return Err(ArtifactStoreError::Backend(format!(
-                "artifact store `{}` is opened read-only",
-                self.dir.display()
-            )));
-        }
-        if bytes.len() > self.max_bytes {
-            return Err(ArtifactStoreError::PayloadTooLarge {
-                size: bytes.len(),
+        put_artifact_dyn(
+            &mut ArtifactPutState {
+                dir: &self.dir,
                 max_bytes: self.max_bytes,
-            });
-        }
-        let digest = compute_digest(bytes).map_err(ArtifactStoreError::InvalidDigest)?;
-        ensure_session_dir(&self.dir)
-            .map_err(|err| ArtifactStoreError::Backend(err.to_string()))?;
-        let target = self.artifact_path(&digest);
-        match self.read_bounded_file(&target) {
-            Ok(existing) if existing == bytes => {
-                if !self.synced_digests.contains(&digest) {
-                    sync_dir_fn(&self.dir)
-                        .map_err(|err| ArtifactStoreError::Backend(err.to_string()))?;
-                    let _ = self.synced_digests.insert(digest.clone());
-                }
-                return Ok(digest);
-            }
-            Ok(_) => {
-                return Err(ArtifactStoreError::Backend(format!(
-                    "existing artifact `{}` does not match content for digest {digest}",
-                    target.display()
-                )));
-            }
-            Err(ArtifactStatus::DurablyMissing) => {}
-            Err(status) => {
-                return Err(ArtifactStoreError::Backend(format!(
-                    "existing artifact path `{}` is unreadable or invalid ({status})",
-                    target.display()
-                )));
-            }
-        }
-
-        let payload_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let max_bytes_u64 = u64::try_from(self.max_bytes).unwrap_or(u64::MAX);
-        let usage = check_artifact_store_admission(
-            self.stored_artifacts,
-            self.stored_total_bytes,
-            payload_u64,
-            max_bytes_u64,
-            self.max_artifacts,
-            self.max_total_bytes,
-        )
-        .map_err(|err| self.map_admission_error(err, bytes.len()))?;
-
-        let tmp_path = self.allocate_temp_path(&digest);
-        let tmp_file =
-            OpenOptions::new().write(true).create_new(true).open(&tmp_path).map_err(|err| {
-                ArtifactStoreError::Backend(format!(
-                    "failed to create temp artifact `{}`: {err}",
-                    tmp_path.display()
-                ))
-            })?;
-        FileArtifactStore::publish_temp_artifact_with(
-            tmp_file,
-            &tmp_path,
-            &target,
-            &self.dir,
+                max_artifacts: self.max_artifacts,
+                max_total_bytes: self.max_total_bytes,
+                stored_artifacts: &mut self.stored_artifacts,
+                stored_total_bytes: &mut self.stored_total_bytes,
+                mode: self.mode,
+                temp_id: &self.temp_id,
+                synced_digests: &mut self.synced_digests,
+            },
             bytes,
-            &mut |file, data| file.write_all(data).and_then(|()| crate::sync_probe::sync_all(file)),
-            &mut |src, dst| fs::rename(src, dst),
+            compute_digest,
             sync_dir_fn,
-        )?;
-        self.stored_artifacts = usage.next_files;
-        self.stored_total_bytes = usage.next_total_bytes;
-        let _ = self.synced_digests.insert(digest.clone());
-        Ok(digest)
+        )
     }
 }
 
@@ -801,16 +867,7 @@ impl<T: TempIdPort> ArtifactStore for FileArtifactStore<T> {
     }
 
     fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
-        let target = self.artifact_path(digest);
-        let bytes = match self.read_bounded_file(&target) {
-            Ok(bytes) => bytes,
-            Err(status) => return ArtifactLookup::Unavailable(status),
-        };
-        if digest.verify_bytes(&bytes) {
-            ArtifactLookup::Available(bytes)
-        } else {
-            ArtifactLookup::Unavailable(ArtifactStatus::Invalid)
-        }
+        get_artifact_dyn(&self.dir, self.max_bytes, digest)
     }
 }
 

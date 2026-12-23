@@ -433,10 +433,11 @@ pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRoot
         rel_file: "crates/symbiote-adapter-llm/src/worker.rs",
         allowed_ports: &["SystemClock", "ThreadedHttpTransportSpawner"],
     },
-    // `SessionPersistence::open_artifact_store` / `open_readonly_artifact_store` facade methods.
+    // `SessionPersistence::open*` / `FileEventLogStore::open` / `FileContextLog::open` default
+    // convenience constructors (`*_with_temp_id` is injected).
     CompositionRootAllowance {
         rel_file: "crates/symbiote-runtime/src/file_store.rs",
-        allowed_ports: &["FileArtifactStore"],
+        allowed_ports: &["FileArtifactStore", "OsTempIdPort"],
     },
     // `FileArtifactStore::open*` default temp-ID convenience constructors (`open_with_temp_id` is injected).
     CompositionRootAllowance {
