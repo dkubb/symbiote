@@ -480,6 +480,36 @@ pub(crate) fn classify_capacity_progress(
     }
 }
 
+/// Artifact of `job` that failed to resolve, as its kind and optional diagnostic.
+fn unavailable_job_artifact(
+    job: &JobStatusSummary,
+) -> Option<(&'static str, Option<&StatusDiagnostic>)> {
+    if let JobProducerProvenance::Unavailable { diagnostic, .. } = &job.producer {
+        return Some(("producer", diagnostic.as_ref()));
+    }
+    if let WorktreeCommitProvenance::Unavailable { diagnostic, .. } = &job.worktree_commits {
+        return Some(("worktree commit", diagnostic.as_ref()));
+    }
+    job.reconciliations.iter().find_map(|rec| match rec {
+        ReconcileRationaleProvenance::Unavailable { diagnostic, .. } => {
+            Some(("reconciliation rationale", diagnostic.as_ref()))
+        }
+        ReconcileRationaleProvenance::Resolved { .. } => None,
+    })
+}
+
+fn format_unavailable_artifact_detail(
+    job_id: JobId,
+    kind: &str,
+    diagnostic: Option<&StatusDiagnostic>,
+) -> String {
+    let reason = diagnostic.map_or("no diagnostic", StatusDiagnostic::as_str);
+    format!(
+        "cannot resume with an unavailable {kind} artifact for job {}: {reason}",
+        job_id.as_u64()
+    )
+}
+
 fn classify_status_disposition(
     view: ExecutionView<'_>,
     jobs: &[JobStatusSummary],
@@ -488,14 +518,7 @@ fn classify_status_disposition(
     context_status: ContextRecoveryStatus,
 ) -> StatusDisposition {
     if context_status == ContextRecoveryStatus::Unavailable
-        || jobs.iter().any(|job| {
-            matches!(job.producer, JobProducerProvenance::Unavailable { .. })
-                || matches!(job.worktree_commits, WorktreeCommitProvenance::Unavailable { .. })
-                || job
-                    .reconciliations
-                    .iter()
-                    .any(|rec| matches!(rec, ReconcileRationaleProvenance::Unavailable { .. }))
-        })
+        || jobs.iter().any(|job| unavailable_job_artifact(job).is_some())
     {
         return StatusDisposition::Corrupt;
     }
@@ -725,6 +748,51 @@ fn collect_job_summaries<A: ArtifactStore>(
     Ok(JobStatusList::from_proven_bounded(jobs))
 }
 
+/// Resolve every artifact that the replayed `Job`s reference, read-only.
+///
+/// Shared by `sym status` and `run-plan --resume` so both judge the same artifacts.
+fn resolve_job_statuses(
+    state_dir: &std::path::Path,
+    view: ExecutionView<'_>,
+) -> Result<JobStatusList, AppError> {
+    let artifact_store = SessionPersistence::open_readonly(state_dir)
+        .map_err(RuntimeError::Store)?
+        .open_readonly_artifact_store();
+    artifact_store.check_directory_health().map_err(RuntimeError::Store)?;
+    let provenance = load_provenance_index_readonly(state_dir)?;
+    collect_job_summaries(
+        view.event_log().accepted(),
+        view,
+        Some(&artifact_store),
+        Some(&provenance),
+    )
+}
+
+/// Refuse a `Session` whose `Job` artifacts make `sym status` report
+/// [`StatusDisposition::Corrupt`].
+///
+/// Artifacts are stored before the `Fact` or index entry that references them, so a crash
+/// partway through writing them leaves only unreferenced files, which are not judged here.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if the artifact directory, the provenance index, or any
+/// referenced artifact is missing, unreadable, or damaged.
+pub(crate) fn require_intact_job_artifacts(
+    state_dir: &std::path::Path,
+    view: ExecutionView<'_>,
+) -> Result<(), AppError> {
+    let jobs = resolve_job_statuses(state_dir, view)?;
+    let damaged = jobs.iter().find_map(|job| Some((job.job_id, unavailable_job_artifact(job)?)));
+    let Some((job_id, (kind, diagnostic))) = damaged else {
+        return Ok(());
+    };
+    Err(AppError::InvalidConfig {
+        field: "state_dir",
+        detail: format_unavailable_artifact_detail(job_id, kind, diagnostic),
+    })
+}
+
 /// Inspect a durable `Session` directory read-only without acquiring writer locks.
 ///
 /// Shares `crate::plan_runner::validate_session_state_readonly` with
@@ -746,15 +814,7 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let writer_lock = probe_writer_lock_state(&persistence.event_log_path());
     let validated = crate::plan_runner::validate_session_state_readonly(state_dir, persistence)?;
     let view = validated.state().view();
-    let artifact_store = validated.persistence().open_readonly_artifact_store();
-    artifact_store.check_directory_health().map_err(RuntimeError::Store)?;
-    let provenance = load_provenance_index_readonly(std::path::Path::new(state_dir.as_str()))?;
-    let jobs = collect_job_summaries(
-        &validated.snapshot().accepted,
-        view,
-        Some(&artifact_store),
-        Some(&provenance),
-    )?;
+    let jobs = resolve_job_statuses(std::path::Path::new(state_dir.as_str()), view)?;
     let plan =
         crate::plan_runner::load_status_plan(std::path::Path::new(state_dir.as_str()), view)?;
     let context_status = validated.context_status();

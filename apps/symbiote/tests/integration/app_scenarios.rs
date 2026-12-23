@@ -3739,7 +3739,8 @@ fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it()
     assert_eq!(checked, Some(()));
 }
 
-fn setup_app_25_durable_run() -> Option<(ScenarioTempDir, std::path::PathBuf, StateDirPath)> {
+fn setup_app_25_durable_run()
+-> Option<(ScenarioTempDir, std::path::PathBuf, StateDirPath, RunPlanOptions)> {
     let dir = ScenarioTempDir::new("app25-producer-integrity").ok()?;
     let task_dir = dir.0.join("wt-a");
     fs::create_dir_all(&task_dir).ok()?;
@@ -3792,14 +3793,14 @@ fn setup_app_25_durable_run() -> Option<(ScenarioTempDir, std::path::PathBuf, St
         )
         .ok()?,
     );
-    Some((dir, state_path, state_dir))
+    Some((dir, state_path, state_dir, options))
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-25`).
 #[test]
 fn app_25_status_reports_missing_or_tampered_producer_descriptors_and_rejects_future_version() {
     let checked = (|| -> Option<()> {
-        let (_dir, state_path, state_dir) = setup_app_25_durable_run()?;
+        let (_dir, state_path, state_dir, options) = setup_app_25_durable_run()?;
 
         let baseline = inspect_session_status(&state_dir).ok()?;
         let symbiote::JobProducerProvenance::Resolved { descriptor_id: digest, .. } =
@@ -3864,6 +3865,13 @@ fn app_25_status_reports_missing_or_tampered_producer_descriptors_and_rejects_fu
                     && err.found() == 3
                     && err.max_supported() == symbiote_runtime::FormatVersion::CURRENT
         ));
+        let resumed = execute_plan_with_spawner(
+            &RunPlanOptions { resume: ResumeMode::Resume, ..options },
+            ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+            |_| {},
+            |_| {},
+        );
+        assert!(matches!(resumed, Err(AppError::UnsupportedFormatVersion(_))), "{resumed:?}");
         Some(())
     })();
     assert_eq!(checked, Some(()));
@@ -4815,6 +4823,123 @@ fn setup_app_29_two_step_session()
         })
     );
     Some((tmp, state_path, state_dir, fresh_opts))
+}
+
+fn read_state_tree(dir: &Path) -> Option<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        if path.is_dir() {
+            files.extend(read_state_tree(&path)?);
+        } else {
+            let bytes = fs::read(&path).ok()?;
+            drop(files.insert(path, bytes));
+        }
+    }
+    Some(files)
+}
+
+/// `sym status` reports `corrupt`, and `--resume` refuses without writing anything.
+fn assert_status_corrupt_and_resume_refuses(
+    state_dir: &StateDirPath,
+    resume_opts: &RunPlanOptions,
+    kind: &str,
+) -> Option<()> {
+    let before = read_state_tree(Path::new(state_dir.as_str()))?;
+    assert_eq!(inspect_session_status(state_dir).ok()?.disposition, StatusDisposition::Corrupt);
+    let refused = execute_plan_with_spawner(
+        resume_opts,
+        ThreadedProcessSpawner::new(FakeProcessRunner::new()),
+        |_| {},
+        |_| {},
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(AppError::InvalidConfig { field: "state_dir", detail })
+                if detail.contains(&format!("unavailable {kind} artifact"))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(read_state_tree(Path::new(state_dir.as_str()))?, before);
+    Some(())
+}
+
+fn assert_resume_completes_second_step(resume_opts: &RunPlanOptions) {
+    let mut runner = FakeProcessRunner::new();
+    runner.push_stdout(agy_success_stdout("step-2-done"));
+    let resumed = execute_plan_with_spawner(
+        resume_opts,
+        ThreadedProcessSpawner::new(runner),
+        std::thread::sleep,
+        |_| {},
+    );
+    assert!(matches!(resumed, Ok(PlanExecutionOutput::Executed(_))), "{resumed:?}");
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-29`).
+#[test]
+fn app_29_resume_refuses_damaged_producer_artifacts_without_writing() {
+    let checked = (|| -> Option<()> {
+        let (_tmp, state_path, state_dir, fresh_opts) = setup_app_29_two_step_session()?;
+        let resume_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<64>(),
+            ..fresh_opts
+        };
+        let healthy = inspect_session_status(&state_dir).ok()?;
+        let symbiote::JobProducerProvenance::Resolved { descriptor_id, descriptor } =
+            &healthy.jobs[0].producer
+        else {
+            return None;
+        };
+        for digest in [descriptor_id, descriptor.instruction_digest()?, descriptor.prompt_digest()?]
+        {
+            let path = state_path
+                .join(symbiote_runtime::ARTIFACTS_DIR_NAME)
+                .join(digest.storage_file_name());
+            let original = fs::read(&path).ok()?;
+            fs::remove_file(&path).ok()?;
+            assert_status_corrupt_and_resume_refuses(&state_dir, &resume_opts, "producer")?;
+            fs::write(&path, b"tampered").ok()?;
+            assert_status_corrupt_and_resume_refuses(&state_dir, &resume_opts, "producer")?;
+            fs::write(&path, &original).ok()?;
+        }
+        assert_resume_completes_second_step(&resume_opts);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-29`).
+#[test]
+fn app_29_resume_accepts_a_crash_partway_through_storing_artifacts() {
+    use symbiote_runtime::ArtifactStore as _;
+
+    let checked = (|| -> Option<()> {
+        // Artifacts are stored before the fact that references them. A crash in between
+        // leaves an unreferenced artifact and possibly a torn temporary file.
+        let (_tmp, state_path, state_dir, fresh_opts) = setup_app_29_two_step_session()?;
+        let resume_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<64>(),
+            ..fresh_opts
+        };
+        let mut store = symbiote_runtime::SessionPersistence::open(&state_path)
+            .ok()?
+            .open_artifact_store()
+            .ok()?;
+        let orphan = store.put(b"prompt of a job that was never submitted").ok()?;
+        fs::write(
+            store.dir().join(format!(".tmp-{}-999999-0", orphan.storage_file_name())),
+            b"prom",
+        )
+        .ok()?;
+        assert_eq!(inspect_session_status(&state_dir).ok()?.disposition, StatusDisposition::Active);
+        assert_resume_completes_second_step(&resume_opts);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }
 
 /// Bound to `spec/features/app.feature` (`@APP-29`).
@@ -5774,6 +5899,8 @@ fn app_36_run_plan_records_git_worktree_start_and_end_commits_and_status_detects
         ))
         .ok()?;
         assert_eq!(tampered_json["jobs"][0]["worktree_commits"]["status"], json!("invalid"));
+        let resume_opts = RunPlanOptions { resume: ResumeMode::Resume, ..opts };
+        assert_status_corrupt_and_resume_refuses(&state_dir, &resume_opts, "worktree commit")?;
 
         drop(fs::remove_dir_all(&fx.dir));
         Some(())
@@ -5952,6 +6079,51 @@ fn app_37_reconcile_persists_operator_rationale_across_cli_exit_and_status_detec
         assert_eq!(missing_job2["reconciliations"][0]["status"], json!("durably_missing"));
 
         drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+/// Bound to `spec/features/app.feature` (`@APP-37`).
+#[test]
+fn app_37_resume_refuses_damaged_reconciliation_rationale_without_writing() {
+    let checked = (|| -> Option<()> {
+        let (_tmp, state_path, state_dir, fresh_opts) = setup_app_29_two_step_session()?;
+        simulate_mid_flight_crash(&state_dir, Capacity::const_new::<1>(), true, 3)?;
+        drop(
+            symbiote::reconcile_session_jobs(&symbiote::ReconcileOptions {
+                state_dir: state_dir.clone(),
+                target: symbiote::ReconcileTarget::All,
+                evidence: symbiote::ReconcileEvidence::try_new("worker exited".to_owned()).ok()?,
+                format: OutputFormat::Json,
+            })
+            .ok()?,
+        );
+        let status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(status.disposition, StatusDisposition::Active);
+        let digest = status.jobs.iter().find_map(|job| match job.reconciliations.first()? {
+            symbiote::ReconcileRationaleProvenance::Resolved { artifact_digest, .. } => {
+                Some(artifact_digest.clone())
+            }
+            symbiote::ReconcileRationaleProvenance::Unavailable { .. } => None,
+        })?;
+        let path =
+            state_path.join(symbiote_runtime::ARTIFACTS_DIR_NAME).join(digest.storage_file_name());
+        let original = fs::read(&path).ok()?;
+        let resume_opts = RunPlanOptions {
+            resume: ResumeMode::Resume,
+            max_ticks: MaxTicks::const_new::<64>(),
+            ..fresh_opts
+        };
+
+        fs::write(&path, b"tampered").ok()?;
+        assert_status_corrupt_and_resume_refuses(
+            &state_dir,
+            &resume_opts,
+            "reconciliation rationale",
+        )?;
+        fs::write(&path, &original).ok()?;
+        assert_resume_completes_second_step(&resume_opts);
         Some(())
     })();
     assert_eq!(checked, Some(()));

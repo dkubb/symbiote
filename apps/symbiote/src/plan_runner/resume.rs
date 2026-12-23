@@ -422,9 +422,9 @@ pub(super) fn validate_resume_snapshot_and_plan(
         requested_capacity,
     )?;
     verify_snapshot_contexts_present(&snapshot.accepted, contexts)?;
-    drop(
-        ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
-            .map_err(RuntimeError::Kernel)?,
-    );
+    let state = ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+        .map_err(RuntimeError::Kernel)?;
+    // Repeated under the writer locks, because artifacts can change after the read-only pass.
+    crate::status::require_intact_job_artifacts(canonical_dir, state.view())?;
     Ok(verified)
 }

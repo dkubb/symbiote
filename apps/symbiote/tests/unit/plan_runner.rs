@@ -6841,6 +6841,77 @@ tasks:
     }
 
     #[test]
+    fn locked_resume_validation_refuses_an_artifact_lost_after_the_readonly_pass() {
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("locked-artifact-check").ok()?;
+            let plan_path = tmp.write_plan(
+                "two.yaml",
+                "tasks:\n- id: T-A\n  title: First\n  status: pending\n- id: T-B\n  title: Second\n  status: pending\n  depends_on:\n  - T-A\n",
+            )?;
+            let state_dir = tmp.state_dir("state")?;
+            let mut opts = base_options(plan_path.clone());
+            opts.state_dir = Some(state_dir.clone());
+            opts.capacity = PlanCapacity::Explicit(Capacity::const_new::<1>());
+            opts.max_ticks = MaxTicks::const_new::<4>();
+            let mut runner = FakeProcessRunner::new();
+            runner.push_stdout(
+                r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":["a"]}}"#,
+            );
+            assert!(matches!(
+                execute_plan_with_spawner(
+                    &opts,
+                    ThreadedProcessSpawner::new(runner),
+                    std::thread::sleep,
+                    |_| {},
+                ),
+                Err(AppError::TickBudgetExceeded { .. })
+            ));
+
+            let compiled = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable).ok()?;
+            let (_, steps, base_dir) = super::super::build_plan_router_with_base(
+                &plan_path,
+                &compiled,
+                ExecutionMode::Execute,
+            )
+            .ok()?;
+            let expected = super::super::build_persisted_plan_bindings(
+                &compiled,
+                &steps,
+                &opts,
+                opts.capacity.resolve_fresh(),
+                &base_dir,
+            );
+            let dir = Path::new(state_dir.as_str());
+            let persistence = symbiote_runtime::SessionPersistence::open_readonly(dir).ok()?;
+            let snapshot = persistence.load_readonly_event_log_snapshot().ok()?;
+            let contexts = persistence.load_readonly_contexts::<String>().ok()?;
+            let validate = || {
+                super::super::validate_resume_snapshot_and_plan(
+                    &state_dir,
+                    dir,
+                    &snapshot,
+                    &contexts,
+                    &compiled,
+                    steps.as_slice(),
+                    &expected,
+                    opts.capacity,
+                )
+                .map(drop)
+            };
+            assert_eq!(validate(), Ok(()));
+
+            fs::remove_dir_all(dir.join(symbiote_runtime::ARTIFACTS_DIR_NAME)).ok()?;
+            assert!(matches!(
+                validate(),
+                Err(AppError::InvalidConfig { field: "state_dir", detail })
+                    if detail.contains("unavailable producer artifact for job 1")
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
     fn covers_validate_resume_event_snapshot_empty_and_conflict() {
         use symbiote_context::{Context, ContextStore};
         use symbiote_kernel::SessionId;

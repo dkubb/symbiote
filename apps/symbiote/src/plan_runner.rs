@@ -293,7 +293,7 @@ fn validate_resume_state_readonly(
         requested_capacity,
     )?);
     validated.require_verified_contexts()?;
-    drop(crate::provenance::load_provenance_index_readonly(dir)?);
+    crate::status::require_intact_job_artifacts(dir, validated.state().view())?;
     Ok(validated)
 }
 

@@ -2120,3 +2120,44 @@ mod inspect_session_status {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod require_intact_job_artifacts {
+    use symbiote_kernel::ExecutionState;
+
+    use super::*;
+
+    #[test]
+    fn a_session_directory_that_disappeared_is_an_error() {
+        let checked = (|| -> Option<()> {
+            let dir = TempStatusDir::new("no-session-dir").ok()?;
+            let state = ExecutionState::new();
+            let missing = dir.path.join("missing");
+            let result = super::super::require_intact_job_artifacts(&missing, state.view());
+            assert!(matches!(result, Err(AppError::Runtime(_))), "{result:?}");
+            assert!(!missing.exists());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn formats_unavailable_artifact_detail_with_and_without_diagnostic() {
+        let job_id = JobId::const_new::<7>();
+        let without = super::super::format_unavailable_artifact_detail(job_id, "producer", None);
+        assert_eq!(
+            without,
+            "cannot resume with an unavailable producer artifact for job 7: no diagnostic"
+        );
+
+        let diag = bound_diagnostic("digest mismatch");
+        let with = super::super::format_unavailable_artifact_detail(
+            job_id,
+            "worktree commit",
+            diag.as_ref(),
+        );
+        assert_eq!(
+            with,
+            "cannot resume with an unavailable worktree commit artifact for job 7: digest mismatch"
+        );
+    }
+}
