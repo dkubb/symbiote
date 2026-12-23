@@ -2812,6 +2812,190 @@ verin::verus! {
     {
         lemma_jobs_bounded_by_events(job_deltas);
     }
+
+    // =========================================================================
+    // Per-doubt retry evidence model (BUG-052 / BUG-057)
+    // =========================================================================
+
+    /// What one accepted event means for the doubt episode of a `Job`.
+    pub(crate) ghost enum DoubtStep {
+        /// The `Job` enters `InDoubt`.
+        Enter(EventId),
+        /// Retry evidence for the `Job` is recorded.
+        Record(EventId),
+        /// The `Job` enters any other phase.
+        Leave,
+    }
+
+    /// Specification of the current doubt episode after one more step.
+    ///
+    /// A doubt holds its `Fact::JobInDoubt` `EventId` and the evidence `EventId`s
+    /// recorded in that doubt, oldest first.
+    pub(crate) open spec fn spec_doubt_step(
+        doubt: Option<(EventId, Seq<EventId>)>,
+        step: DoubtStep,
+    ) -> Option<(EventId, Seq<EventId>)> {
+        match (step, doubt) {
+            (DoubtStep::Enter(event), _) => Some((event, Seq::empty())),
+            (DoubtStep::Record(id), Some((event, evidence))) => Some((event, evidence.push(id))),
+            (DoubtStep::Record(_), None) | (DoubtStep::Leave, _) => None,
+        }
+    }
+
+    /// Specification of the current doubt episode after a whole history of a `Job`.
+    pub(crate) open spec fn spec_doubt_after(
+        steps: Seq<DoubtStep>,
+    ) -> Option<(EventId, Seq<EventId>)>
+        decreases steps.len(),
+    {
+        if steps.len() == 0 {
+            None
+        } else {
+            spec_doubt_step(spec_doubt_after(steps.drop_last()), steps.last())
+        }
+    }
+
+    /// Specification predicate: `steps[start]` began a doubt that has not ended since.
+    pub(crate) open spec fn spec_doubt_began_at(
+        steps: Seq<DoubtStep>,
+        start: int,
+        event: EventId,
+    ) -> bool {
+        0 <= start < steps.len()
+            && steps[start] == DoubtStep::Enter(event)
+            && forall|later: int|
+                start < later < steps.len() ==> (#[trigger] steps[later]) is Record
+    }
+
+    /// Prove that after any history, every evidence record held by a `Job` was recorded
+    /// after the `Fact::JobInDoubt` event that began its current doubt episode, and the
+    /// `Job` has remained `InDoubt` ever since.
+    pub(crate) proof fn lemma_evidence_is_newer_than_its_doubt(
+        steps: Seq<DoubtStep>,
+        event: EventId,
+        evidence: Seq<EventId>,
+    ) -> (start: int)
+        requires
+            spec_doubt_after(steps) == Some((event, evidence)),
+        ensures
+            spec_doubt_began_at(steps, start, event),
+            evidence.len() == steps.len() - start - 1,
+            forall|i: int|
+                0 <= i < evidence.len() ==> steps[start + 1 + i]
+                    == DoubtStep::Record(#[trigger] evidence[i]),
+        decreases steps.len(),
+    {
+        if steps.last() is Enter {
+            steps.len() - 1
+        } else {
+            let before = steps.drop_last();
+            let id = steps.last()->Record_0;
+            let earlier = evidence.drop_last();
+            assert(spec_doubt_after(before) is Some);
+            if let Some((_, kept)) = spec_doubt_after(before) {
+                assert(earlier =~= kept);
+            }
+            assert(evidence == earlier.push(id));
+            let start = lemma_evidence_is_newer_than_its_doubt(before, event, earlier);
+            assert forall|later: int| start < later < steps.len() implies (#[trigger] steps[later]) is Record by {
+                if later < before.len() {
+                    assert(before[later] is Record);
+                }
+            }
+            assert forall|i: int| 0 <= i < evidence.len() implies steps[start + 1 + i]
+                == DoubtStep::Record(#[trigger] evidence[i]) by {
+                if i < earlier.len() {
+                    assert(before[start + 1 + i] == DoubtStep::Record(earlier[i]));
+                }
+            }
+            start
+        }
+    }
+
+    /// Active doubt episode of one `Job` together with the retry evidence recorded in it.
+    ///
+    /// Entering any non-`InDoubt` lifecycle state clears the current doubt, and entering
+    /// `JobLifecycle::InDoubt` starts a fresh empty evidence list bound to `in_doubt_event`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct JobDoubt {
+        current: Option<(EventId, Vec<EventId>)>,
+    }
+
+    impl JobDoubt {
+        /// Spec projection of the active doubt event and its current evidence sequence.
+        pub(crate) closed spec fn spec_current(&self) -> Option<(EventId, Seq<EventId>)> {
+            match self.current {
+                Some((event, evidence)) => Some((event, evidence@)),
+                None => None,
+            }
+        }
+
+        /// Fresh non-doubt state for a newly materialized `Job`.
+        #[must_use]
+        pub(crate) const fn none() -> (out: Self)
+            ensures
+                out.spec_current() == spec_doubt_after(Seq::empty()),
+        {
+            Self { current: None }
+        }
+
+        /// Update the doubt episode to match a newly entered [`JobLifecycle`].
+        pub(crate) fn enter_lifecycle(&mut self, lifecycle: JobLifecycle)
+            ensures
+                final(self).spec_current() == spec_doubt_step(
+                    old(self).spec_current(),
+                    match lifecycle {
+                        JobLifecycle::InDoubt { in_doubt_event, .. } => {
+                            DoubtStep::Enter(in_doubt_event)
+                        }
+                        _ => DoubtStep::Leave,
+                    },
+                ),
+        {
+            self.current = match lifecycle {
+                JobLifecycle::InDoubt { in_doubt_event, .. } => {
+                    let evidence = Vec::new();
+                    proof {
+                        assert(evidence@ =~= Seq::<EventId>::empty());
+                    }
+                    Some((in_doubt_event, evidence))
+                }
+                _ => None,
+            };
+        }
+
+        /// Record one retry-evidence `EventId` in the active doubt episode.
+        pub(crate) fn record_evidence(&mut self, id: EventId)
+            ensures
+                final(self).spec_current()
+                    == spec_doubt_step(old(self).spec_current(), DoubtStep::Record(id)),
+        {
+            if let Some((_, evidence)) = &mut self.current {
+                evidence.push(id);
+            }
+        }
+
+        /// Return the evidence `EventId`s recorded in the current doubt episode, oldest first.
+        #[must_use]
+        pub(crate) fn evidence(&self) -> (out: &[EventId])
+            ensures
+                out@ == (match self.spec_current() {
+                    Some((_, evidence)) => evidence,
+                    None => Seq::empty(),
+                }),
+        {
+            match &self.current {
+                Some((_, evidence)) => evidence.as_slice(),
+                None => {
+                    let none: &[EventId] = &[];
+                    proof {
+                        assert(none@ =~= Seq::<EventId>::empty());
+                    }
+                    none
+                }
+            }
+        }
+    }
 }
 
 impl<T> ContinuationArena<T> {

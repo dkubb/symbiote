@@ -6843,5 +6843,92 @@ pub(super) mod execution_view {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn current_retry_evidence_tracks_only_the_active_doubt_in_order() {
+            let checked = (|| -> Option<()> {
+                let mut state = ExecutionState::new();
+                let mut seq = 0u64;
+                let mut apply = |st: &mut ExecutionState, cmd: Command| {
+                    seq += 1;
+                    st.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()
+                };
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let tr = Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2],
+                    CapabilityId::const_new::<1>(),
+                )
+                .ok()?;
+                let wf = WorkflowNet::try_new(
+                    PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?,
+                    p1,
+                    p2,
+                    Vec::new(),
+                )
+                .ok()?;
+                let j1 = JobId::const_new::<1>();
+                let ev_a = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>());
+                let ev_b = RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<2>());
+                let ev_c = RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<3>());
+
+                apply(
+                    &mut state,
+                    Command::StartSession {
+                        session: SessionId::const_new::<701>(),
+                        workflow: wf,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        entry_outcome: GuardTag::const_new::<1>(),
+                        run_salt: None,
+                    },
+                )?;
+                assert_eq!(state.view().current_retry_evidence(j1), []);
+                apply(
+                    &mut state,
+                    Command::CreateJob {
+                        scope: ROOT_SCOPE_ID,
+                        job: j1,
+                        transition: TransitionId::const_new::<1>(),
+                        selected_indices: vec![0],
+                    },
+                )?;
+                apply(
+                    &mut state,
+                    Command::SubmitJob {
+                        job: j1,
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                    },
+                )?;
+                apply(&mut state, Command::MarkInDoubt { job: j1 })?;
+                assert_eq!(state.view().current_retry_evidence(j1), []);
+
+                let e1 =
+                    apply(&mut state, Command::RecordRetryEvidence { job: j1, evidence: ev_a })?
+                        .id();
+                let e2 =
+                    apply(&mut state, Command::RecordRetryEvidence { job: j1, evidence: ev_b })?
+                        .id();
+                assert_eq!(state.view().current_retry_evidence(j1), &[e1, e2]);
+
+                apply(&mut state, Command::ReconcileRunning { job: j1 })?;
+                assert_eq!(state.view().current_retry_evidence(j1), []);
+                assert_eq!(state.view().retry_evidence(j1, e1), Some(&ev_a));
+                assert_eq!(state.view().retry_evidence(JobId::const_new::<99>(), e1), None);
+
+                apply(&mut state, Command::MarkInDoubt { job: j1 })?;
+                assert_eq!(state.view().current_retry_evidence(j1), []);
+                let e3 =
+                    apply(&mut state, Command::RecordRetryEvidence { job: j1, evidence: ev_c })?
+                        .id();
+                assert_eq!(state.view().current_retry_evidence(j1), &[e3]);
+                assert_eq!(state.view().retry_evidence(j1, e1), Some(&ev_a));
+                assert_eq!(state.view().retry_evidence(j1, e3), Some(&ev_c));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }

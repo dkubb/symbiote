@@ -28,7 +28,7 @@ use crate::domain::{
 };
 use crate::proofs::{
     ContinuationArena, ContinuationSlot, DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction,
-    LifecycleAction, ScopeAction, ScopeRole, SteeringAction, assign_place_ports_greedy,
+    JobDoubt, LifecycleAction, ScopeAction, ScopeRole, SteeringAction, assign_place_ports_greedy,
     check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
     check_retry_evidence_allowed, check_revision_strictly_increasing, check_scope_action,
     check_session_late_notification_allowed, check_splice_admissibility,
@@ -282,11 +282,21 @@ use sorted_event_ids::SortedEventIds;
 struct JobState {
     record: JobRecord,
     latest_event: EventId,
-    retry_evidence_events: BTreeMap<EventId, RetrySafetyEvidence>,
+    doubt: JobDoubt,
     retry_evidence_count: RetryEvidenceCount,
     late_notifications: SortedEventIds,
     late_notification_count: LateNotificationCount,
     consumed_guidance: Vec<SteeringGuidance>,
+}
+
+impl JobState {
+    /// Update `self.record.lifecycle` and keep `self.doubt` synchronized with the
+    /// active lifecycle state on every transition.
+    fn enter_lifecycle(&mut self, lifecycle: JobLifecycle, event_id: EventId) {
+        self.record.lifecycle = lifecycle;
+        self.latest_event = event_id;
+        self.doubt.enter_lifecycle(lifecycle);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,7 +439,6 @@ enum TransitionEffect {
     UpdatePhase(UpdatePhaseEffect),
     RecordRetryEvidence {
         job: JobId,
-        evidence: RetrySafetyEvidence,
         next_count: RetryEvidenceCount,
     },
     RetryJob {
@@ -1379,7 +1388,7 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RecordRetryEvidence { job, evidence, next_count },
+            effect: TransitionEffect::RecordRetryEvidence { job, next_count },
         })
     }
 
@@ -1403,7 +1412,7 @@ impl ExecutionState {
                 phase: job_state.record.phase(),
             });
         };
-        let has_evidence = job_state.retry_evidence_events.contains_key(&evidence_event);
+        let has_evidence = self.view().retry_evidence(superseded, evidence_event).is_some();
         if check_phase_transition(job_state.record.lifecycle, has_evidence, LifecycleAction::Retry)
             .is_none()
         {
@@ -2182,17 +2191,16 @@ impl ExecutionState {
             TransitionEffect::UpdatePhase(eff) => {
                 self.apply_update_phase(event_id, eff);
             }
-            TransitionEffect::RecordRetryEvidence { job, evidence, next_count } => {
+            TransitionEffect::RecordRetryEvidence { job, next_count } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
-                    let _ = job_state.retry_evidence_events.insert(event_id, evidence);
+                    job_state.doubt.record_evidence(event_id);
                     job_state.retry_evidence_count = next_count;
                     job_state.latest_event = event_id;
                 });
             }
             TransitionEffect::RetryJob { superseded, mut replacement_record } => {
                 let _ = self.jobs.entry(superseded).and_modify(|job_state| {
-                    job_state.record.lifecycle = JobLifecycle::Retried;
-                    job_state.latest_event = event_id;
+                    job_state.enter_lifecycle(JobLifecycle::Retried, event_id);
                 });
                 replacement_record.causal_depth = causal_depth;
                 self.insert_fresh_job(event_id, replacement_record);
@@ -2261,14 +2269,13 @@ impl ExecutionState {
         };
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
             let was_created = job_state.record.phase() == JobPhase::Created;
-            job_state.record.lifecycle = eff.next_lifecycle;
+            job_state.enter_lifecycle(eff.next_lifecycle, event_id);
             if was_created && eff.next_lifecycle.phase() == JobPhase::Submitted {
                 submitted = true;
                 job_state.record.deadline_epoch_ms = eff.deadline_epoch_ms;
                 job_state.record.producer_descriptor_id = eff.producer_descriptor_id;
                 job_state.consumed_guidance = consumed;
             }
-            job_state.latest_event = event_id;
         });
         if submitted {
             let _ = self.submissions_since_steering_event.insert(event_id);
@@ -2396,7 +2403,7 @@ impl ExecutionState {
             JobState {
                 record,
                 latest_event: event_id,
-                retry_evidence_events: BTreeMap::new(),
+                doubt: JobDoubt::none(),
                 retry_evidence_count: RetryEvidenceCount::ZERO,
                 late_notifications: SortedEventIds::default(),
                 late_notification_count: LateNotificationCount::ZERO,
@@ -2413,8 +2420,7 @@ impl ExecutionState {
     ) {
         let mut dep_origins = Vec::new();
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
-            job_state.record.lifecycle = eff.next_lifecycle;
-            job_state.latest_event = event_id;
+            job_state.enter_lifecycle(eff.next_lifecycle, event_id);
             dep_origins = job_state
                 .record
                 .input_tokens
@@ -3004,7 +3010,23 @@ impl<'a> ExecutionView<'a> {
         job: JobId,
         evidence_event: EventId,
     ) -> Option<&'a RetrySafetyEvidence> {
-        self.state.jobs.get(&job).and_then(|j| j.retry_evidence_events.get(&evidence_event))
+        match self.state.log.get(evidence_event)?.payload() {
+            Fact::RetryEvidenceRecorded { job: recorded, evidence, .. } if *recorded == job => {
+                Some(evidence)
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the `EventId`s that recorded retry evidence in the current doubt of `job`,
+    /// oldest first. Returns an empty slice when `job` is unknown or not `InDoubt`.
+    ///
+    /// Evidence recorded in an earlier doubt is excluded because it does not cover work
+    /// performed after the `Job` reconciled back to `Running`.
+    #[inline]
+    #[must_use]
+    pub fn current_retry_evidence(&self, job: JobId) -> &'a [EventId] {
+        self.state.jobs.get(&job).map_or(&[], |j| j.doubt.evidence())
     }
 
     /// Borrow the underlying causal [`EventLog`].
