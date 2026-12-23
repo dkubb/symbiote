@@ -2,9 +2,13 @@
 
 use core::fmt;
 use std::io;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+use std::process::Child;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+use crate::cgroup::{CgroupV2Error, CgroupV2Fs, CgroupV2Leaf};
 use crate::env_policy::ChildEnvPolicy;
 
 use super::containment::{
@@ -646,7 +650,18 @@ pub(super) fn build_std_command_with_env<I>(
 where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
-    let mut command = Command::new(spec.program.as_str());
+    configure_std_command(Command::new(spec.program.as_str()), spec, policy, parent_env)
+}
+
+fn configure_std_command<I>(
+    mut command: Command,
+    spec: &CommandSpec,
+    policy: &ChildEnvPolicy,
+    parent_env: I,
+) -> Command
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
     let _ = command
         .env_clear()
         .args(spec.args.as_slice())
@@ -670,6 +685,111 @@ where
         let _ = command.process_group(0);
     }
     command
+}
+
+/// `/bin/sh` program that enters the cgroup named by `$1`, then becomes the
+/// provider named by the remaining arguments.
+///
+/// The shell forks nothing: `echo`, `read`, `[`, `unset`, and `exec` are
+/// builtins. It reads its own PID back from the leaf, so a shell whose `echo`
+/// hides a write error cannot go on. If it cannot enter the leaf it exits with
+/// status 125 and the provider never runs. The `unset` drops variables the
+/// shell adds. A `bash` acting as `/bin/sh` still passes on its own `SHLVL` and
+/// `_`, which hold no secret.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+const CGROUP_LAUNCH_SCRIPT: &str = r#"{ echo $$ > "$1" && read -r symbiote_member < "$1" && [ "$symbiote_member" = $$ ]; } || {
+echo 'symbiote: cannot enter the cgroup v2 leaf; provider not started' >&2
+exit 125
+}
+shift
+unset symbiote_member PWD OLDPWD SHLVL
+exec "$@""#;
+
+/// Spawn `spec` so that it enters `leaf` before its first instruction.
+///
+/// The spawned PID is the launcher's, and `exec` keeps it, so the returned
+/// [`Child`] is the provider itself.
+///
+/// # Errors
+///
+/// Returns [`io::Error`] if the provider executable is missing, `policy`
+/// forwards a variable that runs code in the launcher, the leaf was already
+/// used, or the launcher cannot be spawned.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(super) fn spawn_in_cgroup_leaf<F: CgroupV2Fs>(
+    spec: &CommandSpec,
+    policy: &ChildEnvPolicy,
+    leaf: CgroupV2Leaf<F>,
+) -> io::Result<(Child, CgroupV2Leaf<F>)> {
+    spawn_in_cgroup_leaf_with_env(spec, policy, leaf, std::env::vars_os().collect())
+}
+
+/// Like [`spawn_in_cgroup_leaf`], but forward variables of `parent_env`.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(super) fn spawn_in_cgroup_leaf_with_env<F: CgroupV2Fs>(
+    spec: &CommandSpec,
+    policy: &ChildEnvPolicy,
+    mut leaf: CgroupV2Leaf<F>,
+    parent_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> io::Result<(Child, CgroupV2Leaf<F>)> {
+    let mut launcher = Command::new("/bin/sh");
+    let _ = launcher
+        .args(["-c", CGROUP_LAUNCH_SCRIPT, "symbiote-cgroup-launch"])
+        .arg(leaf.procs_path())
+        .arg(spec.program.as_str());
+    let mut command = configure_std_command(launcher, spec, policy, parent_env);
+    refuse_launcher_injection(&command)?;
+    require_executable(spec, &command)?;
+    leaf.enter_by_launcher().map_err(CgroupV2Error::into_io_error)?;
+    Ok((command.spawn()?, leaf))
+}
+
+/// Refuse variables that could run foreign code inside the launcher before it
+/// enters the leaf. `LD_*` steers the dynamic loader. `SHELLOPTS` can turn on
+/// tracing in `bash`, which expands commands in `PS4`. The default policy
+/// forwards neither.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+pub(super) fn refuse_launcher_injection(command: &Command) -> io::Result<()> {
+    let injected = command
+        .get_envs()
+        .filter_map(|(key, _)| key.to_str())
+        .find(|key| key.starts_with("LD_") || *key == "SHELLOPTS");
+    match injected {
+        None => Ok(()),
+        Some(key) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("`{key}` cannot be forwarded to a worker under cgroup v2 containment"),
+        )),
+    }
+}
+
+/// Fail with [`io::ErrorKind::NotFound`] when `command` would not find the
+/// program of `spec`, so a missing provider stays a spawn failure instead of
+/// becoming exit status 127 of the launcher.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn require_executable(spec: &CommandSpec, command: &Command) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let program = std::path::Path::new(spec.program.as_str());
+    let base = command.get_current_dir().unwrap_or_else(|| std::path::Path::new(""));
+    let is_executable = |path: std::path::PathBuf| {
+        path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    let found = if spec.program.as_str().contains('/') {
+        is_executable(base.join(program))
+    } else {
+        // Without a PATH the system default applies; leave that lookup to `exec`.
+        command.get_envs().find(|(key, _)| *key == "PATH").and_then(|(_, value)| value).is_none_or(
+            |path| {
+                std::env::split_paths(path).any(|dir| is_executable(base.join(dir).join(program)))
+            },
+        )
+    };
+    if found {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::NotFound, "no such executable file"))
+    }
 }
 
 /// Injectable handle to one spawned child process under [`StdProcessRunner`].

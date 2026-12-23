@@ -413,6 +413,9 @@ impl ProgramName {
     /// Built-in `PATH`-resolved `curl` executable (`"curl"`).
     pub const CURL: Self = Self(ProgramNameRepr::Builtin("curl"));
 
+    /// POSIX shell that the containment self-test runs (`"/bin/sh"`).
+    pub(super) const POSIX_SHELL: Self = Self(ProgramNameRepr::Builtin("/bin/sh"));
+
     /// Validate `raw` and construct a [`ProgramName`].
     ///
     /// # Errors

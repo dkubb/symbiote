@@ -1063,6 +1063,38 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
         self.attach_pid_with_timing(pid, CgroupAttachmentTiming::PreExecAtomic)
     }
 
+    /// Record that the child about to be spawned enters this leaf through the
+    /// pre-exec launcher ([`CgroupAttachmentTiming::PreExecAtomic`]) instead of
+    /// a parent-side `cgroup.procs` write.
+    ///
+    /// Call this only for a child whose launcher writes itself into
+    /// [`Self::procs_path`], checks its membership, and refuses to `exec` the
+    /// provider if either step fails. Every provider instruction then runs
+    /// inside the leaf. Until the launcher enters, the launcher itself is the
+    /// only process outside the leaf, and the child's process group covers it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CgroupV2Error::AttachFailed`] if the leaf is not in
+    /// [`CgroupLeafState::Prepared`].
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn enter_by_launcher(&mut self) -> Result<(), CgroupV2Error> {
+        if self.state != CgroupLeafState::Prepared {
+            return Err(CgroupV2Error::AttachFailed {
+                detail: format!("cannot launch into leaf in state `{}`", self.state.as_str()),
+            });
+        }
+        self.attachment_timing = CgroupAttachmentTiming::PreExecAtomic;
+        self.state = CgroupLeafState::Attached;
+        Ok(())
+    }
+
+    /// Return the path of this leaf's `cgroup.procs` control file.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn procs_path(&self) -> PathBuf {
+        self.leaf_dir.join(CgroupControlFile::Procs.file_name())
+    }
+
     /// Atomically terminate every process in the leaf cgroup (including
     /// `setsid()` descendants) by writing `1` to `<leaf>/cgroup.kill`.
     ///
@@ -1192,8 +1224,53 @@ pub fn prepare_cgroup_leaf_with_temp_id<F: CgroupV2Fs, T: TempIdPort>(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn prepare_os_cgroup_leaf(root: &CgroupV2Root) -> Option<CgroupV2Leaf<OsCgroupV2Fs>> {
-    prepare_cgroup_leaf_with_temp_id(root, OsCgroupV2Fs::new(), &OsTempIdPort::new())
+pub(crate) fn prepare_os_cgroup_leaf(
+    root: &CgroupV2Root,
+) -> io::Result<CgroupV2Leaf<OsCgroupV2Fs>> {
+    prepare_cgroup_leaf_with_temp_id(root, OsCgroupV2Fs::new(), &OsTempIdPort::new()).ok_or_else(
+        || {
+            io::Error::other(format!(
+                "cannot create a cgroup v2 leaf with cgroup.kill under `{root}`"
+            ))
+        },
+    )
+}
+
+/// Return `true` when `root` exposes the control files of a delegated cgroup v2
+/// root on this host.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_os_cgroup_v2_root_ready(root: &CgroupV2Root) -> bool {
+    is_delegated_cgroup_v2_root_ready(root, &OsCgroupV2Fs::new())
+}
+
+/// Mount point of the unified cgroup v2 hierarchy.
+#[cfg(any(target_os = "linux", test))]
+const CGROUP_V2_MOUNT: &str = "/sys/fs/cgroup";
+
+/// Upper bound on the bytes read from `/proc/self/cgroup`: one maximum-length
+/// unified path, its `0::` prefix, and the short cgroup v1 lines around it.
+#[cfg(target_os = "linux")]
+const MAX_PROC_SELF_CGROUP_BYTES: u64 = 16_384;
+
+/// Parse the unified (`0::<path>`) entry of `/proc/self/cgroup` into the
+/// cgroup v2 directory that holds the current process.
+#[cfg(any(target_os = "linux", test))]
+fn parse_own_cgroup_v2_root(proc_self_cgroup: &str) -> Option<CgroupV2Root> {
+    let path = proc_self_cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    CgroupV2Root::try_new(format!("{CGROUP_V2_MOUNT}/{path}").trim_end_matches('/')).ok()
+}
+
+/// Return the cgroup v2 directory that holds the current process, if any.
+///
+/// This is only a candidate root. The caller must still prove that it can
+/// create, enter, kill, and remove a leaf there.
+#[cfg(target_os = "linux")]
+pub(crate) fn own_cgroup_v2_root() -> Option<CgroupV2Root> {
+    use std::io::Read as _;
+    let mut contents = String::new();
+    let file = std::fs::File::open("/proc/self/cgroup").ok()?;
+    let _read = file.take(MAX_PROC_SELF_CGROUP_BYTES).read_to_string(&mut contents).ok()?;
+    parse_own_cgroup_v2_root(&contents)
 }
 
 #[cfg(test)]

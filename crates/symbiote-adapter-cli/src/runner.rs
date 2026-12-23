@@ -27,7 +27,10 @@ use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 
 use crate::cgroup::CgroupV2Root;
 #[cfg(target_os = "linux")]
-use crate::cgroup::{CgroupProcsState, CgroupV2Leaf, OsCgroupV2Fs, prepare_os_cgroup_leaf};
+use crate::cgroup::{
+    CgroupProcsState, CgroupV2Leaf, OsCgroupV2Fs, is_os_cgroup_v2_root_ready,
+    prepare_os_cgroup_leaf,
+};
 use crate::env_policy::ChildEnvPolicy;
 
 pub use self::containment::{
@@ -61,6 +64,8 @@ use self::lifecycle::{
     execute_group_kill, kill_and_reap,
 };
 use self::ports::build_std_command;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+use self::ports::spawn_in_cgroup_leaf;
 pub(crate) use self::ports::timeout_secs_for_budget_ms;
 #[cfg(test)]
 use self::ports::{build_std_command_with_env, is_allowed_child_env_key};
@@ -284,13 +289,20 @@ impl ManagedChildPort for OsManagedChild {
     }
 
     fn kill_process_group(&mut self) -> io::Result<GroupKillOutcome> {
-        #[cfg(target_os = "linux")]
-        if let Some(leaf) = self.cgroup.as_mut() {
-            leaf.kill_cgroup().map_err(crate::cgroup::CgroupV2Error::into_io_error)?;
-        }
         #[cfg(unix)]
         {
-            kill_process_group(parse_child_posix_pid(self.child.id())?)
+            let group = parse_child_posix_pid(self.child.id()).and_then(kill_process_group);
+            // Kill the owned child before the leaf. A launcher that has not entered
+            // the leaf yet dies here, so it cannot start the provider after
+            // `cgroup.kill`. Kill the leaf even if either signal failed: a
+            // provider that changed its user can refuse both.
+            #[cfg(target_os = "linux")]
+            if let Some(leaf) = self.cgroup.as_mut() {
+                let direct = self.child.kill();
+                leaf.kill_cgroup().map_err(crate::cgroup::CgroupV2Error::into_io_error)?;
+                direct?;
+            }
+            group
         }
         #[cfg(not(unix))]
         {
@@ -371,22 +383,22 @@ impl ManagedChildPort for OsManagedChild {
 ///
 /// - **Linux with delegated cgroup v2 (`cgroup.kill` + writable `cgroup.procs`)**:
 ///   When constructed via [`Self::with_cgroup_v2_root`] on a Linux host whose
-///   delegated cgroup v2 root exposes `cgroup.kill` (Linux 5.14+), each spawned
-///   child is migrated post-spawn into a dedicated leaf cgroup directory via
-///   [`crate::cgroup::CgroupV2Leaf::attach_pid`] as best-effort defense-in-depth
-///   alongside POSIX process-group isolation. Termination triggers both
-///   `<leaf>/cgroup.kill` and `kill(-pgid, SIGKILL)`, verifies both
-///   `<leaf>/cgroup.procs` and the POSIX process group are empty, and removes
-///   the leaf directory. Because `#![forbid(unsafe_code)]` forbids pre-exec
-///   hooks (`CommandExt::pre_exec` / `clone3(CLONE_INTO_CGROUP)`), a child can
-///   still fork or call `setsid()` during the spawn-to-attach window before
-///   `attach_pid` completes; therefore [`OsProcessControl`] and
-///   [`OsManagedChild`] honestly report [`ContainmentTier::ProcessGroupOnly`]
-///   and [`SessionEscapeStatus::UnverifiedProcessGroupOnly`] rather than
-///   fabricating lifetime-complete [`ContainmentTier::FullContainment`].
-///   [`ContainmentTier::FullContainment`] is reserved strictly for ports that
-///   establish cgroup membership atomically before child execution begins
-///   ([`crate::cgroup::CgroupAttachmentTiming::PreExecAtomic`]).
+///   delegated cgroup v2 root exposes `cgroup.kill` (Linux 5.14+), each child
+///   gets its own leaf cgroup. `#![forbid(unsafe_code)]` rules out pre-exec
+///   hooks (`CommandExt::pre_exec` / `clone3(CLONE_INTO_CGROUP)`), so a small
+///   `/bin/sh` launcher enters the leaf and then `exec`s the provider under the
+///   same PID. No provider instruction runs outside the leaf
+///   ([`crate::cgroup::CgroupAttachmentTiming::PreExecAtomic`]), so the child
+///   reports [`ContainmentTier::FullContainment`]. Termination sends
+///   `kill(-pgid, SIGKILL)` and then `<leaf>/cgroup.kill`, verifies that the
+///   process group and `<leaf>/cgroup.procs` are empty, and removes the leaf.
+///   If the leaf cannot be created or entered, the provider does not run: a
+///   configured root never falls back to process-group isolation.
+///   The guarantee covers descendants that fork, `setsid()`, or are reparented.
+///   It does not cover a same-user process that moves itself to another cgroup
+///   by writing that cgroup's `cgroup.procs`, or work the provider asks another
+///   service to run. A policy that forwards `LD_*` or `SHELLOPTS` is refused,
+///   because those run code in the launcher before it enters the leaf.
 /// - **Linux without delegated cgroup v2, and macOS**:
 ///   Spawns each child in its own POSIX process group (`process_group(0)`) and
 ///   terminates via `kill(-pgid, SIGKILL)` plus direct leader termination.
@@ -419,12 +431,11 @@ impl OsProcessControl {
     /// Construct an [`OsProcessControl`] port configured with a delegated Linux
     /// cgroup v2 root directory ([`CgroupV2Root`]).
     ///
-    /// On Linux hosts where `cgroup_v2_root` exposes `cgroup.procs` and
-    /// `cgroup.kill`, spawned children are migrated post-spawn into dedicated
-    /// leaf directories as defense-in-depth alongside POSIX process-group
-    /// isolation. Because post-spawn attachment leaves a spawn-to-attach race
-    /// window under `#![forbid(unsafe_code)]`, this port honestly reports
-    /// [`ContainmentTier::ProcessGroupOnly`] on all platforms.
+    /// On Linux, every child enters a dedicated leaf under `cgroup_v2_root`
+    /// before its first instruction, and spawning fails if it cannot. This port
+    /// reports [`ContainmentTier::FullContainment`] while the root exposes
+    /// `cgroup.procs` and `cgroup.kill`. Other platforms ignore the root and
+    /// report [`ContainmentTier::ProcessGroupOnly`].
     #[inline]
     #[must_use]
     pub const fn with_cgroup_v2_root(cgroup_v2_root: CgroupV2Root) -> Self {
@@ -443,6 +454,10 @@ impl ProcessControlPort for OsProcessControl {
     type Child = OsManagedChild;
 
     fn containment_tier(&self) -> ContainmentTier {
+        #[cfg(target_os = "linux")]
+        if self.cgroup_v2_root.as_ref().is_some_and(is_os_cgroup_v2_root_ready) {
+            return ContainmentTier::FullContainment;
+        }
         ContainmentTier::ProcessGroupOnly
     }
 
@@ -452,22 +467,16 @@ impl ProcessControlPort for OsProcessControl {
         env_policy: &ChildEnvPolicy,
     ) -> io::Result<Self::Child> {
         #[cfg(target_os = "linux")]
-        let prepared_leaf = self.cgroup_v2_root.as_ref().and_then(prepare_os_cgroup_leaf);
-
-        let mut command = build_std_command(spec, env_policy);
-        let child = command.spawn()?;
-
-        #[cfg(target_os = "linux")]
-        let cgroup = prepared_leaf.and_then(|mut leaf| {
-            let pid = core::num::NonZeroU32::new(child.id())?;
-            leaf.attach_pid(pid).ok()?;
-            Some(leaf)
-        });
+        if let Some(root) = self.cgroup_v2_root.as_ref() {
+            let leaf = prepare_os_cgroup_leaf(root)?;
+            let (child, leaf) = spawn_in_cgroup_leaf(spec, env_policy, leaf)?;
+            return Ok(OsManagedChild { child, cgroup: Some(leaf) });
+        }
 
         Ok(OsManagedChild {
-            child,
+            child: build_std_command(spec, env_policy).spawn()?,
             #[cfg(target_os = "linux")]
-            cgroup,
+            cgroup: None,
         })
     }
 
@@ -562,6 +571,60 @@ impl<C> StdProcessRunner<C, OsProcessControl> {
             env_policy: ChildEnvPolicy::minimal(),
         }
     }
+}
+
+impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C, OsProcessControl> {
+    /// Construct a [`StdProcessRunner`] with the strongest containment this
+    /// host supports.
+    ///
+    /// On Linux this runs one short command in a leaf under the cgroup v2
+    /// directory that holds the current process. If that command is launched,
+    /// killed, and cleaned up with [`ContainmentTier::FullContainment`], the
+    /// runner uses that root. In every other case, and on every other platform,
+    /// it is the same as [`Self::with_clock`]. Callers must report
+    /// [`Self::containment_tier`] so the weaker tier is never silent.
+    #[must_use]
+    pub fn with_detected_containment(clock: C) -> Self {
+        Self::with_containment_root(clock, own_containment_root())
+    }
+
+    /// Use `root` only if it passes the self-test.
+    fn with_containment_root(clock: C, root: Option<CgroupV2Root>) -> Self {
+        let Some(root) = root else {
+            return Self::with_clock(clock);
+        };
+        let control = OsProcessControl::with_cgroup_v2_root(root);
+        let mut candidate = Self::with_clock_and_control(clock.clone(), control);
+        if probe_full_containment(&mut candidate) { candidate } else { Self::with_clock(clock) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn own_containment_root() -> Option<CgroupV2Root> {
+    crate::cgroup::own_cgroup_v2_root()
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn own_containment_root() -> Option<CgroupV2Root> {
+    None
+}
+
+/// Wall-clock bound on the containment self-test.
+const CONTAINMENT_PROBE_TIMEOUT: CliTimeoutSecs = CliTimeoutSecs::const_new::<5>();
+
+/// Return `true` only if one real command completes under
+/// [`ContainmentTier::FullContainment`].
+fn probe_full_containment(candidate: &mut dyn ProcessRunner) -> bool {
+    // A shell without arguments reads its commands from stdin, which is empty here.
+    let spec = CommandSpec {
+        program: ProgramName::POSIX_SHELL,
+        args: CommandArgs::empty(),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+    candidate.run_with_timeout(&spec, CONTAINMENT_PROBE_TIMEOUT).is_ok_and(|output| {
+        output.exit.is_success() && output.containment_tier().guarantees_full_tree_containment()
+    })
 }
 
 impl<C, P> StdProcessRunner<C, P> {

@@ -1012,3 +1012,51 @@ mod prepare_cgroup_leaf_with_temp_id {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod parse_own_cgroup_v2_root {
+    use super::super::parse_own_cgroup_v2_root;
+
+    fn parsed(contents: &str) -> Option<String> {
+        parse_own_cgroup_v2_root(contents).map(|root| root.as_str().to_owned())
+    }
+
+    #[test]
+    fn reads_only_the_unified_entry() {
+        assert_eq!(
+            parsed("12:pids:/legacy\n0::/user.slice/app-sym.scope\n").as_deref(),
+            Some("/sys/fs/cgroup/user.slice/app-sym.scope")
+        );
+        assert_eq!(parsed("0::/\n").as_deref(), Some("/sys/fs/cgroup"));
+    }
+
+    #[test]
+    fn rejects_missing_relative_and_escaping_entries() {
+        assert_eq!(parsed(""), None);
+        assert_eq!(parsed("12:pids:/legacy\n"), None);
+        assert_eq!(parsed("0::relative\n"), None);
+        // A process outside its cgroup namespace root reports a `..` path.
+        assert_eq!(parsed("0::/../other.scope\n"), None);
+    }
+}
+
+mod enter_by_launcher {
+    use super::*;
+
+    #[test]
+    fn claims_full_containment_once_without_a_parent_side_write() {
+        let fs = MockCgroupV2Fs::new_ready();
+        let prepared = CgroupV2Root::try_new("/sys/fs/cgroup/symbiote")
+            .ok()
+            .zip(CgroupLeafName::try_new("leaf-launch").ok())
+            .and_then(|(root, name)| CgroupV2Leaf::prepare(&root, &name, fs.clone()).ok());
+        assert!(prepared.is_some());
+        let Some(mut leaf) = prepared else {
+            return;
+        };
+        assert_eq!(leaf.procs_path(), leaf.leaf_dir().join("cgroup.procs"));
+        assert_eq!(leaf.enter_by_launcher(), Ok(()));
+        assert_eq!(leaf.containment_tier(), ContainmentTier::FullContainment);
+        assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Empty));
+        assert!(matches!(leaf.enter_by_launcher(), Err(CgroupV2Error::AttachFailed { .. })));
+    }
+}

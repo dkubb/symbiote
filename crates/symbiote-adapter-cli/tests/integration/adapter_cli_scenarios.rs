@@ -3295,6 +3295,7 @@ fn acli_21_delegated_cgroup_v2_proves_full_containment_while_fallback_stays_hone
     );
 }
 
+/// A probe that cannot run counts as alive, so it can never hide a survivor.
 #[cfg(unix)]
 fn process_is_alive(pid: u32) -> bool {
     let target = pid.to_string();
@@ -3305,27 +3306,22 @@ fn process_is_alive(pid: u32) -> bool {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .map_or(true, |status| status.success())
 }
 
+/// Wait until `pid` is gone. A killed orphan stays visible until init reaps it.
 #[cfg(unix)]
-fn kill_pid_and_wait_gone(pid: u32) {
-    let target = pid.to_string();
-    drop(
-        std::process::Command::new("/bin/kill")
-            .env_clear()
-            .args(["-s", "KILL", "--", &target])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status(),
-    );
+fn wait_until_gone(pid: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(3);
     while process_is_alive(pid) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
+    !process_is_alive(pid)
 }
 
+/// Removing the directory removes the PID files, and each grandchild exits by
+/// itself once its file is gone. No test signals a remembered PID, which another
+/// process could have reused.
 #[cfg(unix)]
 struct SetsidTestCleanupGuard {
     dir: std::path::PathBuf,
@@ -3336,13 +3332,6 @@ struct SetsidTestCleanupGuard {
 #[cfg(unix)]
 impl Drop for SetsidTestCleanupGuard {
     fn drop(&mut self) {
-        for pid_file in [&self.same_group_pid_file, &self.escaped_pid_file] {
-            if let Ok(text) = std::fs::read_to_string(pid_file)
-                && let Ok(pid) = text.trim().parse::<u32>()
-            {
-                kill_pid_and_wait_gone(pid);
-            }
-        }
         drop(std::fs::remove_dir_all(&self.dir));
     }
 }
@@ -3362,33 +3351,16 @@ fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<u32> {
     None
 }
 
-/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-22`).
+/// Child that forks a same-group grandchild and a `setsid()` grandchild. Each
+/// writes its PID to the file named by its argument; each exits by
+/// itself when that file is gone or after 15 seconds.
 #[cfg(unix)]
-#[test]
-fn acli_22_real_unix_setsid_escape_reports_process_group_only_without_leaking() {
-    let unique = format!(
-        "symbiote-acli22-setsid-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    );
-    let dir = std::env::temp_dir().join(unique);
-    assert!(std::fs::create_dir(&dir).is_ok());
-
-    let same_group_pid_file = dir.join("same_group.pid");
-    let escaped_pid_file = dir.join("escaped.pid");
-    let _cleanup_guard = SetsidTestCleanupGuard {
-        dir: dir.clone(),
-        same_group_pid_file: same_group_pid_file.clone(),
-        escaped_pid_file: escaped_pid_file.clone(),
-    };
-
-    let perl_script = r#"
+const SETSID_FAMILY_SCRIPT: &str = r#"
 use strict;
 use warnings;
 use POSIX qw(setsid);
 my ($same_file, $esc_file) = @ARGV;
+my $wait_while = sub { for (1 .. 1500) { last unless -e $_[0]; select undef, undef, undef, 0.01; } };
 my $write_atomic = sub {
     my ($path, $pid) = @_;
     my $tmp = "$path.tmp";
@@ -3404,7 +3376,7 @@ if ($p1 == 0) {
     open STDOUT, '>', '/dev/null';
     open STDERR, '>', '/dev/null';
     $write_atomic->($same_file, $$);
-    sleep 15;
+    $wait_while->($same_file);
     exit 0;
 }
 my $p2 = fork();
@@ -3415,68 +3387,127 @@ if ($p2 == 0) {
     open STDOUT, '>', '/dev/null';
     open STDERR, '>', '/dev/null';
     $write_atomic->($esc_file, $$);
-    sleep 15;
+    $wait_while->($esc_file);
     exit 0;
 }
 sleep 15;
 "#;
 
-    let Ok(program) = ProgramName::from_str("/usr/bin/perl") else {
-        return;
+/// Run [`SETSID_FAMILY_SCRIPT`] under `runner`, kill it once both grandchildren
+/// are ready, and return the stop witness with the same-group and escaped PIDs.
+#[cfg(unix)]
+fn kill_setsid_family(
+    runner: &mut StdProcessRunner,
+    label: &str,
+) -> Option<(SetsidTestCleanupGuard, ConfirmedTermination, u32, u32)> {
+    let dir = std::env::temp_dir().join(format!(
+        "symbiote-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir(&dir).ok()?;
+    let guard = SetsidTestCleanupGuard {
+        same_group_pid_file: dir.join("same_group.pid"),
+        escaped_pid_file: dir.join("escaped.pid"),
+        dir,
     };
-    let Ok(args) = CommandArgs::try_new(vec![
-        "-e".to_owned(),
-        perl_script.to_owned(),
-        same_group_pid_file.to_string_lossy().into_owned(),
-        escaped_pid_file.to_string_lossy().into_owned(),
-    ]) else {
-        return;
+    let spec = CommandSpec {
+        program: ProgramName::from_str("/usr/bin/perl").ok()?,
+        args: CommandArgs::try_new(vec![
+            "-e".to_owned(),
+            SETSID_FAMILY_SCRIPT.to_owned(),
+            guard.same_group_pid_file.to_string_lossy().into_owned(),
+            guard.escaped_pid_file.to_string_lossy().into_owned(),
+        ])
+        .ok()?,
+        stdin: CommandStdin::empty(),
+        working_dir: None,
     };
-    let spec = CommandSpec { program, args, stdin: CommandStdin::empty(), working_dir: None };
+    let mut handle = runner.spawn(&spec).ok()?;
+    let same_pid = wait_for_pid_file(&guard.same_group_pid_file, Duration::from_secs(5))?;
+    let esc_pid = wait_for_pid_file(&guard.escaped_pid_file, Duration::from_secs(5))?;
+    assert!(process_is_alive(same_pid));
+    assert!(process_is_alive(esc_pid));
+    assert_eq!(handle.kill(), Ok(()));
+    let witness = handle.poll_stop_status().termination()?;
+    Some((guard, witness, same_pid, esc_pid))
+}
 
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-22`).
+#[cfg(unix)]
+#[test]
+fn acli_22_real_unix_setsid_escape_reports_process_group_only_without_leaking() {
     let mut runner = StdProcessRunner::new().with_timeout(CliTimeoutSecs::const_new::<10>());
     assert_eq!(runner.control(), &OsProcessControl::new());
     assert_eq!(runner.containment_tier(), ContainmentTier::ProcessGroupOnly);
 
-    let spawned = runner.spawn(&spec);
-    assert!(spawned.is_ok(), "failed to spawn perl setsid test process: {spawned:?}");
-    let Ok(mut handle) = spawned else {
+    let killed = kill_setsid_family(&mut runner, "acli22-setsid");
+    assert!(killed.is_some(), "setsid test family did not start and stop");
+    let Some((cleanup_guard, witness, same_pid, esc_pid)) = killed else {
         return;
     };
-
-    let same_group_pid = wait_for_pid_file(&same_group_pid_file, Duration::from_secs(5));
-    let escaped_pid = wait_for_pid_file(&escaped_pid_file, Duration::from_secs(5));
-    assert!(same_group_pid.is_some(), "same-group grandchild did not write PID file");
-    assert!(escaped_pid.is_some(), "setsid grandchild did not write PID file");
-    let (Some(same_pid), Some(esc_pid)) = (same_group_pid, escaped_pid) else {
-        return;
-    };
-    assert!(process_is_alive(same_pid));
-    assert!(process_is_alive(esc_pid));
-
-    // Terminate the spawned child process group and inspect the sealed witness.
-    assert_eq!(handle.kill(), Ok(()));
-    let status = handle.poll_stop_status();
-    let witness = status.termination();
-    assert!(witness.is_some(), "expected ConfirmedTermination witness after kill");
-    if let Some(w) = witness {
-        assert_eq!(w.containment_tier(), ContainmentTier::ProcessGroupOnly);
-        assert!(!w.guarantees_full_tree_containment());
-        assert_eq!(w.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
-        assert!(!w.escape_status().is_contained());
-    }
+    assert_eq!(witness.containment_tier(), ContainmentTier::ProcessGroupOnly);
+    assert!(!witness.guarantees_full_tree_containment());
+    assert_eq!(witness.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
 
     // Same-group grandchild was terminated cleanly by process-group SIGKILL.
     assert!(!process_is_alive(same_pid), "same-group grandchild must be terminated");
 
     // The setsid()-escaping grandchild left the managed process group; verify
-    // it survived process-group kill and then terminate it deterministically.
+    // it survived process-group kill, then let it exit.
     assert!(
         process_is_alive(esc_pid),
         "setsid grandchild should survive process-group-only kill on macOS / non-cgroup Linux"
     );
-    kill_pid_and_wait_gone(esc_pid);
-    assert!(!process_is_alive(esc_pid), "escaped grandchild must be cleaned up deterministically");
+    drop(cleanup_guard);
+    assert!(wait_until_gone(esc_pid), "escaped grandchild must exit once its PID file is gone");
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-22`).
+#[cfg(unix)]
+#[test]
+fn acli_22_detected_containment_kills_setsid_descendant_or_reports_process_group_only() {
+    let _tier = check_detected_containment();
+}
+
+/// Bound to `spec/features/adapter-cli.feature` (`@ACLI-22`).
+///
+/// Run under a delegated Linux cgroup v2 directory with `cgroup.kill`:
+/// `systemd-run --user --scope cargo test -p symbiote-adapter-cli --test adapter_cli_scenarios -- --ignored acli_22_delegated_linux_host`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a delegated Linux cgroup v2 directory with cgroup.kill"]
+fn acli_22_delegated_linux_host_requires_full_containment() {
+    assert_eq!(check_detected_containment(), Some(ContainmentTier::FullContainment));
+}
+
+#[cfg(unix)]
+fn check_detected_containment() -> Option<ContainmentTier> {
+    let mut runner =
+        StdProcessRunner::with_detected_containment(symbiote_runtime::SystemClock::new())
+            .with_timeout(CliTimeoutSecs::const_new::<10>());
+    let tier = runner.containment_tier();
+    if cfg!(not(target_os = "linux")) {
+        assert_eq!(tier, ContainmentTier::ProcessGroupOnly);
+    }
+
+    let killed = kill_setsid_family(&mut runner, "acli22-detected");
+    assert!(killed.is_some(), "setsid test family did not start and stop");
+    let (_cleanup_guard, witness, same_pid, esc_pid) = killed?;
+    assert_eq!(witness.containment_tier(), tier);
+    assert!(wait_until_gone(same_pid), "same-group grandchild survived");
+    match tier {
+        ContainmentTier::FullContainment => {
+            assert!(wait_until_gone(esc_pid), "setsid grandchild survived cgroup.kill");
+            assert_eq!(witness.escape_status(), SessionEscapeStatus::Contained);
+        }
+        ContainmentTier::ProcessGroupOnly => {
+            assert_eq!(witness.escape_status(), SessionEscapeStatus::UnverifiedProcessGroupOnly);
+        }
+    }
+    Some(tier)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3639,7 +3670,7 @@ fn acli_23_post_spawn_cgroup_attachment_never_claims_full_containment() {
         working_dir: None,
     };
 
-    // OsProcessControl configured with a cgroup root also reports ProcessGroupOnly honestly.
+    // OsProcessControl never claims FullContainment for a cgroup root that does not exist.
     let os_with_root = OsProcessControl::with_cgroup_v2_root(root.clone());
     assert_eq!(os_with_root.containment_tier(), ContainmentTier::ProcessGroupOnly);
 
