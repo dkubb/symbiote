@@ -1,6 +1,6 @@
 //! Safe immutable `Splice` rewriting a target `Transition`'s outgoing continuation.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -9,10 +9,8 @@ use crate::net::{
     MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet, Transition, TransitionOutputs,
 };
 use crate::port::InputPort;
-use crate::proofs::{
-    allocate_fresh_place_ids, allocate_fresh_transition_ids, check_rewritten_output_count,
-    count_place_occurrences,
-};
+use crate::proofs::{check_rewritten_output_count, count_place_occurrences};
+use crate::siblings::{ChildExit, SiblingUsage};
 use crate::workflow::WorkflowNet;
 
 /// Rejection returned when a `WorkflowNet::splice` operation would violate structural bounds or invariants.
@@ -105,14 +103,28 @@ pub type PlaceMap = BTreeMap<PlaceId, PlaceId>;
 /// Mapping from original child `TransitionId` values to fresh spliced `TransitionId` values.
 pub type TransitionMap = BTreeMap<TransitionId, TransitionId>;
 
-/// Scope-wide identifier reservations and logical capacity usage supplied when
-/// splicing a `WorkflowNet` alongside existing isolated continuations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Scope-wide identifier and capacity usage supplied when splicing a
+/// `WorkflowNet` alongside the other live nets of its scope.
+///
+/// [`Self::for_siblings`] is the only way to reserve anything. It reads the
+/// identifiers and the capacity counts from the same nets, so a reservation
+/// cannot hold an identifier without counting it, or count one without
+/// reserving it:
+///
+/// ```compile_fail,E0599
+/// use symbiote_petri::SpliceReservation;
+///
+/// let _ = SpliceReservation::empty().with_extra_logical_places(1);
+/// ```
+///
+/// ```compile_fail,E0451
+/// use symbiote_petri::SpliceReservation;
+///
+/// let _ = SpliceReservation { siblings: todo!(), ..SpliceReservation::empty() };
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct SpliceReservation<'a> {
-    reserved_places: &'a [PlaceId],
-    reserved_transitions: &'a [TransitionId],
-    extra_logical_places: usize,
-    extra_transitions: usize,
+    siblings: SiblingUsage,
     extra_terminal_targets: &'a [PlaceId],
     exit_output_fanout: ExitOutputFanout,
 }
@@ -125,50 +137,39 @@ impl Default for SpliceReservation<'_> {
 }
 
 impl<'a> SpliceReservation<'a> {
-    /// Construct an empty reservation with zero reserved IDs or extra capacity usage.
+    /// Construct a reservation for a scope whose only net is the one being spliced.
     #[inline]
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            reserved_places: &[],
-            reserved_transitions: &[],
-            extra_logical_places: 0,
-            extra_transitions: 0,
+            siblings: SiblingUsage::empty(),
             extra_terminal_targets: &[],
             exit_output_fanout: ExitOutputFanout::ONE,
         }
     }
 
-    /// Reserve additional `PlaceId`s that fresh allocation must avoid.
-    #[inline]
+    /// Reserve every identifier of `siblings`, the other live nets of the scope,
+    /// and count their places and transitions toward `MAX_PLACES` and
+    /// `MAX_TRANSITIONS`.
+    ///
+    /// Each sibling's `exit` is reserved but not counted, because it stands for
+    /// output places that another net of the scope already counts.
     #[must_use]
-    pub const fn with_reserved_places(mut self, places: &'a [PlaceId]) -> Self {
-        self.reserved_places = places;
-        self
-    }
-
-    /// Reserve additional `TransitionId`s that fresh allocation must avoid.
-    #[inline]
-    #[must_use]
-    pub const fn with_reserved_transitions(mut self, transitions: &'a [TransitionId]) -> Self {
-        self.reserved_transitions = transitions;
-        self
-    }
-
-    /// Account for additional logical places toward `MAX_PLACES`.
-    #[inline]
-    #[must_use]
-    pub const fn with_extra_logical_places(mut self, count: usize) -> Self {
-        self.extra_logical_places = count;
-        self
-    }
-
-    /// Account for additional transitions toward `MAX_TRANSITIONS`.
-    #[inline]
-    #[must_use]
-    pub const fn with_extra_transitions(mut self, count: usize) -> Self {
-        self.extra_transitions = count;
-        self
+    pub fn for_siblings<'n, A: 'n, G: 'n>(
+        siblings: impl IntoIterator<Item = &'n WorkflowNet<A, G>>,
+    ) -> Self {
+        let usage = siblings.into_iter().fold(SiblingUsage::empty(), |usage, sibling| {
+            let (entry, exit) = (sibling.entry(), sibling.exit());
+            let interior: Vec<u16> = sibling
+                .net()
+                .places()
+                .iter()
+                .filter(|&&place| place != entry && place != exit)
+                .map(|place| place.as_u16())
+                .collect();
+            usage.with_sibling(entry.as_u16(), exit.as_u16(), &interior, &transition_raws(sibling))
+        });
+        Self { siblings: usage, ..Self::empty() }
     }
 
     /// Supply ancestor `Terminal` targets reached through the workflow `exit`.
@@ -185,34 +186,6 @@ impl<'a> SpliceReservation<'a> {
     pub const fn with_exit_output_fanout(mut self, fanout: ExitOutputFanout) -> Self {
         self.exit_output_fanout = fanout;
         self
-    }
-
-    /// Return reserved `PlaceId`s excluded from fresh allocation.
-    #[inline]
-    #[must_use]
-    pub const fn reserved_places(&self) -> &'a [PlaceId] {
-        self.reserved_places
-    }
-
-    /// Return reserved `TransitionId`s excluded from fresh allocation.
-    #[inline]
-    #[must_use]
-    pub const fn reserved_transitions(&self) -> &'a [TransitionId] {
-        self.reserved_transitions
-    }
-
-    /// Return additional logical places counted toward `MAX_PLACES`.
-    #[inline]
-    #[must_use]
-    pub const fn extra_logical_places(&self) -> usize {
-        self.extra_logical_places
-    }
-
-    /// Return additional transitions counted toward `MAX_TRANSITIONS`.
-    #[inline]
-    #[must_use]
-    pub const fn extra_transitions(&self) -> usize {
-        self.extra_transitions
     }
 
     /// Return ancestor `Terminal` targets reached through the workflow `exit`.
@@ -343,32 +316,14 @@ impl<A, G> IsolatedSplice<A, G> {
     }
 }
 
-fn collect_existing_place_raws<A, G>(
-    parent: &WorkflowNet<A, G>,
-    reservation: &SpliceReservation<'_>,
-) -> Vec<u16> {
-    let mut set = BTreeSet::new();
-    for place in parent.net().places() {
-        let _ = set.insert(place.as_u16());
-    }
-    for place in reservation.reserved_places() {
-        let _ = set.insert(place.as_u16());
-    }
-    set.into_iter().collect()
+fn transition_raws<A, G>(workflow: &WorkflowNet<A, G>) -> Vec<u16> {
+    workflow.net().transitions().iter().map(|tr| tr.id().as_u16()).collect()
 }
 
-fn collect_existing_transition_raws<A, G>(
-    parent: &WorkflowNet<A, G>,
-    reservation: &SpliceReservation<'_>,
-) -> Vec<u16> {
-    let mut set = BTreeSet::new();
-    for tr in parent.net().transitions() {
-        let _ = set.insert(tr.id().as_u16());
-    }
-    for tr_id in reservation.reserved_transitions() {
-        let _ = set.insert(tr_id.as_u16());
-    }
-    set.into_iter().collect()
+/// Fresh identifiers for a child net, in the child's declaration order.
+struct FreshIds {
+    places: Vec<PlaceId>,
+    transitions: Vec<TransitionId>,
 }
 
 fn validate_splice_bounds_and_terminals<A, G>(
@@ -376,31 +331,17 @@ fn validate_splice_bounds_and_terminals<A, G>(
     child: &WorkflowNet<A, G>,
     target_outputs: &[PlaceId],
     reservation: &SpliceReservation<'_>,
-) -> Result<Vec<PlaceId>, SpliceError> {
-    let child_non_exit_places: Vec<PlaceId> =
-        child.net().places().iter().copied().filter(|&p| p != child.exit()).collect();
-    let total_places = parent
-        .net()
-        .places()
-        .len()
-        .saturating_add(reservation.extra_logical_places())
-        .saturating_add(child_non_exit_places.len());
-    if total_places > MAX_PLACES {
-        return Err(SpliceError::PlaceLimitExceeded { total: total_places, max: MAX_PLACES });
-    }
-
-    let total_transitions = parent
-        .net()
-        .transitions()
-        .len()
-        .saturating_add(reservation.extra_transitions())
-        .saturating_add(child.net().transitions().len());
-    if total_transitions > MAX_TRANSITIONS {
-        return Err(SpliceError::TransitionLimitExceeded {
-            total: total_transitions,
-            max: MAX_TRANSITIONS,
-        });
-    }
+    child_exit: ChildExit,
+) -> Result<FreshIds, SpliceError> {
+    let parent_places: Vec<u16> = parent.net().places().iter().map(|p| p.as_u16()).collect();
+    let places = reservation
+        .siblings
+        .allocate_places(&parent_places, non_exit_places(child).count(), child_exit)
+        .map_err(|total| SpliceError::PlaceLimitExceeded { total, max: MAX_PLACES })?;
+    let transitions = reservation
+        .siblings
+        .allocate_transitions(&transition_raws(parent), child.net().transitions().len())
+        .map_err(|total| SpliceError::TransitionLimitExceeded { total, max: MAX_TRANSITIONS })?;
 
     let child_outputs_raw: Vec<u16> = child
         .net()
@@ -460,7 +401,15 @@ fn validate_splice_bounds_and_terminals<A, G>(
         }
     }
 
-    Ok(child_non_exit_places)
+    Ok(FreshIds { places, transitions })
+}
+
+fn non_exit_places<A, G>(workflow: &WorkflowNet<A, G>) -> impl Iterator<Item = PlaceId> + '_ {
+    workflow.net().places().iter().copied().filter(|&place| place != workflow.exit())
+}
+
+fn map_transitions<A, G>(child: &WorkflowNet<A, G>, fresh: Vec<TransitionId>) -> TransitionMap {
+    child.net().transitions().iter().map(Transition::id).zip(fresh).collect()
 }
 
 fn validate_explicit_target_outputs<A, G>(
@@ -509,21 +458,6 @@ fn remap_transition_outputs(
     place_map: &PlaceMap,
 ) -> TransitionOutputs {
     outputs.map_places(|out_place| place_map[&out_place])
-}
-
-fn validate_splice_preconditions<'a, A, G>(
-    parent: &'a WorkflowNet<A, G>,
-    target: TransitionId,
-    child: &WorkflowNet<A, G>,
-    reservation: &SpliceReservation<'_>,
-) -> Result<(&'a [PlaceId], Vec<PlaceId>), SpliceError> {
-    let Some(target_tr) = parent.net().transition(target) else {
-        return Err(SpliceError::UnknownTargetTransition(target));
-    };
-    let target_outputs = target_tr.outputs();
-    let child_non_exit_places =
-        validate_splice_bounds_and_terminals(parent, child, target_outputs, reservation)?;
-    Ok((target_outputs, child_non_exit_places))
 }
 
 fn assemble_spliced_workflow<A: Clone, G: Clone>(
@@ -594,7 +528,6 @@ fn assemble_spliced_workflow<A: Clone, G: Clone>(
 fn assemble_isolated_splice<A: Clone, G: Clone>(
     child: &WorkflowNet<A, G>,
     target_outputs: &[PlaceId],
-    existing_places_len: usize,
     fresh_places: Vec<PlaceId>,
     place_map: PlaceMap,
     transition_map: TransitionMap,
@@ -623,7 +556,7 @@ fn assemble_isolated_splice<A: Clone, G: Clone>(
     let remapped_exit = place_map[&child.exit()];
     let Ok(endpoints) = WorkflowEndpoints::try_new(remapped_entry, remapped_exit) else {
         return Err(SpliceError::PlaceLimitExceeded {
-            total: existing_places_len.saturating_add(child.net().places().len()),
+            total: child.net().places().len(),
             max: MAX_PLACES,
         });
     };
@@ -672,8 +605,8 @@ impl<A, G> WorkflowNet<A, G> {
     /// # Errors
     ///
     /// Returns [`SpliceError`] when `target` is absent, combined place/transition
-    /// or rewritten output counts exceed bounds, fresh identifier space is
-    /// exhausted, or a `Terminal` would receive an in-degree other than 1.
+    /// or rewritten output counts exceed bounds, or a `Terminal` would receive
+    /// an in-degree other than 1.
     pub fn splice_with_reservation(
         &self,
         target: TransitionId,
@@ -684,45 +617,26 @@ impl<A, G> WorkflowNet<A, G> {
         A: Clone,
         G: Clone,
     {
-        let (target_outputs, child_non_exit_places) =
-            validate_splice_preconditions(self, target, child, reservation)?;
-
-        let existing_places_raw = collect_existing_place_raws(self, reservation);
-        let fresh_places =
-            allocate_fresh_place_ids(&existing_places_raw, child_non_exit_places.len());
-        if fresh_places.len() != child_non_exit_places.len() {
-            return Err(SpliceError::PlaceLimitExceeded {
-                total: existing_places_raw.len().saturating_add(child_non_exit_places.len()),
-                max: MAX_PLACES,
-            });
-        }
-
-        let existing_trans_raw = collect_existing_transition_raws(self, reservation);
-        let fresh_trans_ids =
-            allocate_fresh_transition_ids(&existing_trans_raw, child.net().transitions().len());
-        if fresh_trans_ids.len() != child.net().transitions().len() {
-            return Err(SpliceError::TransitionLimitExceeded {
-                total: existing_trans_raw.len().saturating_add(child.net().transitions().len()),
-                max: MAX_TRANSITIONS,
-            });
-        }
-
-        let mut place_map = PlaceMap::new();
-        for (&old_p, &new_p) in child_non_exit_places.iter().zip(fresh_places.iter()) {
-            let _ = place_map.insert(old_p, new_p);
-        }
-
-        let mut transition_map = TransitionMap::new();
-        for (child_tr, &new_t) in child.net().transitions().iter().zip(fresh_trans_ids.iter()) {
-            let _ = transition_map.insert(child_tr.id(), new_t);
-        }
+        let Some(target_tr) = self.net().transition(target) else {
+            return Err(SpliceError::UnknownTargetTransition(target));
+        };
+        let target_outputs = target_tr.outputs();
+        let fresh = validate_splice_bounds_and_terminals(
+            self,
+            child,
+            target_outputs,
+            reservation,
+            ChildExit::Replaced,
+        )?;
+        let place_map = non_exit_places(child).zip(fresh.places.iter().copied()).collect();
+        let transition_map = map_transitions(child, fresh.transitions);
 
         assemble_spliced_workflow(
             self,
             target,
             target_outputs,
             child,
-            fresh_places,
+            fresh.places,
             place_map,
             transition_map,
         )
@@ -775,9 +689,8 @@ impl<A, G> WorkflowNet<A, G> {
     ///
     /// Returns [`SpliceError`] when `target` is absent, `target_outputs` is
     /// empty, names an undeclared place, targets `self.entry()`, combined
-    /// place/transition or rewritten output counts exceed bounds, fresh
-    /// identifier space is exhausted, or a `Terminal` target would violate
-    /// exact in-degree 1 (`occurrences * child_exit_in_degree == 1`).
+    /// place/transition or rewritten output counts exceed bounds, or a
+    /// `Terminal` target would violate exact in-degree 1 (`occurrences * child_exit_in_degree == 1`).
     pub fn splice_isolated_with_reservation(
         &self,
         target: TransitionId,
@@ -793,47 +706,18 @@ impl<A, G> WorkflowNet<A, G> {
             return Err(SpliceError::UnknownTargetTransition(target));
         }
         validate_explicit_target_outputs(self, target_outputs)?;
-        let _child_non_exit_places =
-            validate_splice_bounds_and_terminals(self, child, target_outputs, reservation)?;
-
-        let child_places = child.net().places();
-        let existing_places_raw = collect_existing_place_raws(self, reservation);
-        let fresh_places = allocate_fresh_place_ids(&existing_places_raw, child_places.len());
-        if fresh_places.len() != child_places.len() {
-            return Err(SpliceError::PlaceLimitExceeded {
-                total: existing_places_raw.len().saturating_add(child_places.len()),
-                max: MAX_PLACES,
-            });
-        }
-
-        let existing_trans_raw = collect_existing_transition_raws(self, reservation);
-        let fresh_trans_ids =
-            allocate_fresh_transition_ids(&existing_trans_raw, child.net().transitions().len());
-        if fresh_trans_ids.len() != child.net().transitions().len() {
-            return Err(SpliceError::TransitionLimitExceeded {
-                total: existing_trans_raw.len().saturating_add(child.net().transitions().len()),
-                max: MAX_TRANSITIONS,
-            });
-        }
-
-        let mut place_map = PlaceMap::new();
-        for (&old_p, &new_p) in child_places.iter().zip(fresh_places.iter()) {
-            let _ = place_map.insert(old_p, new_p);
-        }
-
-        let mut transition_map = TransitionMap::new();
-        for (child_tr, &new_t) in child.net().transitions().iter().zip(fresh_trans_ids.iter()) {
-            let _ = transition_map.insert(child_tr.id(), new_t);
-        }
-
-        assemble_isolated_splice(
+        let fresh = validate_splice_bounds_and_terminals(
+            self,
             child,
             target_outputs,
-            existing_places_raw.len(),
-            fresh_places,
-            place_map,
-            transition_map,
-        )
+            reservation,
+            ChildExit::Isolated,
+        )?;
+        let place_map =
+            child.net().places().iter().copied().zip(fresh.places.iter().copied()).collect();
+        let transition_map = map_transitions(child, fresh.transitions);
+
+        assemble_isolated_splice(child, target_outputs, fresh.places, place_map, transition_map)
     }
 }
 

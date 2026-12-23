@@ -193,41 +193,19 @@ impl ScopeState {
         terminals
     }
 
-    fn collect_scope_reservations(
+    /// Every live net of this scope except the one `owner` names.
+    fn sibling_workflows(
         &self,
-        exclude_owner: ScopeWorkflowOwner,
-    ) -> (Vec<PlaceId>, Vec<TransitionId>, usize, usize) {
-        let mut reserved_places = Vec::new();
-        let mut reserved_transitions = Vec::new();
-        let mut extra_logical_places = 0usize;
-        let mut extra_transitions = 0usize;
-
-        if exclude_owner != ScopeWorkflowOwner::Active {
-            reserved_places.extend_from_slice(self.active_workflow.net().places());
-            reserved_transitions
-                .extend(self.active_workflow.net().transitions().iter().map(Transition::id));
-            // Subtract 1 to offset the excluded continuation's own `exit` place
-            // so `owner_wf.places.len() + extra_logical_places` equals exact logical places.
-            extra_logical_places = extra_logical_places
-                .saturating_add(self.active_workflow.net().places().len().saturating_sub(1));
-            extra_transitions =
-                extra_transitions.saturating_add(self.active_workflow.net().transitions().len());
-        }
-
-        for (slot, cont) in self.continuations.iter_slots() {
-            if exclude_owner == ScopeWorkflowOwner::Continuation(slot) {
-                continue;
-            }
-            reserved_places.extend_from_slice(cont.workflow.net().places());
-            reserved_transitions
-                .extend(cont.workflow.net().transitions().iter().map(Transition::id));
-            extra_logical_places = extra_logical_places
-                .saturating_add(cont.workflow.net().places().len().saturating_sub(1));
-            extra_transitions =
-                extra_transitions.saturating_add(cont.workflow.net().transitions().len());
-        }
-
-        (reserved_places, reserved_transitions, extra_logical_places, extra_transitions)
+        owner: ScopeWorkflowOwner,
+    ) -> impl Iterator<Item = &WorkflowNet<CapabilityId, GuardTag>> {
+        core::iter::once((ScopeWorkflowOwner::Active, &self.active_workflow))
+            .chain(
+                self.continuations
+                    .iter_slots()
+                    .map(|(slot, cont)| (ScopeWorkflowOwner::Continuation(slot), &cont.workflow)),
+            )
+            .filter(move |&(candidate, _)| candidate != owner)
+            .map(|(_, workflow)| workflow)
     }
 
     fn ancestor_exit_fanout(&self, owner: ScopeWorkflowOwner) -> ExitOutputFanout {
@@ -250,15 +228,9 @@ impl ScopeState {
         child: &WorkflowNet<CapabilityId, GuardTag>,
     ) -> Result<SplicePlan, SpliceError> {
         let owner = self.transition_owner(target);
-        let (reserved_places, reserved_transitions, extra_logical_places, extra_transitions) =
-            self.collect_scope_reservations(owner);
         let ancestor_terminals = self.ancestor_terminal_targets(owner);
         let exit_output_fanout = self.ancestor_exit_fanout(owner);
-        let reservation = SpliceReservation::empty()
-            .with_reserved_places(&reserved_places)
-            .with_reserved_transitions(&reserved_transitions)
-            .with_extra_logical_places(extra_logical_places)
-            .with_extra_transitions(extra_transitions)
+        let reservation = SpliceReservation::for_siblings(self.sibling_workflows(owner))
             .with_extra_terminal_targets(&ancestor_terminals)
             .with_exit_output_fanout(exit_output_fanout);
         let owner_wf = self.workflow_for(owner);

@@ -13,18 +13,6 @@ use crate::port::InputPort;
 use crate::proofs::{RawInputArc, find_conflict_arc_pair};
 use crate::workflow::WorkflowNet;
 
-/// Maximum number of `Place` entries permitted in one `PetriNet`.
-///
-/// Expected worst-case (1x) workflow size is `512` places; this constant sets
-/// the ~2x hard ceiling (`1024`).
-pub const MAX_PLACES: usize = 1024;
-
-/// Maximum number of `Transition` entries permitted in one `PetriNet`.
-///
-/// Expected worst-case (1x) workflow size is `512` transitions; this constant
-/// sets the ~2x hard ceiling (`1024`).
-pub const MAX_TRANSITIONS: usize = 1024;
-
 /// Maximum number of input ports permitted on one `Transition`.
 ///
 /// Expected worst-case (1x) fan-in on one transition is `32` input ports; this
@@ -45,6 +33,18 @@ pub const EXPECTED_MAX_OUTPUT_PLACES: usize = 32;
 pub const MAX_COMPOSITE_DEPTH: usize = 16;
 
 verin::verus! {
+    /// Maximum number of `Place` entries permitted in one `PetriNet`.
+    ///
+    /// Expected worst-case (1x) workflow size is `512` places; this constant sets
+    /// the ~2x hard ceiling (`1024`).
+    pub const MAX_PLACES: usize = 1024;
+
+    /// Maximum number of `Transition` entries permitted in one `PetriNet`.
+    ///
+    /// Expected worst-case (1x) workflow size is `512` transitions; this constant
+    /// sets the ~2x hard ceiling (`1024`).
+    pub const MAX_TRANSITIONS: usize = 1024;
+
     /// Maximum number of output places permitted on one `Transition`.
     ///
     /// Sets the `2x` hard ceiling (`64`) above [`EXPECTED_MAX_OUTPUT_PLACES`] (`32`).

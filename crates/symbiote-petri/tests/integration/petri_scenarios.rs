@@ -1176,13 +1176,7 @@ fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splic
         assert_workflow_serde_roundtrip(first.workflow())?;
     }
 
-    let c1_trans_ids: Vec<TransitionId> =
-        first.workflow().net().transitions().iter().map(Transition::id).collect();
-    let second_reservation = SpliceReservation::empty()
-        .with_reserved_places(first.workflow().net().places())
-        .with_reserved_transitions(&c1_trans_ids)
-        .with_extra_logical_places(first.workflow().net().places().len() - 1)
-        .with_extra_transitions(c1_trans_ids.len());
+    let second_reservation = SpliceReservation::for_siblings([first.workflow()]);
     let second =
         parent.splice_isolated_with_reservation(t(1), &c2, &[p(2)], &second_reservation)?;
     assert_eq!(parent.net().transition(t(1)).map(Transition::outputs), Some(&[p(2)][..]));
@@ -1209,7 +1203,7 @@ fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splic
 
     assert_terminal_target_isolated_splices_valid(&c1, &c2)?;
 
-    // Invalid target and exhausted identifier space still fail closed with matching SpliceError.
+    // An invalid target still fails closed with a matching SpliceError.
     assert_eq!(
         parent.splice_isolated(t(99), &c1),
         Err(SpliceError::UnknownTargetTransition(t(99)))
@@ -1217,26 +1211,6 @@ fn petri_13_splice_isolated_preserves_target_outputs_and_isolates_repeated_splic
     assert_eq!(
         parent.splice_isolated_with_reservation(t(99), &c1, &[p(2)], &SpliceReservation::empty()),
         Err(SpliceError::UnknownTargetTransition(t(99)))
-    );
-    let all_places: Vec<PlaceId> = (1u16..=4096).map(p).collect();
-    assert_eq!(
-        parent.splice_isolated_with_reservation(
-            t(1),
-            &c1,
-            &[p(2)],
-            &SpliceReservation::empty().with_reserved_places(&all_places),
-        ),
-        Err(SpliceError::PlaceLimitExceeded { total: 4098, max: MAX_PLACES })
-    );
-    let all_transitions: Vec<TransitionId> = (1u16..=4096).map(t).collect();
-    assert_eq!(
-        parent.splice_isolated_with_reservation(
-            t(1),
-            &c1,
-            &[p(2)],
-            &SpliceReservation::empty().with_reserved_transitions(&all_transitions),
-        ),
-        Err(SpliceError::TransitionLimitExceeded { total: 4097, max: MAX_TRANSITIONS })
     );
     Ok(())
 }
@@ -1335,13 +1309,7 @@ fn assert_terminal_target_isolated_splices_valid(
     );
     assert_invalid_isolated_target_outputs_rejected(&term_parent, c1);
     let term_iso_1 = term_parent.splice_isolated(t(2), c1)?;
-    let term_iso_1_trs: Vec<TransitionId> =
-        term_iso_1.workflow().net().transitions().iter().map(Transition::id).collect();
-    let term_res = SpliceReservation::empty()
-        .with_reserved_places(term_iso_1.workflow().net().places())
-        .with_reserved_transitions(&term_iso_1_trs)
-        .with_extra_logical_places(term_iso_1.workflow().net().places().len() - 1)
-        .with_extra_transitions(term_iso_1_trs.len());
+    let term_res = SpliceReservation::for_siblings([term_iso_1.workflow()]);
     let term_iso_2 = term_parent.splice_isolated_with_reservation(t(2), c2, &[p(3)], &term_res)?;
     assert_eq!(term_iso_1.target_outputs(), &[p(3)]);
     assert_eq!(term_iso_2.target_outputs(), &[p(3)]);
@@ -1507,13 +1475,7 @@ proptest! {
             let first = pwf.splice_isolated(target_id, &cwf);
             prop_assert!(first.is_ok());
             if let Ok(s1) = first {
-                let s1_trs: Vec<TransitionId> =
-                    s1.workflow().net().transitions().iter().map(Transition::id).collect();
-                let res = SpliceReservation::empty()
-                    .with_reserved_places(s1.workflow().net().places())
-                    .with_reserved_transitions(&s1_trs)
-                    .with_extra_logical_places(s1.workflow().net().places().len() - 1)
-                    .with_extra_transitions(s1_trs.len());
+                let res = SpliceReservation::for_siblings([s1.workflow()]);
                 let second = pwf.splice_isolated_with_reservation(
                     target_id,
                     &cwf,
@@ -1648,6 +1610,23 @@ fn assert_workflow_serde_roundtrip(wf: &WorkflowNet<String, GuardTag>) -> TestRe
     Ok(())
 }
 
+/// Linear net over places `first..first + places` and transitions `first_tr..`.
+fn linear_workflow(
+    first: u16,
+    places: u16,
+    first_tr: u16,
+) -> Result<WorkflowNet<String, GuardTag>, Box<dyn std::error::Error>> {
+    let ids: Vec<PlaceId> = (first..first + places).map(p).collect();
+    let trs = ids
+        .windows(2)
+        .zip(first_tr..)
+        .map(|(pair, tr)| {
+            Transition::try_atomic(t(tr), vec![dep_un(pair[0])], vec![pair[1]], "s".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(WorkflowNet::try_new(PetriNet::try_new(ids, trs)?, p(first), p(first + places - 1), vec![])?)
+}
+
 #[test]
 fn petri_splice_with_reservation_respects_reserved_ids_budgets_and_ancestor_terminals() -> TestResult
 {
@@ -1670,53 +1649,47 @@ fn petri_splice_with_reservation_respects_reserved_ids_budgets_and_ancestor_term
         vec![],
     )?;
 
-    let reserved_places = [p(3), p(4)];
-    let reserved_transitions = [t(2), t(3)];
-    let reservation = SpliceReservation::empty()
-        .with_reserved_places(&reserved_places)
-        .with_reserved_transitions(&reserved_transitions)
-        .with_extra_logical_places(10)
-        .with_extra_transitions(10);
-    assert_eq!(reservation.reserved_places(), &reserved_places);
-    assert_eq!(reservation.reserved_transitions(), &reserved_transitions);
-    assert_eq!(reservation.extra_logical_places(), 10);
-    assert_eq!(reservation.extra_transitions(), 10);
+    let sibling = linear_workflow(3, 2, 2)?;
+    let reservation = SpliceReservation::for_siblings([&sibling]);
     assert_eq!(reservation.extra_terminal_targets(), &[]);
 
     let spliced = parent.splice_with_reservation(t(1), &child, &reservation)?;
-    assert!(!reserved_places.contains(&spliced.spliced_entry()));
-    assert!(!reserved_transitions.contains(&spliced.transition_map()[&t(1)]));
+    assert!(!sibling.net().has_place(spliced.spliced_entry()));
+    assert!(sibling.net().transition(spliced.transition_map()[&t(1)]).is_none());
     assert_workflow_valid_and_terminal_in_degree_one(spliced.workflow())?;
     #[cfg(feature = "serde")]
     assert_workflow_serde_roundtrip(spliced.workflow())?;
 
-    // Extra logical place and transition budgets enforce MAX_PLACES and MAX_TRANSITIONS.
-    let place_full = SpliceReservation::empty().with_extra_logical_places(MAX_PLACES - 2);
+    // Sibling places and transitions count toward MAX_PLACES and MAX_TRANSITIONS.
+    let wide = linear_workflow(3, 1023, 2)?;
+    let place_full = SpliceReservation::for_siblings([&wide]);
     assert_eq!(
         parent.splice_with_reservation(t(1), &child, &place_full),
         Err(SpliceError::PlaceLimitExceeded { total: MAX_PLACES + 1, max: MAX_PLACES })
     );
-    let trans_full = SpliceReservation::empty().with_extra_transitions(MAX_TRANSITIONS - 1);
+    let alternatives = (1u16..=1023)
+        .map(|raw| {
+            Transition::try_atomic(
+                t(raw + 1),
+                vec![InputPort::dependency(p(3), Some(g(raw)))],
+                vec![p(4)],
+                "s".to_owned(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let busy = WorkflowNet::try_new(
+        PetriNet::try_new(vec![p(3), p(4)], alternatives)?,
+        p(3),
+        p(4),
+        vec![],
+    )?;
+    let trans_full = SpliceReservation::for_siblings([&busy]);
     assert_eq!(
         parent.splice_with_reservation(t(1), &child, &trans_full),
         Err(SpliceError::TransitionLimitExceeded {
             total: MAX_TRANSITIONS + 1,
             max: MAX_TRANSITIONS,
         })
-    );
-
-    // Exhausted fresh ID domain fails closed without panicking.
-    let all_places: Vec<PlaceId> = (1u16..=4096).map(p).collect();
-    let place_id_exhausted = SpliceReservation::empty().with_reserved_places(&all_places);
-    assert_eq!(
-        parent.splice_with_reservation(t(1), &child, &place_id_exhausted),
-        Err(SpliceError::PlaceLimitExceeded { total: 4097, max: MAX_PLACES })
-    );
-    let all_transitions: Vec<TransitionId> = (1u16..=4096).map(t).collect();
-    let trans_id_exhausted = SpliceReservation::empty().with_reserved_transitions(&all_transitions);
-    assert_eq!(
-        parent.splice_with_reservation(t(1), &child, &trans_id_exhausted),
-        Err(SpliceError::TransitionLimitExceeded { total: 4097, max: MAX_TRANSITIONS })
     );
 
     // Ancestor terminal target rejects child with exit in-degree != 1 when target writes parent.exit().
