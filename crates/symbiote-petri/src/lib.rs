@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod dense;
 mod fire;
 mod id;
 mod marking;
@@ -20,6 +21,7 @@ mod splice;
 mod token;
 mod workflow;
 
+pub use crate::dense::{DensePlaces, dense_transition_ids};
 pub use crate::fire::{FireError, FireOutcome};
 pub use crate::id::{
     ExitOutputFanout, GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints,
