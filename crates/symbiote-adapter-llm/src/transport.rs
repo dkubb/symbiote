@@ -14,15 +14,18 @@ use core::ops::Deref;
 use core::str::FromStr;
 use std::collections::VecDeque;
 use std::io;
+#[cfg(test)]
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use symbiote_adapter_cli::{
     ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ExitCode,
-    MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, ProcessError, ProcessExit, ProcessFailure,
-    ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName, SpawnedProcess,
+    MAX_CLI_TIMEOUT_SECS, MAX_COMMAND_STDIN_BYTES, Orphan, ProcessError, ProcessExit,
+    ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProcessStopStatus, ProgramName,
+    SpawnedProcess, adopt_orphan,
 };
 use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
 
@@ -962,111 +965,14 @@ impl TransportFailure {
     }
 }
 
-const ORPHAN_HTTP_REAPER_POLL_MS: u64 = 10;
-
-fn try_confirm_http_orphan_stopped(handle: &mut BoxedSpawnedHttpRequest) -> bool {
-    handle.cancel().is_ok()
-        || matches!(
-            handle.poll_stop_status(),
-            HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_)
-        )
-}
-
-struct HttpOrphanReaperQueue {
-    pending: VecDeque<BoxedSpawnedHttpRequest>,
-    worker_running: bool,
-}
-
-struct HttpOrphanReaperPool {
-    queue: Mutex<HttpOrphanReaperQueue>,
-}
-
-impl HttpOrphanReaperPool {
-    fn new() -> Self {
-        Self {
-            queue: Mutex::new(HttpOrphanReaperQueue {
-                pending: VecDeque::new(),
-                worker_running: false,
-            }),
-        }
+impl Orphan for BoxedSpawnedHttpRequest {
+    fn try_confirm_stopped(&mut self) -> bool {
+        self.cancel().is_ok()
+            || matches!(
+                self.poll_stop_status(),
+                HttpStopStatus::ConfirmedStopped | HttpStopStatus::ConfirmedWithResponse(_)
+            )
     }
-
-    fn lock_queue(&self) -> MutexGuard<'_, HttpOrphanReaperQueue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn sweep_pending_nonblocking(&self, clear_running_always: bool) -> bool {
-        let batch = {
-            let mut guard = self.lock_queue();
-            core::mem::take(&mut guard.pending)
-        };
-        let mut remaining = VecDeque::new();
-        for mut handle in batch {
-            if !try_confirm_http_orphan_stopped(&mut handle) {
-                remaining.push_back(handle);
-            }
-        }
-        let mut guard = self.lock_queue();
-        for handle in remaining {
-            guard.pending.push_back(handle);
-        }
-        let has_pending = !guard.pending.is_empty();
-        if clear_running_always || !has_pending {
-            guard.worker_running = false;
-        }
-        has_pending
-    }
-
-    fn run_worker_loop<Clk: ClockPort>(&self, clock: &Clk) {
-        while self.sweep_pending_nonblocking(false) {
-            clock.sleep(core::time::Duration::from_millis(ORPHAN_HTTP_REAPER_POLL_MS));
-        }
-    }
-
-    #[cfg(test)]
-    fn pending_len(&self) -> usize {
-        self.lock_queue().pending.len()
-    }
-}
-
-static HTTP_ORPHAN_REAPER: LazyLock<Arc<HttpOrphanReaperPool>> =
-    LazyLock::new(|| Arc::new(HttpOrphanReaperPool::new()));
-
-fn adopt_orphan_http_with_spawner<Clk: ClockPort + 'static>(
-    pool: &Arc<HttpOrphanReaperPool>,
-    handle: BoxedSpawnedHttpRequest,
-    clock: Clk,
-    spawn_worker: &mut dyn FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
-) {
-    let should_spawn = {
-        let mut guard = pool.lock_queue();
-        guard.pending.push_back(handle);
-        if guard.worker_running {
-            false
-        } else {
-            guard.worker_running = true;
-            true
-        }
-    };
-    if !should_spawn {
-        return;
-    }
-    let worker_pool = Arc::clone(pool);
-    let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-        worker_pool.run_worker_loop(&clock);
-    });
-    if spawn_worker(task).is_err() {
-        // Retain ownership of every still-unconfirmed handle in the shared
-        // pool rather than dropping it when thread creation fails, and reset
-        // `worker_running` so a subsequent adoption spawns the reaper.
-        let _ = pool.sweep_pending_nonblocking(true);
-    }
-}
-
-fn adopt_orphan_http_stop_handle(handle: BoxedSpawnedHttpRequest) {
-    adopt_orphan_http_with_spawner(&HTTP_ORPHAN_REAPER, handle, SystemClock::new(), &mut |task| {
-        thread::Builder::new().name("symbiote-http-orphan-reaper".to_owned()).spawn(task).map(drop)
-    });
 }
 
 fn adopt_transport_failure_stop_handle(failure: TransportFailure) -> TransportError {
@@ -1074,7 +980,7 @@ fn adopt_transport_failure_stop_handle(failure: TransportFailure) -> TransportEr
         TransportFailure::Terminal(error) => error,
         TransportFailure::Unconfirmed { error, stop_handle } => {
             if let Some(handle) = stop_handle {
-                adopt_orphan_http_stop_handle(handle);
+                adopt_orphan(Box::new(handle));
             }
             error
         }

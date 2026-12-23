@@ -48,6 +48,11 @@ pub(super) const PUBLIC_TRAIT_MANIFEST: &[PublicTraitManifestEntry] = &[
     },
     PublicTraitManifestEntry {
         crate_name: "symbiote-adapter-cli",
+        trait_name: "Orphan",
+        kind: PublicTraitKind::DomainTrait,
+    },
+    PublicTraitManifestEntry {
+        crate_name: "symbiote-adapter-cli",
         trait_name: "ProcessControlPort",
         kind: PublicTraitKind::Port,
     },

@@ -9,11 +9,13 @@
 mod answer_rule;
 mod cgroup;
 mod env_policy;
+mod orphans;
 mod provider;
 mod routing;
 mod run_limits;
 mod run_verdict;
 mod runner;
+mod unwinding;
 mod worker;
 
 pub use symbiote_provider_contract::{
@@ -38,6 +40,7 @@ pub use crate::env_policy::{
     NETWORK_PROXY_ENV_VARS, OperationalEnvProfile, OperationalEnvVarName,
     OperationalEnvVarNameError, SecretEnvVarName, SharedBuildCacheMode, SharedBuildCacheModeError,
 };
+pub use crate::orphans::{Orphan, adopt_orphan};
 pub use crate::provider::{
     CliArg, CliExecutionMode, CliGatewayError, CliProviderConfig, CliProviderKind, ExtraCliArgs,
     ExtraCliArgsError, MAX_EXTRA_CLI_ARGS, build_command_spec,

@@ -44,6 +44,10 @@ symbiote-petri     = { path = "../symbiote-petri", features = ["serde", "schemar
 symbiote-scheduler = { path = "../symbiote-scheduler" }
 
 [[test]]
+name = "orphaned_exchange"
+path = "tests/integration/orphaned_exchange.rs"
+
+[[test]]
 name = "adapter_llm_scenarios"
 path = "tests/integration/adapter_llm_scenarios.rs"
 

@@ -16,14 +16,11 @@ mod types;
 mod wrappers;
 
 use core::fmt;
-use core::time::Duration;
-use std::collections::VecDeque;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use symbiote_runtime::{ClockPort, MonotonicInstant, SystemClock};
@@ -35,6 +32,8 @@ use crate::cgroup::{
     prepare_os_cgroup_leaf,
 };
 use crate::env_policy::ChildEnvPolicy;
+use crate::orphans::{Orphan, adopt_orphan};
+use crate::unwinding::without_unwinding;
 
 pub use self::containment::{
     ConfirmedTermination, ContainmentTier, ProcessError, ProcessFailure, ProcessOutput,
@@ -102,149 +101,16 @@ use self::streams::{OutputStreamSlot, StreamChunk, StreamSlot};
 #[cfg(test)]
 use self::types::ValidCommandStdin;
 
-const ORPHAN_REAPER_POLL_MS: u64 = 10;
-
-/// Call injected code that may panic, and return nothing if it did.
-fn without_unwinding<T>(call: impl FnOnce() -> T) -> Option<T> {
-    catch_unwind(AssertUnwindSafe(call))
-        .map_err(|payload| {
-            // Dropping what the panic carries may panic as well. Only then something is leaked.
-            if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-                core::mem::forget(second);
-            }
-        })
-        .ok()
-}
-
-trait OrphanStopHandle: Send {
-    fn try_confirm_stopped(&mut self) -> bool;
-}
-
-impl OrphanStopHandle for BoxedSpawnedProcess {
+impl Orphan for BoxedSpawnedProcess {
     fn try_confirm_stopped(&mut self) -> bool {
         self.kill().is_ok() || self.poll_stop_status().is_confirmed()
     }
 }
 
-impl<C: ManagedChildPort + Send> OrphanStopHandle for ManagedProcess<C, SystemClock> {
+impl<C: ManagedChildPort + Send> Orphan for ManagedProcess<C, SystemClock> {
     fn try_confirm_stopped(&mut self) -> bool {
         self.abort().is_ok() || self.poll_stop_status().is_confirmed()
     }
-}
-
-#[cfg(test)]
-fn drive_orphan_stop_cleanup<H: OrphanStopHandle, Clk: ClockPort>(mut handle: H, clock: &Clk) {
-    while !handle.try_confirm_stopped() {
-        clock.sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
-    }
-}
-
-struct OrphanReaperQueue {
-    pending: VecDeque<Box<dyn OrphanStopHandle>>,
-    worker_running: bool,
-}
-
-struct OrphanReaperPool {
-    queue: Mutex<OrphanReaperQueue>,
-}
-
-impl OrphanReaperPool {
-    fn new() -> Self {
-        Self {
-            queue: Mutex::new(OrphanReaperQueue {
-                pending: VecDeque::new(),
-                worker_running: false,
-            }),
-        }
-    }
-
-    fn lock_queue(&self) -> MutexGuard<'_, OrphanReaperQueue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn sweep_pending_nonblocking(&self, clear_running_always: bool) -> bool {
-        let batch = {
-            let mut guard = self.lock_queue();
-            core::mem::take(&mut guard.pending)
-        };
-        let mut remaining = VecDeque::new();
-        for mut handle in batch {
-            if without_unwinding(|| handle.try_confirm_stopped()).unwrap_or(false) {
-                // Its destructor is injected too, and must not stop the others.
-                let _dropped = without_unwinding(move || drop(handle));
-            } else {
-                remaining.push_back(handle);
-            }
-        }
-        let mut guard = self.lock_queue();
-        for handle in remaining {
-            guard.pending.push_back(handle);
-        }
-        let has_pending = !guard.pending.is_empty();
-        if clear_running_always || !has_pending {
-            guard.worker_running = false;
-        }
-        has_pending
-    }
-
-    fn run_worker_loop<Clk: ClockPort>(&self, clock: &Clk) {
-        while self.sweep_pending_nonblocking(false) {
-            clock.sleep(Duration::from_millis(ORPHAN_REAPER_POLL_MS));
-        }
-    }
-
-    #[cfg(test)]
-    fn pending_len(&self) -> usize {
-        self.lock_queue().pending.len()
-    }
-}
-
-static CLI_ORPHAN_REAPER: LazyLock<Arc<OrphanReaperPool>> =
-    LazyLock::new(|| Arc::new(OrphanReaperPool::new()));
-
-fn adopt_orphan_with_spawner<Clk: ClockPort + 'static>(
-    pool: &Arc<OrphanReaperPool>,
-    handle: Box<dyn OrphanStopHandle>,
-    clock: Clk,
-    spawn_worker: &mut dyn FnMut(Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>,
-) {
-    let should_spawn = {
-        let mut guard = pool.lock_queue();
-        guard.pending.push_back(handle);
-        if guard.worker_running {
-            false
-        } else {
-            guard.worker_running = true;
-            true
-        }
-    };
-    if !should_spawn {
-        return;
-    }
-    let worker_pool = Arc::clone(pool);
-    let task: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-        worker_pool.run_worker_loop(&clock);
-    });
-    if spawn_worker(task).is_err() {
-        // Retain ownership of every still-unconfirmed handle in the shared
-        // pool rather than dropping it when thread creation fails, and reset
-        // `worker_running` so a subsequent adoption spawns the reaper.
-        let _ = pool.sweep_pending_nonblocking(true);
-    }
-}
-
-fn adopt_orphan_stop_handle<H: OrphanStopHandle + 'static>(handle: H) {
-    adopt_orphan_with_spawner(
-        &CLI_ORPHAN_REAPER,
-        Box::new(handle),
-        SystemClock::new(),
-        &mut |task| {
-            thread::Builder::new()
-                .name("symbiote-cli-orphan-reaper".to_owned())
-                .spawn(task)
-                .map(drop)
-        },
-    );
 }
 
 fn adopt_failure_stop_handle(failure: ProcessFailure) -> ProcessError {
@@ -254,7 +120,7 @@ fn adopt_failure_stop_handle(failure: ProcessFailure) -> ProcessError {
             if let Some(handle) = stop_handle
                 && handle.adopt_orphan_on_drop()
             {
-                adopt_orphan_stop_handle(handle);
+                adopt_orphan(Box::new(handle));
             }
             error
         }
@@ -397,6 +263,11 @@ impl ManagedChildPort for OsManagedChild {
         }
         Ok(())
     }
+}
+
+/// The real clock, for what gets none from its caller. Only a composition root may take it.
+pub(crate) const fn system_clock() -> SystemClock {
+    SystemClock::new()
 }
 
 /// Production [`ProcessControlPort`] backed by [`std::process::Command`],
@@ -955,7 +826,7 @@ impl<C: ManagedChildPort + Send + 'static, Clk: ClockPort> ManagedProcess<C, Clk
                 leader_probe_interval_ms: self.leader_probe_interval_ms,
                 last_leader_probe: None,
             };
-            adopt_orphan_stop_handle(orphan);
+            adopt_orphan(Box::new(orphan));
         }
     }
 }

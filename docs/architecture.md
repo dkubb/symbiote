@@ -272,6 +272,7 @@ against both `crates/symbiote-sim/src/` (`check_port_parity`) and this table
 | --- | --- | --- | --- |
 | `symbiote-adapter-cli` | `CgroupV2Fs` | `Port` | Injectable cgroup v2 filesystem operations for delegated leaf containment. |
 | `symbiote-adapter-cli` | `ManagedChildPort` | `Port` | Injectable per-child handle for leader polling, reaping, and process-group probes. |
+| `symbiote-adapter-cli` | `Orphan` | `DomainTrait` | How to end a run that nobody holds any more and whose stop is not confirmed. |
 | `symbiote-adapter-cli` | `ProcessControlPort` | `Port` | Injectable OS process spawning, stream setup, signaling, and group inspection seam. |
 | `symbiote-adapter-cli` | `ProcessRunner` | `Port` | Synchronous bounded subprocess execution seam for CLI provider commands. |
 | `symbiote-adapter-cli` | `ProcessSpawner` | `Port` | Non-blocking subprocess spawner seam for concurrent CLI worker execution. |
