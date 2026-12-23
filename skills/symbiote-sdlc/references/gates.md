@@ -42,17 +42,20 @@ Rules:
   `git_head_revision` OIDs, host platform, and exact executed results for `ci`,
   4-axis `coverage`, `verus`, and diff-scoped `rti` with 0 survivors, or an
   explicit ratified exception) or explicitly split into a named follow-up task.
-- **Pipelined Linux CI staging branches**: Linux CI (`.github/workflows/ci.yml`)
-  is the authoritative cross-platform verification gate covering Linux-only
-  process-containment paths (`target_os = "linux"`), but remote CI latency must
-  not stall parallel fan-out. Push ready batches to named staging branches
-  (`dkubb/${verb}/${slug}`) and run CI on those branches (via PR or
-  `gh workflow run ci.yml --ref <branch>`), continue running downstream parallel
-  worktrees ahead while CI executes, and fast-forward `main` only once a branch
-  turns green (recording the passing `ci_run` ID in closure notes where
-  applicable). If CI fails on a staging branch, reproduce the failure, fold the
-  fix into the commit that introduced the defect, rebase downstream branches,
-  and re-push until green before fast-forwarding `main`.
+- **Pipelined Linux CI staging branches (PR-backed)**: Linux CI
+  (`.github/workflows/ci.yml`) is the authoritative cross-platform verification
+  gate covering Linux-only process-containment paths (`target_os = "linux"`),
+  but remote CI latency must not stall parallel fan-out. Push ready batches to
+  named staging branches (`dkubb/${verb}/${slug}`) and open a GitHub pull
+  request against `main` following `.github/CONTRIBUTING.md` so `pull_request`
+  CI runs automatically and tracks the branch, commits, and checks in GitHub.
+  Continue running downstream parallel worktrees ahead while CI executes. Once
+  the PR's CI checks turn green, fast-forward local `main` and push
+  `origin/main` **before** deleting the remote staging branch so GitHub
+  automatically marks the PR as `Merged` and links `#N` on `main` commits. If
+  CI fails on a staging branch, reproduce the failure, fold the fix into the
+  commit that introduced the defect, rebase downstream branches, and
+  `--force-with-lease` push until green before fast-forwarding `main`.
 - **Canonical branch naming (`dkubb/${verb}/${slug}`)**: name every task,
   worktree, and CI staging branch `dkubb/${verb}/${slug}`, where `${verb}` is
   drawn from the closed nine-verb set (`remove`, `fix`, `move`, `rename`,
@@ -299,3 +302,34 @@ fast commit-time gates instead of running full DST sweeps on every commit:
 1. **Opt-in deep audits (never in `cargo xtask ci`)**: run `cargo xtask dst`,
    `cargo xtask dst-cov`, and `cargo xtask dst-mutants` periodically or when
    auditing oracle strength on critical modules.
+
+## 9. Gates Inside a Plan Task (`planned (T-EFF-PLAN-TASK-GATE-LOOP)`)
+
+Today `sym run-plan` treats a provider's outcome-1 completion report as the end
+of a task and does not execute task-specific verification gates defined outside
+the provider's writable scope. Planned direction (`T-EFF-PLAN-TASK-GATE-LOOP`,
+not active yet): compile each plan task as a bounded, unrolled Petri-net loop
+of work and product-executed gates:
+
+1. **Work**: a provider run receives the task, constraints, and acceptance
+   criteria and reports `done` or `not_done`.
+1. **Gates**: `done` is only a claim; it routes the token to product-executed
+   gate commands (no provider involvement).
+1. **Feedback**: if any gate fails, its output is appended to the `Context` of
+   the next bounded try.
+1. **Review** (optional, later): an adversarial review step after gates pass,
+   whose findings also route to the next try.
+1. **Exit**: only passing gates (and clean review when configured) advance the
+   token so dependent tasks become enabled.
+
+Design rules:
+
+- **Fixed bounded retries**: tries are unrolled statically into an acyclic net
+  so the loop cannot run forever; failing the final try halts cleanly while
+  preserving state.
+- **Immediate stop on `not_done`**: a `not_done` report halts without burning
+  further tries or unblocking dependents.
+- **Immutable gate authority**: the provider cannot modify its own gate
+  definitions (defined outside provider-writable paths).
+- **Net-native durability**: because each try is a Petri-net transition, the
+  event log, `--resume`, and replay cover every attempt and gate result.
