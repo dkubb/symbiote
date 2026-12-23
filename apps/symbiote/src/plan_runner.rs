@@ -37,7 +37,8 @@ use crate::status::{ContextLogTailHealth, OpenReadOnlyRegularError, open_readonl
 
 pub use self::ndjson::{
     WorkerTelemetryEvent, format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic,
-    format_interrupted_ndjson, format_steering_applied_ndjson, format_worker_telemetry_ndjson,
+    format_interrupted_ndjson, format_process_containment_ndjson, format_steering_applied_ndjson,
+    format_worker_telemetry_ndjson,
 };
 #[cfg(test)]
 use self::routing::compiled_binding_for_job;

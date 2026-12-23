@@ -8460,8 +8460,28 @@ mod streaming_telemetry_and_interrupt {
     use crate::{
         BudgetStopResumability, WorkerTelemetryEvent,
         execute_plan_with_spawner_clock_and_interrupt, format_interrupted_ndjson,
-        format_steering_applied_ndjson, format_worker_telemetry_ndjson,
+        format_process_containment_ndjson, format_steering_applied_ndjson,
+        format_worker_telemetry_ndjson,
     };
+
+    #[test]
+    fn containment_line_says_what_a_cancel_reaches() {
+        use symbiote_adapter_cli::ContainmentTier::{FullContainment, ProcessGroupOnly};
+        for (tier, name, reach) in [
+            (FullContainment, "full_containment", "kills every process"),
+            (ProcessGroupOnly, "process_group_only", "can keep running"),
+        ] {
+            let line = format_process_containment_ndjson(tier);
+            let value = serde_json::from_str::<Value>(&line).unwrap_or_default();
+            assert_eq!(value["format_version"], json!(1));
+            assert_eq!(value["event"], json!("process_containment"));
+            assert_eq!(value["containment_tier"], json!(name));
+            assert!(
+                value["diagnostic"].as_str().is_some_and(|text| text.contains(reach)),
+                "{line}"
+            );
+        }
+    }
 
     struct StreamingTestHandle {
         polls_until_done: usize,

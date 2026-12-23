@@ -1,7 +1,9 @@
 //! NDJSON progress event formatting for `symbiote run-plan`.
 
 use serde_json::{Value, json};
-use symbiote_adapter_cli::{CliFailureDiagnostic, ExitCode, ProcessExit, WorkerProgressTelemetry};
+use symbiote_adapter_cli::{
+    CliFailureDiagnostic, ContainmentTier, ExitCode, ProcessExit, WorkerProgressTelemetry,
+};
 use symbiote_adapter_llm::{CostMicros, TokenUsage};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{Fact, FailureKind, JobId, SessionId};
@@ -373,6 +375,31 @@ pub fn format_steering_applied_ndjson(
         "steering_state": steering_state.as_str(),
         "pending_guidance_count": pending_guidance_count,
         "guidance": guidance.map(SteeringGuidance::as_str),
+    })
+    .to_string()
+}
+
+/// Format the process containment enforced for every worker of this run as a
+/// single-line NDJSON notification.
+///
+/// Under [`ContainmentTier::ProcessGroupOnly`] a confirmed stop or an
+/// acknowledged cancel does not prove that every descendant is dead, so the
+/// diagnostic says what can survive.
+#[must_use]
+pub fn format_process_containment_ndjson(tier: ContainmentTier) -> String {
+    let diagnostic = match tier {
+        ContainmentTier::FullContainment => {
+            "cancel kills every process in the cgroup of a worker, including descendants that start a new session"
+        }
+        ContainmentTier::ProcessGroupOnly => {
+            "cancel stops only the process group of a worker; a descendant that starts a new session can keep running"
+        }
+    };
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
+        "event": "process_containment",
+        "containment_tier": tier.as_str(),
+        "diagnostic": diagnostic,
     })
     .to_string()
 }

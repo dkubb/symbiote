@@ -303,15 +303,31 @@ fn execute_cli_command_with_system(
 ) -> Result<String, AppError> {
     let clock = SystemClock::new();
     if let CliCommand::RunPlan(opts) = command {
+        let spawner = match opts.execution_mode {
+            ExecutionMode::Execute => StdProcessRunner::with_detected_containment(clock),
+            ExecutionMode::DryRun => StdProcessRunner::with_clock(clock),
+        };
+        // Reported before the first progress line, so a dry run or a plan that
+        // fails to load writes no progress.
+        let mut containment = Some(format_process_containment_ndjson(spawner.containment_tier()));
         let output = execute_plan_with_spawner_clock_and_interrupt(
             opts,
-            StdProcessRunner::with_clock(clock),
+            spawner,
             clock,
             interrupt,
             system_clock_sleep,
-            progress,
+            |line: &str| {
+                if let Some(first) = containment.take() {
+                    progress(&first);
+                }
+                progress(line);
+            },
         )?;
         Ok(format_plan_execution_output(&output, opts.format))
+    } else if matches!(command, CliCommand::Run(_)) {
+        let mut runner = StdProcessRunner::with_detected_containment(clock);
+        progress(&format_process_containment_ndjson(runner.containment_tier()));
+        execute_command_dyn(command, &mut runner, &system_env_var)
     } else {
         let mut runner = StdProcessRunner::with_clock(clock);
         execute_command_dyn(command, &mut runner, &system_env_var)
@@ -344,8 +360,8 @@ pub use crate::plan_runner::{
     build_plan_router, execute_plan_with_spawner_and_clock,
     execute_plan_with_spawner_clock_and_interrupt, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, format_interrupted_ndjson,
-    format_steering_applied_ndjson, format_worker_telemetry_ndjson, load_and_compile_plan,
-    validate_concurrent_write_workdirs,
+    format_process_containment_ndjson, format_steering_applied_ndjson,
+    format_worker_telemetry_ndjson, load_and_compile_plan, validate_concurrent_write_workdirs,
 };
 pub use crate::provenance::{
     GitCommitOid, MAX_PROVENANCE_ARTIFACT_BYTES, MAX_PROVENANCE_LOG_BYTES,

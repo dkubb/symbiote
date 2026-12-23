@@ -6130,6 +6130,65 @@ fn app_37_resume_refuses_damaged_reconciliation_rationale_without_writing() {
     assert_eq!(checked, Some(()));
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-38`).
+///
+/// Single `sym run` reports its process containment tier before returning
+/// configuration errors.
+#[test]
+fn app_38_single_run_reports_containment_before_a_configuration_error() {
+    let out = Command::new(env!("CARGO_BIN_EXE_sym"))
+        .env_remove("OPENRESPONSES_BASE_URL")
+        .env_remove("OPENAI_BASE_URL")
+        .args(["run", "--provider", "openresponses", "--goal", "probe"])
+        .output();
+    let checked = out.ok().and_then(|out| {
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains("OPENRESPONSES_BASE_URL"), "{stderr}");
+        let first: Value = serde_json::from_str(stderr.lines().next()?).ok()?;
+        assert_eq!(first["event"], json!("process_containment"));
+        Some(())
+    });
+    assert_eq!(checked, Some(()));
+}
+
+/// After cancellation, a worker descendant that started its own session is
+/// either dead or the run disclosed upfront that such a descendant can survive.
+#[cfg(unix)]
+fn assert_setsid_descendant_stopped_or_disclosed(
+    ndjson_values: &[Value],
+    session_pid_file: &std::path::Path,
+) -> Option<()> {
+    let pid = fs::read_to_string(session_pid_file).ok()?;
+    // A probe that cannot run counts as alive, so it can never hide a survivor.
+    let is_alive = || {
+        Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_or(true, |status| status.success())
+    };
+    // A killed orphan stays visible to `kill -0` until init reaps it.
+    for _ in 0..50 {
+        if !is_alive() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let survived = is_alive();
+    let disclosed = ndjson_values.first().is_some_and(|val| {
+        val["format_version"] == json!(1)
+            && val["event"] == json!("process_containment")
+            && val["containment_tier"] == json!("process_group_only")
+            && val["diagnostic"].as_str().is_some_and(|text| text.contains("can keep running"))
+    });
+    assert!(
+        !survived || disclosed,
+        "a setsid descendant survived cancel and sym did not disclose the containment limit"
+    );
+    Some(())
+}
+
 #[cfg(unix)]
 fn assert_app_38_sigterm_drains_live_sym_process(dir: &std::path::Path) -> Option<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -6142,9 +6201,12 @@ fn assert_app_38_sigterm_drains_live_sym_process(dir: &std::path::Path) -> Optio
 
     let pid_file = dir.join("worker.pid");
     let env_file = dir.join("worker.env");
+    let session_pid_file = dir.join("session.pid");
+    // The descendant exits by itself once the scenario directory is gone.
     let fake_agy = bin_dir.join("agy");
     let script = format!(
-        "#!/bin/sh\nprintf '%s' \"${{CARGO_TARGET_DIR:-}}\" > \"{}\"\nprintf 'working\\n' >&2\nprintf '%s' \"$$\" > \"{}\"\nsleep 30\n",
+        "#!/bin/sh\nf='{}'\nperl -MPOSIX -e 'POSIX::setsid() > 0 or die; open(F, \">\", \"$ARGV[0].tmp\") or die; print F $$; close F; rename(\"$ARGV[0].tmp\", $ARGV[0]); for (1..3000) {{ last unless -e $ARGV[0]; select undef, undef, undef, 0.01 }}' \"$f\" </dev/null >/dev/null 2>&1 &\nn=0; while [ ! -f \"$f\" ] && [ $n -lt 400 ]; do sleep 0.01; n=$((n+1)); done\nprintf '%s' \"${{CARGO_TARGET_DIR:-}}\" > \"{}\"\nprintf 'working\\n' >&2\nprintf '%s' \"$$\" > \"{}\"\nsleep 30\n",
+        session_pid_file.display(),
         env_file.display(),
         pid_file.display()
     );
@@ -6216,6 +6278,7 @@ fn assert_app_38_sigterm_drains_live_sym_process(dir: &std::path::Path) -> Optio
     assert!(ndjson_values.iter().any(|val| {
         val["format_version"] == json!(1) && val["event"] == json!("worker_telemetry")
     }));
+    assert_setsid_descendant_stopped_or_disclosed(&ndjson_values, &session_pid_file)?;
     assert!(ndjson_values.iter().any(|val| {
         val["format_version"] == json!(1)
             && val["event"] == json!("steering_applied")
