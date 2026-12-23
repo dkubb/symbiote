@@ -667,6 +667,14 @@ impl<Item> PendingWorkerReport<Item> {
     }
 }
 
+/// How a pending report was settled, so that it may leave the queue.
+enum SettledReport {
+    /// It was accepted or refused in the log.
+    Processed(TickOutcome),
+    /// It is not recorded, see [`is_capped_droppable_report`].
+    Dropped,
+}
+
 /// Thin steppable `Runtime` `Coordinator` connecting `ExecutionState`, `Scheduler`, and effect ports.
 ///
 /// Contains zero Tokio, network, or filesystem I/O; every effect flows through
@@ -1800,29 +1808,20 @@ where
                 let seq = self.worker.unacknowledged_report_seq();
                 self.pending_reports.push_back(PendingWorkerReport::new(polled, seq, false));
             }
-            let Some(pending) = self.pending_reports.pop_front() else {
-                break;
-            };
-            if is_capped_droppable_report(self.persisted.view(), &pending.report) {
-                if let Err(err) =
-                    persist_consumed_cursor(&mut self.persisted, &pending.report, pending.seq)
-                {
-                    self.pending_reports.push_front(pending);
-                    return Err(err);
-                }
-                self.acknowledge_pending_report(&pending);
-                dropped_capped += 1;
-                if dropped_capped >= MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
-                    let diagnosis = self.diagnose_without_mutation();
-                    if diagnosis == TickOutcome::Idle && self.has_ready_structural_work() {
-                        skip_orphan_sweep = true;
-                        break;
-                    }
-                    return Ok(Some(diagnosis));
-                }
-                continue;
+            match self.settle_front_report()? {
+                None => break,
+                Some(SettledReport::Processed(outcome)) => return Ok(Some(outcome)),
+                Some(SettledReport::Dropped) => {}
             }
-            return self.process_pending_report(pending).map(Some);
+            dropped_capped += 1;
+            if dropped_capped >= MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
+                let diagnosis = self.diagnose_without_mutation();
+                if diagnosis == TickOutcome::Idle && self.has_ready_structural_work() {
+                    skip_orphan_sweep = true;
+                    break;
+                }
+                return Ok(Some(diagnosis));
+            }
         }
 
         if !skip_orphan_sweep && let Some((witness, command)) = self.next_unowned_recovered_job() {
@@ -1976,75 +1975,73 @@ where
         Ok(Some(TickOutcome::Progressed(accepted)))
     }
 
-    fn process_pending_report(
-        &mut self,
-        mut pending: PendingWorkerReport<Item>,
-    ) -> Result<TickOutcome, RuntimeError> {
-        let log = self.persisted.view().event_log();
-        if log.len() >= log.max_events().as_usize() {
+    /// Settle the oldest pending report, if there is one.
+    ///
+    /// This is the only place that takes a report out of the queue. The functions that settle
+    /// it borrow it, so none of them can lose it, and after any error it is in front again.
+    fn settle_front_report(&mut self) -> Result<Option<SettledReport>, RuntimeError> {
+        let Some(mut pending) = self.pending_reports.pop_front() else {
+            return Ok(None);
+        };
+        let settled = self.settle_report(&mut pending);
+        if settled.is_err() {
             self.pending_reports.push_front(pending);
-            return Err(RuntimeError::EventLogCapacityExceeded);
         }
-        let (command, resolved_pattern) = match translate_worker_report(
+        settled.map(Some)
+    }
+
+    fn settle_report(
+        &mut self,
+        pending: &mut PendingWorkerReport<Item>,
+    ) -> Result<SettledReport, RuntimeError> {
+        if is_capped_droppable_report(self.persisted.view(), &pending.report) {
+            persist_consumed_cursor(&mut self.persisted, &pending.report, pending.seq)?;
+            self.acknowledge_pending_report(pending);
+            return Ok(SettledReport::Dropped);
+        }
+        self.ensure_event_log_capacity()?;
+        let (command, resolved_pattern) = translate_worker_report(
             &self.persisted,
             &self.catalog,
             &mut self.contexts,
             &mut self.context_sink,
             &pending.report,
-        ) {
-            Ok(translated) => translated,
-            Err(err) => {
-                self.pending_reports.push_front(pending);
-                return Err(err);
-            }
-        };
-        let event_id = match pending.ensure_event_id(&mut self.env) {
-            Ok(event_id) => event_id,
-            Err(err) => {
-                self.pending_reports.push_front(pending);
-                return Err(err);
-            }
-        };
+        )?;
+        let event_id = pending.ensure_event_id(&mut self.env)?;
         self.admit_pending_worker_command(pending, event_id, command, resolved_pattern)
+            .map(SettledReport::Processed)
     }
 
     fn admit_pending_worker_command(
         &mut self,
-        mut pending: PendingWorkerReport<Item>,
+        pending: &mut PendingWorkerReport<Item>,
         event_id: EventId,
         command: Command,
         resolved_pattern: Option<(PatternId, PatternVersion)>,
     ) -> Result<TickOutcome, RuntimeError> {
         let report_job = pending.report.job_id();
-        let result = match self.admit_worker_command_with_id(
-            &pending,
-            event_id,
-            command,
-            resolved_pattern,
-        ) {
-            Err((RuntimeError::Store(err), PersistErrorOrigin::AcceptedJobSucceeded))
-                if err.is_permanent_record_error() =>
-            {
-                self.admit_worker_command_with_id(
-                    &pending,
-                    event_id,
-                    Command::ReportFailure {
-                        job: report_job,
-                        reason: FailureKind::ValidationRejected,
-                    },
-                    None,
-                )
-                .map_err(|(fallback_err, _)| fallback_err)
-            }
-            Err((err, _)) => Err(err),
-            Ok(outcome) => Ok(outcome),
-        };
-        if let Err(ref err) = result {
-            if matches!(err, RuntimeError::Store(StoreError::DuplicateEvent(dup)) if *dup == event_id)
-            {
-                pending.event_id = None;
-            }
-            self.pending_reports.push_front(pending);
+        let result =
+            match self.admit_worker_command_with_id(pending, event_id, command, resolved_pattern) {
+                Err((RuntimeError::Store(err), PersistErrorOrigin::AcceptedJobSucceeded))
+                    if err.is_permanent_record_error() =>
+                {
+                    self.admit_worker_command_with_id(
+                        pending,
+                        event_id,
+                        Command::ReportFailure {
+                            job: report_job,
+                            reason: FailureKind::ValidationRejected,
+                        },
+                        None,
+                    )
+                    .map_err(|(fallback_err, _)| fallback_err)
+                }
+                Err((err, _)) => Err(err),
+                Ok(outcome) => Ok(outcome),
+            };
+        if matches!(&result, Err(RuntimeError::Store(StoreError::DuplicateEvent(dup))) if *dup == event_id)
+        {
+            pending.event_id = None;
         }
         result
     }
