@@ -1,0 +1,725 @@
+//! Strict fast-forward GitHub pull request merger for `cargo xtask merge-pr`.
+//!
+//! Verifies all GitHub PR state, review, mergeability, status-check, branch-rule,
+//! exact-SHA, and Git fast-forward ancestry invariants fail-closed before pushing
+//! the exact PR head commit SHA onto the target base branch without rewriting
+//! commits or triggering duplicate CI builds.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Command;
+
+use serde::Deserialize;
+
+use crate::domain::{
+    FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
+    PrReviewDecision, PrState, PullRequestNumber,
+};
+
+const DEFAULT_REMOTE: &str = "origin";
+
+const PR_VIEW_JSON_FIELDS: &str = "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+
+const USAGE_HINT: &str =
+    "usage: cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]";
+
+/// Parsed arguments for `cargo xtask merge-pr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergePrArgs {
+    pub(crate) pr_number: PullRequestNumber,
+    pub(crate) expected_base: Option<GitBranchName>,
+    pub(crate) remote: GitRemoteName,
+    pub(crate) dry_run: bool,
+}
+
+/// Captured stdout, stderr, and exit status from an external `git` or `gh` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandOutput {
+    pub(crate) status_code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+impl CommandOutput {
+    #[must_use]
+    pub(crate) const fn success(&self) -> bool {
+        matches!(self.status_code, Some(0))
+    }
+}
+
+/// Testable command-execution seam for `git` and `gh` invocations.
+pub(crate) trait CommandRunner {
+    fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String>;
+}
+
+struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&mut self, program: &str, args: &[&str], cwd: &Path) -> Result<CommandOutput, String> {
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .map_err(|err| format!("failed to spawn `{program}`: {err}"))?;
+        Ok(CommandOutput {
+            status_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Normalized status check entry from GitHub `statusCheckRollup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StatusCheck {
+    CheckRun { name: String, status: String, conclusion: String },
+    StatusContext { context: String, state: String },
+}
+
+/// Validated GitHub pull request snapshot returned by `gh pr view`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PullRequestSnapshot {
+    pub(crate) number: PullRequestNumber,
+    pub(crate) url: String,
+    pub(crate) state: PrState,
+    pub(crate) is_draft: bool,
+    pub(crate) base_ref_name: GitBranchName,
+    pub(crate) head_ref_name: GitBranchName,
+    pub(crate) head_ref_oid: FullGitSha,
+    pub(crate) mergeable: PrMergeableState,
+    pub(crate) merge_state_status: PrMergeStateStatus,
+    pub(crate) review_decision: Option<PrReviewDecision>,
+    pub(crate) status_checks: Vec<StatusCheck>,
+}
+
+/// Verified outcome of a `cargo xtask merge-pr` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MergePrOutcome {
+    pub(crate) pr_number: PullRequestNumber,
+    pub(crate) pr_url: String,
+    pub(crate) remote: GitRemoteName,
+    pub(crate) base_branch: GitBranchName,
+    pub(crate) head_branch: GitBranchName,
+    pub(crate) old_base_sha: FullGitSha,
+    pub(crate) new_head_sha: FullGitSha,
+    pub(crate) passed_checks: usize,
+    pub(crate) required_checks: usize,
+    pub(crate) dry_run: bool,
+    pub(crate) local_branch_fast_forwarded: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPullRequest {
+    number: u32,
+    url: String,
+    state: String,
+    #[serde(rename = "isDraft")]
+    is_draft: bool,
+    #[serde(rename = "baseRefName")]
+    base_ref_name: String,
+    #[serde(rename = "headRefName")]
+    head_ref_name: String,
+    #[serde(rename = "headRefOid")]
+    head_ref_oid: String,
+    mergeable: String,
+    #[serde(rename = "mergeStateStatus")]
+    merge_state_status: String,
+    #[serde(rename = "reviewDecision", default)]
+    review_decision: String,
+    #[serde(rename = "statusCheckRollup", default)]
+    status_check_rollup: Vec<RawStatusCheck>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStatusCheck {
+    #[serde(rename = "__typename", default)]
+    typename: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBranchRule {
+    #[serde(rename = "type")]
+    rule_type: String,
+    #[serde(default)]
+    parameters: Option<RawRuleParameters>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRuleParameters {
+    #[serde(default)]
+    required_status_checks: Vec<RawRequiredStatusCheck>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRequiredStatusCheck {
+    context: String,
+}
+
+/// Entrypoint for `cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]`.
+pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    let mut runner = SystemCommandRunner;
+    run_and_print(repo_root, extra_args, &mut runner)
+}
+
+pub(crate) fn run_and_print(
+    repo_root: &Path,
+    extra_args: &[String],
+    runner: &mut impl CommandRunner,
+) -> Result<(), String> {
+    let outcome = run_with_runner(repo_root, extra_args, runner)?;
+    print!("{}", format_outcome(&outcome));
+    Ok(())
+}
+
+/// Parse CLI arguments for `cargo xtask merge-pr`.
+pub(crate) fn parse_args(extra_args: &[String]) -> Result<MergePrArgs, String> {
+    let mut pr_number: Option<PullRequestNumber> = None;
+    let mut expected_base: Option<GitBranchName> = None;
+    let mut raw_remote: Option<&str> = None;
+    let mut dry_run = false;
+
+    let mut idx = 0usize;
+    while idx < extra_args.len() {
+        let arg = extra_args[idx].as_str();
+        if arg == "--dry-run" {
+            dry_run = true;
+            idx += 1;
+        } else if arg == "--base" {
+            let value = extra_args
+                .get(idx + 1)
+                .ok_or_else(|| format!("`--base` requires a branch name ({USAGE_HINT})"))?;
+            set_expected_base(&mut expected_base, value)?;
+            idx += 2;
+        } else if let Some(value) = arg.strip_prefix("--base=") {
+            set_expected_base(&mut expected_base, value)?;
+            idx += 1;
+        } else if arg == "--remote" {
+            let value = extra_args
+                .get(idx + 1)
+                .ok_or_else(|| format!("`--remote` requires a remote name ({USAGE_HINT})"))?;
+            set_raw_remote(&mut raw_remote, value)?;
+            idx += 2;
+        } else if let Some(value) = arg.strip_prefix("--remote=") {
+            set_raw_remote(&mut raw_remote, value)?;
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown `merge-pr` option `{arg}` ({USAGE_HINT})"));
+        } else {
+            if pr_number.is_some() {
+                return Err(format!(
+                    "unexpected extra argument `{arg}`; specify only one `<PR>` number ({USAGE_HINT})"
+                ));
+            }
+            let parsed = arg.trim().parse::<PullRequestNumber>().map_err(|err| {
+                format!("invalid pull request number `{arg}`: {err} ({USAGE_HINT})")
+            })?;
+            pr_number = Some(parsed);
+            idx += 1;
+        }
+    }
+
+    let pr_number =
+        pr_number.ok_or_else(|| format!("missing required `<PR>` number ({USAGE_HINT})"))?;
+    let remote_name = raw_remote.unwrap_or(DEFAULT_REMOTE);
+    let remote = GitRemoteName::try_new(remote_name.to_owned())
+        .map_err(|err| format!("invalid `--remote` name `{remote_name}`: {err}"))?;
+
+    Ok(MergePrArgs { pr_number, expected_base, remote, dry_run })
+}
+
+fn set_expected_base(slot: &mut Option<GitBranchName>, raw: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate `--base` option ({USAGE_HINT})"));
+    }
+    let branch = GitBranchName::try_new(raw.to_owned())
+        .map_err(|err| format!("invalid `--base` branch `{raw}`: {err}"))?;
+    *slot = Some(branch);
+    Ok(())
+}
+
+fn set_raw_remote<'a>(slot: &mut Option<&'a str>, raw: &'a str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate `--remote` option ({USAGE_HINT})"));
+    }
+    *slot = Some(raw);
+    Ok(())
+}
+
+/// Parse validated pull request metadata from `gh pr view --json ...` output.
+pub(crate) fn parse_pr_snapshot(raw_json: &str) -> Result<PullRequestSnapshot, String> {
+    let raw: RawPullRequest = serde_json::from_str(raw_json)
+        .map_err(|err| format!("failed to parse `gh pr view` JSON: {err}"))?;
+
+    let number = PullRequestNumber::from_u32(raw.number).ok_or_else(|| {
+        format!("invalid pull request number `{}` in `gh pr view` JSON", raw.number)
+    })?;
+    let url = raw.url.trim().to_owned();
+    if url.is_empty() {
+        return Err("`gh pr view` returned an empty pull request `url`".to_owned());
+    }
+    let state = PrState::parse(raw.state.trim())
+        .map_err(|err| format!("unsupported PR `state` `{}`: {err}", raw.state))?;
+    let base_ref_name = GitBranchName::try_new(raw.base_ref_name.clone())
+        .map_err(|err| format!("invalid PR `baseRefName` `{}`: {err}", raw.base_ref_name))?;
+    let head_ref_name = GitBranchName::try_new(raw.head_ref_name.clone())
+        .map_err(|err| format!("invalid PR `headRefName` `{}`: {err}", raw.head_ref_name))?;
+    let head_ref_oid = FullGitSha::try_new(raw.head_ref_oid.trim().to_ascii_lowercase())
+        .map_err(|err| format!("invalid PR `headRefOid` `{}`: {err}", raw.head_ref_oid))?;
+    let mergeable = PrMergeableState::parse(raw.mergeable.trim())
+        .map_err(|err| format!("unsupported PR `mergeable` state `{}`: {err}", raw.mergeable))?;
+    let merge_state_status =
+        PrMergeStateStatus::parse(raw.merge_state_status.trim()).map_err(|err| {
+            format!("unsupported PR `mergeStateStatus` `{}`: {err}", raw.merge_state_status)
+        })?;
+    let review_decision = if raw.review_decision.trim().is_empty() {
+        None
+    } else {
+        Some(PrReviewDecision::parse(raw.review_decision.trim()).map_err(|err| {
+            format!("unsupported PR `reviewDecision` `{}`: {err}", raw.review_decision)
+        })?)
+    };
+
+    let mut status_checks = Vec::with_capacity(raw.status_check_rollup.len());
+    for entry in raw.status_check_rollup {
+        match entry.typename.trim() {
+            "CheckRun" => {
+                let name = entry.name.trim().to_owned();
+                if name.is_empty() {
+                    return Err(
+                        "`statusCheckRollup` contains a `CheckRun` with an empty `name`".to_owned()
+                    );
+                }
+                status_checks.push(StatusCheck::CheckRun {
+                    name,
+                    status: entry.status.trim().to_ascii_uppercase(),
+                    conclusion: entry.conclusion.trim().to_ascii_uppercase(),
+                });
+            }
+            "StatusContext" => {
+                let context = entry.context.trim().to_owned();
+                if context.is_empty() {
+                    return Err(
+                        "`statusCheckRollup` contains a `StatusContext` with an empty `context`"
+                            .to_owned(),
+                    );
+                }
+                status_checks.push(StatusCheck::StatusContext {
+                    context,
+                    state: entry.state.trim().to_ascii_uppercase(),
+                });
+            }
+            other => {
+                return Err(format!(
+                    "unsupported `statusCheckRollup` entry type `{other}` (expected `CheckRun` or `StatusContext`)"
+                ));
+            }
+        }
+    }
+
+    Ok(PullRequestSnapshot {
+        number,
+        url,
+        state,
+        is_draft: raw.is_draft,
+        base_ref_name,
+        head_ref_name,
+        head_ref_oid,
+        mergeable,
+        merge_state_status,
+        review_decision,
+        status_checks,
+    })
+}
+
+/// Parse required status check context names from GitHub's
+/// `GET /repos/{owner}/{repo}/rules/branches/{branch}` response JSON.
+pub(crate) fn parse_required_checks_from_branch_rules(
+    raw_json: &str,
+) -> Result<BTreeSet<String>, String> {
+    let rules: Vec<RawBranchRule> = serde_json::from_str(raw_json)
+        .map_err(|err| format!("failed to parse GitHub branch rules JSON: {err}"))?;
+    let mut required = BTreeSet::new();
+    for rule in rules {
+        if rule.rule_type != "required_status_checks" {
+            continue;
+        }
+        if let Some(params) = rule.parameters {
+            for check in params.required_status_checks {
+                let ctx = check.context.trim();
+                if !ctx.is_empty() {
+                    required.insert(ctx.to_owned());
+                }
+            }
+        }
+    }
+    Ok(required)
+}
+
+/// Percent-encode a validated [`GitBranchName`] for use as a single GitHub REST path segment.
+#[must_use]
+pub(crate) fn encode_branch_path_segment(branch: &GitBranchName) -> String {
+    branch.as_str().replace('/', "%2F")
+}
+
+/// Validate that a pull request satisfies all fail-closed GitHub readiness
+/// invariants before attempting a fast-forward push.
+pub(crate) fn evaluate_pr_readiness(
+    snapshot: &PullRequestSnapshot,
+    expected_base: Option<&GitBranchName>,
+    required_checks: &BTreeSet<String>,
+) -> Result<usize, String> {
+    let pr = snapshot.number;
+    if let Some(expected) = expected_base
+        && snapshot.base_ref_name != *expected
+    {
+        return Err(format!(
+            "PR #{pr} targets base branch `{}`, which does not match `--base {}`",
+            snapshot.base_ref_name, expected,
+        ));
+    }
+    if snapshot.state != PrState::Open {
+        return Err(format!("PR #{pr} is `{}`, not `OPEN`", snapshot.state.as_str()));
+    }
+    if snapshot.is_draft {
+        return Err(format!("PR #{pr} is still a draft"));
+    }
+    if snapshot.mergeable != PrMergeableState::Mergeable {
+        return Err(format!(
+            "PR #{pr} mergeable state is `{}`, expected `MERGEABLE`",
+            snapshot.mergeable.as_str(),
+        ));
+    }
+    if let Some(decision) = snapshot.review_decision
+        && decision.blocks_merge()
+    {
+        return Err(format!("PR #{pr} review decision `{}` blocks merge", decision.as_str()));
+    }
+    if !snapshot.merge_state_status.is_ready_for_ff() {
+        return Err(format!(
+            "PR #{pr} mergeStateStatus is `{}`, expected `CLEAN` or `HAS_HOOKS`",
+            snapshot.merge_state_status.as_str(),
+        ));
+    }
+    if snapshot.status_checks.is_empty() {
+        return Err(format!(
+            "PR #{pr} has no status checks recorded on `{}`; refusing to fast-forward unverified commits",
+            snapshot.head_ref_oid,
+        ));
+    }
+
+    let mut passing_checks = BTreeSet::new();
+    for check in &snapshot.status_checks {
+        match check {
+            StatusCheck::CheckRun { name, status, conclusion } => {
+                if status != "COMPLETED" {
+                    return Err(format!(
+                        "PR #{pr} check `{name}` is `{status}` (expected `COMPLETED`/`SUCCESS`)"
+                    ));
+                }
+                if conclusion != "SUCCESS" {
+                    return Err(format!(
+                        "PR #{pr} check `{name}` concluded with `{conclusion}` (expected `SUCCESS`)"
+                    ));
+                }
+                passing_checks.insert(name.as_str());
+            }
+            StatusCheck::StatusContext { context, state } => {
+                if state != "SUCCESS" {
+                    return Err(format!(
+                        "PR #{pr} status context `{context}` is `{state}` (expected `SUCCESS`)"
+                    ));
+                }
+                passing_checks.insert(context.as_str());
+            }
+        }
+    }
+
+    let missing_required: Vec<&str> = required_checks
+        .iter()
+        .filter(|req| !passing_checks.contains(req.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !missing_required.is_empty() {
+        return Err(format!(
+            "PR #{pr} is missing required branch-rule status check(s) for `{}`: {}",
+            snapshot.base_ref_name,
+            missing_required.join(", "),
+        ));
+    }
+
+    Ok(snapshot.status_checks.len())
+}
+
+/// Execute `merge-pr` with an injected [`CommandRunner`].
+pub(crate) fn run_with_runner(
+    repo_root: &Path,
+    extra_args: &[String],
+    runner: &mut impl CommandRunner,
+) -> Result<MergePrOutcome, String> {
+    let args = parse_args(extra_args)?;
+    let pr_str = args.pr_number.to_string();
+
+    let pr_json = run_checked(
+        runner,
+        "gh",
+        &["pr", "view", &pr_str, "--json", PR_VIEW_JSON_FIELDS],
+        repo_root,
+    )?;
+    let snapshot = parse_pr_snapshot(&pr_json)?;
+    if snapshot.number != args.pr_number {
+        return Err(format!(
+            "`gh pr view {pr_str}` returned mismatched PR number `#{}`",
+            snapshot.number
+        ));
+    }
+
+    let repo_nwo = parse_repo_nwo(&run_checked(
+        runner,
+        "gh",
+        &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+        repo_root,
+    )?)?;
+    let rules_endpoint = format!(
+        "repos/{repo_nwo}/rules/branches/{}",
+        encode_branch_path_segment(&snapshot.base_ref_name)
+    );
+    let rules_json = run_checked(runner, "gh", &["api", &rules_endpoint], repo_root)?;
+    let required_checks = parse_required_checks_from_branch_rules(&rules_json)?;
+
+    let passed_checks =
+        evaluate_pr_readiness(&snapshot, args.expected_base.as_ref(), &required_checks)?;
+
+    let (old_base_sha, fetched_head_sha) =
+        fetch_and_verify_fast_forward_shas(runner, repo_root, &args, &snapshot)?;
+
+    let local_branch_fast_forwarded = if args.dry_run {
+        false
+    } else {
+        let push_refspec = format!("{fetched_head_sha}:refs/heads/{}", snapshot.base_ref_name);
+        drop(run_checked(
+            runner,
+            "git",
+            &["push", args.remote.as_str(), &push_refspec],
+            repo_root,
+        )?);
+        sync_local_checkout_if_on_clean_base(
+            runner,
+            repo_root,
+            &args.remote,
+            &snapshot.base_ref_name,
+            &fetched_head_sha,
+        )?
+    };
+
+    Ok(MergePrOutcome {
+        pr_number: snapshot.number,
+        pr_url: snapshot.url,
+        remote: args.remote,
+        base_branch: snapshot.base_ref_name,
+        head_branch: snapshot.head_ref_name,
+        old_base_sha,
+        new_head_sha: fetched_head_sha,
+        passed_checks,
+        required_checks: required_checks.len(),
+        dry_run: args.dry_run,
+        local_branch_fast_forwarded,
+    })
+}
+
+fn fetch_and_verify_fast_forward_shas(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    args: &MergePrArgs,
+    snapshot: &PullRequestSnapshot,
+) -> Result<(FullGitSha, FullGitSha), String> {
+    let base_refspec = format!("refs/heads/{}", snapshot.base_ref_name);
+    drop(run_checked(
+        runner,
+        "git",
+        &["fetch", "--no-tags", args.remote.as_str(), &base_refspec],
+        repo_root,
+    )?);
+    let old_base_sha = parse_fetched_sha(
+        &run_checked(runner, "git", &["rev-parse", "FETCH_HEAD"], repo_root)?,
+        &format!("{}/{}", args.remote, snapshot.base_ref_name),
+    )?;
+
+    let pr_refspec = format!("refs/pull/{}/head", args.pr_number);
+    drop(run_checked(
+        runner,
+        "git",
+        &["fetch", "--no-tags", args.remote.as_str(), &pr_refspec],
+        repo_root,
+    )?);
+    let fetched_head_sha = parse_fetched_sha(
+        &run_checked(runner, "git", &["rev-parse", "FETCH_HEAD"], repo_root)?,
+        &pr_refspec,
+    )?;
+
+    if fetched_head_sha != snapshot.head_ref_oid {
+        return Err(format!(
+            "PR #{} head moved during verification: GitHub reported `{}`, but `{pr_refspec}` resolved to `{fetched_head_sha}`",
+            args.pr_number, snapshot.head_ref_oid,
+        ));
+    }
+    if old_base_sha == fetched_head_sha {
+        return Err(format!(
+            "`{}/{}` is already at `{fetched_head_sha}`; nothing to fast-forward",
+            args.remote, snapshot.base_ref_name,
+        ));
+    }
+
+    verify_fast_forward_ancestry(
+        runner,
+        repo_root,
+        args.pr_number,
+        &args.remote,
+        &snapshot.base_ref_name,
+        &old_base_sha,
+        &fetched_head_sha,
+    )?;
+
+    Ok((old_base_sha, fetched_head_sha))
+}
+
+/// Render a human-readable summary of a completed or dry-run `merge-pr` execution.
+#[must_use]
+pub(crate) fn format_outcome(outcome: &MergePrOutcome) -> String {
+    let old_short = &outcome.old_base_sha.as_str()[..9];
+    let new_short = &outcome.new_head_sha.as_str()[..9];
+    let push_cmd = format!(
+        "git push {} {}:refs/heads/{}",
+        outcome.remote, outcome.new_head_sha, outcome.base_branch
+    );
+    if outcome.dry_run {
+        format!(
+            "merge-pr (dry-run): PR #{} ({}) verified for strict fast-forward\n  base: {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  push: {push_cmd}\n",
+            outcome.pr_number,
+            outcome.pr_url,
+            outcome.remote,
+            outcome.base_branch,
+            outcome.head_branch,
+            outcome.new_head_sha,
+            outcome.passed_checks,
+            outcome.required_checks,
+        )
+    } else {
+        let local_note = if outcome.local_branch_fast_forwarded {
+            format!("fast-forwarded local `{}` to `{new_short}`", outcome.base_branch)
+        } else {
+            "left local checkout unchanged (not on a clean target base branch)".to_owned()
+        };
+        format!(
+            "merge-pr: fast-forwarded PR #{} ({}) onto {}/{} ({old_short} -> {new_short})\n  head: {} ({})\n  checks: {} passed ({} required by branch rules)\n  local: {local_note}\n",
+            outcome.pr_number,
+            outcome.pr_url,
+            outcome.remote,
+            outcome.base_branch,
+            outcome.head_branch,
+            outcome.new_head_sha,
+            outcome.passed_checks,
+            outcome.required_checks,
+        )
+    }
+}
+
+fn run_checked(
+    runner: &mut impl CommandRunner,
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+) -> Result<String, String> {
+    let output = runner.run(program, args, cwd)?;
+    if !output.success() {
+        let detail = if output.stderr.trim().is_empty() {
+            output.stdout.trim()
+        } else {
+            output.stderr.trim()
+        };
+        return Err(format!("`{program} {}` failed: {detail}", args.join(" ")));
+    }
+    Ok(output.stdout)
+}
+
+fn parse_repo_nwo(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return Err(format!(
+            "`gh repo view` returned invalid repository slug `{trimmed}` (expected `owner/repo`)"
+        ));
+    };
+    if owner.is_empty()
+        || repo.is_empty()
+        || repo.contains('/')
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "`gh repo view` returned invalid repository slug `{trimmed}` (expected `owner/repo`)"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_fetched_sha(raw: &str, label: &str) -> Result<FullGitSha, String> {
+    FullGitSha::try_new(raw.trim().to_ascii_lowercase()).map_err(|err| {
+        format!("invalid commit SHA resolved for `{label}` (`{}`): {err}", raw.trim())
+    })
+}
+
+fn verify_fast_forward_ancestry(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    pr_number: PullRequestNumber,
+    remote: &GitRemoteName,
+    base_branch: &GitBranchName,
+    old_base_sha: &FullGitSha,
+    fetched_head_sha: &FullGitSha,
+) -> Result<(), String> {
+    let output = runner.run(
+        "git",
+        &["merge-base", "--is-ancestor", old_base_sha.as_str(), fetched_head_sha.as_str()],
+        repo_root,
+    )?;
+    match output.status_code {
+        Some(0) => Ok(()),
+        Some(1) => Err(format!(
+            "PR #{pr_number} head `{fetched_head_sha}` is not a fast-forward descendant of `{remote}/{base_branch}` (`{old_base_sha}`); rebase or merge `{base_branch}` into the PR branch first"
+        )),
+        _ => Err(format!("`git merge-base --is-ancestor` failed: {}", output.stderr.trim())),
+    }
+}
+
+fn sync_local_checkout_if_on_clean_base(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    base_branch: &GitBranchName,
+    new_head_sha: &FullGitSha,
+) -> Result<bool, String> {
+    drop(run_checked(runner, "git", &["fetch", "--prune", remote.as_str()], repo_root)?);
+    let branch_out =
+        runner.run("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], repo_root)?;
+    if !branch_out.success() || branch_out.stdout.trim() != base_branch.as_str() {
+        return Ok(false);
+    }
+    let status_out = run_checked(runner, "git", &["status", "--porcelain"], repo_root)?;
+    if !status_out.trim().is_empty() {
+        return Ok(false);
+    }
+    drop(run_checked(runner, "git", &["merge", "--ff-only", new_head_sha.as_str()], repo_root)?);
+    Ok(true)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/merge_pr.rs"]
+mod tests;

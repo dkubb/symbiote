@@ -426,3 +426,77 @@ fn dst_sweep_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> 
     assert!(DstFilterExpr::try_new("x".repeat(257)).is_err());
     Ok(())
 }
+
+#[test]
+fn merge_pr_domain_types_enforce_bounds_and_wire_names() -> Result<(), String> {
+    use super::{
+        GitBranchName, GitRemoteName, InvalidGitBranchNameError, PrMergeStateStatus,
+        PrMergeableState, PrReviewDecision, PrState, PullRequestNumber,
+    };
+
+    assert_eq!(PullRequestNumber::from_u32(0), None);
+    let pr11 = PullRequestNumber::from_u32(11).ok_or("PR 11 valid")?;
+    assert_eq!(pr11.as_u32(), 11);
+    assert_eq!(format!("{pr11}"), "11");
+    assert_eq!("11".parse::<PullRequestNumber>(), Ok(pr11));
+    assert!("0".parse::<PullRequestNumber>().is_err());
+    assert!(PullRequestNumber::try_new(std::num::NonZeroU32::MAX).is_ok());
+
+    let main_branch = GitBranchName::try_new("  main  ".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(main_branch.as_str(), "main");
+    let stacked =
+        GitBranchName::try_new("dkubb/add/feature-a".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(stacked.as_str(), "dkubb/add/feature-a");
+    for bad in [
+        "",
+        "   ",
+        "-bad",
+        "/leading",
+        "trailing/",
+        ".leading",
+        "trailing.",
+        "a..b",
+        "a//b",
+        "a/.hidden",
+        "branch.lock",
+        "has space",
+    ] {
+        assert!(GitBranchName::try_new(bad.to_owned()).is_err(), "expected `{bad}` to fail");
+    }
+    assert!(GitBranchName::try_new("a".repeat(257)).is_err());
+    assert_eq!(InvalidGitBranchNameError.to_string(), "invalid Git branch name");
+
+    let remote = GitRemoteName::try_new(" origin ".to_owned()).map_err(|e| e.to_string())?;
+    assert_eq!(remote.as_str(), "origin");
+    assert!(GitRemoteName::try_new(String::new()).is_err());
+    assert!(GitRemoteName::try_new("-origin".to_owned()).is_err());
+    assert!(GitRemoteName::try_new("bad/remote".to_owned()).is_err());
+    assert!(GitRemoteName::try_new("r".repeat(129)).is_err());
+
+    for &state in PrState::members() {
+        assert_eq!(PrState::parse(state.as_str()), Ok(state));
+    }
+    assert!(PrState::parse("DRAFT").is_err());
+
+    for &mergeable in PrMergeableState::members() {
+        assert_eq!(PrMergeableState::parse(mergeable.as_str()), Ok(mergeable));
+    }
+    assert!(PrMergeableState::parse("READY").is_err());
+
+    for &status in PrMergeStateStatus::members() {
+        assert_eq!(PrMergeStateStatus::parse(status.as_str()), Ok(status));
+        assert_eq!(
+            status.is_ready_for_ff(),
+            matches!(status, PrMergeStateStatus::Clean | PrMergeStateStatus::HasHooks)
+        );
+    }
+    assert!(PrMergeStateStatus::parse("INVALID").is_err());
+
+    for &decision in PrReviewDecision::members() {
+        assert_eq!(PrReviewDecision::parse(decision.as_str()), Ok(decision));
+        assert_eq!(decision.blocks_merge(), decision != PrReviewDecision::Approved);
+    }
+    assert!(PrReviewDecision::parse("COMMENTED").is_err());
+    assert_eq!(super::AxisCounts::default(), super::AxisCounts::zero());
+    Ok(())
+}

@@ -74,6 +74,11 @@ rti-all *args:
 primitive-audit *args:
     cargo xtask primitive-audit "$@"
 
+# Strictly verify and fast-forward merge a GitHub PR onto its base branch
+[positional-arguments]
+merge-pr *args:
+    cargo xtask merge-pr "$@"
+
 # Run the full local PR verification gate
 ci:
     cargo xtask ci

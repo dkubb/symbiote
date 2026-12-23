@@ -76,6 +76,8 @@ fn command_wire_round_trip() {
     assert!(super::is_valid_xtask_command("dst"));
     assert_eq!(TaskCommand::parse("dst-mutants"), Ok(TaskCommand::DstMutants));
     assert!(super::is_valid_xtask_command("dst-mutants"));
+    assert_eq!(TaskCommand::parse("merge-pr"), Ok(TaskCommand::MergePr));
+    assert!(super::is_valid_xtask_command("merge-pr"));
     super::print_usage();
 }
 

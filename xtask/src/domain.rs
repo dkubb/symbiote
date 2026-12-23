@@ -607,6 +607,160 @@ const _: () = assert!(std::mem::size_of::<DstConfluenceTrials>() == std::mem::si
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DstFilterExpr(String);
 
+/// Validated positive GitHub pull request number (`1..=u32::MAX`) for
+/// `cargo xtask merge-pr <PR>`.
+///
+/// Backed by [`NonZeroU32`] so `0` is unrepresentable in layout and
+/// `Option<PullRequestNumber>` carries zero size overhead.
+#[verin::domain(1..=4_294_967_295)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PullRequestNumber(NonZeroU32);
+
+const _: () =
+    assert!(std::mem::size_of::<Option<PullRequestNumber>>() == std::mem::size_of::<u32>());
+
+/// Typed error returned when a Git branch name violates Git refname safety rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InvalidGitBranchNameError;
+
+impl fmt::Display for InvalidGitBranchNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid Git branch name")
+    }
+}
+
+impl std::error::Error for InvalidGitBranchNameError {}
+
+/// Pure `verin` predicate enforcing safe Git branch refnames (no leading `-`,
+/// no leading/trailing `/` or `.`, no `..`, `//`, `/.`, `@{`, or `.lock` suffix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValidGitBranchName;
+
+impl verin::Predicate<str> for ValidGitBranchName {
+    type Error = InvalidGitBranchNameError;
+
+    fn check(value: &str) -> Result<(), Self::Error> {
+        let has_lock_segment = value.split('/').any(|segment| {
+            std::path::Path::new(segment)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        });
+        if value.starts_with('-')
+            || value.starts_with('/')
+            || value.ends_with('/')
+            || value.starts_with('.')
+            || value.ends_with('.')
+            || value.contains("..")
+            || value.contains("//")
+            || value.contains("/.")
+            || has_lock_segment
+        {
+            Err(InvalidGitBranchNameError)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Validated Git branch name for `cargo xtask merge-pr --base <BRANCH>` and PR refs
+/// (`1..=256` safe ASCII refname bytes).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=256),
+    each_char(ascii_alphanumeric | '-' | '_' | '.' | '/'),
+    predicate(ValidGitBranchName),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitBranchName(String);
+
+/// Validated Git remote name for `cargo xtask merge-pr --remote <REMOTE>`
+/// (`1..=128` safe ASCII bytes, never starting with `-`).
+#[verin::domain(
+    normalize(trim_ascii),
+    bytes(1..=128),
+    each_char(ascii_alphanumeric | '-' | '_' | '.'),
+    predicate(NoLeadingDash),
+    error_copy
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitRemoteName(String);
+
+/// Closed set of GitHub pull request lifecycle states returned by `gh pr view`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrState {
+    /// Pull request is open and eligible for merge checks.
+    #[verin(wire = "OPEN")]
+    Open,
+    /// Pull request was closed without merging.
+    #[verin(wire = "CLOSED")]
+    Closed,
+    /// Pull request is already merged.
+    #[verin(wire = "MERGED")]
+    Merged,
+}
+
+/// Closed set of GitHub pull request mergeability states returned by `gh pr view`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrMergeableState {
+    /// Pull request has no merge conflicts with its base branch.
+    #[verin(wire = "MERGEABLE")]
+    Mergeable,
+    /// Pull request has merge conflicts with its base branch.
+    #[verin(wire = "CONFLICTING")]
+    Conflicting,
+    /// GitHub has not finished computing mergeability yet.
+    #[verin(wire = "UNKNOWN")]
+    Unknown,
+}
+
+/// Closed set of GitHub `mergeStateStatus` values returned by `gh pr view`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrMergeStateStatus {
+    /// Head branch is behind the base branch.
+    #[verin(wire = "BEHIND")]
+    Behind,
+    /// Merge is blocked by branch protection, rulesets, or required checks/reviews.
+    #[verin(wire = "BLOCKED")]
+    Blocked,
+    /// Mergeable and all required checks and policies pass.
+    #[verin(wire = "CLEAN")]
+    Clean,
+    /// Merge commit cannot be cleanly created.
+    #[verin(wire = "DIRTY")]
+    Dirty,
+    /// Pull request is marked as a draft.
+    #[verin(wire = "DRAFT")]
+    Draft,
+    /// Mergeable with repository pre-receive hooks active.
+    #[verin(wire = "HAS_HOOKS")]
+    HasHooks,
+    /// Merge state cannot currently be determined.
+    #[verin(wire = "UNKNOWN")]
+    Unknown,
+    /// Mergeable with non-passing non-required status checks.
+    #[verin(wire = "UNSTABLE")]
+    Unstable,
+}
+
+/// Closed set of GitHub `reviewDecision` values returned by `gh pr view`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrReviewDecision {
+    /// Pull request has received approving review.
+    #[verin(wire = "APPROVED")]
+    Approved,
+    /// Reviewer requested changes that block merge.
+    #[verin(wire = "CHANGES_REQUESTED")]
+    ChangesRequested,
+    /// Required approving review has not yet been satisfied.
+    #[verin(wire = "REVIEW_REQUIRED")]
+    ReviewRequired,
+}
+
 verin::verus! {
     impl AxisCounts {
         /// Specification predicate enforcing exact axis accounting (`covered + notcovered == count`).
@@ -1723,6 +1877,65 @@ verin::verus! {
                 Self::Deep => DstSeedCount::const_new::<DEFAULT_DST_SEED_COUNT>(),
                 Self::Full => DstSeedCount::const_new::<FULL_DST_SEED_COUNT>(),
             }
+        }
+    }
+
+    impl PullRequestNumber {
+        /// Return the underlying pull request number (`>= 1`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u32(self) -> (out: u32)
+            ensures
+                out == self@,
+                out >= 1,
+        {
+            self.as_inner().get()
+        }
+
+        /// Construct a [`PullRequestNumber`] from a raw non-zero `u32`.
+        #[inline]
+        #[must_use]
+        pub fn from_u32(raw: u32) -> (out: Option<Self>)
+            ensures
+                (raw >= 1) <==> out is Some,
+                out matches Some(val) ==> val@ == raw,
+        {
+            let nz = NonZeroU32::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    impl PrMergeStateStatus {
+        /// Specification predicate: `true` when GitHub reports a clean fast-forwardable merge state.
+        pub open spec fn spec_is_ready_for_ff(self) -> bool {
+            matches!(self, PrMergeStateStatus::Clean | PrMergeStateStatus::HasHooks)
+        }
+
+        /// Return `true` when GitHub reports `CLEAN` or `HAS_HOOKS`.
+        #[inline]
+        #[must_use]
+        pub const fn is_ready_for_ff(self) -> (out: bool)
+            ensures
+                out == self.spec_is_ready_for_ff(),
+        {
+            matches!(self, Self::Clean | Self::HasHooks)
+        }
+    }
+
+    impl PrReviewDecision {
+        /// Specification predicate: `true` when this review decision blocks merging.
+        pub open spec fn spec_blocks_merge(self) -> bool {
+            !matches!(self, PrReviewDecision::Approved)
+        }
+
+        /// Return `true` when this review decision (`CHANGES_REQUESTED` or `REVIEW_REQUIRED`) blocks merging.
+        #[inline]
+        #[must_use]
+        pub const fn blocks_merge(self) -> (out: bool)
+            ensures
+                out == self.spec_blocks_merge(),
+        {
+            !matches!(self, Self::Approved)
         }
     }
 }

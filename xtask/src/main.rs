@@ -9,6 +9,7 @@ mod dst;
 mod dst_cov;
 mod dst_mutants;
 mod hygiene;
+mod merge_pr;
 mod primitive_audit;
 mod runner;
 mod verify_checks;
@@ -95,6 +96,9 @@ enum TaskCommand {
     /// Run `ast-grep` primitive-obsession audit across crates and apps.
     #[verin(wire = "primitive-audit")]
     PrimitiveAudit,
+    /// Strictly verify and fast-forward merge a GitHub pull request onto its base branch.
+    #[verin(wire = "merge-pr")]
+    MergePr,
     /// Run the full PR verification gate.
     #[verin(wire = "ci")]
     Ci,
@@ -151,6 +155,8 @@ fn print_usage() {
             eprintln!(
                 "  dst-mutants [--base <REV>] [--file <PATH>]... [--timeout <SECS>] [--list]"
             );
+        } else if variant == TaskCommand::MergePr {
+            eprintln!("  merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]");
         } else {
             eprintln!("  {}", variant.as_str());
         }
@@ -184,6 +190,7 @@ fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result
         TaskCommand::Rti => runner::run_rti(repo_root, false, extra_args),
         TaskCommand::RtiAll => runner::run_rti(repo_root, true, extra_args),
         TaskCommand::PrimitiveAudit => primitive_audit::run(repo_root, extra_args),
+        TaskCommand::MergePr => merge_pr::run(repo_root, extra_args),
         TaskCommand::Ci => {
             runner::run_fmt_check(repo_root)?;
             runner::run_check(repo_root)?;

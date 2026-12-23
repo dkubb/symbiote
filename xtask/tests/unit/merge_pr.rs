@@ -1,0 +1,871 @@
+use std::collections::{BTreeSet, VecDeque};
+use std::path::Path;
+
+use super::{
+    CommandOutput, CommandRunner, MergePrArgs, PullRequestSnapshot, StatusCheck,
+    SystemCommandRunner, encode_branch_path_segment, evaluate_pr_readiness, format_outcome,
+    parse_args, parse_pr_snapshot, parse_required_checks_from_branch_rules, run, run_and_print,
+    run_with_runner,
+};
+use crate::domain::{
+    FullGitSha, GitBranchName, GitRemoteName, PrMergeStateStatus, PrMergeableState,
+    PrReviewDecision, PrState, PullRequestNumber,
+};
+
+const BASE_SHA: &str = "2ec9668744b4bf438746a3c399f34a9eb2d31e05";
+const HEAD_SHA: &str = "86db1300b8af1ab07b340fb9cff47d4a8563e1d1";
+const OTHER_SHA: &str = "1111111111111111111111111111111111111111";
+
+fn s(raw: &[&str]) -> Vec<String> {
+    raw.iter().map(|item| (*item).to_owned()).collect()
+}
+
+fn ok_out(stdout: &str) -> CommandOutput {
+    CommandOutput { status_code: Some(0), stdout: stdout.to_owned(), stderr: String::new() }
+}
+
+fn err_out(code: i32, stdout: &str, stderr: &str) -> CommandOutput {
+    CommandOutput { status_code: Some(code), stdout: stdout.to_owned(), stderr: stderr.to_owned() }
+}
+
+struct MockRunner {
+    responses: VecDeque<(String, Vec<String>, CommandOutput)>,
+    recorded: Vec<(String, Vec<String>)>,
+}
+
+impl MockRunner {
+    fn new(steps: Vec<(&str, &[&str], CommandOutput)>) -> Self {
+        let responses =
+            steps.into_iter().map(|(prog, args, out)| (prog.to_owned(), s(args), out)).collect();
+        Self { responses, recorded: Vec::new() }
+    }
+
+    fn assert_drained(&self) {
+        assert!(
+            self.responses.is_empty(),
+            "unconsumed mock commands remaining: {:?}",
+            self.responses
+        );
+    }
+}
+
+impl CommandRunner for MockRunner {
+    fn run(&mut self, program: &str, args: &[&str], _cwd: &Path) -> Result<CommandOutput, String> {
+        let actual_args = s(args);
+        self.recorded.push((program.to_owned(), actual_args.clone()));
+        let Some((expected_prog, expected_args, output)) = self.responses.pop_front() else {
+            return Err(format!("unexpected command `{program} {}`", actual_args.join(" ")));
+        };
+        assert_eq!(program, expected_prog, "unexpected command program");
+        assert_eq!(actual_args, expected_args, "unexpected command args for `{program}`");
+        Ok(output)
+    }
+}
+
+fn valid_pr_json(
+    number: u32,
+    base: &str,
+    head: &str,
+    head_oid: &str,
+    review_decision: &str,
+) -> String {
+    format!(
+        r#"{{
+            "number": {number},
+            "url": "https://github.com/dkubb/symbiote/pull/{number}",
+            "state": "OPEN",
+            "isDraft": false,
+            "baseRefName": "{base}",
+            "headRefName": "{head}",
+            "headRefOid": "{head_oid}",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "{review_decision}",
+            "statusCheckRollup": [
+                {{
+                    "__typename": "CheckRun",
+                    "name": "CI Gate",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS"
+                }},
+                {{
+                    "__typename": "CheckRun",
+                    "name": "Coverage Gate",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS"
+                }},
+                {{
+                    "__typename": "StatusContext",
+                    "context": "Supply-Chain Gate",
+                    "state": "SUCCESS"
+                }}
+            ]
+        }}"#
+    )
+}
+
+fn rules_json_for_main() -> &'static str {
+    r#"[
+        { "type": "deletion" },
+        { "type": "non_fast_forward" },
+        { "type": "required_status_checks", "parameters": null },
+        {
+            "type": "required_status_checks",
+            "parameters": {
+                "required_status_checks": [
+                    { "context": "CI Gate" },
+                    { "context": "Coverage Gate" },
+                    { "context": "Supply-Chain Gate" },
+                    { "context": "   " }
+                ]
+            }
+        }
+    ]"#
+}
+
+fn make_snapshot() -> Result<PullRequestSnapshot, String> {
+    Ok(PullRequestSnapshot {
+        number: PullRequestNumber::from_u32(12).ok_or("PR 12")?,
+        url: "https://github.com/dkubb/symbiote/pull/12".to_owned(),
+        state: PrState::Open,
+        is_draft: false,
+        base_ref_name: GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?,
+        head_ref_name: GitBranchName::try_new("dkubb/add/xtask-merge-pr".to_owned())
+            .map_err(|e| e.to_string())?,
+        head_ref_oid: FullGitSha::try_new(HEAD_SHA.to_owned()).map_err(|e| e.to_string())?,
+        mergeable: PrMergeableState::Mergeable,
+        merge_state_status: PrMergeStateStatus::Clean,
+        review_decision: None,
+        status_checks: vec![
+            StatusCheck::CheckRun {
+                name: "CI Gate".to_owned(),
+                status: "COMPLETED".to_owned(),
+                conclusion: "SUCCESS".to_owned(),
+            },
+            StatusCheck::StatusContext {
+                context: "Supply-Chain Gate".to_owned(),
+                state: "SUCCESS".to_owned(),
+            },
+        ],
+    })
+}
+
+#[test]
+fn parse_args_accepts_valid_flags_and_rejects_invalid_inputs() -> Result<(), String> {
+    let basic = parse_args(&s(&["12"]))?;
+    assert_eq!(
+        basic,
+        MergePrArgs {
+            pr_number: PullRequestNumber::from_u32(12).ok_or("12")?,
+            expected_base: None,
+            remote: GitRemoteName::try_new("origin".to_owned()).map_err(|e| e.to_string())?,
+            dry_run: false,
+        }
+    );
+
+    let full = parse_args(&s(&[
+        "--dry-run",
+        "--base",
+        "dkubb/add/stream-a",
+        "--remote",
+        "upstream",
+        "42",
+    ]))?;
+    assert_eq!(full.pr_number.as_u32(), 42);
+    assert_eq!(full.expected_base.as_ref().map(GitBranchName::as_str), Some("dkubb/add/stream-a"));
+    assert_eq!(full.remote.as_str(), "upstream");
+    assert!(full.dry_run);
+
+    let equals_form = parse_args(&s(&["7", "--base=main", "--remote=origin"]))?;
+    assert_eq!(equals_form.pr_number.as_u32(), 7);
+    assert_eq!(equals_form.expected_base.as_ref().map(GitBranchName::as_str), Some("main"));
+    assert_eq!(equals_form.remote.as_str(), "origin");
+    assert!(!equals_form.dry_run);
+
+    for bad in [
+        s(&[]),
+        s(&["0"]),
+        s(&["abc"]),
+        s(&["12", "13"]),
+        s(&["--unknown", "12"]),
+        s(&["12", "--base"]),
+        s(&["12", "--base", "main", "--base=other"]),
+        s(&["12", "--base", "-bad"]),
+        s(&["12", "--remote"]),
+        s(&["12", "--remote", "origin", "--remote", "upstream"]),
+        s(&["12", "--remote", "origin", "--remote=upstream"]),
+        s(&["12", "--remote", "bad/remote"]),
+    ] {
+        assert!(parse_args(&bad).is_err(), "expected args `{bad:?}` to fail");
+    }
+    Ok(())
+}
+
+#[test]
+fn parse_pr_snapshot_and_branch_rules_validate_all_fields() -> Result<(), String> {
+    let parsed = parse_pr_snapshot(&valid_pr_json(
+        12,
+        "main",
+        "dkubb/add/xtask-merge-pr",
+        HEAD_SHA,
+        "APPROVED",
+    ))?;
+    assert_eq!(parsed.number.as_u32(), 12);
+    assert_eq!(parsed.review_decision, Some(PrReviewDecision::Approved));
+    assert_eq!(parsed.status_checks.len(), 3);
+
+    let parsed_no_review = parse_pr_snapshot(&valid_pr_json(
+        12,
+        "dkubb/add/stream-a",
+        "dkubb/add/stream-b",
+        HEAD_SHA,
+        "",
+    ))?;
+    assert_eq!(parsed_no_review.review_decision, None);
+    assert_eq!(
+        encode_branch_path_segment(&parsed_no_review.base_ref_name),
+        "dkubb%2Fadd%2Fstream-a"
+    );
+
+    let required = parse_required_checks_from_branch_rules(rules_json_for_main())?;
+    assert_eq!(
+        required,
+        BTreeSet::from([
+            "CI Gate".to_owned(),
+            "Coverage Gate".to_owned(),
+            "Supply-Chain Gate".to_owned(),
+        ])
+    );
+    assert!(parse_required_checks_from_branch_rules("[]")?.is_empty());
+    assert!(parse_required_checks_from_branch_rules("not json").is_err());
+
+    let invalid_cases = [
+        "not json".to_owned(),
+        valid_pr_json(0, "main", "dkubb/add/x", HEAD_SHA, ""),
+        valid_pr_json(12, "main", "dkubb/add/x", HEAD_SHA, "")
+            .replace("https://github.com/dkubb/symbiote/pull/12", "   "),
+        valid_pr_json(12, "main", "dkubb/add/x", HEAD_SHA, "").replace("\"OPEN\"", "\"BOGUS\""),
+        valid_pr_json(12, "-bad", "dkubb/add/x", HEAD_SHA, ""),
+        valid_pr_json(12, "main", "bad..head", HEAD_SHA, ""),
+        valid_pr_json(12, "main", "dkubb/add/x", "short", ""),
+        valid_pr_json(12, "main", "dkubb/add/x", HEAD_SHA, "")
+            .replace("\"MERGEABLE\"", "\"MAYBE\""),
+        valid_pr_json(12, "main", "dkubb/add/x", HEAD_SHA, "").replace("\"CLEAN\"", "\"MYSTERY\""),
+        valid_pr_json(12, "main", "dkubb/add/x", HEAD_SHA, "COMMENTED"),
+        valid_pr_json(12, "main", "dkubb/add/x", HEAD_SHA, "").replace("\"CI Gate\"", "\"   \""),
+        valid_pr_json(12, "main", "dkubb/add/x", HEAD_SHA, "")
+            .replace("\"Supply-Chain Gate\"", "\"\""),
+        valid_pr_json(12, "main", "dkubb/add/x", HEAD_SHA, "")
+            .replace("\"CheckRun\"", "\"UnknownType\""),
+    ];
+    for case in &invalid_cases {
+        assert!(parse_pr_snapshot(case).is_err(), "expected invalid snapshot JSON to fail: {case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn evaluate_pr_readiness_enforces_every_fail_closed_guard() -> Result<(), String> {
+    let base = make_snapshot()?;
+    let req = BTreeSet::from(["CI Gate".to_owned(), "Supply-Chain Gate".to_owned()]);
+    let main_branch = GitBranchName::try_new("main".to_owned()).map_err(|e| e.to_string())?;
+    let other_branch = GitBranchName::try_new("release".to_owned()).map_err(|e| e.to_string())?;
+
+    assert_eq!(evaluate_pr_readiness(&base, Some(&main_branch), &req)?, 2);
+
+    let mut with_hooks_and_approved = base.clone();
+    with_hooks_and_approved.merge_state_status = PrMergeStateStatus::HasHooks;
+    with_hooks_and_approved.review_decision = Some(PrReviewDecision::Approved);
+    assert_eq!(evaluate_pr_readiness(&with_hooks_and_approved, None, &req)?, 2);
+
+    assert!(evaluate_pr_readiness(&base, Some(&other_branch), &req).is_err());
+
+    let mut closed = base.clone();
+    closed.state = PrState::Closed;
+    assert!(evaluate_pr_readiness(&closed, None, &req).is_err());
+
+    let mut draft = base.clone();
+    draft.is_draft = true;
+    assert!(evaluate_pr_readiness(&draft, None, &req).is_err());
+
+    let mut conflicting = base.clone();
+    conflicting.mergeable = PrMergeableState::Conflicting;
+    assert!(evaluate_pr_readiness(&conflicting, None, &req).is_err());
+
+    let mut review_required = base.clone();
+    review_required.review_decision = Some(PrReviewDecision::ReviewRequired);
+    assert!(evaluate_pr_readiness(&review_required, None, &req).is_err());
+
+    let mut behind = base.clone();
+    behind.merge_state_status = PrMergeStateStatus::Behind;
+    assert!(evaluate_pr_readiness(&behind, None, &req).is_err());
+
+    let mut no_checks = base.clone();
+    no_checks.status_checks.clear();
+    assert!(evaluate_pr_readiness(&no_checks, None, &req).is_err());
+
+    let mut in_progress = base.clone();
+    in_progress.status_checks[0] = StatusCheck::CheckRun {
+        name: "CI Gate".to_owned(),
+        status: "IN_PROGRESS".to_owned(),
+        conclusion: String::new(),
+    };
+    assert!(evaluate_pr_readiness(&in_progress, None, &req).is_err());
+
+    let mut failed_check = base.clone();
+    failed_check.status_checks[0] = StatusCheck::CheckRun {
+        name: "CI Gate".to_owned(),
+        status: "COMPLETED".to_owned(),
+        conclusion: "FAILURE".to_owned(),
+    };
+    assert!(evaluate_pr_readiness(&failed_check, None, &req).is_err());
+
+    let mut pending_ctx = base.clone();
+    pending_ctx.status_checks[1] = StatusCheck::StatusContext {
+        context: "Supply-Chain Gate".to_owned(),
+        state: "PENDING".to_owned(),
+    };
+    assert!(evaluate_pr_readiness(&pending_ctx, None, &req).is_err());
+
+    let extra_req = BTreeSet::from(["CI Gate".to_owned(), "Missing Gate".to_owned()]);
+    let err = evaluate_pr_readiness(&base, None, &extra_req)
+        .err()
+        .ok_or("missing required check must fail")?;
+    assert!(err.contains("Missing Gate"));
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_executes_exact_sha_ff_push_and_syncs_clean_base() -> Result<(), String> {
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let push_refspec = format!("{HEAD_SHA}:refs/heads/main");
+    let mut runner = MockRunner::new(vec![
+        (
+            "gh",
+            &[
+                "pr",
+                "view",
+                "12",
+                "--json",
+                "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+            ],
+            ok_out(&pr_json),
+        ),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote\n"),
+        ),
+        ("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], ok_out(rules_json_for_main())),
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(&format!("{BASE_SHA}\n"))),
+        ("git", &["fetch", "--no-tags", "origin", "refs/pull/12/head"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(&format!("{HEAD_SHA}\n"))),
+        ("git", &["merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA], ok_out("")),
+        ("git", &["push", "origin", &push_refspec], ok_out("")),
+        ("git", &["fetch", "--prune", "origin"], ok_out("")),
+        ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("main\n")),
+        ("git", &["status", "--porcelain"], ok_out("")),
+        ("git", &["merge", "--ff-only", HEAD_SHA], ok_out("")),
+    ]);
+
+    let outcome = run_with_runner(Path::new("."), &s(&["12", "--base", "main"]), &mut runner)?;
+    runner.assert_drained();
+    assert!(!outcome.dry_run);
+    assert!(outcome.local_branch_fast_forwarded);
+    assert_eq!(outcome.passed_checks, 3);
+    assert_eq!(outcome.required_checks, 3);
+    let rendered = format_outcome(&outcome);
+    assert!(rendered.contains("fast-forwarded PR #12"));
+    assert!(rendered.contains("fast-forwarded local `main`"));
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_supports_dry_run_on_stacked_base() -> Result<(), String> {
+    let pr_json = valid_pr_json(15, "dkubb/add/stream-a", "dkubb/add/stream-b", HEAD_SHA, "");
+    let mut dry_runner = MockRunner::new(vec![
+        (
+            "gh",
+            &[
+                "pr",
+                "view",
+                "15",
+                "--json",
+                "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+            ],
+            ok_out(&pr_json),
+        ),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote\n"),
+        ),
+        (
+            "gh",
+            &["api", "repos/dkubb/symbiote/rules/branches/dkubb%2Fadd%2Fstream-a"],
+            ok_out("[]"),
+        ),
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/dkubb/add/stream-a"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", &["fetch", "--no-tags", "origin", "refs/pull/15/head"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", &["merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA], ok_out("")),
+    ]);
+
+    let dry_outcome = run_with_runner(
+        Path::new("."),
+        &s(&["15", "--base=dkubb/add/stream-a", "--dry-run"]),
+        &mut dry_runner,
+    )?;
+    dry_runner.assert_drained();
+    assert!(dry_outcome.dry_run);
+    assert!(!dry_outcome.local_branch_fast_forwarded);
+    let dry_text = format_outcome(&dry_outcome);
+    assert!(dry_text.contains("merge-pr (dry-run)"));
+    assert!(
+        dry_text.contains(&format!("git push origin {HEAD_SHA}:refs/heads/dkubb/add/stream-a"))
+    );
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_leaves_other_or_dirty_local_checkouts_unchanged() -> Result<(), String> {
+    let pr_json = valid_pr_json(15, "dkubb/add/stream-a", "dkubb/add/stream-b", HEAD_SHA, "");
+    let push_refspec = format!("{HEAD_SHA}:refs/heads/dkubb/add/stream-a");
+    let mut other_branch_runner = MockRunner::new(vec![
+        (
+            "gh",
+            &[
+                "pr",
+                "view",
+                "15",
+                "--json",
+                "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+            ],
+            ok_out(&pr_json),
+        ),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote\n"),
+        ),
+        (
+            "gh",
+            &["api", "repos/dkubb/symbiote/rules/branches/dkubb%2Fadd%2Fstream-a"],
+            ok_out("[]"),
+        ),
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/dkubb/add/stream-a"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", &["fetch", "--no-tags", "origin", "refs/pull/15/head"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", &["merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA], ok_out("")),
+        ("git", &["push", "origin", &push_refspec], ok_out("")),
+        ("git", &["fetch", "--prune", "origin"], ok_out("")),
+        ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("main\n")),
+    ]);
+    let other_outcome = run_with_runner(Path::new("."), &s(&["15"]), &mut other_branch_runner)?;
+    other_branch_runner.assert_drained();
+    assert!(!other_outcome.local_branch_fast_forwarded);
+    assert!(format_outcome(&other_outcome).contains("left local checkout unchanged"));
+
+    let mut dirty_runner = MockRunner::new(vec![
+        (
+            "gh",
+            &[
+                "pr",
+                "view",
+                "15",
+                "--json",
+                "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+            ],
+            ok_out(&pr_json),
+        ),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote\n"),
+        ),
+        (
+            "gh",
+            &["api", "repos/dkubb/symbiote/rules/branches/dkubb%2Fadd%2Fstream-a"],
+            ok_out("[]"),
+        ),
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/dkubb/add/stream-a"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", &["fetch", "--no-tags", "origin", "refs/pull/15/head"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", &["merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA], ok_out("")),
+        ("git", &["push", "origin", &push_refspec], ok_out("")),
+        ("git", &["fetch", "--prune", "origin"], ok_out("")),
+        ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("dkubb/add/stream-a\n")),
+        ("git", &["status", "--porcelain"], ok_out(" M plan.yaml\n")),
+    ]);
+    let dirty_outcome = run_with_runner(Path::new("."), &s(&["15"]), &mut dirty_runner)?;
+    dirty_runner.assert_drained();
+    assert!(!dirty_outcome.local_branch_fast_forwarded);
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_rejects_gh_and_slug_failures() -> Result<(), String> {
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let pr_view_args: &[&str] = &[
+        "pr",
+        "view",
+        "12",
+        "--json",
+        "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+    ];
+
+    let mut gh_stderr_fail = MockRunner::new(vec![("gh", pr_view_args, err_out(1, "", "boom"))]);
+    assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut gh_stderr_fail).is_err());
+
+    let mut gh_stdout_fail =
+        MockRunner::new(vec![("gh", pr_view_args, err_out(1, "stdout err", ""))]);
+    let stdout_err = run_with_runner(Path::new("."), &s(&["12"]), &mut gh_stdout_fail)
+        .err()
+        .ok_or("stdout fallback failure")?;
+    assert!(stdout_err.contains("stdout err"));
+
+    let wrong_num_json = valid_pr_json(99, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let mut mismatch_runner = MockRunner::new(vec![("gh", pr_view_args, ok_out(&wrong_num_json))]);
+    assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut mismatch_runner).is_err());
+
+    for bad_slug in ["no-slash", "/repo", "owner/", "a/b/c", "owner/repo extra"] {
+        let mut slug_runner = MockRunner::new(vec![
+            ("gh", pr_view_args, ok_out(&pr_json)),
+            (
+                "gh",
+                &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+                ok_out(bad_slug),
+            ),
+        ]);
+        assert!(
+            run_with_runner(Path::new("."), &s(&["12"]), &mut slug_runner).is_err(),
+            "expected slug `{bad_slug}` to fail"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_rejects_sha_drift_noop_and_non_ff() -> Result<(), String> {
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let pr_view_args: &[&str] = &[
+        "pr",
+        "view",
+        "12",
+        "--json",
+        "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+    ];
+
+    let mut bad_sha_runner = MockRunner::new(vec![
+        ("gh", pr_view_args, ok_out(&pr_json)),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote"),
+        ),
+        ("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], ok_out("[]")),
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out("not-a-sha")),
+    ]);
+    assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut bad_sha_runner).is_err());
+
+    let mut drift_runner = MockRunner::new(vec![
+        ("gh", pr_view_args, ok_out(&pr_json)),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote"),
+        ),
+        ("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], ok_out("[]")),
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", &["fetch", "--no-tags", "origin", "refs/pull/12/head"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(OTHER_SHA)),
+    ]);
+    let drift_err = run_with_runner(Path::new("."), &s(&["12"]), &mut drift_runner)
+        .err()
+        .ok_or("drift must fail")?;
+    assert!(drift_err.contains("head moved"));
+
+    let mut noop_runner = MockRunner::new(vec![
+        ("gh", pr_view_args, ok_out(&pr_json)),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote"),
+        ),
+        ("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], ok_out("[]")),
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", &["fetch", "--no-tags", "origin", "refs/pull/12/head"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+    ]);
+    assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut noop_runner).is_err());
+
+    for (code, expected_substr) in [(1, "not a fast-forward descendant"), (128, "merge-base")] {
+        let mut ff_runner = MockRunner::new(vec![
+            ("gh", pr_view_args, ok_out(&pr_json)),
+            (
+                "gh",
+                &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+                ok_out("dkubb/symbiote"),
+            ),
+            ("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], ok_out("[]")),
+            ("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out("")),
+            ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+            ("git", &["fetch", "--no-tags", "origin", "refs/pull/12/head"], ok_out("")),
+            ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+            (
+                "git",
+                &["merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA],
+                err_out(code, "", "fatal"),
+            ),
+        ]);
+        let err = run_with_runner(Path::new("."), &s(&["12"]), &mut ff_runner)
+            .err()
+            .ok_or("non-ff must fail")?;
+        assert!(err.contains(expected_substr), "unexpected err: {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn system_command_runner_executes_real_command_and_reports_spawn_errors() -> Result<(), String> {
+    let mut runner = SystemCommandRunner;
+    let out = runner.run("git", &["--version"], Path::new("."))?;
+    assert!(out.success());
+    assert!(out.stdout.contains("git version"));
+
+    let err = runner
+        .run("symbiote-definitely-nonexistent-binary-xyz", &[], Path::new("."))
+        .err()
+        .ok_or("nonexistent binary should fail")?;
+    assert!(err.contains("failed to spawn"));
+    assert!(run(Path::new("."), &s(&[])).is_err());
+    Ok(())
+}
+
+#[test]
+fn run_with_runner_propagates_all_pipeline_and_sync_errors() {
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let pr_view_args: &[&str] = &[
+        "pr",
+        "view",
+        "12",
+        "--json",
+        "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+    ];
+
+    // Bad args + spawn error (empty MockRunner returns Err).
+    let mut empty = MockRunner::new(vec![]);
+    assert!(run_and_print(Path::new("."), &s(&[]), &mut empty).is_err());
+    assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut empty).is_err());
+
+    // Invalid PR JSON, repo view error, api error, invalid rules JSON, readiness fail.
+    let early_cases: Vec<Vec<(&str, &[&str], CommandOutput)>> = vec![
+        vec![("gh", pr_view_args, ok_out("not-json"))],
+        vec![
+            ("gh", pr_view_args, ok_out(&pr_json)),
+            (
+                "gh",
+                &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+                err_out(1, "", "gh repo fail"),
+            ),
+        ],
+        vec![
+            ("gh", pr_view_args, ok_out(&pr_json)),
+            (
+                "gh",
+                &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+                ok_out("dkubb/symbiote"),
+            ),
+            (
+                "gh",
+                &["api", "repos/dkubb/symbiote/rules/branches/main"],
+                err_out(1, "", "api fail"),
+            ),
+        ],
+        vec![
+            ("gh", pr_view_args, ok_out(&pr_json)),
+            (
+                "gh",
+                &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+                ok_out("dkubb/symbiote"),
+            ),
+            ("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], ok_out("bad-json")),
+        ],
+        vec![
+            ("gh", pr_view_args, ok_out(&pr_json)),
+            (
+                "gh",
+                &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+                ok_out("dkubb/symbiote"),
+            ),
+            (
+                "gh",
+                &["api", "repos/dkubb/symbiote/rules/branches/main"],
+                ok_out(
+                    r#"[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"Unmet"}]}}]"#,
+                ),
+            ),
+        ],
+    ];
+    for steps in early_cases {
+        let mut runner = MockRunner::new(steps);
+        assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut runner).is_err());
+    }
+}
+
+type MockStep<'a> = (&'a str, &'a [&'a str], CommandOutput);
+
+#[test]
+fn run_with_runner_propagates_fetch_and_push_errors() {
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let pr_view_args: &[&str] = &[
+        "pr",
+        "view",
+        "12",
+        "--json",
+        "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+    ];
+    let push_refspec = format!("{HEAD_SHA}:refs/heads/main");
+    let push_args = ["push", "origin", push_refspec.as_str()];
+    let prefix: Vec<MockStep<'_>> = vec![
+        ("gh", pr_view_args, ok_out(&pr_json)),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote"),
+        ),
+        ("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], ok_out("[]")),
+    ];
+    let base_fetched: Vec<MockStep<'_>> = vec![
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+    ];
+    let both_fetched: Vec<MockStep<'_>> = vec![
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", &["fetch", "--no-tags", "origin", "refs/pull/12/head"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+    ];
+
+    let chains: Vec<(Vec<MockStep<'_>>, Vec<MockStep<'_>>)> = vec![
+        (
+            vec![],
+            vec![(
+                "git",
+                &["fetch", "--no-tags", "origin", "refs/heads/main"],
+                err_out(1, "", "f1"),
+            )],
+        ),
+        (
+            vec![("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out(""))],
+            vec![("git", &["rev-parse", "FETCH_HEAD"], err_out(1, "", "rp1"))],
+        ),
+        (
+            base_fetched.clone(),
+            vec![(
+                "git",
+                &["fetch", "--no-tags", "origin", "refs/pull/12/head"],
+                err_out(1, "", "f2"),
+            )],
+        ),
+        (
+            base_fetched.clone(),
+            vec![
+                ("git", &["fetch", "--no-tags", "origin", "refs/pull/12/head"], ok_out("")),
+                ("git", &["rev-parse", "FETCH_HEAD"], err_out(1, "", "rp2")),
+            ],
+        ),
+        (
+            base_fetched,
+            vec![
+                ("git", &["fetch", "--no-tags", "origin", "refs/pull/12/head"], ok_out("")),
+                ("git", &["rev-parse", "FETCH_HEAD"], ok_out("bad-head-sha")),
+            ],
+        ),
+        (both_fetched.clone(), vec![]),
+        (
+            both_fetched,
+            vec![
+                ("git", &["merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA], ok_out("")),
+                ("git", &push_args, err_out(1, "", "rejected")),
+            ],
+        ),
+    ];
+    for (mid, tail) in chains {
+        let mut steps = prefix.clone();
+        steps.extend(mid);
+        steps.extend(tail);
+        let mut runner = MockRunner::new(steps);
+        assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut runner).is_err());
+    }
+}
+
+#[test]
+fn run_with_runner_propagates_sync_errors_and_handles_detached_head() -> Result<(), String> {
+    let pr_json = valid_pr_json(12, "main", "dkubb/add/xtask-merge-pr", HEAD_SHA, "");
+    let pr_view_args: &[&str] = &[
+        "pr",
+        "view",
+        "12",
+        "--json",
+        "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+    ];
+    let push_refspec = format!("{HEAD_SHA}:refs/heads/main");
+    let push_args = ["push", "origin", push_refspec.as_str()];
+    let pushed_prefix: Vec<MockStep<'_>> = vec![
+        ("gh", pr_view_args, ok_out(&pr_json)),
+        (
+            "gh",
+            &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+            ok_out("dkubb/symbiote"),
+        ),
+        ("gh", &["api", "repos/dkubb/symbiote/rules/branches/main"], ok_out("[]")),
+        ("git", &["fetch", "--no-tags", "origin", "refs/heads/main"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(BASE_SHA)),
+        ("git", &["fetch", "--no-tags", "origin", "refs/pull/12/head"], ok_out("")),
+        ("git", &["rev-parse", "FETCH_HEAD"], ok_out(HEAD_SHA)),
+        ("git", &["merge-base", "--is-ancestor", BASE_SHA, HEAD_SHA], ok_out("")),
+        ("git", &push_args, ok_out("")),
+    ];
+
+    let sync_fail_tails: Vec<Vec<MockStep<'_>>> = vec![
+        vec![("git", &["fetch", "--prune", "origin"], err_out(1, "", "prune"))],
+        vec![("git", &["fetch", "--prune", "origin"], ok_out(""))],
+        vec![
+            ("git", &["fetch", "--prune", "origin"], ok_out("")),
+            ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("main\n")),
+            ("git", &["status", "--porcelain"], err_out(1, "", "status")),
+        ],
+        vec![
+            ("git", &["fetch", "--prune", "origin"], ok_out("")),
+            ("git", &["symbolic-ref", "--quiet", "--short", "HEAD"], ok_out("main\n")),
+            ("git", &["status", "--porcelain"], ok_out("")),
+            ("git", &["merge", "--ff-only", HEAD_SHA], err_out(1, "", "ff")),
+        ],
+    ];
+    for tail in sync_fail_tails {
+        let mut steps = pushed_prefix.clone();
+        steps.extend(tail);
+        let mut runner = MockRunner::new(steps);
+        assert!(run_with_runner(Path::new("."), &s(&["12"]), &mut runner).is_err());
+    }
+
+    let mut detached_steps = pushed_prefix;
+    detached_steps.push(("git", &["fetch", "--prune", "origin"], ok_out("")));
+    detached_steps.push((
+        "git",
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        err_out(1, "", ""),
+    ));
+    let mut detached_runner = MockRunner::new(detached_steps);
+    run_and_print(Path::new("."), &s(&["12"]), &mut detached_runner)?;
+    detached_runner.assert_drained();
+    Ok(())
+}
