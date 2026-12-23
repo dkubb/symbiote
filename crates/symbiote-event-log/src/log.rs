@@ -1,6 +1,5 @@
 //! Append-only causal `EventLog` and sealed `Accepted` wrapper.
 
-use core::fmt;
 use std::collections::BTreeSet;
 
 #[cfg(verus_keep_ghost)]
@@ -1081,7 +1080,8 @@ impl Clone for CausalClock {
 
 /// Typed full-capacity refusal returned when inserting a fresh [`EventId`]
 /// would exceed a [`RejectedIdSet`]'s configured [`EventCapacity`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("rejected event identifier set reached capacity {}", .capacity.as_u32())]
 pub struct RejectedIdSetFull {
     capacity: EventCapacity,
 }
@@ -1094,14 +1094,6 @@ impl RejectedIdSetFull {
         self.capacity
     }
 }
-
-impl fmt::Display for RejectedIdSetFull {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "rejected event identifier set reached capacity {}", self.capacity.as_u32())
-    }
-}
-
-impl core::error::Error for RejectedIdSetFull {}
 
 /// Reserved slot authorizing atomic commit of one fresh [`EventId`] into a
 /// [`RejectedIdSet`] after durable persistence succeeds.

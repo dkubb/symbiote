@@ -2,7 +2,6 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::id::{ExitOutputFanout, GuardTag, PlaceId, TransitionId, WorkflowEndpoints};
 use crate::net::{
@@ -14,11 +13,13 @@ use crate::siblings::{ChildExit, SiblingUsage};
 use crate::workflow::WorkflowNet;
 
 /// Rejection returned when a `WorkflowNet::splice` operation would violate structural bounds or invariants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SpliceError {
     /// Target `TransitionId` does not exist in the parent `WorkflowNet`.
+    #[error("target transition {} is not declared in workflow net", .0.as_inner())]
     UnknownTargetTransition(TransitionId),
     /// Splicing would exceed `MAX_PLACES`.
+    #[error("spliced place count {total} exceeds maximum {max}")]
     PlaceLimitExceeded {
         /// Resulting place count after splicing.
         total: usize,
@@ -26,6 +27,7 @@ pub enum SpliceError {
         max: usize,
     },
     /// Splicing would exceed `MAX_TRANSITIONS`.
+    #[error("spliced transition count {total} exceeds maximum {max}")]
     TransitionLimitExceeded {
         /// Resulting transition count after splicing.
         total: usize,
@@ -33,6 +35,10 @@ pub enum SpliceError {
         max: usize,
     },
     /// Rewriting a child transition's outputs onto target outputs would exceed `MAX_OUTPUT_PLACES`.
+    #[error(
+        "spliced child transition {} output count {count} exceeds maximum {max}",
+        .transition.as_inner()
+    )]
     OutputPortLimitExceeded {
         /// Child `TransitionId` whose rewritten outputs exceeded the bound.
         transition: TransitionId,
@@ -42,6 +48,10 @@ pub enum SpliceError {
         max: usize,
     },
     /// Wiring `child.exit` onto a parent `Terminal` would violate exact in-degree 1.
+    #[error(
+        "spliced terminal place {} would have in-degree {in_degree} instead of 1",
+        .place.as_inner()
+    )]
     TerminalInDegreeExceeded {
         /// Affected parent `Terminal` `PlaceId`.
         place: PlaceId,
@@ -49,53 +59,18 @@ pub enum SpliceError {
         in_degree: usize,
     },
     /// Explicit target output slice for an isolated splice was empty.
+    #[error("isolated splice target outputs must declare at least one place")]
     EmptyTargetOutputs,
     /// Explicit target output `PlaceId` is not declared in the parent `WorkflowNet`.
+    #[error(
+        "isolated splice target output place {} is not declared in workflow net",
+        .0.as_inner()
+    )]
     UnknownTargetOutputPlace(PlaceId),
     /// Explicit target output targets the parent `WorkflowNet`'s unwritten `entry` place.
+    #[error("isolated splice target output place {} cannot target workflow entry", .0.as_inner())]
     TargetOutputTargetsEntry(PlaceId),
 }
-
-impl fmt::Display for SpliceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownTargetTransition(id) => {
-                write!(f, "target transition {} is not declared in workflow net", id.as_inner())
-            }
-            Self::PlaceLimitExceeded { total, max } => {
-                write!(f, "spliced place count {total} exceeds maximum {max}")
-            }
-            Self::TransitionLimitExceeded { total, max } => {
-                write!(f, "spliced transition count {total} exceeds maximum {max}")
-            }
-            Self::OutputPortLimitExceeded { transition, count, max } => write!(
-                f,
-                "spliced child transition {} output count {count} exceeds maximum {max}",
-                transition.as_inner()
-            ),
-            Self::TerminalInDegreeExceeded { place, in_degree } => write!(
-                f,
-                "spliced terminal place {} would have in-degree {in_degree} instead of 1",
-                place.as_inner()
-            ),
-            Self::EmptyTargetOutputs => {
-                f.write_str("isolated splice target outputs must declare at least one place")
-            }
-            Self::UnknownTargetOutputPlace(place) => write!(
-                f,
-                "isolated splice target output place {} is not declared in workflow net",
-                place.as_inner()
-            ),
-            Self::TargetOutputTargetsEntry(place) => write!(
-                f,
-                "isolated splice target output place {} cannot target workflow entry",
-                place.as_inner()
-            ),
-        }
-    }
-}
-
-impl core::error::Error for SpliceError {}
 
 /// Mapping from original child `PlaceId` values to fresh spliced `PlaceId` values.
 pub type PlaceMap = BTreeMap<PlaceId, PlaceId>;

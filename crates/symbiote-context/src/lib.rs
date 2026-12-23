@@ -1704,11 +1704,13 @@ verin::verus! {
 }
 
 /// Typed error returned when restoring a [`ContextStore`] snapshot fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum ContextStoreError {
     /// Snapshot contained duplicate entries for the same [`ContextId`].
+    #[error("duplicate context id {0}")]
     DuplicateId(ContextId),
     /// Restored next allocation watermark is not strictly greater than the highest stored [`ContextId`].
+    #[error("next context id {next_id} must exceed maximum stored id {max_id}")]
     NextIdNotPastMax {
         /// Highest stored [`ContextId`] in the snapshot.
         max_id: ContextId,
@@ -1716,6 +1718,7 @@ pub enum ContextStoreError {
         next_id: ContextId,
     },
     /// Snapshot assigned two distinct [`ContextId`] handles to identical [`Context`] values.
+    #[error("duplicate context value across ids {existing} and {duplicate}")]
     DuplicateContext {
         /// Earlier [`ContextId`] already bound to the identical [`Context`].
         existing: ContextId,
@@ -1723,6 +1726,7 @@ pub enum ContextStoreError {
         duplicate: ContextId,
     },
     /// Snapshot contained more than [`MAX_CONTEXT_STORE_ENTRIES`] distinct entries.
+    #[error("context store entry count {count} exceeds maximum {max}")]
     CapacityExceeded {
         /// Entry count that exceeded the maximum.
         count: usize,
@@ -1730,25 +1734,6 @@ pub enum ContextStoreError {
         max: usize,
     },
 }
-
-impl core::fmt::Display for ContextStoreError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::DuplicateId(id) => write!(f, "duplicate context id {id}"),
-            Self::NextIdNotPastMax { max_id, next_id } => {
-                write!(f, "next context id {next_id} must exceed maximum stored id {max_id}")
-            }
-            Self::DuplicateContext { existing, duplicate } => {
-                write!(f, "duplicate context value across ids {existing} and {duplicate}")
-            }
-            Self::CapacityExceeded { count, max } => {
-                write!(f, "context store entry count {count} exceeds maximum {max}")
-            }
-        }
-    }
-}
-
-impl Error for ContextStoreError {}
 
 struct ContextValueHasher {
     state: u64,

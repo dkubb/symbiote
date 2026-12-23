@@ -10,31 +10,50 @@ use crate::net::{PetriNet, TransitionBody};
 use crate::proofs::count_place_occurrences;
 
 /// Rejection returned when a `WorkflowNet` violates endpoint, `Terminal`, or reachability rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WorkflowNetError {
     /// Entry and exit places are identical.
+    #[error("workflow entry and exit places must differ (got {})", .0.as_inner())]
     SameEntryAndExit(PlaceId),
     /// Entry `PlaceId` is not declared in the underlying `PetriNet`.
+    #[error("workflow entry place {} is not declared in petri net", .0.as_inner())]
     UnknownEntryPlace(PlaceId),
     /// Exit `PlaceId` is not declared in the underlying `PetriNet`.
+    #[error("workflow exit place {} is not declared in petri net", .0.as_inner())]
     UnknownExitPlace(PlaceId),
     /// Entry `PlaceId` has an incoming output arc from a `Transition`.
+    #[error(
+        "workflow entry place must remain unwritten (written by transition {})",
+        .transition.as_inner()
+    )]
     EntryHasIncomingArc {
         /// `TransitionId` writing to `entry`.
         transition: TransitionId,
     },
     /// Exit `PlaceId` has an outgoing input arc to a `Transition`.
+    #[error(
+        "workflow exit place must remain unread (read by transition {})",
+        .transition.as_inner()
+    )]
     ExitHasOutgoingArc {
         /// `TransitionId` reading from `exit`.
         transition: TransitionId,
     },
     /// Two entries in `terminals` share the same `PlaceId`.
+    #[error("workflow declares duplicate terminal place {}", .0.as_inner())]
     DuplicateTerminal(PlaceId),
     /// A `Terminal` `PlaceId` is not declared in the underlying `PetriNet`.
+    #[error("workflow terminal place {} is not declared in petri net", .0.as_inner())]
     UnknownTerminalPlace(PlaceId),
     /// A `Terminal` `PlaceId` collides with `entry` or `exit`.
+    #[error("workflow terminal place {} must differ from entry and exit", .0.as_inner())]
     TerminalConflictsWithEndpoint(PlaceId),
     /// A `Terminal` `PlaceId` has an outgoing input arc to a `Transition`.
+    #[error(
+        "workflow terminal place {} must remain unread (read by transition {})",
+        .place.as_inner(),
+        .transition.as_inner()
+    )]
     TerminalHasOutgoingArc {
         /// Conflicting `Terminal` `PlaceId`.
         place: PlaceId,
@@ -42,6 +61,10 @@ pub enum WorkflowNetError {
         transition: TransitionId,
     },
     /// A `Terminal` `PlaceId` does not have exact in-degree 1.
+    #[error(
+        "workflow terminal place {} must have in-degree 1 (got {in_degree})",
+        .place.as_inner()
+    )]
     TerminalInvalidInDegree {
         /// Violating `Terminal` `PlaceId`.
         place: PlaceId,
@@ -49,75 +72,15 @@ pub enum WorkflowNetError {
         in_degree: usize,
     },
     /// A declared `PlaceId` cannot be reached from `entry`.
+    #[error("place {} is unreachable from workflow entry", .0.as_inner())]
     UnreachablePlaceFromEntry(PlaceId),
     /// A declared `PlaceId` cannot reach `exit` or any `Terminal`.
+    #[error("place {} cannot reach workflow exit or any terminal", .0.as_inner())]
     PlaceCannotReachExitOrTerminal(PlaceId),
     /// A declared `TransitionId` cannot reach `exit` or any `Terminal`.
+    #[error("transition {} cannot reach workflow exit or any terminal", .0.as_inner())]
     TransitionCannotReachExitOrTerminal(TransitionId),
 }
-
-impl fmt::Display for WorkflowNetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SameEntryAndExit(place) => {
-                write!(f, "workflow entry and exit places must differ (got {})", place.as_inner())
-            }
-            Self::UnknownEntryPlace(place) => {
-                write!(f, "workflow entry place {} is not declared in petri net", place.as_inner())
-            }
-            Self::UnknownExitPlace(place) => {
-                write!(f, "workflow exit place {} is not declared in petri net", place.as_inner())
-            }
-            Self::EntryHasIncomingArc { transition } => write!(
-                f,
-                "workflow entry place must remain unwritten (written by transition {})",
-                transition.as_inner()
-            ),
-            Self::ExitHasOutgoingArc { transition } => write!(
-                f,
-                "workflow exit place must remain unread (read by transition {})",
-                transition.as_inner()
-            ),
-            Self::DuplicateTerminal(place) => {
-                write!(f, "workflow declares duplicate terminal place {}", place.as_inner())
-            }
-            Self::UnknownTerminalPlace(place) => write!(
-                f,
-                "workflow terminal place {} is not declared in petri net",
-                place.as_inner()
-            ),
-            Self::TerminalConflictsWithEndpoint(place) => write!(
-                f,
-                "workflow terminal place {} must differ from entry and exit",
-                place.as_inner()
-            ),
-            Self::TerminalHasOutgoingArc { place, transition } => write!(
-                f,
-                "workflow terminal place {} must remain unread (read by transition {})",
-                place.as_inner(),
-                transition.as_inner()
-            ),
-            Self::TerminalInvalidInDegree { place, in_degree } => write!(
-                f,
-                "workflow terminal place {} must have in-degree 1 (got {in_degree})",
-                place.as_inner()
-            ),
-            Self::UnreachablePlaceFromEntry(place) => {
-                write!(f, "place {} is unreachable from workflow entry", place.as_inner())
-            }
-            Self::PlaceCannotReachExitOrTerminal(place) => {
-                write!(f, "place {} cannot reach workflow exit or any terminal", place.as_inner())
-            }
-            Self::TransitionCannotReachExitOrTerminal(transition) => write!(
-                f,
-                "transition {} cannot reach workflow exit or any terminal",
-                transition.as_inner()
-            ),
-        }
-    }
-}
-
-impl core::error::Error for WorkflowNetError {}
 
 verin::verus! {
     /// Validated `PetriNet` with one unwritten `entry`, one unread `exit`, and optional `Terminal` places.

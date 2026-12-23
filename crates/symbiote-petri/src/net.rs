@@ -51,6 +51,10 @@ verin::verus! {
     pub const MAX_OUTPUT_PLACES: usize = 64;
 
     /// Rejection returned when a `Transition` violates its structural bounds.
+    ///
+    /// Declared inside `verin::verus!` so [`TransitionOutputs`] proofs can
+    /// specify exact error variants without Verus escapes; its `Display` and
+    /// `core::error::Error` impls therefore remain outside `verin::verus!`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum TransitionError {
         /// The `Transition` declares zero input ports.
@@ -612,11 +616,13 @@ verin::verus! {
 }
 
 /// Rejection returned when a `PetriNet` violates bounds, declaration, or `ConflictsResolved`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PetriNetError {
     /// The `PetriNet` declares zero places.
+    #[error("petri net must declare at least one place")]
     EmptyPlaces,
     /// The `PetriNet` declares more than `MAX_PLACES` places.
+    #[error("petri net place count {count} exceeds maximum {max}")]
     TooManyPlaces {
         /// Number of supplied places.
         count: usize,
@@ -624,6 +630,7 @@ pub enum PetriNetError {
         max: usize,
     },
     /// The `PetriNet` declares more than `MAX_TRANSITIONS` transitions.
+    #[error("petri net transition count {count} exceeds maximum {max}")]
     TooManyTransitions {
         /// Number of supplied transitions.
         count: usize,
@@ -631,10 +638,17 @@ pub enum PetriNetError {
         max: usize,
     },
     /// Two entries in `places` share the same `PlaceId`.
+    #[error("petri net declares duplicate place {}", .0.as_inner())]
     DuplicatePlace(PlaceId),
     /// Two entries in `transitions` share the same `TransitionId`.
+    #[error("petri net declares duplicate transition {}", .0.as_inner())]
     DuplicateTransition(TransitionId),
     /// A `Transition` input port references an undeclared `PlaceId`.
+    #[error(
+        "transition {} input references undeclared place {}",
+        .transition.as_inner(),
+        .place.as_inner()
+    )]
     UnknownInputPlace {
         /// Owning `TransitionId`.
         transition: TransitionId,
@@ -642,6 +656,11 @@ pub enum PetriNetError {
         place: PlaceId,
     },
     /// A `Transition` output arc references an undeclared `PlaceId`.
+    #[error(
+        "transition {} output references undeclared place {}",
+        .transition.as_inner(),
+        .place.as_inner()
+    )]
     UnknownOutputPlace {
         /// Owning `TransitionId`.
         transition: TransitionId,
@@ -649,6 +668,12 @@ pub enum PetriNetError {
         place: PlaceId,
     },
     /// Two distinct transitions share an input `PlaceId` and at least one arc is unguarded.
+    #[error(
+        "transitions {} and {} share place {} without guards on both input arcs",
+        .first.as_inner(),
+        .second.as_inner(),
+        .place.as_inner()
+    )]
     UnguardedConflict {
         /// Shared input `PlaceId`.
         place: PlaceId,
@@ -658,6 +683,12 @@ pub enum PetriNetError {
         second: TransitionId,
     },
     /// Two distinct transitions share an input `PlaceId` with equal guard values.
+    #[error(
+        "transitions {} and {} share place {} with identical guards",
+        .first.as_inner(),
+        .second.as_inner(),
+        .place.as_inner()
+    )]
     DuplicateConflictGuard {
         /// Shared input `PlaceId`.
         place: PlaceId,
@@ -667,54 +698,6 @@ pub enum PetriNetError {
         second: TransitionId,
     },
 }
-
-impl fmt::Display for PetriNetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyPlaces => f.write_str("petri net must declare at least one place"),
-            Self::TooManyPlaces { count, max } => {
-                write!(f, "petri net place count {count} exceeds maximum {max}")
-            }
-            Self::TooManyTransitions { count, max } => {
-                write!(f, "petri net transition count {count} exceeds maximum {max}")
-            }
-            Self::DuplicatePlace(place) => {
-                write!(f, "petri net declares duplicate place {}", place.as_inner())
-            }
-            Self::DuplicateTransition(transition) => {
-                write!(f, "petri net declares duplicate transition {}", transition.as_inner())
-            }
-            Self::UnknownInputPlace { transition, place } => write!(
-                f,
-                "transition {} input references undeclared place {}",
-                transition.as_inner(),
-                place.as_inner()
-            ),
-            Self::UnknownOutputPlace { transition, place } => write!(
-                f,
-                "transition {} output references undeclared place {}",
-                transition.as_inner(),
-                place.as_inner()
-            ),
-            Self::UnguardedConflict { place, first, second } => write!(
-                f,
-                "transitions {} and {} share place {} without guards on both input arcs",
-                first.as_inner(),
-                second.as_inner(),
-                place.as_inner()
-            ),
-            Self::DuplicateConflictGuard { place, first, second } => write!(
-                f,
-                "transitions {} and {} share place {} with identical guards",
-                first.as_inner(),
-                second.as_inner(),
-                place.as_inner()
-            ),
-        }
-    }
-}
-
-impl core::error::Error for PetriNetError {}
 
 verin::verus! {
     /// Validated, immutable, constrained Colored Petri Net satisfying `ConflictsResolved`.

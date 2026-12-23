@@ -2,7 +2,6 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use core::fmt;
 
 use crate::id::{PlaceId, TransitionId};
 use crate::marking::Marking;
@@ -11,11 +10,13 @@ use crate::token::GuardedToken;
 use crate::workflow::WorkflowNet;
 
 /// Rejection returned when a `Transition` cannot fire against a `Marking`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FireError {
     /// Target `TransitionId` is not declared in this `PetriNet`.
+    #[error("transition {} is not declared in petri net", .0.as_inner())]
     UnknownTransition(TransitionId),
     /// Number of selected indices does not match the `Transition`'s input port count.
+    #[error("expected {expected} selected token indices, got {actual}")]
     InputArityMismatch {
         /// Declared input port count.
         expected: usize,
@@ -23,6 +24,10 @@ pub enum FireError {
         actual: usize,
     },
     /// Selected token index is out of bounds for its `Place`.
+    #[error(
+        "token index {index} is out of bounds for place {} (available {available})",
+        .place.as_inner()
+    )]
     TokenIndexOutOfBounds {
         /// Input `PlaceId`.
         place: PlaceId,
@@ -32,6 +37,7 @@ pub enum FireError {
         available: usize,
     },
     /// Two input ports selected the same token slot `(place, index)`.
+    #[error("token index {index} at place {} was selected twice", .place.as_inner())]
     DuplicateTokenSelection {
         /// Shared `PlaceId`.
         place: PlaceId,
@@ -39,6 +45,7 @@ pub enum FireError {
         index: usize,
     },
     /// Selected `Token` does not satisfy the input port's guard.
+    #[error("token at place {} failed guard on input port {port_index}", .place.as_inner())]
     GuardMismatch {
         /// Input `PlaceId`.
         place: PlaceId,
@@ -46,34 +53,6 @@ pub enum FireError {
         port_index: usize,
     },
 }
-
-impl fmt::Display for FireError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownTransition(id) => {
-                write!(f, "transition {} is not declared in petri net", id.as_inner())
-            }
-            Self::InputArityMismatch { expected, actual } => {
-                write!(f, "expected {expected} selected token indices, got {actual}")
-            }
-            Self::TokenIndexOutOfBounds { place, index, available } => write!(
-                f,
-                "token index {index} is out of bounds for place {} (available {available})",
-                place.as_inner()
-            ),
-            Self::DuplicateTokenSelection { place, index } => {
-                write!(f, "token index {index} at place {} was selected twice", place.as_inner())
-            }
-            Self::GuardMismatch { place, port_index } => write!(
-                f,
-                "token at place {} failed guard on input port {port_index}",
-                place.as_inner()
-            ),
-        }
-    }
-}
-
-impl core::error::Error for FireError {}
 
 /// Result of firing one `Transition`: the post-firing `Marking` and consumed `Token`s.
 #[derive(Debug, Clone, PartialEq, Eq)]

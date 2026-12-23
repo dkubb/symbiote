@@ -235,18 +235,22 @@ impl<E, Diag> Proposal<E, Diag> {
 ///
 /// Any failure after the fresh-identifier check permanently consumes the
 /// proposed [`EventId`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum Refusal<D> {
     /// Proposed [`EventId`] already exists in the accepted history.
+    #[error("event id {0} is already accepted")]
     RepeatedAcceptedId(EventId),
     /// Proposed [`EventId`] was permanently consumed by an earlier refusal.
+    #[error("event id {0} is permanently rejected")]
     RepeatedRejectedId(EventId),
     /// Declared causal ancestor does not exist in the accepted history.
+    #[error("causal ancestor {0} is missing")]
     MissingCause(EventId),
     /// Direct or transitive ancestor from the same producer has a sequence
     /// greater than or equal to the proposed [`EventId`].
+    #[error("proposed event {proposed} does not strictly follow same-producer cause {cause}")]
     NonMonotonicProducerCause {
         /// Proposed event identifier that violated producer monotonicity.
         proposed: EventId,
@@ -254,30 +258,12 @@ pub enum Refusal<D> {
         cause: EventId,
     },
     /// Domain check rejected the proposed payload.
+    #[error("domain check rejected proposal: {0}")]
     DomainRejected(D),
     /// Event log reached its event limit or maximum [`CausalDepth`].
+    #[error("event log capacity exceeded")]
     CapacityExceeded,
 }
-
-impl<D: fmt::Display> fmt::Display for Refusal<D> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RepeatedAcceptedId(id) => write!(f, "event id {id} is already accepted"),
-            Self::RepeatedRejectedId(id) => write!(f, "event id {id} is permanently rejected"),
-            Self::MissingCause(cause) => write!(f, "causal ancestor {cause} is missing"),
-            Self::NonMonotonicProducerCause { proposed, cause } => {
-                write!(
-                    f,
-                    "proposed event {proposed} does not strictly follow same-producer cause {cause}"
-                )
-            }
-            Self::DomainRejected(err) => write!(f, "domain check rejected proposal: {err}"),
-            Self::CapacityExceeded => write!(f, "event log capacity exceeded"),
-        }
-    }
-}
-
-impl<D: fmt::Debug + fmt::Display> core::error::Error for Refusal<D> {}
 
 verin::verus! {
     impl ProducerId {
