@@ -534,6 +534,10 @@ impl LockedFile {
             let locked = Self::lock(file, path)?;
             dir_anchor.ensure_matches(parent_dir)?;
             if locked_file_matches_path(locked.as_file(), path)? {
+                // A killed writer may have left bytes that only the page cache holds.
+                // Replay treats every line it reads as durable, so make that true first.
+                crate::sync_probe::sync_data(locked.as_file())
+                    .map_err(|err| io_store_error(StoreIoOp::SyncFile, &err))?;
                 return Ok(Some(locked));
             }
             drop(locked);

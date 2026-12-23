@@ -5920,3 +5920,116 @@ mod format_version_wire_decoding {
         }
     }
 }
+
+#[cfg(all(unix, feature = "sync-probe"))]
+mod reopen_durability_sync {
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+    use std::io::{self, Seek as _};
+    use std::os::unix::fs::MetadataExt as _;
+    use std::rc::Rc;
+
+    use symbiote_context::{Context, ContextId};
+    use symbiote_event_log::EventId;
+
+    use super::TempSessionDir;
+    use crate::sync_probe::{SyncFn, with_sync};
+    use crate::{
+        CONTEXT_LOG_FILE_NAME, ContextStoreSink as _, EVENT_LOG_FILE_NAME, EventLogStore as _,
+        FileContextLog, FileEventLogStore, SessionPersistence, StoreError, StoreIoErrorKind,
+        StoreIoOp,
+    };
+
+    #[test]
+    fn reopened_event_and_context_logs_sync_before_replay_and_fail_closed_on_sync_error() {
+        let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("reopen-sync").ok()?;
+            let persistence = SessionPersistence::open(dir.path()).ok()?;
+            let (mut ev_log, mut ctx_log, _contexts) =
+                persistence.open_session_logs::<String>().ok()?;
+            let rej_id = EventId::try_new(2, 1).ok()?;
+            let ctx_id = ContextId::const_new::<1>();
+            let ctx = Context::try_new(vec!["goal".to_owned()]).ok()?;
+            ev_log.persist_rejected(rej_id, "refused").ok()?;
+            ctx_log.persist_context(ctx_id, &ctx).ok()?;
+            drop((ev_log, ctx_log));
+
+            let ev_ino = fs::metadata(dir.path().join(EVENT_LOG_FILE_NAME)).ok()?.ino();
+            let ctx_ino = fs::metadata(dir.path().join(CONTEXT_LOG_FILE_NAME)).ok()?.ino();
+
+            // Read-only loaders never invoke sync.
+            let ro_syncs = Rc::new(Cell::new(0usize));
+            let ro_counter = Rc::clone(&ro_syncs);
+            let count_sync: SyncFn = Rc::new(move |_| {
+                ro_counter.set(ro_counter.get() + 1);
+                Ok(())
+            });
+            let (snap, ctx_store) = with_sync(count_sync, || {
+                let s = FileEventLogStore::load_snapshot_readonly(dir.path()).ok()?;
+                let c = FileContextLog::<String>::load_readonly(dir.path()).ok()?;
+                Some((s, c))
+            })?;
+            assert_eq!(ro_syncs.get(), 0);
+            assert_eq!(snap.rejected, [rej_id]);
+            assert_eq!(ctx_store.get(ctx_id), Some(&ctx));
+
+            // Seeking the synced file handle to EOF proves sync runs strictly before replay
+            // on the exact same open file descriptor for both single opens and paired open.
+            let synced_inos = Rc::new(RefCell::new(Vec::new()));
+            let seen_ev = Rc::clone(&synced_inos);
+            let seek_ev_on_sync: SyncFn = Rc::new(move |mut file: &fs::File| {
+                let ino = file.metadata()?.ino();
+                seen_ev.borrow_mut().push(ino);
+                if ino == ev_ino {
+                    let _ = file.seek(io::SeekFrom::End(0))?;
+                }
+                Ok(())
+            });
+            let reopened_ev =
+                with_sync(seek_ev_on_sync, || FileEventLogStore::open(dir.path())).ok()?;
+            assert!(synced_inos.borrow().contains(&ev_ino));
+            assert_eq!(reopened_ev.load_snapshot().ok()?.rejected, []);
+            drop(reopened_ev);
+
+            // Failing the reopen sync refuses single and paired opens with StoreIoOp::SyncFile.
+            let fail_ev: SyncFn = Rc::new(move |file: &fs::File| {
+                if file.metadata()?.ino() == ev_ino {
+                    return Err(io::Error::other("injected event sync failure"));
+                }
+                file.sync_data()
+            });
+            assert_eq!(
+                with_sync(Rc::clone(&fail_ev), || FileEventLogStore::open(dir.path())).err(),
+                Some(StoreError::Io { op: StoreIoOp::SyncFile, kind: StoreIoErrorKind::Other })
+            );
+            assert_eq!(
+                with_sync(fail_ev, || persistence.open_session_logs::<String>()).err(),
+                Some(StoreError::Io { op: StoreIoOp::SyncFile, kind: StoreIoErrorKind::Other })
+            );
+
+            let fail_ctx: SyncFn = Rc::new(move |file: &fs::File| {
+                if file.metadata()?.ino() == ctx_ino {
+                    return Err(io::Error::other("injected context sync failure"));
+                }
+                file.sync_data()
+            });
+            assert_eq!(
+                with_sync(Rc::clone(&fail_ctx), || FileContextLog::<String>::open(dir.path()))
+                    .err(),
+                Some(StoreError::Io { op: StoreIoOp::SyncFile, kind: StoreIoErrorKind::Other })
+            );
+            assert_eq!(
+                with_sync(fail_ctx, || persistence.open_session_logs::<String>()).err(),
+                Some(StoreError::Io { op: StoreIoOp::SyncFile, kind: StoreIoErrorKind::Other })
+            );
+
+            // Real reopen still recovers both logs cleanly.
+            let (reopened_ev, _reopened_ctx, recovered_ctxs) =
+                persistence.open_session_logs::<String>().ok()?;
+            assert_eq!(reopened_ev.load_snapshot().ok()?.rejected, [rej_id]);
+            assert_eq!(recovered_ctxs.get(ctx_id), Some(&ctx));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
