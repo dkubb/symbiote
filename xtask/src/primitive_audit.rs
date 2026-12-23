@@ -95,7 +95,7 @@ pub(crate) const PRIMITIVE_AUDIT_EXEMPTION_DESCRIPTORS:
         source_file: "rules/ast-grep/primitive-obsession.yml",
         origin_task: "T-SDLC-RATCHET-W2",
         enforcement_owner: "cargo xtask primitive-audit (active)",
-        revisit_when: "all diagnostic error payloads wrap counters and offsets in bounded verin types under T-REFACTOR-THISERROR",
+        revisit_when: "all diagnostic error payloads wrap counters and offsets in bounded verin types and inner crates pass primitive-audit --strict",
     },
     crate::verify_checks::AllowlistProvenanceDescriptor {
         name: "standard-trait-impl-exemption",
