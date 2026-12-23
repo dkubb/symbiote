@@ -29,12 +29,12 @@ pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
 pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(636, 21, 211, 50);
 
 /// Checked-in 4-axis workspace coverage regression floor on non-Linux hosts
-/// (Wave 8c macOS measurement: 581 regions, 15 functions, 173 lines, 28
-/// branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
+/// (ratcheted to 586 regions, 16 functions, 163 lines, 29 branches missed;
+/// tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever coverage improves.
 #[cfg(not(target_os = "linux"))]
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(592, 18, 184, 33);
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(592, 18, 173, 33);
 
 /// Checked-in 4-axis standalone `xtask` coverage regression floor ratcheted to
 /// the Wave 8c baseline (3,197 regions, 295 functions, 2,272 lines, 1,200

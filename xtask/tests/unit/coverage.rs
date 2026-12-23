@@ -61,7 +61,7 @@ fn workspace_and_xtask_coverage_floors_pin_ratcheted_limits() {
     #[cfg(target_os = "linux")]
     let expected_workspace = (636, 21, 211, 50);
     #[cfg(not(target_os = "linux"))]
-    let expected_workspace = (592, 18, 184, 33);
+    let expected_workspace = (592, 18, 173, 33);
 
     assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), expected_workspace.0);
     assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), expected_workspace.1);
