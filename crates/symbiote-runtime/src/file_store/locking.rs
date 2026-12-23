@@ -1,13 +1,14 @@
 //! Exclusive file locking, atomic pair materialization, rollback, and directory durability.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::domain::{
     StoreIdentityTarget, StoreIoErrorKind, StoreIoOp, StoreKind, StorePathError, StoreRollbackPhase,
 };
 use crate::event_store::StoreError;
+use crate::sync_probe::{Synced, truncate_and_sync_file, write_and_sync_file};
 
 use super::platform::{
     DirAnchor, DirLockGuard, FileIdentityOutcome, PathIdentityCheck,
@@ -25,7 +26,7 @@ pub(super) fn append_file_bytes(
     line: &[u8],
 ) -> Result<(), StoreError> {
     match append_with_rollback(file.as_file_mut(), *committed_len, store_kind, |f| {
-        f.write_all(line).and_then(|()| crate::sync_probe::sync_data(f))
+        write_and_sync_file(f, line)
     }) {
         Ok(()) => {
             *committed_len =
@@ -484,10 +485,6 @@ pub(super) struct PairMaterializeOps<S, T, R> {
     pub(super) remove: R,
 }
 
-pub(super) fn truncate_and_sync_file(file: &mut File, len: u64) -> io::Result<()> {
-    file.set_len(len).and_then(|()| crate::sync_probe::sync_data(file))
-}
-
 pub(super) enum CreateLockedError {
     AlreadyExists(StoreError),
     Fatal(StoreError),
@@ -927,7 +924,7 @@ impl LockedFile {
         spec: &PairMaterializeSpec<'_>,
         dir_anchor: &DirAnchor,
         sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
         remove: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<(), StoreError> {
         if (spec.event_truncate_len.is_some() || spec.context_truncate_len.is_some())
@@ -936,11 +933,16 @@ impl LockedFile {
         {
             return Err(rollback_pair_error(pair, dir_anchor, spec, err, remove, sync_dir));
         }
-        if let Some(len) = spec.event_truncate_len
-            && let Err(err) = truncate(pair.event_file.as_file_mut(), len)
-        {
-            let primary = io_store_error(StoreIoOp::TruncateFile, &err);
-            return Err(rollback_pair_error(pair, dir_anchor, spec, primary, remove, sync_dir));
+        if let Some(len) = spec.event_truncate_len {
+            match truncate(pair.event_file.as_file_mut(), len) {
+                Ok(Synced { .. }) => {}
+                Err(err) => {
+                    let primary = io_store_error(StoreIoOp::TruncateFile, &err);
+                    return Err(rollback_pair_error(
+                        pair, dir_anchor, spec, primary, remove, sync_dir,
+                    ));
+                }
+            }
         }
         if let Some(len) = spec.context_truncate_len {
             if spec.event_truncate_len.is_some()
@@ -949,9 +951,14 @@ impl LockedFile {
             {
                 return Err(rollback_pair_error(pair, dir_anchor, spec, err, remove, sync_dir));
             }
-            if let Err(err) = truncate(pair.context_file.as_file_mut(), len) {
-                let primary = io_store_error(StoreIoOp::TruncateFile, &err);
-                return Err(rollback_pair_error(pair, dir_anchor, spec, primary, remove, sync_dir));
+            match truncate(pair.context_file.as_file_mut(), len) {
+                Ok(Synced { .. }) => {}
+                Err(err) => {
+                    let primary = io_store_error(StoreIoOp::TruncateFile, &err);
+                    return Err(rollback_pair_error(
+                        pair, dir_anchor, spec, primary, remove, sync_dir,
+                    ));
+                }
             }
         }
         Ok(())
@@ -968,7 +975,7 @@ impl LockedFile {
         context_existing: Option<Self>,
         before_context_create: &mut dyn FnMut(&Path),
         sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
         remove: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<MaterializedLogPair, StoreError> {
         let created_event = event_existing.is_none();
@@ -1095,14 +1102,14 @@ fn append_with_rollback_dyn(
     file: &mut File,
     prev_len: u64,
     store_kind: StoreKind,
-    write_op: &mut dyn FnMut(&mut File) -> io::Result<()>,
+    write_op: &mut dyn FnMut(&mut File) -> io::Result<Synced>,
 ) -> Result<(), AppendRollbackError> {
     match write_op(file) {
-        Ok(()) => Ok(()),
+        Ok(Synced { .. }) => Ok(()),
         Err(write_err) => {
             let original = io_store_error(StoreIoOp::WriteFile, &write_err);
-            match file.set_len(prev_len).and_then(|()| crate::sync_probe::sync_data(file)) {
-                Ok(()) => Err(AppendRollbackError::RolledBack(original)),
+            match truncate_and_sync_file(file, prev_len) {
+                Ok(Synced { .. }) => Err(AppendRollbackError::RolledBack(original)),
                 Err(_) => Err(AppendRollbackError::Poisoned(StoreError::Poisoned(store_kind))),
             }
         }
@@ -1113,7 +1120,7 @@ pub(super) fn append_with_rollback(
     file: &mut File,
     prev_len: u64,
     store_kind: StoreKind,
-    mut write_op: impl FnMut(&mut File) -> io::Result<()>,
+    mut write_op: impl FnMut(&mut File) -> io::Result<Synced>,
 ) -> Result<(), AppendRollbackError> {
     append_with_rollback_dyn(file, prev_len, store_kind, &mut write_op)
 }

@@ -10,7 +10,7 @@ use core::hash::{BuildHasher as _, Hash};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use symbiote_context::{
@@ -31,6 +31,7 @@ use crate::event_store::{
     StoreError, bound_rejected_reason, validate_accepted_report_metadata, validate_rejected_cursor,
 };
 use crate::report_cursors::ReportCursors;
+use crate::sync_probe::{Synced, truncate_and_sync_file, write_and_sync_file};
 
 pub use self::artifact::{ARTIFACTS_DIR_NAME, FileArtifactStore};
 pub use self::snapshot::{load_context_store, save_context_store, save_context_store_with_temp_id};
@@ -39,7 +40,6 @@ use self::locking::{
     AppendRollbackError, LockedFile, MaterializedLogPair, PairMaterializeOps, PairMaterializeSpec,
     append_file_bytes, append_with_rollback, canonicalize_and_anchor_dir,
     ensure_existing_session_dir, ensure_session_dir, io_store_error, remove_path,
-    truncate_and_sync_file,
 };
 #[cfg(all(test, unix))]
 use self::locking::{
@@ -134,6 +134,7 @@ fn verify_standalone_log_identity(
 
 fn truncate_torn_log_tail(file: &mut File, committed_len: u64) -> Result<(), StoreError> {
     truncate_and_sync_file(file, committed_len)
+        .map(|Synced { .. }| ())
         .map_err(|err| io_store_error(StoreIoOp::TruncateFile, &err))
 }
 
@@ -337,7 +338,7 @@ impl FileEventLogStore {
     fn append_with_op(
         &mut self,
         expected_len: usize,
-        mut write_op: impl FnMut(&mut File) -> io::Result<()>,
+        mut write_op: impl FnMut(&mut File) -> io::Result<Synced>,
     ) -> Result<(), StoreError> {
         self.append_with_op_dyn(expected_len, &mut write_op)
     }
@@ -346,7 +347,7 @@ impl FileEventLogStore {
     fn append_with_op_dyn(
         &mut self,
         expected_len: usize,
-        write_op: &mut dyn FnMut(&mut File) -> io::Result<()>,
+        write_op: &mut dyn FnMut(&mut File) -> io::Result<Synced>,
     ) -> Result<(), StoreError> {
         match append_with_rollback(
             self.file.as_file_mut(),
@@ -757,7 +758,7 @@ impl<Item> FileContextLog<Item> {
     fn append_with_op(
         &mut self,
         expected_len: usize,
-        mut write_op: impl FnMut(&mut File) -> io::Result<()>,
+        mut write_op: impl FnMut(&mut File) -> io::Result<Synced>,
     ) -> Result<(), StoreError> {
         self.append_with_op_dyn(expected_len, &mut write_op)
     }
@@ -765,7 +766,7 @@ impl<Item> FileContextLog<Item> {
     fn append_with_op_dyn(
         &mut self,
         expected_len: usize,
-        write_op: &mut dyn FnMut(&mut File) -> io::Result<()>,
+        write_op: &mut dyn FnMut(&mut File) -> io::Result<Synced>,
     ) -> Result<(), StoreError> {
         match append_with_rollback(
             self.file.as_file_mut(),
@@ -801,9 +802,7 @@ impl<Item> FileContextLog<Item> {
             &ContextLogLineRef::<()>::Watermark { format_version: FormatVersion::CURRENT, next_id },
             self.max_line_bytes,
         )?;
-        self.append_with_op(line.len(), |file| {
-            file.write_all(&line).and_then(|()| crate::sync_probe::sync_data(file))
-        })
+        self.append_with_op(line.len(), |file| write_and_sync_file(file, &line))
     }
 
     /// Borrow the owning `Session` directory path.
@@ -894,9 +893,7 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
                 return Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripDecodeFailed));
             }
         }
-        self.append_with_op(line.len(), |file| {
-            file.write_all(&line).and_then(|()| crate::sync_probe::sync_data(file))
-        })?;
+        self.append_with_op(line.len(), |file| write_and_sync_file(file, &line))?;
         drop(self.persisted_entries.insert(id, context.clone()));
         self.persisted_index.entry(hash).or_default().push(id);
         Ok(())
@@ -1307,7 +1304,7 @@ impl SessionPersistence {
         commit: C,
         rollback_commit: RB,
         sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
         remove: &mut dyn FnMut(&Path) -> io::Result<()>,
         commit_remove: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
@@ -1381,7 +1378,7 @@ impl SessionPersistence {
         C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
         RB: FnOnce(T) -> Result<(), E>,
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        TR: FnMut(&mut File, u64) -> io::Result<()>,
+        TR: FnMut(&mut File, u64) -> io::Result<Synced>,
         R: FnMut(&Path) -> io::Result<()>,
         CR: FnMut(&Path) -> io::Result<()>,
     {
@@ -1409,7 +1406,7 @@ impl SessionPersistence {
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
         B: FnMut(&Path),
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        T: FnMut(&mut File, u64) -> io::Result<()>,
+        T: FnMut(&mut File, u64) -> io::Result<Synced>,
         R: FnMut(&Path) -> io::Result<()>,
     {
         self.prepare_session_logs_with_hook_and_ops_dyn(
@@ -1432,7 +1429,7 @@ impl SessionPersistence {
         E: From<StoreError>,
         F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
         S: FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        T: FnMut(&mut File, u64) -> io::Result<()>,
+        T: FnMut(&mut File, u64) -> io::Result<Synced>,
         R: FnMut(&Path) -> io::Result<()>,
     {
         self.prepare_session_logs_with_hook_and_ops_dyn(
@@ -1511,7 +1508,7 @@ impl SessionPersistence {
         replayed: ReplayedExistingSessionLogs<Item>,
         before_context_create: &mut dyn FnMut(&Path),
         sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
         remove: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<PreparedSessionLogs<Item>, StoreError> {
         let ReplayedExistingSessionLogs {
@@ -1572,7 +1569,7 @@ impl SessionPersistence {
         guard: F,
         before_context_create: &mut dyn FnMut(&Path),
         sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
-        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<()>,
+        truncate: &mut dyn FnMut(&mut File, u64) -> io::Result<Synced>,
         remove: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<PreparedSessionLogs<Item>, E>
     where

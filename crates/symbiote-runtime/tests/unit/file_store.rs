@@ -533,8 +533,7 @@ mod file_event_log_store {
                     assert!(
                         ev_store
                             .append_with_op(4, |f| {
-                                use std::io::Write as _;
-                                f.write_all(b"fail")
+                                crate::sync_probe::write_and_sync_file(f, b"fail")
                             })
                             .is_err()
                     );
@@ -3381,12 +3380,12 @@ mod session_persistence {
                         sync_dir: DirAnchor::sync_all,
                         truncate: |file: &mut File, len: u64| {
                             truncate_calls += 1;
-                            truncate_and_sync_file(file, len)?;
+                            let synced = truncate_and_sync_file(file, len)?;
                             if truncate_calls == 1 {
                                 fs::rename(&ctx_path, &moved_ctx)?;
                                 fs::write(&ctx_path, rep_ctx)?;
                             }
-                            Ok(())
+                            Ok(synced)
                         },
                         remove: remove_path,
                     },
@@ -5478,8 +5477,7 @@ mod file_context_log {
                     assert!(
                         ctx_log
                             .append_with_op(4, |f| {
-                                use std::io::Write as _;
-                                f.write_all(b"fail")
+                                crate::sync_probe::write_and_sync_file(f, b"fail")
                             })
                             .is_err()
                     );
