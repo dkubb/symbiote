@@ -846,8 +846,9 @@ pub trait ManagedChildPort: Send {
     fn kill_direct_child(&mut self) -> io::Result<()>;
 
     /// Probe whether every remaining member of the child's process group is a
-    /// zombie (including the unreaped leader) after
-    /// [`GroupKillOutcome::PermissionDenied`].
+    /// zombie or already exiting (including the unreaped leader) after
+    /// [`GroupKillOutcome::PermissionDenied`]. None of them can be signaled, so
+    /// the kill has nothing left to do.
     ///
     /// Defaults to `Ok(false)` (fail-closed).
     ///

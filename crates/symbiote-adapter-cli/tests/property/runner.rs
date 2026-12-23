@@ -4093,13 +4093,14 @@ mod liveness_policy {
     }
 }
 
-/// Kill as the worker does: a child that ends at this very moment can refuse the first signal, and
-/// the end of its output can take as long as the product waits for it.
+/// Kill as the worker does: the end of the output can take as long as the product waits for it. But
+/// a child that ends at this very moment is no reason to report that the kill is not permitted.
 #[cfg(unix)]
 fn is_killed_in_time(handle: &mut impl crate::SpawnedProcess) -> bool {
     let started = std::time::Instant::now();
-    while handle.kill().is_err() {
-        if started.elapsed() >= std::time::Duration::from_secs(10) {
+    while let Err(error) = handle.kill() {
+        let refused = error.to_string().contains("not permitted");
+        if refused || started.elapsed() >= std::time::Duration::from_secs(10) {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));

@@ -24,8 +24,8 @@ pub(super) fn execute_group_kill<C: ManagedChildPort>(child: &mut C) -> io::Resu
             // On macOS/XNU, kill(-pgid, SIGKILL) returns EPERM both when only
             // zombie processes remain in the group AND when living group
             // members cannot be signaled. Never trust leader exit alone;
-            // confirm every member in the process group is a zombie without
-            // reaping the leader.
+            // confirm every member in the process group is a zombie, or is
+            // exiting already, without reaping the leader.
             if child.probe_group_has_only_zombies().unwrap_or(false) {
                 Ok(())
             } else {

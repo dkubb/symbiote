@@ -3532,8 +3532,16 @@ mod std_process_runner {
             if let Some(done_spec) = sample_spec("/bin/sh", &["-c", "exit 0"], "")
                 && let Ok(mut done_handle) = runner.spawn(&done_spec)
             {
-                thread::sleep(Duration::from_millis(50));
-                assert_eq!(done_handle.kill(), Ok(()));
+                // Its exit can take longer than one kill waits for, but the kill is never refused.
+                let started = Instant::now();
+                let mut killed = done_handle.kill();
+                while let Err(error) = &killed
+                    && !error.to_string().contains("not permitted")
+                    && started.elapsed() < Duration::from_secs(10)
+                {
+                    killed = done_handle.kill();
+                }
+                assert_eq!(killed, Ok(()));
             }
 
             drop(fs::remove_file(&zombie_ready));
@@ -3541,6 +3549,55 @@ mod std_process_runner {
             drop(fs::remove_file(&ready_file));
             drop(fs::remove_file(&sentinel_file));
             drop(fs::remove_dir(&dir));
+        }
+
+        /// The system keeps the child in its exit for about 600 ms, because nobody reads what it
+        /// wrote to a terminal that only it has open.
+        ///
+        /// Returns what the kill of the product and its check for a stop said, or `None` if the
+        /// child was not in its exit for all of that time.
+        #[cfg(target_os = "macos")]
+        fn kill_in_the_exit() -> Option<(Result<(), std::io::ErrorKind>, GroupProbeStatus)> {
+            use std::os::unix::process::CommandExt as _;
+
+            let terminal = nix::pty::openpty(None, None).expect("terminal");
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "printf unread"])
+                .stdin(std::process::Stdio::null())
+                .stdout(terminal.slave)
+                .process_group(0)
+                .spawn()
+                .expect("child");
+            let pid = PosixPid::try_from_u32(child.id()).expect("pid");
+            let state = || {
+                let id = pid.as_u32().to_string();
+                let told = std::process::Command::new("/bin/ps")
+                    .args(["-o", "stat=", "-p", &id])
+                    .output()
+                    .expect("ps");
+                String::from_utf8(told.stdout).expect("text")
+            };
+            let started = Instant::now();
+            let mut seen = state();
+            while !seen.contains(['E', 'Z']) && started.elapsed() < Duration::from_secs(60) {
+                thread::sleep(Duration::from_millis(1));
+                seen = state();
+            }
+            let mut managed = super::super::super::OsManagedChild { child };
+            let killed = super::super::super::execute_group_kill(&mut managed);
+            let stopped = managed.probe_group_stopped().expect("ps");
+            let was_exiting = seen.contains('E') && state().contains('E');
+            drop(terminal.master);
+            assert!(managed.child.wait().is_ok());
+            was_exiting.then_some((killed.map_err(|error| error.kind()), stopped))
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_kill_of_a_child_in_its_exit_is_not_refused_and_no_stop() {
+            // On a busy machine the exit can be over before the last look.
+            let said = (0..50).find_map(|_| kill_in_the_exit());
+            assert_eq!(said, Some((Ok(()), GroupProbeStatus::LiveMembersRemain)));
         }
 
         #[test]
@@ -4233,6 +4290,16 @@ mod std_process_runner {
             assert_eq!(parse_ps_group_has_only_zombies("42 42 Z+\n43 42 Z\n", 42), Some(true));
             // Living descendant alongside zombie leader MUST NOT confirm empty group.
             assert_eq!(parse_ps_group_has_only_zombies("42 42 Z\n43 42 S\n", 42), Some(false));
+            // A member that is exiting can't be signaled any more, so it doesn't count as living.
+            assert_eq!(parse_ps_group_has_only_zombies("42 42 ?E\n", 42), Some(true));
+            assert_eq!(parse_ps_group_has_only_zombies("42 42 Z\n43 42 ?Es\n", 42), Some(true));
+            assert_eq!(parse_ps_group_has_only_zombies("42 42 ?E\n43 42 S\n", 42), Some(false));
+            assert_eq!(parse_ps_group_has_only_zombies("43 42 ?E\n", 42), Some(false));
+            // But it has not stopped yet.
+            assert_eq!(
+                parse_ps_group_stop_state("42 42 ?E\n", 42),
+                Some(GroupProbeStatus::LiveMembersRemain)
+            );
             // Living leader alone MUST NOT confirm empty group.
             assert_eq!(parse_ps_group_has_only_zombies("42 42 S\n", 42), Some(false));
             // Empty output or missing leader row fails closed.

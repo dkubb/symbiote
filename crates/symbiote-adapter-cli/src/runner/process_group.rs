@@ -224,6 +224,12 @@ pub(super) fn kill_process_group(pgid: PosixPid) -> io::Result<GroupKillOutcome>
     classify_kill_output(output.status.success(), &stderr)
 }
 
+/// Tell whether no member of the group can be signaled any more, its leader among them.
+///
+/// Such a member is a zombie, or it is about to become one. `ps` marks the second kind with `E`,
+/// mostly as `?E`. It runs no more code of its program, and a signal to it is answered with
+/// `EPERM`, as for a zombie. It may stay so for long, for example until the system has written
+/// its output to a terminal. So this says nothing about whether the stop is confirmed.
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn parse_ps_group_has_only_zombies(stdout: &str, leader_pid: u32) -> Option<bool> {
     let mut saw_leader_zombie = false;
@@ -240,7 +246,7 @@ pub(super) fn parse_ps_group_has_only_zombies(stdout: &str, leader_pid: u32) -> 
             return None;
         }
         saw_any_row = true;
-        if !stat.starts_with('Z') {
+        if !stat.starts_with('Z') && !stat.contains('E') {
             return Some(false);
         }
         if member_pid == leader_pid {

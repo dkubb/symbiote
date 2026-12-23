@@ -42,6 +42,9 @@ vstd                       = { version = "=0.0.0-2026-12-06-0432", default-featu
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs", "poll"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["term"] }
+
 [dev-dependencies]
 proptest           = { version = "1.6", default-features = false, features = ["std"] }
 symbiote-event-log = { path = "../symbiote-event-log", features = ["serde"] }
