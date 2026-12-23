@@ -781,4 +781,30 @@ mod render_task_graph_yaml {
             );
         }
     }
+
+    #[test]
+    fn compile_random_plan_subgraph_falls_back_to_all_when_filtered_subgraph_is_empty() {
+        let Ok(id) = TaskId::from_str("T-DONE") else {
+            return;
+        };
+        let Ok(title) = TaskTitle::from_str("Already completed task") else {
+            return;
+        };
+        let Ok(graph) = TaskGraph::try_new(vec![PlanTask::new(id, title, TaskStatus::Completed)])
+        else {
+            return;
+        };
+        for seed in 0u64..16 {
+            let mut rng = crate::rng::SimRng::from_u64(seed);
+            let compiled = super::super::compile_random_plan_subgraph(&graph, &mut rng);
+            assert!(
+                compiled.is_ok(),
+                "seed {seed} should fall back to PlanFilter::All: {compiled:?}"
+            );
+            if let Ok((filter, plan)) = compiled {
+                assert_eq!(filter, super::PlanFilter::All);
+                assert_eq!(plan.task_order().len(), 1);
+            }
+        }
+    }
 }

@@ -57,6 +57,14 @@ mod simulation_seed_triple {
             explicit.with_dimension(SeedDimension::Fault, 77),
             SimulationSeedTriple::new(11, 22, 77)
         );
+        let mut ordered = std::collections::BTreeSet::new();
+        ordered.insert(explicit);
+        ordered.insert(advanced);
+        assert_eq!(ordered.len(), 2);
+        assert!(explicit < advanced);
+        let mut hashed = std::collections::HashSet::new();
+        hashed.insert(explicit);
+        assert!(hashed.contains(&explicit));
     }
 
     mod shrink_step {
