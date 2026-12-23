@@ -306,16 +306,26 @@ verin::verus! {
             Self::try_new(raw as u16).ok()
         }
 
-        /// Construct an [`AvailableCapacity`] directly from a Verus-proven `raw <= 1024` value.
+        /// Return the admission slots that `admitted` jobs leave free in `capacity`.
+        ///
+        /// Both arguments are bounded, so every call has an exact answer. No
+        /// constructor takes a raw count on trust:
+        ///
+        /// ```compile_fail,E0599
+        /// use symbiote_scheduler::AvailableCapacity;
+        ///
+        /// let _ = AvailableCapacity::from_proven_u16(1025);
+        /// ```
         #[inline]
         #[must_use]
-        pub fn from_proven_u16(raw: u16) -> (out: Self)
-            requires
-                raw <= 1024,
+        pub fn remaining(capacity: Capacity, admitted: AdmissionCount) -> (out: Self)
             ensures
-                out@ == raw,
+                out@ == (if admitted@ >= capacity@ { 0int } else { capacity@ - admitted@ }),
+                out@ <= capacity@,
+                out@ <= 1024,
         {
-            Self::try_new(raw).unwrap_or(Self::const_new::<0>())
+            Self::try_from_usize(capacity.as_usize().saturating_sub(admitted.as_usize()))
+                .unwrap_or(Self::const_new::<0>())
         }
     }
 

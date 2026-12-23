@@ -60,6 +60,28 @@ mod created_job_count {
     }
 }
 
+mod available_capacity_remaining {
+    use super::super::{AdmissionCount, AvailableCapacity, Capacity};
+
+    #[test]
+    fn is_exact_at_every_boundary_and_never_wraps() {
+        let cases = [
+            (1, 0, 1),
+            (1, 1, 0),
+            (4, 5, 0),
+            (1024, 0, 1024),
+            (1024, 1023, 1),
+            (8, 2_147_483_647, 0),
+        ];
+        for (capacity, admitted, expected) in cases {
+            let checked = Capacity::try_from_usize(capacity)
+                .zip(AdmissionCount::try_from_usize(admitted))
+                .map(|(cap, adm)| AvailableCapacity::remaining(cap, adm).as_usize());
+            assert_eq!(checked, Some(expected));
+        }
+    }
+}
+
 mod available_capacity {
     use super::*;
 

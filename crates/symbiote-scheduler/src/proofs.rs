@@ -383,10 +383,6 @@ verin::verus! {
     /// Compute the verified [`AvailableCapacity`] (`0..=1024`) from `capacity` and `admitted`.
     #[inline]
     #[must_use]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Verus proves remaining_capacity <= 1024 before narrowing usize to u16"
-    )]
     pub fn available_capacity(
         capacity: Capacity,
         admitted: AdmissionCount,
@@ -396,8 +392,7 @@ verin::verus! {
             out@ <= capacity@,
             out@ <= 1024,
     {
-        let raw = remaining_capacity(capacity, admitted) as u16;
-        AvailableCapacity::from_proven_u16(raw)
+        AvailableCapacity::remaining(capacity, admitted)
     }
 
     /// Verified payload-carrying disposition action returned by [`plan_disposition_action`].
