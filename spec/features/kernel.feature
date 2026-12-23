@@ -264,3 +264,15 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then the accepted Job-submitted Fact and the derived Job state both retain the exact ArtifactDigest
       And kernel replay reproduces the identical ArtifactDigest on the derived Job state
       And a legacy Job-submitted Fact serialized without a producer descriptor digest decodes cleanly with absent producer provenance
+
+  Rule: Durable steering pause, resume, and bounded guidance transitions replay deterministically and confluently
+
+    @KERNEL-22
+    Scenario: Admissions pause, resume, and bounded SteeringGuidance queue transitions persist as Facts and replay identically across causal linearizations
+      Given a started Session with sequential Jobs in execution state
+      When admissions are paused, redundant pause is proposed, and bounded SteeringGuidance values are queued while Paused
+      Then Command admission enforces strict Running and Paused alternation, rejects Job submission while Paused, and enforces the 64-value PendingSteeringGuidance cap
+      When admissions are resumed and the next Created Job is submitted
+      Then the Job-submitted Fact records ConsumedGuidanceCount matching the queued FIFO SteeringGuidance values and clears PendingSteeringGuidance
+      And replaying the EventLog in both persisted order and reversed independent causal order reproduces identical CoordinatorSteeringState, PendingSteeringGuidance, and per-Job consumed SteeringGuidance
+      And a legacy Job-submitted Fact serialized without ConsumedGuidanceCount decodes cleanly with zero consumed SteeringGuidance

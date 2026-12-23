@@ -370,3 +370,14 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then emitted telemetry and steering NDJSON lines carry format_version 1 with job identifier, elapsed milliseconds, observed bytes, and optional token and cost fields without breaking existing golden fixtures
       When a live sym run-plan process with an in-flight worker receives SIGTERM
       Then sym pauses new admissions, terminates the in-flight worker process group cleanly without leaving orphaned child processes, emits steering and interrupted NDJSON records, and exits with status 130
+
+  Rule: run-plan --resume reconstructs durable Paused admission state and queued SteeringGuidance from the EventLog
+
+    @APP-39
+    Scenario: run-plan --resume preserves durable Paused admission state without failing open and delivers queued SteeringGuidance once resumed
+      Given a durable run-plan Session with a two-Task plan where the first Task has completed and the second Task is materialized as Created
+      And durable AdmissionsPaused and SteeringGuidanceQueued Facts are persisted in the Session EventLog
+      When the operator invokes run-plan with --resume while admissions remain Paused
+      Then run-plan recovers CoordinatorSteeringState Paused, submits zero new Jobs, and exits cleanly with blocked budget exit code 3
+      When AdmissionsResumed is persisted and the operator invokes run-plan with --resume again
+      Then the second Task executes with the queued SteeringGuidance delivered into its outbound worker Context, clears PendingSteeringGuidance, and finishes with exit code 0

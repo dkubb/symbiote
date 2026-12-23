@@ -372,14 +372,23 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then recovery verifies the retained report against the persisted historical (P, v1) resolution instead of latest v2
       And the worker report is acknowledged cleanly with zero refused events and execution continues with the v1 spliced workflow
 
-  Rule: Coordinator supports deterministic pause, bounded guidance injection, and resume steering
+  Rule: Coordinator supports deterministic durable pause, bounded guidance injection, and resume steering
 
     @RT-36
-    Scenario: Pausing admissions drains in-flight Jobs, buffers bounded steering guidance, and delivers queued guidance on resume
+    Scenario: Pausing admissions persists durable steering Facts, drains in-flight Jobs, buffers bounded steering guidance, and delivers queued guidance on resume
       Given a Coordinator running a sequential two-Job WorkflowNet with the first Job currently Running
-      When the operator pauses admissions on the Coordinator and injects bounded steering guidance entries
+      When the operator pauses admissions on the Coordinator and injects bounded SteeringGuidance values
       Then ticking drains the in-flight first Job to completion and materializes the second Job without submitting or dispatching it while Paused
       And attempting to inject guidance beyond the bounded queue capacity fails closed with a typed SteeringError
       When the operator resumes admissions and ticks the Coordinator
-      Then the second Job is submitted and dispatched with the exact queued steering guidance delivered in FIFO order and the queue clears on dispatch
+      Then the second Job is submitted and dispatched with the exact queued SteeringGuidance delivered in FIFO order and the queue clears on dispatch
       And the WorkflowNet completes cleanly with zero refused events
+
+    @RT-37
+    Scenario: Durable Paused admission state and queued SteeringGuidance survive durable EventLogStore crash recovery
+      Given a Coordinator backed by a durable file EventLogStore running a sequential two-Job WorkflowNet with the first Job Running
+      When the operator pauses admissions, injects two bounded SteeringGuidance values, drains the first Job to completion, and materializes the second Job
+      And a fresh Coordinator recovers from the same durable file EventLogStore before resuming
+      Then the recovered Coordinator reconstructs CoordinatorSteeringState Paused and both queued SteeringGuidance values in FIFO order without failing open to submit the second Job
+      When the recovered Coordinator resumes admissions and ticks to completion
+      Then the second Job receives both queued SteeringGuidance values in FIFO order, clears PendingSteeringGuidance, and finishes the Session cleanly with zero refused events
