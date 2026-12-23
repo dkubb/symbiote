@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use symbiote_petri::{
-    GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PetriNet,
-    PetriNetError, PlaceId, Transition, TransitionError, TransitionId, WorkflowNet,
-    WorkflowNetError,
+    DensePlaces, GuardTag, InputPort, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES,
+    MAX_TRANSITIONS, PetriNet, PetriNetError, PlaceId, Transition, TransitionError, TransitionId,
+    WorkflowNet, WorkflowNetError, dense_transition_ids,
 };
 
 const _: () = assert!(PETRI_MAX_PLACES == MAX_PLACES);
@@ -191,17 +191,6 @@ impl fmt::Display for CombinatorError {
 
 impl core::error::Error for CombinatorError {}
 
-fn place_id(raw: usize) -> PlaceId {
-    u16::try_from(raw).ok().and_then(PlaceId::try_from_u16).unwrap_or(PlaceId::const_new::<1>())
-}
-
-fn transition_id(raw: usize) -> TransitionId {
-    u16::try_from(raw)
-        .ok()
-        .and_then(TransitionId::try_from_u16)
-        .unwrap_or(TransitionId::const_new::<1>())
-}
-
 fn build_workflow<A>(
     places: Vec<PlaceId>,
     transitions: Vec<Transition<A>>,
@@ -212,6 +201,36 @@ fn build_workflow<A>(
     PetriNet::try_new(places, transitions).map_err(CombinatorError::PetriNet).and_then(|net| {
         WorkflowNet::try_new(net, entry, exit, terminals).map_err(CombinatorError::WorkflowNet)
     })
+}
+
+/// One atomic step of a net under construction, before it has a `TransitionId`.
+struct Step<A> {
+    inputs: Vec<InputPort>,
+    outputs: Vec<PlaceId>,
+    action: A,
+}
+
+impl<A> Step<A> {
+    fn new(input: PlaceId, guard: Option<GuardTag>, output: PlaceId, action: A) -> Self {
+        Self { inputs: vec![InputPort::dependency(input, guard)], outputs: vec![output], action }
+    }
+}
+
+/// Number `steps` in order and build the `WorkflowNet` that runs them between
+/// `entry` and `exit`.
+fn build_from_steps<A>(
+    places: Vec<PlaceId>,
+    steps: Vec<Step<A>>,
+    entry: PlaceId,
+    exit: PlaceId,
+) -> Result<WorkflowNet<A>, CombinatorError> {
+    dense_transition_ids(steps.len())
+        .into_iter()
+        .zip(steps)
+        .map(|(id, step)| Transition::try_atomic(id, step.inputs, step.outputs, step.action))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(CombinatorError::Transition)
+        .and_then(|transitions| build_workflow(places, transitions, entry, exit, Vec::new()))
 }
 
 /// Construct a linear `WorkflowNet` chaining `entry -> t1 -> p -> t2 -> ... -> exit`.
@@ -234,23 +253,15 @@ pub fn sequence<A>(steps: Vec<A>) -> Result<WorkflowNet<A>, CombinatorError> {
         });
     };
 
-    let places: Vec<PlaceId> = (1..=place_count).map(place_id).collect();
-    let transitions_res: Result<Vec<Transition<A>>, TransitionError> = steps
-        .into_iter()
-        .enumerate()
-        .map(|(idx, action)| {
-            Transition::try_atomic(
-                transition_id(idx + 1),
-                vec![InputPort::dependency(place_id(idx + 1), None)],
-                vec![place_id(idx + 2)],
-                action,
-            )
-        })
+    let places = DensePlaces::with_interior(place_count - 2);
+    let chain = places
+        .as_slice()
+        .array_windows()
+        .zip(steps)
+        .map(|(&[input, output], action)| Step::new(input, None, output, action))
         .collect();
-
-    transitions_res.map_err(CombinatorError::Transition).and_then(|transitions| {
-        build_workflow(places, transitions, place_id(1), place_id(place_count), Vec::new())
-    })
+    let (entry, exit) = (places.entry(), places.exit());
+    build_from_steps(places.into_vec(), chain, entry, exit)
 }
 
 /// Construct a fork-join `WorkflowNet` fanning out from `starter` into parallel `branches`
@@ -278,49 +289,28 @@ pub fn fan_out_join<A>(
         });
     };
 
-    let places: Vec<PlaceId> = (1..=place_count).map(place_id).collect();
-    let entry = place_id(1);
-    let exit = place_id(place_count);
-    let starter_outputs: Vec<PlaceId> =
-        (0..branch_count).map(|idx| place_id(2 + 2 * idx)).collect();
-    let join_inputs: Vec<InputPort> =
-        (0..branch_count).map(|idx| InputPort::dependency(place_id(3 + 2 * idx), None)).collect();
-
-    let starter_res = Transition::try_atomic(
-        transition_id(1),
-        vec![InputPort::dependency(entry, None)],
-        starter_outputs,
-        starter,
+    let places = DensePlaces::with_interior(place_count - 2);
+    let (entry, exit) = (places.entry(), places.exit());
+    // Each branch owns one place from the starter and one place to the joiner.
+    let (pairs, _) = places.interior().as_chunks::<2>();
+    let mut steps = Vec::with_capacity(branch_count + 2);
+    steps.push(Step {
+        inputs: vec![InputPort::dependency(entry, None)],
+        outputs: pairs.iter().map(|&[input, _]| input).collect(),
+        action: starter,
+    });
+    steps.extend(
+        pairs
+            .iter()
+            .zip(branches)
+            .map(|(&[input, output], action)| Step::new(input, None, output, action)),
     );
-    let branch_res: Result<Vec<Transition<A>>, TransitionError> = branches
-        .into_iter()
-        .enumerate()
-        .map(|(idx, action)| {
-            Transition::try_atomic(
-                transition_id(2 + idx),
-                vec![InputPort::dependency(place_id(2 + 2 * idx), None)],
-                vec![place_id(3 + 2 * idx)],
-                action,
-            )
-        })
-        .collect();
-    let joiner_res =
-        Transition::try_atomic(transition_id(2 + branch_count), join_inputs, vec![exit], joiner);
-
-    starter_res
-        .and_then(|start_tr| {
-            branch_res.and_then(|branch_trs| {
-                joiner_res.map(|join_tr| {
-                    let mut transitions = Vec::with_capacity(branch_count + 2);
-                    transitions.push(start_tr);
-                    transitions.extend(branch_trs);
-                    transitions.push(join_tr);
-                    transitions
-                })
-            })
-        })
-        .map_err(CombinatorError::Transition)
-        .and_then(|transitions| build_workflow(places, transitions, entry, exit, Vec::new()))
+    steps.push(Step {
+        inputs: pairs.iter().map(|&[_, output]| InputPort::dependency(output, None)).collect(),
+        outputs: vec![exit],
+        action: joiner,
+    });
+    build_from_steps(places.into_vec(), steps, entry, exit)
 }
 
 /// Construct a conflict-resolved guarded decision `WorkflowNet`.
@@ -363,57 +353,22 @@ pub fn guarded_branch<A>(
         }
     }
 
-    let places: Vec<PlaceId> = (1..=place_count).map(place_id).collect();
-    let entry = place_id(1);
-    let decision = place_id(2);
-    let branch_target = place_id(3);
-    let exit = place_id(place_count);
+    // `exit` is the place after `branch_target` with a joiner, and the same place without.
+    let places = DensePlaces::with_interior(place_count - 2);
+    let (entry, exit) = (places.entry(), places.exit());
+    let (decision, branch_target) = (places.as_slice()[1], places.as_slice()[2]);
 
-    let router_res = Transition::try_atomic(
-        transition_id(1),
-        vec![InputPort::dependency(entry, None)],
-        vec![decision],
-        router,
+    let mut steps = Vec::with_capacity(branch_count + 2);
+    steps.push(Step::new(entry, None, decision, router));
+    steps.extend(
+        branches
+            .into_iter()
+            .map(|(guard, action)| Step::new(decision, Some(guard), branch_target, action)),
     );
-    let branch_res: Result<Vec<Transition<A>>, TransitionError> = branches
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (guard, action))| {
-            Transition::try_atomic(
-                transition_id(2 + idx),
-                vec![InputPort::dependency(decision, Some(guard))],
-                vec![branch_target],
-                action,
-            )
-        })
-        .collect();
-    let joiner_res: Result<Option<Transition<A>>, TransitionError> = match joiner {
-        Some(action) => Transition::try_atomic(
-            transition_id(2 + branch_count),
-            vec![InputPort::dependency(branch_target, None)],
-            vec![exit],
-            action,
-        )
-        .map(Some),
-        None => Ok(None),
-    };
-
-    router_res
-        .and_then(|router_tr| {
-            branch_res.and_then(|branch_trs| {
-                joiner_res.map(|join_opt| {
-                    let mut transitions = Vec::with_capacity(branch_count + 2);
-                    transitions.push(router_tr);
-                    transitions.extend(branch_trs);
-                    if let Some(join_tr) = join_opt {
-                        transitions.push(join_tr);
-                    }
-                    transitions
-                })
-            })
-        })
-        .map_err(CombinatorError::Transition)
-        .and_then(|transitions| build_workflow(places, transitions, entry, exit, Vec::new()))
+    if let Some(action) = joiner {
+        steps.push(Step::new(branch_target, None, exit, action));
+    }
+    build_from_steps(places.into_vec(), steps, entry, exit)
 }
 
 /// Wrap a validated child `WorkflowNet` as a hierarchical `TransitionBody::Composite`
