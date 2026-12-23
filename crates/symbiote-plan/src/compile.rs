@@ -19,6 +19,7 @@ use crate::domain::{
     TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
 };
 use crate::graph::TaskGraph;
+use crate::net_size::{NetSize, NetSizeError};
 use crate::proofs::task_capability_raw;
 
 /// Rejection returned when compiling a filtered `TaskGraph` into a `WorkflowNet` fails.
@@ -787,10 +788,24 @@ struct SubgraphLayout {
     dependents_of: Vec<Vec<usize>>,
     roots: Vec<usize>,
     leaves: Vec<usize>,
-    has_plan_fork: bool,
-    has_plan_join: bool,
-    required_places: usize,
-    required_transitions: usize,
+    size: NetSize,
+}
+
+const fn size_error(error: NetSizeError) -> CompileError {
+    match error {
+        NetSizeError::ForkOutputs(count) => {
+            CompileError::OutputPortLimitExceeded { task_id: None, count, max: MAX_OUTPUT_PLACES }
+        }
+        NetSizeError::JoinInputs(count) => {
+            CompileError::InputPortLimitExceeded { count, max: MAX_INPUT_PORTS }
+        }
+        NetSizeError::Transitions(required) => {
+            CompileError::TransitionLimitExceeded { required, max: MAX_TRANSITIONS }
+        }
+        NetSizeError::Places(required) => {
+            CompileError::PlaceLimitExceeded { required, max: MAX_PLACES }
+        }
+    }
 }
 
 fn analyze_subgraph(sub: &TaskGraph, filter: PlanFilter) -> Result<SubgraphLayout, CompileError> {
@@ -828,55 +843,14 @@ fn analyze_subgraph(sub: &TaskGraph, filter: PlanFilter) -> Result<SubgraphLayou
         }
     }
 
-    let has_plan_fork = roots.len() > 1;
-    let has_plan_join = leaves.len() > 1;
-
-    if has_plan_fork && roots.len() > MAX_OUTPUT_PLACES {
-        return Err(CompileError::OutputPortLimitExceeded {
-            task_id: None,
-            count: roots.len(),
-            max: MAX_OUTPUT_PLACES,
-        });
-    }
-    if has_plan_join && leaves.len() > MAX_INPUT_PORTS {
-        return Err(CompileError::InputPortLimitExceeded {
-            count: leaves.len(),
-            max: MAX_INPUT_PORTS,
-        });
-    }
-
-    let required_transitions = n + usize::from(has_plan_fork) + usize::from(has_plan_join);
-    if required_transitions > MAX_TRANSITIONS {
-        return Err(CompileError::TransitionLimitExceeded {
-            required: required_transitions,
-            max: MAX_TRANSITIONS,
-        });
-    }
-
-    let fork_places = if has_plan_fork { roots.len() } else { 0 };
-    let join_places = if has_plan_join { leaves.len() } else { 0 };
-    let required_places = 2 + edge_count + fork_places + join_places;
-    if required_places > MAX_PLACES {
-        return Err(CompileError::PlaceLimitExceeded {
-            required: required_places,
-            max: MAX_PLACES,
-        });
-    }
+    let size = NetSize::try_new(n, edge_count, roots.len(), leaves.len()).map_err(size_error)?;
 
     debug_assert_eq!(
         sub.compiled_budget().map(|b| (*b.places(), *b.transitions())),
-        Some((required_places, required_transitions))
+        Some((size.places(), size.transitions()))
     );
 
-    Ok(SubgraphLayout {
-        dependents_of,
-        roots,
-        leaves,
-        has_plan_fork,
-        has_plan_join,
-        required_places,
-        required_transitions,
-    })
+    Ok(SubgraphLayout { dependents_of, roots, leaves, size })
 }
 
 struct AllocatedPlaces {
@@ -902,7 +876,7 @@ fn allocate_places(layout: &SubgraphLayout) -> AllocatedPlaces {
 
     let mut root_place_by_idx = BTreeMap::new();
     let mut fork_outputs = Vec::new();
-    if layout.has_plan_fork {
+    if layout.size.has_fork() {
         for &root_idx in &layout.roots {
             let p = alloc_place();
             let _prev = root_place_by_idx.insert(root_idx, p);
@@ -920,7 +894,7 @@ fn allocate_places(layout: &SubgraphLayout) -> AllocatedPlaces {
 
     let mut leaf_place_by_idx = BTreeMap::new();
     let mut join_inputs = Vec::new();
-    if layout.has_plan_join {
+    if layout.size.has_join() {
         for &leaf_idx in &layout.leaves {
             let p = alloc_place();
             let _prev = leaf_place_by_idx.insert(leaf_idx, p);
@@ -929,7 +903,7 @@ fn allocate_places(layout: &SubgraphLayout) -> AllocatedPlaces {
     }
 
     let exit = alloc_place();
-    let places: Vec<PlaceId> = (1..=layout.required_places).map(place_id).collect();
+    let places: Vec<PlaceId> = (1..=layout.size.places()).map(place_id).collect();
 
     AllocatedPlaces {
         entry,
@@ -955,11 +929,11 @@ fn build_transitions_and_bindings(
     alloc_places: AllocatedPlaces,
 ) -> Result<BuiltTransitions, CompileError> {
     let tasks = sub.tasks();
-    let mut transitions = Vec::with_capacity(layout.required_transitions);
+    let mut transitions = Vec::with_capacity(layout.size.transitions());
     let mut bindings = BTreeMap::new();
     let mut next_tr = 1usize;
 
-    if layout.has_plan_fork {
+    if layout.size.has_fork() {
         let tr_id = transition_id(next_tr);
         next_tr += 1;
         let tr = Transition::try_atomic(
@@ -981,7 +955,7 @@ fn build_transitions_and_bindings(
         task_order.push(task.id().clone());
 
         let inputs = if task.depends_on().is_empty() {
-            let in_place = if layout.has_plan_fork {
+            let in_place = if layout.size.has_fork() {
                 alloc_places.root_place_by_idx.get(&idx).copied().unwrap_or(alloc_places.entry)
             } else {
                 alloc_places.entry
@@ -1003,7 +977,7 @@ fn build_transitions_and_bindings(
         };
 
         let outputs = if layout.dependents_of[idx].is_empty() {
-            let out_place = if layout.has_plan_join {
+            let out_place = if layout.size.has_join() {
                 alloc_places.leaf_place_by_idx.get(&idx).copied().unwrap_or(alloc_places.exit)
             } else {
                 alloc_places.exit
@@ -1026,7 +1000,7 @@ fn build_transitions_and_bindings(
         );
     }
 
-    if layout.has_plan_join {
+    if layout.size.has_join() {
         let tr_id = transition_id(next_tr);
         let tr = Transition::try_atomic(
             tr_id,
@@ -1067,8 +1041,8 @@ fn assemble_compiled_plan(
         workflow,
         bindings: built.bindings,
         task_order: built.task_order,
-        has_plan_fork: layout.has_plan_fork,
-        has_plan_join: layout.has_plan_join,
+        has_plan_fork: layout.size.has_fork(),
+        has_plan_join: layout.size.has_join(),
     })
 }
 

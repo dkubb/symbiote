@@ -14,6 +14,7 @@ extern crate alloc;
 mod compile;
 mod domain;
 mod graph;
+mod net_size;
 mod parser;
 mod proofs;
 

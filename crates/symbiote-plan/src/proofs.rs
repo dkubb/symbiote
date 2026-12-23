@@ -10,6 +10,7 @@ use symbiote_petri::{MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSIT
 use crate::domain::{
     CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
 };
+use crate::net_size::NetSize;
 
 const _: () = assert!(PETRI_MAX_PLACES == MAX_PLACES);
 const _: () = assert!(PETRI_MAX_TRANSITIONS == MAX_TRANSITIONS);
@@ -512,39 +513,27 @@ verin::verus! {
         let max_out_degree = *topology.max_out_degree();
 
         if tasks == 0
-            || edges > PETRI_MAX_PLACES
             || max_in_degree > PETRI_MAX_INPUT_PORTS
             || max_out_degree > PETRI_MAX_OUTPUT_PLACES
         {
             return None;
         }
 
+        let Ok(size) = NetSize::try_new(tasks, edges, roots, leaves) else {
+            return None;
+        };
+        let places = size.places();
+        let transitions = size.transitions();
         #[expect(
             clippy::bool_to_int_with_if,
             reason = "Verus exec proof keeps explicit branch instead of usize::from(bool)"
         )]
-        let fork_transitions: usize = if roots > 1 { 1 } else { 0 };
+        let fork_transitions: usize = if size.has_fork() { 1 } else { 0 };
         #[expect(
             clippy::bool_to_int_with_if,
             reason = "Verus exec proof keeps explicit branch instead of usize::from(bool)"
         )]
-        let join_transitions: usize = if leaves > 1 { 1 } else { 0 };
-        let fork_places: usize = if roots > 1 { roots } else { 0 };
-        let join_places: usize = if leaves > 1 { leaves } else { 0 };
-
-        if fork_places > PETRI_MAX_OUTPUT_PLACES || join_places > PETRI_MAX_INPUT_PORTS {
-            return None;
-        }
-
-        let transitions = tasks + fork_transitions + join_transitions;
-        if transitions > PETRI_MAX_TRANSITIONS {
-            return None;
-        }
-
-        let places = 2 + edges + fork_places + join_places;
-        if places > PETRI_MAX_PLACES {
-            return None;
-        }
+        let join_transitions: usize = if size.has_join() { 1 } else { 0 };
 
         proof {
             if fork_transitions == 0 && join_transitions == 0 {
