@@ -20,6 +20,7 @@ mod event_store;
 mod file_store;
 #[cfg(feature = "serde")]
 mod format_version;
+mod held_report;
 mod producer;
 mod rejected_reasons;
 mod report_cursors;

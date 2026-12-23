@@ -31,6 +31,7 @@ use crate::event_store::{
 };
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
+use crate::held_report::{HeldReport, HeldReportFate};
 use crate::report_cursors::ReportCursors;
 use crate::worker::{
     CancelSignal, DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
@@ -2997,31 +2998,30 @@ fn reconcile_persisted_unacknowledged_report<
         return Ok(UnackedReconcileOutcome::None);
     };
     let seq = worker.unacknowledged_report_seq();
-    let already_persisted = if let Some(report_seq) = seq {
-        persisted
-            .store()
-            .job_report_cursors()
-            .get(&report.job_id())
-            .is_some_and(|cursor| cursor.is_consumed(report_seq))
+    let held = if let Some(seq) = seq {
+        let stored = persisted.store().job_report_cursors().get(&report.job_id()).copied();
+        HeldReport::Sequenced { seq, stored }
     } else {
-        is_unacknowledged_report_already_persisted(
-            persisted,
-            catalog,
-            contexts,
-            in_memory_metadata,
-            in_memory_reports,
-            &report,
-        )
+        HeldReport::Unsequenced {
+            recorded: is_unacknowledged_report_already_persisted(
+                persisted,
+                catalog,
+                contexts,
+                in_memory_metadata,
+                in_memory_reports,
+                &report,
+            ),
+        }
     };
-    let outcome = if already_persisted {
-        UnackedReconcileOutcome::AcknowledgedPersisted
-    } else if is_capped_droppable_report(persisted.view(), &report) {
-        UnackedReconcileOutcome::DroppedCapped
-    } else {
-        return Ok(UnackedReconcileOutcome::RetainedUnresolved {
-            report: normalize_worker_report(report),
-            seq,
-        });
+    let outcome = match held.fate(is_capped_droppable_report(persisted.view(), &report)) {
+        HeldReportFate::Queue => {
+            return Ok(UnackedReconcileOutcome::RetainedUnresolved {
+                report: normalize_worker_report(report),
+                seq,
+            });
+        }
+        HeldReportFate::ForgetProcessed => UnackedReconcileOutcome::AcknowledgedPersisted,
+        HeldReportFate::ForgetCapped => UnackedReconcileOutcome::DroppedCapped,
     };
     let settled = persisted.settle_without_event(&report, seq)?;
     acknowledge(worker, &report, settled);
