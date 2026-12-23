@@ -31,6 +31,7 @@ use crate::event_store::{
 };
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
+use crate::report_cursors::ReportCursors;
 use crate::worker::{
     CancelSignal, DispatchedJob, ExpansionProposal, WorkerError, WorkerPort, WorkerReport,
 };
@@ -2546,19 +2547,16 @@ fn restore_worker_report_cursors<Item, S: EventLogStore, W: WorkerPort<Item>>(
             let _ = counts.entry(job).and_modify(|count| *count = count.saturating_add(1));
         }
     }
-    let mut cursors: BTreeMap<JobId, JobReportCursor> = counts
-        .into_iter()
-        .map(|(job, persisted_reports)| {
-            let cursor = JobReportSeq::try_from_u64(persisted_reports.saturating_add(1))
-                .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
-            (job, cursor)
-        })
-        .collect();
-    for (job, cursor) in persisted.store().job_report_cursors() {
-        let _ =
-            cursors.entry(job).and_modify(|cur| *cur = cur.max_cursor(cursor)).or_insert(cursor);
+    let mut cursors = ReportCursors::with_max_records(0);
+    for (job, persisted_reports) in counts {
+        let cursor = JobReportSeq::try_from_u64(persisted_reports.saturating_add(1))
+            .map_or(JobReportCursor::Exhausted, JobReportCursor::Next);
+        cursors.advance(job, cursor);
     }
-    for (job, cursor) in cursors {
+    for (job, cursor) in persisted.store().job_report_cursors() {
+        cursors.advance(job, cursor);
+    }
+    for (job, cursor) in cursors.to_map() {
         worker.restore_job_report_cursor(job, cursor);
     }
 }

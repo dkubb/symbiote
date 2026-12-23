@@ -17,6 +17,7 @@ use crate::domain::{
     StoreRollbackPhase, StoreUnsupportedOperation, UnsupportedFormatVersion, WorkerReportDigest,
 };
 use crate::event_ledger::{AdmitMode, EventLedger, RejectedEntry};
+use crate::report_cursors::ReportCursors;
 use crate::worker::ExpansionProposal;
 
 /// Maximum number of permanently rejected [`EventId`] entries permitted in one
@@ -662,10 +663,8 @@ impl<Item> ContextStoreSink<Item> for NoopContextSink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InMemoryEventLogStore {
     events: EventLedger,
-    report_cursor_records: usize,
-    max_report_cursor_records: usize,
     accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
-    job_report_cursors: BTreeMap<JobId, JobReportCursor>,
+    report_cursors: ReportCursors,
 }
 
 impl Default for InMemoryEventLogStore {
@@ -693,10 +692,8 @@ impl InMemoryEventLogStore {
     ) -> Self {
         Self {
             events: EventLedger::with_limits(max_rejected_events, max_rejected_reason_bytes),
-            report_cursor_records: 0,
-            max_report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             accepted_metadata: BTreeMap::new(),
-            job_report_cursors: BTreeMap::new(),
+            report_cursors: ReportCursors::with_max_records(MAX_REPORT_CURSOR_RECORDS),
         }
     }
 
@@ -704,7 +701,7 @@ impl InMemoryEventLogStore {
     #[inline]
     #[must_use]
     pub fn with_report_cursor_limit(mut self, max_report_cursor_records: usize) -> Self {
-        self.max_report_cursor_records = max_report_cursor_records;
+        self.report_cursors = self.report_cursors.capped_at(max_report_cursor_records);
         self
     }
 
@@ -760,7 +757,7 @@ impl EventLogStore for InMemoryEventLogStore {
             drop(self.accepted_metadata.insert(id, metadata.clone()));
         }
         if let Some((job, next_expected)) = metadata.job_report_cursor {
-            advance_cursor(&mut self.job_report_cursors, job, next_expected);
+            self.report_cursors.advance(job, next_expected);
         }
         Ok(())
     }
@@ -792,7 +789,7 @@ impl EventLogStore for InMemoryEventLogStore {
             }
         }
         if let Some((job, next_expected)) = cursor {
-            advance_cursor(&mut self.job_report_cursors, job, next_expected);
+            self.report_cursors.advance(job, next_expected);
         }
         Ok(())
     }
@@ -802,31 +799,22 @@ impl EventLogStore for InMemoryEventLogStore {
         job: JobId,
         cursor: JobReportCursor,
     ) -> Result<(), StoreError> {
-        if self.job_report_cursors.get(&job).is_some_and(|&cur| cur >= cursor) {
+        if self.report_cursors.covers(job, cursor) {
             return Ok(());
         }
-        if self.report_cursor_records >= self.max_report_cursor_records {
-            return Err(StoreError::CapacityExceeded {
+        self.report_cursors
+            .reserve_record(job, cursor)
+            .map_err(|limit| StoreError::CapacityExceeded {
                 resource: StoreCapacityResource::ReportCursorRecords,
-                limit: self.max_report_cursor_records,
-            });
-        }
-        self.report_cursor_records = self.report_cursor_records.saturating_add(1);
-        advance_cursor(&mut self.job_report_cursors, job, cursor);
+                limit,
+            })?
+            .commit();
         Ok(())
     }
 
     fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
-        self.job_report_cursors.clone()
+        self.report_cursors.to_map()
     }
-}
-
-pub(crate) fn advance_cursor(
-    cursors: &mut BTreeMap<JobId, JobReportCursor>,
-    job: JobId,
-    cursor: JobReportCursor,
-) {
-    let _ = cursors.entry(job).and_modify(|cur| *cur = cur.max_cursor(cursor)).or_insert(cursor);
 }
 
 #[cfg(test)]

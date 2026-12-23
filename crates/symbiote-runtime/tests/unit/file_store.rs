@@ -29,6 +29,7 @@ use crate::event_store::{
     ContextStoreSink, EventLogSnapshot, EventLogStore, StoreCausalViolation,
     StoreContextIntegrityError, StoreError,
 };
+use crate::report_cursors::ReportCursors;
 
 const fn io_err(op: StoreIoOp, kind: StoreIoErrorKind) -> StoreError {
     StoreError::Io { op, kind }
@@ -452,6 +453,26 @@ mod file_event_log_store {
             }
 
             #[test]
+            fn a_cursor_that_cannot_be_written_moves_nothing() {
+                let checked = (|| -> Option<()> {
+                    let dir = TempSessionDir::new("cursor-unwritten").ok()?;
+                    let mut store = FileEventLogStore::open(dir.path()).ok()?;
+                    let job = JobId::const_new::<1>();
+                    let first = JobReportCursor::Next(JobReportSeq::INITIAL);
+                    assert_eq!(store.persist_job_report_cursor(job, first), Ok(()));
+                    let path = dir.path().join(EVENT_LOG_FILE_NAME);
+                    store.file = LockedFile(File::open(&path).ok()?);
+                    let before = store.report_cursors.clone();
+
+                    let moved = store.persist_job_report_cursor(job, JobReportCursor::Exhausted);
+                    assert!(moved.is_err());
+                    assert_eq!(store.report_cursors, before);
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
+            }
+
+            #[test]
             fn enforces_standalone_cursor_record_limit_on_persist_and_replay() {
                 let checked = (|| -> Option<()> {
                     let dir = TempSessionDir::new("event-cursor-cap").ok()?;
@@ -461,7 +482,7 @@ mod file_event_log_store {
                     let c4 = JobReportCursor::Next(JobReportSeq::const_new::<4>());
                     {
                         let mut store = FileEventLogStore::open(dir.path()).ok()?;
-                        store.max_report_cursor_records = 2;
+                        store.report_cursors = ReportCursors::with_max_records(2);
                         assert_eq!(store.persist_job_report_cursor(j1, c2), Ok(()));
                         assert_eq!(store.persist_job_report_cursor(j1, c3), Ok(()));
                         // Idempotent non-advancing call does not consume budget.

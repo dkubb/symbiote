@@ -17,10 +17,12 @@ use crate::domain::{
 };
 use crate::event_ledger::{AdmitMode, EventLedger, RejectedEntry};
 use crate::event_store::{
-    AcceptedReportMetadata, ExpansionProposalIdentity, MAX_REJECTED_REASON_TOTAL_BYTES, StoreError,
-    advance_cursor, validate_accepted_report_metadata, validate_rejected_cursor,
+    AcceptedReportMetadata, ExpansionProposalIdentity, MAX_REJECTED_REASON_TOTAL_BYTES,
+    MAX_REPORT_CURSOR_RECORDS, StoreError, validate_accepted_report_metadata,
+    validate_rejected_cursor,
 };
 use crate::format_version::{FormatVersionProbeError, probe_json_format_version};
+use crate::report_cursors::ReportCursors;
 
 use super::MAX_JSON_NESTING_DEPTH;
 use super::locking::io_store_error;
@@ -139,24 +141,30 @@ pub(super) enum EventLogLine {
 
 pub(super) struct ReplayedLog {
     pub(super) events: EventLedger,
-    pub(super) report_cursor_records: usize,
     pub(super) accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
-    pub(super) job_report_cursors: BTreeMap<JobId, JobReportCursor>,
+    pub(super) report_cursors: ReportCursors,
     pub(super) committed_len: u64,
     pub(super) tail_health: LogTailHealth,
 }
 
 impl ReplayedLog {
     pub(super) const fn empty() -> Self {
-        Self::with_rejected_limits(EventCapacity::MAX, MAX_REJECTED_REASON_TOTAL_BYTES)
+        Self::with_limits(
+            EventCapacity::MAX,
+            MAX_REJECTED_REASON_TOTAL_BYTES,
+            MAX_REPORT_CURSOR_RECORDS,
+        )
     }
 
-    const fn with_rejected_limits(max_rejected: EventCapacity, max_reason_bytes: usize) -> Self {
+    const fn with_limits(
+        max_rejected: EventCapacity,
+        max_reason_bytes: usize,
+        max_cursor_records: usize,
+    ) -> Self {
         Self {
             events: EventLedger::with_limits(max_rejected, max_reason_bytes),
-            report_cursor_records: 0,
             accepted_metadata: BTreeMap::new(),
-            job_report_cursors: BTreeMap::new(),
+            report_cursors: ReportCursors::with_max_records(max_cursor_records),
             committed_len: 0,
             tail_health: LogTailHealth::Clean,
         }
@@ -251,8 +259,11 @@ fn parse_event_log_reader_with_policy_dyn(
     limits: EventLogReplayLimits,
     trailing_policy: TrailingLinePolicy,
 ) -> Result<ReplayedLog, StoreError> {
-    let mut replayed =
-        ReplayedLog::with_rejected_limits(limits.rejected_events, limits.rejected_reason_bytes);
+    let mut replayed = ReplayedLog::with_limits(
+        limits.rejected_events,
+        limits.rejected_reason_bytes,
+        limits.report_cursor_records,
+    );
     let mut line_num = 0usize;
 
     loop {
@@ -281,7 +292,7 @@ fn parse_event_log_reader_with_policy_dyn(
                 reason: CorruptLogReason::MalformedJson,
                 line: Some(line_num),
             })?;
-        apply_replayed_event_log_line(&mut replayed, parsed, line_num, limits)?;
+        apply_replayed_event_log_line(&mut replayed, parsed, line_num)?;
     }
 
     Ok(replayed)
@@ -319,7 +330,7 @@ fn apply_replayed_accepted_line(
         drop(replayed.accepted_metadata.insert(event.id, metadata));
     }
     if let Some((job, next_expected)) = cursor {
-        advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
+        replayed.report_cursors.advance(job, next_expected);
     }
     Ok(())
 }
@@ -328,7 +339,6 @@ pub(super) fn apply_replayed_event_log_line(
     replayed: &mut ReplayedLog,
     parsed: EventLogLine,
     line_num: usize,
-    limits: EventLogReplayLimits,
 ) -> Result<(), StoreError> {
     match parsed {
         EventLogLine::Accepted {
@@ -368,19 +378,19 @@ pub(super) fn apply_replayed_event_log_line(
             };
             fresh.reserve(reason)?.commit();
             if let Some((job, next_expected)) = job_report_cursor {
-                advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
+                replayed.report_cursors.advance(job, next_expected);
             }
         }
         EventLogLine::ReportCursor { format_version, job, next_expected } => {
             let _ = format_version;
-            if replayed.report_cursor_records >= limits.report_cursor_records {
-                return Err(StoreError::CapacityExceeded {
+            replayed
+                .report_cursors
+                .reserve_record(job, next_expected)
+                .map_err(|limit| StoreError::CapacityExceeded {
                     resource: StoreCapacityResource::ReportCursorRecords,
-                    limit: limits.report_cursor_records,
-                });
-            }
-            replayed.report_cursor_records = replayed.report_cursor_records.saturating_add(1);
-            advance_cursor(&mut replayed.job_report_cursors, job, next_expected);
+                    limit,
+                })?
+                .commit();
         }
     }
     Ok(())

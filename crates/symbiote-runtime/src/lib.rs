@@ -22,6 +22,7 @@ mod file_store;
 mod format_version;
 mod producer;
 mod rejected_reasons;
+mod report_cursors;
 mod soft_limit;
 mod temp_id;
 mod worker;

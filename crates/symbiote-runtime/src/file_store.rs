@@ -28,9 +28,9 @@ use crate::event_ledger::{AdmitMode, EventLedger, RejectedEntry};
 use crate::event_store::{
     AcceptedReportMetadata, ContextStoreSink, EventLogSnapshot, EventLogStore,
     MAX_REJECTED_REASON_TOTAL_BYTES, MAX_REPORT_CURSOR_RECORDS, StoreContextIntegrityError,
-    StoreError, advance_cursor, bound_rejected_reason, validate_accepted_report_metadata,
-    validate_rejected_cursor,
+    StoreError, bound_rejected_reason, validate_accepted_report_metadata, validate_rejected_cursor,
 };
+use crate::report_cursors::ReportCursors;
 
 pub use self::artifact::{ARTIFACTS_DIR_NAME, FileArtifactStore};
 pub use self::snapshot::{load_context_store, save_context_store, save_context_store_with_temp_id};
@@ -152,11 +152,9 @@ pub struct FileEventLogStore {
     committed_len: u64,
     poisoned: bool,
     max_line_bytes: usize,
-    report_cursor_records: usize,
-    max_report_cursor_records: usize,
     events: EventLedger,
     accepted_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
-    job_report_cursors: BTreeMap<JobId, JobReportCursor>,
+    report_cursors: ReportCursors,
 }
 
 impl FileEventLogStore {
@@ -245,11 +243,9 @@ impl FileEventLogStore {
             committed_len: replayed.committed_len,
             poisoned: false,
             max_line_bytes: MAX_EVENT_LOG_LINE_BYTES,
-            report_cursor_records: replayed.report_cursor_records,
-            max_report_cursor_records: MAX_REPORT_CURSOR_RECORDS,
             events: replayed.events,
             accepted_metadata: replayed.accepted_metadata,
-            job_report_cursors: replayed.job_report_cursors,
+            report_cursors: replayed.report_cursors,
         }
     }
 
@@ -335,6 +331,7 @@ impl FileEventLogStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn append_with_op(
         &mut self,
         expected_len: usize,
@@ -343,6 +340,7 @@ impl FileEventLogStore {
         self.append_with_op_dyn(expected_len, &mut write_op)
     }
 
+    #[cfg(test)]
     fn append_with_op_dyn(
         &mut self,
         expected_len: usize,
@@ -460,7 +458,7 @@ impl EventLogStore for FileEventLogStore {
             drop(self.accepted_metadata.insert(id, metadata.clone()));
         }
         if let Some((job, next_expected)) = metadata.job_report_cursor {
-            advance_cursor(&mut self.job_report_cursors, job, next_expected);
+            self.report_cursors.advance(job, next_expected);
         }
         Ok(())
     }
@@ -507,7 +505,7 @@ impl EventLogStore for FileEventLogStore {
             }
         }
         if let Some((job, next_expected)) = cursor {
-            advance_cursor(&mut self.job_report_cursors, job, next_expected);
+            self.report_cursors.advance(job, next_expected);
         }
         Ok(())
     }
@@ -518,15 +516,15 @@ impl EventLogStore for FileEventLogStore {
         next_expected: JobReportCursor,
     ) -> Result<(), StoreError> {
         self.ensure_not_poisoned()?;
-        if self.job_report_cursors.get(&job).is_some_and(|&cur| cur >= next_expected) {
+        if self.report_cursors.covers(job, next_expected) {
             return Ok(());
         }
-        if self.report_cursor_records >= self.max_report_cursor_records {
-            return Err(StoreError::CapacityExceeded {
+        let slot = self.report_cursors.reserve_record(job, next_expected).map_err(|limit| {
+            StoreError::CapacityExceeded {
                 resource: StoreCapacityResource::ReportCursorRecords,
-                limit: self.max_report_cursor_records,
-            });
-        }
+                limit,
+            }
+        })?;
         let line = encode_jsonl_line(
             &EventLogLineRef::ReportCursor {
                 format_version: FormatVersion::CURRENT,
@@ -535,16 +533,16 @@ impl EventLogStore for FileEventLogStore {
             },
             self.max_line_bytes,
         )?;
-        self.append_with_op(line.len(), |file| {
-            file.write_all(&line).and_then(|()| file.sync_data())
-        })?;
-        self.report_cursor_records = self.report_cursor_records.saturating_add(1);
-        advance_cursor(&mut self.job_report_cursors, job, next_expected);
-        Ok(())
+        let file = &mut self.file;
+        let committed_len = &mut self.committed_len;
+        let poisoned = &mut self.poisoned;
+        slot.commit_after(|| {
+            append_file_bytes(file, committed_len, poisoned, StoreKind::EventLog, &line)
+        })
     }
 
     fn job_report_cursors(&self) -> BTreeMap<JobId, JobReportCursor> {
-        self.job_report_cursors.clone()
+        self.report_cursors.to_map()
     }
 }
 

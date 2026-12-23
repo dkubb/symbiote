@@ -1430,6 +1430,23 @@ verin::verus! {
             matches!(self, Self::Exhausted)
         }
 
+        /// Return `true` when `self` counts every sequence as consumed that `other` does.
+        #[inline]
+        #[must_use]
+        pub(crate) const fn covers(self, other: Self) -> (out: bool)
+            ensures
+                out ==> forall|seq: JobReportSeq| #[trigger] other.spec_is_consumed(seq)
+                    ==> self.spec_is_consumed(seq),
+                !out ==> (self matches JobReportCursor::Next(next)
+                    && other.spec_is_consumed(next)),
+        {
+            match (self, other) {
+                (Self::Exhausted, _) => true,
+                (Self::Next(_), Self::Exhausted) => false,
+                (Self::Next(a), Self::Next(b)) => a.as_u64() >= b.as_u64(),
+            }
+        }
+
         /// Return the monotonic maximum of `self` and `other`, treating
         /// [`Self::Exhausted`] as strictly greater than every [`Self::Next`].
         #[inline]
