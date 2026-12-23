@@ -37,9 +37,9 @@ pub use crate::artifact_store::{
 pub use crate::clock::{ClockPort, ManualClock, MonotonicInstant, SystemClock};
 pub use crate::coordinator::{
     COORDINATOR_PRODUCER, CanonicalDigestEncoder, Coordinator, CoordinatorSteeringState,
-    MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK, MAX_LATE_NOTIFICATION_DETAIL_BYTES,
-    MAX_PENDING_STEERING_GUIDANCE, MAX_STEERING_GUIDANCE_BYTES, RuntimeError, SteeringError,
-    SteeringGuidance, TickOutcome, WORKER_PRODUCER,
+    MAX_CANCEL_TERMINAL_WAIT_MILLIS, MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK,
+    MAX_LATE_NOTIFICATION_DETAIL_BYTES, MAX_PENDING_STEERING_GUIDANCE, MAX_STEERING_GUIDANCE_BYTES,
+    RuntimeError, SteeringError, SteeringGuidance, TickOutcome, WORKER_PRODUCER,
 };
 pub use crate::domain::{
     ArtifactDigest, ArtifactDigestError, ArtifactStatus, FormatVersion, FormatVersionError,

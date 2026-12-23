@@ -8759,3 +8759,198 @@ fn rt_36_coordinator_steering_pause_inject_guidance_and_resume() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+/// Bound to `spec/features/runtime.feature` (`@RT-04`).
+#[test]
+fn rt_04_cancel_ack_queued_before_cancel_request_with_wrong_token_is_refused() {
+    let checked = (|| -> Option<()> {
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let mut coord = Coordinator::new(
+            InMemoryEventLogStore::new(),
+            InMemoryPatternCatalog::new(),
+            ScriptedWorker::default(),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+            ContextStore::new(),
+        );
+        let tag = GuardTag::const_new::<1>();
+        let job = JobId::const_new::<1>();
+        drop(coord.start_session(SessionId::const_new::<401>(), wf, Context::empty(), tag).ok()?);
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        coord.worker_mut().reports.push_back(WorkerReport::Started { job });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+        let stale_token = EventId::try_new(1, 1).ok()?;
+        coord
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::CancelAcknowledged { job, cancel_event: stale_token });
+        let real_token = coord.request_cancel(job).ok()?.id();
+        assert_ne!(stale_token, real_token);
+
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+        assert_eq!(coord.view().job(job).map(JobRecord::phase), Some(JobPhase::Running));
+
+        coord
+            .worker_mut()
+            .reports
+            .push_back(WorkerReport::CancelAcknowledged { job, cancel_event: real_token });
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(coord.view().job(job).map(JobRecord::phase), Some(JobPhase::CancelObserved));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+struct ClockedAckOnlyWorker {
+    reports: VecDeque<WorkerReport<String>>,
+    ownership: WorkerJobOwnership,
+    clock: symbiote_runtime::ManualClock,
+}
+
+impl WorkerPort<String> for ClockedAckOnlyWorker {
+    fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
+        Ok(())
+    }
+    fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
+    fn producer_provenance(
+        &self,
+        _job: &DispatchedJob<String>,
+    ) -> symbiote_runtime::ProducerProvenance {
+        symbiote_runtime::ProducerProvenance::Synthetic
+    }
+    fn poll_report(&mut self) -> Option<WorkerReport<String>> {
+        self.reports.pop_front()
+    }
+    fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
+        self.poll_report()
+    }
+    fn poll_sequenced_report(&mut self) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+        None
+    }
+    fn acknowledge_report(&mut self, _job: JobId) {}
+    fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
+        None
+    }
+    fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+        None
+    }
+    fn job_ownership(&self, _job: JobId) -> WorkerJobOwnership {
+        self.ownership
+    }
+    fn next_job_deadline(
+        &self,
+        _target: symbiote_runtime::JobDeadlineTarget,
+    ) -> Option<symbiote_kernel::EpochMillis> {
+        None
+    }
+    fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+        Some(symbiote_runtime::ClockPort::now_epoch_millis(&self.clock))
+    }
+    fn session_binding(&self) -> Option<SessionBinding> {
+        None
+    }
+    fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+        symbiote_runtime::WorkerRetentionState::Clean
+    }
+    fn verify_session_binding(
+        &self,
+        _expected: SessionBinding,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        Ok(())
+    }
+    fn bind_session(
+        &mut self,
+        _binding: SessionBinding,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        Ok(())
+    }
+    fn session_initial_context(&self) -> Option<&Context<String>> {
+        None
+    }
+    fn verify_session_binding_with_context(
+        &self,
+        _expected: SessionBinding,
+        _initial_context: &Context<String>,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        Ok(())
+    }
+    fn bind_session_with_context(
+        &mut self,
+        _binding: SessionBinding,
+        _initial_context: &Context<String>,
+    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+        Ok(())
+    }
+    fn restore_job_report_cursor(
+        &mut self,
+        _job: JobId,
+        _cursor: symbiote_runtime::JobReportCursor,
+    ) {
+    }
+    fn deliver_steering_guidance(
+        &mut self,
+        _job: JobId,
+        _guidance: &[symbiote_runtime::SteeringGuidance],
+    ) {
+    }
+}
+
+/// Bound to `spec/features/runtime.feature` (`@RT-20`).
+#[test]
+fn rt_20_cancel_observed_without_job_deadline_errors_after_30s_without_recording_cancelled() {
+    use symbiote_runtime::{MAX_CANCEL_TERMINAL_WAIT_MILLIS, ManualClock};
+
+    for ownership in [WorkerJobOwnership::Unknown, WorkerJobOwnership::Owned] {
+        let checked = (|| -> Option<()> {
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let job = JobId::const_new::<1>();
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                ClockedAckOnlyWorker {
+                    reports: VecDeque::new(),
+                    ownership,
+                    clock: ManualClock::new(),
+                },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            let tag = GuardTag::const_new::<1>();
+            drop(
+                coord
+                    .start_session(SessionId::const_new::<402>(), wf, Context::empty(), tag)
+                    .ok()?,
+            );
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            coord.worker_mut().reports.push_back(WorkerReport::Started { job });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let cancel_event = coord.request_cancel(job).ok()?.id();
+            coord
+                .worker_mut()
+                .reports
+                .push_back(WorkerReport::CancelAcknowledged { job, cancel_event });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+            let _ = coord.worker().clock.advance_millis(MAX_CANCEL_TERMINAL_WAIT_MILLIS - 1);
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+            let _ = coord.worker().clock.advance_millis(1);
+            assert_eq!(coord.tick(), Err(RuntimeError::CancelTerminalOverdue(job)));
+            assert_eq!(coord.view().job(job).map(JobRecord::phase), Some(JobPhase::CancelObserved));
+            assert_eq!(coord.view().admission_count(), 1);
+
+            coord
+                .worker_mut()
+                .reports
+                .push_back(WorkerReport::Failed { job, reason: FailureKind::Cancelled });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.view().job(job).map(JobRecord::phase), Some(JobPhase::Cancelled));
+            assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

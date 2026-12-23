@@ -291,6 +291,7 @@ mod runtime_error {
                 },
                 RuntimeError::DirtyUnboundWorker { expected: None },
                 RuntimeError::StoreNotEmpty,
+                RuntimeError::CancelTerminalOverdue(JobId::const_new::<4>()),
                 RuntimeError::Artifact(
                     crate::artifact_store::ArtifactStoreError::PayloadTooLarge {
                         size: 10,
@@ -2269,6 +2270,7 @@ pub(in crate::coordinator) mod coordinator {
                 pending_reports: VecDeque::new(),
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
+                cancel_terminal_deadlines: BTreeMap::new(),
                 owned_jobs: BTreeSet::new(),
                 session_binding: None,
                 session_initial_context_id: None,
@@ -2582,6 +2584,7 @@ pub(in crate::coordinator) mod coordinator {
             pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
+            cancel_terminal_deadlines: BTreeMap::new(),
             owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
@@ -2673,6 +2676,7 @@ pub(in crate::coordinator) mod coordinator {
                 pending_reports: VecDeque::new(),
                 pending_dispatch_failure: None,
                 recovered_jobs: BTreeSet::new(),
+                cancel_terminal_deadlines: BTreeMap::new(),
                 owned_jobs: BTreeSet::new(),
                 session_binding: None,
                 session_initial_context_id: None,
@@ -11528,6 +11532,7 @@ pub(in crate::coordinator) mod coordinator {
                     pending_reports: VecDeque::new(),
                     pending_dispatch_failure: None,
                     recovered_jobs: BTreeSet::new(),
+                    cancel_terminal_deadlines: BTreeMap::new(),
                     owned_jobs: BTreeSet::new(),
                     session_binding: None,
                     session_initial_context_id: None,
@@ -13505,6 +13510,231 @@ pub(in crate::coordinator) mod coordinator {
                         if matches!(accepted.payload(), Fact::JobCancelled { job, .. } if *job == j1)
                 ));
                 assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Cancelled));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        fn make_clocked_cancel_observed_no_job_deadline(
+            session: SessionId,
+        ) -> Option<ClockedCoord> {
+            use symbiote_kernel::EpochMillis;
+
+            let j1 = JobId::const_new::<1>();
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let tag = GuardTag::const_new::<1>();
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::new(),
+                ClockedWorker {
+                    now: Some(EpochMillis::from_millis(1_000)),
+                    deadline: None,
+                    ..ClockedWorker::default()
+                },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            drop(coord.start_session(session, wf, Context::empty(), tag).ok()?);
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            let cancel_ev = coord.request_cancel(j1).ok()?.id();
+            coord
+                .worker_mut()
+                .reports
+                .push_back(WorkerReport::CancelAcknowledged { job: j1, cancel_event: cancel_ev });
+            assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            Some(coord)
+        }
+
+        #[test]
+        fn overdue_cancel_observed_without_job_deadline_errors_after_wait_and_accepts_late_terminal()
+         {
+            use symbiote_kernel::EpochMillis;
+
+            let checked = (|| -> Option<()> {
+                let j1 = JobId::const_new::<1>();
+                let mut coord =
+                    make_clocked_cancel_observed_no_job_deadline(SessionId::const_new::<113>())?;
+                assert_eq!(
+                    coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::CancelObserved)
+                );
+
+                // Before MAX_CANCEL_TERMINAL_WAIT_MILLIS: blocked on both tick and tick_drain_only.
+                coord.worker_mut().owned.insert(j1);
+                coord.worker_mut().now = Some(EpochMillis::from_millis(
+                    1_000 + crate::MAX_CANCEL_TERMINAL_WAIT_MILLIS - 1,
+                ));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                assert_eq!(coord.tick_drain_only().map(|o| o.kind()), Ok(TickKind::Blocked));
+
+                // At MAX_CANCEL_TERMINAL_WAIT_MILLIS: returns CancelTerminalOverdue while keeping
+                // Job in CancelObserved and capacity occupied.
+                coord.worker_mut().now =
+                    Some(EpochMillis::from_millis(1_000 + crate::MAX_CANCEL_TERMINAL_WAIT_MILLIS));
+                assert_eq!(coord.tick(), Err(RuntimeError::CancelTerminalOverdue(j1)));
+                assert_eq!(coord.tick_drain_only(), Err(RuntimeError::CancelTerminalOverdue(j1)));
+                assert_eq!(
+                    coord.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::CancelObserved)
+                );
+                assert_eq!(coord.view().admission_count(), 1);
+
+                // ReportRefused while overdue is not masked and does not move the deadline.
+                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged {
+                    job: j1,
+                    cancel_event: EventId::try_new(1, 99).ok()?,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(coord.tick(), Err(RuntimeError::CancelTerminalOverdue(j1)));
+
+                // Late terminal report on the overdue coordinator still completes cancellation.
+                coord
+                    .worker_mut()
+                    .reports
+                    .push_back(WorkerReport::Failed { job: j1, reason: FailureKind::Cancelled });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Cancelled));
+                assert_eq!(coord.tick(), Ok(TickOutcome::Idle));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn overdue_cancel_observed_recovery_starts_fresh_wait_and_unowned_prunes_deadline() {
+            use symbiote_kernel::EpochMillis;
+
+            let checked = (|| -> Option<()> {
+                let j1 = JobId::const_new::<1>();
+                let coord =
+                    make_clocked_cancel_observed_no_job_deadline(SessionId::const_new::<115>())?;
+
+                // Recovery with Owned worker starts a fresh wait window from recovery clock.
+                let mut owned_rec_worker = ClockedWorker {
+                    now: Some(EpochMillis::from_millis(50_000)),
+                    deadline: None,
+                    ..ClockedWorker::default()
+                };
+                owned_rec_worker.owned.insert(j1);
+                let mut recovered_owned = Coordinator::recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    owned_rec_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(recovered_owned.tick().map(|o| o.kind()), Ok(TickKind::Blocked));
+                recovered_owned.worker_mut().now =
+                    Some(EpochMillis::from_millis(50_000 + crate::MAX_CANCEL_TERMINAL_WAIT_MILLIS));
+                assert_eq!(recovered_owned.tick(), Err(RuntimeError::CancelTerminalOverdue(j1)));
+
+                // Recovery with Unknown ownership reconciles to Cancelled and prunes deadline.
+                let unowned_rec_worker = ClockedWorker {
+                    now: Some(EpochMillis::from_millis(90_000)),
+                    deadline: None,
+                    ..ClockedWorker::default()
+                };
+                let mut recovered_unowned = Coordinator::recover(
+                    coord.store().clone(),
+                    InMemoryPatternCatalog::new(),
+                    unowned_rec_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    coord.contexts().clone(),
+                )
+                .ok()?;
+                assert_eq!(recovered_unowned.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(
+                    recovered_unowned.view().job(j1).map(JobRecord::phase),
+                    Some(JobPhase::Cancelled)
+                );
+                assert_eq!(recovered_unowned.tick(), Ok(TickOutcome::Idle));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn overdue_cancel_observed_per_job_deadline_survives_other_job_progress() {
+            use symbiote_kernel::EpochMillis;
+
+            let checked = (|| -> Option<()> {
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let j3 = JobId::const_new::<3>();
+                let wf = symbiote_atlas::fan_out_join(
+                    CapabilityId::const_new::<1>(),
+                    vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+                    CapabilityId::const_new::<4>(),
+                )
+                .ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    ClockedWorker {
+                        now: Some(EpochMillis::from_millis(1_000)),
+                        deadline: None,
+                        ..ClockedWorker::default()
+                    },
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<114>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                // Complete root split job j1 to enable parallel branches j2 and j3.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j1 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j1,
+                    outcome: tag,
+                    context_delta: vec!["split".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                // Materialize and submit both branch jobs j2 and j3.
+                for _ in 0..4 {
+                    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                }
+                coord.worker_mut().owned.insert(j2);
+                coord.worker_mut().owned.insert(j3);
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j2 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                let cancel_ev = coord.request_cancel(j2).ok()?.id();
+                coord.worker_mut().reports.push_back(WorkerReport::CancelAcknowledged {
+                    job: j2,
+                    cancel_event: cancel_ev,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // Progress on j3 at t=20_000 must not move j2's deadline (31_000).
+                coord.worker_mut().now = Some(EpochMillis::from_millis(20_000));
+                coord.worker_mut().reports.push_back(WorkerReport::Started { job: j3 });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                coord.worker_mut().reports.push_back(WorkerReport::Succeeded {
+                    job: j3,
+                    outcome: tag,
+                    context_delta: vec!["j3".to_owned()],
+                    expansion: None,
+                });
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+
+                // At t=31_000 (30s after j2's ack, only 11s after j3's progress), j2 is overdue.
+                coord.worker_mut().now =
+                    Some(EpochMillis::from_millis(1_000 + crate::MAX_CANCEL_TERMINAL_WAIT_MILLIS));
+                assert_eq!(coord.tick(), Err(RuntimeError::CancelTerminalOverdue(j2)));
                 Some(())
             })();
             assert_eq!(checked, Some(()));

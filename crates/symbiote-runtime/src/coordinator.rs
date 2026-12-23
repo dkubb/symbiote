@@ -361,6 +361,11 @@ pub const MAX_STEERING_GUIDANCE_BYTES: usize = 4_096;
 /// Maximum number of queued [`SteeringGuidance`] values buffered in [`Coordinator`] (`64`).
 pub const MAX_PENDING_STEERING_GUIDANCE: usize = 64;
 
+/// Maximum wall-clock milliseconds [`Coordinator`] waits for a terminal report after
+/// admitting [`Fact::CancelAcknowledged`] before returning
+/// [`RuntimeError::CancelTerminalOverdue`] on no-progress ticks (`30_000` ms).
+pub const MAX_CANCEL_TERMINAL_WAIT_MILLIS: u64 = 30_000;
+
 /// Closed two-state operator admission steering mode on [`Coordinator`].
 #[verin::closed_set]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -519,6 +524,9 @@ pub enum RuntimeError {
     },
     /// Attempted fresh [`Coordinator::start_session`] against a non-empty [`EventLogStore`].
     StoreNotEmpty,
+    /// A `CancelObserved` `Job` received no terminal worker report within
+    /// [`MAX_CANCEL_TERMINAL_WAIT_MILLIS`] after its cancellation acknowledgement was admitted.
+    CancelTerminalOverdue(JobId),
 }
 
 impl fmt::Display for RuntimeError {
@@ -573,6 +581,11 @@ impl fmt::Display for RuntimeError {
                     "event log store already contains persisted history; use Coordinator::recover"
                 )
             }
+            Self::CancelTerminalOverdue(job) => write!(
+                f,
+                "terminal report for cancel-observed job {} is overdue",
+                job.as_u64()
+            ),
         }
     }
 }
@@ -673,6 +686,7 @@ pub struct Coordinator<
     pending_reports: VecDeque<PendingWorkerReport<Item>>,
     pending_dispatch_failure: Option<JobId>,
     recovered_jobs: BTreeSet<JobId>,
+    cancel_terminal_deadlines: BTreeMap<JobId, EpochMillis>,
     owned_jobs: BTreeSet<JobId>,
     session_binding: Option<SessionBinding>,
     session_initial_context_id: Option<ContextId>,
@@ -852,6 +866,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
             recovered_jobs: BTreeSet::new(),
+            cancel_terminal_deadlines: BTreeMap::new(),
             owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
@@ -884,6 +899,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             pending_reports: self.pending_reports,
             pending_dispatch_failure: self.pending_dispatch_failure,
             recovered_jobs: self.recovered_jobs,
+            cancel_terminal_deadlines: self.cancel_terminal_deadlines,
             owned_jobs: self.owned_jobs,
             session_binding: self.session_binding,
             session_initial_context_id: self.session_initial_context_id,
@@ -1233,6 +1249,8 @@ where
         let run_salt = persisted.view().run_salt();
         env.advance_past_state(&persisted.view());
         let recovered_jobs = collect_recovered_active_jobs(persisted.view());
+        let cancel_terminal_deadlines =
+            init_cancel_terminal_deadlines(persisted.view(), worker.current_epoch_millis());
         let owned_jobs: BTreeSet<JobId> = recovered_jobs
             .iter()
             .copied()
@@ -1274,6 +1292,7 @@ where
             pending_reports,
             pending_dispatch_failure: None,
             recovered_jobs,
+            cancel_terminal_deadlines,
             owned_jobs,
             session_binding,
             session_initial_context_id,
@@ -1659,15 +1678,23 @@ where
     /// # Errors
     ///
     /// Returns [`RuntimeError`] when persistence, identifier allocation, context
-    /// derivation, or worker dispatch fails.
+    /// derivation, or worker dispatch fails, or [`RuntimeError::CancelTerminalOverdue`]
+    /// when a tick makes no progress and a `CancelObserved` `Job` exceeds
+    /// [`MAX_CANCEL_TERMINAL_WAIT_MILLIS`].
     pub fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
         if self.steering_state.is_paused() {
             return self.tick_drain_only();
         }
-        match self.tick_before_submission()? {
-            Some(outcome) => Ok(outcome),
-            None => self.schedule_or_diagnose(),
-        }
+        let outcome = match self.tick_before_submission()? {
+            Some(outcome) => outcome,
+            None => self.schedule_or_diagnose()?,
+        };
+        check_cancel_terminal_overdue(
+            self.persisted.view(),
+            &mut self.cancel_terminal_deadlines,
+            self.worker.current_epoch_millis(),
+            outcome,
+        )
     }
 
     /// Execute one deterministic coordination tick in drain-only mode.
@@ -1680,12 +1707,19 @@ where
     /// # Errors
     ///
     /// Returns [`RuntimeError`] when persistence, identifier allocation, context
-    /// derivation, or worker binding validation fails.
+    /// derivation, or worker binding validation fails, or
+    /// [`RuntimeError::CancelTerminalOverdue`] under the same condition as [`Self::tick`].
     pub fn tick_drain_only(&mut self) -> Result<TickOutcome, RuntimeError> {
-        match self.tick_before_submission()? {
-            Some(outcome) => Ok(outcome),
-            None => Ok(self.diagnose_without_mutation()),
-        }
+        let outcome = match self.tick_before_submission()? {
+            Some(outcome) => outcome,
+            None => self.diagnose_without_mutation(),
+        };
+        check_cancel_terminal_overdue(
+            self.persisted.view(),
+            &mut self.cancel_terminal_deadlines,
+            self.worker.current_epoch_millis(),
+            outcome,
+        )
     }
 
     /// Execute one deterministic coordination tick under the explicit [`TickMode`].
@@ -1860,8 +1894,10 @@ where
             let _ = self.owned_jobs.remove(&job);
             let _ = self.recovered_jobs.insert(job);
         }
+        let now = self.worker.current_epoch_millis();
         for job in collect_cancel_observed_jobs(view) {
             let _ = self.recovered_jobs.insert(job);
+            record_cancel_terminal_deadline(&mut self.cancel_terminal_deadlines, job, now);
         }
         self.needs_cancel_redelivery = false;
         Ok(dropped)
@@ -1890,6 +1926,7 @@ where
             reason: FailureKind::TimedOut,
         })?;
         let _ = self.recovered_jobs.remove(&job);
+        let _ = self.cancel_terminal_deadlines.remove(&job);
         let _ = self.owned_jobs.remove(&job);
         fence_worker_job(self.persisted.view(), &mut self.worker, job);
         Ok(Some(TickOutcome::Progressed(accepted)))
@@ -2001,6 +2038,13 @@ where
                 PersistedOutcome::Accepted(accepted) => {
                     match accepted.payload() {
                         Fact::CancelAcknowledged { job, .. } | Fact::JobRunning { job, .. } => {
+                            if matches!(accepted.payload(), Fact::CancelAcknowledged { .. }) {
+                                record_cancel_terminal_deadline(
+                                    &mut self.cancel_terminal_deadlines,
+                                    *job,
+                                    self.worker.current_epoch_millis(),
+                                );
+                            }
                             if pending.reconcile_ownership {
                                 let _ = self.recovered_jobs.insert(*job);
                             }
@@ -2011,6 +2055,7 @@ where
                         Fact::JobSucceeded { job, .. }
                         | Fact::JobFailed { job, .. }
                         | Fact::JobCancelled { job, .. } => {
+                            let _ = self.cancel_terminal_deadlines.remove(job);
                             let _ = self.owned_jobs.remove(job);
                         }
                         _ => {}
@@ -2301,6 +2346,49 @@ fn find_expired_cancel_observed_job(view: ExecutionView<'_>, now: EpochMillis) -
             _ => None,
         })
         .min()
+}
+
+fn record_cancel_terminal_deadline(
+    deadlines: &mut BTreeMap<JobId, EpochMillis>,
+    job: JobId,
+    now: Option<EpochMillis>,
+) {
+    if let Some(now) = now {
+        let _ = deadlines
+            .entry(job)
+            .or_insert_with(|| now.saturating_add_millis(MAX_CANCEL_TERMINAL_WAIT_MILLIS));
+    }
+}
+
+fn init_cancel_terminal_deadlines(
+    view: ExecutionView<'_>,
+    now: Option<EpochMillis>,
+) -> BTreeMap<JobId, EpochMillis> {
+    let mut deadlines = BTreeMap::new();
+    for job in collect_cancel_observed_jobs(view) {
+        record_cancel_terminal_deadline(&mut deadlines, job, now);
+    }
+    deadlines
+}
+
+fn check_cancel_terminal_overdue(
+    view: ExecutionView<'_>,
+    deadlines: &mut BTreeMap<JobId, EpochMillis>,
+    now: Option<EpochMillis>,
+    outcome: TickOutcome,
+) -> Result<TickOutcome, RuntimeError> {
+    if matches!(outcome, TickOutcome::Progressed(_) | TickOutcome::ReportRefused { .. }) {
+        return Ok(outcome);
+    }
+    deadlines
+        .retain(|job, _| view.job(*job).is_some_and(|rec| rec.phase() == JobPhase::CancelObserved));
+    let Some(now) = now else {
+        return Ok(outcome);
+    };
+    deadlines
+        .iter()
+        .find(|(_, deadline)| now.has_reached(**deadline))
+        .map_or(Ok(outcome), |(&job, _)| Err(RuntimeError::CancelTerminalOverdue(job)))
 }
 
 fn collect_outstanding_cancel_jobs(view: ExecutionView<'_>) -> BTreeMap<JobId, EventId> {
