@@ -1413,6 +1413,7 @@ mod ordered_worker_port {
         deadline: Option<symbiote_kernel::EpochMillis>,
         now_epoch: Option<symbiote_kernel::EpochMillis>,
         reject_dispatch: bool,
+        guidance: Vec<(JobId, Vec<crate::SteeringGuidance>)>,
     }
 
     impl WorkerPort<u8> for StubWorker {
@@ -1515,11 +1516,8 @@ mod ordered_worker_port {
 
         fn restore_job_report_cursor(&mut self, _job: JobId, _cursor: JobReportCursor) {}
 
-        fn deliver_steering_guidance(
-            &mut self,
-            _job: JobId,
-            _guidance: &[crate::SteeringGuidance],
-        ) {
+        fn deliver_steering_guidance(&mut self, job: JobId, guidance: &[crate::SteeringGuidance]) {
+            self.guidance.push((job, guidance.to_vec()));
         }
     }
 
@@ -1870,6 +1868,69 @@ mod ordered_worker_port {
                 port.restore_job_report_cursor(job, JobReportCursor::Exhausted);
                 assert_eq!(port.orderer().next_expected_seq(job), None);
                 assert_eq!(port.orderer().last_acknowledged_seq(job), Some(JobReportSeq::MAX));
+            }
+        }
+
+        mod dispatch_with_guidance {
+            use super::*;
+
+            #[test]
+            fn forwards_guidance_and_skips_registration_on_rejected_dispatch() {
+                let checked = (|| -> Option<()> {
+                    let job = JobId::const_new::<1>();
+                    let text = crate::SteeringGuidance::try_new("focus".to_owned()).ok()?;
+                    let guidance = vec![text];
+                    let with_guidance = |port: &mut OrderedWorkerPort<StubWorker, u8>| {
+                        let input =
+                            EffectiveInput::new(CapabilityId::const_new::<1>(), Context::empty());
+                        let dispatched = DispatchedJob {
+                            job_id: job,
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<1>(),
+                            input,
+                            deadline_epoch_ms: None,
+                        };
+                        port.dispatch_with_guidance(dispatched, &guidance)
+                    };
+
+                    let mut port = OrderedWorkerPort::new(StubWorker::default());
+                    let sample = DispatchedJob {
+                        job_id: job,
+                        scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<1>(),
+                        input: EffectiveInput::new(
+                            CapabilityId::const_new::<1>(),
+                            Context::empty(),
+                        ),
+                        deadline_epoch_ms: None,
+                    };
+                    assert!(matches!(
+                        port.producer_provenance(&sample),
+                        crate::ProducerProvenance::Synthetic
+                    ));
+                    assert!(matches!(
+                        port.steered_producer_provenance(&sample, &guidance),
+                        crate::ProducerProvenance::Synthetic
+                    ));
+                    port.deliver_steering_guidance(job, &guidance);
+                    assert_eq!(port.inner().guidance, [(job, guidance.clone())]);
+                    assert!(!port.orderer().is_job_tracked(job));
+                    assert_eq!(with_guidance(&mut port), Ok(()));
+                    assert_eq!(port.inner().guidance.len(), 2);
+                    assert!(port.orderer().is_job_tracked(job));
+
+                    let mut refusing = OrderedWorkerPort::new(StubWorker {
+                        reject_dispatch: true,
+                        ..StubWorker::default()
+                    });
+                    assert_eq!(
+                        with_guidance(&mut refusing),
+                        Err(WorkerError::DispatchRejected("stub rejected".to_owned()))
+                    );
+                    assert!(!refusing.orderer().is_job_tracked(job));
+                    Some(())
+                })();
+                assert_eq!(checked, Some(()));
             }
         }
 

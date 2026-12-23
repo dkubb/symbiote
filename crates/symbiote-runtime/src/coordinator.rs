@@ -425,15 +425,6 @@ fn check_inject_guidance_capacity(view: ExecutionView<'_>) -> Result<(), Runtime
     Ok(())
 }
 
-fn deliver_guidance_if_present(
-    guidance: &[SteeringGuidance],
-    deliver: &mut dyn FnMut(&[SteeringGuidance]),
-) {
-    if !guidance.is_empty() {
-        deliver(guidance);
-    }
-}
-
 /// Typed runtime error returned by [`Coordinator`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -2369,22 +2360,20 @@ where
             capability: *input.capability(),
         });
         let dispatched = DispatchedJob { job_id, scope, transition, input, deadline_epoch_ms };
-        let producer_descriptor_id = match self.worker.producer_provenance(&dispatched) {
+        let guidance_to_deliver = self.persisted.view().pending_guidance().to_vec();
+        let provenance = self.worker.steered_producer_provenance(&dispatched, &guidance_to_deliver);
+        let producer_descriptor_id = match provenance {
             crate::producer::ProducerProvenance::Recorded(recorded) => {
                 Some(recorded.store_in(&mut self.artifacts).map_err(RuntimeError::Artifact)?)
             }
             crate::producer::ProducerProvenance::Synthetic => None,
         };
-        let guidance_to_deliver = self.persisted.view().pending_guidance().to_vec();
         let accepted = self.apply_coordinator_command(Command::SubmitJob {
             job: job_id,
             deadline_epoch_ms,
             producer_descriptor_id,
         })?;
-        deliver_guidance_if_present(&guidance_to_deliver, &mut |guidance| {
-            self.worker.deliver_steering_guidance(job_id, guidance);
-        });
-        match self.worker.dispatch(dispatched) {
+        match self.worker.dispatch_with_guidance(dispatched, &guidance_to_deliver) {
             Ok(()) => {
                 if self.worker.job_ownership(job_id).is_owned() {
                     let _ = self.owned_jobs.insert(job_id);

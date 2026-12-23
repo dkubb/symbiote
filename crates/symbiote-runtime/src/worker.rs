@@ -255,6 +255,29 @@ pub trait WorkerPort<Item> {
     /// Returns [`WorkerError`] if the worker refuses the dispatch.
     fn dispatch(&mut self, job: DispatchedJob<Item>) -> Result<(), WorkerError>;
 
+    /// Dispatch a submitted `Job` with the operator guidance for it, in queue order.
+    ///
+    /// `Coordinator` dispatches only through this method. A worker that consumes steering
+    /// guidance overrides this so guidance stays attached to the dispatched `Job` (and is
+    /// never leaked when dispatch fails), and a forwarding wrapper must forward it.
+    ///
+    /// Defaults to [`Self::deliver_steering_guidance`], when `guidance` is non-empty,
+    /// followed by [`Self::dispatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerError`] if the worker refuses the dispatch.
+    fn dispatch_with_guidance(
+        &mut self,
+        job: DispatchedJob<Item>,
+        guidance: &[SteeringGuidance],
+    ) -> Result<(), WorkerError> {
+        if !guidance.is_empty() {
+            self.deliver_steering_guidance(job.job_id, guidance);
+        }
+        self.dispatch(job)
+    }
+
     /// Deliver a typed [`CancelSignal`] to a previously submitted `Job`.
     ///
     /// Workers acknowledging [`CancelSignal::Requested`] must echo the exact
@@ -314,6 +337,21 @@ pub trait WorkerPort<Item> {
     /// synthetically/locally without external producer artifacts.
     #[must_use]
     fn producer_provenance(&self, job: &DispatchedJob<Item>) -> ProducerProvenance;
+
+    /// Return the [`ProducerProvenance`] of `job` when `guidance` will be delivered
+    /// with it through [`Self::dispatch_with_guidance`].
+    ///
+    /// Defaults to [`Self::producer_provenance`], which matches workers that ignore
+    /// steering guidance. A worker that incorporates steering guidance into its prompt
+    /// must override this, and a forwarding wrapper must forward it.
+    #[must_use]
+    fn steered_producer_provenance(
+        &self,
+        job: &DispatchedJob<Item>,
+        _guidance: &[SteeringGuidance],
+    ) -> ProducerProvenance {
+        self.producer_provenance(job)
+    }
 
     /// Return this worker's current wall-clock timestamp for evaluating
     /// recorded durable `Job` deadlines, or `None` when this worker has no
@@ -1148,6 +1186,17 @@ where
         Ok(())
     }
 
+    fn dispatch_with_guidance(
+        &mut self,
+        job: DispatchedJob<Item>,
+        guidance: &[SteeringGuidance],
+    ) -> Result<(), WorkerError> {
+        let job_id = job.job_id;
+        self.inner.dispatch_with_guidance(job, guidance)?;
+        self.orderer.register_job(job_id);
+        Ok(())
+    }
+
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
         self.inner.send_cancel(job, signal);
     }
@@ -1200,6 +1249,14 @@ where
 
     fn producer_provenance(&self, job: &DispatchedJob<Item>) -> ProducerProvenance {
         self.inner.producer_provenance(job)
+    }
+
+    fn steered_producer_provenance(
+        &self,
+        job: &DispatchedJob<Item>,
+        guidance: &[SteeringGuidance],
+    ) -> ProducerProvenance {
+        self.inner.steered_producer_provenance(job, guidance)
     }
 
     fn current_epoch_millis(&self) -> Option<EpochMillis> {
