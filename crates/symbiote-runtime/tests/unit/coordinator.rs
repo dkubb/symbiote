@@ -7409,6 +7409,78 @@ pub(in crate::coordinator) mod coordinator {
         }
 
         #[test]
+        fn refused_held_report_on_swapped_worker_marks_unowned_running_job_in_doubt() {
+            use crate::{JobReportSeq, OrderedWorkerPort, SequencedWorkerReport};
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let tag = GuardTag::const_new::<1>();
+                let j1 = JobId::const_new::<1>();
+                let s1 = JobReportSeq::INITIAL;
+                let s2 = JobReportSeq::const_new::<2>();
+
+                // Worker A starts j1 in a normal poll (and does not remain in owned_jobs once
+                // swapped to a same-session bound worker that runs nothing).
+                let mut coord = Coordinator::new(
+                    InMemoryEventLogStore::new(),
+                    InMemoryPatternCatalog::new(),
+                    OrderedWorkerPort::new(MockWorker::default()),
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                drop(
+                    coord
+                        .start_session(SessionId::const_new::<98>(), wf, Context::empty(), tag)
+                        .ok()?,
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert!(
+                    coord
+                        .worker_mut()
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s1,
+                            report: WorkerReport::Started { job: j1 },
+                        })
+                        .is_ok()
+                );
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
+                let binding = coord.session_binding()?;
+
+                // Swap in worker B (already bound to same session, runs nothing) holding a
+                // Reconciled(2) report that the kernel will refuse while j1 is Running.
+                let mut worker_b = OrderedWorkerPort::new(MockWorker::default());
+                assert!(worker_b.bind_session_with_context(binding, &Context::empty()).is_ok());
+                worker_b.restore_job_seq(j1, s2);
+                assert!(
+                    worker_b
+                        .enqueue_sequenced_report(SequencedWorkerReport {
+                            seq: s2,
+                            report: WorkerReport::Reconciled { job: j1 },
+                        })
+                        .is_ok()
+                );
+                assert_eq!(
+                    worker_b.poll_durable_report(),
+                    Some(WorkerReport::Reconciled { job: j1 })
+                );
+                *coord.worker_mut() = worker_b;
+
+                // Tick 1 refuses Reconciled(2) and retires it from worker B.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));
+                assert_eq!(coord.worker().unacknowledged_report(), None);
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::Running));
+
+                // Tick 2 detects that nobody owns j1 and marks it InDoubt instead of wedging.
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+                assert_eq!(coord.view().job(j1).map(JobRecord::phase), Some(JobPhase::InDoubt));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
         fn fences_succeeded_canceled_job_and_ignores_non_report_worker_facts_on_restore() {
             let checked = (|| -> Option<()> {
                 let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;

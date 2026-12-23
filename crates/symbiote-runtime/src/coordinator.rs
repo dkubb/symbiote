@@ -1342,8 +1342,8 @@ where
             }
             Ok(
                 UnackedReconcileOutcome::None
-                | UnackedReconcileOutcome::AcknowledgedPersisted
-                | UnackedReconcileOutcome::DroppedCapped,
+                | UnackedReconcileOutcome::AcknowledgedPersisted(_)
+                | UnackedReconcileOutcome::DroppedCapped(_),
             ) => {}
             Err(err) => return Err((worker, err)),
         }
@@ -1998,7 +1998,14 @@ where
             &self.pending_reports,
             &mut self.worker,
         )? {
-            UnackedReconcileOutcome::DroppedCapped => 1,
+            UnackedReconcileOutcome::DroppedCapped(job) => {
+                self.watch_job(job);
+                1
+            }
+            UnackedReconcileOutcome::AcknowledgedPersisted(job) => {
+                self.watch_job(job);
+                0
+            }
             UnackedReconcileOutcome::RetainedUnresolved { report, seq } => {
                 queue_held_report(
                     &mut self.pending_reports,
@@ -2006,7 +2013,7 @@ where
                 );
                 0
             }
-            UnackedReconcileOutcome::None | UnackedReconcileOutcome::AcknowledgedPersisted => 0,
+            UnackedReconcileOutcome::None => 0,
         };
         let view = self.persisted.view();
         if self.worker_replaced_fresh {
@@ -2105,15 +2112,18 @@ where
         })))
     }
 
+    fn watch_job(&mut self, job: JobId) {
+        let _ = self.recovered_jobs.insert(job);
+        if self.worker.job_ownership(job).is_owned() {
+            let _ = self.owned_jobs.insert(job);
+        }
+    }
+
     /// Preserve orphan job watches whenever a worker forgets a held or displaced report
     /// (via drop or refusal) that may have been the only reason the worker appeared to own it.
     fn watch_forgotten(&mut self, forgotten: &PendingWorkerReport<Item>) {
         if forgotten.reconcile_ownership {
-            let job = forgotten.report.job_id();
-            let _ = self.recovered_jobs.insert(job);
-            if self.worker.job_ownership(job).is_owned() {
-                let _ = self.owned_jobs.insert(job);
-            }
+            self.watch_job(forgotten.report.job_id());
         }
     }
 
@@ -2256,6 +2266,7 @@ where
                 }
                 PersistedOutcome::Refused { id, reason, settled } => {
                     self.acknowledge_pending_report(pending, settled);
+                    self.watch_forgotten(pending);
                     Ok(TickOutcome::ReportRefused { id, reason })
                 }
             })
@@ -3146,8 +3157,8 @@ fn is_capped_droppable_report<Item>(view: ExecutionView<'_>, report: &WorkerRepo
 
 enum UnackedReconcileOutcome<Item> {
     None,
-    AcknowledgedPersisted,
-    DroppedCapped,
+    AcknowledgedPersisted(JobId),
+    DroppedCapped(JobId),
     RetainedUnresolved { report: WorkerReport<Item>, seq: Option<JobReportSeq> },
 }
 
@@ -3204,7 +3215,7 @@ fn reconcile_persisted_unacknowledged_report<
             return Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq });
         }
         HeldReportFate::ForgetProcessed | HeldReportFate::ForgetUsed(_) => {
-            UnackedReconcileOutcome::AcknowledgedPersisted
+            UnackedReconcileOutcome::AcknowledgedPersisted(report.job_id())
         }
         // A capped numbered report waits behind older pending reports for the same job so it
         // cannot advance the cursor past them.
@@ -3214,7 +3225,7 @@ fn reconcile_persisted_unacknowledged_report<
         {
             return Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq });
         }
-        HeldReportFate::ForgetCapped => UnackedReconcileOutcome::DroppedCapped,
+        HeldReportFate::ForgetCapped => UnackedReconcileOutcome::DroppedCapped(report.job_id()),
     };
     let settled = persisted.settle_without_event(&report, seq)?;
     acknowledge(worker, &report, settled);
