@@ -48,5 +48,9 @@ symbiote-scheduler = { path = "../symbiote-scheduler" }
 name = "adapter_cli_scenarios"
 path = "tests/integration/adapter_cli_scenarios.rs"
 
+[[test]]
+name = "unconfirmed_stop"
+path = "tests/integration/unconfirmed_stop.rs"
+
 [lints]
 workspace = true

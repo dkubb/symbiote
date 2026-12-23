@@ -31,7 +31,7 @@ use crate::run_limits::CliRunLimits;
 use crate::runner::{
     BoxedSpawnedProcess, CliTimeoutSecs, CommandSpec, FailedProcessExit, LivenessTimeoutSecs,
     ProcessError, ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner,
-    ProcessStopStatus, SpawnedProcess, ThreadedProcessSpawner, WorkingDir,
+    ProcessStopStatus, SpawnedProcess, ThreadedProcessSpawner, UnconfirmedRun, WorkingDir,
 };
 
 /// Maximum UTF-8 byte length permitted in [`CliFailureSummary`] (`1024`).
@@ -533,14 +533,17 @@ fn make_summary_detail(raw: &str) -> Option<CliFailureSummary> {
 }
 
 fn diagnostic_from_process_error(err: &ProcessError) -> CliFailureDiagnostic {
-    let kind = match err {
-        ProcessError::SpawnFailed { .. } => CliFailureKind::SpawnFailed,
-        ProcessError::TimedOut { .. } => CliFailureKind::TimedOut,
+    let (kind, detail) = match err {
+        ProcessError::SpawnFailed { .. } => (CliFailureKind::SpawnFailed, None),
+        ProcessError::TimedOut { .. } => (CliFailureKind::TimedOut, None),
+        ProcessError::RunnerPanicked => {
+            (CliFailureKind::PollFailed, make_summary_detail("process runner panicked"))
+        }
         ProcessError::IoFailed(_)
         | ProcessError::UnconfirmedTermination(_)
-        | ProcessError::NoScriptedResponse => CliFailureKind::PollFailed,
+        | ProcessError::NoScriptedResponse => (CliFailureKind::PollFailed, None),
     };
-    CliFailureDiagnostic::from_kind(kind, None)
+    CliFailureDiagnostic::from_kind(kind, detail)
 }
 
 /// Snapshot of live per-job execution telemetry tracked by [`ConcurrentCliWorkerPort`].
@@ -1251,16 +1254,6 @@ impl core::fmt::Debug for UnconfirmedProcessSlot {
     }
 }
 
-fn split_process_failure(
-    failure: ProcessFailure,
-) -> Result<ProcessError, (ProcessError, Option<BoxedSpawnedProcess>)> {
-    match failure {
-        ProcessFailure::Unconfirmed { error, stop_handle } => Err((error, stop_handle)),
-        ProcessFailure::Terminal(err @ ProcessError::UnconfirmedTermination(_)) => Err((err, None)),
-        ProcessFailure::Terminal(err) => Ok(err),
-    }
-}
-
 #[derive(Debug)]
 struct UnconfirmedCliStop {
     handle: UnconfirmedProcessSlot,
@@ -1565,6 +1558,14 @@ impl<R, C, T> CliWorkerPort<R, C, T> {
     pub fn failure_diagnostic(&self, job: JobId) -> Option<&CliFailureDiagnostic> {
         self.failure_diagnostics.get(job)
     }
+
+    /// Return why a `Job` was stopped that is still held, because the stop is not confirmed.
+    ///
+    /// Such a `Job` may never be reported, so this may be the only place that says why.
+    #[must_use]
+    pub fn held_failure_diagnostic(&self, job: JobId) -> Option<CliFailureDiagnostic> {
+        self.unconfirmed_stops.get(&job).map(|stop| stop.diagnostic.clone())
+    }
 }
 
 impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
@@ -1640,11 +1641,11 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
                     "process completed without captured output".to_owned(),
                 )));
             }
-            Err(failure) => match split_process_failure(failure) {
-                Err((err, unconfirmed_stop)) => {
+            Err(failure) => match failure.confirm_stop() {
+                Err(UnconfirmedRun { error: err, stop_handle }) => {
                     let stop = UnconfirmedCliStop::after_failed_run(
                         &err,
-                        unconfirmed_stop,
+                        stop_handle,
                         schema_file,
                         limits.live_deadline(),
                         deadline_epoch_ms,
@@ -1653,7 +1654,7 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
                     drop(self.unconfirmed_stops.insert(job_id, stop));
                     return None;
                 }
-                Ok(err) => return failed(diagnostic_from_process_error(&err)),
+                Ok((err, _)) => return failed(diagnostic_from_process_error(&err)),
             },
         };
 
@@ -1891,38 +1892,41 @@ enum StopReason {
 }
 
 impl StopReason {
-    fn into_confirmed_completion(self, job_id: JobId) -> CompletedCliJob {
+    /// Return what to say about a `Job` that is stopped for this reason.
+    fn diagnostic(&self) -> CliFailureDiagnostic {
         match self {
-            Self::Cancelled(CancelSignal::Requested(cancel_event)) => CompletedCliJob {
-                job_id,
-                report: WorkerReport::CancelAcknowledged { job: job_id, cancel_event },
-                follow_up: Some(WorkerReport::Failed {
-                    job: job_id,
-                    reason: FailureKind::Cancelled,
-                }),
-                diagnostic: Some(CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None)),
-                telemetry: None,
-                refused: None,
-            },
-            Self::Cancelled(CancelSignal::FenceRetired) => CompletedCliJob::failed(
-                job_id,
-                CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None),
-            ),
-            Self::TimedOut => CompletedCliJob::failed(
-                job_id,
-                CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
-            ),
+            Self::Cancelled(_) => CliFailureDiagnostic::from_kind(CliFailureKind::Cancelled, None),
+            Self::TimedOut => CliFailureDiagnostic::from_kind(CliFailureKind::TimedOut, None),
             Self::LivenessTimedOut { timeout } => {
                 let detail = make_summary_detail(&format!(
                     "local CLI subprocess produced no activity for {}s",
                     timeout.as_u16()
                 ));
-                CompletedCliJob::failed(
-                    job_id,
-                    CliFailureDiagnostic::from_kind(CliFailureKind::LivenessTimedOut, detail),
-                )
+                CliFailureDiagnostic::from_kind(CliFailureKind::LivenessTimedOut, detail)
             }
-            Self::PollFailure(diag) => CompletedCliJob::failed(job_id, diag),
+            Self::PollFailure(diag) => diag.clone(),
+        }
+    }
+
+    fn into_confirmed_completion(self, job_id: JobId) -> CompletedCliJob {
+        let diagnostic = self.diagnostic();
+        let failed = WorkerReport::Failed { job: job_id, reason: diagnostic.reason() };
+        let (report, follow_up) = match self {
+            Self::Cancelled(CancelSignal::Requested(cancel_event)) => {
+                (WorkerReport::CancelAcknowledged { job: job_id, cancel_event }, Some(failed))
+            }
+            Self::Cancelled(CancelSignal::FenceRetired)
+            | Self::TimedOut
+            | Self::LivenessTimedOut { .. }
+            | Self::PollFailure(_) => (failed, None),
+        };
+        CompletedCliJob {
+            job_id,
+            report,
+            follow_up,
+            diagnostic: Some(diagnostic),
+            telemetry: None,
+            refused: None,
         }
     }
 }
@@ -2390,6 +2394,21 @@ enum InFlightCliJob<H> {
     Synthetic(SyntheticOutcome),
 }
 
+impl<H> InFlightCliJob<H> {
+    /// Return why the `Job` failed, if it is held only until its stop is confirmed.
+    fn held_diagnostic(&self) -> Option<CliFailureDiagnostic> {
+        match self {
+            Self::UnconfirmedInitStop(stop) => Some(stop.diagnostic.clone()),
+            Self::Process(live) => match &live.state {
+                LiveProcessState::Stopping { reason, .. }
+                | LiveProcessState::UnconfirmedStop { reason } => Some(reason.diagnostic()),
+                LiveProcessState::Running => None,
+            },
+            Self::Synthetic(_) => None,
+        }
+    }
+}
+
 /// Non-blocking [`WorkerPort`] adapter executing atomic `Job`s concurrently
 /// through an injectable [`ProcessSpawner`] and monotonic [`ClockPort`].
 ///
@@ -2574,6 +2593,14 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
         self.failure_diagnostics.get(job)
     }
 
+    /// Return why a `Job` was stopped that is still held, because the stop is not confirmed.
+    ///
+    /// Such a `Job` may never be reported, so this may be the only place that says why.
+    #[must_use]
+    pub fn held_failure_diagnostic(&self, job: JobId) -> Option<CliFailureDiagnostic> {
+        self.in_flight.get(&job).and_then(InFlightCliJob::held_diagnostic)
+    }
+
     /// Record an explicit liveness progress heartbeat for an in-flight `Job`
     /// using the injected [`ClockPort`].
     ///
@@ -2699,18 +2726,18 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
                     retained_schema,
                 )))
             }
-            Err(failure) => match split_process_failure(failure) {
-                Err((err, unconfirmed_stop)) => {
+            Err(failure) => match failure.confirm_stop() {
+                Err(UnconfirmedRun { error: err, stop_handle }) => {
                     Ok(InFlightCliJob::UnconfirmedInitStop(UnconfirmedCliStop::after_failed_run(
                         &err,
-                        unconfirmed_stop,
+                        stop_handle,
                         schema_file,
                         limits.live_deadline(),
                         deadline_epoch_ms,
                         &self.clock,
                     )))
                 }
-                Ok(err) => Err(diagnostic_from_process_error(&err)),
+                Ok((err, _)) => Err(diagnostic_from_process_error(&err)),
             },
         }
     }

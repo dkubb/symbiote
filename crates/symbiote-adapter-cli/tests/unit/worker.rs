@@ -1373,7 +1373,9 @@ mod cli_worker_port {
             })
             .to_string();
             let confirmed_stop = ProcessStopStatus::ConfirmedStopped(
-                ConfirmedTermination::from_threaded_worker_exit(),
+                ConfirmedTermination::from_threaded_worker_exit(
+                    crate::runner::RunStopped::for_test(),
+                ),
             );
             let steps = VecDeque::from([
                 SyncCliStep::OkSome { advance_ms: 100, stdout: refused_stdout.clone() },
@@ -1951,12 +1953,16 @@ mod cli_worker_port {
             let s_non_exp = Arc::new(Mutex::new(VecDeque::from([
                 ProcessStopStatus::StillRunning,
                 ProcessStopStatus::ConfirmedStopped(
-                    ConfirmedTermination::from_threaded_worker_exit(),
+                    ConfirmedTermination::from_threaded_worker_exit(
+                        crate::runner::RunStopped::for_test(),
+                    ),
                 ),
             ])));
             let s_exp =
                 Arc::new(Mutex::new(VecDeque::from([ProcessStopStatus::ConfirmedStopped(
-                    ConfirmedTermination::from_threaded_worker_exit(),
+                    ConfirmedTermination::from_threaded_worker_exit(
+                        crate::runner::RunStopped::for_test(),
+                    ),
                 )])));
             let steps = VecDeque::from([
                 SyncCliStep::Unconfirmed {
@@ -1980,6 +1986,9 @@ mod cli_worker_port {
             assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j_non_exp }));
             assert_eq!(port.poll_report(), None);
             assert_eq!(port.job_ownership(j_non_exp), WorkerJobOwnership::Owned);
+            let held = port.held_failure_diagnostic(j_non_exp).map(|held| held.class());
+            assert_eq!(held, Some(CliFailureClass::PollFailed));
+            assert_eq!(port.held_failure_diagnostic(jid(11)), None);
             assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
             assert_eq!(port.poll_report(), None);
             assert_eq!(
@@ -2564,6 +2573,8 @@ mod concurrent_cli_worker_port {
                 CliFailureClass::PollFailed,
             ),
         ];
+        let panicked = crate::worker::diagnostic_from_process_error(&ProcessError::RunnerPanicked);
+        assert_eq!(panicked.summary(), "process runner panicked");
 
         let mut sync_runner = FakeProcessRunner::new();
         let mut threaded_runner = FakeProcessRunner::new();
@@ -6381,8 +6392,9 @@ mod concurrent_cli_worker_port {
         let cli_cap = CapabilityId::const_new::<1>();
         let unrouted_cap = CapabilityId::const_new::<81>();
         let jid = test_job_id;
-        let confirmed_stop =
-            ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
+        let confirmed_stop = ProcessStopStatus::ConfirmedStopped(
+            ConfirmedTermination::from_threaded_worker_exit(crate::runner::RunStopped::for_test()),
+        );
 
         let j_unr = jid(3);
         assert_eq!(port.dispatch(make_job(j_unr, unrouted_cap, vec!["u"])), Ok(()));
@@ -6515,8 +6527,9 @@ mod concurrent_cli_worker_port {
         let mut port = build_concurrent_matrix_port(&clock);
         let cli_cap = CapabilityId::const_new::<1>();
         let jid = test_job_id;
-        let confirmed_stop =
-            ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
+        let confirmed_stop = ProcessStopStatus::ConfirmedStopped(
+            ConfirmedTermination::from_threaded_worker_exit(crate::runner::RunStopped::for_test()),
+        );
 
         let mut st_io_ok = MatrixHandleState::new(Arc::clone(&clock));
         st_io_ok.waits.push_back((0, Err(ProcessError::IoFailed("poll-err".to_owned()))));
@@ -6637,8 +6650,9 @@ mod concurrent_cli_worker_port {
         let mut port = build_concurrent_matrix_port(&clock);
         let cli_cap = CapabilityId::const_new::<1>();
         let jid = test_job_id;
-        let confirmed_stop =
-            ProcessStopStatus::ConfirmedStopped(ConfirmedTermination::from_threaded_worker_exit());
+        let confirmed_stop = ProcessStopStatus::ConfirmedStopped(
+            ConfirmedTermination::from_threaded_worker_exit(crate::runner::RunStopped::for_test()),
+        );
         let confirmed_with_out = ProcessStopStatus::ConfirmedWithOutput {
             output: matrix_ok_output(),
             termination: ConfirmedTermination::from_output_reaped(

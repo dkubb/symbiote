@@ -695,7 +695,10 @@ mod confirmed_termination {
                 TerminationProofBasis::LeaderReapedGroupAbsent
             );
             assert_eq!(
-                ConfirmedTermination::from_threaded_worker_exit().basis(),
+                ConfirmedTermination::from_threaded_worker_exit(
+                    crate::runner::RunStopped::for_test()
+                )
+                .basis(),
                 TerminationProofBasis::ThreadedWorkerExited
             );
             assert_eq!(
@@ -728,7 +731,10 @@ mod confirmed_termination {
             );
             assert_eq!(absent.containment_tier(), ContainmentTier::ProcessGroupOnly);
             assert_eq!(
-                ConfirmedTermination::from_threaded_worker_exit().containment_tier(),
+                ConfirmedTermination::from_threaded_worker_exit(
+                    crate::runner::RunStopped::for_test()
+                )
+                .containment_tier(),
                 ContainmentTier::ProcessGroupOnly
             );
             assert_eq!(
@@ -765,7 +771,10 @@ mod confirmed_termination {
                 SessionEscapeStatus::EscapeDetected
             );
             assert_eq!(
-                ConfirmedTermination::from_threaded_worker_exit().escape_status(),
+                ConfirmedTermination::from_threaded_worker_exit(
+                    crate::runner::RunStopped::for_test()
+                )
+                .escape_status(),
                 SessionEscapeStatus::UnverifiedProcessGroupOnly
             );
             assert_eq!(
@@ -796,7 +805,12 @@ mod confirmed_termination {
                 )
                 .is_os_group_confirmed()
             );
-            assert!(!ConfirmedTermination::from_threaded_worker_exit().is_os_group_confirmed());
+            assert!(
+                !ConfirmedTermination::from_threaded_worker_exit(
+                    crate::runner::RunStopped::for_test()
+                )
+                .is_os_group_confirmed()
+            );
             assert!(
                 !ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)
                     .is_os_group_confirmed()
@@ -820,8 +834,10 @@ mod confirmed_termination {
                 .guarantees_full_tree_containment()
             );
             assert!(
-                !ConfirmedTermination::from_threaded_worker_exit()
-                    .guarantees_full_tree_containment()
+                !ConfirmedTermination::from_threaded_worker_exit(
+                    crate::runner::RunStopped::for_test()
+                )
+                .guarantees_full_tree_containment()
             );
             assert!(
                 ConfirmedTermination::from_output_reaped(ContainmentTier::FullContainment)
@@ -1028,6 +1044,7 @@ mod process_error {
             ProcessError::TimedOut { timeout: CliTimeoutSecs::DEFAULT },
             ProcessError::UnconfirmedTermination("EPERM".to_owned()),
             ProcessError::NoScriptedResponse,
+            ProcessError::RunnerPanicked,
         ];
         for err in variants {
             assert_ne!(err.to_string(), "");
@@ -9235,7 +9252,9 @@ mod threaded_process_spawner {
                 super::super::ProcessStopStatus::StillRunning
             } else {
                 super::super::ProcessStopStatus::ConfirmedStopped(
-                    super::super::ConfirmedTermination::from_threaded_worker_exit(),
+                    super::super::ConfirmedTermination::from_threaded_worker_exit(
+                        crate::runner::RunStopped::for_test(),
+                    ),
                 )
             }
         }
@@ -9674,7 +9693,9 @@ mod threaded_process_spawner {
         let checked = sample_spec("threaded-matrix", &[], "").map(|spec| {
             let kill_confirmed = Arc::new(AtomicBool::new(true));
             let stop_confirmed = Arc::new(Mutex::new(ProcessStopStatus::ConfirmedStopped(
-                ConfirmedTermination::from_threaded_worker_exit(),
+                ConfirmedTermination::from_threaded_worker_exit(
+                    crate::runner::RunStopped::for_test(),
+                ),
             )));
             let kill_fallback = Arc::new(AtomicBool::new(true));
             let stop_fallback = Arc::new(Mutex::new(ProcessStopStatus::StillRunning));
@@ -10050,6 +10071,15 @@ mod process_failure {
                     stop_handle: None,
                 } if detail == "still alive"
             ));
+        }
+
+        #[test]
+        fn failure_of_a_panicked_runner_never_confirms_a_stop() {
+            let error = ProcessError::RunnerPanicked;
+            let from_error = ProcessFailure::from_error(error.clone());
+
+            assert!(from_error.confirm_stop().is_err_and(|run| run.error == error));
+            assert!(ProcessFailure::Terminal(error).confirm_stop().is_err());
         }
     }
 
@@ -11393,4 +11423,44 @@ mod select_contained_runner {
             assert_eq!(detected, StdProcessRunner::new());
         }
     }
+}
+
+/// The thread of a call must say that it skipped the call. Otherwise that looks like a panic,
+/// and the capacity of the `Job` is never freed.
+#[test]
+fn call_that_is_cancelled_before_its_thread_starts_is_a_confirmed_stop() {
+    let checked = (|| -> Option<()> {
+        let input = sample_spec("cli", &[], "")?;
+        let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut start_rx = Some(start_rx);
+        let mut threads = 0_u8;
+        let mut spawner = ThreadedProcessSpawner::new(FakeProcessRunner::new());
+        let mut handle = spawner
+            .spawn_inner_with_thread_spawner(&input, None, None, None, None, &mut |task| {
+                threads += 1;
+                // The first thread only waits for the end of the second one, which makes the call.
+                let gate = if threads == 2 { start_rx.take() } else { None };
+                thread::Builder::new().spawn(move || {
+                    if let Some(gate) = gate {
+                        let _ = gate.recv();
+                    }
+                    task();
+                })
+            })
+            .ok()?;
+        assert!(handle.kill().is_err());
+        assert_eq!(start_tx.send(()), Ok(()));
+
+        let started = Instant::now();
+        let mut status = handle.poll_stop_status();
+        while status == ProcessStopStatus::StillRunning
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            thread::yield_now();
+            status = handle.poll_stop_status();
+        }
+        assert!(status.is_confirmed(), "status: {status:?}");
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
 }

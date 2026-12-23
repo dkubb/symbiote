@@ -3,6 +3,7 @@
 use core::fmt;
 
 use super::ports::BoxedSpawnedProcess;
+use super::run_end::RunStopped;
 use super::types::{CliTimeoutSecs, ProcessExit};
 
 /// Closed classification recording how child process standard input completed.
@@ -537,11 +538,11 @@ verin::verus! {
             }
         }
 
-        /// Mint a witness after a background worker thread exited cleanly with
-        /// no retained unconfirmed stop handle.
+        /// Mint a witness after a runner call on a background thread, which left nothing
+        /// running or was skipped.
         #[inline]
         #[must_use]
-        pub(crate) const fn from_threaded_worker_exit() -> (out: Self)
+        pub(crate) const fn from_threaded_worker_exit(_stopped: RunStopped) -> (out: Self)
             ensures
                 out.spec_basis() == TerminationProofBasis::ThreadedWorkerExited,
                 !out.spec_basis().spec_is_os_group_proof(),
@@ -781,6 +782,8 @@ pub enum ProcessError {
     UnconfirmedTermination(String),
     /// Scripted [`super::FakeProcessRunner`] had no queued outcome for the invocation.
     NoScriptedResponse,
+    /// The runner panicked during the invocation, so its child process may still run.
+    RunnerPanicked,
 }
 
 impl fmt::Display for ProcessError {
@@ -797,6 +800,9 @@ impl fmt::Display for ProcessError {
                 write!(f, "unconfirmed process termination: {detail}")
             }
             Self::NoScriptedResponse => write!(f, "no scripted process response remaining"),
+            Self::RunnerPanicked => {
+                write!(f, "process runner panicked; its process may still run")
+            }
         }
     }
 }
@@ -823,17 +829,15 @@ pub enum ProcessFailure {
 impl ProcessFailure {
     /// Wrap a [`ProcessError`] with no retained unconfirmed stop handle.
     ///
-    /// [`ProcessError::UnconfirmedTermination`] maps to [`Self::Unconfirmed`]
-    /// with `stop_handle: None`; all other errors map to [`Self::Terminal`].
+    /// An error that leaves open whether the process still runs maps to
+    /// [`Self::Unconfirmed`] with `stop_handle: None`; all others to [`Self::Terminal`].
     #[inline]
     #[must_use]
     pub fn from_error(error: ProcessError) -> Self {
-        match error {
-            ProcessError::UnconfirmedTermination(detail) => Self::Unconfirmed {
-                error: ProcessError::UnconfirmedTermination(detail),
-                stop_handle: None,
-            },
-            other => Self::Terminal(other),
+        if error.confirms_stop() {
+            Self::Terminal(error)
+        } else {
+            Self::Unconfirmed { error, stop_handle: None }
         }
     }
 

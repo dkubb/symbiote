@@ -285,7 +285,9 @@ mod termination_proof_basis {
                 )
             }
             TerminationProofBasis::ThreadedWorkerExited => {
-                ConfirmedTermination::from_threaded_worker_exit()
+                ConfirmedTermination::from_threaded_worker_exit(
+                    crate::runner::RunStopped::for_test(),
+                )
             }
             TerminationProofBasis::OutputReaped => {
                 ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)
@@ -355,7 +357,7 @@ mod confirmed_termination {
                         )
                     }
                     TerminationProofBasis::ThreadedWorkerExited => {
-                        ConfirmedTermination::from_threaded_worker_exit()
+                        ConfirmedTermination::from_threaded_worker_exit(crate::runner::RunStopped::for_test())
                     }
                     TerminationProofBasis::OutputReaped => {
                         ConfirmedTermination::from_output_reaped(ContainmentTier::ProcessGroupOnly)

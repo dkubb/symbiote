@@ -6010,6 +6010,98 @@ tasks:
         assert_eq!(checked, Some(()));
     }
 
+    /// Nobody knows whether the process of a panicked runner still runs. So the session must
+    /// end, and neither this run nor the next one may report or repeat the `Job`.
+    #[test]
+    fn panicked_runner_ends_the_session_with_its_job_in_doubt_also_after_a_resume() {
+        #[derive(Clone)]
+        struct PanickingRunner(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl symbiote_adapter_cli::ProcessRunner for PanickingRunner {
+            fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+                let _ = self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                std::panic::resume_unwind(Box::new("planted runner panic"))
+            }
+        }
+
+        /// A spawner whose handles wait for the end of the run, so that the first poll sees it.
+        struct WaitingSpawner {
+            inner: ThreadedProcessSpawner<PanickingRunner>,
+            seen: Arc<std::sync::Mutex<Vec<ProcessError>>>,
+        }
+
+        struct WaitingHandle {
+            inner: symbiote_adapter_cli::ThreadedProcessHandle,
+            seen: Arc<std::sync::Mutex<Vec<ProcessError>>>,
+        }
+
+        impl ProcessSpawner for WaitingSpawner {
+            type Handle = WaitingHandle;
+
+            fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+                let inner = self.inner.spawn(spec)?;
+                Ok(WaitingHandle { inner, seen: Arc::clone(&self.seen) })
+            }
+        }
+
+        impl SpawnedProcess for WaitingHandle {
+            fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+                let started = std::time::Instant::now();
+                let mut polled = self.inner.try_wait();
+                while polled == Ok(None) && started.elapsed() < std::time::Duration::from_secs(10) {
+                    std::thread::yield_now();
+                    polled = self.inner.try_wait();
+                }
+                if let (Err(error), Ok(mut seen)) = (&polled, self.seen.lock()) {
+                    seen.push(error.clone());
+                }
+                polled
+            }
+
+            fn kill(&mut self) -> Result<(), ProcessError> {
+                self.inner.kill()
+            }
+
+            fn poll_stop_status(&mut self) -> symbiote_adapter_cli::ProcessStopStatus {
+                self.inner.poll_stop_status()
+            }
+        }
+
+        let checked = (|| -> Option<()> {
+            let tmp = TempPlanDir::new("panicked-runner").ok()?;
+            let plan_path = tmp.write_plan(
+                "single.yaml",
+                "tasks:\n- id: T-1\n  title: Solo\n  status: pending\n",
+            )?;
+            let mut opts = base_options(plan_path);
+            opts.state_dir = tmp.state_dir("state");
+            opts.max_blocked_polls = MaxBlockedPolls::const_new::<200>();
+            let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let spawner = || WaitingSpawner {
+                inner: ThreadedProcessSpawner::new(PanickingRunner(Arc::clone(&runs))),
+                seen: Arc::clone(&seen),
+            };
+            let first = execute_plan_with_spawner(&opts, spawner(), |_| {}, |_| {});
+            assert!(
+                matches!(first, Err(AppError::JobsInDoubt(ref jobs)) if jobs.len() == 1),
+                "first run: {first:?}"
+            );
+            assert_eq!(runs.load(std::sync::atomic::Ordering::Acquire), 1);
+            assert_eq!(*seen.lock().ok()?, [ProcessError::RunnerPanicked]);
+
+            opts.resume = ResumeMode::Resume;
+            let resumed = execute_plan_with_spawner(&opts, spawner(), |_| {}, |_| {});
+            assert!(
+                matches!(resumed, Err(AppError::JobsInDoubt(ref jobs)) if jobs.len() == 1),
+                "resumed run: {resumed:?}"
+            );
+            assert_eq!(runs.load(std::sync::atomic::Ordering::Acquire), 1);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
     #[test]
     fn persists_and_validates_capacity_in_plan_bindings_with_legacy_default() {
         let checked = (|| -> Option<()> {

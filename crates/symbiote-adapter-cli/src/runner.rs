@@ -9,6 +9,7 @@ mod containment;
 mod lifecycle;
 mod ports;
 mod process_group;
+mod run_end;
 mod streams;
 mod types;
 mod wrappers;
@@ -87,6 +88,10 @@ use self::process_group::{
     parse_ps_group_stop_state, parse_ps_leader_is_zombie, parse_ps_linux_is_waitable_zombie,
     proc_mountinfo_has_unrestricted_visibility,
 };
+use self::run_end::RunEnd;
+#[cfg(test)]
+pub(crate) use self::run_end::RunStopped;
+pub(crate) use self::run_end::UnconfirmedRun;
 use self::streams::{LEADER_STATE_PROBE_INTERVAL_MS, POST_EXIT_STREAM_DRAIN_GRACE_MS, StreamSlots};
 #[cfg(test)]
 use self::streams::{OutputStreamSlot, StreamChunk, StreamSlot, read_bounded_stream_chunks};
@@ -1071,10 +1076,6 @@ impl<C: ClockPort + Clone + Send + 'static, P: ProcessControlPort> ProcessSpawne
     }
 }
 
-struct ThreadedProcessOutcome {
-    result: Result<ProcessOutput, ProcessFailure>,
-}
-
 fn reap_joined_worker(
     handle_rx: &mpsc::Receiver<thread::JoinHandle<()>>,
     exited_tx: &mpsc::SyncSender<()>,
@@ -1113,7 +1114,7 @@ enum ThreadedStopState {
 /// capacity while execution remains active. Prefer [`StdProcessRunner`]
 /// (`ProcessSpawner`) when real OS process termination is required.
 pub struct ThreadedProcessHandle {
-    receiver: Option<mpsc::Receiver<ThreadedProcessOutcome>>,
+    receiver: Option<mpsc::Receiver<RunEnd>>,
     state: ThreadedStopState,
     exited_rx: mpsc::Receiver<()>,
     resource_tx: Option<mpsc::Sender<Box<dyn core::any::Any + Send>>>,
@@ -1154,37 +1155,25 @@ impl ThreadedProcessHandle {
         }
     }
 
+    /// Take in how the call on the background thread ended, once the thread has ended.
+    ///
+    /// The thread sends an end for every call that returns, also for a skipped one. So if there
+    /// is none, the runner panicked, and nobody knows whether its process still runs.
     fn absorb_outcome_from_receiver(&mut self) -> Option<Result<ProcessOutput, ProcessError>> {
-        match self.receiver.take().and_then(|rx| rx.try_recv().ok()) {
-            Some(ThreadedProcessOutcome {
-                result: Err(ProcessFailure::Unconfirmed { error, stop_handle: Some(stop) }),
-            }) => {
-                self.state = ThreadedStopState::UnconfirmedWithHandle(stop);
-                Some(Err(error))
-            }
-            Some(ThreadedProcessOutcome {
-                result: Err(ProcessFailure::Unconfirmed { error, stop_handle: None }),
-            }) => {
-                self.state = ThreadedStopState::UnconfirmedPermanent;
-                Some(Err(error))
-            }
-            Some(ThreadedProcessOutcome { result: Err(ProcessFailure::Terminal(error)) }) => {
+        let end = self.receiver.take().and_then(|rx| rx.try_recv().ok());
+        match end.unwrap_or(RunEnd::panicked()) {
+            RunEnd::Stopped(stopped, result) => {
                 self.state = ThreadedStopState::ConfirmedStopped(
-                    ConfirmedTermination::from_threaded_worker_exit(),
+                    ConfirmedTermination::from_threaded_worker_exit(stopped),
                 );
-                Some(Err(error))
+                result
             }
-            Some(ThreadedProcessOutcome { result: Ok(output) }) => {
-                self.state = ThreadedStopState::ConfirmedStopped(
-                    ConfirmedTermination::from_threaded_worker_exit(),
+            RunEnd::Unconfirmed(run) => {
+                self.state = run.stop_handle.map_or(
+                    ThreadedStopState::UnconfirmedPermanent,
+                    ThreadedStopState::UnconfirmedWithHandle,
                 );
-                Some(Ok(output))
-            }
-            None => {
-                self.state = ThreadedStopState::ConfirmedStopped(
-                    ConfirmedTermination::from_threaded_worker_exit(),
-                );
-                None
+                Some(Err(run.error))
             }
         }
     }
@@ -1540,7 +1529,7 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         let owned_env_policy = env_policy.cloned();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = Arc::clone(&cancelled);
-        let (tx, rx) = mpsc::sync_channel::<ThreadedProcessOutcome>(1);
+        let (tx, rx) = mpsc::sync_channel::<RunEnd>(1);
         let (resource_tx, resource_rx) = mpsc::channel::<Box<dyn core::any::Any + Send>>();
         let (handle_tx, handle_rx) = mpsc::sync_channel::<thread::JoinHandle<()>>(1);
         let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
@@ -1561,6 +1550,7 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
         let worker_handle = spawn_thread(Box::new(move || {
             let _retained_resources = resource_rx;
             if cancelled_worker.load(AtomicOrdering::Acquire) {
+                drop(tx.send(RunEnd::of_call(Ok(None))));
                 return;
             }
             let call_result = match effective_limit {
@@ -1588,15 +1578,11 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
                     Some(&cancelled_worker),
                 ),
             };
-            let outcome = match call_result {
-                Ok(Some(output)) => Ok(output),
-                Ok(None) => return,
-                Err(failure) => Err(failure),
-            };
-            let must_deliver = matches!(outcome, Err(ProcessFailure::Unconfirmed { .. }));
-            if must_deliver || !cancelled_worker.load(AtomicOrdering::Acquire) {
-                drop(tx.send(ThreadedProcessOutcome { result: outcome }));
+            let mut end = RunEnd::of_call(call_result);
+            if cancelled_worker.load(AtomicOrdering::Acquire) {
+                end = end.without_result();
             }
+            drop(tx.send(end));
         }))
         .map_err(|err| ProcessError::SpawnFailed {
             program: spec.program.as_str().to_owned(),

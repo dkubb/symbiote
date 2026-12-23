@@ -1854,6 +1854,7 @@ fn map_process_error(err: &ProcessError) -> TransportError {
         ProcessError::NoScriptedResponse => {
             TransportError::IoFailed("curl runner had no scripted response".to_owned())
         }
+        ProcessError::RunnerPanicked => TransportError::TransportPanicked,
     }
 }
 

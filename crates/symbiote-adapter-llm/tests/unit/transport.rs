@@ -346,6 +346,10 @@ mod transport_error {
         assert!(serde_json::from_str::<HttpResponseBody>("123").is_err());
 
         assert_eq!(
+            map_process_error(&ProcessError::RunnerPanicked),
+            TransportError::TransportPanicked
+        );
+        assert_eq!(
             map_process_error(&ProcessError::NoScriptedResponse),
             TransportError::IoFailed("curl runner had no scripted response".to_owned())
         );
