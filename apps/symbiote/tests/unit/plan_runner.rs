@@ -13,11 +13,13 @@ use symbiote_adapter_cli::{
 use symbiote_plan::PlanStepKind;
 use symbiote_scheduler::Capacity;
 
+use crate::execute_plan_with_spawner_and_clock;
+
 use super::{
     BlockedPollCount, BoundedListError, CompiledStepList, InDoubtJobList, InDoubtJobSummary,
     MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, PlanLoopParams,
-    SyntheticStepPresence, build_plan_router, compiled_binding_for_job,
-    execute_plan_with_spawner_and_clock, finalize_plan_summary, format_completed_ndjson,
+    SyntheticStepPresence, build_plan_router, compiled_binding_for_job, execute_plan_with_ports,
+    execute_plan_with_spawner_clock_and_temp_id, finalize_plan_summary, format_completed_ndjson,
     format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
     format_in_doubt_halted_ndjson, format_report_refused_ndjson, format_session_recovered_ndjson,
     load_and_compile_plan, validate_concurrent_write_workdirs,
@@ -333,7 +335,7 @@ mod blocked_poll_count {
                     &mut counts,
                     &mut consecutive,
                     &mut |_, _| {},
-                    &mut |_| {},
+                    &mut |_, _| {},
                     &mut |_| {},
                 );
                 assert!(matches!(err, Err(AppError::InvalidConfig { field: "blocked_polls", .. })));
@@ -4117,13 +4119,15 @@ tasks:
             // 1. Existing empty state directory stays empty and reusable after refusal.
             let interrupt = core::sync::atomic::AtomicBool::new(false);
             let run_oversized = |target: &StateDirPath| {
+                let temp_id = symbiote_runtime::OsTempIdPort::new();
                 super::super::execute_fresh_persistent(
                     target,
                     &oversized_bindings,
                     &params,
                     make_worker().into_ordered(),
+                    &temp_id,
                     &interrupt,
-                    &mut std::thread::sleep,
+                    &mut |_, duration| std::thread::sleep(duration),
                     &mut |_| {},
                 )
             };
@@ -7240,7 +7244,7 @@ tasks:
                 &mut counts,
                 &mut consecutive_blocked,
                 &mut |_, _| {},
-                &mut |_| {},
+                &mut |_, _| {},
                 &mut |line| lines.push(line.to_owned()),
             )
             .ok()?;
@@ -7255,7 +7259,7 @@ tasks:
                 &mut counts,
                 &mut consecutive_blocked,
                 &mut |_, _| {},
-                &mut |_| {},
+                &mut |_, _| {},
                 &mut |line| lines.push(line.to_owned()),
             )
             .ok()?;
@@ -8909,7 +8913,7 @@ mod streaming_telemetry_and_interrupt {
                 &params,
                 None,
                 &interrupt,
-                &mut |_| {},
+                &mut |_, _| {},
                 &mut |line| events.push(line.to_owned()),
             );
             assert_eq!(
@@ -9609,5 +9613,162 @@ mod compiled_step_summary {
                 assert!(sample_steps().is_some());
             }
         }
+    }
+}
+
+mod execute_plan_with_ports_tests {
+    use core::num::NonZeroU32;
+    use core::sync::atomic::AtomicBool;
+    use symbiote_runtime::{
+        ClockPort as _, DrainWaitKind, DrainWaitPort as _, EpochMillis, ManualClock,
+        ManualDrainWait, ManualTempIdPort, MonotonicInstant,
+    };
+
+    use super::*;
+
+    struct DelayedCompleteHandle {
+        polls_before_done: usize,
+        stdout: String,
+    }
+
+    impl SpawnedProcess for DelayedCompleteHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            if self.polls_before_done > 0 {
+                self.polls_before_done -= 1;
+                return Ok(None);
+            }
+            Ok(Some(ProcessOutput::new(ProcessExit::SUCCESS, self.stdout.clone(), String::new())))
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    struct DelayedCompleteSpawner {
+        polls_before_done: usize,
+        stdout: String,
+    }
+
+    impl ProcessSpawner for DelayedCompleteSpawner {
+        type Handle = DelayedCompleteHandle;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            Ok(DelayedCompleteHandle {
+                polls_before_done: self.polls_before_done,
+                stdout: self.stdout.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn drives_durable_fresh_drain_and_resume_with_injected_clock_temp_id_and_drain_wait() {
+        let checked = (|| -> Option<()> {
+            let root = TempPlanDir::new("plan-ports-seam").ok()?;
+            let plan_file = root.path.join("plan.yaml");
+            fs::write(
+                &plan_file,
+                concat!(
+                    "tasks:\n",
+                    "  - id: T-1\n",
+                    "    title: First\n",
+                    "    status: pending\n",
+                    "    depends_on: []\n",
+                    "  - id: T-2\n",
+                    "    title: Second\n",
+                    "    status: pending\n",
+                    "    depends_on:\n",
+                    "      - T-1\n",
+                ),
+            )
+            .ok()?;
+            let state_dir = root.path.join("state");
+            let clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                EpochMillis::from_millis(1_700_000_000_000),
+            ));
+            let temp_id = Arc::new(
+                ManualTempIdPort::new(&root.path, NonZeroU32::MIN.saturating_add(88))
+                    .with_initial_seq(100),
+            );
+            let drain_wait = Arc::new(ManualDrainWait::new(Arc::clone(&clock)));
+            let interrupt = AtomicBool::new(false);
+
+            let agy_ok = json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["step-done"] }
+            })
+            .to_string();
+
+            // 1. Fresh durable run hitting tick budget while T-1 is in flight -> enters DrainOnly
+            //    and exercises both BlockedPoll (or WorkerDrain) waits through ManualDrainWait.
+            let fresh_opts = RunPlanOptions {
+                plan_path: PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?,
+                provider: crate::CliProviderChoice::Agy,
+                worker_mode: CliExecutionMode::ReadOnly,
+                env_passthrough: crate::CliEnvPassthrough::empty(),
+                model: None,
+                capacity: crate::PlanCapacity::Explicit(Capacity::const_new::<1>()),
+                filter: crate::PlanFilterMode::Runnable,
+                catalog: crate::CatalogMode::None,
+                state_dir: Some(StateDirPath::try_new(state_dir.to_str()?.to_owned()).ok()?),
+                resume: crate::ResumeMode::Fresh,
+                execution_mode: crate::ExecutionMode::Execute,
+                max_ticks: crate::MaxTicks::const_new::<3>(),
+                poll_ms: crate::PollIntervalMs::const_new::<25>(),
+                max_blocked_polls: crate::MaxBlockedPolls::const_new::<16>(),
+                liveness_timeout_secs: None,
+                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                format: crate::OutputFormat::Json,
+            };
+            let first = execute_plan_with_ports(
+                &fresh_opts,
+                DelayedCompleteSpawner { polls_before_done: 2, stdout: agy_ok.clone() },
+                clock.as_ref(),
+                temp_id.as_ref(),
+                drain_wait.as_ref(),
+                &interrupt,
+                |_| {},
+            );
+            assert!(
+                matches!(
+                    first,
+                    Err(AppError::TickBudgetExceeded {
+                        resumability: crate::BudgetStopResumability::Resumable,
+                        ..
+                    })
+                ),
+                "unexpected first outcome: {first:?}"
+            );
+            // Logs (2) + plan_bindings.json (1) + artifacts (at least 2) all used ManualTempIdPort.
+            let seq_after_fresh = temp_id.peek_next_seq();
+            assert!(seq_after_fresh >= 105, "expected temp_id seq >= 105, got {seq_after_fresh}");
+            assert!(
+                drain_wait.wait_count(DrainWaitKind::WorkerDrain) >= 1,
+                "expected at least 1 WorkerDrain wait during budget drain"
+            );
+            assert_eq!(clock.now().as_millis(), drain_wait.total_waited_millis());
+
+            // 2. Resume with execute_plan_with_spawner_clock_and_temp_id -> completes T-2.
+            let resume_opts = RunPlanOptions {
+                resume: crate::ResumeMode::Resume,
+                max_ticks: crate::MaxTicks::const_new::<32>(),
+                ..fresh_opts
+            };
+            let resumed = execute_plan_with_spawner_clock_and_temp_id(
+                &resume_opts,
+                DelayedCompleteSpawner { polls_before_done: 1, stdout: agy_ok },
+                Arc::clone(&clock),
+                Arc::clone(&temp_id),
+                |d| drain_wait.wait(DrainWaitKind::BlockedPoll, d),
+                |_| {},
+            )
+            .ok()?;
+            assert!(matches!(resumed, PlanExecutionOutput::Executed(_)));
+            assert!(drain_wait.wait_count(DrainWaitKind::BlockedPoll) >= 1);
+            assert!(temp_id.peek_next_seq() > seq_after_fresh);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

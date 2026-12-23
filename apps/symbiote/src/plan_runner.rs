@@ -23,8 +23,8 @@ use symbiote_kernel::SessionId;
 use symbiote_petri::GuardTag;
 use symbiote_plan::CompiledPlan;
 use symbiote_runtime::{
-    Coordinator, DeterministicEnv, FileContextLog, FileEventLogStore, RuntimeError,
-    SessionPersistence, StoreError,
+    ClockPort, Coordinator, DeterministicEnv, DrainWaitKind, DrainWaitPort, FileContextLog,
+    FileEventLogStore, RuntimeError, SessionPersistence, StoreError, TempIdPort,
 };
 
 use crate::cli::{
@@ -66,7 +66,7 @@ use self::bindings::{
 use self::bindings::{
     PersistedPlanBindings, PublishedPlanBindings, SerializedPlanBindings,
     build_persisted_plan_bindings, remove_plan_path,
-    save_plan_bindings_bytes_with_anchor_and_dir_sync,
+    save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync,
 };
 #[cfg(all(test, unix))]
 use self::bindings::{
@@ -104,15 +104,18 @@ use self::resume::{
 };
 use self::routing::{PinnedWorktreeSpawner, build_plan_router_with_base};
 
-fn open_session_persistence_and_anchor_with_dyn(
+fn open_session_persistence_and_anchor_with_dyn<'a>(
     state_dir: &StateDirPath,
+    temp_id: &'a dyn TempIdPort,
     anchor_fn: &mut dyn FnMut(&Path) -> Result<PlanDirAnchor, AppError>,
-) -> Result<(SessionPersistence, PlanDirAnchor), AppError> {
-    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+) -> Result<(SessionPersistence<&'a dyn TempIdPort>, PlanDirAnchor), AppError> {
+    let persistence = SessionPersistence::open_with_temp_id(state_dir.as_str(), temp_id)
+        .map_err(RuntimeError::Store)?;
     let dir_anchor = anchor_fn(Path::new(state_dir.as_str()))?;
     Ok((persistence, dir_anchor))
 }
 
+#[cfg(test)]
 fn open_session_persistence_and_anchor_with<A>(
     state_dir: &StateDirPath,
     mut anchor_fn: A,
@@ -120,13 +123,16 @@ fn open_session_persistence_and_anchor_with<A>(
 where
     A: FnMut(&Path) -> Result<PlanDirAnchor, AppError>,
 {
-    open_session_persistence_and_anchor_with_dyn(state_dir, &mut anchor_fn)
+    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let dir_anchor = anchor_fn(Path::new(state_dir.as_str()))?;
+    Ok((persistence, dir_anchor))
 }
 
-fn open_session_persistence_and_anchor(
+fn open_session_persistence_and_anchor<'a>(
     state_dir: &StateDirPath,
-) -> Result<(SessionPersistence, PlanDirAnchor), AppError> {
-    open_session_persistence_and_anchor_with(state_dir, PlanDirAnchor::open)
+    temp_id: &'a dyn TempIdPort,
+) -> Result<(SessionPersistence<&'a dyn TempIdPort>, PlanDirAnchor), AppError> {
+    open_session_persistence_and_anchor_with_dyn(state_dir, temp_id, &mut PlanDirAnchor::open)
 }
 
 fn validate_fresh_dir_empty(state_dir: &StateDirPath, dir: &Path) -> Result<(), AppError> {
@@ -298,10 +304,15 @@ fn validate_resume_state_readonly(
     Ok(validated)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threads TempIdPort and durability race hooks without monomorphization"
+)]
 fn open_fresh_persistent_logs_and_bindings_dyn(
     state_dir: &StateDirPath,
     encoded_bindings: &SerializedPlanBindings,
     initial_context: &Context<String>,
+    temp_id: &dyn TempIdPort,
     before_open: &mut dyn FnMut(),
     after_guard: &mut dyn FnMut(&Path) -> Result<(), AppError>,
     before_commit: &mut dyn FnMut(&Path) -> Result<(), AppError>,
@@ -309,7 +320,7 @@ fn open_fresh_persistent_logs_and_bindings_dyn(
 ) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError> {
     validate_fresh_state_readonly(state_dir)?;
     before_open();
-    let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir)?;
+    let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir, temp_id)?;
     persistence
         .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, (
             PublishedPlanBindings,
@@ -329,10 +340,11 @@ fn open_fresh_persistent_logs_and_bindings_dyn(
             |canonical_dir, verify_logs| {
                 before_commit(canonical_dir)?;
                 verify_logs().map_err(LockedOpenError::from)?;
-                let published = save_plan_bindings_bytes_with_anchor_and_dir_sync(
+                let published = save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync(
                     canonical_dir,
                     &dir_anchor,
                     encoded_bindings,
+                    temp_id,
                     &mut *sync_bindings_dir,
                 )?;
                 Ok((published, sync_bindings_dir))
@@ -346,6 +358,7 @@ fn open_fresh_persistent_logs_and_bindings_dyn(
         .map_err(|err| err.0)
 }
 
+#[cfg(test)]
 fn open_fresh_persistent_logs_and_bindings_with_sync_hook<O, G, C, S>(
     state_dir: &StateDirPath,
     encoded_bindings: &SerializedPlanBindings,
@@ -361,10 +374,12 @@ where
     C: FnMut(&Path) -> Result<(), AppError>,
     S: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
 {
+    let temp_id = symbiote_runtime::OsTempIdPort::new();
     open_fresh_persistent_logs_and_bindings_dyn(
         state_dir,
         encoded_bindings,
         initial_context,
+        &temp_id,
         &mut before_open,
         &mut after_guard,
         &mut before_commit,
@@ -372,6 +387,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn open_fresh_persistent_logs_and_bindings_with_race_hooks<O, G, C>(
     state_dir: &StateDirPath,
     encoded_bindings: &SerializedPlanBindings,
@@ -396,6 +412,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn open_fresh_persistent_logs_and_bindings_with_hooks<G, C>(
     state_dir: &StateDirPath,
     encoded_bindings: &SerializedPlanBindings,
@@ -417,26 +434,35 @@ where
     )
 }
 
-fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards fresh durable state, TempIdPort, interrupt flag, and wait callback"
+)]
+fn execute_fresh_persistent<S: ProcessSpawner, Clk: ClockPort, T: TempIdPort>(
     state_dir: &StateDirPath,
     bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
-    worker: OrderedConcurrentCliWorkerPort<S, Clk>,
+    worker: OrderedConcurrentCliWorkerPort<S, Clk, T>,
+    temp_id: &dyn TempIdPort,
     interrupt: &AtomicBool,
-    sleep: &mut dyn FnMut(Duration),
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
     let encoded_bindings = SerializedPlanBindings::try_encode(bindings)?;
     let initial_context = initial_plan_context(params.options)?;
-    let (store, context_log, contexts) = open_fresh_persistent_logs_and_bindings_with_hooks(
+    let (store, context_log, contexts) = open_fresh_persistent_logs_and_bindings_dyn(
         state_dir,
         &encoded_bindings,
         &initial_context,
-        |_| Ok(()),
-        |_| Ok(()),
+        temp_id,
+        &mut || {},
+        &mut |_| Ok(()),
+        &mut |_| Ok(()),
+        &mut PlanDirAnchor::sync_all,
     )?;
     let canonical_dir = store.dir().to_path_buf();
-    let persistence = SessionPersistence::open(&canonical_dir).map_err(RuntimeError::Store)?;
+    let persistence = SessionPersistence::open_with_temp_id(&canonical_dir, temp_id)
+        .map_err(RuntimeError::Store)?;
     let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
     let mut provenance_artifacts = artifact_store.clone();
     let mut coord = Coordinator::with_context_sink(
@@ -469,23 +495,24 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>
         params,
         Some(&mut tracker),
         interrupt,
-        sleep,
+        wait,
         progress,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper forwards resumed state and interrupt flag into coordinator loop"
+    reason = "internal helper forwards resumed state, TempIdPort, interrupt flag, and wait callback"
 )]
-fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
+fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort, T: TempIdPort>(
     state_dir: &StateDirPath,
     steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
-    worker: OrderedConcurrentCliWorkerPort<S, Clk>,
+    worker: OrderedConcurrentCliWorkerPort<S, Clk, T>,
+    temp_id: &dyn TempIdPort,
     interrupt: &AtomicBool,
-    sleep: &mut dyn FnMut(Duration),
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
     let validated = validate_resume_state_readonly(
@@ -496,7 +523,8 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         params.options.capacity,
     )?;
     drop(validated);
-    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
+    let persistence = SessionPersistence::open_with_temp_id(state_dir.as_str(), temp_id)
+        .map_err(RuntimeError::Store)?;
     let mut resolved_config = expected_bindings.run_config.clone();
     let (store, context_log, contexts) = persistence
         .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, ()>(
@@ -559,7 +587,7 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: symbiote_runtime::ClockPor
         &resumed_params,
         Some(&mut tracker),
         interrupt,
-        sleep,
+        wait,
         progress,
     )
 }
@@ -659,43 +687,25 @@ fn prepare_plan_execution(
     Ok(Ok(Box::new((compiled, steps, router, persisted_bindings, provider_config, fresh_capacity))))
 }
 
-/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
-/// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`],
-/// [`symbiote_runtime::ClockPort`], cooperative interrupt flag, sleep
-/// strategy, and live NDJSON progress callback.
-///
-/// When `interrupt` becomes `true`, the coordinator pauses new admissions,
-/// cancels in-flight jobs cleanly (terminating child process groups), drains
-/// immediate cancellation notifications, emits an `interrupted` NDJSON record,
-/// and returns [`AppError::Interrupted`].
-///
-/// # Errors
-///
-/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
-/// recovery, cooperative interruption, or `Coordinator` execution fails.
-pub fn execute_plan_with_spawner_clock_and_interrupt<S, Clk, P, O>(
+fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
     options: &RunPlanOptions,
     spawner: S,
-    clock: Clk,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
     interrupt: &AtomicBool,
-    mut sleep: P,
-    mut progress: O,
-) -> Result<PlanExecutionOutput, AppError>
-where
-    S: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort + Clone,
-    P: FnMut(Duration),
-    O: FnMut(&str),
-{
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
+    progress: &mut dyn FnMut(&str),
+) -> Result<PlanExecutionOutput, AppError> {
     let (compiled, steps, router, persisted_bindings, provider_config, fresh_capacity) =
         match prepare_plan_execution(options)? {
             Err(dry_run) => return Ok(PlanExecutionOutput::DryRun(*dry_run)),
             Ok(run) => *run,
         };
-    let worker = ConcurrentCliWorkerPort::with_clock(
+    let worker = ConcurrentCliWorkerPort::with_clock_and_temp_id(
         provider_config,
-        PinnedWorktreeSpawner::new(spawner, clock.clone()),
+        PinnedWorktreeSpawner::new(spawner, clock),
         clock,
+        temp_id,
         catalog_ids_for_mode(options.catalog),
     )
     .with_task_router(router)
@@ -712,16 +722,17 @@ where
 
     let summary = match (&options.state_dir, options.resume) {
         (None, ResumeMode::Fresh) => {
-            execute_fresh_in_memory(&params, worker, interrupt, &mut sleep, &mut progress)?
+            execute_fresh_in_memory(&params, worker, interrupt, wait, progress)?
         }
         (Some(state_dir), ResumeMode::Fresh) => execute_fresh_persistent(
             state_dir,
             &persisted_bindings,
             &params,
             worker,
+            temp_id,
             interrupt,
-            &mut sleep,
-            &mut progress,
+            wait,
+            progress,
         )?,
         (Some(state_dir), ResumeMode::Resume) => execute_resumed_persistent(
             state_dir,
@@ -729,9 +740,10 @@ where
             &persisted_bindings,
             &params,
             worker,
+            temp_id,
             interrupt,
-            &mut sleep,
-            &mut progress,
+            wait,
+            progress,
         )?,
         (None, ResumeMode::Resume) => {
             return Err(AppError::MissingConfig("--state-dir (required with --resume)"));
@@ -742,30 +754,109 @@ where
 }
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`ConcurrentCliWorkerPort`] using injectable [`ProcessSpawner`],
+/// [`ClockPort`], [`TempIdPort`], [`DrainWaitPort`], cooperative interrupt
+/// flag, and live NDJSON progress callback.
+///
+/// Every timeout, durable deadline, Codex schema temp file, durable log
+/// creation, `plan_bindings.json` publish, artifact/provenance write, and
+/// blocked-poll or drain wait flows through the injected ports with zero
+/// wall-clock or process-global temp counter dependencies.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, cooperative interruption, or `Coordinator` execution fails.
+pub fn execute_plan_with_ports<S, Clk, T, W, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    clock: &Clk,
+    temp_id: &T,
+    drain_wait: &W,
+    interrupt: &AtomicBool,
+    mut progress: O,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    Clk: ClockPort + ?Sized,
+    T: TempIdPort + ?Sized,
+    W: DrainWaitPort + ?Sized,
+    O: FnMut(&str),
+{
+    execute_plan_with_wait_dyn(
+        options,
+        spawner,
+        &clock,
+        &temp_id,
+        interrupt,
+        &mut |kind, duration| drain_wait.wait(kind, duration),
+        &mut progress,
+    )
+}
+
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
 /// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`],
-/// [`symbiote_runtime::ClockPort`], sleep strategy, and live NDJSON progress
+/// [`ClockPort`], [`TempIdPort`], cooperative interrupt flag, sleep
+/// strategy, and live NDJSON progress callback.
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, cooperative interruption, or `Coordinator` execution fails.
+pub fn execute_plan_with_spawner_clock_temp_id_and_interrupt<S, Clk, T, P, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    clock: Clk,
+    temp_id: T,
+    interrupt: &AtomicBool,
+    mut sleep: P,
+    mut progress: O,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    Clk: ClockPort,
+    T: TempIdPort,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    execute_plan_with_wait_dyn(
+        options,
+        spawner,
+        &clock,
+        &temp_id,
+        interrupt,
+        &mut |_kind, duration| sleep(duration),
+        &mut progress,
+    )
+}
+
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`ConcurrentCliWorkerPort`] using an injectable [`ProcessSpawner`],
+/// [`ClockPort`], [`TempIdPort`], sleep strategy, and live NDJSON progress
 /// callback.
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
 /// recovery, or `Coordinator` execution fails.
-pub fn execute_plan_with_spawner_and_clock<S, Clk, P, O>(
+pub fn execute_plan_with_spawner_clock_and_temp_id<S, Clk, T, P, O>(
     options: &RunPlanOptions,
     spawner: S,
     clock: Clk,
+    temp_id: T,
     sleep: P,
     progress: O,
 ) -> Result<PlanExecutionOutput, AppError>
 where
     S: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort + Clone,
+    Clk: ClockPort,
+    T: TempIdPort,
     P: FnMut(Duration),
     O: FnMut(&str),
 {
     let interrupt = AtomicBool::new(false);
-    execute_plan_with_spawner_clock_and_interrupt(
-        options, spawner, clock, &interrupt, sleep, progress,
+    execute_plan_with_spawner_clock_temp_id_and_interrupt(
+        options, spawner, clock, temp_id, &interrupt, sleep, progress,
     )
 }
 

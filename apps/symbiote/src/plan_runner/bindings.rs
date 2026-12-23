@@ -13,8 +13,10 @@ use symbiote_adapter_llm::ModelName;
 use symbiote_kernel::{CapabilityId, ExecutionView, ROOT_SCOPE_ID, ScopeInstanceId};
 use symbiote_petri::TransitionId;
 use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
+#[cfg(test)]
+use symbiote_runtime::OsTempIdPort;
 use symbiote_runtime::{
-    FormatVersion, FormatVersionProbeError, OsTempIdPort, PersistedArtifactKind, TempIdPort,
+    FormatVersion, FormatVersionProbeError, PersistedArtifactKind, TempIdPort,
     probe_json_format_version,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
@@ -879,6 +881,7 @@ pub(super) fn write_and_sync_plan_file(file: &mut File, bytes: &[u8]) -> io::Res
     file.write_all(bytes).and_then(|()| symbiote_runtime::sync_probe::sync_all(file))
 }
 
+#[cfg(test)]
 pub(super) struct PlanBindingsSaveOps<W, S, R> {
     pub(super) write_and_sync: W,
     pub(super) sync_dir: S,
@@ -1136,6 +1139,7 @@ fn save_plan_bindings_bytes_with_anchor_and_ops_dyn(
     }
 }
 
+#[cfg(test)]
 pub(super) fn save_plan_bindings_bytes_with_anchor_and_ops<W, S, R, B>(
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
@@ -1178,6 +1182,30 @@ where
         .map(|_| ())
 }
 
+pub(super) fn save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync<F>(
+    state_dir: &Path,
+    dir_anchor: &PlanDirAnchor,
+    encoded: &SerializedPlanBindings,
+    temp_id: &dyn TempIdPort,
+    mut sync_dir_fn: F,
+) -> Result<PublishedPlanBindings, AppError>
+where
+    F: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+{
+    let mut remove = remove_plan_path;
+    save_plan_bindings_bytes_with_anchor_and_ops_dyn(
+        state_dir,
+        dir_anchor,
+        encoded,
+        temp_id,
+        Box::new(|_| {}),
+        Box::new(write_and_sync_plan_file),
+        &mut sync_dir_fn,
+        &mut remove,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn save_plan_bindings_bytes_with_anchor_and_dir_sync<F>(
     state_dir: &Path,
     dir_anchor: &PlanDirAnchor,
@@ -1187,16 +1215,12 @@ pub(super) fn save_plan_bindings_bytes_with_anchor_and_dir_sync<F>(
 where
     F: FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
 {
-    save_plan_bindings_bytes_with_anchor_and_ops(
+    save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync(
         state_dir,
         dir_anchor,
         encoded,
-        |_| {},
-        PlanBindingsSaveOps {
-            write_and_sync: write_and_sync_plan_file,
-            sync_dir: sync_dir_fn,
-            remove: remove_plan_path,
-        },
+        &OsTempIdPort::new(),
+        sync_dir_fn,
     )
 }
 

@@ -8,9 +8,11 @@ use proptest::prelude::*;
 use symbiote_adapter_cli::{FakeProcessRunner, ThreadedProcessSpawner};
 use symbiote_scheduler::Capacity;
 
+use crate::execute_plan_with_spawner_and_clock;
+
 use super::{
     BlockedPollCount, MAX_TOTAL_BLOCKED_POLLS, PlanExecutionOutput, build_plan_router,
-    compiled_binding_for_job, execute_plan_with_spawner_and_clock, format_fact_progress_ndjson,
+    compiled_binding_for_job, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, load_and_compile_plan,
     validate_concurrent_write_workdirs,
 };

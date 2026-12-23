@@ -377,20 +377,15 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
 /// Any non-allowlisted construction fails `cargo xtask verify`, and any stale
 /// allowance whose file stops constructing that concrete port fails until pruned.
 pub(in crate::verify_checks) const COMPOSITION_ROOT_ALLOWLIST: &[CompositionRootAllowance] = &[
-    // Top-level CLI composition root wiring production clock, process runner, and curl transport.
+    // Top-level CLI composition root wiring production clock, temp-ID port, process runner, and curl transport.
     CompositionRootAllowance {
         rel_file: "apps/symbiote/src/lib.rs",
-        allowed_ports: &["CurlHttpTransport", "StdProcessRunner", "SystemClock"],
+        allowed_ports: &["CurlHttpTransport", "OsTempIdPort", "StdProcessRunner", "SystemClock"],
     },
     // CLI `run-plan` composition-root boundary opening durable on-disk session persistence.
     CompositionRootAllowance {
         rel_file: "apps/symbiote/src/plan_runner.rs",
         allowed_ports: &["SessionPersistence"],
-    },
-    // Plan bindings atomic temp-file helper defaulting to `OsTempIdPort`.
-    CompositionRootAllowance {
-        rel_file: "apps/symbiote/src/plan_runner/bindings.rs",
-        allowed_ports: &["OsTempIdPort"],
     },
     // CLI `reconcile` composition-root boundary opening durable on-disk session persistence.
     CompositionRootAllowance {

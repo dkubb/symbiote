@@ -28,7 +28,9 @@ use symbiote_adapter_cli::{
 };
 pub use symbiote_adapter_cli::{CliExecutionMode, LivenessTimeoutSecs, SharedBuildCacheMode};
 use symbiote_adapter_llm::{CurlHttpTransport, OpenResponsesWorkerPort};
-use symbiote_runtime::{ClockPort, SystemClock};
+use symbiote_runtime::{
+    ClockDrainWait, ClockPort, DrainWaitPort, OsTempIdPort, SystemClock, TempIdPort,
+};
 #[cfg(feature = "sim")]
 use symbiote_sim::{FaultProfile, run_hierarchical_splice_demo, run_seed_sweep};
 
@@ -187,10 +189,53 @@ impl ProcessSpawner for SyncRunnerSpawner<'_> {
     }
 }
 
+fn execute_run_command_dyn(
+    opts: &RunOptions,
+    runner: &mut dyn ProcessRunner,
+    env_get: &dyn Fn(&str) -> Option<String>,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+) -> Result<String, AppError> {
+    let catalog_ids = starter_catalog_ids();
+    let dyn_runner = DynProcessRunner(runner);
+    let cli_kind = match opts.provider {
+        ProviderChoice::Agy => Some(CliProviderKind::Agy),
+        ProviderChoice::Codex => Some(CliProviderKind::Codex),
+        ProviderChoice::OpenResponses => None,
+    };
+    let summary = if let Some(kind) = cli_kind {
+        let cfg = build_cli_provider_config(
+            kind,
+            opts.model.clone(),
+            opts.worker_mode,
+            &opts.env_passthrough,
+        );
+        let worker =
+            CliWorkerPort::with_clock_and_temp_id(cfg, dyn_runner, clock, temp_id, catalog_ids)
+                .into_ordered();
+        execute_session_with_worker(opts.provider, &opts.goal, opts.max_ticks, worker)?
+    } else {
+        let cfg = resolve_openresponses_config(opts, env_get)?;
+        let transport = CurlHttpTransport::with_clock(dyn_runner, clock);
+        let worker =
+            OpenResponsesWorkerPort::with_clock(cfg, transport, clock, catalog_ids).into_ordered();
+        execute_session_with_worker(
+            ProviderChoice::OpenResponses,
+            &opts.goal,
+            opts.max_ticks,
+            worker,
+        )?
+    };
+    Ok(format_session_summary(&summary, opts.format))
+}
+
 fn execute_command_dyn(
     command: &CliCommand,
     runner: &mut dyn ProcessRunner,
     env_get: &dyn Fn(&str) -> Option<String>,
+    clock: &dyn ClockPort,
+    temp_id: &dyn TempIdPort,
+    drain_wait: &dyn DrainWaitPort,
 ) -> Result<String, AppError> {
     match command {
         CliCommand::Help(text) | CliCommand::Version(text) => {
@@ -215,55 +260,7 @@ fn execute_command_dyn(
             Ok(format_dst_reports(opts.start_seed, &reports, opts.format))
         }
         CliCommand::Schema => Ok(format_provider_schema()),
-        CliCommand::Run(opts) => {
-            let catalog_ids = starter_catalog_ids();
-            let dyn_runner = DynProcessRunner(runner);
-            let summary = match opts.provider {
-                ProviderChoice::Agy => {
-                    let cfg = build_cli_provider_config(
-                        CliProviderKind::Agy,
-                        opts.model.clone(),
-                        opts.worker_mode,
-                        &opts.env_passthrough,
-                    );
-                    let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids).into_ordered();
-                    execute_session_with_worker(
-                        ProviderChoice::Agy,
-                        &opts.goal,
-                        opts.max_ticks,
-                        worker,
-                    )?
-                }
-                ProviderChoice::Codex => {
-                    let cfg = build_cli_provider_config(
-                        CliProviderKind::Codex,
-                        opts.model.clone(),
-                        opts.worker_mode,
-                        &opts.env_passthrough,
-                    );
-                    let worker = CliWorkerPort::new(cfg, dyn_runner, catalog_ids).into_ordered();
-                    execute_session_with_worker(
-                        ProviderChoice::Codex,
-                        &opts.goal,
-                        opts.max_ticks,
-                        worker,
-                    )?
-                }
-                ProviderChoice::OpenResponses => {
-                    let cfg = resolve_openresponses_config(opts, env_get)?;
-                    let transport = CurlHttpTransport::new(dyn_runner);
-                    let worker =
-                        OpenResponsesWorkerPort::new(cfg, transport, catalog_ids).into_ordered();
-                    execute_session_with_worker(
-                        ProviderChoice::OpenResponses,
-                        &opts.goal,
-                        opts.max_ticks,
-                        worker,
-                    )?
-                }
-            };
-            Ok(format_session_summary(&summary, opts.format))
-        }
+        CliCommand::Run(opts) => execute_run_command_dyn(opts, runner, env_get, clock, temp_id),
         CliCommand::Status(opts) => {
             let status = inspect_session_status(&opts.state_dir)?;
             Ok(format_session_status(&status, opts.format))
@@ -274,11 +271,14 @@ fn execute_command_dyn(
         }
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(runner);
-            let output = execute_plan_with_spawner_and_clock(
+            let interrupt = AtomicBool::new(false);
+            let output = execute_plan_with_ports(
                 opts,
                 spawner,
-                SystemClock::new(),
-                system_clock_sleep,
+                clock,
+                temp_id,
+                drain_wait,
+                &interrupt,
                 noop_progress,
             )?;
             Ok(format_plan_execution_output(&output, opts.format))
@@ -292,16 +292,14 @@ fn system_env_var(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-fn system_clock_sleep(duration: Duration) {
-    SystemClock::new().sleep(duration);
-}
-
 fn execute_cli_command_with_system(
     command: &CliCommand,
     interrupt: &AtomicBool,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, AppError> {
     let clock = SystemClock::new();
+    let temp_id = OsTempIdPort::new();
+    let drain_wait = ClockDrainWait::new(clock);
     if let CliCommand::RunPlan(opts) = command {
         let spawner = match opts.execution_mode {
             ExecutionMode::Execute => StdProcessRunner::with_detected_containment(clock),
@@ -310,12 +308,13 @@ fn execute_cli_command_with_system(
         // Reported before the first progress line, so a dry run or a plan that
         // fails to load writes no progress.
         let mut containment = Some(format_process_containment_ndjson(spawner.containment_tier()));
-        let output = execute_plan_with_spawner_clock_and_interrupt(
+        let output = execute_plan_with_ports(
             opts,
             spawner,
-            clock,
+            &clock,
+            &temp_id,
+            &drain_wait,
             interrupt,
-            system_clock_sleep,
             |line: &str| {
                 if let Some(first) = containment.take() {
                     progress(&first);
@@ -327,10 +326,10 @@ fn execute_cli_command_with_system(
     } else if matches!(command, CliCommand::Run(_)) {
         let mut runner = StdProcessRunner::with_detected_containment(clock);
         progress(&format_process_containment_ndjson(runner.containment_tier()));
-        execute_command_dyn(command, &mut runner, &system_env_var)
+        execute_command_dyn(command, &mut runner, &system_env_var, &clock, &temp_id, &drain_wait)
     } else {
         let mut runner = StdProcessRunner::with_clock(clock);
-        execute_command_dyn(command, &mut runner, &system_env_var)
+        execute_command_dyn(command, &mut runner, &system_env_var, &clock, &temp_id, &drain_wait)
     }
 }
 
@@ -357,8 +356,8 @@ pub use crate::plan_runner::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
     InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,
     PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, WorkerTelemetryEvent,
-    build_plan_router, execute_plan_with_spawner_and_clock,
-    execute_plan_with_spawner_clock_and_interrupt, format_fact_progress_ndjson,
+    build_plan_router, execute_plan_with_ports, execute_plan_with_spawner_clock_and_temp_id,
+    execute_plan_with_spawner_clock_temp_id_and_interrupt, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, format_interrupted_ndjson,
     format_process_containment_ndjson, format_steering_applied_ndjson,
     format_worker_telemetry_ndjson, load_and_compile_plan, validate_concurrent_write_workdirs,
@@ -392,11 +391,77 @@ pub use crate::status::{
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
 /// [`symbiote_adapter_cli::ConcurrentCliWorkerPort`] using an injectable
-/// [`ProcessSpawner`], production [`SystemClock`], sleep strategy, and live
-/// NDJSON progress callback.
+/// [`ProcessSpawner`], [`ClockPort`], cooperative interrupt flag, sleep
+/// strategy, live NDJSON progress callback, and production [`OsTempIdPort`].
 ///
-/// For deterministic virtual clocks (such as `ManualClock` or `SimClock`),
-/// call [`execute_plan_with_spawner_and_clock`].
+/// For fully deterministic temporary file naming and typed drain waits, call
+/// [`execute_plan_with_ports`] or
+/// [`execute_plan_with_spawner_clock_temp_id_and_interrupt`].
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, cooperative interruption, or `Coordinator` execution fails.
+pub fn execute_plan_with_spawner_clock_and_interrupt<S, Clk, P, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    clock: Clk,
+    interrupt: &AtomicBool,
+    sleep: P,
+    progress: O,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    Clk: ClockPort,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    execute_plan_with_spawner_clock_temp_id_and_interrupt(
+        options,
+        spawner,
+        clock,
+        OsTempIdPort::new(),
+        interrupt,
+        sleep,
+        progress,
+    )
+}
+
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`symbiote_adapter_cli::ConcurrentCliWorkerPort`] using an injectable
+/// [`ProcessSpawner`], [`ClockPort`], sleep strategy, live NDJSON progress
+/// callback, and production [`OsTempIdPort`].
+///
+/// # Errors
+///
+/// Returns [`AppError`] when loading, parsing, compiling, routing, persistence,
+/// recovery, or `Coordinator` execution fails.
+pub fn execute_plan_with_spawner_and_clock<S, Clk, P, O>(
+    options: &RunPlanOptions,
+    spawner: S,
+    clock: Clk,
+    sleep: P,
+    progress: O,
+) -> Result<PlanExecutionOutput, AppError>
+where
+    S: ProcessSpawner,
+    Clk: ClockPort,
+    P: FnMut(Duration),
+    O: FnMut(&str),
+{
+    let interrupt = AtomicBool::new(false);
+    execute_plan_with_spawner_clock_and_interrupt(
+        options, spawner, clock, &interrupt, sleep, progress,
+    )
+}
+
+/// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
+/// [`symbiote_adapter_cli::ConcurrentCliWorkerPort`] using an injectable
+/// [`ProcessSpawner`], production [`SystemClock`] and [`OsTempIdPort`], sleep
+/// strategy, and live NDJSON progress callback.
+///
+/// For deterministic virtual clocks, temp IDs, and drain waits, call
+/// [`execute_plan_with_ports`] or [`execute_plan_with_spawner_clock_and_temp_id`].
 ///
 /// # Errors
 ///
@@ -416,8 +481,64 @@ where
     execute_plan_with_spawner_and_clock(options, spawner, SystemClock::new(), sleep, progress)
 }
 
+/// Execute a parsed [`CliCommand`] using injectable [`ProcessRunner`],
+/// environment variable lookup closure, [`ClockPort`], [`TempIdPort`], and
+/// [`DrainWaitPort`] seams.
+///
+/// Enables in-process application DST to drive `run-plan` and `run` timeouts,
+/// durable deadlines, atomic temp-file writes, and drain/poll waits completely
+/// deterministically under virtual time.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if simulation, configuration validation, plan
+/// execution, or provider `Session` execution fails.
+pub fn execute_command_with_ports<R, F, Clk, T, W>(
+    command: &CliCommand,
+    mut runner: R,
+    env_get: F,
+    clock: &Clk,
+    temp_id: &T,
+    drain_wait: &W,
+) -> Result<String, AppError>
+where
+    R: ProcessRunner,
+    F: Fn(&str) -> Option<String>,
+    Clk: ClockPort + ?Sized,
+    T: TempIdPort + ?Sized,
+    W: DrainWaitPort + ?Sized,
+{
+    execute_command_dyn(command, &mut runner, &env_get, &clock, &temp_id, &drain_wait)
+}
+
+/// Execute a parsed [`CliCommand`] using injectable [`ProcessRunner`],
+/// environment variable lookup closure, [`ClockPort`], and [`TempIdPort`],
+/// routing drain/poll waits through [`ClockDrainWait`] on `clock`.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if simulation, configuration validation, plan
+/// execution, or provider `Session` execution fails.
+pub fn execute_command_with_clock_and_temp_id<R, F, Clk, T>(
+    command: &CliCommand,
+    runner: R,
+    env_get: F,
+    clock: &Clk,
+    temp_id: &T,
+) -> Result<String, AppError>
+where
+    R: ProcessRunner,
+    F: Fn(&str) -> Option<String>,
+    Clk: ClockPort + ?Sized,
+    T: TempIdPort + ?Sized,
+{
+    let drain_wait = ClockDrainWait::new(clock);
+    execute_command_with_ports(command, runner, env_get, clock, temp_id, &drain_wait)
+}
+
 /// Execute a parsed [`CliCommand`] using an injectable [`ProcessRunner`] and
-/// environment variable lookup closure.
+/// environment variable lookup closure backed by production [`SystemClock`]
+/// and [`OsTempIdPort`].
 ///
 /// # Errors
 ///
@@ -425,14 +546,16 @@ where
 /// `Session` execution fails.
 pub fn execute_command_with<R, F>(
     command: &CliCommand,
-    mut runner: R,
+    runner: R,
     env_get: F,
 ) -> Result<String, AppError>
 where
     R: ProcessRunner,
     F: Fn(&str) -> Option<String>,
 {
-    execute_command_dyn(command, &mut runner, &env_get)
+    let clock = SystemClock::new();
+    let temp_id = OsTempIdPort::new();
+    execute_command_with_clock_and_temp_id(command, runner, env_get, &clock, &temp_id)
 }
 
 /// Parse OS-native CLI arguments and execute the selected [`AppCommand`] with

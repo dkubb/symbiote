@@ -898,9 +898,6 @@ mod run_cli {
             env_lookup,
             Err(AppError::MissingConfig(_) | AppError::InvalidConfig { .. } | AppError::Runtime(_))
         ));
-
-        // Exercises system_clock_sleep with a minimal 0ms sleep.
-        super::super::system_clock_sleep(core::time::Duration::ZERO);
     }
 }
 
@@ -1125,5 +1122,116 @@ mod execute_plan_with_spawner {
             );
             assert!(matches!(out, Ok(PlanExecutionOutput::DryRun(_))));
         }
+    }
+}
+
+mod execute_command_with_ports_tests {
+    use core::num::NonZeroU32;
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use symbiote_adapter_cli::FakeProcessRunner;
+    use symbiote_runtime::{
+        EpochMillis, ManualClock, ManualDrainWait, ManualTempIdPort, MonotonicInstant,
+    };
+
+    use super::super::{
+        execute_command_with_clock_and_temp_id, execute_command_with_ports, parse_cli_args,
+    };
+    use super::*;
+
+    #[test]
+    fn drives_run_plan_and_codex_run_deterministically_through_injected_ports() -> Result<(), String>
+    {
+        static PORTS_CMD_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = ExclusiveTempDir::create_in(
+            &std::env::temp_dir(),
+            "symbiote-lib-cmd-ports",
+            &PORTS_CMD_COUNTER,
+            MAX_EXCLUSIVE_TEMP_DIR_ATTEMPTS,
+        )
+        .map_err(|err| format!("temp dir: {err}"))?;
+        let plan_file = dir.path().join("plan.yaml");
+        std::fs::write(
+            &plan_file,
+            "tasks:\n  - id: T-1\n    title: Run\n    status: pending\n    depends_on: []\n",
+        )
+        .map_err(|err| format!("write plan: {err}"))?;
+        let state_dir = dir.path().join("state");
+
+        let clock = Arc::new(ManualClock::at_epoch(
+            MonotonicInstant::ZERO,
+            EpochMillis::from_millis(1_700_000_000_000),
+        ));
+        let temp_id = Arc::new(
+            ManualTempIdPort::new(dir.path(), NonZeroU32::MIN.saturating_add(54))
+                .with_initial_seq(200),
+        );
+        let drain_wait = Arc::new(ManualDrainWait::new(Arc::clone(&clock)));
+
+        let mut plan_runner = FakeProcessRunner::new();
+        plan_runner.push_stdout(
+            json!({
+                "type": "item.completed",
+                "item": {
+                    "type": "agent_message",
+                    "text": json!({ "outcome": 1, "context_delta": ["cli-plan-ok"] }).to_string()
+                }
+            })
+            .to_string(),
+        );
+        let plan_str = plan_file.to_str().ok_or("utf8 plan path")?;
+        let state_str = state_dir.to_str().ok_or("utf8 state dir")?;
+        let plan_cmd = parse_cli_args([
+            "run-plan",
+            plan_str,
+            "--provider",
+            "codex",
+            "--state-dir",
+            state_str,
+            "--json",
+        ])
+        .map_err(|err| format!("parse plan cmd: {err}"))?;
+        let rendered = execute_command_with_ports(
+            &plan_cmd,
+            plan_runner,
+            |_| None,
+            clock.as_ref(),
+            temp_id.as_ref(),
+            drain_wait.as_ref(),
+        )
+        .map_err(|err| format!("execute plan cmd: {err}"))?;
+        assert!(rendered.contains("cli-plan-ok"));
+        // Durable logs, plan_bindings.json, artifacts, and Codex schema temp dir all used ManualTempIdPort.
+        let seq_after_plan = temp_id.peek_next_seq();
+        assert!(seq_after_plan >= 205, "expected seq >= 205, got {seq_after_plan}");
+
+        // Also verify execute_command_with_clock_and_temp_id on `run --provider codex`.
+        let mut run_runner = FakeProcessRunner::new();
+        for note in ["p1", "v1"] {
+            run_runner.push_stdout(
+                json!({
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": json!({ "outcome": 1, "context_delta": [note] }).to_string()
+                    }
+                })
+                .to_string(),
+            );
+        }
+        let run_cmd = parse_cli_args(["run", "--provider", "codex", "--goal", "ship", "--json"])
+            .map_err(|err| format!("parse run cmd: {err}"))?;
+        let run_out = execute_command_with_clock_and_temp_id(
+            &run_cmd,
+            run_runner,
+            |_| None,
+            clock.as_ref(),
+            temp_id.as_ref(),
+        )
+        .map_err(|err| format!("execute run cmd: {err}"))?;
+        assert!(run_out.contains("v1"));
+        assert!(temp_id.peek_next_seq() > seq_after_plan);
+        Ok(())
     }
 }

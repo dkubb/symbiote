@@ -17,9 +17,9 @@ use symbiote_kernel::{
 use symbiote_petri::{GuardTag, TransitionId};
 use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
 use symbiote_runtime::{
-    ArtifactStore, ContextStoreSink, Coordinator, DeterministicEnv, EventLogStore,
-    InMemoryArtifactStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, TickMode,
-    TickOutcome,
+    ArtifactStore, ContextStoreSink, Coordinator, DeterministicEnv, DrainWaitKind, EventLogStore,
+    InMemoryArtifactStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, TempIdPort,
+    TickMode, TickOutcome,
 };
 use symbiote_scheduler::{
     Capacity, CausalFifoRanker, SchedulerPolicy, SessionDisposition, plan_submissions,
@@ -521,19 +521,19 @@ pub(super) struct LoopProgress {
     pub(super) blocked_polls: BlockedPollCount,
 }
 
-pub(super) type PlanCoordinator<S, C, SP, Clk, A = InMemoryArtifactStore> = Coordinator<
+pub(super) type PlanCoordinator<S, C, SP, Clk, T, A = InMemoryArtifactStore> = Coordinator<
     String,
     S,
     symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-    OrderedConcurrentCliWorkerPort<SP, Clk>,
+    OrderedConcurrentCliWorkerPort<SP, Clk, T>,
     DeterministicEnv,
     CausalFifoRanker,
     C,
     A,
 >;
 
-pub(super) fn finish_budget_stop<S, C, SP, Clk, A>(
-    coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
+pub(super) fn finish_budget_stop<S, C, SP, Clk, T, A>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
     session_id: SessionId,
     params: &PlanLoopParams<'_>,
     trigger: BudgetTrigger,
@@ -544,6 +544,7 @@ where
     S: EventLogStore,
     SP: ProcessSpawner,
     Clk: symbiote_runtime::ClockPort,
+    T: TempIdPort,
 {
     use symbiote_runtime::WorkerPort as _;
 
@@ -644,15 +645,16 @@ fn emit_progressed_fact_inner(
     }
 }
 
-pub(super) fn emit_progressed_fact<SP, Clk>(
+pub(super) fn emit_progressed_fact<SP, Clk, T>(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
-    worker: &ConcurrentCliWorkerPort<SP, Clk>,
+    worker: &ConcurrentCliWorkerPort<SP, Clk, T>,
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
 ) where
     SP: ProcessSpawner,
     Clk: symbiote_runtime::ClockPort,
+    T: TempIdPort,
 {
     let failure_diagnostic = match accepted.payload() {
         Fact::JobFailed { job, .. } => worker.failure_diagnostic(*job),
@@ -695,8 +697,8 @@ fn finish_interrupt_emission(
     AppError::Interrupted { resumability }
 }
 
-fn handle_interrupt<S, C, SP, Clk, A>(
-    coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
+fn handle_interrupt<S, C, SP, Clk, T, A>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
     params: &PlanLoopParams<'_>,
     persistence: StatePersistenceMode,
     mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
@@ -708,6 +710,7 @@ where
     C: ContextStoreSink<String>,
     SP: ProcessSpawner,
     Clk: symbiote_runtime::ClockPort,
+    T: TempIdPort,
     A: ArtifactStore,
 {
     use symbiote_runtime::WorkerPort as _;
@@ -788,7 +791,7 @@ pub(super) fn apply_tick_outcome(
     counts: &mut LoopProgress,
     consecutive_blocked: &mut usize,
     emit_progressed: &mut dyn FnMut(&Accepted<Fact>, &mut dyn FnMut(&str)),
-    sleep: &mut dyn FnMut(Duration),
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<Option<Result<Vec<symbiote_kernel::KernelToken>, BudgetTrigger>>, AppError> {
     let blocked_limit = params.max_blocked_polls.as_usize();
@@ -826,7 +829,11 @@ pub(super) fn apply_tick_outcome(
                 };
                 return Ok(Some(Err(trigger)));
             }
-            sleep(poll_duration);
+            let wait_kind = match mode {
+                LoopMode::Normal => DrainWaitKind::BlockedPoll,
+                LoopMode::Draining(_) => DrainWaitKind::WorkerDrain,
+            };
+            wait(wait_kind, poll_duration);
             Ok(None)
         }
         TickOutcome::Completed(exit_tokens) => Ok(Some(Ok(exit_tokens))),
@@ -841,13 +848,13 @@ pub(super) fn apply_tick_outcome(
     }
 }
 
-pub(super) fn drive_plan_coordinator<S, C, SP, Clk, A>(
-    coord: &mut PlanCoordinator<S, C, SP, Clk, A>,
+pub(super) fn drive_plan_coordinator<S, C, SP, Clk, T, A>(
+    coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
     session_id: SessionId,
     params: &PlanLoopParams<'_>,
     mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
     interrupt: &AtomicBool,
-    sleep: &mut dyn FnMut(Duration),
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError>
 where
@@ -855,6 +862,7 @@ where
     C: ContextStoreSink<String>,
     SP: ProcessSpawner,
     Clk: symbiote_runtime::ClockPort,
+    T: TempIdPort,
     A: ArtifactStore,
 {
     let tick_limit = params.max_ticks.as_usize();
@@ -938,7 +946,7 @@ where
                     progress_out,
                 );
             },
-            sleep,
+            wait,
             progress,
         )? {
             None => {}
@@ -1076,11 +1084,15 @@ pub(super) fn catalog_ids_for_mode(mode: CatalogMode) -> Vec<symbiote_atlas::Pat
     }
 }
 
-pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort>(
+pub(super) fn execute_fresh_in_memory<
+    S: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort,
+    T: TempIdPort,
+>(
     params: &PlanLoopParams<'_>,
-    worker: OrderedConcurrentCliWorkerPort<S, Clk>,
+    worker: OrderedConcurrentCliWorkerPort<S, Clk, T>,
     interrupt: &AtomicBool,
-    sleep: &mut dyn FnMut(Duration),
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
     let initial_context = initial_plan_context(params.options)?;
@@ -1101,5 +1113,5 @@ pub(super) fn execute_fresh_in_memory<S: ProcessSpawner, Clk: symbiote_runtime::
         GuardTag::const_new::<1>(),
     )?;
     progress(&format_fact_progress_ndjson(&started, params.compiled));
-    drive_plan_coordinator(&mut coord, session_id, params, None, interrupt, sleep, progress)
+    drive_plan_coordinator(&mut coord, session_id, params, None, interrupt, wait, progress)
 }

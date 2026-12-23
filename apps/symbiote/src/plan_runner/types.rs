@@ -21,9 +21,9 @@ use symbiote_plan::{
 };
 use symbiote_scheduler::Capacity;
 
-#[cfg(doc)]
-use super::execute_plan_with_spawner_and_clock;
 use crate::cli::{CliProviderChoice, PlanFilterMode, PlanPath, ResumeMode, StateDirPath};
+#[cfg(doc)]
+use crate::execute_plan_with_spawner_and_clock;
 use crate::session::{AppError, EventCount, ScopeRollupList};
 
 verin::verus! {
