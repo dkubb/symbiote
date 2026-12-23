@@ -1463,14 +1463,20 @@ mod child_output_stream {
 
         let (stx, srx) = mpsc::sync_channel::<io::Result<()>>(1);
         drop(stx.send(Err(io::Error::other("write-fail"))));
-        let mut slots_err =
-            StreamSlots { stdin: Some(StreamSlot::Pending(srx)), stdout: None, stderr: None };
+        let mut slots_err = StreamSlots {
+            stdin: Some(StreamSlot::Pending { rx: srx, _wanted: None }),
+            stdout: None,
+            stderr: None,
+        };
         assert!(matches!(slots_err.poll_all(), Err(ProcessError::IoFailed(_))));
 
         let (dtx, drx) = mpsc::sync_channel::<io::Result<()>>(1);
         drop(dtx);
-        let mut slots_disc =
-            StreamSlots { stdin: Some(StreamSlot::Pending(drx)), stdout: None, stderr: None };
+        let mut slots_disc = StreamSlots {
+            stdin: Some(StreamSlot::Pending { rx: drx, _wanted: None }),
+            stdout: None,
+            stderr: None,
+        };
         assert!(matches!(slots_disc.poll_all(), Err(ProcessError::IoFailed(_))));
     }
 
@@ -5047,7 +5053,7 @@ mod std_process_runner {
                     child_pending,
                 )),
                 streams: StreamSlots {
-                    stdin: Some(StreamSlot::Pending(rx)),
+                    stdin: Some(StreamSlot::Pending { rx, _wanted: None }),
                     stdout: Some(OutputStreamSlot::ready_ok(b"ok".to_vec())),
                     stderr: None,
                 },

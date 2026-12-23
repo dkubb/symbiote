@@ -60,6 +60,10 @@ name = "finished_child"
 path = "tests/integration/finished_child.rs"
 
 [[test]]
+name = "unread_input"
+path = "tests/integration/unread_input.rs"
+
+[[test]]
 name = "whole_output"
 path = "tests/integration/whole_output.rs"
 

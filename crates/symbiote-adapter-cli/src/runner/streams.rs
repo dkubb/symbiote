@@ -9,6 +9,9 @@ use std::thread;
 use super::StdProcessRunner;
 use super::bounded_output::{BoundedOutput, OutputLimitExceeded};
 use super::containment::{ProcessError, StdinDeliveryState};
+use super::input_writer::Wanted;
+#[cfg(unix)]
+use super::input_writer::write_while_wanted;
 use super::output_reader::{LeaderExit, LeaderOutputRead, read_bounded_stream_chunks};
 #[cfg(unix)]
 use super::output_reader::{never_wait, read_watched_stream_chunks};
@@ -57,21 +60,22 @@ fn spawn_watched_pipe_reader(pipe: io::PipeReader) -> io::Result<OutputStreamSlo
         .map(|_handle| OutputStreamSlot::watched(rx, leader))
 }
 
-fn spawn_stdin_writer<W: io::Write + Send + 'static>(
-    mut stdin_pipe: W,
-    payload: Vec<u8>,
-) -> io::Result<mpsc::Receiver<io::Result<()>>> {
+/// Start a thread that runs `write`, which also closes the pipe.
+fn spawn_stdin_writer(
+    write: impl FnOnce() -> io::Result<()> + Send + 'static,
+    wanted: Option<Wanted>,
+) -> io::Result<ChildStdinStream> {
     let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(1);
-    let _handle = thread::Builder::new().spawn(move || {
-        let result = stdin_pipe.write_all(&payload);
-        drop(stdin_pipe);
-        drop(tx.send(result));
-    })?;
-    Ok(rx)
+    let _handle = thread::Builder::new().spawn(move || drop(tx.send(write())))?;
+    Ok(ChildStdinStream(StreamSlot::Pending { rx, _wanted: wanted }))
 }
 
 pub(super) enum StreamSlot<T> {
-    Pending(mpsc::Receiver<io::Result<T>>),
+    /// `_wanted` is for a writer that ends with this slot.
+    Pending {
+        rx: mpsc::Receiver<io::Result<T>>,
+        _wanted: Option<Wanted>,
+    },
     Ready(io::Result<T>),
 }
 
@@ -319,7 +323,7 @@ impl StreamSlots {
             Some(StreamSlot::Ready(Err(err))) => {
                 return Err(ProcessError::IoFailed(err.to_string()));
             }
-            Some(StreamSlot::Pending(rx)) => match rx.try_recv() {
+            Some(StreamSlot::Pending { rx, .. }) => match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.stdin = Some(StreamSlot::Ready(Ok(())));
                     StdinPoll::Resolved(StdinDeliveryState::Delivered)
@@ -375,7 +379,7 @@ pub struct ChildStdinStream(StreamSlot<()>);
 impl fmt::Debug for ChildStdinStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = match &self.0 {
-            StreamSlot::Pending(_) => "Pending",
+            StreamSlot::Pending { .. } => "Pending",
             StreamSlot::Ready(Ok(())) => "Ready(Ok)",
             StreamSlot::Ready(Err(_)) => "Ready(Err)",
         };
@@ -386,14 +390,41 @@ impl fmt::Debug for ChildStdinStream {
 impl ChildStdinStream {
     /// Spawn a background writer thread pumping `payload` into `pipe`.
     ///
+    /// The thread ends only when `pipe` has taken everything or fails, also if this stream is
+    /// dropped. So it is not public: outside of Unix it takes the pipe of a child, and tests give
+    /// it writers that never wait. For a pipe of the system use `from_pipe` on Unix.
+    ///
     /// # Errors
     ///
     /// Returns [`io::Error`] if spawning the stdin writer thread fails.
-    pub fn from_writer<W: io::Write + Send + 'static>(
-        pipe: W,
+    #[cfg(any(not(unix), test))]
+    pub(crate) fn from_writer<W: io::Write + Send + 'static>(
+        mut pipe: W,
         payload: Vec<u8>,
     ) -> io::Result<Self> {
-        spawn_stdin_writer(pipe, payload).map(|rx| Self(StreamSlot::Pending(rx)))
+        spawn_stdin_writer(move || pipe.write_all(&payload), None)
+    }
+
+    /// Spawn a background writer thread for a pipe of the system.
+    ///
+    /// The thread ends soon after this stream is dropped, also if somebody holds the other side of
+    /// the pipe and doesn't read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if the pipe can't be set not to wait, or if spawning the stdin writer
+    /// thread fails.
+    #[cfg(unix)]
+    pub(crate) fn from_pipe(
+        pipe: impl Into<std::os::fd::OwnedFd>,
+        payload: Vec<u8>,
+    ) -> io::Result<Self> {
+        let pipe = io::PipeWriter::from(pipe.into());
+        never_wait(&pipe).and_then(|()| {
+            let wanted = Wanted::default();
+            let watch = wanted.watch();
+            spawn_stdin_writer(move || write_while_wanted(pipe, &payload, &watch), Some(wanted))
+        })
     }
 
     /// Construct an already-resolved [`ChildStdinStream`] carrying `result`.
@@ -407,7 +438,7 @@ impl ChildStdinStream {
     #[inline]
     #[must_use]
     pub const fn pending(receiver: mpsc::Receiver<io::Result<()>>) -> Self {
-        Self(StreamSlot::Pending(receiver))
+        Self(StreamSlot::Pending { rx: receiver, _wanted: None })
     }
 
     pub(super) fn into_slot(self) -> StreamSlot<()> {

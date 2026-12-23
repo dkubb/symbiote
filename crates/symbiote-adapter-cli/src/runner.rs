@@ -6,6 +6,7 @@
 
 mod bounded_output;
 mod containment;
+mod input_writer;
 mod lifecycle;
 mod output_reader;
 mod ports;
@@ -373,6 +374,22 @@ fn read_output_of<P: io::Read + Send + 'static>(pipe: P) -> io::Result<ChildOutp
     ChildOutputStream::from_reader(pipe)
 }
 
+#[cfg(unix)]
+fn write_input_to(
+    pipe: impl Into<std::os::fd::OwnedFd>,
+    payload: Vec<u8>,
+) -> io::Result<ChildStdinStream> {
+    ChildStdinStream::from_pipe(pipe, payload)
+}
+
+#[cfg(not(unix))]
+fn write_input_to<P: io::Write + Send + 'static>(
+    pipe: P,
+    payload: Vec<u8>,
+) -> io::Result<ChildStdinStream> {
+    ChildStdinStream::from_writer(pipe, payload)
+}
+
 impl ProcessControlPort for OsProcessControl {
     type Child = OsManagedChild;
 
@@ -415,7 +432,7 @@ impl ProcessControlPort for OsProcessControl {
             drop(pipe);
             return Ok(None);
         }
-        ChildStdinStream::from_writer(pipe, stdin.as_bytes().to_vec()).map(Some)
+        write_input_to(pipe, stdin.as_bytes().to_vec()).map(Some)
     }
 
     fn start_stdout(&mut self, child: &mut Self::Child) -> io::Result<Option<ChildOutputStream>> {
