@@ -15,10 +15,25 @@ use crate::domain::{
 };
 use crate::proofs::{CompiledBudget, PlanTopology, compiled_net_budget, is_topologically_ordered};
 
+struct CycleMembersDisplay<'a>(&'a [TaskId]);
+
+impl fmt::Display for CycleMembersDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, id) in self.0.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(id.as_str())?;
+        }
+        Ok(())
+    }
+}
+
 /// Rejection returned when a list of `PlanTask`s violates `TaskGraph` invariants.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TaskGraphError {
     /// Input contains more than [`MAX_PLAN_TASKS`] tasks.
+    #[error("task plan contains {count} tasks, exceeding maximum {max}")]
     TooManyTasks {
         /// Number of supplied tasks.
         count: usize,
@@ -26,6 +41,10 @@ pub enum TaskGraphError {
         max: usize,
     },
     /// A `PlanTask` declares more than [`MAX_DEPENDS_PER_TASK`] dependencies.
+    #[error(
+        "task `{}` declares {count} dependencies, exceeding maximum {max}",
+        .task_id.as_str()
+    )]
     TooManyDependencies {
         /// Identifier of the violating task.
         task_id: TaskId,
@@ -35,10 +54,17 @@ pub enum TaskGraphError {
         max: usize,
     },
     /// Two `PlanTask` entries share the same [`TaskId`].
+    #[error("task plan declares duplicate task identifier `{}`", .0.as_str())]
     DuplicateTaskId(TaskId),
     /// A `PlanTask` lists its own [`TaskId`] in `depends_on`.
+    #[error("task `{}` must not depend on itself", .0.as_str())]
     SelfDependency(TaskId),
     /// A `PlanTask` lists the same dependency [`TaskId`] more than once.
+    #[error(
+        "task `{}` declares duplicate dependency `{}`",
+        .task_id.as_str(),
+        .dependency.as_str()
+    )]
     DuplicateDependency {
         /// Identifier of the task declaring the duplicate dependency.
         task_id: TaskId,
@@ -46,6 +72,11 @@ pub enum TaskGraphError {
         dependency: TaskId,
     },
     /// A `PlanTask` references a dependency [`TaskId`] absent from the plan.
+    #[error(
+        "task `{}` references unknown dependency `{}`",
+        .task_id.as_str(),
+        .dependency.as_str()
+    )]
     UnknownDependency {
         /// Identifier of the task declaring the unknown dependency.
         task_id: TaskId,
@@ -53,50 +84,15 @@ pub enum TaskGraphError {
         dependency: TaskId,
     },
     /// The dependency relation contains at least one cycle.
+    #[error(
+        "task plan contains a dependency cycle involving: {}",
+        CycleMembersDisplay(.cycle_members)
+    )]
     CycleDetected {
         /// Sorted identifiers of tasks participating in or blocked by the cycle.
         cycle_members: Vec<TaskId>,
     },
 }
-
-impl fmt::Display for TaskGraphError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyTasks { count, max } => {
-                write!(f, "task plan contains {count} tasks, exceeding maximum {max}")
-            }
-            Self::TooManyDependencies { task_id, count, max } => write!(
-                f,
-                "task `{}` declares {count} dependencies, exceeding maximum {max}",
-                task_id.as_str()
-            ),
-            Self::DuplicateTaskId(id) => {
-                write!(f, "task plan declares duplicate task identifier `{}`", id.as_str())
-            }
-            Self::SelfDependency(id) => {
-                write!(f, "task `{}` must not depend on itself", id.as_str())
-            }
-            Self::DuplicateDependency { task_id, dependency } => write!(
-                f,
-                "task `{}` declares duplicate dependency `{}`",
-                task_id.as_str(),
-                dependency.as_str()
-            ),
-            Self::UnknownDependency { task_id, dependency } => write!(
-                f,
-                "task `{}` references unknown dependency `{}`",
-                task_id.as_str(),
-                dependency.as_str()
-            ),
-            Self::CycleDetected { cycle_members } => {
-                let ids: Vec<&str> = cycle_members.iter().map(TaskId::as_str).collect();
-                write!(f, "task plan contains a dependency cycle involving: {}", ids.join(", "))
-            }
-        }
-    }
-}
-
-impl core::error::Error for TaskGraphError {}
 
 /// Validated, acyclic, canonically topologically ordered collection of `PlanTask`s.
 #[derive(Debug, Clone, PartialEq, Eq)]

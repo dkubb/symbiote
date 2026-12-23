@@ -4,7 +4,6 @@ use alloc::borrow::ToOwned;
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
 use core::str::FromStr;
 
 use crate::domain::{
@@ -14,11 +13,13 @@ use crate::domain::{
 use crate::graph::{TaskGraph, TaskGraphError};
 
 /// Rejection returned when parsing a `dag-chart` [`PlanYaml`] fails syntax, schema, or DAG checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanParseError {
     /// Raw YAML text violated [`PlanYaml`] byte bounds.
+    #[error("invalid plan YAML document: {0}")]
     InvalidYamlDocument(String),
     /// YAML syntax error at a 1-based line number.
+    #[error("YAML syntax error on line {line}: {detail}")]
     YamlSyntax {
         /// 1-based line number where the syntax error occurred.
         line: usize,
@@ -26,8 +27,10 @@ pub enum PlanParseError {
         detail: String,
     },
     /// Document did not declare a top-level `tasks:` section.
+    #[error("plan YAML must declare a top-level `tasks:` section")]
     MissingTasksSection,
     /// Document declared an unrecognized top-level YAML key.
+    #[error("unknown top-level YAML key `{key}` on line {line}")]
     UnknownTopLevelKey {
         /// 1-based line number of the unrecognized key.
         line: usize,
@@ -35,6 +38,7 @@ pub enum PlanParseError {
         key: String,
     },
     /// Document declared a top-level YAML key more than once.
+    #[error("duplicate top-level YAML key `{key}` on line {line}")]
     DuplicateTopLevelKey {
         /// 1-based line number of the duplicate key.
         line: usize,
@@ -42,6 +46,7 @@ pub enum PlanParseError {
         key: String,
     },
     /// A task mapping declared an unrecognized field outside the `dag-chart` schema.
+    #[error("unknown task field `{field}` on line {line}")]
     UnknownTaskField {
         /// 1-based line number of the unrecognized field.
         line: usize,
@@ -49,6 +54,7 @@ pub enum PlanParseError {
         field: String,
     },
     /// A task mapping declared the same field more than once.
+    #[error("duplicate task field `{field}` on line {line}")]
     DuplicateField {
         /// 1-based line number of the duplicate field.
         line: usize,
@@ -56,6 +62,7 @@ pub enum PlanParseError {
         field: String,
     },
     /// A task mapping omitted a required field (`id`, `title`, or `status`).
+    #[error("task starting on line {line} is missing required field `{field}`")]
     MissingRequiredField {
         /// 1-based line number where the task began.
         line: usize,
@@ -63,6 +70,7 @@ pub enum PlanParseError {
         field: &'static str,
     },
     /// A task field value failed domain validation.
+    #[error("invalid value for `{field}` on line {line}: {detail}")]
     InvalidFieldValue {
         /// 1-based line number of the field.
         line: usize,
@@ -72,49 +80,8 @@ pub enum PlanParseError {
         detail: String,
     },
     /// Parsed tasks violated [`TaskGraph`] bounds, references, or acyclicity.
-    InvalidGraph(TaskGraphError),
-}
-
-impl fmt::Display for PlanParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidYamlDocument(detail) => write!(f, "invalid plan YAML document: {detail}"),
-            Self::YamlSyntax { line, detail } => {
-                write!(f, "YAML syntax error on line {line}: {detail}")
-            }
-            Self::MissingTasksSection => {
-                f.write_str("plan YAML must declare a top-level `tasks:` section")
-            }
-            Self::UnknownTopLevelKey { line, key } => {
-                write!(f, "unknown top-level YAML key `{key}` on line {line}")
-            }
-            Self::DuplicateTopLevelKey { line, key } => {
-                write!(f, "duplicate top-level YAML key `{key}` on line {line}")
-            }
-            Self::UnknownTaskField { line, field } => {
-                write!(f, "unknown task field `{field}` on line {line}")
-            }
-            Self::DuplicateField { line, field } => {
-                write!(f, "duplicate task field `{field}` on line {line}")
-            }
-            Self::MissingRequiredField { line, field } => {
-                write!(f, "task starting on line {line} is missing required field `{field}`")
-            }
-            Self::InvalidFieldValue { line, field, detail } => {
-                write!(f, "invalid value for `{field}` on line {line}: {detail}")
-            }
-            Self::InvalidGraph(err) => write!(f, "task plan validation failed: {err}"),
-        }
-    }
-}
-
-impl core::error::Error for PlanParseError {}
-
-impl From<TaskGraphError> for PlanParseError {
-    #[inline]
-    fn from(err: TaskGraphError) -> Self {
-        Self::InvalidGraph(err)
-    }
+    #[error("task plan validation failed: {0}")]
+    InvalidGraph(#[from] TaskGraphError),
 }
 
 impl TaskGraph {

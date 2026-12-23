@@ -1,6 +1,5 @@
 //! Bounded, content-addressed `ProducerDescriptor` domain model and `ArtifactStore` codec.
 
-use core::fmt;
 use core::fmt::Write as _;
 
 use symbiote_atlas::{ModelName, PatternId, PatternVersion};
@@ -587,26 +586,15 @@ impl<'de> serde::Deserialize<'de> for ProducerDescriptor {
 }
 
 /// Typed error returned when decoding a persisted [`ProducerDescriptor`] fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProducerDescriptorDecodeError {
     /// Persisted JSON declared an unsupported future [`FormatVersion`].
+    #[error("{0}")]
     UnsupportedFormatVersion(UnsupportedFormatVersion),
     /// Persisted bytes were malformed JSON or violated domain bounds.
+    #[error("invalid producer descriptor payload: {0}")]
     InvalidPayload(String),
 }
-
-impl fmt::Display for ProducerDescriptorDecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedFormatVersion(err) => write!(f, "{err}"),
-            Self::InvalidPayload(detail) => {
-                write!(f, "invalid producer descriptor payload: {detail}")
-            }
-        }
-    }
-}
-
-impl core::error::Error for ProducerDescriptorDecodeError {}
 
 /// Result of resolving and verifying a [`ProducerDescriptor`] by [`ArtifactDigest`]
 /// through [`ArtifactStore`].

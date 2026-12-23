@@ -1,6 +1,5 @@
 //! Port 5 (`RuntimeEnv`) contract and pure deterministic `DeterministicEnv`.
 
-use core::fmt;
 use std::collections::BTreeMap;
 
 use symbiote_event_log::{DiagnosticTimestamp, EventId, LocalSeq, ProducerId};
@@ -9,32 +8,21 @@ use symbiote_kernel::{
 };
 
 /// Typed exhaustion error returned when [`RuntimeEnv`] cannot allocate another bounded identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EnvError {
     /// Per-producer [`LocalSeq`] range (`1..=i64::MAX`) is exhausted for this producer.
+    #[error("event sequence exhausted for producer {}", .0.as_u16())]
     EventSeqExhausted(ProducerId),
     /// [`JobId`] range (`1..=i64::MAX`) is exhausted.
+    #[error("job identifier range exhausted")]
     JobIdExhausted,
     /// [`ScopeInstanceId`] range (`1..=i64::MAX`) is exhausted.
+    #[error("scope instance identifier range exhausted")]
     ScopeIdExhausted,
     /// [`RevisionId`] range (`1..=i64::MAX`) is exhausted.
+    #[error("revision identifier range exhausted")]
     RevisionIdExhausted,
 }
-
-impl fmt::Display for EnvError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EventSeqExhausted(producer) => {
-                write!(f, "event sequence exhausted for producer {}", producer.as_u16())
-            }
-            Self::JobIdExhausted => f.write_str("job identifier range exhausted"),
-            Self::ScopeIdExhausted => f.write_str("scope instance identifier range exhausted"),
-            Self::RevisionIdExhausted => f.write_str("revision identifier range exhausted"),
-        }
-    }
-}
-
-impl core::error::Error for EnvError {}
 
 /// Injectable identifier allocation and diagnostic-only timestamp boundary.
 pub trait RuntimeEnv {

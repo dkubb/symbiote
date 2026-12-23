@@ -438,26 +438,15 @@ pub use symbiote_kernel::{
 pub const MAX_CANCEL_TERMINAL_WAIT_MILLIS: u64 = 30_000;
 
 /// Typed error returned when [`Coordinator::inject_guidance`] exceeds bounded queue capacity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum SteeringError {
     /// Pending steering guidance queue reached [`MAX_PENDING_STEERING_GUIDANCE`].
+    #[error("steering guidance queue reached maximum capacity of {max}")]
     QueueFull {
         /// Maximum buffered guidance count.
         max: usize,
     },
 }
-
-impl fmt::Display for SteeringError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::QueueFull { max } => {
-                write!(f, "steering guidance queue reached maximum capacity of {max}")
-            }
-        }
-    }
-}
-
-impl core::error::Error for SteeringError {}
 
 fn check_inject_guidance_capacity(view: ExecutionView<'_>) -> Result<(), RuntimeError> {
     if view.session_id().is_some() && view.pending_guidance().len() >= MAX_PENDING_STEERING_GUIDANCE
@@ -469,20 +458,52 @@ fn check_inject_guidance_capacity(view: ExecutionView<'_>) -> Result<(), Runtime
     Ok(())
 }
 
+struct WorkerSessionMismatchDisplay(Option<SessionBinding>, SessionBinding);
+
+impl fmt::Display for WorkerSessionMismatchDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(expected) => write!(f, "worker port is bound to {}, expected {expected}", self.1),
+            None => write!(
+                f,
+                "worker port is already bound to {}, expected an unbound worker for an unstarted session",
+                self.1
+            ),
+        }
+    }
+}
+
+struct DirtyUnboundTargetDisplay(Option<SessionBinding>);
+
+impl fmt::Display for DirtyUnboundTargetDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(expected) => write!(f, "bind to {expected}"),
+            None => f.write_str("attach to an unstarted session"),
+        }
+    }
+}
+
 /// Typed runtime error returned by [`Coordinator`] operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RuntimeError {
     /// Persistence error from [`EventLogStore`].
+    #[error("event log store error: {0}")]
     Store(StoreError),
     /// Content-addressed artifact persistence error from [`ArtifactStore`].
+    #[error("artifact store error: {0}")]
     Artifact(ArtifactStoreError),
     /// Dispatch rejection from [`WorkerPort`].
+    #[error("worker port error: {0}")]
     Worker(WorkerError),
     /// Bounded identifier exhaustion from [`RuntimeEnv`].
+    #[error("runtime environment error: {0}")]
     Env(EnvError),
     /// Pure kernel replay or effective-input derivation error.
+    #[error("kernel error: {0}")]
     Kernel(KernelError),
     /// Direct coordinator [`Command`] refused by the kernel.
+    #[error("proposal {id} refused by kernel: {refusal}")]
     Refused {
         /// Permanently consumed [`EventId`] of the refused proposal.
         id: EventId,
@@ -490,20 +511,34 @@ pub enum RuntimeError {
         refusal: Refusal<KernelError>,
     },
     /// Bounded [`Context`] join or interning error.
+    #[error("context store error: {0}")]
     Context(ContextError),
     /// Loaded [`crate::EventLogSnapshot`] listed the same [`EventId`] as both accepted and rejected.
+    #[error("event log snapshot lists {0} in both accepted and rejected sets")]
     SnapshotConflict(EventId),
     /// Recovered [`ContextStore`] is missing a [`ContextId`] referenced by the replayed `EventLog`.
+    #[error("recovered context store is missing referenced context {0}")]
     IncompleteContextRecovery(ContextId),
     /// `EventLog` reached its maximum event capacity before admitting a new proposal.
+    #[error("event log capacity exceeded")]
     EventLogCapacityExceeded,
     /// A rejected worker dispatch must be flushed via [`Coordinator::tick`] before issuing direct mutations.
+    #[error(
+        "pending dispatch failure for job {} must be flushed via tick before direct commands",
+        .0.as_u64()
+    )]
     PendingDispatchFailure(JobId),
     /// A buffered [`WorkerReport`] must be flushed via [`Coordinator::tick`] before mutating a `Job` lifecycle.
+    #[error(
+        "pending worker report for job {} must be flushed via tick before mutating job lifecycle",
+        .0.as_u64()
+    )]
     PendingWorkerReport(JobId),
     /// [`WorkerPort::job_ownership`] still reports [`crate::WorkerJobOwnership::Owned`] for this `Job`.
+    #[error("worker still owns job {} and cannot mark in doubt or retry", .0.as_u64())]
     WorkerStillOwnsJob(JobId),
     /// Attached [`WorkerPort`] is bound to a different `Session` than this [`Coordinator`].
+    #[error("{}", WorkerSessionMismatchDisplay(*.expected, *.actual))]
     WorkerSessionMismatch {
         /// Durable [`SessionBinding`] expected by this [`Coordinator`], or `None` if unstarted.
         expected: Option<SessionBinding>,
@@ -511,82 +546,25 @@ pub enum RuntimeError {
         actual: SessionBinding,
     },
     /// Attached unbound [`WorkerPort`] already holds dispatched, queued, in-flight, or buffered work.
+    #[error(
+        "unbound worker port already holds retained work and cannot {}",
+        DirtyUnboundTargetDisplay(*.expected)
+    )]
     DirtyUnboundWorker {
         /// Durable [`SessionBinding`] expected by this [`Coordinator`], or `None` if unstarted.
         expected: Option<SessionBinding>,
     },
     /// Attempted fresh [`Coordinator::start_session`] against a non-empty [`EventLogStore`].
+    #[error("event log store already contains persisted history; use Coordinator::recover")]
     StoreNotEmpty,
     /// A `CancelObserved` `Job` received no terminal worker report within
     /// [`MAX_CANCEL_TERMINAL_WAIT_MILLIS`] after its cancellation acknowledgement was admitted.
+    #[error("terminal report for cancel-observed job {} is overdue", .0.as_u64())]
     CancelTerminalOverdue(JobId),
     /// Typed operator steering failure (such as bounded pending guidance queue saturation).
+    #[error("steering error: {0}")]
     Steering(SteeringError),
 }
-
-impl fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Store(err) => write!(f, "event log store error: {err}"),
-            Self::Artifact(err) => write!(f, "artifact store error: {err}"),
-            Self::Worker(err) => write!(f, "worker port error: {err}"),
-            Self::Env(err) => write!(f, "runtime environment error: {err}"),
-            Self::Kernel(err) => write!(f, "kernel error: {err}"),
-            Self::Refused { id, refusal } => {
-                write!(f, "proposal {id} refused by kernel: {refusal}")
-            }
-            Self::Context(err) => write!(f, "context store error: {err}"),
-            Self::SnapshotConflict(id) => {
-                write!(f, "event log snapshot lists {id} in both accepted and rejected sets")
-            }
-            Self::IncompleteContextRecovery(id) => {
-                write!(f, "recovered context store is missing referenced context {id}")
-            }
-            Self::EventLogCapacityExceeded => write!(f, "event log capacity exceeded"),
-            Self::PendingDispatchFailure(job) => write!(
-                f,
-                "pending dispatch failure for job {} must be flushed via tick before direct commands",
-                job.as_u64()
-            ),
-            Self::PendingWorkerReport(job) => write!(
-                f,
-                "pending worker report for job {} must be flushed via tick before mutating job lifecycle",
-                job.as_u64()
-            ),
-            Self::WorkerStillOwnsJob(job) => {
-                write!(f, "worker still owns job {} and cannot mark in doubt or retry", job.as_u64())
-            }
-            Self::WorkerSessionMismatch { expected: Some(expected), actual } => {
-                write!(f, "worker port is bound to {actual}, expected {expected}")
-            }
-            Self::WorkerSessionMismatch { expected: None, actual } => write!(
-                f,
-                "worker port is already bound to {actual}, expected an unbound worker for an unstarted session"
-            ),
-            Self::DirtyUnboundWorker { expected: Some(expected) } => write!(
-                f,
-                "unbound worker port already holds retained work and cannot bind to {expected}"
-            ),
-            Self::DirtyUnboundWorker { expected: None } => f.write_str(
-                "unbound worker port already holds retained work and cannot attach to an unstarted session",
-            ),
-            Self::StoreNotEmpty => {
-                write!(
-                    f,
-                    "event log store already contains persisted history; use Coordinator::recover"
-                )
-            }
-            Self::CancelTerminalOverdue(job) => write!(
-                f,
-                "terminal report for cancel-observed job {} is overdue",
-                job.as_u64()
-            ),
-            Self::Steering(err) => write!(f, "steering error: {err}"),
-        }
-    }
-}
-
-impl core::error::Error for RuntimeError {}
 
 /// Closed typed refusal reason carried by [`TickOutcome::ReportRefused`].
 ///

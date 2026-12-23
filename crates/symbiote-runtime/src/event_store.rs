@@ -107,9 +107,10 @@ pub(crate) const fn causal_refusal_kind(
 }
 
 /// Closed causal-consistency error reported by an [`EventLogStore`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum StoreCausalViolation {
     /// Persisted event's [`CausalDepth`] disagreed with the replayed causal depth.
+    #[error("causal depth mismatch for {id}: expected {expected}, got {actual}")]
     CausalDepthMismatch {
         /// Event identifier whose depth disagreed.
         id: EventId,
@@ -119,6 +120,7 @@ pub enum StoreCausalViolation {
         actual: CausalDepth,
     },
     /// Supplied event failed causal admission rules.
+    #[error("invalid causal event {id}: {}", .kind.as_str())]
     InvalidCausalEvent {
         /// Rejected event identifier.
         id: EventId,
@@ -127,48 +129,44 @@ pub enum StoreCausalViolation {
     },
 }
 
-impl fmt::Display for StoreCausalViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CausalDepthMismatch { id, expected, actual } => {
-                write!(f, "causal depth mismatch for {id}: expected {expected}, got {actual}")
-            }
-            Self::InvalidCausalEvent { id, kind } => {
-                write!(f, "invalid causal event {id}: {}", kind.as_str())
-            }
-        }
-    }
-}
-
 /// Closed context-bijection integrity error reported by a [`ContextStoreSink`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum StoreContextIntegrityError {
     /// Target [`ContextId`] is already persisted in the durable context log.
+    #[error("context id {0} is already persisted")]
     DuplicateContextId(ContextId),
     /// Equal [`Context`] value is already persisted under another [`ContextId`].
+    #[error("duplicate context value already persisted under id {existing}")]
     DuplicateContextValue {
         /// Existing [`ContextId`] that already owns this [`Context`] value.
         existing: ContextId,
     },
     /// In-memory [`Context`] value for [`ContextId`] does not match the durable value.
+    #[error("context id {0} in memory does not match durable entry")]
     ContextMismatch(ContextId),
     /// Target [`ContextId`] is missing from durable storage.
+    #[error("context id {0} is not durably persisted")]
     MissingDurableContext(ContextId),
 }
 
-impl fmt::Display for StoreContextIntegrityError {
+struct CorruptLogLineSuffix(Option<usize>);
+
+impl fmt::Display for CorruptLogLineSuffix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateContextId(id) => write!(f, "context id {id} is already persisted"),
-            Self::DuplicateContextValue { existing } => {
-                write!(f, "duplicate context value already persisted under id {existing}")
-            }
-            Self::ContextMismatch(id) => {
-                write!(f, "context id {id} in memory does not match durable entry")
-            }
-            Self::MissingDurableContext(id) => {
-                write!(f, "context id {id} is not durably persisted")
-            }
+        match self.0 {
+            Some(line) => write!(f, " line {line}"),
+            None => Ok(()),
+        }
+    }
+}
+
+struct RollbackPrimaryDisplay(Option<StoreErrorKind>);
+
+impl fmt::Display for RollbackPrimaryDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(primary) => write!(f, "store {}", primary.as_str()),
+            None => f.write_str("commit"),
         }
     }
 }
@@ -178,11 +176,13 @@ impl fmt::Display for StoreContextIntegrityError {
 /// Partitioned into [`StoreFailureClass::Permanent`] vs
 /// [`StoreFailureClass::Transient`] by the Verus-verified total function
 /// [`StoreErrorKind::failure_class`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum StoreError {
     /// Attempted to persist an [`EventId`] that conflicts with an already persisted event.
+    #[error("event id {0} is already persisted")]
     DuplicateEvent(EventId),
     /// Serialized payload permanently exceeds the durable store's byte budget.
+    #[error("serialized record of {actual} bytes exceeds maximum {limit} bytes")]
     RecordTooLarge {
         /// Actual serialized payload byte length.
         actual: usize,
@@ -190,10 +190,13 @@ pub enum StoreError {
         limit: usize,
     },
     /// Payload permanently violates durable encoding, metadata, nesting-depth, or round-trip contracts.
+    #[error("record permanently failed store encoding validation: {}", .0.as_str())]
     InvalidRecord(InvalidRecordReason),
     /// Persisted on-disk artifact declared an unsupported future [`crate::FormatVersion`].
+    #[error("{0}")]
     UnsupportedFormatVersion(UnsupportedFormatVersion),
     /// Bounded persistence capacity limit was reached.
+    #[error("store capacity exceeded for {} (limit {limit})", .resource.as_str())]
     CapacityExceeded {
         /// Closed bounded store resource whose cap was reached.
         resource: StoreCapacityResource,
@@ -201,12 +204,21 @@ pub enum StoreError {
         limit: usize,
     },
     /// Store implementation does not support a required durable operation.
+    #[error("store does not implement durable operation {}", .0.as_str())]
     UnsupportedOperation(StoreUnsupportedOperation),
     /// Event violated causal log admission or depth invariants.
+    #[error("{0}")]
     CausalViolation(StoreCausalViolation),
     /// Context bijection or durability check failed.
+    #[error("{0}")]
     ContextIntegrity(StoreContextIntegrityError),
     /// Persisted on-disk log or snapshot failed structural, format, or replay validation.
+    #[error(
+        "corrupt `{}`{}: {}",
+        .artifact.as_str(),
+        CorruptLogLineSuffix(*.line),
+        .reason.as_str()
+    )]
     CorruptLog {
         /// Persisted artifact that failed validation.
         artifact: PersistedArtifactKind,
@@ -216,12 +228,20 @@ pub enum StoreError {
         line: Option<usize>,
     },
     /// Supplied directory or file path failed pre-open validation.
+    #[error("invalid store path: {}", .0.as_str())]
     InvalidPath(StorePathError),
     /// Store was poisoned after an append and its rollback both failed.
+    #[error("{} store is poisoned after failed write rollback", .0.as_str())]
     Poisoned(StoreKind),
     /// Locked directory or file identity was unlinked or replaced beneath the handle.
+    #[error("store filesystem identity lost for {}", .0.as_str())]
     IdentityLost(StoreIdentityTarget),
     /// A primary failure triggered rollback or cleanup which also failed.
+    #[error(
+        "{} failed and rollback phase {} also failed",
+        RollbackPrimaryDisplay(*.primary),
+        .phase.as_str()
+    )]
     RollbackFailed {
         /// Primary [`StoreErrorKind`] that triggered rollback, or `None` for caller commit errors.
         primary: Option<StoreErrorKind>,
@@ -229,8 +249,10 @@ pub enum StoreError {
         phase: StoreRollbackPhase,
     },
     /// Another active writer currently holds the exclusive OS file lock.
+    #[error("exclusive store file lock is held by another writer")]
     LockHeld,
     /// Underlying OS filesystem or simulated transient I/O operation failed.
+    #[error("store I/O {} failed ({})", .op.as_str(), .kind.as_str())]
     Io {
         /// Closed I/O operation that failed.
         op: StoreIoOp,
@@ -307,65 +329,6 @@ impl StoreError {
         )
     }
 }
-
-impl fmt::Display for StoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateEvent(id) => write!(f, "event id {id} is already persisted"),
-            Self::RecordTooLarge { actual, limit } => {
-                write!(f, "serialized record of {actual} bytes exceeds maximum {limit} bytes")
-            }
-            Self::InvalidRecord(reason) => {
-                write!(
-                    f,
-                    "record permanently failed store encoding validation: {}",
-                    reason.as_str()
-                )
-            }
-            Self::UnsupportedFormatVersion(err) => write!(f, "{err}"),
-            Self::CapacityExceeded { resource, limit } => {
-                write!(f, "store capacity exceeded for {} (limit {limit})", resource.as_str())
-            }
-            Self::UnsupportedOperation(op) => {
-                write!(f, "store does not implement durable operation {}", op.as_str())
-            }
-            Self::CausalViolation(err) => write!(f, "{err}"),
-            Self::ContextIntegrity(err) => write!(f, "{err}"),
-            Self::CorruptLog { artifact, reason, line: Some(line) } => {
-                write!(f, "corrupt `{}` line {line}: {}", artifact.as_str(), reason.as_str())
-            }
-            Self::CorruptLog { artifact, reason, line: None } => {
-                write!(f, "corrupt `{}`: {}", artifact.as_str(), reason.as_str())
-            }
-            Self::InvalidPath(reason) => {
-                write!(f, "invalid store path: {}", reason.as_str())
-            }
-            Self::Poisoned(store) => {
-                write!(f, "{} store is poisoned after failed write rollback", store.as_str())
-            }
-            Self::IdentityLost(target) => {
-                write!(f, "store filesystem identity lost for {}", target.as_str())
-            }
-            Self::RollbackFailed { primary: Some(primary), phase } => {
-                write!(
-                    f,
-                    "store {} failed and rollback phase {} also failed",
-                    primary.as_str(),
-                    phase.as_str()
-                )
-            }
-            Self::RollbackFailed { primary: None, phase } => {
-                write!(f, "commit failed and rollback phase {} also failed", phase.as_str())
-            }
-            Self::LockHeld => f.write_str("exclusive store file lock is held by another writer"),
-            Self::Io { op, kind } => {
-                write!(f, "store I/O {} failed ({})", op.as_str(), kind.as_str())
-            }
-        }
-    }
-}
-
-impl core::error::Error for StoreError {}
 
 /// Exact expansion provenance of a [`crate::WorkerReport::Succeeded`].
 ///

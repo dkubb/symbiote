@@ -309,17 +309,22 @@ pub struct ParsedProviderOutput {
 }
 
 /// Typed fail-closed error returned when parsing or validating provider output fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
     /// Raw provider text was empty or contained an empty fenced JSON block.
+    #[error("provider response is empty")]
     EmptyResponse,
     /// Raw provider text contained an unclosed, non-JSON, or multiple Markdown code fence.
+    #[error("provider response has a malformed code fence")]
     MalformedCodeFence,
     /// Provider payload failed [`ProviderResponseDto`] JSON decoding.
+    #[error("invalid provider response json: {0}")]
     InvalidJson(String),
     /// Raw `outcome` integer fell outside [`GuardTag`] bounds (`1..=1024`).
+    #[error("outcome {0} is outside valid guard tag bounds (1..=1024)")]
     InvalidOutcome(u16),
     /// `context_delta` exceeded [`MAX_CONTEXT_ITEMS`].
+    #[error("context_delta length {actual} exceeds maximum {max}")]
     ContextDeltaTooLarge {
         /// Observed item count.
         actual: usize,
@@ -327,36 +332,14 @@ pub enum ParseError {
         max: usize,
     },
     /// `PatternRef.id` failed [`PatternId::try_new`] validation.
+    #[error("provider response contains an invalid pattern identifier")]
     InvalidPatternId(String),
     /// `PatternRef.version` failed [`PatternVersion::try_new`] validation.
+    #[error("pattern version {0} is outside valid bounds (1..=65535)")]
     InvalidPatternVersion(u16),
     /// `InlineWorkflow` JSON failed [`WorkflowNet`] validation.
+    #[error("invalid inline workflow net: {0}")]
     InvalidInlineWorkflow(String),
-}
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyResponse => write!(f, "provider response is empty"),
-            Self::MalformedCodeFence => write!(f, "provider response has a malformed code fence"),
-            Self::InvalidJson(detail) => write!(f, "invalid provider response json: {detail}"),
-            Self::InvalidOutcome(raw) => {
-                write!(f, "outcome {raw} is outside valid guard tag bounds (1..=1024)")
-            }
-            Self::ContextDeltaTooLarge { actual, max } => {
-                write!(f, "context_delta length {actual} exceeds maximum {max}")
-            }
-            Self::InvalidPatternId(_) => {
-                write!(f, "provider response contains an invalid pattern identifier")
-            }
-            Self::InvalidPatternVersion(raw) => {
-                write!(f, "pattern version {raw} is outside valid bounds (1..=65535)")
-            }
-            Self::InvalidInlineWorkflow(detail) => {
-                write!(f, "invalid inline workflow net: {detail}")
-            }
-        }
-    }
 }
 
 fn is_safe_json_error_summary(detail: &str) -> bool {
@@ -448,8 +431,6 @@ pub fn serde_json_error_summary(err: &serde_json::Error) -> String {
         format!("json {class} error at line {} column {}", err.line(), err.column())
     }
 }
-
-impl core::error::Error for ParseError {}
 
 /// Export the closed JSON Schema for [`ProviderResponseDto`] including the
 /// `symbiote-atlas` `Pattern` and `WorkflowNet` schema definitions.

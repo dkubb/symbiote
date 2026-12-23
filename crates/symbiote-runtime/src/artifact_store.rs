@@ -1,6 +1,5 @@
 //! Port 2 (`ArtifactStore`) contract, availability lookup, and pure in-memory store.
 
-use core::fmt;
 use std::collections::BTreeMap;
 
 use symbiote_kernel::DigestAlgorithm;
@@ -11,9 +10,10 @@ use crate::domain::{ArtifactDigest, ArtifactDigestError, ArtifactStatus};
 pub const DEFAULT_MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Typed error returned when an [`ArtifactStore::put`] call fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ArtifactStoreError {
     /// Payload size exceeded the store's configured byte limit.
+    #[error("artifact payload of {size} bytes exceeds limit of {max_bytes} bytes")]
     PayloadTooLarge {
         /// Actual payload byte length.
         size: usize,
@@ -21,24 +21,12 @@ pub enum ArtifactStoreError {
         max_bytes: usize,
     },
     /// Computed content digest violated [`ArtifactDigest`] validation.
+    #[error("invalid artifact digest: {0}")]
     InvalidDigest(ArtifactDigestError),
     /// Underlying artifact storage adapter failed with a diagnostic message.
+    #[error("artifact store backend error: {0}")]
     Backend(String),
 }
-
-impl fmt::Display for ArtifactStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PayloadTooLarge { size, max_bytes } => {
-                write!(f, "artifact payload of {size} bytes exceeds limit of {max_bytes} bytes")
-            }
-            Self::InvalidDigest(err) => write!(f, "invalid artifact digest: {err}"),
-            Self::Backend(message) => write!(f, "artifact store backend error: {message}"),
-        }
-    }
-}
-
-impl core::error::Error for ArtifactStoreError {}
 
 /// Result of looking up an artifact by [`ArtifactDigest`].
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,6 +1,5 @@
 //! Port 3 (`PatternCatalog` expansion bridge) and Port 4 (`WorkerPort`) contracts.
 
-use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
@@ -76,21 +75,12 @@ impl ExpansionProposal {
 }
 
 /// Typed error returned when [`WorkerPort::dispatch`] cannot accept a [`DispatchedJob`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkerError {
     /// Worker rejected the dispatched `Job` with a diagnostic explanation.
+    #[error("worker dispatch rejected: {0}")]
     DispatchRejected(String),
 }
-
-impl fmt::Display for WorkerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DispatchRejected(reason) => write!(f, "worker dispatch rejected: {reason}"),
-        }
-    }
-}
-
-impl core::error::Error for WorkerError {}
 
 /// Target routing identity of a `Job` awaiting durable deadline evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -467,14 +457,21 @@ pub struct SequencedWorkerReport<Item> {
 }
 
 /// Typed error returned when enqueueing an invalid or overflowing [`SequencedWorkerReport`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum ReportOrderError {
     /// Target `JobId` has not been dispatched or restored into this orderer yet.
+    #[error("worker report rejected for undispatched job {}", .job.as_u64())]
     UndispatchedJob {
         /// Undispatched target `JobId`.
         job: JobId,
     },
     /// Received sequence number is strictly less than the next expected sequence for `job`.
+    #[error(
+        "stale worker report sequence {} for job {} (expected >= {})",
+        .received.as_u64(),
+        .job.as_u64(),
+        .expected.as_u64()
+    )]
     StaleReportSeq {
         /// Target `JobId`.
         job: JobId,
@@ -484,6 +481,11 @@ pub enum ReportOrderError {
         received: JobReportSeq,
     },
     /// Received future sequence number is already buffered for `job`.
+    #[error(
+        "duplicate buffered worker report sequence {} for job {}",
+        .seq.as_u64(),
+        .job.as_u64()
+    )]
     DuplicateBufferedSeq {
         /// Target `JobId`.
         job: JobId,
@@ -491,6 +493,10 @@ pub enum ReportOrderError {
         seq: JobReportSeq,
     },
     /// Per-job out-of-order buffer reached [`MAX_OUT_OF_ORDER_REPORTS_PER_JOB`].
+    #[error(
+        "out-of-order worker report buffer limit ({max}) exceeded for job {}",
+        .job.as_u64()
+    )]
     BufferLimitExceeded {
         /// Target `JobId`.
         job: JobId,
@@ -498,6 +504,7 @@ pub enum ReportOrderError {
         max: usize,
     },
     /// Per-job sequence counter reached [`JobReportSeq::MAX`] and cannot advance further.
+    #[error("worker report sequence space exhausted for job {}", .job.as_u64())]
     SequenceExhausted {
         /// Target `JobId`.
         job: JobId,
@@ -552,39 +559,6 @@ pub fn verify_worker_session_context_match(
     }
     Ok(())
 }
-
-impl fmt::Display for ReportOrderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UndispatchedJob { job } => {
-                write!(f, "worker report rejected for undispatched job {}", job.as_u64())
-            }
-            Self::StaleReportSeq { job, expected, received } => write!(
-                f,
-                "stale worker report sequence {} for job {} (expected >= {})",
-                received.as_u64(),
-                job.as_u64(),
-                expected.as_u64()
-            ),
-            Self::DuplicateBufferedSeq { job, seq } => write!(
-                f,
-                "duplicate buffered worker report sequence {} for job {}",
-                seq.as_u64(),
-                job.as_u64()
-            ),
-            Self::BufferLimitExceeded { job, max } => write!(
-                f,
-                "out-of-order worker report buffer limit ({max}) exceeded for job {}",
-                job.as_u64()
-            ),
-            Self::SequenceExhausted { job } => {
-                write!(f, "worker report sequence space exhausted for job {}", job.as_u64())
-            }
-        }
-    }
-}
-
-impl core::error::Error for ReportOrderError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JobOrderState<Item> {

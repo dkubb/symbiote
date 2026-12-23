@@ -21,15 +21,28 @@ use crate::domain::{
 use crate::graph::{Connections, TaskGraph};
 use crate::net_size::{NetSize, NetSizeError};
 
+struct OutputPortOwnerDisplay<'a>(Option<&'a TaskId>);
+
+impl fmt::Display for OutputPortOwnerDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(id) => write!(f, "task `{}`", id.as_str()),
+            None => f.write_str("synthetic plan fork"),
+        }
+    }
+}
+
 /// Rejection returned when compiling a filtered `TaskGraph` into a `WorkflowNet` fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CompileError {
     /// Applying `filter` yielded zero tasks to compile.
+    #[error("filter `{}` selected zero tasks to compile", .filter.as_str())]
     EmptySubgraph {
         /// Filter that selected zero tasks.
         filter: PlanFilter,
     },
     /// Compiled `WorkflowNet` would require more than `MAX_PLACES` places.
+    #[error("compiled plan requires {required} places, exceeding maximum {max}")]
     PlaceLimitExceeded {
         /// Required `Place` count.
         required: usize,
@@ -37,6 +50,7 @@ pub enum CompileError {
         max: usize,
     },
     /// Compiled `WorkflowNet` would require more than `MAX_TRANSITIONS` transitions.
+    #[error("compiled plan requires {required} transitions, exceeding maximum {max}")]
     TransitionLimitExceeded {
         /// Required `Transition` count.
         required: usize,
@@ -44,6 +58,7 @@ pub enum CompileError {
         max: usize,
     },
     /// Synthetic `PlanJoin` requires more than `MAX_INPUT_PORTS` input ports.
+    #[error("synthetic plan join requires {count} input ports, exceeding maximum {max}")]
     InputPortLimitExceeded {
         /// Required input port count.
         count: usize,
@@ -51,6 +66,10 @@ pub enum CompileError {
         max: usize,
     },
     /// A task or synthetic `PlanFork` requires more than `MAX_OUTPUT_PLACES` output places.
+    #[error(
+        "{} requires {count} output places, exceeding maximum {max}",
+        OutputPortOwnerDisplay(.task_id.as_ref())
+    )]
     OutputPortLimitExceeded {
         /// Violating `TaskId`, or `None` when synthetic `PlanFork` exceeded the limit.
         task_id: Option<TaskId>,
@@ -60,53 +79,26 @@ pub enum CompileError {
         max: usize,
     },
     /// Underlying `Transition` validation failed.
+    #[error("transition validation failed: {0}")]
     Transition(TransitionError),
     /// Underlying `PetriNet` validation failed.
+    #[error("petri net validation failed: {0}")]
     PetriNet(PetriNetError),
     /// Underlying `WorkflowNet` validation failed.
+    #[error("workflow net validation failed: {0}")]
     WorkflowNet(WorkflowNetError),
 }
 
-impl fmt::Display for CompileError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptySubgraph { filter } => {
-                write!(f, "filter `{}` selected zero tasks to compile", filter.as_str())
-            }
-            Self::PlaceLimitExceeded { required, max } => {
-                write!(f, "compiled plan requires {required} places, exceeding maximum {max}")
-            }
-            Self::TransitionLimitExceeded { required, max } => {
-                write!(f, "compiled plan requires {required} transitions, exceeding maximum {max}")
-            }
-            Self::InputPortLimitExceeded { count, max } => write!(
-                f,
-                "synthetic plan join requires {count} input ports, exceeding maximum {max}"
-            ),
-            Self::OutputPortLimitExceeded { task_id, count, max } => match task_id {
-                Some(id) => write!(
-                    f,
-                    "task `{}` requires {count} output places, exceeding maximum {max}",
-                    id.as_str()
-                ),
-                None => write!(
-                    f,
-                    "synthetic plan fork requires {count} output places, exceeding maximum {max}"
-                ),
-            },
-            Self::Transition(err) => write!(f, "transition validation failed: {err}"),
-            Self::PetriNet(err) => write!(f, "petri net validation failed: {err}"),
-            Self::WorkflowNet(err) => write!(f, "workflow net validation failed: {err}"),
-        }
-    }
-}
-
-impl core::error::Error for CompileError {}
-
 /// Rejection returned when constructing or decoding a [`TaskBinding`] violates role invariants.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TaskBindingError {
     /// A synthetic `PlanFork` or `PlanJoin` binding carried the wrong reserved [`CapabilityId`].
+    #[error(
+        "synthetic `{}` binding requires capability {}, got {}",
+        .kind.as_str(),
+        .expected.as_u16(),
+        .actual.as_u16()
+    )]
     InvalidSyntheticCapability {
         /// Expected synthetic [`PlanStepKind`].
         kind: PlanStepKind,
@@ -116,10 +108,22 @@ pub enum TaskBindingError {
         actual: CapabilityId,
     },
     /// A `PlanStepKind::Task` binding carried a capability below [`FIRST_TASK_CAPABILITY_ID`].
+    #[error(
+        "task binding capability {} is below minimum task capability {FIRST_TASK_CAPABILITY_ID}",
+        .0.as_u16()
+    )]
     ReservedTaskCapability(CapabilityId),
     /// A `PlanStepKind::Task` binding carried a capability above [`LAST_TASK_CAPABILITY_ID`].
+    #[error(
+        "task binding capability {} exceeds maximum task capability {LAST_TASK_CAPABILITY_ID}",
+        .0.as_u16()
+    )]
     TaskCapabilityOutOfRange(CapabilityId),
     /// A `PlanStepKind::Task` binding declared more than [`MAX_DEPENDS_PER_TASK`] prerequisites.
+    #[error(
+        "task `{}` declares {count} dependencies, exceeding maximum {max}",
+        .task_id.as_str()
+    )]
     TooManyDependencies {
         /// Identifier of the violating task.
         task_id: TaskId,
@@ -129,15 +133,19 @@ pub enum TaskBindingError {
         max: usize,
     },
     /// A `PlanStepKind::Task` binding listed itself as a prerequisite.
+    #[error("task `{}` must not depend on itself", .0.as_str())]
     SelfDependency(TaskId),
     /// A binding repeated the same prerequisite [`TaskId`].
+    #[error("binding declares duplicate dependency `{}`", .0.as_str())]
     DuplicateDependency(TaskId),
     /// A `PlanStepKind::PlanJoin` binding declared fewer than two joined leaves.
+    #[error("synthetic plan join requires at least 2 leaves, got {count}")]
     TooFewJoinedLeaves {
         /// Number of supplied leaf identifiers.
         count: usize,
     },
     /// A `PlanStepKind::PlanJoin` binding exceeded [`MAX_INPUT_PORTS`] joined leaves.
+    #[error("synthetic plan join declares {count} leaves, exceeding maximum {max}")]
     TooManyJoinedLeaves {
         /// Number of supplied leaf identifiers.
         count: usize,
@@ -145,49 +153,6 @@ pub enum TaskBindingError {
         max: usize,
     },
 }
-
-impl fmt::Display for TaskBindingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidSyntheticCapability { kind, expected, actual } => write!(
-                f,
-                "synthetic `{}` binding requires capability {}, got {}",
-                kind.as_str(),
-                expected.as_u16(),
-                actual.as_u16()
-            ),
-            Self::ReservedTaskCapability(cap) => write!(
-                f,
-                "task binding capability {} is below minimum task capability {FIRST_TASK_CAPABILITY_ID}",
-                cap.as_u16()
-            ),
-            Self::TaskCapabilityOutOfRange(cap) => write!(
-                f,
-                "task binding capability {} exceeds maximum task capability {LAST_TASK_CAPABILITY_ID}",
-                cap.as_u16()
-            ),
-            Self::TooManyDependencies { task_id, count, max } => write!(
-                f,
-                "task `{}` declares {count} dependencies, exceeding maximum {max}",
-                task_id.as_str()
-            ),
-            Self::SelfDependency(id) => {
-                write!(f, "task `{}` must not depend on itself", id.as_str())
-            }
-            Self::DuplicateDependency(id) => {
-                write!(f, "binding declares duplicate dependency `{}`", id.as_str())
-            }
-            Self::TooFewJoinedLeaves { count } => {
-                write!(f, "synthetic plan join requires at least 2 leaves, got {count}")
-            }
-            Self::TooManyJoinedLeaves { count, max } => {
-                write!(f, "synthetic plan join declares {count} leaves, exceeding maximum {max}")
-            }
-        }
-    }
-}
-
-impl core::error::Error for TaskBindingError {}
 
 /// Validated ordered list of `2..=MAX_INPUT_PORTS` distinct leaf [`TaskId`]s
 /// synchronized by a synthetic `PlanJoin` transition.
