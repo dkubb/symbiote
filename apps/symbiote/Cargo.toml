@@ -58,6 +58,11 @@ path = "tests/integration/task_outcome.rs"
 name = "persisted_shape_snapshot"
 path = "tests/integration/persisted_shape_snapshot.rs"
 
+[[test]]
+name              = "app_dst"
+path              = "tests/integration/app_dst.rs"
+required-features = ["sim"]
+
 [dependencies]
 clap                 = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 ctrlc                = { version = "3.5", default-features = false, features = ["termination"] }

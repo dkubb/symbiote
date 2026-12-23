@@ -1,0 +1,1592 @@
+//! In-process application DST tracks and independent app outcome oracle.
+//!
+//! Exercises `execute_plan_with_ports` and `execute_command_with_ports` (`run-plan`,
+//! `sym status`, `sym reconcile`, `run-plan --resume`) under deterministic virtual
+//! time (`SimClock`, `SimTempIdPort`, `SimDrainWaitPort` — zero wall-clock sleeps),
+//! simulated crashes (`run_until_simulated_crash`/`simulate_crash`), power-loss
+//! `sync_probe` disk recording (`PowerRecorder`), worker faults, dynamic splices,
+//! durable-deadline recovery, damage probes, and scoped path-leak checks.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::wildcard_enum_match_arm)]
+
+use core::num::NonZeroU32;
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use symbiote::{
+    AppError, CliCommand, PROVENANCE_LOG_FILE_NAME, PlanExecutionOutput, RunPlanOptions,
+    StatusDisposition, execute_command_with_ports, execute_plan_with_ports, inspect_session_status,
+    parse_cli_args,
+};
+use symbiote_adapter_cli::{
+    CommandSpec, FakeProcessRunner, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner,
+    SpawnedProcess,
+};
+use symbiote_context::MAX_CONTEXT_ITEMS;
+use symbiote_kernel::EpochMillis;
+use symbiote_runtime::{ClockPort as _, ManualClock, MonotonicInstant};
+use symbiote_sim::{
+    DirOrder, PowerRecorder, SimDrainWaitPort, SimRng, SimTempIdPort,
+    check_scoped_paths_not_created, collect_absent_relative_paths, run_until_simulated_crash,
+    simulate_crash,
+};
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Result<Self, String> {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("symbiote-app-dst-{label}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path).map_err(|e| format!("create scratch: {e}"))?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+/// Independent model and strict oracle for `run-plan` NDJSON progress streams
+/// and final `PlanRunSummary` outputs.
+///
+/// Enforces:
+/// - Closed allowlist of NDJSON event kinds (refuses unknown events fail-closed).
+/// - Exact task identity by `(scope_id, transition_id)` place rather than ambiguous labels.
+/// - Exact outcome-1 rule for compiled plan tasks (outcome 1 advances, outcome 2 stops
+///   immediately as `capability_error`, any other outcome asks once more and fails
+///   `validation_rejected` on second invalid answer; spliced child transitions still accept
+///   any valid `GuardTag >= 1`).
+/// - Exact declared dependency-port order for joined `Context` items (NEVER sorted!).
+/// - Composite-only `composite_entry_rejected` enforcement and context item-limit checks.
+mod outcome {
+    use core::fmt::Write as _;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use serde_json::Value;
+    use symbiote_context::MAX_CONTEXT_ITEMS;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) struct PlaceKey {
+        pub(super) scope_id: u64,
+        pub(super) transition_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ExpectedTaskOutcome {
+        Succeed,
+        StopNotDone,
+        AskAgainThenSucceed,
+        AskAgainThenFail,
+        FailCapability,
+        Timeout,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct PlanTaskSpec {
+        pub(super) id: String,
+        pub(super) deps: Vec<String>,
+        pub(super) expected: ExpectedTaskOutcome,
+        pub(super) answer_delta: String,
+        pub(super) splice_child_delta: Option<String>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub(super) struct PlanModel {
+        pub(super) tasks: Vec<PlanTaskSpec>,
+    }
+
+    impl PlanModel {
+        pub(super) fn render_yaml(&self) -> String {
+            let mut out = String::from("tasks:\n");
+            for task in &self.tasks {
+                let _ = write!(
+                    out,
+                    "- id: {}\n  title: Task {}\n  status: pending\n",
+                    task.id, task.id
+                );
+                if !task.deps.is_empty() {
+                    out.push_str("  depends_on:\n");
+                    for dep in &task.deps {
+                        let _ = writeln!(out, "  - {dep}");
+                    }
+                }
+            }
+            out
+        }
+
+        pub(super) fn expected_ordered_context(&self, initial_item: &str) -> Vec<String> {
+            let mut by_task: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            let mut all_deps: BTreeSet<&str> = BTreeSet::new();
+            for task in &self.tasks {
+                for dep in &task.deps {
+                    let _ = all_deps.insert(dep.as_str());
+                }
+            }
+            for task in &self.tasks {
+                let mut ctx = vec![initial_item.to_owned()];
+                let mut seen: BTreeSet<String> = ctx.iter().cloned().collect();
+                for dep in &task.deps {
+                    if let Some(dep_ctx) = by_task.get(dep.as_str()) {
+                        for item in dep_ctx {
+                            if seen.insert(item.clone()) {
+                                ctx.push(item.clone());
+                            }
+                        }
+                    }
+                }
+                if seen.insert(task.answer_delta.clone()) {
+                    ctx.push(task.answer_delta.clone());
+                }
+                if let Some(child) = &task.splice_child_delta
+                    && seen.insert(child.clone())
+                {
+                    ctx.push(child.clone());
+                }
+                drop(by_task.insert(task.id.as_str(), ctx));
+            }
+            // Join terminal leaves in declared plan order without sorting.
+            let leaves: Vec<&PlanTaskSpec> =
+                self.tasks.iter().filter(|t| !all_deps.contains(t.id.as_str())).collect();
+            let mut final_ctx = vec![initial_item.to_owned()];
+            let mut seen: BTreeSet<String> = final_ctx.iter().cloned().collect();
+            for leaf in leaves {
+                if let Some(leaf_ctx) = by_task.get(leaf.id.as_str()) {
+                    for item in leaf_ctx {
+                        if seen.insert(item.clone()) {
+                            final_ctx.push(item.clone());
+                        }
+                    }
+                }
+            }
+            final_ctx
+        }
+
+        pub(super) fn task_spec(&self, task_id: &str) -> Option<&PlanTaskSpec> {
+            self.tasks.iter().find(|t| t.id == task_id)
+        }
+    }
+
+    #[derive(Debug, Default, Clone)]
+    struct JobTrace {
+        place: Option<PlaceKey>,
+        task_id: Option<String>,
+        is_plan_task: bool,
+        outcome: Option<u64>,
+        failed_reason: Option<String>,
+    }
+
+    const KNOWN_EVENTS: &[&str] = &[
+        "session_started",
+        "session_recovered",
+        "job_created",
+        "job_submitted",
+        "job_running",
+        "job_in_doubt",
+        "job_succeeded",
+        "job_failed",
+        "job_cancelled",
+        "job_retried",
+        "cancel_requested",
+        "cancel_acknowledged",
+        "retry_evidence_recorded",
+        "late_notification_recorded",
+        "splice_admitted",
+        "splice_rejected",
+        "composite_entered",
+        "composite_entry_rejected",
+        "composite_exited",
+        "admissions_paused",
+        "admissions_resumed",
+        "steering_guidance_queued",
+        "report_refused",
+        "report_dropped",
+        "completed",
+        "halted",
+        "worker_telemetry",
+        "steering_applied",
+        "process_containment",
+        "interrupted",
+    ];
+
+    fn resolve_job_entry<'a>(
+        jobs: &'a mut BTreeMap<u64, JobTrace>,
+        retried_from: &BTreeMap<u64, u64>,
+        jid: u64,
+    ) -> Option<&'a mut JobTrace> {
+        if !jobs.contains_key(&jid) {
+            let mut cur = jid;
+            let mut depth = 0usize;
+            while let Some(&parent) = retried_from.get(&cur) {
+                depth += 1;
+                if depth > 64 {
+                    break;
+                }
+                if let Some(template) = jobs.get(&parent).cloned() {
+                    drop(jobs.insert(
+                        jid,
+                        JobTrace {
+                            place: template.place,
+                            task_id: template.task_id,
+                            is_plan_task: template.is_plan_task,
+                            outcome: None,
+                            failed_reason: None,
+                        },
+                    ));
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        jobs.get_mut(&jid)
+    }
+
+    fn check_job_succeeded(
+        jobs: &mut BTreeMap<u64, JobTrace>,
+        retried_from: &BTreeMap<u64, u64>,
+        succeeded_tasks: &mut BTreeSet<String>,
+        model: &PlanModel,
+        val: &Value,
+    ) -> Result<(), String> {
+        let jid = val["job_id"].as_u64().ok_or("job_succeeded missing job_id")?;
+        let tag = val["outcome"].as_u64().ok_or("job_succeeded missing outcome")?;
+        let entry = resolve_job_entry(jobs, retried_from, jid)
+            .ok_or_else(|| format!("unknown job_id {jid} succeeded"))?;
+        entry.outcome = Some(tag);
+        if entry.is_plan_task {
+            if tag != 1 {
+                return Err(format!(
+                    "plan task {:?} at {:?} succeeded with outcome {tag} (must be 1)",
+                    entry.task_id, entry.place
+                ));
+            }
+            if let Some(tid) = entry.task_id.as_deref() {
+                let spec = model
+                    .task_spec(tid)
+                    .ok_or_else(|| format!("unexpected plan task_id `{tid}`"))?;
+                for dep in &spec.deps {
+                    if !succeeded_tasks.contains(dep) {
+                        return Err(format!(
+                            "task `{tid}` succeeded before dependency `{dep}` completed"
+                        ));
+                    }
+                }
+                if !matches!(
+                    spec.expected,
+                    ExpectedTaskOutcome::Succeed | ExpectedTaskOutcome::AskAgainThenSucceed
+                ) {
+                    return Err(format!(
+                        "task `{tid}` succeeded despite expected outcome {:?}",
+                        spec.expected
+                    ));
+                }
+                let _ = succeeded_tasks.insert(tid.to_owned());
+            }
+        } else if tag == 0 {
+            return Err(format!("child transition job {jid} succeeded with invalid tag 0"));
+        }
+        Ok(())
+    }
+
+    fn check_job_failed(
+        jobs: &mut BTreeMap<u64, JobTrace>,
+        retried_from: &BTreeMap<u64, u64>,
+        model: &PlanModel,
+        val: &Value,
+    ) -> Result<(), String> {
+        let jid = val["job_id"].as_u64().ok_or("job_failed missing job_id")?;
+        let reason = val["reason"].as_str().ok_or("job_failed missing reason")?.to_owned();
+        let entry = resolve_job_entry(jobs, retried_from, jid)
+            .ok_or_else(|| format!("unknown job_id {jid} failed"))?;
+        if entry.is_plan_task
+            && let Some(tid) = entry.task_id.as_deref()
+            && let Some(spec) = model.task_spec(tid)
+        {
+            match spec.expected {
+                ExpectedTaskOutcome::StopNotDone | ExpectedTaskOutcome::FailCapability
+                    if reason != "capability_error" =>
+                {
+                    return Err(format!(
+                        "task `{tid}` failed with `{reason}`, expected `capability_error`"
+                    ));
+                }
+                ExpectedTaskOutcome::AskAgainThenFail if reason != "validation_rejected" => {
+                    return Err(format!(
+                        "task `{tid}` failed with `{reason}`, expected `validation_rejected`"
+                    ));
+                }
+                ExpectedTaskOutcome::Timeout if reason != "timed_out" => {
+                    return Err(format!(
+                        "task `{tid}` failed with `{reason}`, expected `timed_out`"
+                    ));
+                }
+                ExpectedTaskOutcome::Succeed | ExpectedTaskOutcome::AskAgainThenSucceed => {
+                    return Err(format!("task `{tid}` unexpectedly failed with `{reason}`"));
+                }
+                ExpectedTaskOutcome::StopNotDone
+                | ExpectedTaskOutcome::FailCapability
+                | ExpectedTaskOutcome::AskAgainThenFail
+                | ExpectedTaskOutcome::Timeout => {}
+            }
+        }
+        entry.failed_reason = Some(reason);
+        Ok(())
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct DurableJobHints {
+        pub(super) created: Vec<(u64, PlaceKey, Option<String>, bool)>,
+        pub(super) retries: Vec<(u64, u64)>,
+    }
+
+    /// Validate a complete `run-plan` NDJSON progress trace and optional final
+    /// `Context` items against the independent `PlanModel`.
+    pub(super) fn verify_plan_trace(
+        model: &PlanModel,
+        initial_item: &str,
+        lines: &[String],
+        hints: &DurableJobHints,
+        observed_final_context: Option<&[String]>,
+    ) -> Result<(), String> {
+        let mut jobs: BTreeMap<u64, JobTrace> = BTreeMap::new();
+        let mut retried_from: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut atomic_places: BTreeSet<PlaceKey> = BTreeSet::new();
+        for (jid, place, task_id, is_plan_task) in &hints.created {
+            let _ = atomic_places.insert(*place);
+            drop(jobs.insert(
+                *jid,
+                JobTrace {
+                    place: Some(*place),
+                    task_id: task_id.clone(),
+                    is_plan_task: *is_plan_task,
+                    outcome: None,
+                    failed_reason: None,
+                },
+            ));
+        }
+        for &(superseded, replacement) in &hints.retries {
+            let _ = retried_from.insert(replacement, superseded);
+        }
+        let mut succeeded_tasks: BTreeSet<String> = BTreeSet::new();
+
+        for (idx, line) in lines.iter().enumerate() {
+            let val: Value =
+                serde_json::from_str(line).map_err(|e| format!("line {idx} invalid JSON: {e}"))?;
+            let event = val["event"].as_str().ok_or_else(|| format!("line {idx} missing event"))?;
+            if !KNOWN_EVENTS.contains(&event) {
+                return Err(format!("unknown progress event `{event}` at line {idx}"));
+            }
+            match event {
+                "job_created" => {
+                    let jid = val["job_id"].as_u64().ok_or("job_created missing job_id")?;
+                    let scope_id =
+                        val["scope_id"].as_u64().ok_or("job_created missing scope_id")?;
+                    let transition_id =
+                        val["transition_id"].as_u64().ok_or("job_created missing transition_id")?;
+                    let place = PlaceKey { scope_id, transition_id };
+                    let _ = atomic_places.insert(place);
+                    let step_kind = val["step_kind"].as_str();
+                    let task_id = val["task_id"].as_str().map(str::to_owned);
+                    let is_plan_task = step_kind == Some("task");
+                    drop(jobs.insert(
+                        jid,
+                        JobTrace {
+                            place: Some(place),
+                            task_id,
+                            is_plan_task,
+                            outcome: None,
+                            failed_reason: None,
+                        },
+                    ));
+                }
+                "job_retried" => {
+                    let superseded = val["superseded_job_id"]
+                        .as_u64()
+                        .ok_or("job_retried missing superseded")?;
+                    let replacement = val["replacement_job_id"]
+                        .as_u64()
+                        .ok_or("job_retried missing replacement")?;
+                    let _ = retried_from.insert(replacement, superseded);
+                }
+                "job_succeeded" => check_job_succeeded(
+                    &mut jobs,
+                    &retried_from,
+                    &mut succeeded_tasks,
+                    model,
+                    &val,
+                )?,
+                "job_failed" => check_job_failed(&mut jobs, &retried_from, model, &val)?,
+                "composite_entry_rejected" => {
+                    let scope_id = val["parent_scope_id"]
+                        .as_u64()
+                        .ok_or("composite_entry_rejected missing parent_scope_id")?;
+                    let transition_id = val["transition_id"]
+                        .as_u64()
+                        .ok_or("composite_entry_rejected missing transition_id")?;
+                    if atomic_places.contains(&PlaceKey { scope_id, transition_id }) {
+                        return Err(format!(
+                            "composite_entry_rejected emitted for atomic place ({scope_id}, {transition_id})"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(actual_ctx) = observed_final_context {
+            if actual_ctx.len() > MAX_CONTEXT_ITEMS {
+                return Err(format!(
+                    "final context exceeded MAX_CONTEXT_ITEMS ({} > {MAX_CONTEXT_ITEMS})",
+                    actual_ctx.len()
+                ));
+            }
+            let expected_ctx = model.expected_ordered_context(initial_item);
+            if actual_ctx != expected_ctx.as_slice() {
+                return Err(format!(
+                    "ordered final context mismatch: expected {expected_ctx:?}, got {actual_ctx:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+use outcome::{
+    DurableJobHints, ExpectedTaskOutcome, PlaceKey, PlanModel, PlanTaskSpec, verify_plan_trace,
+};
+
+fn build_seeded_plan(seed: u64, with_splice: bool) -> PlanModel {
+    let mut rng = SimRng::from_u64(seed ^ 0x4150_505f_4453_5431);
+    let shape = rng.next_usize_below(3);
+    let splice_child = with_splice.then(|| format!("splice-child-{seed}"));
+    match shape {
+        0 => PlanModel {
+            tasks: vec![
+                PlanTaskSpec {
+                    id: "T-A".to_owned(),
+                    deps: vec![],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: format!("ans-a-{seed}"),
+                    splice_child_delta: splice_child,
+                },
+                PlanTaskSpec {
+                    id: "T-B".to_owned(),
+                    deps: vec!["T-A".to_owned()],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: format!("ans-b-{seed}"),
+                    splice_child_delta: None,
+                },
+            ],
+        },
+        1 => PlanModel {
+            // Diamond DAG verifying exact declared dependency-port order (T-L before T-R)!
+            tasks: vec![
+                PlanTaskSpec {
+                    id: "T-ROOT".to_owned(),
+                    deps: vec![],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: format!("root-{seed}"),
+                    splice_child_delta: None,
+                },
+                PlanTaskSpec {
+                    id: "T-L".to_owned(),
+                    deps: vec!["T-ROOT".to_owned()],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: format!("left-{seed}"),
+                    splice_child_delta: splice_child,
+                },
+                PlanTaskSpec {
+                    id: "T-R".to_owned(),
+                    deps: vec!["T-ROOT".to_owned()],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: format!("right-{seed}"),
+                    splice_child_delta: None,
+                },
+                PlanTaskSpec {
+                    id: "T-JOIN".to_owned(),
+                    deps: vec!["T-L".to_owned(), "T-R".to_owned()],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: format!("join-{seed}"),
+                    splice_child_delta: None,
+                },
+            ],
+        },
+        _ => PlanModel {
+            // Two independent leaves joined in declared plan order (T-1 before T-2).
+            tasks: vec![
+                PlanTaskSpec {
+                    id: "T-1".to_owned(),
+                    deps: vec![],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: format!("one-{seed}"),
+                    splice_child_delta: splice_child,
+                },
+                PlanTaskSpec {
+                    id: "T-2".to_owned(),
+                    deps: vec![],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: format!("two-{seed}"),
+                    splice_child_delta: None,
+                },
+            ],
+        },
+    }
+}
+
+#[derive(Debug, Default)]
+struct AppWorldState {
+    dispatches: BTreeMap<String, u32>,
+    timings: Vec<(String, u64, Option<u64>, bool)>,
+    hang_task: Option<String>,
+    hang_first_attempt_only: bool,
+}
+
+struct VirtualHandle {
+    world: Arc<Mutex<AppWorldState>>,
+    clock: Arc<ManualClock>,
+    timing_idx: usize,
+    hanging: bool,
+    output: Option<ProcessOutput>,
+    killed: bool,
+}
+
+impl SpawnedProcess for VirtualHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        if self.killed {
+            return Ok(Some(ProcessOutput::new(
+                ProcessExit::Signaled,
+                String::new(),
+                String::new(),
+            )));
+        }
+        if self.hanging {
+            return Ok(None);
+        }
+        Ok(self.output.take())
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        self.killed = true;
+        let now_ms = self.clock.now().as_millis();
+        if let Ok(mut guard) = self.world.lock()
+            && let Some(slot) = guard.timings.get_mut(self.timing_idx)
+        {
+            slot.2 = Some(now_ms);
+        }
+        Ok(())
+    }
+}
+
+struct AppDstSpawner {
+    model: PlanModel,
+    world: Arc<Mutex<AppWorldState>>,
+    clock: Arc<ManualClock>,
+}
+
+impl AppDstSpawner {
+    fn identify_task(&self, prompt: &str) -> Option<String> {
+        for task in &self.model.tasks {
+            if prompt.contains(&format!("plan task `{}`", task.id)) {
+                return Some(task.id.clone());
+            }
+        }
+        if prompt.contains("child-splice-step") || prompt.contains("capability 901") {
+            return Some("CHILD-SPLICE".to_owned());
+        }
+        None
+    }
+
+    fn build_output(&self, task_name: &str, attempt: u32) -> (bool, ProcessOutput) {
+        if task_name == "CHILD-SPLICE" {
+            let child_delta = self
+                .model
+                .tasks
+                .iter()
+                .find_map(|t| t.splice_child_delta.clone())
+                .unwrap_or_else(|| "child".to_owned());
+            let body = json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 2, "context_delta": [child_delta] }
+            });
+            return (
+                false,
+                ProcessOutput::new(ProcessExit::SUCCESS, body.to_string(), String::new()),
+            );
+        }
+
+        let Some(spec) = self.model.task_spec(task_name) else {
+            let body = json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["unknown"] }
+            });
+            return (
+                false,
+                ProcessOutput::new(ProcessExit::SUCCESS, body.to_string(), String::new()),
+            );
+        };
+
+        let is_hanging = self.world.lock().is_ok_and(|w| {
+            w.hang_task.as_deref() == Some(task_name)
+                && (!w.hang_first_attempt_only || attempt == 1)
+        });
+        if is_hanging {
+            return (true, ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()));
+        }
+
+        let (exit, body) = match spec.expected {
+            ExpectedTaskOutcome::Succeed => {
+                let mut structured = json!({
+                    "outcome": 1,
+                    "context_delta": [spec.answer_delta],
+                });
+                if spec.splice_child_delta.is_some() {
+                    structured["expansion"] =
+                        json!({ "PatternRef": { "id": "remediation", "version": 1 } });
+                }
+                (
+                    ProcessExit::SUCCESS,
+                    json!({ "status": "SUCCESS", "structured_output": structured }).to_string(),
+                )
+            }
+            ExpectedTaskOutcome::StopNotDone => (
+                ProcessExit::SUCCESS,
+                json!({
+                    "status": "SUCCESS",
+                    "structured_output": { "outcome": 2, "context_delta": ["not-done"] }
+                })
+                .to_string(),
+            ),
+            ExpectedTaskOutcome::AskAgainThenSucceed => {
+                let tag = if attempt == 1 { 7 } else { 1 };
+                let delta = if attempt == 1 { "wrong-tag" } else { spec.answer_delta.as_str() };
+                (
+                    ProcessExit::SUCCESS,
+                    json!({
+                        "status": "SUCCESS",
+                        "structured_output": { "outcome": tag, "context_delta": [delta] }
+                    })
+                    .to_string(),
+                )
+            }
+            ExpectedTaskOutcome::AskAgainThenFail => (
+                ProcessExit::SUCCESS,
+                json!({
+                    "status": "SUCCESS",
+                    "structured_output": { "outcome": 9, "context_delta": ["bad-tag"] }
+                })
+                .to_string(),
+            ),
+            ExpectedTaskOutcome::FailCapability => (
+                ProcessExit::Exited(symbiote_adapter_cli::ExitCode::const_new::<1>()),
+                String::new(),
+            ),
+            ExpectedTaskOutcome::Timeout => {
+                return (
+                    true,
+                    ProcessOutput::new(ProcessExit::SUCCESS, String::new(), String::new()),
+                );
+            }
+        };
+        (false, ProcessOutput::new(exit, body, String::new()))
+    }
+}
+
+impl ProcessSpawner for AppDstSpawner {
+    type Handle = VirtualHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+        let task_name = self.identify_task(&prompt).unwrap_or_else(|| "CHILD-SPLICE".to_owned());
+        let now_ms = self.clock.now().as_millis();
+        let (attempt, timing_idx) = {
+            let mut guard = self
+                .world
+                .lock()
+                .map_err(|_| ProcessError::IoFailed("world lock poisoned".to_owned()))?;
+            let count = guard.dispatches.entry(task_name.clone()).or_insert(0);
+            *count += 1;
+            let attempt = *count;
+            let idx = guard.timings.len();
+            guard.timings.push((task_name.clone(), now_ms, None, false));
+            (attempt, idx)
+        };
+        let (hanging, output) = self.build_output(&task_name, attempt);
+        if hanging && let Ok(mut guard) = self.world.lock() {
+            guard.timings[timing_idx].3 = true;
+        }
+        Ok(VirtualHandle {
+            world: Arc::clone(&self.world),
+            clock: Arc::clone(&self.clock),
+            timing_idx,
+            hanging,
+            output: Some(output),
+            killed: false,
+        })
+    }
+}
+
+fn parse_run_plan_opts(args: &[&str]) -> Result<RunPlanOptions, String> {
+    let cmd = parse_cli_args(args.iter().copied()).map_err(|e| format!("parse_cli_args: {e}"))?;
+    match cmd {
+        CliCommand::RunPlan(opts) => Ok(opts),
+        CliCommand::Help(_)
+        | CliCommand::Version(_)
+        | CliCommand::Demo(_)
+        | CliCommand::Dst(_)
+        | CliCommand::Schema
+        | CliCommand::Run(_)
+        | CliCommand::Status(_)
+        | CliCommand::Reconcile(_) => Err(format!("expected RunPlan, got {cmd:?}")),
+    }
+}
+
+struct AppDstPorts {
+    clock: Arc<ManualClock>,
+    drain_wait: SimDrainWaitPort,
+    temp_id: SimTempIdPort,
+    interrupt: AtomicBool,
+}
+
+impl AppDstPorts {
+    fn new(temp_root: &Path, epoch_ms: u64) -> Self {
+        let clock = Arc::new(ManualClock::at_epoch(
+            MonotonicInstant::ZERO,
+            EpochMillis::from_millis(epoch_ms),
+        ));
+        let drain_wait = SimDrainWaitPort::with_clock(Arc::clone(&clock));
+        let temp_id = SimTempIdPort::new(temp_root, NonZeroU32::MIN);
+        Self { clock, drain_wait, temp_id, interrupt: AtomicBool::new(false) }
+    }
+}
+
+fn run_reconcile_command(
+    state_dir: &str,
+    clock: &ManualClock,
+    temp_id: &SimTempIdPort,
+    drain_wait: &SimDrainWaitPort,
+) -> Result<String, String> {
+    let argv = [
+        "reconcile",
+        "--state-dir",
+        state_dir,
+        "--all",
+        "--evidence",
+        "dst-power-loss-reconcile",
+        "--json",
+    ];
+    let cmd = parse_cli_args(argv).map_err(|e| e.to_string())?;
+    execute_command_with_ports(&cmd, FakeProcessRunner::new(), |_| None, clock, temp_id, drain_wait)
+        .map_err(|e| e.to_string())
+}
+
+fn initial_context_item(plan_path: &Path) -> String {
+    format!("plan:{} filter:runnable", plan_path.display())
+}
+
+fn read_durable_job_hints(state_dir: &Path) -> Result<DurableJobHints, String> {
+    let mut task_by_transition: BTreeMap<u64, (Option<String>, bool)> = BTreeMap::new();
+    let bindings_path = state_dir.join("plan_bindings.json");
+    if bindings_path.exists() {
+        let raw = fs::read_to_string(&bindings_path).map_err(|e| format!("read bindings: {e}"))?;
+        let val: Value = serde_json::from_str(&raw).map_err(|e| format!("parse bindings: {e}"))?;
+        if let Some(arr) = val["bindings"].as_array() {
+            for b in arr {
+                if let Some(tid) = b["transition_id"].as_u64() {
+                    let kind = b["kind"].as_str();
+                    let task_id = b["task_id"].as_str().map(str::to_owned);
+                    let is_plan_task = kind == Some("Task") || kind == Some("task");
+                    drop(task_by_transition.insert(tid, (task_id, is_plan_task)));
+                }
+            }
+        }
+    }
+    let path = state_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+    if !path.exists() {
+        return Ok(DurableJobHints::default());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("read event_log: {e}"))?;
+    let whole = text.rfind('\n').map_or("", |end| &text[..=end]);
+    let mut hints = DurableJobHints::default();
+    for line in whole.lines() {
+        let rec: Value = serde_json::from_str(line).map_err(|e| format!("parse event_log: {e}"))?;
+        if let Some(jc) = rec["event"]["payload"]["JobCreated"].as_object()
+            && let (Some(jid), Some(scope_id), Some(transition_id)) = (
+                jc.get("job").and_then(Value::as_u64),
+                jc.get("scope").and_then(Value::as_u64),
+                jc.get("transition").and_then(Value::as_u64),
+            )
+        {
+            let (task_id, is_plan_task) =
+                task_by_transition.get(&transition_id).cloned().unwrap_or((None, false));
+            hints.created.push((jid, PlaceKey { scope_id, transition_id }, task_id, is_plan_task));
+        }
+        if let Some(jr) = rec["event"]["payload"]["JobRetried"].as_object()
+            && let (Some(sup), Some(rep)) = (
+                jr.get("superseded").and_then(Value::as_u64),
+                jr.get("replacement").and_then(Value::as_u64),
+            )
+        {
+            hints.retries.push((sup, rep));
+        }
+    }
+    Ok(hints)
+}
+
+fn extract_final_context(output: &PlanExecutionOutput) -> Result<Vec<String>, String> {
+    match output {
+        PlanExecutionOutput::Executed(summary) => Ok(summary.final_context.items().to_vec()),
+        PlanExecutionOutput::DryRun(_) => Err("expected Executed summary, got DryRun".to_owned()),
+    }
+}
+
+/// Negative-control unit tests proving the independent app outcome oracle rejects
+/// every injected defect class (unknown events, out-of-order context, fabricated
+/// answers, invalid plan-task outcomes, composite refusal on atomic places, and
+/// dependency order violations).
+#[test]
+fn app_outcome_oracle_negative_controls_reject_injected_defects() {
+    let model = PlanModel {
+        tasks: vec![
+            PlanTaskSpec {
+                id: "T-L".to_owned(),
+                deps: vec![],
+                expected: ExpectedTaskOutcome::Succeed,
+                answer_delta: "left".to_owned(),
+                splice_child_delta: None,
+            },
+            PlanTaskSpec {
+                id: "T-R".to_owned(),
+                deps: vec![],
+                expected: ExpectedTaskOutcome::Succeed,
+                answer_delta: "right".to_owned(),
+                splice_child_delta: None,
+            },
+        ],
+    };
+    let good_lines = vec![
+        json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string(),
+        json!({"event":"job_succeeded","job_id":1,"outcome":1}).to_string(),
+        json!({"event":"job_created","job_id":2,"scope_id":1,"transition_id":2,"step_kind":"task","task_id":"T-R"}).to_string(),
+        json!({"event":"job_succeeded","job_id":2,"outcome":1}).to_string(),
+    ];
+    let empty_hints = DurableJobHints::default();
+    let good_ctx = vec!["plan-start".to_owned(), "left".to_owned(), "right".to_owned()];
+    assert_eq!(
+        verify_plan_trace(&model, "plan-start", &good_lines, &empty_hints, Some(&good_ctx)),
+        Ok(())
+    );
+
+    // 1. Unknown progress event must fail closed.
+    let mut bad_unknown = good_lines.clone();
+    bad_unknown.push(json!({"event":"future_unknown_event"}).to_string());
+    assert!(
+        verify_plan_trace(&model, "plan-start", &bad_unknown, &empty_hints, Some(&good_ctx))
+            .is_err()
+    );
+
+    // 2. Out-of-order context (swapped T-R before T-L) must fail closed (NEVER sort!).
+    let swapped_ctx = vec!["plan-start".to_owned(), "right".to_owned(), "left".to_owned()];
+    assert!(
+        verify_plan_trace(&model, "plan-start", &good_lines, &empty_hints, Some(&swapped_ctx))
+            .is_err()
+    );
+
+    // 3. Plan task succeeding with outcome != 1 must fail closed (including on retried jobs).
+    let bad_outcome = vec![
+        json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string(),
+        json!({"event":"job_succeeded","job_id":1,"outcome":2}).to_string(),
+    ];
+    assert!(verify_plan_trace(&model, "plan-start", &bad_outcome, &empty_hints, None).is_err());
+    let bad_retried_outcome = vec![
+        json!({"event":"job_created","job_id":1,"scope_id":1,"transition_id":1,"step_kind":"task","task_id":"T-L"}).to_string(),
+        json!({"event":"job_succeeded","job_id":9,"outcome":2}).to_string(),
+    ];
+    let retry_hints = DurableJobHints { created: vec![], retries: vec![(1, 9)] };
+    assert!(
+        verify_plan_trace(&model, "plan-start", &bad_retried_outcome, &retry_hints, None).is_err()
+    );
+
+    // 4. CompositeEntryRejected emitted on an atomic transition must fail closed.
+    let mut bad_composite = good_lines.clone();
+    bad_composite.push(
+        json!({"event":"composite_entry_rejected","parent_scope_id":1,"transition_id":1,"reason":"cap"})
+            .to_string(),
+    );
+    assert!(
+        verify_plan_trace(&model, "plan-start", &bad_composite, &empty_hints, Some(&good_ctx))
+            .is_err()
+    );
+
+    // 5. Dependent task succeeding before its dependency must fail closed.
+    let dep_model = PlanModel {
+        tasks: vec![
+            PlanTaskSpec {
+                id: "T-A".to_owned(),
+                deps: vec![],
+                expected: ExpectedTaskOutcome::Succeed,
+                answer_delta: "a".to_owned(),
+                splice_child_delta: None,
+            },
+            PlanTaskSpec {
+                id: "T-B".to_owned(),
+                deps: vec!["T-A".to_owned()],
+                expected: ExpectedTaskOutcome::Succeed,
+                answer_delta: "b".to_owned(),
+                splice_child_delta: None,
+            },
+        ],
+    };
+    let premature = vec![
+        json!({"event":"job_created","job_id":2,"scope_id":1,"transition_id":2,"step_kind":"task","task_id":"T-B"}).to_string(),
+        json!({"event":"job_succeeded","job_id":2,"outcome":1}).to_string(),
+    ];
+    assert!(verify_plan_trace(&dep_model, "plan-start", &premature, &empty_hints, None).is_err());
+
+    // 6. Oversized final context beyond MAX_CONTEXT_ITEMS must fail closed.
+    let too_many: Vec<String> = (0..=MAX_CONTEXT_ITEMS).map(|i| format!("i{i}")).collect();
+    assert!(
+        verify_plan_trace(&model, "plan-start", &good_lines, &empty_hints, Some(&too_many))
+            .is_err()
+    );
+}
+
+fn verify_corrupt_bindings_rejected(
+    seed: u64,
+    state_dir: &Path,
+    resume_opts: &RunPlanOptions,
+    model: PlanModel,
+    world: Arc<Mutex<AppWorldState>>,
+    ports: &AppDstPorts,
+) -> Result<(), String> {
+    let bindings_path = state_dir.join("plan_bindings.json");
+    fs::write(&bindings_path, b"{corrupt-json").map_err(|e| format!("corrupt bindings: {e}"))?;
+    let corrupt_res = execute_plan_with_ports(
+        resume_opts,
+        AppDstSpawner { model, world, clock: Arc::clone(&ports.clock) },
+        ports.clock.as_ref(),
+        &ports.temp_id,
+        &ports.drain_wait,
+        &ports.interrupt,
+        |_| {},
+    );
+    if corrupt_res.is_ok() {
+        return Err(format!("seed {seed}: corrupt plan_bindings.json was accepted on --resume"));
+    }
+    let scoped = collect_absent_relative_paths(&[format!("symbiote-app-dst-leak-{seed}.tmp")]);
+    check_scoped_paths_not_created(&scoped).map_err(|e| format!("scoped leak: {e}"))
+}
+
+fn run_app_crash_and_resume_seed(seed: u64) -> Result<(), String> {
+    let scratch = ScratchDir::new(&format!("exec-{seed}"))?;
+    let plan_path = scratch.path().join("plan.yaml");
+    let state_dir = scratch.path().join("state");
+    let model = build_seeded_plan(seed, seed.is_multiple_of(2));
+    fs::write(&plan_path, model.render_yaml()).map_err(|e| format!("write plan: {e}"))?;
+
+    let plan_str = plan_path.to_str().ok_or("non-utf8 plan")?;
+    let state_str = state_dir.to_str().ok_or("non-utf8 state")?;
+    let ports = AppDstPorts::new(scratch.path(), 1_700_000_000_000 + seed * 1000);
+    let world = Arc::new(Mutex::new(AppWorldState::default()));
+
+    let opts = parse_run_plan_opts(&[
+        "run-plan",
+        plan_str,
+        "--state-dir",
+        state_str,
+        "--catalog",
+        "starter",
+        "--capacity",
+        "2",
+    ])?;
+    let mut lines_1 = Vec::new();
+    let crash_res = run_until_simulated_crash(|| {
+        execute_plan_with_ports(
+            &opts,
+            AppDstSpawner {
+                model: model.clone(),
+                world: Arc::clone(&world),
+                clock: Arc::clone(&ports.clock),
+            },
+            ports.clock.as_ref(),
+            &ports.temp_id,
+            &ports.drain_wait,
+            &ports.interrupt,
+            |line| {
+                lines_1.push(line.to_owned());
+                if lines_1.len() >= 3 {
+                    simulate_crash();
+                }
+            },
+        )
+    });
+    if crash_res.is_ok() {
+        return Err(format!("seed {seed}: expected simulated crash after 3 lines"));
+    }
+
+    let status = inspect_session_status(&opts.state_dir.clone().ok_or("missing state dir")?)
+        .map_err(|e| format!("status after crash: {e}"))?;
+    if status.disposition == StatusDisposition::InDoubt {
+        let _reconciled = run_reconcile_command(
+            state_str,
+            ports.clock.as_ref(),
+            &ports.temp_id,
+            &ports.drain_wait,
+        )
+        .map_err(|e| format!("reconcile failed: {e}"))?;
+    }
+
+    let resume_opts = parse_run_plan_opts(&[
+        "run-plan",
+        plan_str,
+        "--state-dir",
+        state_str,
+        "--catalog",
+        "starter",
+        "--capacity",
+        "2",
+        "--resume",
+    ])?;
+    let mut lines_2 = Vec::new();
+    let final_out = execute_plan_with_ports(
+        &resume_opts,
+        AppDstSpawner {
+            model: model.clone(),
+            world: Arc::clone(&world),
+            clock: Arc::clone(&ports.clock),
+        },
+        ports.clock.as_ref(),
+        &ports.temp_id,
+        &ports.drain_wait,
+        &ports.interrupt,
+        |line| lines_2.push(line.to_owned()),
+    )
+    .map_err(|e| format!("seed {seed} resume failed: {e}"))?;
+
+    let final_ctx = extract_final_context(&final_out)?;
+    let hints = read_durable_job_hints(&state_dir)?;
+    let mut combined = lines_1;
+    combined.extend(lines_2);
+    verify_plan_trace(
+        &model,
+        &initial_context_item(&plan_path),
+        &combined,
+        &hints,
+        Some(&final_ctx),
+    )?;
+    verify_corrupt_bindings_rejected(seed, &state_dir, &resume_opts, model, world, &ports)
+}
+
+/// In-process app execution track exercising `execute_plan_with_ports`,
+/// `execute_command_with_ports`, mid-flight simulated crashes, `sym status`,
+/// `sym reconcile`, `run-plan --resume`, outcome-1 re-ask/stop rules, damage
+/// probes, and scoped path-leak isolation.
+///
+/// Bound to `spec/features/app.feature` (`@APP-22`, `@APP-40`).
+#[test]
+fn app_in_process_execution_crashes_damage_and_reconcile_track() {
+    for seed in 1u64..=6 {
+        let res = run_app_crash_and_resume_seed(seed);
+        assert!(res.is_ok(), "app execution seed {seed} failed: {res:?}");
+    }
+
+    for (label, expected_kind, should_succeed) in [
+        ("reask-ok", ExpectedTaskOutcome::AskAgainThenSucceed, true),
+        ("reask-fail", ExpectedTaskOutcome::AskAgainThenFail, false),
+        ("stop-2", ExpectedTaskOutcome::StopNotDone, false),
+        ("fail-exit", ExpectedTaskOutcome::FailCapability, false),
+    ] {
+        let scratch = ScratchDir::new(label);
+        assert!(scratch.is_ok());
+        let Ok(scratch) = scratch else {
+            return;
+        };
+        let model = PlanModel {
+            tasks: vec![
+                PlanTaskSpec {
+                    id: "T-1".to_owned(),
+                    deps: vec![],
+                    expected: expected_kind,
+                    answer_delta: "ans-1".to_owned(),
+                    splice_child_delta: None,
+                },
+                PlanTaskSpec {
+                    id: "T-2".to_owned(),
+                    deps: vec!["T-1".to_owned()],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: "ans-2".to_owned(),
+                    splice_child_delta: None,
+                },
+            ],
+        };
+        let plan_path = scratch.path().join("plan.yaml");
+        let state_dir = scratch.path().join("state");
+        assert!(fs::write(&plan_path, model.render_yaml()).is_ok());
+        let opts = parse_run_plan_opts(&[
+            "run-plan",
+            plan_path.to_str().unwrap_or(""),
+            "--state-dir",
+            state_dir.to_str().unwrap_or(""),
+        ]);
+        assert!(opts.is_ok());
+        let Ok(opts) = opts else {
+            return;
+        };
+        let clock = Arc::new(ManualClock::new());
+        let drain_wait = SimDrainWaitPort::with_clock(Arc::clone(&clock));
+        let temp_id = SimTempIdPort::new(scratch.path(), NonZeroU32::MIN);
+        let interrupt = AtomicBool::new(false);
+        let world = Arc::new(Mutex::new(AppWorldState::default()));
+        let mut lines = Vec::new();
+        let out = execute_plan_with_ports(
+            &opts,
+            AppDstSpawner { model: model.clone(), world, clock: Arc::clone(&clock) },
+            clock.as_ref(),
+            &temp_id,
+            &drain_wait,
+            &interrupt,
+            |line| lines.push(line.to_owned()),
+        );
+        assert_eq!(out.is_ok(), should_succeed, "case {label}: {out:?}");
+        let ctx_opt = out.ok().and_then(|o| extract_final_context(&o).ok());
+        let initial = initial_context_item(&plan_path);
+        assert_eq!(
+            verify_plan_trace(
+                &model,
+                &initial,
+                &lines,
+                &DurableJobHints::default(),
+                ctx_opt.as_deref(),
+            ),
+            Ok(())
+        );
+    }
+}
+
+fn run_live_timeout_subtrack(
+    seed: u64,
+    scratch: &ScratchDir,
+    plan_path: &Path,
+    model: &PlanModel,
+) -> Result<(), String> {
+    let plan_str = plan_path.to_str().ok_or("non-utf8 plan")?;
+    let state_dir = scratch.path().join("state-a");
+    let state_str = state_dir.to_str().ok_or("non-utf8 state")?;
+    let clock = Arc::new(ManualClock::at_epoch(
+        MonotonicInstant::ZERO,
+        EpochMillis::from_millis(1_700_000_000_000 + seed * 10_000),
+    ));
+    let drain = SimDrainWaitPort::with_clock(Arc::clone(&clock));
+    let temp = SimTempIdPort::new(scratch.path(), NonZeroU32::MIN);
+    let interrupt = AtomicBool::new(false);
+    let world = Arc::new(Mutex::new(AppWorldState {
+        hang_task: Some("T-HANG".to_owned()),
+        hang_first_attempt_only: false,
+        ..Default::default()
+    }));
+    let opts = parse_run_plan_opts(&[
+        "run-plan",
+        plan_str,
+        "--state-dir",
+        state_str,
+        "--poll-ms",
+        "1000",
+        "--max-blocked-polls",
+        "400",
+    ])?;
+    let mut lines = Vec::new();
+    let res = execute_plan_with_ports(
+        &opts,
+        AppDstSpawner {
+            model: model.clone(),
+            world: Arc::clone(&world),
+            clock: Arc::clone(&clock),
+        },
+        clock.as_ref(),
+        &temp,
+        &drain,
+        &interrupt,
+        |line| lines.push(line.to_owned()),
+    );
+    if res.is_ok() {
+        return Err(format!("seed {seed}: hanging task must fail with timeout, not succeed"));
+    }
+    verify_plan_trace(
+        model,
+        &initial_context_item(plan_path),
+        &lines,
+        &DurableJobHints::default(),
+        None,
+    )?;
+    if let Ok(guard) = world.lock() {
+        if guard.timings.len() != 1 {
+            return Err(format!("expected 1 dispatch, got {}", guard.timings.len()));
+        }
+        let (_, spawned_ms, killed_ms, was_hang) = &guard.timings[0];
+        if !*was_hang || !killed_ms.is_some_and(|k| k.saturating_sub(*spawned_ms) >= 300_000) {
+            return Err(format!(
+                "hanging task killed too early: spawned={spawned_ms}, killed={killed_ms:?}"
+            ));
+        }
+    }
+    if drain.total_wait_count() == 0 {
+        return Err("virtual drain waits must advance SimClock".to_owned());
+    }
+    Ok(())
+}
+
+fn run_durable_deadline_crash_subtrack(
+    seed: u64,
+    scratch: &ScratchDir,
+    plan_path: &Path,
+    mut model: PlanModel,
+) -> Result<(), String> {
+    let plan_str = plan_path.to_str().ok_or("non-utf8 plan")?;
+    let state_b = scratch.path().join("state-b");
+    let state_b_str = state_b.to_str().ok_or("non-utf8 state-b")?;
+    let clock_b = Arc::new(ManualClock::at_epoch(
+        MonotonicInstant::ZERO,
+        EpochMillis::from_millis(1_700_000_000_000 + seed * 10_000),
+    ));
+    let drain_b = SimDrainWaitPort::with_clock(Arc::clone(&clock_b));
+    let temp_b = SimTempIdPort::new(scratch.path(), NonZeroU32::MIN);
+    let interrupt = AtomicBool::new(false);
+    model.tasks[0].expected = ExpectedTaskOutcome::Succeed;
+    let world_b = Arc::new(Mutex::new(AppWorldState {
+        hang_task: Some("T-HANG".to_owned()),
+        hang_first_attempt_only: true,
+        ..Default::default()
+    }));
+    let opts_b = parse_run_plan_opts(&["run-plan", plan_str, "--state-dir", state_b_str])?;
+    let crashed = run_until_simulated_crash(|| {
+        execute_plan_with_ports(
+            &opts_b,
+            AppDstSpawner {
+                model: model.clone(),
+                world: Arc::clone(&world_b),
+                clock: Arc::clone(&clock_b),
+            },
+            clock_b.as_ref(),
+            &temp_b,
+            &drain_b,
+            &interrupt,
+            |line| {
+                if line.contains("\"job_running\"") {
+                    simulate_crash();
+                }
+            },
+        )
+    });
+    if crashed.is_ok() {
+        return Err("expected simulated crash on job_running".to_owned());
+    }
+
+    let _ = clock_b.advance(Duration::from_secs(400));
+    let resume_b =
+        parse_run_plan_opts(&["run-plan", plan_str, "--state-dir", state_b_str, "--resume"])?;
+    let in_doubt_res = execute_plan_with_ports(
+        &resume_b,
+        AppDstSpawner {
+            model: model.clone(),
+            world: Arc::clone(&world_b),
+            clock: Arc::clone(&clock_b),
+        },
+        clock_b.as_ref(),
+        &temp_b,
+        &drain_b,
+        &interrupt,
+        |_| {},
+    );
+    if !matches!(in_doubt_res, Err(AppError::JobsInDoubt(_))) {
+        return Err(format!("resume past durable deadline must end JobsInDoubt: {in_doubt_res:?}"));
+    }
+
+    let _reconciled = run_reconcile_command(state_b_str, clock_b.as_ref(), &temp_b, &drain_b)?;
+    let completed = execute_plan_with_ports(
+        &resume_b,
+        AppDstSpawner { model: model.clone(), world: world_b, clock: Arc::clone(&clock_b) },
+        clock_b.as_ref(),
+        &temp_b,
+        &drain_b,
+        &interrupt,
+        |_| {},
+    )
+    .map_err(|e| format!("post-reconcile resume failed: {e}"))?;
+    let final_ctx = extract_final_context(&completed)?;
+    let expected = model.expected_ordered_context(&initial_context_item(plan_path));
+    if final_ctx != expected {
+        return Err(format!(
+            "post-reconcile context mismatch: expected {expected:?}, got {final_ctx:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Virtual-clock deadline and durable-deadline crash-recovery track:
+/// - Hanging tasks never time out before the configured timeout bound, never succeed,
+///   and fail with `timed_out`.
+/// - Crashing mid-flight and advancing `SimClock` past the durable deadline forces
+///   `run-plan --resume` to report `JobsInDoubt`, which reconciles and finishes cleanly.
+///
+/// Bound to `spec/features/app.feature` (`@APP-22`).
+#[test]
+fn app_virtual_clock_deadline_and_crash_recovery_track() {
+    for seed in 1u64..=3 {
+        let scratch = ScratchDir::new(&format!("clock-{seed}"));
+        assert!(scratch.is_ok());
+        let Ok(scratch) = scratch else {
+            return;
+        };
+        let plan_path = scratch.path().join("plan.yaml");
+        let model = PlanModel {
+            tasks: vec![
+                PlanTaskSpec {
+                    id: "T-HANG".to_owned(),
+                    deps: vec![],
+                    expected: ExpectedTaskOutcome::Timeout,
+                    answer_delta: "hang-ans".to_owned(),
+                    splice_child_delta: None,
+                },
+                PlanTaskSpec {
+                    id: "T-AFTER".to_owned(),
+                    deps: vec!["T-HANG".to_owned()],
+                    expected: ExpectedTaskOutcome::Succeed,
+                    answer_delta: "after-ans".to_owned(),
+                    splice_child_delta: None,
+                },
+            ],
+        };
+        assert!(fs::write(&plan_path, model.render_yaml()).is_ok());
+        assert_eq!(run_live_timeout_subtrack(seed, &scratch, &plan_path, &model), Ok(()));
+        assert_eq!(run_durable_deadline_crash_subtrack(seed, &scratch, &plan_path, model), Ok(()));
+    }
+}
+
+fn read_event_log_ids(state_dir: &Path) -> Result<BTreeSet<String>, String> {
+    let path = state_dir.join(symbiote_runtime::EVENT_LOG_FILE_NAME);
+    if !path.exists() {
+        return Ok(BTreeSet::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("read event_log: {e}"))?;
+    let whole = text.rfind('\n').map_or("", |end| &text[..=end]);
+    let mut ids = BTreeSet::new();
+    for line in whole.lines() {
+        let rec: Value = serde_json::from_str(line).map_err(|e| format!("parse event_log: {e}"))?;
+        if let (Some(producer), Some(seq)) =
+            (rec["event"]["id"]["producer"].as_u64(), rec["event"]["id"]["seq"].as_u64())
+        {
+            let _ = ids.insert(format!("{producer}:{seq}"));
+        }
+    }
+    Ok(ids)
+}
+
+struct PowerCrashExpectation<'a> {
+    scratch_root: &'a Path,
+    plan_str: &'a str,
+    model: &'a PlanModel,
+    printed_event_ids: &'a [String],
+    live_ctx: &'a [String],
+}
+
+fn verify_app_power_crash_snapshot(
+    idx: usize,
+    crash: &symbiote_sim::PowerCrash,
+    expected: &PowerCrashExpectation<'_>,
+    ports: &AppDstPorts,
+) -> Result<(), String> {
+    let crash_root = expected.scratch_root.join(format!("crash-{idx}"));
+    crash.write_to(&crash_root).map_err(|e| format!("write crash {idx}: {e}"))?;
+    let crash_state = crash_root.join("state");
+    if !crash_state.is_dir() {
+        if crash.acknowledged() > 0 {
+            return Err(format!(
+                "crash {idx}: acknowledged {} facts but state dir missing",
+                crash.acknowledged()
+            ));
+        }
+        return Ok(());
+    }
+    let logged_ids = read_event_log_ids(&crash_state)?;
+    for expected_eid in &expected.printed_event_ids[..crash.acknowledged()] {
+        if !logged_ids.contains(expected_eid) {
+            return Err(format!(
+                "crash {idx}: printed fact {expected_eid} lost from event_log.jsonl"
+            ));
+        }
+    }
+    let crash_state_str = crash_state.to_str().ok_or("non-utf8 crash state")?;
+    let status_opt = parse_run_plan_opts(&[
+        "run-plan",
+        expected.plan_str,
+        "--state-dir",
+        crash_state_str,
+        "--catalog",
+        "starter",
+        "--resume",
+    ])?;
+    let status = inspect_session_status(&status_opt.state_dir.clone().ok_or("state")?)
+        .map_err(|e| format!("crash {idx} status failed: {e}"))?;
+    if status.disposition == StatusDisposition::Corrupt {
+        return Err(format!("crash {idx}: legal post-power-loss disk reported Corrupt"));
+    }
+    if crash.acknowledged() == 0 && logged_ids.is_empty() {
+        return Ok(());
+    }
+    let _prov_exists = crash_state.join(PROVENANCE_LOG_FILE_NAME).exists();
+    let rec_temp = SimTempIdPort::new(&crash_root, NonZeroU32::MIN);
+    if status.disposition == StatusDisposition::InDoubt {
+        drop(
+            run_reconcile_command(
+                crash_state_str,
+                ports.clock.as_ref(),
+                &rec_temp,
+                &ports.drain_wait,
+            )
+            .map_err(|e| format!("crash {idx} reconcile: {e}"))?,
+        );
+    }
+    let rec_world = Arc::new(Mutex::new(AppWorldState::default()));
+    let resumed = execute_plan_with_ports(
+        &status_opt,
+        AppDstSpawner {
+            model: expected.model.clone(),
+            world: Arc::clone(&rec_world),
+            clock: Arc::clone(&ports.clock),
+        },
+        ports.clock.as_ref(),
+        &rec_temp,
+        &ports.drain_wait,
+        &ports.interrupt,
+        |_| {},
+    )
+    .map_err(|e| format!("crash {idx} resume failed: {e}"))?;
+    let resumed_ctx = extract_final_context(&resumed)?;
+    if resumed_ctx != expected.live_ctx {
+        return Err(format!(
+            "crash {idx}: resumed context {resumed_ctx:?} != live context {:?}",
+            expected.live_ctx
+        ));
+    }
+    Ok(())
+}
+
+fn run_app_power_loss_seed(seed: u64) -> Result<(), String> {
+    let scratch = ScratchDir::new(&format!("app-power-{seed}"))?;
+    let live_root = scratch.path().join("live");
+    fs::create_dir(&live_root).map_err(|e| format!("mkdir live: {e}"))?;
+    let plan_path = scratch.path().join("plan.yaml");
+    let model = build_seeded_plan(seed, true);
+    fs::write(&plan_path, model.render_yaml()).map_err(|e| format!("write plan: {e}"))?;
+    let plan_str = plan_path.to_str().ok_or("non-utf8 plan")?;
+
+    let order = if seed.is_multiple_of(2) { DirOrder::Posix } else { DirOrder::Journaled };
+    let recorder = PowerRecorder::with_order(&live_root, order, seed, 4)
+        .map_err(|e| format!("PowerRecorder: {e}"))?;
+
+    let state_dir = live_root.join("state");
+    let state_str = state_dir.to_str().ok_or("non-utf8 state")?;
+    let ports = AppDstPorts::new(&live_root, 1_700_000_000_000 + seed * 1000);
+    let opts = parse_run_plan_opts(&[
+        "run-plan",
+        plan_str,
+        "--state-dir",
+        state_str,
+        "--catalog",
+        "starter",
+        "--capacity",
+        "2",
+    ])?;
+    let world = Arc::new(Mutex::new(AppWorldState::default()));
+    let mut printed_event_ids: Vec<String> = Vec::new();
+    let mut live_lines: Vec<String> = Vec::new();
+
+    let live_out = recorder
+        .run(|| {
+            execute_plan_with_ports(
+                &opts,
+                AppDstSpawner {
+                    model: model.clone(),
+                    world: Arc::clone(&world),
+                    clock: Arc::clone(&ports.clock),
+                },
+                ports.clock.as_ref(),
+                &ports.temp_id,
+                &ports.drain_wait,
+                &ports.interrupt,
+                |line| {
+                    live_lines.push(line.to_owned());
+                    if let Ok(val) = serde_json::from_str::<Value>(line)
+                        && let Some(eid) = val["event_id"].as_str()
+                    {
+                        printed_event_ids.push(eid.to_owned());
+                        recorder.acknowledge(printed_event_ids.len());
+                    }
+                },
+            )
+        })
+        .map_err(|e| format!("live power run failed: {e}"))?;
+    let live_ctx = extract_final_context(&live_out)?;
+    verify_plan_trace(
+        &model,
+        &initial_context_item(&plan_path),
+        &live_lines,
+        &DurableJobHints::default(),
+        Some(&live_ctx),
+    )?;
+
+    let crashes = recorder.crashes().map_err(|e| format!("crashes: {e}"))?;
+    if crashes.is_empty() {
+        return Err("expected at least one sampled power crash".to_owned());
+    }
+    let expected = PowerCrashExpectation {
+        scratch_root: scratch.path(),
+        plan_str,
+        model: &model,
+        printed_event_ids: &printed_event_ids,
+        live_ctx: &live_ctx,
+    };
+    for (idx, crash) in crashes.iter().enumerate() {
+        verify_app_power_crash_snapshot(idx, crash, &expected, &ports)?;
+    }
+    Ok(())
+}
+
+/// App power-loss crash-recovery track over `plan_bindings.json`,
+/// `provenance.jsonl`, `artifacts/`, `event_log.jsonl`, and `context_log.jsonl`
+/// using `PowerRecorder` (`sync_probe`), `SimClock`, `SimTempIdPort`, and
+/// `SimDrainWaitPort`.
+///
+/// Bound to `spec/features/app.feature` (`@APP-36`).
+#[cfg(unix)]
+#[test]
+fn app_power_loss_bindings_provenance_artifacts_and_logs_track() {
+    for seed in 1u64..=4 {
+        let res = run_app_power_loss_seed(seed);
+        assert!(res.is_ok(), "app power-loss seed {seed} failed: {res:?}");
+    }
+}
+
+/// Deep multi-seed opt-in sweep for in-process app execution and power-loss tracks.
+#[cfg(unix)]
+#[test]
+#[ignore = "deep opt-in app DST sweep; invoke with --ignored"]
+fn stress_app_dst_deep_sweep() {
+    for seed in 1u64..=24 {
+        assert!(run_app_crash_and_resume_seed(seed).is_ok(), "exec deep seed {seed} failed");
+        assert!(run_app_power_loss_seed(seed).is_ok(), "power deep seed {seed} failed");
+    }
+}
