@@ -173,6 +173,12 @@ fn crate_tier_bounds_and_dependency_classification() -> Result<(), String> {
     let t5 = CrateTier::MAX;
 
     assert_eq!(t0.as_u8(), 0);
+    assert_eq!(*t0.as_inner(), 0);
+    assert_eq!(t0.into_inner(), 0);
+    assert_eq!(CrateTier::try_from(3), Ok(t3));
+    assert_eq!("3".parse::<CrateTier>(), Ok(t3));
+    assert!("9".parse::<CrateTier>().is_err());
+    assert!("abc".parse::<CrateTier>().is_err());
     assert_eq!(t5.as_u8(), 5);
     assert_eq!(format!("{t3}"), "3");
 
@@ -276,6 +282,7 @@ fn task_id_scenario_tag_provenance_and_audit_location_domains() -> Result<(), St
     assert_eq!(tag.digits().as_str(), "01");
     assert_eq!(format!("{tag}"), "@PETRI-01");
     assert!(ScenarioTag::parse_tag("PETRI-01").is_err());
+    assert!(ScenarioTag::parse_tag("@PETRI01").is_err());
     assert!(ScenarioTag::parse_tag("@petri-01").is_err());
     assert!(ScenarioTag::parse_tag("@PETRI-").is_err());
     assert!(ScenarioTag::parse_tag("@-01").is_err());
@@ -295,6 +302,12 @@ fn task_id_scenario_tag_provenance_and_audit_location_domains() -> Result<(), St
     let line = SourceLineNumber::try_new(one).map_err(|e| e.to_string())?;
     assert_eq!(line.as_u32(), 1);
     assert_eq!(line.as_usize(), 1);
+    assert_eq!(*line.as_inner(), one);
+    assert_eq!(line.into_inner(), one);
+    assert_eq!(SourceLineNumber::try_from(one), Ok(line));
+    assert_eq!("1".parse::<SourceLineNumber>(), Ok(line));
+    assert!("0".parse::<SourceLineNumber>().is_err());
+    assert_eq!(format!("{line}"), "1");
     assert_eq!(std::mem::size_of::<Option<SourceLineNumber>>(), std::mem::size_of::<u32>());
     let over_line = NonZeroU32::new(10_000_001).ok_or("nonzero literal")?;
     assert!(SourceLineNumber::try_new(over_line).is_err());
@@ -302,6 +315,12 @@ fn task_id_scenario_tag_provenance_and_audit_location_domains() -> Result<(), St
     let col = SourceColumnNumber::try_new(one).map_err(|e| e.to_string())?;
     assert_eq!(col.as_u32(), 1);
     assert_eq!(col.as_usize(), 1);
+    assert_eq!(*col.as_inner(), one);
+    assert_eq!(col.into_inner(), one);
+    assert_eq!(SourceColumnNumber::try_from(one), Ok(col));
+    assert_eq!("1".parse::<SourceColumnNumber>(), Ok(col));
+    assert!("0".parse::<SourceColumnNumber>().is_err());
+    assert_eq!(format!("{col}"), "1");
     assert_eq!(std::mem::size_of::<Option<SourceColumnNumber>>(), std::mem::size_of::<u32>());
     let over_col = NonZeroU32::new(1_000_001).ok_or("nonzero literal")?;
     assert!(SourceColumnNumber::try_new(over_col).is_err());
@@ -338,6 +357,11 @@ fn dst_mutants_domains_and_closed_set_enforce_bounds_and_flag_safety() -> Result
     let nz_valid = NonZeroU16::new(45).ok_or("nonzero literal")?;
     let valid_timeout = MutantTimeoutSecs::try_new(nz_valid).map_err(|e| e.to_string())?;
     assert_eq!(valid_timeout.as_u16(), 45);
+    assert_eq!(*valid_timeout.as_inner(), nz_valid);
+    assert_eq!(valid_timeout.into_inner(), nz_valid);
+    assert_eq!(MutantTimeoutSecs::try_from(nz_valid), Ok(valid_timeout));
+    assert_eq!("45".parse::<MutantTimeoutSecs>(), Ok(valid_timeout));
+    assert!("0".parse::<MutantTimeoutSecs>().is_err());
     assert_eq!(format!("{valid_timeout}"), "45");
     let nz_low = NonZeroU16::new(4).ok_or("nonzero literal")?;
     assert!(MutantTimeoutSecs::try_new(nz_low).is_err());
