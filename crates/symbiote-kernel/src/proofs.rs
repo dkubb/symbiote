@@ -1,8 +1,8 @@
 //! Verus-verified lifecycle transition laws and revision ordering proofs for `symbiote-kernel`.
 
-use symbiote_context::MAX_CONTEXT_ITEMS;
+use symbiote_context::{ContextId, MAX_CONTEXT_ITEMS};
 use symbiote_event_log::{CausalDepth, EventCapacity, EventId};
-use symbiote_petri::{ExitOutputFanout, GuardTag, PlaceId};
+use symbiote_petri::{ExitOutputFanout, GuardTag, PlaceId, PortKind};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Map, Seq, SpecNeg, int, nat, old, seq};
 
@@ -17,6 +17,9 @@ const _: () = assert!(KERNEL_MAX_EVENTS == EventCapacity::MAX.as_u32() as usize)
 
 /// Default outcome `GuardTag` (`1`) derived when entering a zero-port composite `Transition`.
 pub const DEFAULT_COMPOSITE_ENTRY_OUTCOME: GuardTag = GuardTag::const_new::<1>();
+
+/// One consumed input token: the kind of its port, the event that made it, and its context.
+pub(crate) type ConsumedInput = (PortKind, EventId, ContextId);
 
 verin::verus! {
 
@@ -3072,6 +3075,114 @@ verin::verus! {
             idx += 1;
         }
         (terminals, ExitOutputFanout::saturating_from_usize(places.len()))
+    }
+
+    // =========================================================================
+    // Which inputs a step reads its context from
+    // =========================================================================
+
+    /// Specification of the event and context of each dependency among the first `count`
+    /// inputs, in port order. Control inputs give no context.
+    pub(crate) open spec fn spec_dependencies(
+        inputs: Seq<ConsumedInput>,
+        count: int,
+    ) -> Seq<(EventId, ContextId)>
+        decreases count,
+    {
+        if count <= 0 {
+            Seq::empty()
+        } else {
+            let before = spec_dependencies(inputs, count - 1);
+            let (kind, origin, context) = inputs[count - 1];
+            if kind == PortKind::Dependency { before.push((origin, context)) } else { before }
+        }
+    }
+
+    /// Return the event and context of each dependency among `inputs`, in port order.
+    #[must_use]
+    pub(crate) fn dependencies(inputs: &[ConsumedInput]) -> (out: Vec<(EventId, ContextId)>)
+        ensures
+            out@ == spec_dependencies(inputs@, inputs@.len() as int),
+    {
+        let mut out = Vec::new();
+        let mut idx: usize = 0;
+        while idx < inputs.len()
+            invariant
+                idx <= inputs@.len(),
+                out@ == spec_dependencies(inputs@, idx as int),
+            decreases inputs@.len() - idx,
+        {
+            let (kind, origin, context) = inputs[idx];
+            match kind {
+                PortKind::Dependency => out.push((origin, context)),
+                PortKind::Control => {}
+            }
+            idx += 1;
+        }
+        out
+    }
+
+    /// Specification test that two dependencies carry the same context from the same event.
+    pub(crate) open spec fn spec_same_source(
+        a: (EventId, ContextId),
+        b: (EventId, ContextId),
+    ) -> bool {
+        a.0.spec_producer() == b.0.spec_producer() && a.0.spec_seq() == b.0.spec_seq()
+            && a.1@ == b.1@
+    }
+
+    /// How many different sources the dependencies of a step have.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum DependencySource {
+        /// There is no dependency.
+        None,
+        /// All dependencies carry this context from one event, so nothing has to be joined.
+        One(ContextId),
+        /// Two dependencies differ, so their contexts have to be joined.
+        Several,
+    }
+
+    /// Tell how many different sources `dependencies` have.
+    #[must_use]
+    pub(crate) fn dependency_source(
+        dependencies: &[(EventId, ContextId)],
+    ) -> (out: DependencySource)
+        ensures
+            match out {
+                DependencySource::None => dependencies@.len() == 0,
+                DependencySource::One(context) => dependencies@.len() > 0
+                    && context == dependencies@[0].1
+                    && forall|i: int|
+                        0 <= i < dependencies@.len()
+                            ==> spec_same_source(#[trigger] dependencies@[i], dependencies@[0]),
+                DependencySource::Several => exists|i: int|
+                    0 <= i < dependencies@.len()
+                        && !spec_same_source(#[trigger] dependencies@[i], dependencies@[0]),
+            },
+    {
+        if dependencies.is_empty() {
+            return DependencySource::None;
+        }
+        let first = dependencies[0];
+        let mut idx: usize = 1;
+        while idx < dependencies.len()
+            invariant
+                1 <= idx <= dependencies@.len(),
+                first == dependencies@[0],
+                forall|i: int|
+                    0 <= i < idx ==> spec_same_source(#[trigger] dependencies@[i], first),
+            decreases dependencies@.len() - idx,
+        {
+            let other = dependencies[idx];
+            if *other.0.producer() != *first.0.producer() || *other.0.seq() != *first.0.seq()
+                || other.1.as_u64() != first.1.as_u64()
+            {
+                proof { assert(!spec_same_source(dependencies@[idx as int], dependencies@[0])); }
+                return DependencySource::Several;
+            }
+            idx += 1;
+        }
+        DependencySource::One(first.1)
     }
 
     // =========================================================================

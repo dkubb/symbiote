@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use symbiote_context::{ContextError, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{CausalDepth, EventId};
-use symbiote_petri::{GuardTag, Marking, PlaceId, PortKind, TransitionId, WorkflowNet};
+use symbiote_petri::{GuardTag, Marking, PlaceId, TransitionId, WorkflowNet};
+
+use super::context_join::dependency_origins;
 
 use super::model::{
     AdmitSpliceEffect, CompositeParent, ContinuationState, CreateJobEffect, EnterCompositeEffect,
@@ -367,12 +369,7 @@ impl ExecutionState {
         verified_contributions: Option<VerifiedContributions>,
     ) {
         let entry_context_id = *eff.entry_token.data();
-        let dep_origins: Vec<EventId> = eff
-            .consumed_pairs
-            .iter()
-            .filter(|(kind, _)| *kind == PortKind::Dependency)
-            .map(|(_, token)| *token.origin())
-            .collect();
+        let dep_origins = dependency_origins(&eff.consumed_pairs);
         let _ = self.context_to_session.insert(entry_context_id, eff.session_id);
         let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
             s.advance_head_if_newer(event_id, causal_depth, entry_context_id);
@@ -455,13 +452,7 @@ impl ExecutionState {
         let mut dep_origins = Vec::new();
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
             job_state.enter_lifecycle(eff.next_lifecycle, event_id);
-            dep_origins = job_state
-                .record
-                .input_tokens
-                .iter()
-                .filter(|(kind, _)| *kind == PortKind::Dependency)
-                .map(|(_, token)| *token.origin())
-                .collect();
+            dep_origins = dependency_origins(&job_state.record.input_tokens);
         });
         let _ = self.context_to_session.insert(eff.output_context_id, eff.session_id);
         let _ = self.sessions.entry(eff.session_id).and_modify(|s| {

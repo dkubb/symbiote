@@ -4,9 +4,7 @@ use symbiote_context::ContextId;
 use symbiote_event_log::{CausalDepth, EventId};
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, TransitionId, WorkflowNet};
 
-use super::context_join::{
-    derive_composite_entry_outcome, has_distinct_dependency_contexts, single_dependency_context_id,
-};
+use super::context_join::{derive_composite_entry_outcome, token_dependencies};
 use super::matching::{consume_enabled_inputs, dedup_causes};
 use super::model::{
     AdmitSpliceEffect, CreateJobEffect, EnterCompositeEffect, ExitCompositeEffect,
@@ -23,11 +21,12 @@ use crate::domain::{
     SessionStatus, SpliceAdmissibility, SpliceRejectionReason, SteeringGuidance,
 };
 use crate::proofs::{
-    ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, SessionAction, SteeringAction,
-    check_context_ownership, check_expansion_resolution, check_phase_transition,
+    DependencySource, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, SessionAction,
+    SteeringAction, check_context_ownership, check_expansion_resolution, check_phase_transition,
     check_retry_evidence_allowed, check_revision_strictly_increasing, check_same_session_tokens,
     check_scope_action, check_session_admission_allowed, check_session_late_notification_allowed,
     check_session_transition, check_steering_guidance_queue_allowed, check_steering_transition,
+    dependency_source,
 };
 use crate::protocol::{Command, Fact, JobRecord, KernelError};
 
@@ -389,7 +388,8 @@ impl ExecutionState {
         let session_id = self.resolve_tokens_session(&consumed_pairs)?;
         let session_state = self.ensure_session_active(session_id)?;
         self.ensure_context_ownership(entry_context_id, session_id)?;
-        if let Some(expected) = single_dependency_context_id(&consumed_pairs)
+        if let DependencySource::One(expected) =
+            dependency_source(&token_dependencies(&consumed_pairs))
             && entry_context_id != expected
         {
             return Err(KernelError::CompositeEntryContextMismatch {
@@ -458,7 +458,7 @@ impl ExecutionState {
         let session_id = self.resolve_tokens_session(&consumed_pairs)?;
         let _ = self.ensure_session_active(session_id)?;
         if reason == CompositeEntryRejectionReason::ContextLimitExceeded
-            && !has_distinct_dependency_contexts(&consumed_pairs)
+            && dependency_source(&token_dependencies(&consumed_pairs)) != DependencySource::Several
         {
             return Err(KernelError::CompositeEntryStillAdmissible {
                 scope: parent_scope,

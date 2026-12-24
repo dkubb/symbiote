@@ -241,49 +241,57 @@ fn witnessed_transition_accessors_and_event_capacity_enforcement() {
 }
 
 #[test]
-fn single_dependency_context_id_classifies_zero_single_same_and_distinct_ports() {
-    use symbiote_petri::PortKind;
+fn dependency_source_ignores_control_inputs_and_compares_event_and_context() {
+    use symbiote_petri::PortKind::{Control, Dependency};
 
-    let checked = EventId::try_new(1, 1).ok().map(|e1| {
-        let c1 = ContextId::const_new::<1>();
-        let c2 = ContextId::const_new::<2>();
-        let g1 = GuardTag::const_new::<1>();
-        let t1 = KernelToken::new(e1, c1, g1);
-        let t2 = KernelToken::new(e1, c2, g1);
+    use crate::proofs::{DependencySource, dependency_source};
 
-        assert_eq!(super::single_dependency_context_id(&[(PortKind::Control, t1)]), None);
+    let checked = (|| -> Option<()> {
+        let [e1, e2] = [EventId::try_new(1, 1).ok()?, EventId::try_new(1, 2).ok()?];
+        let e3 = EventId::try_new(2, 1).ok()?;
+        let [c1, c2] = [ContextId::const_new::<1>(), ContextId::const_new::<2>()];
+        let source = |inputs: &[(symbiote_petri::PortKind, EventId, ContextId)]| {
+            let tokens: Vec<_> = inputs
+                .iter()
+                .map(|&(kind, origin, context)| {
+                    (kind, KernelToken::new(origin, context, GuardTag::const_new::<1>()))
+                })
+                .collect();
+            dependency_source(&super::token_dependencies(&tokens))
+        };
+
+        assert_eq!(source(&[]), DependencySource::None);
+        assert_eq!(source(&[(Control, e1, c1), (Control, e2, c2)]), DependencySource::None);
+        assert_eq!(source(&[(Dependency, e1, c2)]), DependencySource::One(c2));
         assert_eq!(
-            super::single_dependency_context_id(&[
-                (PortKind::Control, t2),
-                (PortKind::Dependency, t1),
-            ]),
-            Some(c1)
+            source(&[(Control, e2, c2), (Dependency, e1, c1), (Dependency, e1, c1)]),
+            DependencySource::One(c1)
         );
         assert_eq!(
-            super::single_dependency_context_id(&[
-                (PortKind::Dependency, t1),
-                (PortKind::Dependency, t1),
-            ]),
-            Some(c1)
+            source(&[(Dependency, e1, c1), (Dependency, e2, c1)]),
+            DependencySource::Several
         );
         assert_eq!(
-            super::single_dependency_context_id(&[
-                (PortKind::Dependency, t1),
-                (PortKind::Dependency, t2),
-            ]),
-            None
+            source(&[(Dependency, e1, c1), (Dependency, e3, c1)]),
+            DependencySource::Several
         );
-        assert!(!super::has_distinct_dependency_contexts(&[(PortKind::Control, t1)]));
-        assert!(!super::has_distinct_dependency_contexts(&[(PortKind::Dependency, t1)]));
-        assert!(!super::has_distinct_dependency_contexts(&[
-            (PortKind::Dependency, t1),
-            (PortKind::Dependency, t1),
-        ]));
-        assert!(super::has_distinct_dependency_contexts(&[
-            (PortKind::Dependency, t1),
-            (PortKind::Dependency, t2),
-        ]));
-    });
+        assert_eq!(
+            source(&[(Dependency, e1, c1), (Dependency, e1, c2)]),
+            DependencySource::Several
+        );
+        let inputs = [
+            (Dependency, e2, c1),
+            (Control, e3, c2),
+            (Dependency, e2, c1),
+            (Control, e1, c2),
+            (Dependency, e1, c1),
+        ];
+        let tokens = inputs.map(|(kind, origin, context)| {
+            (kind, KernelToken::new(origin, context, GuardTag::const_new::<1>()))
+        });
+        assert_eq!(super::dependency_origins(&tokens), vec![e2, e2, e1]);
+        Some(())
+    })();
     assert_eq!(checked, Some(()));
 }
 
@@ -699,6 +707,13 @@ pub(super) mod execution_state {
         }
 
         fn two_branch_composite_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            two_branch_composite_wf_with(InputPort::dependency)
+        }
+
+        /// Two branches into one composite; `second_port` makes the input of the second.
+        fn two_branch_composite_wf_with(
+            second_port: fn(PlaceId, Option<GuardTag>) -> InputPort<GuardTag>,
+        ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
             let p1 = PlaceId::const_new::<1>();
             let p2 = PlaceId::const_new::<2>();
             let p3 = PlaceId::const_new::<3>();
@@ -729,7 +744,7 @@ pub(super) mod execution_state {
             .ok()?;
             let t4 = Transition::try_composite(
                 TransitionId::const_new::<4>(),
-                vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                vec![InputPort::dependency(p4, None), second_port(p5, None)],
                 vec![p6],
                 child,
             )
@@ -997,6 +1012,41 @@ pub(super) mod execution_state {
                 );
                 Some(())
             });
+            assert_eq!(checked, Some(()));
+        }
+
+        #[test]
+        fn refuses_to_reject_an_entry_whose_second_input_is_a_control() {
+            let checked = (|| -> Option<()> {
+                let mut store = ContextStore::<usize>::new();
+                let seed = store.intern(Context::try_singleton(1).ok()?).ok()?;
+                let left = store.intern(Context::try_new(vec![1, 2]).ok()?).ok()?;
+                let right = store.intern(Context::try_new(vec![1, 3]).ok()?).ok()?;
+                let reject = |second_port| {
+                    let wf = two_branch_composite_wf_with(second_port)?;
+                    let (mut state, seq) = setup_two_branch_ready(wf, &store, seed, left, right)?;
+                    let command = Command::RejectCompositeEntry {
+                        parent_scope: ROOT_SCOPE_ID,
+                        transition: TransitionId::const_new::<4>(),
+                        selected_indices: vec![0, 0],
+                        reason: crate::CompositeEntryRejectionReason::ContextLimitExceeded,
+                    };
+                    // Without contexts, only the number of sources decides.
+                    let id = EventId::try_new(1, seq + 1).ok()?;
+                    Some(state.apply(Proposal::new(id, command)).map(drop))
+                };
+                assert_eq!(reject(InputPort::dependency), Some(Ok(())));
+                assert_eq!(
+                    reject(InputPort::control),
+                    Some(Err(Refusal::DomainRejected(
+                        KernelError::CompositeEntryStillAdmissible {
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<4>(),
+                        }
+                    )))
+                );
+                Some(())
+            })();
             assert_eq!(checked, Some(()));
         }
 

@@ -16,8 +16,8 @@ use super::model::{
 };
 use crate::domain::KernelToken;
 use crate::proofs::{
-    DEFAULT_COMPOSITE_ENTRY_OUTCOME, check_composite_entry_outcome, checked_provenance_join_len,
-    dedup_contributions_in_port_order,
+    ConsumedInput, DEFAULT_COMPOSITE_ENTRY_OUTCOME, check_composite_entry_outcome,
+    checked_provenance_join_len, dedup_contributions_in_port_order, dependencies,
 };
 use crate::protocol::KernelError;
 
@@ -30,26 +30,16 @@ pub(super) fn derive_composite_entry_outcome(
     )
 }
 
-pub(super) fn single_dependency_context_id(
-    consumed_pairs: &[(PortKind, KernelToken)],
-) -> Option<ContextId> {
-    let mut dep_tokens = consumed_pairs
-        .iter()
-        .filter(|(kind, _)| *kind == PortKind::Dependency)
-        .map(|(_, token)| (*token.origin(), *token.data()));
-    let (first_origin, first_id) = dep_tokens.next()?;
-    dep_tokens.all(|(origin, id)| origin == first_origin && id == first_id).then_some(first_id)
+/// The event and context of each dependency among the consumed `tokens`, in port order.
+pub(super) fn token_dependencies(tokens: &[(PortKind, KernelToken)]) -> Vec<(EventId, ContextId)> {
+    let inputs: Vec<ConsumedInput> =
+        tokens.iter().map(|(kind, token)| (*kind, *token.origin(), *token.data())).collect();
+    dependencies(&inputs)
 }
 
-pub(super) fn has_distinct_dependency_contexts(consumed_pairs: &[(PortKind, KernelToken)]) -> bool {
-    let mut dep_tokens = consumed_pairs
-        .iter()
-        .filter(|(kind, _)| *kind == PortKind::Dependency)
-        .map(|(_, token)| (*token.origin(), *token.data()));
-    let Some((first_origin, first_id)) = dep_tokens.next() else {
-        return false;
-    };
-    dep_tokens.any(|(origin, id)| origin != first_origin || id != first_id)
+/// The events that made the dependencies among the consumed `tokens`, in port order.
+pub(super) fn dependency_origins(tokens: &[(PortKind, KernelToken)]) -> Vec<EventId> {
+    token_dependencies(tokens).into_iter().map(|(origin, _)| origin).collect()
 }
 
 pub(super) type BorrowedSliceJoin<'a, Item> = (Vec<&'a [Item]>, usize);
@@ -92,15 +82,12 @@ impl ExecutionState {
     ) -> Result<CollectedSlices<'a, Item>, KernelError> {
         let mut dep_origins = Vec::new();
         let mut dep_contexts = Vec::new();
-        for (kind, token) in tokens {
-            if *kind == PortKind::Dependency {
-                let ctx_id = *token.data();
-                let Some(ctx) = store.get(ctx_id) else {
-                    return Err(KernelError::MissingContext(ctx_id));
-                };
-                dep_origins.push(*token.origin());
-                dep_contexts.push(ctx);
-            }
+        for (origin, ctx_id) in token_dependencies(tokens) {
+            let Some(ctx) = store.get(ctx_id) else {
+                return Err(KernelError::MissingContext(ctx_id));
+            };
+            dep_origins.push(origin);
+            dep_contexts.push(ctx);
         }
         if dep_contexts.is_empty() {
             return Ok((

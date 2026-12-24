@@ -19,8 +19,8 @@ pub use self::view::ExecutionView;
 
 #[cfg(test)]
 use self::context_join::{
-    BorrowedSliceJoin, has_distinct_dependency_contexts, join_slices_with_verified_contributions,
-    single_dependency_context_id, try_provenance_join_slices,
+    BorrowedSliceJoin, dependency_origins, join_slices_with_verified_contributions,
+    token_dependencies, try_provenance_join_slices,
 };
 #[cfg(test)]
 use self::matching::find_matching_indices;
