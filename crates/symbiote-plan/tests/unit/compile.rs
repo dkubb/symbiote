@@ -211,11 +211,13 @@ mod compilation {
         assert_eq!(fork.task_id(), None);
         assert_eq!(fork.title(), None);
         assert_eq!(fork.status(), None);
+        assert_eq!(fork.attempt(), None);
 
         let join = compiled.binding(CAP_PLAN_JOIN).ok_or("missing join")?;
         assert_eq!(join.kind(), PlanStepKind::PlanJoin);
         assert_eq!(join.task_id(), None);
         assert_eq!(join.title(), None);
+        assert_eq!(join.attempt(), None);
         assert_eq!(join.depends_on(), &[id("T-L1")?, id("T-L2")?]);
 
         for tr in compiled.workflow().net().transitions() {

@@ -149,6 +149,25 @@ mod plan_topology {
                         );
                     }
                 }
+                if let Ok(attempt) = crate::domain::TaskAttempt::try_new(
+                    crate::domain::TaskTryNumber::FIRST,
+                    crate::domain::MaxTaskTries::DEFAULT,
+                ) {
+                    assert_eq!(
+                        serde::Serialize::serialize(&attempt, CompactSerializer { fail_at: None })
+                            .ok(),
+                        Some(2)
+                    );
+                    for fail in [0, 1, usize::MAX] {
+                        assert!(
+                            serde::Serialize::serialize(
+                                &attempt,
+                                CompactSerializer { fail_at: Some(fail) }
+                            )
+                            .is_err()
+                        );
+                    }
+                }
             }
         }
     }

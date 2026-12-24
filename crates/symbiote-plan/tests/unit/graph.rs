@@ -63,10 +63,30 @@ mod task_graph_error {
                 .contains("unknown")
         );
         assert!(
-            TaskGraphError::CycleDetected { cycle_members: vec![t1, t2] }
+            TaskGraphError::CycleDetected { cycle_members: vec![t1.clone(), t2.clone()] }
                 .to_string()
                 .contains("T-1, T-2")
         );
+
+        struct FailAfter {
+            remaining: usize,
+        }
+        impl core::fmt::Write for FailAfter {
+            fn write_str(&mut self, _s: &str) -> core::fmt::Result {
+                if self.remaining == 0 {
+                    return Err(core::fmt::Error);
+                }
+                self.remaining -= 1;
+                Ok(())
+            }
+        }
+        let cycle_err = TaskGraphError::CycleDetected { cycle_members: vec![t1, t2] };
+        // `thiserror` writes the prefix (1 write), then `CycleMembersDisplay` writes
+        // first id (write 2), separator `", "` (write 3), and second id (write 4).
+        let mut fail_on_first_id = FailAfter { remaining: 1 };
+        assert!(core::fmt::write(&mut fail_on_first_id, format_args!("{cycle_err}")).is_err());
+        let mut fail_on_separator = FailAfter { remaining: 2 };
+        assert!(core::fmt::write(&mut fail_on_separator, format_args!("{cycle_err}")).is_err());
         Ok(())
     }
 }
