@@ -40,6 +40,7 @@ mod guarded_branching;
 #[cfg(feature = "adapters")]
 #[path = "../tests/unit/guidance.rs"]
 mod guidance;
+mod multi_session_chaos;
 mod nested_terminal_chaos;
 mod oracle;
 mod plan_atlas_tracks;
@@ -126,6 +127,11 @@ pub use crate::guarded_branching::{
     EXPECTED_GUARDED_CONTEXT, GuardedBranchReport, GuardedBranchingScenario, GuardedOutcome,
     TAG_CONTROL_ALLOW, TAG_CONTROL_DENY, TAG_PATH_ALPHA, TAG_PATH_BETA, TAG_PATH_GAMMA,
     TAG_PATH_UNMATCHED, run_guarded_branching_scenario,
+};
+pub use crate::multi_session_chaos::{
+    CAP_MS_BRANCH_A, CAP_MS_BRANCH_B, CAP_MS_JOIN, CAP_MS_START, EXPECTED_SESSION_ONE_CONTEXT,
+    EXPECTED_SESSION_TWO_CONTEXT, MULTI_SESSION_ONE, MULTI_SESSION_THREE, MULTI_SESSION_TWO,
+    MultiSessionChaosReport, MultiSessionChaosScenario, run_multi_session_chaos_scenario,
 };
 pub use crate::nested_terminal_chaos::{
     CAP_NT_BAD_BRANCH_A, CAP_NT_BAD_BRANCH_B, CAP_NT_L1_FINISH, CAP_NT_L1_ISOLATED_SIDE,

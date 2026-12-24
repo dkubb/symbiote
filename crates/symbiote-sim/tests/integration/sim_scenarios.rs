@@ -2089,3 +2089,43 @@ fn stress_power_loss_and_port_lifecycle_deep_sweep() {
         );
     }
 }
+
+/// Bound to `spec/features/sim.feature` (`@SIM-29`).
+#[test]
+fn sim_29_multi_session_colored_petri_net_chaos_preserves_isolation_and_confluence() {
+    use symbiote_kernel::SessionStatus;
+    use symbiote_sim::{
+        EXPECTED_SESSION_ONE_CONTEXT, EXPECTED_SESSION_TWO_CONTEXT, FaultProfile,
+        MultiSessionChaosScenario, SimSeed,
+    };
+
+    let scenario = MultiSessionChaosScenario::new().with_confluence_trials(4);
+    for seed in [1u64, 7, 42] {
+        let res = scenario.run(SimSeed(seed), FaultProfile::chaos());
+        assert!(res.is_ok(), "multi-session chaos seed {seed} failed: {res:?}");
+        if let Ok([cap1, cap4]) = res {
+            assert_eq!(cap1.session_1_status, SessionStatus::Completed);
+            assert_eq!(cap4.session_1_status, SessionStatus::Completed);
+            assert_eq!(cap1.session_2_status, SessionStatus::Completed);
+            assert_eq!(cap4.session_2_status, SessionStatus::Completed);
+            assert_eq!(cap1.session_3_status, SessionStatus::Cancelled);
+            assert_eq!(cap4.session_3_status, SessionStatus::Cancelled);
+            assert_eq!(
+                cap1.session_1_head_items,
+                EXPECTED_SESSION_ONE_CONTEXT.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                cap1.session_2_head_items,
+                EXPECTED_SESSION_TWO_CONTEXT.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            );
+            assert_eq!(cap1.session_1_head_items, cap4.session_1_head_items);
+            assert_eq!(cap1.session_2_head_items, cap4.session_2_head_items);
+            assert_eq!(cap1.session_2_guidance_consumed, 1);
+            assert_eq!(cap4.session_2_guidance_consumed, 1);
+            assert!(cap1.session_3_cancelled_jobs >= 1);
+            assert!(cap4.session_3_cancelled_jobs >= 1);
+            assert_eq!(cap1.confluence_trials_passed, 4);
+            assert_eq!(cap4.confluence_trials_passed, 4);
+        }
+    }
+}
