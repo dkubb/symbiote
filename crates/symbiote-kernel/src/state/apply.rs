@@ -548,10 +548,10 @@ impl ExecutionState {
                     let marking = cont_wf.initial_marking(eff.forwarded_token);
                     let slot = scope_state.continuations.push(
                         eff.new_revision,
+                        owner,
                         ContinuationState {
                             workflow: cont_wf,
                             marking,
-                            target_owner: owner,
                             target_outputs,
                             spliced_targets: BTreeSet::new(),
                         },

@@ -3781,6 +3781,14 @@ pub(super) mod execution_state {
         }
 
         fn fork_target_wf(target_exit_reps: usize) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+            fork_target_wf_with(target_exit_reps, &[])
+        }
+
+        /// The step `target` writes the exit `target_exit_reps` times and each of `terminals` once.
+        fn fork_target_wf_with(
+            target_exit_reps: usize,
+            terminals: &[PlaceId],
+        ) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
             let p_entry = PlaceId::const_new::<1>();
             let p_mid = PlaceId::const_new::<2>();
             let p_exit = PlaceId::const_new::<3>();
@@ -3795,13 +3803,152 @@ pub(super) mod execution_state {
             let tr_target = Transition::try_atomic(
                 TransitionId::const_new::<2>(),
                 vec![InputPort::dependency(p_mid, None)],
-                vec![p_exit; target_exit_reps],
+                [vec![p_exit; target_exit_reps], terminals.to_vec()].concat(),
                 cap,
             )
             .ok()?;
-            let net =
-                PetriNet::try_new(vec![p_entry, p_mid, p_exit], vec![tr_fork, tr_target]).ok()?;
-            WorkflowNet::try_new(net, p_entry, p_exit, Vec::new()).ok()
+            let places = [&[p_entry, p_mid, p_exit], terminals].concat();
+            let net = PetriNet::try_new(places, vec![tr_fork, tr_target]).ok()?;
+            WorkflowNet::try_new(net, p_entry, p_exit, terminals.to_vec()).ok()
+        }
+
+        /// Run the steps `fork` and twice `target`, splice `child` for both results, and return
+        /// the steps of the second copy, which is isolated in a continuation.
+        fn splice_twice(
+            state: &mut ExecutionState,
+            seq: &mut u64,
+            next_job: &mut u64,
+            [fork, target]: [TransitionId; 2],
+            child: &WorkflowNet<CapabilityId, GuardTag>,
+        ) -> Option<Vec<TransitionId>> {
+            let mut job = || {
+                *next_job += 1;
+                JobId::try_from_u64(*next_job)
+            };
+            let _ = run_job_plain(state, seq, job()?, fork, None)?;
+            let first = run_job_plain(state, seq, job()?, target, Some(child.clone()))?;
+            let second = run_job_plain(state, seq, job()?, target, Some(child.clone()))?;
+            for source_result_event in [first, second] {
+                let new_revision =
+                    RevisionId::try_from_u64(state.view().highest_revision().as_u64() + 1)?;
+                *seq += 1;
+                let splice = Command::AdmitSplice {
+                    scope: ROOT_SCOPE_ID,
+                    source_result_event,
+                    new_revision,
+                };
+                drop(state.apply(Proposal::new(EventId::try_new(1, *seq).ok()?, splice)).ok()?);
+            }
+            let (_, copy) = state.view().scope_continuations(ROOT_SCOPE_ID).pop()?;
+            Some(copy.net().transitions().iter().map(Transition::id).collect())
+        }
+
+        /// A scope with a net inside a net beside the main one.
+        struct Nested {
+            state: ExecutionState,
+            seq: u64,
+            next_job: JobId,
+            /// The only step of the innermost net, ready to run.
+            innermost: TransitionId,
+        }
+
+        /// Splice `child` into `root`, and a net of one step into that copy of `child`.
+        fn nest(
+            root: WorkflowNet<CapabilityId, GuardTag>,
+            child: &WorkflowNet<CapabilityId, GuardTag>,
+        ) -> Option<Nested> {
+            let mut state = ExecutionState::new();
+            let (mut seq, mut job) = (1u64, 0u64);
+            let start = Command::StartSession {
+                session: SessionId::const_new::<1>(),
+                workflow: root,
+                initial_context_id: ContextId::const_new::<1>(),
+                entry_outcome: GuardTag::const_new::<1>(),
+                run_salt: None,
+            };
+            drop(state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, start)).ok()?);
+            let steps = [TransitionId::const_new::<1>(), TransitionId::const_new::<2>()];
+            let nested =
+                splice_twice(&mut state, &mut seq, &mut job, steps, child)?.try_into().ok()?;
+            let innermost =
+                *splice_twice(&mut state, &mut seq, &mut job, nested, &multi_exit_wf(1)?)?
+                    .first()?;
+            Some(Nested { state, seq, next_job: JobId::try_from_u64(job + 1)?, innermost })
+        }
+
+        /// Tell, for each entry of `exits`, whether the innermost net admits a splice that writes
+        /// its exit that many times.
+        fn innermost_admissibility<const N: usize>(
+            root: WorkflowNet<CapabilityId, GuardTag>,
+            child: &WorkflowNet<CapabilityId, GuardTag>,
+            exits: [usize; N],
+        ) -> Option<[Option<crate::SpliceAdmissibility>; N]> {
+            let Nested { state, seq, next_job, innermost } = nest(root, child)?;
+            Some(exits.map(|exits| {
+                let (mut state, mut seq) = (state.clone(), seq);
+                let expansion = Some(multi_exit_wf(exits)?);
+                let result = run_job_plain(&mut state, &mut seq, next_job, innermost, expansion)?;
+                state.view().pending_splice_admissibility(ROOT_SCOPE_ID, result)
+            }))
+        }
+
+        /// The step that the innermost net replaced writes a terminal of the middle net and the
+        /// exit of it, and the exit stands for two outputs in the main net.
+        #[test]
+        fn a_token_at_the_innermost_exit_reaches_the_middle_and_the_main_net() {
+            let checked = (|| -> Option<()> {
+                let child = fork_target_wf_with(1, &[PlaceId::const_new::<4>()])?;
+                let Nested { mut state, mut seq, next_job, innermost } =
+                    nest(fork_target_wf(2)?, &child)?;
+                let [(middle, middle_net), (inner, inner_net)]: [_; 2] =
+                    state.view().scope_continuations(ROOT_SCOPE_ID).try_into().ok()?;
+                let terminal = *middle_net.terminals().first()?;
+                let (middle_exit, inner_exit) = (middle_net.exit(), inner_net.exit());
+                let tokens = |state: &ExecutionState| -> Option<[usize; 4]> {
+                    let view = state.view();
+                    let main = view.scope_marking(ROOT_SCOPE_ID)?;
+                    let middle = view.scope_continuation_marking(ROOT_SCOPE_ID, middle)?;
+                    let inner = view.scope_continuation_marking(ROOT_SCOPE_ID, inner)?;
+                    Some([
+                        main.count_at(PlaceId::const_new::<3>()),
+                        middle.count_at(terminal),
+                        middle.count_at(middle_exit),
+                        inner.count_at(inner_exit),
+                    ])
+                };
+                let [main, in_terminal, 0, 0] = tokens(&state)? else {
+                    return None;
+                };
+                let _ = run_job_plain(&mut state, &mut seq, next_job, innermost, None)?;
+                assert_eq!(tokens(&state)?, [main + 2, in_terminal + 1, 0, 0]);
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+
+        /// One token at the exit of the innermost net becomes 2 x 4 tokens in the scope, so a
+        /// splice there may write its exit 8 times (64 tokens) but not 9 times.
+        #[test]
+        fn counts_the_exit_fanout_of_every_enclosing_continuation() {
+            use crate::SpliceAdmissibility::{Admissible, Inadmissible};
+            let checked =
+                (|| innermost_admissibility(fork_target_wf(2)?, &fork_target_wf(4)?, [8, 9]))();
+            assert_eq!(checked, Some([Some(Admissible), Some(Inadmissible)]));
+        }
+
+        /// A terminal has exactly one incoming arc. The innermost net reaches a terminal of each
+        /// net around it, so a splice there must write its exit exactly once.
+        #[test]
+        fn protects_the_terminals_of_every_enclosing_net() {
+            use crate::SpliceAdmissibility::{Admissible, Inadmissible};
+            let terminal: &[PlaceId] = &[PlaceId::const_new::<4>()];
+            for (outermost, middle) in [(terminal, &[][..]), (&[][..], terminal)] {
+                let checked = (|| {
+                    let root = fork_target_wf_with(1, outermost)?;
+                    innermost_admissibility(root, &fork_target_wf_with(1, middle)?, [1, 2])
+                })();
+                assert_eq!(checked, Some([Some(Admissible), Some(Inadmissible)]));
+            }
         }
 
         #[test]

@@ -2,9 +2,9 @@
 
 use symbiote_context::MAX_CONTEXT_ITEMS;
 use symbiote_event_log::{CausalDepth, EventCapacity, EventId};
-use symbiote_petri::GuardTag;
+use symbiote_petri::{ExitOutputFanout, GuardTag, PlaceId};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Map, Seq, SpecNeg, int, nat, old};
+use vstd::prelude::{Map, Seq, SpecNeg, int, nat, old, seq};
 
 use crate::domain::{
     CoordinatorSteeringState, EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase,
@@ -2584,16 +2584,93 @@ verin::verus! {
         }
     }
 
+    /// The net of a scope that owns a transition or a marking.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ScopeWorkflowOwner {
+        /// The active net.
+        Active,
+        /// The net of an isolated splice.
+        Continuation(ContinuationSlot),
+    }
+
+    /// Add `net` to `nets`.
+    fn push_net(nets: &mut Vec<ScopeWorkflowOwner>, net: ScopeWorkflowOwner)
+        ensures
+            final(nets)@ == old(nets)@.push(net),
+            final(nets)@.contains(net),
+            forall|other: ScopeWorkflowOwner|
+                old(nets)@.contains(other) ==> #[trigger] final(nets)@.contains(other),
+    {
+        nets.push(net);
+        proof {
+            assert(nets@[nets@.len() - 1] == net);
+            assert forall|other: ScopeWorkflowOwner| old(nets)@.contains(other) implies
+                #[trigger] nets@.contains(other) by {
+                let i = choose|i: int| 0 <= i < old(nets)@.len() && old(nets)@[i] == other;
+                assert(nets@[i] == other);
+            }
+        }
+    }
+
     /// Append-only arena mapping strictly increasing [`RevisionId`]s to continuation states,
     /// keyed by total [`ContinuationSlot`] witnesses (`PROOF-CANDIDATE-015`).
+    ///
+    /// Each entry names the net around it: the one whose transition it replaced. That net is
+    /// older, so going outwards always ends at the active net.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct ContinuationArena<T> {
-        entries: Vec<(RevisionId, T)>,
+        entries: Vec<(RevisionId, ScopeWorkflowOwner, T)>,
+    }
+
+    /// Spec predicate: `owner` is the active net or one of the first `end` entries.
+    pub(crate) closed spec fn spec_owner_before<T>(
+        entries: Seq<(RevisionId, ScopeWorkflowOwner, T)>,
+        owner: ScopeWorkflowOwner,
+        end: int,
+    ) -> bool {
+        owner matches ScopeWorkflowOwner::Continuation(slot) ==> (slot.index as int) < end
+            && slot.index < entries.len() && entries[slot.index as int].0 == slot.revision
+    }
+
+    /// Spec predicate: every entry lies in the active net or in an earlier entry.
+    pub(crate) open spec fn spec_nested<T>(
+        entries: Seq<(RevisionId, ScopeWorkflowOwner, T)>,
+    ) -> bool {
+        forall|i: int|
+            0 <= i < entries.len() ==> spec_owner_before(entries, (#[trigger] entries[i]).1, i)
+    }
+
+    /// Number of entries up to and including the one that `owner` names.
+    pub(crate) closed spec fn spec_owner_rank(owner: ScopeWorkflowOwner) -> nat {
+        match owner {
+            ScopeWorkflowOwner::Active => 0,
+            ScopeWorkflowOwner::Continuation(slot) => (slot.index + 1) as nat,
+        }
+    }
+
+    /// Specification of the nets around `owner`, innermost first. The last is the active net.
+    pub(crate) closed spec fn spec_outer_nets<T>(
+        entries: Seq<(RevisionId, ScopeWorkflowOwner, T)>,
+        owner: ScopeWorkflowOwner,
+    ) -> Seq<ScopeWorkflowOwner>
+        decreases spec_owner_rank(owner),
+    {
+        match owner {
+            ScopeWorkflowOwner::Active => Seq::empty(),
+            ScopeWorkflowOwner::Continuation(slot) => {
+                let outer = entries[slot.index as int].1;
+                if spec_owner_rank(outer) < spec_owner_rank(owner) {
+                    seq![outer] + spec_outer_nets(entries, outer)
+                } else {
+                    Seq::empty()
+                }
+            }
+        }
     }
 
     impl<T> ContinuationArena<T> {
-        /// Spec view of the stored `(RevisionId, T)` sequence.
-        pub(crate) closed spec fn spec_entries(&self) -> Seq<(RevisionId, T)> {
+        /// Spec view of the stored entries: revision, surrounding net, value.
+        pub(crate) closed spec fn spec_entries(&self) -> Seq<(RevisionId, ScopeWorkflowOwner, T)> {
             self.entries@
         }
 
@@ -2603,20 +2680,36 @@ verin::verus! {
                 && self.spec_entries()[slot.spec_index() as int].0 == slot.spec_revision()
         }
 
+        /// Spec predicate: `owner` is the active net or an entry of this arena.
+        pub(crate) open spec fn spec_owns(&self, owner: ScopeWorkflowOwner) -> bool {
+            owner matches ScopeWorkflowOwner::Continuation(slot) ==> self.spec_contains(slot)
+        }
+
         /// Create an empty append-only continuation arena.
         #[inline]
         #[must_use]
         pub(crate) const fn new() -> (out: Self)
             ensures
                 out.spec_entries().len() == 0,
+                spec_nested(out.spec_entries()),
         {
             Self { entries: Vec::new() }
         }
 
-        /// Append a new continuation entry under `revision`, returning a permanent
-        /// [`ContinuationSlot`] witness while preserving every previously minted witness.
-        pub(crate) fn push(&mut self, revision: RevisionId, value: T) -> (slot: ContinuationSlot)
+        /// Append a new continuation entry under `revision` inside the net `outer`, returning a
+        /// permanent [`ContinuationSlot`] witness while preserving every previously minted witness.
+        pub(crate) fn push(
+            &mut self,
+            revision: RevisionId,
+            outer: ScopeWorkflowOwner,
+            value: T,
+        ) -> (slot: ContinuationSlot)
+            requires
+                spec_nested(old(self).spec_entries()),
+                old(self).spec_owns(outer),
             ensures
+                spec_nested(final(self).spec_entries()),
+                final(self).spec_entries() == old(self).spec_entries().push((revision, outer, value)),
                 final(self).spec_entries().len() == old(self).spec_entries().len() + 1,
                 final(self).spec_contains(slot),
                 slot.spec_revision() == revision,
@@ -2629,8 +2722,99 @@ verin::verus! {
                     ),
         {
             let index = self.entries.len();
-            self.entries.push((revision, value));
+            self.entries.push((revision, outer, value));
             ContinuationSlot { index, revision }
+        }
+
+        /// Return the nets around `owner`, innermost first. The last is the active net.
+        #[must_use]
+        pub(crate) fn outer_nets(&self, owner: ScopeWorkflowOwner) -> (out: Vec<ScopeWorkflowOwner>)
+            requires
+                spec_nested(self.spec_entries()),
+                self.spec_owns(owner),
+            ensures
+                out@ == spec_outer_nets(self.spec_entries(), owner),
+                forall|i: int| 0 <= i < out@.len() ==> self.spec_owns(#[trigger] out@[i]),
+                owner is Continuation ==> out@.len() > 0
+                    && out@.last() == ScopeWorkflowOwner::Active,
+                owner is Active ==> out@.len() == 0,
+        {
+            let mut out = Vec::new();
+            let mut cursor = owner;
+            while let ScopeWorkflowOwner::Continuation(slot) = cursor
+                invariant
+                    spec_nested(self.entries@),
+                    self.spec_owns(cursor),
+                    out@ + spec_outer_nets(self.entries@, cursor)
+                        =~= spec_outer_nets(self.entries@, owner),
+                    forall|i: int| 0 <= i < out@.len() ==> self.spec_owns(#[trigger] out@[i]),
+                    out@.len() == 0 ==> cursor == owner,
+                    out@.len() > 0 ==> owner is Continuation && out@.last() == cursor,
+                ensures
+                    cursor is Active,
+                decreases spec_owner_rank(cursor),
+            {
+                let outer = self.entries[slot.index].1;
+                proof {
+                    assert(spec_owner_before(self.entries@, self.entries@[slot.index as int].1, slot.index as int));
+                }
+                out.push(outer);
+                cursor = outer;
+            }
+            proof { assert(spec_outer_nets(self.entries@, cursor) =~= Seq::<ScopeWorkflowOwner>::empty()); }
+            out
+        }
+
+        /// Return every net of the scope except `owner`.
+        #[must_use]
+        pub(crate) fn other_nets(&self, owner: ScopeWorkflowOwner) -> (out: Vec<ScopeWorkflowOwner>)
+            requires
+                self.spec_owns(owner),
+            ensures
+                forall|net: ScopeWorkflowOwner|
+                    #[trigger] out@.contains(net) <==> self.spec_owns(net) && net != owner,
+                forall|i: int, j: int| 0 <= i < j < out@.len() ==> out@[i] != out@[j],
+        {
+            let mut out = Vec::new();
+            if let ScopeWorkflowOwner::Continuation(_) = owner {
+                out.push(ScopeWorkflowOwner::Active);
+            }
+            let mut index: usize = 0;
+            proof { assert(out@.len() > 0 ==> out@[0] == ScopeWorkflowOwner::Active); }
+            while index < self.entries.len()
+                invariant
+                    index <= self.entries@.len(),
+                    self.spec_owns(owner),
+                    forall|i: int| 0 <= i < out@.len() ==> {
+                        &&& spec_owner_before(self.entries@, #[trigger] out@[i], index as int)
+                        &&& out@[i] != owner
+                    },
+                    forall|net: ScopeWorkflowOwner|
+                        spec_owner_before(self.entries@, net, index as int) && net != owner
+                            ==> #[trigger] out@.contains(net),
+                    forall|i: int, j: int| 0 <= i < j < out@.len() ==> out@[i] != out@[j],
+                decreases self.entries@.len() - index,
+            {
+                let slot = ContinuationSlot { index, revision: self.entries[index].0 };
+                let is_owner = match owner {
+                    ScopeWorkflowOwner::Active => false,
+                    ScopeWorkflowOwner::Continuation(own) => own.index == index,
+                };
+                if !is_owner {
+                    push_net(&mut out, ScopeWorkflowOwner::Continuation(slot));
+                }
+                proof {
+                    assert forall|net: ScopeWorkflowOwner|
+                        spec_owner_before(self.entries@, net, index + 1) && net != owner implies
+                        #[trigger] out@.contains(net) by {
+                        if !spec_owner_before(self.entries@, net, index as int) {
+                            assert(net == ScopeWorkflowOwner::Continuation(slot));
+                        }
+                    }
+                }
+                index += 1;
+            }
+            out
         }
 
         /// Total lookup of the continuation value witnessed by `slot`.
@@ -2640,10 +2824,254 @@ verin::verus! {
             requires
                 self.spec_contains(slot),
             ensures
-                *out == self.spec_entries()[slot.spec_index() as int].1,
+                *out == self.spec_entries()[slot.spec_index() as int].2,
         {
-            &self.entries[slot.index].1
+            &self.entries[slot.index].2
         }
+    }
+
+    // =========================================================================
+    // Where a token at the exit of a nested net goes
+    // =========================================================================
+
+    /// What an output place is in its net.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum OutputRole {
+        /// The exit of the net.
+        Exit,
+        /// A terminal of the net.
+        Terminal,
+        /// Any other place.
+        Interior,
+    }
+
+    /// One net around a nested net, with the outputs of the transition that the nested net
+    /// replaced. A token at the exit of the nested net goes to each of these outputs.
+    #[derive(Debug)]
+    pub(crate) struct OuterNet {
+        /// The surrounding net.
+        pub(crate) net: ScopeWorkflowOwner,
+        /// Outputs of the replaced transition, in order.
+        pub(crate) outputs: Vec<(PlaceId, OutputRole)>,
+    }
+
+    /// One place that gets a token when a token reaches the exit of a nested net.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct ExitPlace {
+        /// The net that holds the place.
+        pub(crate) net: ScopeWorkflowOwner,
+        /// The place.
+        pub(crate) place: PlaceId,
+        /// `true` if the place is a terminal of `net`.
+        pub(crate) is_terminal: bool,
+    }
+
+    /// Specification of the places among the first `count` outputs that keep the token.
+    ///
+    /// If `passes_on`, a token at the exit of this net goes on to the net around it.
+    pub(crate) open spec fn spec_kept_places(
+        outer: OuterNet,
+        passes_on: bool,
+        count: int,
+    ) -> Seq<ExitPlace>
+        decreases count,
+    {
+        if count <= 0 {
+            Seq::empty()
+        } else {
+            let before = spec_kept_places(outer, passes_on, count - 1);
+            let (place, role) = outer.outputs@[count - 1];
+            if passes_on && role == OutputRole::Exit {
+                before
+            } else {
+                before.push(
+                    ExitPlace { net: outer.net, place, is_terminal: role == OutputRole::Terminal },
+                )
+            }
+        }
+    }
+
+    /// Specification of how many of the first `count` outputs are the exit of their net.
+    pub(crate) open spec fn spec_exit_count(outer: OuterNet, count: int) -> nat
+        decreases count,
+    {
+        if count <= 0 {
+            0
+        } else {
+            spec_exit_count(outer, count - 1) + if outer.outputs@[count - 1].1 == OutputRole::Exit {
+                1nat
+            } else {
+                0nat
+            }
+        }
+    }
+
+    /// Specification of `places`, `times` times in a row.
+    pub(crate) open spec fn spec_repeat(places: Seq<ExitPlace>, times: nat) -> Seq<ExitPlace>
+        decreases times,
+    {
+        if times == 0 {
+            Seq::empty()
+        } else {
+            spec_repeat(places, (times - 1) as nat) + places
+        }
+    }
+
+    /// Specification of the places that get a token when one reaches the exit of the net
+    /// inside `nets[from]`, one entry for each token, nearest net first.
+    ///
+    /// Each output of the nearest net that is the exit of that net stands for all places of
+    /// the nets further out. Only the last net keeps a token at its exit.
+    pub(crate) open spec fn spec_exit_places(nets: Seq<OuterNet>, from: int) -> Seq<ExitPlace>
+        decreases nets.len() - from,
+    {
+        if from < 0 || from >= nets.len() {
+            Seq::empty()
+        } else {
+            let outer = nets[from];
+            let passes_on = from + 1 < nets.len();
+            let kept = spec_kept_places(outer, passes_on, outer.outputs@.len() as int);
+            if passes_on {
+                kept + spec_repeat(
+                    spec_exit_places(nets, from + 1),
+                    spec_exit_count(outer, outer.outputs@.len() as int),
+                )
+            } else {
+                kept
+            }
+        }
+    }
+
+    /// Add `more` to the end of `places`.
+    fn append_places(places: &mut Vec<ExitPlace>, more: &[ExitPlace])
+        ensures
+            final(places)@ == old(places)@ + more@,
+    {
+        let mut idx: usize = 0;
+        proof { assert(places@ =~= places@ + more@.subrange(0, 0)); }
+        while idx < more.len()
+            invariant
+                idx <= more@.len(),
+                places@ == old(places)@ + more@.subrange(0, idx as int),
+            decreases more@.len() - idx,
+        {
+            places.push(more[idx]);
+            idx += 1;
+            proof { assert(places@ =~= old(places)@ + more@.subrange(0, idx as int)); }
+        }
+        proof { assert(more@.subrange(0, more@.len() as int) =~= more@); }
+    }
+
+    /// Return the places that get a token when one reaches the exit of the net inside
+    /// `nets[from]`, one entry for each token.
+    #[must_use]
+    fn exit_places_from(nets: &[OuterNet], from: usize) -> (out: Vec<ExitPlace>)
+        ensures
+            out@ == spec_exit_places(nets@, from as int),
+        decreases nets@.len() - from,
+    {
+        let mut out: Vec<ExitPlace> = Vec::new();
+        if from >= nets.len() {
+            return out;
+        }
+        let outer = &nets[from];
+        let passes_on = from + 1 < nets.len();
+        let mut exits: usize = 0;
+        let mut idx: usize = 0;
+        while idx < outer.outputs.len()
+            invariant
+                idx <= outer.outputs@.len(),
+                exits <= idx,
+                exits as nat == spec_exit_count(*outer, idx as int),
+                out@ == spec_kept_places(*outer, passes_on, idx as int),
+            decreases outer.outputs@.len() - idx,
+        {
+            let (place, role) = outer.outputs[idx];
+            let (is_exit, is_terminal) = match role {
+                OutputRole::Exit => (true, false),
+                OutputRole::Terminal => (false, true),
+                OutputRole::Interior => (false, false),
+            };
+            if is_exit {
+                exits += 1;
+            }
+            if !(passes_on && is_exit) {
+                out.push(ExitPlace { net: outer.net, place, is_terminal });
+            }
+            idx += 1;
+        }
+        if passes_on && exits > 0 {
+            let further = exit_places_from(nets, from + 1);
+            let mut copy: usize = 0;
+            proof { assert(out@ + spec_repeat(further@, 0) =~= out@); }
+            while copy < exits
+                invariant
+                    copy <= exits,
+                    out@ == spec_kept_places(*outer, true, outer.outputs@.len() as int)
+                        + spec_repeat(further@, copy as nat),
+                decreases exits - copy,
+            {
+                append_places(&mut out, &further);
+                proof {
+                    assert(out@ =~= spec_kept_places(*outer, true, outer.outputs@.len() as int)
+                        + spec_repeat(further@, (copy + 1) as nat));
+                }
+                copy += 1;
+            }
+        }
+        out
+    }
+
+    /// Return the places that get a token when one reaches the exit of a net that lies inside
+    /// `nets`, innermost first. There is one entry for each token.
+    ///
+    /// The kernel moves tokens with this function and reserves room for a splice with it.
+    #[must_use]
+    pub(crate) fn exit_places(nets: &[OuterNet]) -> (out: Vec<ExitPlace>)
+        ensures
+            out@ == spec_exit_places(nets@, 0),
+    {
+        exit_places_from(nets, 0)
+    }
+
+    /// Specification of the terminals among the first `count` places, in order.
+    pub(crate) open spec fn spec_terminal_places(places: Seq<ExitPlace>, count: int) -> Seq<PlaceId>
+        decreases count,
+    {
+        if count <= 0 {
+            Seq::empty()
+        } else {
+            let before = spec_terminal_places(places, count - 1);
+            if places[count - 1].is_terminal { before.push(places[count - 1].place) } else { before }
+        }
+    }
+
+    /// Return what a splice must reserve for a write to the exit of its net: the terminals
+    /// among `places`, and the number of tokens that the write becomes.
+    #[must_use]
+    pub(crate) fn exit_reservation(
+        places: &[ExitPlace],
+    ) -> (out: (Vec<PlaceId>, ExitOutputFanout))
+        ensures
+            out.0@ == spec_terminal_places(places@, places@.len() as int),
+            1 <= places@.len() <= 64 ==> out.1@ == places@.len(),
+            places@.len() == 0 ==> out.1@ == 1,
+            places@.len() > 64 ==> out.1@ == 64,
+    {
+        let mut terminals = Vec::new();
+        let mut idx: usize = 0;
+        while idx < places.len()
+            invariant
+                idx <= places@.len(),
+                terminals@ == spec_terminal_places(places@, idx as int),
+            decreases places@.len() - idx,
+        {
+            if places[idx].is_terminal {
+                terminals.push(places[idx].place);
+            }
+            idx += 1;
+        }
+        (terminals, ExitOutputFanout::saturating_from_usize(places.len()))
     }
 
     // =========================================================================
@@ -3556,30 +3984,23 @@ impl<T> ContinuationArena<T> {
     /// Total mutable lookup of the continuation value witnessed by `slot`.
     #[inline]
     pub(crate) fn get_mut(&mut self, slot: ContinuationSlot) -> &mut T {
-        &mut self.entries[slot.index].1
-    }
-
-    /// Iterate over all `(ContinuationSlot, &T)` pairs in ascending `RevisionId` insertion order.
-    pub(crate) fn iter_slots(&self) -> impl Iterator<Item = (ContinuationSlot, &T)> {
-        self.entries.iter().enumerate().map(|(index, (revision, value))| {
-            (ContinuationSlot { index, revision: *revision }, value)
-        })
+        &mut self.entries[slot.index].2
     }
 
     /// Iterate over all `(RevisionId, &T)` pairs in ascending `RevisionId` insertion order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (RevisionId, &T)> {
-        self.entries.iter().map(|(revision, value)| (*revision, value))
+        self.entries.iter().map(|(revision, _, value)| (*revision, value))
     }
 
     /// Iterate over all stored continuation values in ascending `RevisionId` insertion order.
     pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
-        self.entries.iter().map(|(_, value)| value)
+        self.entries.iter().map(|(_, _, value)| value)
     }
 
     /// External query lookup by untrusted [`RevisionId`].
     #[must_use]
     pub(crate) fn get_by_revision(&self, revision: RevisionId) -> Option<&T> {
-        self.entries.iter().find_map(|(rev, value)| (*rev == revision).then_some(value))
+        self.entries.iter().find_map(|(rev, _, value)| (*rev == revision).then_some(value))
     }
 }
 

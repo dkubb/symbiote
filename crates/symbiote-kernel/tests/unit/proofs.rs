@@ -729,7 +729,7 @@ mod assign_place_ports_greedy {
 }
 
 mod continuation_arena {
-    use super::super::ContinuationArena;
+    use super::super::{ContinuationArena, ScopeWorkflowOwner};
     use crate::domain::RevisionId;
 
     #[test]
@@ -737,8 +737,8 @@ mod continuation_arena {
         let mut arena = ContinuationArena::new();
         let rev2 = RevisionId::const_new::<2>();
         let rev3 = RevisionId::const_new::<3>();
-        let slot2 = arena.push(rev2, 20u32);
-        let slot3 = arena.push(rev3, 30u32);
+        let slot2 = arena.push(rev2, ScopeWorkflowOwner::Active, 20u32);
+        let slot3 = arena.push(rev3, ScopeWorkflowOwner::Active, 30u32);
 
         assert_eq!(*arena.get(slot2), 20);
         assert_eq!(*arena.get(slot3), 30);
@@ -748,8 +748,80 @@ mod continuation_arena {
         assert_eq!(arena.get_by_revision(rev3), Some(&30));
         assert_eq!(arena.get_by_revision(RevisionId::const_new::<4>()), None);
         assert_eq!(arena.iter().collect::<Vec<_>>(), vec![(rev2, &25), (rev3, &30)]);
-        assert_eq!(arena.iter_slots().collect::<Vec<_>>(), vec![(slot2, &25), (slot3, &30)]);
         assert_eq!(arena.values().copied().collect::<Vec<_>>(), vec![25, 30]);
+    }
+
+    #[test]
+    fn walks_outwards_through_every_enclosing_net() {
+        use ScopeWorkflowOwner::{Active, Continuation};
+        let mut arena = ContinuationArena::new();
+        let outer = Continuation(arena.push(RevisionId::const_new::<2>(), Active, ()));
+        let sibling = Continuation(arena.push(RevisionId::const_new::<3>(), Active, ()));
+        let inner = Continuation(arena.push(RevisionId::const_new::<4>(), outer, ()));
+
+        assert_eq!(arena.outer_nets(inner), vec![outer, Active]);
+        assert_eq!(arena.outer_nets(sibling), vec![Active]);
+        assert_eq!(arena.outer_nets(Active), vec![]);
+        assert_eq!(arena.other_nets(sibling), vec![Active, outer, inner]);
+        assert_eq!(arena.other_nets(Active), vec![outer, sibling, inner]);
+    }
+}
+
+mod exit_places {
+    use symbiote_petri::{ExitOutputFanout, PlaceId};
+
+    use super::super::{
+        ContinuationArena, OuterNet, OutputRole, ScopeWorkflowOwner, exit_places, exit_reservation,
+    };
+    use crate::domain::RevisionId;
+
+    #[test]
+    fn follows_every_exit_outwards_and_reserves_the_same_places() {
+        let [a, b, c, exit] = [
+            PlaceId::const_new::<1>(),
+            PlaceId::const_new::<2>(),
+            PlaceId::const_new::<3>(),
+            PlaceId::const_new::<4>(),
+        ];
+        let active = ScopeWorkflowOwner::Active;
+        let nested = ScopeWorkflowOwner::Continuation(ContinuationArena::new().push(
+            RevisionId::const_new::<2>(),
+            active,
+            (),
+        ));
+        let nets = [
+            OuterNet {
+                net: nested,
+                outputs: vec![
+                    (exit, OutputRole::Exit),
+                    (a, OutputRole::Interior),
+                    (exit, OutputRole::Exit),
+                ],
+            },
+            OuterNet {
+                net: active,
+                outputs: vec![(b, OutputRole::Terminal), (c, OutputRole::Exit)],
+            },
+        ];
+
+        let places = exit_places(&nets);
+
+        assert_eq!(
+            places.iter().map(|at| (at.net, at.place)).collect::<Vec<_>>(),
+            vec![(nested, a), (active, b), (active, c), (active, b), (active, c)]
+        );
+        assert_eq!(exit_reservation(&places), (vec![b, b], ExitOutputFanout::const_new::<5>()));
+        assert_eq!(exit_reservation(&[]), (vec![], ExitOutputFanout::ONE));
+        assert!(exit_places(&[]).is_empty());
+
+        let no_exit_pass = [
+            OuterNet { net: nested, outputs: vec![(a, OutputRole::Interior)] },
+            OuterNet { net: active, outputs: vec![(b, OutputRole::Terminal)] },
+        ];
+        assert_eq!(
+            exit_places(&no_exit_pass).iter().map(|at| (at.net, at.place)).collect::<Vec<_>>(),
+            vec![(nested, a)]
+        );
     }
 }
 

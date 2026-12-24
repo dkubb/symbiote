@@ -6,8 +6,8 @@ use std::sync::Arc;
 use symbiote_context::{ContextId, ContextStore, ContextStoreWitness};
 use symbiote_event_log::{CausalDepth, EventId};
 use symbiote_petri::{
-    ExitOutputFanout, GuardTag, IsolatedSplice, Marking, PlaceId, PortKind, SpliceError,
-    SpliceReservation, SplicedWorkflowNet, TransitionId, WorkflowNet,
+    GuardTag, IsolatedSplice, Marking, PlaceId, PortKind, SpliceError, SpliceReservation,
+    SplicedWorkflowNet, TransitionId, WorkflowNet,
 };
 
 use super::WitnessedTransition;
@@ -17,14 +17,12 @@ use crate::domain::{
     PendingSteeringGuidance, RevisionId, ScopeInstanceId, ScopeOutputState, SessionId,
     SessionLateNotificationCount, SessionRunSalt, SessionStatus, SteeringGuidance,
 };
-use crate::proofs::{ContinuationArena, ContinuationSlot, JobDoubt, should_advance_session_head};
+pub(super) use crate::proofs::ScopeWorkflowOwner;
+use crate::proofs::{
+    ContinuationArena, ContinuationSlot, JobDoubt, OuterNet, OutputRole, exit_places,
+    exit_reservation, should_advance_session_head,
+};
 use crate::protocol::{JobRecord, SessionRecord};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScopeWorkflowOwner {
-    Active,
-    Continuation(ContinuationSlot),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CompositeParent {
@@ -39,7 +37,6 @@ pub(super) struct CompositeParent {
 pub(super) struct ContinuationState {
     pub(super) workflow: WorkflowNet<CapabilityId, GuardTag>,
     pub(super) marking: Marking<KernelToken>,
-    pub(super) target_owner: ScopeWorkflowOwner,
     pub(super) target_outputs: Vec<PlaceId>,
     pub(super) spliced_targets: BTreeSet<TransitionId>,
 }
@@ -160,62 +157,51 @@ impl ScopeState {
             return;
         };
         let cont = self.continuations.get_mut(slot);
-        if place == cont.workflow.exit() {
-            let next_owner = cont.target_owner;
-            let targets = cont.target_outputs.clone();
-            self.emit_tokens(next_owner, &targets, token);
-        } else {
+        if place != cont.workflow.exit() {
             cont.marking.push(place, token);
+            return;
         }
-    }
-
-    pub(super) fn ancestor_terminal_targets(&self, owner: ScopeWorkflowOwner) -> Vec<PlaceId> {
-        let mut terminals = Vec::new();
-        let mut cursor = owner;
-        while let ScopeWorkflowOwner::Continuation(slot) = cursor {
-            let cont = self.continuations.get(slot);
-            let parent_wf = self.workflow_for(cont.target_owner);
-            for &out_place in &cont.target_outputs {
-                if parent_wf.is_terminal(out_place) {
-                    terminals.push(out_place);
+        for outer in exit_places(&self.outer_nets(owner)) {
+            match outer.net {
+                ScopeWorkflowOwner::Active => self.marking.push(outer.place, token),
+                ScopeWorkflowOwner::Continuation(slot) => {
+                    self.continuations.get_mut(slot).marking.push(outer.place, token);
                 }
             }
-            cursor = if cont.target_outputs.contains(&parent_wf.exit()) {
-                cont.target_owner
-            } else {
-                ScopeWorkflowOwner::Active
-            };
         }
-        terminals
     }
 
-    /// Every live net of this scope except the one `owner` names.
-    pub(super) fn sibling_workflows(
-        &self,
-        owner: ScopeWorkflowOwner,
-    ) -> impl Iterator<Item = &WorkflowNet<CapabilityId, GuardTag>> {
-        core::iter::once((ScopeWorkflowOwner::Active, &self.active_workflow))
-            .chain(
-                self.continuations
-                    .iter_slots()
-                    .map(|(slot, cont)| (ScopeWorkflowOwner::Continuation(slot), &cont.workflow)),
-            )
-            .filter(move |&(candidate, _)| candidate != owner)
-            .map(|(_, workflow)| workflow)
-    }
-
-    pub(super) fn ancestor_exit_fanout(&self, owner: ScopeWorkflowOwner) -> ExitOutputFanout {
-        let ScopeWorkflowOwner::Continuation(slot) = owner else {
-            return ExitOutputFanout::ONE;
+    /// The nets around `owner`, innermost first, each with the outputs that the exit of the
+    /// net inside it stands for.
+    fn outer_nets(&self, owner: ScopeWorkflowOwner) -> Vec<OuterNet> {
+        let mut nets = Vec::new();
+        let ScopeWorkflowOwner::Continuation(mut inner) = owner else {
+            return nets;
         };
-        let cont = self.continuations.get(slot);
-        let parent_wf = self.workflow_for(cont.target_owner);
-        let parent_exit_weight = self.ancestor_exit_fanout(cont.target_owner).as_usize();
-        let total = cont.target_outputs.iter().fold(0usize, |acc, &out_place| {
-            let weight = if out_place == parent_wf.exit() { parent_exit_weight } else { 1 };
-            acc.saturating_add(weight)
-        });
-        ExitOutputFanout::saturating_from_usize(total)
+        for net in self.continuations.outer_nets(owner) {
+            let workflow = self.workflow_for(net);
+            let replaced_outputs = &self.continuations.get(inner).target_outputs;
+            let outputs = replaced_outputs
+                .iter()
+                .map(|&place| {
+                    let role = if place == workflow.exit() {
+                        OutputRole::Exit
+                    } else if workflow.is_terminal(place) {
+                        OutputRole::Terminal
+                    } else {
+                        OutputRole::Interior
+                    };
+                    (place, role)
+                })
+                .collect();
+            nets.push(OuterNet { net, outputs });
+            // The main net comes last, and no net lies around it.
+            let ScopeWorkflowOwner::Continuation(slot) = net else {
+                break;
+            };
+            inner = slot;
+        }
+        nets
     }
 
     pub(super) fn plan_splice(
@@ -224,11 +210,13 @@ impl ScopeState {
         child: &WorkflowNet<CapabilityId, GuardTag>,
     ) -> Result<SplicePlan, SpliceError> {
         let owner = self.transition_owner(target);
-        let ancestor_terminals = self.ancestor_terminal_targets(owner);
-        let exit_output_fanout = self.ancestor_exit_fanout(owner);
-        let reservation = SpliceReservation::for_siblings(self.sibling_workflows(owner))
-            .with_extra_terminal_targets(&ancestor_terminals)
-            .with_exit_output_fanout(exit_output_fanout);
+        let (outer_terminals, exit_output_fanout) =
+            exit_reservation(&exit_places(&self.outer_nets(owner)));
+        let siblings = self.continuations.other_nets(owner);
+        let reservation =
+            SpliceReservation::for_siblings(siblings.iter().map(|&net| self.workflow_for(net)))
+                .with_extra_terminal_targets(&outer_terminals)
+                .with_exit_output_fanout(exit_output_fanout);
         let owner_wf = self.workflow_for(owner);
         let already_spliced = match owner {
             ScopeWorkflowOwner::Active => self.spliced_targets.contains(&target),
