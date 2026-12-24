@@ -64,7 +64,7 @@ Rules:
   `cargo xtask primitive-audit` (report-only by default, with `--strict` as an
   opt-in burn-down target); blocking `--strict` workspace enforcement with
   allowlists restricted to explicit boundary modules is
-  `planned (T-REFACTOR-PRODUCTION-MONOLITH-SUBMODULES)`.
+  `planned (T-TEST-COVERAGE-100-BURNDOWN)`.
 - Enforce **Verus constraint completeness** via `state-space-minimization` and
   `state-space-minimization-formal` (pre-context during authoring and
   post-context during trailing audits):
