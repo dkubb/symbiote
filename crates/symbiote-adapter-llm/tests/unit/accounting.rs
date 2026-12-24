@@ -239,6 +239,32 @@ mod token_pricing {
                 assert!(pricing.estimate_cost(c) < pricing.estimate_cost(u));
             }
         }
+
+        #[test]
+        fn rounds_each_component_up_and_stops_at_the_maximum() {
+            let one = MicrosPerMillionTokens::const_new::<1>();
+            let top = MicrosPerMillionTokens::const_new::<1_000_000_000>();
+            let small = TokenUsage::try_new(
+                TokenCount::const_new::<2>(),
+                TokenCount::const_new::<1>(),
+                TokenCount::const_new::<1>(),
+                TokenCount::ZERO,
+            );
+            assert_eq!(
+                small.map(|usage| TokenPricing::new(one, one, one).estimate_cost(usage).as_u64()),
+                Ok(3)
+            );
+            let large = TokenUsage::try_new(
+                TokenCount::const_new::<600_000_000>(),
+                TokenCount::ZERO,
+                TokenCount::const_new::<600_000_000>(),
+                TokenCount::ZERO,
+            );
+            assert_eq!(
+                large.map(|usage| TokenPricing::new(top, top, top).estimate_cost(usage).as_u64()),
+                Ok(MAX_COST_MICROS)
+            );
+        }
     }
 }
 

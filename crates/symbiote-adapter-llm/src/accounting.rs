@@ -565,10 +565,14 @@ verin::verus! {
         }
     }
 
+    /// Specification of the micro-USD cost of `tokens`, rounded up to a whole micro-USD.
+    pub open spec fn spec_component_cost(tokens: int, rate: MicrosPerMillionTokens) -> int {
+        (tokens * rate@ + 999_999) / 1_000_000
+    }
+
     fn component_cost_micros(tokens: TokenCount, rate: MicrosPerMillionTokens) -> (out: CostMicros)
         ensures
-            out@ == ((tokens@ * rate@) + (TOKENS_PER_MILLION as int - 1))
-                / (TOKENS_PER_MILLION as int),
+            out@ == spec_component_cost(tokens@ as int, rate),
             out@ <= MAX_COST_MICROS,
     {
         let t = tokens.as_u64();
@@ -608,11 +612,31 @@ verin::verus! {
             }
         }
 
+        /// Specification of the cost of `usage` before it is clamped at [`MAX_COST_MICROS`].
+        pub open spec fn spec_unclamped_cost(self, usage: TokenUsage) -> int {
+            spec_component_cost(
+                usage.spec_input() - usage.spec_cached_input(),
+                self.input_micros_per_million,
+            ) + spec_component_cost(
+                usage.spec_cached_input(),
+                self.cached_input_micros_per_million,
+            ) + spec_component_cost(usage.spec_output(), self.output_micros_per_million)
+        }
+
         /// Estimate deterministic ceiling micro-USD cost for `usage` using
         /// overflow-free integer arithmetic.
+        ///
+        /// The cost is the sum of the uncached input, cached input and output costs, each
+        /// rounded up on its own. A larger sum stops at [`MAX_COST_MICROS`], so that value
+        /// means "at least this much".
         #[must_use]
         pub fn estimate_cost(self, usage: TokenUsage) -> (out: CostMicros)
             ensures
+                out@ == if self.spec_unclamped_cost(usage) <= MAX_COST_MICROS {
+                    self.spec_unclamped_cost(usage)
+                } else {
+                    MAX_COST_MICROS as int
+                },
                 out@ <= MAX_COST_MICROS,
         {
             let uncached_cost =
