@@ -40,16 +40,12 @@ or Verus gates over time. Every ratified entry carries structured provenance
     arguments and returns). Once data passes a boundary and is parsed as valid,
     wrap it in a constrained domain type with a smart constructor (and matching
     `#[verifier::type_invariant]`) and carry that typed witness inward without
-    unwrapping until egress. Audit today via `cargo xtask primitive-audit`
-    (report mode); blocking enforcement via
-    `cargo xtask primitive-audit --strict` with exceptions scoped strictly to
-    explicit boundary modules is planned
-    (`T-TEST-COVERAGE-100-BURNDOWN`).
+    unwrapping until egress. Audit via `cargo xtask primitive-audit` (report
+    mode by default, with opt-in `--strict` burn-down mode).
     - `origin_task`: `T-AUDIT-VERIN` (ratified in `caf60384`, refined in
       `T-SDLC-RATCHET-W2`).
-    - `enforcement_owner`: `cargo xtask primitive-audit` report mode (`active`);
-      blocking `--strict` enforcement
-      (`planned (T-TEST-COVERAGE-100-BURNDOWN)`).
+    - `enforcement_owner`: `cargo xtask primitive-audit` report mode and opt-in
+      `--strict` burn-down mode (`active`).
     - `Revisit when:` all inner crates reach zero findings under
       `cargo xtask primitive-audit --strict` or a typed compiler lint replaces
       `ast-grep` scanning.
