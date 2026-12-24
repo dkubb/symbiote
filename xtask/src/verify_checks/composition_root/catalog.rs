@@ -156,7 +156,7 @@ impl ConcretePortInfo {
     }
 }
 
-pub(super) struct ConcretePortCatalog {
+pub(in crate::verify_checks) struct ConcretePortCatalog {
     pub(super) port_by_key: BTreeMap<(String, String), ConcretePortInfo>,
     pub(super) public_paths: CfgPathCatalog,
     pub(super) internal_paths: CfgPathCatalog,
@@ -333,7 +333,7 @@ fn collect_concrete_port_exports_in_items(
     Ok(())
 }
 
-pub(super) fn build_concrete_port_catalog(
+pub(in crate::verify_checks) fn build_concrete_port_catalog(
     repo_root: &Path,
     all_packages: &[(String, PathBuf)],
     mut port_by_key: BTreeMap<(String, String), ConcretePortInfo>,
@@ -371,32 +371,28 @@ pub(super) fn build_concrete_port_catalog(
                 .then(|| reexports.resolve_export_table(&crate_ident, false))
                 .transpose()?;
             let internal_exports = reexports.resolve_export_table(&target_ident, true)?;
-            for port in owned_ports {
-                let key = (crate_ident.clone(), port.type_name.to_owned());
-                let def_key = (port.defining_file.to_owned(), port.type_name.to_owned());
-                if let Some(rel_targets) = found_targets.get(&def_key) {
-                    for (rel_target, target_cfg) in rel_targets {
-                        if let Some(lib_table) = &lib_exports {
-                            for (path, export_cfg) in lib_table.paths_for(rel_target) {
-                                let eff = CfgExpr::and(target_cfg.clone(), export_cfg);
-                                insert_cfg_path_entry(&mut public_paths, path, key.clone(), eff);
-                            }
+            for ((k_crate, k_type), info) in &mut port_by_key {
+                if *k_crate != crate_ident {
+                    continue;
+                }
+                let def_key = (info.port.defining_file.to_owned(), k_type.clone());
+                let Some(rel_targets) = found_targets.get(&def_key) else {
+                    continue;
+                };
+                let key = (k_crate.clone(), k_type.clone());
+                for (rel_target, target_cfg) in rel_targets {
+                    if let Some(lib_table) = &lib_exports {
+                        for (path, export_cfg) in lib_table.paths_for(rel_target) {
+                            let eff = CfgExpr::and(target_cfg.clone(), export_cfg);
+                            insert_cfg_path_entry(&mut public_paths, path, key.clone(), eff);
                         }
-                        for (path, internal_cfg) in internal_exports.paths_for(rel_target) {
-                            let eff = CfgExpr::and(target_cfg.clone(), internal_cfg);
-                            insert_cfg_path_entry(&mut internal_paths, path, key.clone(), eff);
-                        }
+                    }
+                    for (path, internal_cfg) in internal_exports.paths_for(rel_target) {
+                        let eff = CfgExpr::and(target_cfg.clone(), internal_cfg);
+                        insert_cfg_path_entry(&mut internal_paths, path, key.clone(), eff);
                     }
                 }
-            }
-            if let Some(lib_table) = &lib_exports {
-                for ((k_crate, k_type), info) in &mut port_by_key {
-                    if *k_crate != crate_ident
-                        || !found_targets
-                            .contains_key(&(info.port.defining_file.to_owned(), k_type.clone()))
-                    {
-                        continue;
-                    }
+                if let Some(lib_table) = &lib_exports {
                     let existing: Vec<(Vec<String>, BTreeSet<String>)> = info
                         .trait_non_constructors
                         .iter()

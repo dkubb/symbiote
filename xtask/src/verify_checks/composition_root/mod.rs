@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 pub(in crate::verify_checks) use catalog::AssocCallKind;
-pub(in crate::verify_checks) use catalog::verify_concrete_port_definition_exists;
-use catalog::{ConcretePortInfo, build_concrete_port_catalog};
+use catalog::ConcretePortInfo;
+pub(in crate::verify_checks) use catalog::{
+    build_concrete_port_catalog, verify_concrete_port_definition_exists,
+};
 use scanner::{ObservedPortImpl, scan_file_for_concrete_ports};
 
 use super::cfg_resolver::CfgExpr;
