@@ -1406,6 +1406,16 @@ mod cli_worker_port {
                 port.poll_report(),
                 Some(WorkerReport::Failed { job: j2, reason: FailureKind::CapabilityError })
             );
+
+            // FenceRetired cancellation on MatrixCliRunner covers pre-execution cancel arm.
+            let j3 = JobId::const_new::<103>();
+            assert_eq!(port.dispatch(make_job(j3, rule_cap, vec!["c"])), Ok(()));
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job: j3 }));
+            port.send_cancel(j3, CancelSignal::FenceRetired);
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job: j3, reason: FailureKind::Cancelled })
+            );
         }
 
         #[test]
@@ -7044,6 +7054,7 @@ mod concurrent_cli_worker_port {
         conc.deliver_steering_guidance(j2, &[]);
         assert_eq!(conc.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])), Ok(()));
         assert_eq!(conc.poll_report(), Some(WorkerReport::Started { job: j2 }));
+        assert_eq!(conc.active_job_telemetry().len(), 1);
         assert!(conc.record_job_heartbeat(j2));
         let _ = conc.clock().advance_millis(2_000);
         assert_eq!(conc.poll_report(), None);

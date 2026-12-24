@@ -806,6 +806,41 @@ fn kill_fails_closed_on_invalid_input_and_bounded_reap_without_blocking() {
     );
     assert!(kill_and_reap(&mut unkillable, &ManualClock::new()).is_err());
     assert_eq!(unkillable_reaps.load(Ordering::Acquire), 0);
+
+    // Succeeding kill_and_reap on FakeManagedChild covers its Ok return path.
+    let ok_reaps = Arc::new(AtomicUsize::new(0));
+    let mut reapable = FakeManagedChild::new(
+        vec![],
+        vec![Ok(Some(ProcessExit::SUCCESS))],
+        vec![Ok(())],
+        Arc::clone(&ok_reaps),
+    );
+    assert!(kill_and_reap(&mut reapable, &ManualClock::new()).is_ok());
+    assert_eq!(ok_reaps.load(Ordering::Acquire), 1);
+
+    // Failing poll_leader_state on FakeManagedChild covers probe_leader_exit error propagation.
+    let probe_err_child = FakeManagedChild::new(
+        vec![Err(io::Error::other("leader-probe-failed"))],
+        vec![],
+        vec![],
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let mut probe_err_managed = ManagedProcess {
+        lifecycle: super::super::super::ManagedLifecycle::Active(ActiveChild::running(
+            probe_err_child,
+        )),
+        streams: StreamSlots { stdin: None, stdout: None, stderr: None },
+        clock: ManualClock::new(),
+        deadline: MonotonicInstant::from_millis(60_000),
+        timeout: CliTimeoutSecs::DEFAULT,
+        post_exit_grace_ms: POST_EXIT_STREAM_DRAIN_GRACE_MS,
+        leader_probe_interval_ms: 0,
+        last_leader_probe: None,
+    };
+    assert!(matches!(
+        probe_err_managed.try_wait(),
+        Err(ProcessError::IoFailed(ref detail)) if detail.contains("leader-probe-failed")
+    ));
 }
 
 #[test]

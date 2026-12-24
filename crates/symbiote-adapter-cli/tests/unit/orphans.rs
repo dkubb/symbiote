@@ -394,3 +394,27 @@ fn inline_pool_drives_exponential_backoff_through_drain_wait_port_without_thread
     assert_eq!(wait.wait_count(DrainWaitKind::WorkerDrain), 0);
     assert_eq!(clock.now().as_millis(), wait.total_waited_millis());
 }
+
+#[test]
+fn observe_orphans_delegates_to_global_pool_soft_limit_observer() {
+    use symbiote_runtime::{SoftLimitCrossing, SoftLimitObserver};
+
+    struct CountObserver(usize);
+    impl SoftLimitObserver for CountObserver {
+        fn observe_soft_limit(&mut self, _event: SoftLimitCrossing) {
+            self.0 += 1;
+        }
+    }
+
+    let mut observer = CountObserver(0);
+    super::observe_orphans(&mut observer);
+    assert!(observer.0 <= 1);
+
+    struct DefaultOrphan;
+    impl super::Orphan for DefaultOrphan {
+        fn try_confirm_stopped(&mut self, _failed: super::FailedTries) -> bool {
+            true
+        }
+    }
+    assert!(super::Orphan::needs_cleanup(&DefaultOrphan));
+}

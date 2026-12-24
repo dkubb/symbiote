@@ -1586,6 +1586,14 @@ fn threaded_spawner_maps_reaper_and_worker_thread_spawn_failures_to_spawn_failed
         let mut fake = FakeProcessRunner::new();
         fake.push_stdout("ok");
         fake.push_stdout("ok");
+        fake.push_stdout("ok");
+        fake.push_stdout("ok");
+        let mut prepared = crate::runner::ProcessRunner::prepare_threaded_with(
+            &mut fake,
+            &spec,
+            FakeProcessRunner::new(),
+        );
+        assert!(crate::runner::ProcessRunner::run(&mut prepared, &spec).is_ok());
         let mut spawner = ThreadedProcessSpawner::with_clock(fake, Arc::new(ManualClock::new()));
 
         let reaper_err =
@@ -1626,6 +1634,32 @@ fn threaded_spawner_maps_reaper_and_worker_thread_spawn_failures_to_spawn_failed
         );
         // Dropping handle_tx lets the reaper thread exit cleanly and notify join_rx.
         assert_eq!(join_rx.recv_timeout(Duration::from_secs(2)), Ok(()));
+
+        // Succeeding spawn on the same ThreadedProcessSpawner<FakeProcessRunner, Arc<ManualClock>> covers Ok return.
+        let ok_handle =
+            spawner.spawn_inner_with_thread_spawner(&spec, None, None, None, None, &mut |task| {
+                thread::Builder::new().spawn(task)
+            });
+        assert!(ok_handle.is_ok());
+        if let Ok(mut handle) = ok_handle {
+            let started = Instant::now();
+            loop {
+                match handle.try_wait() {
+                    Ok(Some(out)) => {
+                        assert_eq!(out.stdout, "ok");
+                        break;
+                    }
+                    Ok(None) => {
+                        assert!(started.elapsed() < Duration::from_secs(5));
+                        thread::yield_now();
+                    }
+                    Err(err) => {
+                        assert_eq!(format!("{err:?}"), "");
+                        break;
+                    }
+                }
+            }
+        }
     }
 }
 
