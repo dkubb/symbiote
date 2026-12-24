@@ -1819,6 +1819,10 @@ mod cli_worker_port {
                     let stale_name = "symbiote-codex-schema-999999-1";
                     let stale_dir = root.join(stale_name);
                     assert!(fs::create_dir(&stale_dir).is_ok());
+                    let unremovable_stale_name = "symbiote-codex-schema-999999-2";
+                    let unremovable_stale_dir = root.join(unremovable_stale_name);
+                    assert!(fs::create_dir(&unremovable_stale_dir).is_ok());
+                    assert!(fs::write(unremovable_stale_dir.join("keep.txt"), b"x").is_ok());
                     let bad_name = std::ffi::OsString::from_vec(vec![0xff]);
                     let mut iter = vec![
                         Err(io::Error::other("read-dir-err")),
@@ -1832,6 +1836,10 @@ mod cli_worker_port {
                             root.join("own"),
                         )),
                         Ok((std::ffi::OsString::from(stale_name), stale_dir)),
+                        Ok((
+                            std::ffi::OsString::from(unremovable_stale_name),
+                            unremovable_stale_dir.clone(),
+                        )),
                         Ok((std::ffi::OsString::from("extra"), root.join("extra"))),
                     ]
                     .into_iter();
@@ -1840,14 +1848,15 @@ mod cli_worker_port {
                     assert!(!sweep_stale_schema_entries(
                         &mut iter,
                         std::process::id(),
-                        5,
+                        6,
                         &mut is_process_dead,
                         &mut cache,
                         &mut stats,
                     ));
-                    assert_eq!(stats.scanned, 5);
-                    assert_eq!(stats.inspected, 4);
+                    assert_eq!(stats.scanned, 6);
+                    assert_eq!(stats.inspected, 5);
                     assert_eq!(stats.removed, 1);
+                    assert!(unremovable_stale_dir.exists());
                     assert!(sweep_stale_schema_entries(
                         &mut iter,
                         std::process::id(),
