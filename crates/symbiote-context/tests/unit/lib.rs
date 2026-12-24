@@ -1629,3 +1629,34 @@ mod context_error {
         }
     }
 }
+
+mod context_single_type_paths {
+    use alloc::string::String;
+    use alloc::vec;
+
+    use super::{Context, ContextError, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES};
+
+    #[test]
+    fn try_new_and_try_singleton_cover_all_outcomes_for_string_items() {
+        assert_eq!(
+            Context::<String>::try_new(vec![String::from("ok")]).map(|ctx| ctx.len()),
+            Ok(1)
+        );
+        assert_eq!(
+            Context::<String>::try_new(vec![String::new(); MAX_CONTEXT_ITEMS + 1]),
+            Err(ContextError::LimitExceeded)
+        );
+        assert_eq!(
+            Context::<String>::try_new(vec!["a".repeat(MAX_CONTEXT_TOTAL_BYTES + 1)]),
+            Err(ContextError::ByteLimitExceeded)
+        );
+        assert_eq!(
+            Context::<String>::try_singleton(String::from("one")).map(|ctx| ctx.len()),
+            Ok(1)
+        );
+        assert_eq!(
+            Context::<String>::try_singleton("a".repeat(MAX_CONTEXT_TOTAL_BYTES + 1)),
+            Err(ContextError::ByteLimitExceeded)
+        );
+    }
+}
