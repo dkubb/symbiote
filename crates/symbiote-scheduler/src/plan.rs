@@ -8,12 +8,11 @@ use symbiote_kernel::{CreatedJobSummary, ExecutionView, JobId, SessionId, Unmatc
 
 use crate::domain::{
     AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind, ReadyWorkState,
-    TieBreakKey, UnmatchedTokenState,
+    UnmatchedTokenState,
 };
 use crate::policy::{Ranker, SchedulerPolicy};
 use crate::proofs::{
-    PlannedDisposition, compare_tie_break_ordering, plan_disposition_action_with_eligible,
-    selected_count,
+    PlannedDisposition, compare_job_order, plan_disposition_action_with_eligible, selected_count,
 };
 
 /// Maximum number of `JobId`s permitted in one [`SelectedBatch`] (`1024`, matching `Capacity`).
@@ -291,34 +290,16 @@ impl SessionDisposition {
     }
 }
 
-fn compare_job_tie_break(
-    rank_order: std::cmp::Ordering,
-    lhs: &CreatedJobSummary,
-    rhs: &CreatedJobSummary,
-) -> std::cmp::Ordering {
-    let (lhs_rank, rhs_rank) = match rank_order {
-        std::cmp::Ordering::Less => (0u64, 1u64),
-        std::cmp::Ordering::Equal => (0u64, 0u64),
-        std::cmp::Ordering::Greater => (1u64, 0u64),
-    };
-    TieBreakKey::try_new(lhs_rank, u32::from(lhs.causal_depth.as_u16()), lhs.job_id.as_u64())
-        .ok()
-        .zip(
-            TieBreakKey::try_new(
-                rhs_rank,
-                u32::from(rhs.causal_depth.as_u16()),
-                rhs.job_id.as_u64(),
-            )
-            .ok(),
-        )
-        .map_or(rank_order, |(lhs_key, rhs_key)| compare_tie_break_ordering(lhs_key, rhs_key))
-}
-
 fn cmp_ranked_jobs<K: Ord>(
     lhs: &(K, &CreatedJobSummary),
     rhs: &(K, &CreatedJobSummary),
 ) -> std::cmp::Ordering {
-    compare_job_tie_break(lhs.0.cmp(&rhs.0), lhs.1, rhs.1)
+    let ((lhs_key, lhs_job), (rhs_key, rhs_job)) = (lhs, rhs);
+    compare_job_order(
+        lhs_key.cmp(rhs_key),
+        (lhs_job.causal_depth.as_u16(), lhs_job.job_id),
+        (rhs_job.causal_depth.as_u16(), rhs_job.job_id),
+    )
 }
 
 /// Rank `Created` `Job` summaries into a deterministic total submission order.

@@ -215,22 +215,24 @@ mod plan_disposition_action {
     }
 }
 
-mod compare_tie_break_ordering {
-    use super::super::compare_tie_break_ordering;
+mod compare_job_order {
+    use symbiote_kernel::JobId;
+
+    use super::super::compare_job_order;
     use super::*;
 
     proptest! {
         #[test]
-        fn matches_tuple_ord_for_all_tie_break_keys(
-            a_raw in (0u64..=4, 0u32..=4, 1u64..=4),
-            b_raw in (0u64..=4, 0u32..=4, 1u64..=4),
+        fn matches_tuple_order_of_rank_depth_and_job_id(
+            lhs in (0u8..=2, 0u16..=2, 1u64..=3),
+            rhs in (0u8..=2, 0u16..=2, 1u64..=3),
         ) {
-            if let (Ok(a), Ok(b)) = (
-                TieBreakKey::try_new(a_raw.0, a_raw.1, a_raw.2),
-                TieBreakKey::try_new(b_raw.0, b_raw.1, b_raw.2),
-            ) {
-                prop_assert_eq!(compare_tie_break_ordering(a, b), a_raw.cmp(&b_raw));
-            }
+            let order = JobId::try_from_u64(lhs.2).zip(JobId::try_from_u64(rhs.2)).map(
+                |(lhs_id, rhs_id)| {
+                    compare_job_order(lhs.0.cmp(&rhs.0), (lhs.1, lhs_id), (rhs.1, rhs_id))
+                },
+            );
+            prop_assert_eq!(order, Some(lhs.cmp(&rhs)));
         }
     }
 }

@@ -1,6 +1,9 @@
 //! Verus-verified admission capacity, disposition priority, and tie-breaking proofs
 //! for `symbiote-scheduler`.
 
+use std::cmp::Ordering;
+
+use symbiote_kernel::JobId;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{int, nat};
 
@@ -634,27 +637,71 @@ verin::verus! {
     {
     }
 
-    /// Compare two [`TieBreakKey`] values into a total [`core::cmp::Ordering`] via
-    /// [`compare_tie_break`], linking production job sorting to the verified strict
-    /// lexicographic order `(rank_key, causal_depth, job_id)`.
-    #[inline]
+    /// `true` when the first of two `Job`s ranks before the second.
+    ///
+    /// `rank_order` is the order of their `Ranker` keys. Each pair holds the raw `CausalDepth`
+    /// and the `JobId` of one `Job`.
+    pub open spec fn spec_job_precedes(
+        rank_order: Ordering,
+        lhs: (u16, JobId),
+        rhs: (u16, JobId),
+    ) -> bool {
+        rank_order == Ordering::Less
+            || (rank_order == Ordering::Equal
+                && (lhs.0 < rhs.0 || (lhs.0 == rhs.0 && lhs.1@ < rhs.1@)))
+    }
+
+    /// Order two `Job`s by `Ranker` key, then `CausalDepth`, then `JobId`.
+    ///
+    /// `rank_order` is the order of the two `Ranker` keys. Each pair holds the raw
+    /// `CausalDepth` and the `JobId` of one `Job`. Two distinct `Job`s never compare as
+    /// `Equal`, because their `JobId`s differ.
     #[must_use]
-    pub fn compare_tie_break_ordering(
-        lhs: TieBreakKey,
-        rhs: TieBreakKey,
-    ) -> (out: core::cmp::Ordering)
+    pub(crate) fn compare_job_order(
+        rank_order: Ordering,
+        lhs: (u16, JobId),
+        rhs: (u16, JobId),
+    ) -> (out: Ordering)
         ensures
-            (out == core::cmp::Ordering::Less) <==> spec_tie_break_lt(lhs, rhs),
-            (out == core::cmp::Ordering::Greater) <==> spec_tie_break_lt(rhs, lhs),
-            (out == core::cmp::Ordering::Equal) <==> spec_tie_break_eq(lhs, rhs),
+            out == Ordering::Less <==> spec_job_precedes(rank_order, lhs, rhs),
+            out == Ordering::Equal
+                <==> (rank_order == Ordering::Equal && lhs.0 == rhs.0 && lhs.1@ == rhs.1@),
     {
-        if compare_tie_break(lhs, rhs) {
-            core::cmp::Ordering::Less
-        } else if compare_tie_break(rhs, lhs) {
-            core::cmp::Ordering::Greater
-        } else {
-            core::cmp::Ordering::Equal
+        match rank_order {
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
+            Ordering::Equal => {
+                let (lhs_id, rhs_id) = (lhs.1.as_u64(), rhs.1.as_u64());
+                if lhs.0 < rhs.0 || (lhs.0 == rhs.0 && lhs_id < rhs_id) {
+                    Ordering::Less
+                } else if lhs.0 == rhs.0 && lhs_id == rhs_id {
+                    Ordering::Equal
+                } else {
+                    Ordering::Greater
+                }
+            }
         }
+    }
+
+    /// Prove that `spec_job_precedes` agrees with [`spec_tie_break_lt`] for two `Job`s whose
+    /// rank order matches the rank keys of `lhs_key` and `rhs_key`.
+    pub proof fn job_order_is_tie_break_order(
+        rank_order: Ordering,
+        lhs: (u16, JobId),
+        rhs: (u16, JobId),
+        lhs_key: TieBreakKey,
+        rhs_key: TieBreakKey,
+    )
+        requires
+            lhs_key.spec_causal_depth() == lhs.0,
+            lhs_key.spec_job_id() == lhs.1@,
+            rhs_key.spec_causal_depth() == rhs.0,
+            rhs_key.spec_job_id() == rhs.1@,
+            rank_order == Ordering::Less <==> lhs_key.spec_rank_key() < rhs_key.spec_rank_key(),
+            rank_order == Ordering::Equal <==> lhs_key.spec_rank_key() == rhs_key.spec_rank_key(),
+        ensures
+            spec_job_precedes(rank_order, lhs, rhs) == spec_tie_break_lt(lhs_key, rhs_key),
+    {
     }
 
     /// Prove that `DispositionKind::Waiting` with `ReadyWorkState::None` implies zero active

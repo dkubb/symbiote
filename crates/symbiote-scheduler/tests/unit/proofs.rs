@@ -330,20 +330,24 @@ mod plan_disposition_action {
     }
 }
 
-mod compare_tie_break_ordering {
+mod compare_job_order {
     use core::cmp::Ordering;
 
-    use super::super::compare_tie_break_ordering;
-    use super::*;
+    use symbiote_kernel::JobId;
+
+    use super::super::compare_job_order;
 
     #[test]
-    fn maps_strict_lexicographic_order_to_less_greater_and_equal() {
-        if let (Ok(low), Ok(high)) = (TieBreakKey::try_new(0, 1, 2), TieBreakKey::try_new(0, 1, 3))
-        {
-            assert_eq!(compare_tie_break_ordering(low, high), Ordering::Less);
-            assert_eq!(compare_tie_break_ordering(high, low), Ordering::Greater);
-            assert_eq!(compare_tie_break_ordering(low, low), Ordering::Equal);
-        }
+    fn orders_by_rank_then_causal_depth_then_job_id() {
+        let (low, high) = (JobId::const_new::<1>(), JobId::const_new::<2>());
+
+        assert_eq!(compare_job_order(Ordering::Less, (1, high), (0, low)), Ordering::Less);
+        assert_eq!(compare_job_order(Ordering::Greater, (0, low), (1, high)), Ordering::Greater);
+        assert_eq!(compare_job_order(Ordering::Equal, (0, high), (1, low)), Ordering::Less);
+        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (0, high)), Ordering::Greater);
+        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (1, high)), Ordering::Less);
+        assert_eq!(compare_job_order(Ordering::Equal, (1, high), (1, low)), Ordering::Greater);
+        assert_eq!(compare_job_order(Ordering::Equal, (1, low), (1, low)), Ordering::Equal);
     }
 }
 
