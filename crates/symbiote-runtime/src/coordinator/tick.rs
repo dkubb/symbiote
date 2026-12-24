@@ -20,13 +20,12 @@ use super::ownership_witness::UnownedJobWitness;
 use super::persisted::{PersistErrorOrigin, PersistedOutcome, Settled};
 use super::reconcile::{
     UnackedReconcileOutcome, acknowledge, build_accepted_report_metadata,
-    check_cancel_terminal_overdue, collect_cancel_observed_jobs, collect_recovered_active_jobs,
-    coordinator_refusal_room, drop_report_disposition, fence_worker_job,
-    find_expired_cancel_observed_job, is_capped_droppable_report, job_with_reused_number,
-    merge_worker_cursor, next_cursor_for, queue_held_report,
-    reconcile_persisted_unacknowledged_report, record_cancel_terminal_deadline,
-    record_stored_refusal, record_watched_job, recovered_reconcile_command,
-    redeliver_outstanding_cancels, restore_worker_report_cursors, sequenced_report,
+    check_cancel_terminal_overdue, collect_cancel_observed_jobs, coordinator_refusal_room,
+    drop_report_disposition, fence_worker_job, find_expired_cancel_observed_job,
+    is_capped_droppable_report, job_with_reused_number, merge_worker_cursor, next_cursor_for,
+    queue_held_report, reconcile_persisted_unacknowledged_report, record_cancel_terminal_deadline,
+    record_stored_refusal, redeliver_outstanding_cancels, restore_worker_report_cursors,
+    sequenced_report, watch_jobs_after_worker_change,
 };
 use super::report_translate::{normalize_worker_report, translate_worker_report};
 use super::{
@@ -39,6 +38,7 @@ use crate::domain::{DiagnosedTickOutcome, TickDiagnosisInput, TickMode, diagnose
 use crate::env::RuntimeEnv;
 use crate::event_store::{ContextStoreSink, EventLogStore, StoreError};
 use crate::held_report::HeldReport;
+use crate::job_watch::{LostJob, ReportOrigin, WorkerSync};
 use crate::refusal_limit::{RefusalLimit, RefusalRoom};
 #[cfg(doc)]
 use crate::worker::WorkerReport;
@@ -163,7 +163,11 @@ where
                 && let Some(polled) = self.worker.poll_durable_report().map(normalize_worker_report)
             {
                 let seq = self.worker.unacknowledged_report_seq();
-                self.pending_reports.push_back(PendingWorkerReport::new(polled, seq, false));
+                self.pending_reports.push_back(PendingWorkerReport::new(
+                    polled,
+                    seq,
+                    ReportOrigin::Polled,
+                ));
             }
             match self.settle_front_report()? {
                 None => break,
@@ -184,7 +188,11 @@ where
         if !skip_orphan_sweep && let Some((witness, command)) = self.next_unowned_recovered_job() {
             let job = witness.into_job();
             let accepted = self.apply_coordinator_command(command)?;
-            let _ = self.recovered_jobs.remove(&job);
+            if matches!(accepted.payload(), Fact::JobCancelled { .. }) {
+                self.job_watches.ended(job);
+            } else {
+                self.job_watches.loss_recorded(job);
+            }
             return Ok(Some(TickOutcome::Progressed(accepted)));
         }
 
@@ -254,12 +262,11 @@ where
     }
 
     fn sync_worker_after_mut(&mut self) -> Result<usize, RuntimeError> {
-        if !self.needs_cancel_redelivery {
+        if !self.worker_sync.is_due() {
             return Ok(0);
         }
         for pending in &mut self.pending_reports {
-            pending.worker_mutated = true;
-            pending.reconcile_ownership = true;
+            pending.origin = ReportOrigin::Displaced;
         }
         redeliver_outstanding_cancels(self.persisted.view(), &mut self.worker);
         restore_worker_report_cursors(
@@ -277,56 +284,45 @@ where
             &mut self.worker,
         )? {
             UnackedReconcileOutcome::DroppedCapped(job) => {
-                self.watch_job(job);
+                self.watch_job(job, ReportOrigin::Held);
                 1
             }
             UnackedReconcileOutcome::AcknowledgedPersisted(job) => {
-                self.watch_job(job);
+                self.watch_job(job, ReportOrigin::Held);
                 0
             }
-            UnackedReconcileOutcome::RetainedUnresolved { report, seq } => {
-                queue_held_report(
-                    &mut self.pending_reports,
-                    PendingWorkerReport::new(report, seq, true),
-                );
+            UnackedReconcileOutcome::RetainedUnresolved(held) => {
+                queue_held_report(&mut self.pending_reports, held);
                 0
             }
             UnackedReconcileOutcome::None => 0,
         };
         let view = self.persisted.view();
-        if self.worker_replaced_fresh {
-            for job in collect_recovered_active_jobs(view) {
-                let _ = self.recovered_jobs.insert(job);
-            }
-            self.worker_replaced_fresh = false;
-        }
-        self.owned_jobs.retain(|job| recovered_reconcile_command(view, *job).is_some());
-        let mut lost_ownership = Vec::new();
-        for &job in &self.owned_jobs {
-            if !self.worker.job_ownership(job).is_owned() {
-                lost_ownership.push(job);
-            }
-        }
-        for job in lost_ownership {
-            let _ = self.owned_jobs.remove(&job);
-            let _ = self.recovered_jobs.insert(job);
-        }
+        let new_worker = self.worker_sync.is_for_new_worker();
+        watch_jobs_after_worker_change(&mut self.job_watches, view, new_worker, &|job| {
+            self.worker.job_ownership(job).is_owned()
+        });
         let now = self.worker.current_epoch_millis();
         for job in collect_cancel_observed_jobs(view) {
-            let _ = self.recovered_jobs.insert(job);
             record_cancel_terminal_deadline(&mut self.cancel_terminal_deadlines, job, now);
         }
-        self.needs_cancel_redelivery = false;
+        self.worker_sync = WorkerSync::Done;
         Ok(dropped)
     }
 
     fn next_unowned_recovered_job(&mut self) -> Option<(UnownedJobWitness, Command)> {
         let view = self.persisted.view();
-        self.recovered_jobs.retain(|job| recovered_reconcile_command(view, *job).is_some());
-        self.recovered_jobs.iter().copied().find_map(|job| {
-            let witness = UnownedJobWitness::probe(job, self.worker.job_ownership(job)).ok()?;
-            recovered_reconcile_command(view, job).map(|cmd| (witness, cmd))
-        })
+        let (job, lost) = self
+            .job_watches
+            .next_lost(&|job| view.job(job).map(symbiote_kernel::JobRecord::phase), &|job| {
+                self.worker.job_ownership(job).is_owned()
+            })?;
+        let witness = UnownedJobWitness::probe(job, self.worker.job_ownership(job)).ok()?;
+        let command = match lost {
+            LostJob::Doubt => Command::MarkInDoubt { job },
+            LostJob::Cancel => Command::ReportFailure { job, reason: FailureKind::Cancelled },
+        };
+        Some((witness, command))
     }
 
     fn reconcile_expired_cancel_observed_job(
@@ -342,9 +338,8 @@ where
             job,
             reason: FailureKind::TimedOut,
         })?;
-        let _ = self.recovered_jobs.remove(&job);
+        self.job_watches.ended(job);
         let _ = self.cancel_terminal_deadlines.remove(&job);
-        let _ = self.owned_jobs.remove(&job);
         fence_worker_job(self.persisted.view(), &mut self.worker, job);
         Ok(Some(TickOutcome::Progressed(accepted)))
     }
@@ -419,20 +414,16 @@ where
         Ok(Some(settled_report))
     }
 
-    fn watch_job(&mut self, job: JobId) {
-        record_watched_job(
-            &mut self.recovered_jobs,
-            &mut self.owned_jobs,
-            job,
-            self.worker.job_ownership(job).is_owned(),
-        );
+    fn watch_job(&mut self, job: JobId, origin: ReportOrigin) {
+        let owned = self.worker.job_ownership(job).is_owned();
+        self.job_watches.runs(job, origin, owned);
     }
 
     /// Preserve orphan job watches whenever a worker forgets a held or displaced report
     /// (via drop or refusal) that may have been the only reason the worker appeared to own it.
     fn watch_forgotten(&mut self, forgotten: &PendingWorkerReport<Item>) {
-        if forgotten.reconcile_ownership {
-            self.watch_job(forgotten.report.job_id());
+        if !matches!(forgotten.origin, ReportOrigin::Polled) {
+            self.watch_job(forgotten.report.job_id(), forgotten.origin);
         }
     }
 
@@ -562,6 +553,9 @@ where
             .apply_and_persist_with_origin(proposal, &self.contexts, Some(&metadata), room)
             .and_then(|outcome| match outcome {
                 PersistedOutcome::Accepted(accepted, settled) => {
+                    drop(self.persisted_report_metadata.insert(accepted.id(), metadata));
+                    drop(self.persisted_reports.insert(accepted.id(), pending.report.clone()));
+                    self.acknowledge_pending_report(pending, settled);
                     match accepted.payload() {
                         Fact::CancelAcknowledged { job, .. } | Fact::JobRunning { job, .. } => {
                             if matches!(accepted.payload(), Fact::CancelAcknowledged { .. }) {
@@ -571,30 +565,19 @@ where
                                     self.worker.current_epoch_millis(),
                                 );
                             }
-                            if pending.reconcile_ownership {
-                                let _ = self.recovered_jobs.insert(*job);
-                            }
-                            if self.worker.job_ownership(*job).is_owned() {
-                                let _ = self.owned_jobs.insert(*job);
-                            }
+                            let owned = self.worker.job_ownership(*job).is_owned();
+                            self.job_watches.runs(*job, pending.origin, owned);
                         }
                         Fact::JobSucceeded { job, .. }
                         | Fact::JobFailed { job, .. }
                         | Fact::JobCancelled { job, .. } => {
                             let _ = self.cancel_terminal_deadlines.remove(job);
-                            let _ = self.owned_jobs.remove(job);
+                            self.job_watches.ended(*job);
+                            if pending.origin.may_be_of_another_worker() {
+                                fence_worker_job(self.persisted.view(), &mut self.worker, *job);
+                            }
                         }
                         _ => {}
-                    }
-                    drop(self.persisted_report_metadata.insert(accepted.id(), metadata));
-                    drop(self.persisted_reports.insert(accepted.id(), pending.report.clone()));
-                    self.acknowledge_pending_report(pending, settled);
-                    if pending.worker_mutated
-                        && let Fact::JobSucceeded { job, .. }
-                        | Fact::JobFailed { job, .. }
-                        | Fact::JobCancelled { job, .. } = accepted.payload()
-                    {
-                        fence_worker_job(self.persisted.view(), &mut self.worker, *job);
                     }
                     Ok(TickOutcome::Progressed(accepted))
                 }
@@ -838,9 +821,8 @@ where
         })?;
         match self.worker.dispatch_with_guidance(dispatched, &guidance_to_deliver) {
             Ok(()) => {
-                if self.worker.job_ownership(job_id).is_owned() {
-                    let _ = self.owned_jobs.insert(job_id);
-                }
+                let owned = self.worker.job_ownership(job_id).is_owned();
+                self.job_watches.dispatched(job_id, owned);
                 Ok(TickOutcome::Progressed(accepted))
             }
             Err(worker_err) => {

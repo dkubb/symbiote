@@ -22,6 +22,7 @@ mod file_store;
 #[cfg(feature = "serde")]
 mod format_version;
 mod held_report;
+mod job_watch;
 mod producer;
 mod refusal_limit;
 mod rejected_reasons;

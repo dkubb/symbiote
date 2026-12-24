@@ -242,15 +242,13 @@ fn full_log_rejected_cap_drops_refusals_and_admits_valid_success() {
             artifacts: crate::InMemoryArtifactStore::new(),
             pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
-            recovered_jobs: BTreeSet::new(),
+            job_watches: crate::job_watch::JobWatches::new(),
             cancel_terminal_deadlines: BTreeMap::new(),
-            owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
             run_salt: None,
-            needs_cancel_redelivery: false,
+            worker_sync: crate::job_watch::WorkerSync::Done,
             worker_was_bound: false,
-            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
             stored_refusals: BTreeMap::new(),
@@ -422,15 +420,13 @@ fn causal_refusal_at_rejected_cap_returns_capacity_exceeded() {
             artifacts: crate::InMemoryArtifactStore::new(),
             pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
-            recovered_jobs: BTreeSet::new(),
+            job_watches: crate::job_watch::JobWatches::new(),
             cancel_terminal_deadlines: BTreeMap::new(),
-            owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
             run_salt: None,
-            needs_cancel_redelivery: false,
+            worker_sync: crate::job_watch::WorkerSync::Done,
             worker_was_bound: false,
-            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
             stored_refusals: BTreeMap::new(),
@@ -486,12 +482,12 @@ fn reconcile_unacked_covers_mismatched_queue_and_queued_capped_numbered_report()
         coord.pending_reports.push_back(super::super::super::PendingWorkerReport::new(
             WorkerReport::Started { job: j1 },
             Some(JobReportSeq::const_new::<1>()),
-            false,
+            crate::job_watch::ReportOrigin::Polled,
         ));
         coord.pending_reports.push_back(super::super::super::PendingWorkerReport::new(
             WorkerReport::Reconciled { job: j1 },
             None,
-            false,
+            crate::job_watch::ReportOrigin::Polled,
         ));
         let binding = coord.session_binding()?;
         let mut unseq_worker = OrderedWorkerPort::new(DurableMockWorker::default());
@@ -532,7 +528,7 @@ fn reconcile_unacked_covers_mismatched_queue_and_queued_capped_numbered_report()
         coord.pending_reports.push_back(super::super::super::PendingWorkerReport::new(
             WorkerReport::Reconciled { job: j1 },
             None,
-            false,
+            crate::job_watch::ReportOrigin::Polled,
         ));
         let next_seq = JobReportSeq::try_from_u64(seq)?;
         let after_seq = JobReportSeq::try_from_u64(seq + 1)?;

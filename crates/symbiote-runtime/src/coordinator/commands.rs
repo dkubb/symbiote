@@ -64,9 +64,7 @@ where
             .session_binding
             .zip(self.session_initial_context_id.and_then(|id| self.contexts.get(id)));
         verify_or_bind_worker(&mut self.worker, expected)?;
-        if self.needs_cancel_redelivery && self.worker_was_bound && was_unbound {
-            self.worker_replaced_fresh = true;
-        }
+        self.worker_sync = self.worker_sync.worker_bound(self.worker_was_bound, was_unbound);
         if self.worker.session_binding().is_some() {
             self.worker_was_bound = true;
         }
@@ -384,7 +382,7 @@ where
         let witness = self.probe_unowned_job(job)?;
         let job = witness.into_job();
         let accepted = self.apply_coordinator_command(Command::MarkInDoubt { job })?;
-        let _ = self.recovered_jobs.remove(&job);
+        self.job_watches.loss_recorded(job);
         Ok(accepted)
     }
 
@@ -415,7 +413,7 @@ where
             job,
             reason: FailureKind::Cancelled,
         })?;
-        let _ = self.recovered_jobs.remove(&job);
+        self.job_watches.ended(job);
         Ok(accepted)
     }
 
@@ -467,13 +465,17 @@ where
         W: WorkerPort<Item>,
     {
         let witness = self.probe_unowned_job(superseded)?;
-        self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
-            self.apply_coordinator_command(Command::RetryJob {
-                superseded: witness.into_job(),
-                replacement,
-                evidence_event,
-            })
-        })
+        let superseded = witness.into_job();
+        let accepted =
+            self.env.next_job_id().map_err(RuntimeError::Env).and_then(|replacement| {
+                self.apply_coordinator_command(Command::RetryJob {
+                    superseded,
+                    replacement,
+                    evidence_event,
+                })
+            })?;
+        self.job_watches.ended(superseded);
+        Ok(accepted)
     }
 
     fn ensure_direct_command_ready(&self) -> Result<(), RuntimeError>

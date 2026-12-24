@@ -1199,15 +1199,13 @@ fn refused_worker_report_at_rejected_cap_is_dropped_and_acknowledged() {
             artifacts: crate::InMemoryArtifactStore::new(),
             pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
-            recovered_jobs: BTreeSet::new(),
+            job_watches: crate::job_watch::JobWatches::new(),
             cancel_terminal_deadlines: BTreeMap::new(),
-            owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
             run_salt: None,
-            needs_cancel_redelivery: false,
+            worker_sync: crate::job_watch::WorkerSync::Done,
             worker_was_bound: false,
-            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
             stored_refusals: BTreeMap::new(),
@@ -1319,7 +1317,7 @@ fn worker_replacement_preserves_distinct_unacknowledged_success_report() {
         recovered2.pending_reports.push_front(super::super::super::PendingWorkerReport::new(
             WorkerReport::Started { job: j1 },
             None,
-            false,
+            crate::job_watch::ReportOrigin::Polled,
         ));
 
         assert_eq!(recovered2.tick().map(|o| o.kind()), Ok(TickKind::ReportRefused));

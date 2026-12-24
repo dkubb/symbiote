@@ -1893,15 +1893,13 @@ fn capacity_exceeded_surfaces_terminal_error_and_retains_pending_report() {
             artifacts: crate::InMemoryArtifactStore::new(),
             pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
-            recovered_jobs: BTreeSet::new(),
+            job_watches: crate::job_watch::JobWatches::new(),
             cancel_terminal_deadlines: BTreeMap::new(),
-            owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
             run_salt: None,
-            needs_cancel_redelivery: false,
+            worker_sync: crate::job_watch::WorkerSync::Done,
             worker_was_bound: false,
-            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
             stored_refusals: BTreeMap::new(),
@@ -2209,15 +2207,13 @@ fn make_capped_mock_coordinator(
         artifacts: crate::InMemoryArtifactStore::new(),
         pending_reports: VecDeque::new(),
         pending_dispatch_failure: None,
-        recovered_jobs: BTreeSet::new(),
+        job_watches: crate::job_watch::JobWatches::new(),
         cancel_terminal_deadlines: BTreeMap::new(),
-        owned_jobs: BTreeSet::new(),
         session_binding: None,
         session_initial_context_id: None,
         run_salt: None,
-        needs_cancel_redelivery: false,
+        worker_sync: crate::job_watch::WorkerSync::Done,
         worker_was_bound: false,
-        worker_replaced_fresh: false,
         persisted_report_metadata: BTreeMap::new(),
         persisted_reports: BTreeMap::new(),
         stored_refusals: BTreeMap::new(),
@@ -2301,15 +2297,13 @@ fn direct_commands_reject_ahead_of_unflushed_pending_dispatch_failure() {
             artifacts: crate::InMemoryArtifactStore::new(),
             pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
-            recovered_jobs: BTreeSet::new(),
+            job_watches: crate::job_watch::JobWatches::new(),
             cancel_terminal_deadlines: BTreeMap::new(),
-            owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
             run_salt: None,
-            needs_cancel_redelivery: false,
+            worker_sync: crate::job_watch::WorkerSync::Done,
             worker_was_bound: false,
-            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
             stored_refusals: BTreeMap::new(),
@@ -2677,6 +2671,7 @@ fn recover_rejects_forged_zero_port_composite_entry_context() {
 
 #[derive(Debug, Default, Clone)]
 struct DurableMockWorker {
+    claims_nothing: bool,
     session: WorkerSessionSlot,
     in_flight: BTreeSet<JobId>,
     reports: VecDeque<WorkerReport<String>>,
@@ -2730,6 +2725,9 @@ impl WorkerPort<String> for DurableMockWorker {
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
+        if self.claims_nothing {
+            return WorkerJobOwnership::Unknown;
+        }
         if self.unacked.as_ref().is_some_and(|r| r.job_id() == job)
             || self.in_flight.contains(&job)
             || self.reports.iter().any(|r| r.job_id() == job)
@@ -3548,3 +3546,6 @@ mod pending_guidance;
 
 #[path = "refusal_storage_limits.rs"]
 mod refusal_storage_limits;
+
+#[path = "lost_jobs.rs"]
+mod lost_jobs;

@@ -10,7 +10,7 @@ mod report_translate;
 mod tick;
 
 use core::hash::Hash;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_atlas::PatternCatalog;
 #[cfg(doc)]
@@ -45,9 +45,9 @@ use self::digest::{
 };
 use self::persisted::PersistedState;
 use self::reconcile::{
-    UnackedReconcileOutcome, collect_recovered_active_jobs, init_cancel_terminal_deadlines,
-    max_stored_refusals, queue_held_report, reconcile_persisted_unacknowledged_report,
-    redeliver_outstanding_cancels, restore_worker_report_cursors,
+    UnackedReconcileOutcome, init_cancel_terminal_deadlines, max_stored_refusals,
+    queue_held_report, reconcile_persisted_unacknowledged_report, redeliver_outstanding_cancels,
+    restore_worker_report_cursors, watch_jobs_after_worker_change,
 };
 #[cfg(test)]
 use self::reconcile::{
@@ -68,6 +68,7 @@ use crate::event_store::{
 };
 #[cfg(feature = "serde")]
 use crate::file_store::{DurableContextStore, FileContextLog};
+use crate::job_watch::{JobWatches, ReportOrigin, WorkerSync};
 use crate::worker::{WorkerPort, WorkerReport};
 
 #[derive(Debug)]
@@ -75,17 +76,16 @@ struct PendingWorkerReport<Item> {
     report: WorkerReport<Item>,
     seq: Option<JobReportSeq>,
     event_id: Option<EventId>,
-    worker_mutated: bool,
-    reconcile_ownership: bool,
+    origin: ReportOrigin,
 }
 
 impl<Item> PendingWorkerReport<Item> {
     const fn new(
         report: WorkerReport<Item>,
         seq: Option<JobReportSeq>,
-        reconcile_ownership: bool,
+        origin: ReportOrigin,
     ) -> Self {
-        Self { report, seq, event_id: None, worker_mutated: false, reconcile_ownership }
+        Self { report, seq, event_id: None, origin }
     }
 
     fn ensure_event_id<E: RuntimeEnv>(&mut self, env: &mut E) -> Result<EventId, RuntimeError> {
@@ -133,15 +133,13 @@ pub struct Coordinator<
     artifacts: A,
     pending_reports: VecDeque<PendingWorkerReport<Item>>,
     pending_dispatch_failure: Option<JobId>,
-    recovered_jobs: BTreeSet<JobId>,
+    job_watches: JobWatches,
     cancel_terminal_deadlines: BTreeMap<JobId, EpochMillis>,
-    owned_jobs: BTreeSet<JobId>,
     session_binding: Option<SessionBinding>,
     session_initial_context_id: Option<ContextId>,
     run_salt: Option<SessionRunSalt>,
-    needs_cancel_redelivery: bool,
+    worker_sync: WorkerSync,
     worker_was_bound: bool,
-    worker_replaced_fresh: bool,
     persisted_report_metadata: BTreeMap<EventId, AcceptedReportMetadata>,
     persisted_reports: BTreeMap<EventId, WorkerReport<Item>>,
     /// Refused worker reports stored per `Job` since this coordinator was constructed.
@@ -316,15 +314,13 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             artifacts,
             pending_reports: VecDeque::new(),
             pending_dispatch_failure: None,
-            recovered_jobs: BTreeSet::new(),
+            job_watches: JobWatches::new(),
             cancel_terminal_deadlines: BTreeMap::new(),
-            owned_jobs: BTreeSet::new(),
             session_binding: None,
             session_initial_context_id: None,
             run_salt: None,
-            needs_cancel_redelivery: false,
+            worker_sync: WorkerSync::Done,
             worker_was_bound: false,
-            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
             stored_refusals: BTreeMap::new(),
@@ -349,15 +345,13 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
             artifacts,
             pending_reports: self.pending_reports,
             pending_dispatch_failure: self.pending_dispatch_failure,
-            recovered_jobs: self.recovered_jobs,
+            job_watches: self.job_watches,
             cancel_terminal_deadlines: self.cancel_terminal_deadlines,
-            owned_jobs: self.owned_jobs,
             session_binding: self.session_binding,
             session_initial_context_id: self.session_initial_context_id,
             run_salt: self.run_salt,
-            needs_cancel_redelivery: self.needs_cancel_redelivery,
+            worker_sync: self.worker_sync,
             worker_was_bound: self.worker_was_bound,
-            worker_replaced_fresh: self.worker_replaced_fresh,
             persisted_report_metadata: self.persisted_report_metadata,
             persisted_reports: self.persisted_reports,
             stored_refusals: self.stored_refusals,
@@ -505,7 +499,7 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
     #[inline]
     #[must_use]
     pub const fn worker_mut(&mut self) -> &mut W {
-        self.needs_cancel_redelivery = true;
+        self.worker_sync = self.worker_sync.worker_borrowed();
         &mut self.worker
     }
 
@@ -699,16 +693,9 @@ where
         }
         let run_salt = persisted.view().run_salt();
         env.advance_past_state(&persisted.view());
-        let recovered_jobs = collect_recovered_active_jobs(persisted.view());
         let cancel_terminal_deadlines =
             init_cancel_terminal_deadlines(persisted.view(), worker.current_epoch_millis());
-        let owned_jobs: BTreeSet<JobId> = recovered_jobs
-            .iter()
-            .copied()
-            .filter(|&job| worker.job_ownership(job).is_owned())
-            .collect();
         let worker_was_bound = worker.session_binding().is_some();
-        redeliver_outstanding_cancels(persisted.view(), &mut worker);
         let empty_metadata = BTreeMap::new();
         let empty_reports = BTreeMap::new();
         restore_worker_report_cursors(&persisted, &empty_metadata, &mut worker);
@@ -722,11 +709,8 @@ where
             &pending_reports,
             &mut worker,
         ) {
-            Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq }) => {
-                queue_held_report(
-                    &mut pending_reports,
-                    PendingWorkerReport::new(report, seq, true),
-                );
+            Ok(UnackedReconcileOutcome::RetainedUnresolved(held)) => {
+                queue_held_report(&mut pending_reports, held);
             }
             Ok(
                 UnackedReconcileOutcome::None
@@ -735,6 +719,14 @@ where
             ) => {}
             Err(err) => return Err((worker, err)),
         }
+        // To the recovered session, the worker is a new one. Query ownership after
+        // already-persisted unacknowledged reports have been cleared so a stale latch
+        // cannot mask an unowned job.
+        let mut job_watches = JobWatches::new();
+        watch_jobs_after_worker_change(&mut job_watches, persisted.view(), true, &|job| {
+            worker.job_ownership(job).is_owned()
+        });
+        redeliver_outstanding_cancels(persisted.view(), &mut worker);
         Ok(Self {
             persisted,
             catalog,
@@ -746,15 +738,13 @@ where
             artifacts: InMemoryArtifactStore::new(),
             pending_reports,
             pending_dispatch_failure: None,
-            recovered_jobs,
+            job_watches,
             cancel_terminal_deadlines,
-            owned_jobs,
             session_binding,
             session_initial_context_id,
             run_salt,
-            needs_cancel_redelivery: false,
+            worker_sync: WorkerSync::Done,
             worker_was_bound,
-            worker_replaced_fresh: false,
             persisted_report_metadata: BTreeMap::new(),
             persisted_reports: BTreeMap::new(),
             stored_refusals: BTreeMap::new(),

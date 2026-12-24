@@ -7,8 +7,8 @@ use symbiote_atlas::{PatternCatalog, PatternId, PatternVersion};
 use symbiote_context::{ContextItemBytes, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
-    CapabilityId, Command, EpochMillis, ExecutionView, Fact, FailureKind, JobId, JobPhase,
-    KernelError, check_cancel_observed_deadline_expired,
+    CapabilityId, EpochMillis, ExecutionView, Fact, FailureKind, JobId, JobPhase, KernelError,
+    check_cancel_observed_deadline_expired,
 };
 use symbiote_petri::{GuardTag, WorkflowNet};
 
@@ -22,31 +22,40 @@ use super::{
 use crate::domain::{JobReportCursor, JobReportSeq, WorkerReportDigest};
 use crate::event_store::{AcceptedReportMetadata, EventLogStore, ExpansionProposalIdentity};
 use crate::held_report::{HeldReport, HeldReportFate, NumberRecord};
+use crate::job_watch::{JobWatches, ReportOrigin};
 use crate::refusal_limit::{RefusalRoom, refusal_room};
 use crate::report_cursors::{ReportCursors, may_have_number};
 use crate::worker::{CancelSignal, ExpansionProposal, WorkerPort, WorkerReport};
 
-pub(super) fn recovered_reconcile_command(view: ExecutionView<'_>, job: JobId) -> Option<Command> {
-    let rec = view.job(job)?;
-    match rec.phase() {
-        JobPhase::Submitted | JobPhase::Running => Some(Command::MarkInDoubt { job }),
-        JobPhase::CancelObserved => {
-            Some(Command::ReportFailure { job, reason: FailureKind::Cancelled })
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn collect_recovered_active_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
-    let mut active = BTreeSet::new();
-    for accepted in view.event_log().accepted() {
-        if let Fact::JobSubmitted { job, .. } = accepted.payload()
-            && recovered_reconcile_command(view, *job).is_some()
-        {
-            let _ = active.insert(*job);
-        }
-    }
-    active
+/// Decide anew for every submitted `Job` whether it must be checked for a worker.
+pub(super) fn watch_jobs_after_worker_change(
+    watches: &mut JobWatches,
+    view: ExecutionView<'_>,
+    new_worker: bool,
+    owned: &dyn Fn(JobId) -> bool,
+) {
+    // The present worker can only lose a job that it claimed, and those are known in `watches`.
+    let jobs = if new_worker {
+        view.event_log()
+            .accepted()
+            .iter()
+            .filter_map(|accepted| {
+                if let Fact::JobSubmitted { job, .. } = accepted.payload() {
+                    Some(*job)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        collect_cancel_observed_jobs(view)
+    };
+    watches.worker_changed(
+        jobs,
+        new_worker,
+        &|job| view.job(job).map(symbiote_kernel::JobRecord::phase),
+        owned,
+    );
 }
 
 pub(super) fn collect_cancel_observed_jobs(view: ExecutionView<'_>) -> BTreeSet<JobId> {
@@ -756,7 +765,7 @@ pub(super) enum UnackedReconcileOutcome<Item> {
     None,
     AcknowledgedPersisted(JobId),
     DroppedCapped(JobId),
-    RetainedUnresolved { report: WorkerReport<Item>, seq: Option<JobReportSeq> },
+    RetainedUnresolved(PendingWorkerReport<Item>),
 }
 
 pub(super) fn max_stored_refusals(stored_refusals: &BTreeMap<JobId, u32>) -> usize {
@@ -787,18 +796,6 @@ pub(super) fn record_stored_refusal(
     ) {
         let count = stored_refusals.entry(job).or_insert(0);
         *count = count.saturating_add(1);
-    }
-}
-
-pub(super) fn record_watched_job(
-    recovered_jobs: &mut BTreeSet<JobId>,
-    owned_jobs: &mut BTreeSet<JobId>,
-    job: JobId,
-    is_owned: bool,
-) {
-    let _ = recovered_jobs.insert(job);
-    if is_owned {
-        let _ = owned_jobs.insert(job);
     }
 }
 
@@ -901,7 +898,11 @@ pub(super) fn reconcile_persisted_unacknowledged_report<
         HeldReportFate::LeaveHeld => return Ok(UnackedReconcileOutcome::None),
         // The next tick settles a reused-number report and reports `TickOutcome::ReportDropped`.
         HeldReportFate::Queue | HeldReportFate::ForgetReused(_) => {
-            return Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq });
+            return Ok(UnackedReconcileOutcome::RetainedUnresolved(PendingWorkerReport::new(
+                report,
+                seq,
+                ReportOrigin::Held,
+            )));
         }
         HeldReportFate::ForgetProcessed | HeldReportFate::ForgetUsed(_) => {
             UnackedReconcileOutcome::AcknowledgedPersisted(report.job_id())
@@ -911,7 +912,11 @@ pub(super) fn reconcile_persisted_unacknowledged_report<
         HeldReportFate::ForgetCapped
             if is_capped_numbered_behind_pending(report.job_id(), seq, pending_reports) =>
         {
-            return Ok(UnackedReconcileOutcome::RetainedUnresolved { report, seq });
+            return Ok(UnackedReconcileOutcome::RetainedUnresolved(PendingWorkerReport::new(
+                report,
+                seq,
+                ReportOrigin::Held,
+            )));
         }
         HeldReportFate::ForgetCapped => UnackedReconcileOutcome::DroppedCapped(report.job_id()),
     };
