@@ -611,6 +611,7 @@ name = "symbiote-sim"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "serde",
  "serde_json",
  "symbiote-adapter-cli",
  "symbiote-adapter-llm",

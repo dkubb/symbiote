@@ -6,6 +6,15 @@
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/cli_stop_contract.rs"]
 mod cli_stop_contract;
+#[cfg(feature = "file-store")]
+#[path = "sim_scenarios/durable_world.rs"]
+mod durable_world;
+#[cfg(all(feature = "file-store", unix))]
+#[path = "sim_scenarios/enospc.rs"]
+mod enospc;
+#[cfg(all(feature = "file-store", unix))]
+#[path = "sim_scenarios/fs_hostile.rs"]
+mod fs_hostile;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/gemini_chaos.rs"]
 mod gemini_chaos;

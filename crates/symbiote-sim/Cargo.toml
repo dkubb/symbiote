@@ -52,7 +52,9 @@ verin                = { workspace = true }
 vstd                 = { version = "=0.0.0-2026-12-06-0432", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
-proptest = { version = "1.6", default-features = false, features = ["std"] }
+proptest   = { version = "1.6", default-features = false, features = ["std"] }
+serde      = { version = "1.0", default-features = false, features = ["std"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 [[test]]
 name = "sim_scenarios"
