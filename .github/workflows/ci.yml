@@ -141,3 +141,35 @@ jobs:
       # coverage across both the workspace and standalone `xtask`.
       - name: Run cargo xtask coverage
         run: cargo xtask coverage
+      - name: Print uncovered lines on coverage failure
+        if: failure()
+        run: |
+          cargo +nightly-2026-12-09 llvm-cov report --json > /tmp/ws-cov.json
+          jq -c '
+            .data[0] as $d
+            | ([$d.files[] | select(.summary.regions.notcovered > 0 or .summary.lines.notcovered > 0 or .summary.branches.notcovered > 0) | .filename]) as $bad
+            | $d.functions
+            | map(select((.regions | length) > 0 and (.filenames[0] as $fn | $bad | index($fn))))
+            | group_by([.filenames[0], .regions[0][0], .regions[0][1]])
+            | map(
+                . as $g
+                | {
+                    file: $g[0].filenames[0],
+                    line: $g[0].regions[0][0],
+                    inst_count: ($g | length),
+                    best_br: ($g | map(.branches | map((if .[4]>0 then 1 else 0 end) + (if .[5]>0 then 1 else 0 end)) | add // 0) | max),
+                    total_br: ($g | map((.branches | length) * 2) | max),
+                    best_reg: ($g | map(.regions | map(select(.[7]==0) | if .[4]>0 then 1 else 0 end) | add // 0) | max),
+                    total_reg: ($g | map(.regions | map(select(.[7]==0)) | length) | max),
+                    top: ($g | map({
+                      n: .name,
+                      c: .count,
+                      br_cov: (.branches | map((if .[4]>0 then 1 else 0 end) + (if .[5]>0 then 1 else 0 end)) | add // 0),
+                      reg_cov: (.regions | map(select(.[7]==0) | if .[4]>0 then 1 else 0 end) | add // 0),
+                      zero_br: [.branches[] | select(.[4]==0 or .[5]==0) | {l: .[0], c: .[1], t: .[4], f: .[5]}],
+                      zero_reg: [.regions[] | select(.[7]==0 and .[4]==0) | .[0:4]]
+                    }) | sort_by(-(.br_cov + .reg_cov)) | .[0:3])
+                  }
+                | select(.best_br < .total_br or .best_reg < .total_reg)
+              )
+          ' /tmp/ws-cov.json
