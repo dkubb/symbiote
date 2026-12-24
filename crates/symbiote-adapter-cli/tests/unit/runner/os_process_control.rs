@@ -422,3 +422,383 @@ fn posix_pid_accepts_signed_range_and_rejects_zero_or_overflow() {
     assert_eq!(PosixPid::try_from_u32(MAX_POSIX_PID).map(PosixPid::as_u32), Some(MAX_POSIX_PID));
     assert_eq!(PosixPid::MAX.as_u32(), MAX_POSIX_PID);
 }
+
+#[cfg(unix)]
+#[test]
+fn probes_linux_proc_group_and_zombie_paths_deterministically() {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    use super::super::{
+        is_proc_vanished_error, probe_linux_process_group_stopped_in, read_proc_dir_entries,
+    };
+
+    assert!(is_proc_vanished_error(&io::Error::new(io::ErrorKind::NotFound, "gone")));
+    assert!(is_proc_vanished_error(&io::Error::from_raw_os_error(3)));
+    assert!(!is_proc_vanished_error(&io::Error::new(io::ErrorKind::PermissionDenied, "denied")));
+
+    let root = std::env::temp_dir().join(format!("symbiote-fake-proc-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    assert!(fs::create_dir_all(root.join("self")).is_ok());
+
+    let pgid = PosixPid::const_new::<42>();
+    assert_eq!(
+        probe_linux_process_group_stopped_in(&root, pgid, &mut || Ok(true), &mut |_| Ok(vec![]))
+            .ok(),
+        Some(GroupProbeStatus::NoLiveMembers)
+    );
+    assert!(
+        probe_linux_process_group_stopped_in(
+            &root,
+            pgid,
+            &mut || Err(io::Error::other("kill0")),
+            &mut |_| Ok(vec![]),
+        )
+        .is_err()
+    );
+    assert!(
+        probe_linux_process_group_stopped_in(&root, pgid, &mut || Ok(false), &mut |_| Ok(vec![]))
+            .is_err()
+    );
+    assert!(read_proc_dir_entries(&root.join("missing")).is_err());
+
+    let restricted = "20 1 0:4 / /proc rw,hidepid=2 - proc proc rw\n";
+    assert!(fs::write(root.join("self/mountinfo"), restricted).is_ok());
+    assert_eq!(
+        probe_linux_process_group_stopped_in(&root, pgid, &mut || Ok(false), &mut |_| Ok(vec![]))
+            .ok(),
+        Some(GroupProbeStatus::RestrictedVisibility)
+    );
+
+    let unrestricted = "20 1 0:4 / /proc rw - proc proc rw\n";
+    assert!(fs::write(root.join("self/mountinfo"), unrestricted).is_ok());
+    assert!(
+        probe_linux_process_group_stopped_in(&root, pgid, &mut || Ok(false), &mut |_| {
+            Err(io::Error::other("read_dir"))
+        })
+        .is_err()
+    );
+    assert!(
+        probe_linux_process_group_stopped_in(&root, pgid, &mut || Ok(false), &mut |_| {
+            Ok(vec![Err(io::Error::other("entry"))])
+        })
+        .is_err()
+    );
+
+    // Non-UTF-8, non-numeric, vanished stat, different pgid, vanished status, and zombie member.
+    assert!(fs::create_dir_all(root.join("100")).is_ok());
+    assert!(fs::write(root.join("100/stat"), "100 (other) S 1 99\n").is_ok());
+    assert!(fs::create_dir_all(root.join("101")).is_ok());
+    assert!(fs::write(root.join("101/stat"), "101 (gone) S 1 42\n").is_ok());
+    assert!(fs::create_dir_all(root.join("102")).is_ok());
+    assert!(fs::write(root.join("102/stat"), "102 (zomb) Z 1 42\n").is_ok());
+    assert!(fs::write(root.join("102/status"), "State:\tZ (zombie)\nThreads:\t1\n").is_ok());
+    let mut entries = read_proc_dir_entries(&root).unwrap_or_default();
+    entries.push(Ok(OsString::from_vec(vec![0xff])));
+    entries.push(Ok(OsString::from("999999")));
+    assert_eq!(
+        probe_linux_process_group_stopped_in(&root, pgid, &mut || Ok(false), &mut |_| {
+            Ok(entries
+                .iter()
+                .map(|item| {
+                    item.as_ref()
+                        .map_or_else(|e| Err(io::Error::other(e.to_string())), |v| Ok(v.clone()))
+                })
+                .collect())
+        })
+        .ok(),
+        Some(GroupProbeStatus::NoLiveMembers)
+    );
+
+    // Live member returns LiveMembersRemain; malformed stat/status and EISDIR stat/status return Err.
+    drop(fs::remove_dir_all(&root));
+}
+
+#[cfg(unix)]
+#[test]
+fn probes_linux_proc_group_live_member_and_malformed_stat_or_status_errors() {
+    use std::fs;
+
+    use super::super::{probe_linux_process_group_stopped_in, read_proc_dir_entries};
+
+    let root = std::env::temp_dir().join(format!("symbiote-fake-proc-err-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    assert!(fs::create_dir_all(root.join("self")).is_ok());
+    assert!(fs::write(root.join("self/mountinfo"), "20 1 0:4 / /proc rw - proc proc rw\n").is_ok());
+    assert!(fs::create_dir_all(root.join("102")).is_ok());
+    assert!(fs::write(root.join("102/stat"), "102 (live) S 1 42\n").is_ok());
+    let pgid = PosixPid::const_new::<42>();
+
+    assert!(fs::write(root.join("102/status"), "State:\tS (sleeping)\nThreads:\t1\n").is_ok());
+    assert_eq!(
+        probe_linux_process_group_stopped_in(
+            &root,
+            pgid,
+            &mut || Ok(false),
+            &mut read_proc_dir_entries,
+        )
+        .ok(),
+        Some(GroupProbeStatus::LiveMembersRemain)
+    );
+    assert!(fs::write(root.join("102/status"), "corrupt\n").is_ok());
+    assert!(
+        probe_linux_process_group_stopped_in(
+            &root,
+            pgid,
+            &mut || Ok(false),
+            &mut read_proc_dir_entries,
+        )
+        .is_err()
+    );
+    drop(fs::remove_file(root.join("102/status")));
+    assert!(fs::create_dir_all(root.join("102/status")).is_ok());
+    assert!(
+        probe_linux_process_group_stopped_in(
+            &root,
+            pgid,
+            &mut || Ok(false),
+            &mut read_proc_dir_entries,
+        )
+        .is_err()
+    );
+    assert!(fs::write(root.join("102/stat"), "bad-stat").is_ok());
+    assert!(
+        probe_linux_process_group_stopped_in(
+            &root,
+            pgid,
+            &mut || Ok(false),
+            &mut read_proc_dir_entries,
+        )
+        .is_err()
+    );
+    drop(fs::remove_file(root.join("102/stat")));
+    assert!(fs::create_dir_all(root.join("102/stat")).is_ok());
+    assert!(
+        probe_linux_process_group_stopped_in(
+            &root,
+            pgid,
+            &mut || Ok(false),
+            &mut read_proc_dir_entries,
+        )
+        .is_err()
+    );
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[cfg(unix)]
+#[test]
+fn probes_linux_leader_zombie_status_and_ps_fallback_deterministically() {
+    use std::fs;
+    use std::io;
+
+    use super::super::{Answer, probe_linux_leader_is_zombie_in};
+
+    let root = std::env::temp_dir().join(format!("symbiote-fake-proc-z-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    assert!(fs::create_dir_all(root.join("103")).is_ok());
+
+    let pid103 = PosixPid::const_new::<103>();
+    assert!(fs::write(root.join("103/status"), "State:\tZ (zombie)\nThreads:\t1\n").is_ok());
+    assert_eq!(
+        probe_linux_leader_is_zombie_in(&root, pid103, &mut |_| unreachable_ps()).ok(),
+        Some(true)
+    );
+    assert!(fs::write(root.join("103/status"), "corrupt").is_ok());
+    assert!(probe_linux_leader_is_zombie_in(&root, pid103, &mut |_| unreachable_ps()).is_err());
+
+    let missing_pid = PosixPid::const_new::<104>();
+    assert_eq!(
+        probe_linux_leader_is_zombie_in(&root, missing_pid, &mut |_| {
+            Ok(Answer { succeeded: true, text: "Z 1\n".to_owned() })
+        })
+        .ok(),
+        Some(true)
+    );
+    assert!(
+        probe_linux_leader_is_zombie_in(&root, missing_pid, &mut |_| {
+            Ok(Answer { succeeded: true, text: "corrupt\n".to_owned() })
+        })
+        .is_err()
+    );
+    assert!(
+        probe_linux_leader_is_zombie_in(&root, missing_pid, &mut |_| {
+            Ok(Answer { succeeded: false, text: String::new() })
+        })
+        .is_err()
+    );
+    assert!(
+        probe_linux_leader_is_zombie_in(&root, missing_pid, &mut |_| {
+            Err(io::Error::other("ps-io"))
+        })
+        .is_err()
+    );
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[cfg(unix)]
+fn unreachable_ps() -> std::io::Result<super::super::Answer> {
+    Err(std::io::Error::other("ps fallback should not be called"))
+}
+
+#[cfg(target_os = "linux")]
+fn make_prepared_linux_leaf(
+    root: &crate::cgroup::CgroupV2Root,
+) -> std::io::Result<crate::cgroup::CgroupV2Leaf<crate::cgroup::OsCgroupV2Fs>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let idx = SEQ.fetch_add(1, Ordering::Relaxed);
+    let leaf_dir = root.as_path().join(format!("leaf-{idx}"));
+    std::fs::create_dir_all(&leaf_dir)?;
+    std::fs::write(leaf_dir.join("cgroup.procs"), "")?;
+    std::fs::write(leaf_dir.join("cgroup.kill"), "")?;
+    Ok(crate::cgroup::CgroupV2Leaf::prepared_os_leaf_in_existing_dir(leaf_dir))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exercises_linux_os_process_control_and_managed_child_cgroup_hooks() {
+    use std::fs;
+
+    use crate::cgroup::CgroupV2Root;
+
+    let base = std::env::temp_dir().join(format!("symbiote-linux-cg-{}", std::process::id()));
+    drop(fs::remove_dir_all(&base));
+    let ready_dir = base.join("ready");
+    let unready_dir = base.join("unready");
+    assert!(fs::create_dir_all(&ready_dir).is_ok());
+    assert!(fs::create_dir_all(&unready_dir).is_ok());
+    assert!(fs::write(ready_dir.join("cgroup.procs"), "").is_ok());
+    assert!(fs::write(ready_dir.join("cgroup.kill"), "").is_ok());
+
+    let Some(ready_root) = CgroupV2Root::try_new(ready_dir.to_string_lossy().as_ref()).ok() else {
+        return;
+    };
+    let Some(unready_root) = CgroupV2Root::try_new(unready_dir.to_string_lossy().as_ref()).ok()
+    else {
+        return;
+    };
+
+    let ready_ctrl = OsProcessControl::with_cgroup_v2_root(ready_root.clone());
+    assert_eq!(ready_ctrl.containment_tier(), ContainmentTier::FullContainment);
+    let mut unready_ctrl = OsProcessControl::with_cgroup_v2_root(unready_root);
+    assert_eq!(unready_ctrl.containment_tier(), ContainmentTier::ProcessGroupOnly);
+
+    let Some(sleep_spec) = ProgramName::try_new("/bin/sleep")
+        .ok()
+        .zip(CommandArgs::try_new(vec!["5".to_owned()]).ok())
+        .map(|(program, args)| CommandSpec {
+            program,
+            args,
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        })
+    else {
+        return;
+    };
+    let policy = ChildEnvPolicy::minimal();
+
+    assert!(unready_ctrl.spawn_child(&sleep_spec, &policy).is_err());
+
+    if let Ok(missing_prog) = ProgramName::try_new("/nonexistent/symbiote-missing-bin") {
+        let bad_spec = CommandSpec {
+            program: missing_prog,
+            args: CommandArgs::empty(),
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        };
+        assert!(
+            OsProcessControl::spawn_child_in_cgroup_with(
+                &ready_root,
+                &bad_spec,
+                &policy,
+                make_prepared_linux_leaf,
+            )
+            .is_err()
+        );
+    }
+
+    let spawned = OsProcessControl::spawn_child_in_cgroup_with(
+        &ready_root,
+        &sleep_spec,
+        &policy,
+        make_prepared_linux_leaf,
+    );
+    assert!(spawned.is_ok());
+    if let Ok(mut managed) = spawned {
+        let leaf_dir = managed.cgroup.as_ref().map(|leaf| leaf.leaf_dir().to_path_buf());
+        assert_eq!(managed.containment_tier(), ContainmentTier::FullContainment);
+        assert_eq!(managed.probe_group_has_only_zombies().ok(), Some(false));
+        if let Some(ref ldir) = leaf_dir {
+            assert!(fs::write(ldir.join("cgroup.procs"), "12345\n").is_ok());
+            assert_eq!(
+                managed.probe_group_stopped().ok(),
+                Some(GroupProbeStatus::LiveMembersRemain)
+            );
+            assert!(fs::write(ldir.join("cgroup.procs"), "not-a-pid\n").is_ok());
+            assert!(managed.probe_group_stopped().is_err());
+            assert!(fs::write(ldir.join("cgroup.procs"), "").is_ok());
+            assert!(managed.probe_group_stopped().is_ok());
+        }
+        assert!(managed.kill_process_group().is_ok());
+        drop(managed.child.wait());
+        assert!(managed.finalize_containment().is_err());
+        if let Some(ref ldir) = leaf_dir {
+            drop(fs::remove_file(ldir.join("cgroup.procs")));
+            drop(fs::remove_file(ldir.join("cgroup.kill")));
+        }
+        assert_eq!(managed.finalize_containment().ok(), Some(()));
+    }
+
+    drop(fs::remove_dir_all(&base));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn propagates_linux_cgroup_kill_error_from_managed_child() {
+    use std::fs;
+
+    use crate::cgroup::CgroupV2Root;
+
+    let base = std::env::temp_dir().join(format!("symbiote-linux-cg-err-{}", std::process::id()));
+    drop(fs::remove_dir_all(&base));
+    assert!(fs::create_dir_all(&base).is_ok());
+    let Some(root) = CgroupV2Root::try_new(base.to_string_lossy().as_ref()).ok() else {
+        return;
+    };
+    let Some(sleep_spec) = ProgramName::try_new("/bin/sleep")
+        .ok()
+        .zip(CommandArgs::try_new(vec!["5".to_owned()]).ok())
+        .map(|(program, args)| CommandSpec {
+            program,
+            args,
+            stdin: CommandStdin::empty(),
+            working_dir: None,
+        })
+    else {
+        return;
+    };
+    let spawned = OsProcessControl::spawn_child_in_cgroup_with(
+        &root,
+        &sleep_spec,
+        &ChildEnvPolicy::minimal(),
+        make_prepared_linux_leaf,
+    );
+    assert!(spawned.is_ok());
+    if let Ok(mut managed) = spawned {
+        if let Some(ldir) = managed.cgroup.as_ref().map(|leaf| leaf.leaf_dir().to_path_buf()) {
+            drop(fs::remove_file(ldir.join("cgroup.kill")));
+            assert!(fs::create_dir_all(ldir.join("cgroup.kill")).is_ok());
+            assert!(managed.kill_process_group().is_err());
+            drop(fs::remove_dir_all(ldir.join("cgroup.kill")));
+            drop(fs::remove_file(ldir.join("cgroup.procs")));
+        }
+        drop(managed.child.wait());
+        assert_eq!(managed.finalize_containment().ok(), Some(()));
+    }
+    drop(fs::remove_dir_all(&base));
+}

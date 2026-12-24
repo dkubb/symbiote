@@ -1014,7 +1014,7 @@ mod prepare_cgroup_leaf_with_temp_id {
 }
 
 mod parse_own_cgroup_v2_root {
-    use super::super::parse_own_cgroup_v2_root;
+    use super::super::{parse_own_cgroup_v2_root, read_cgroup_v2_root_from_path};
 
     fn parsed(contents: &str) -> Option<String> {
         parse_own_cgroup_v2_root(contents).map(|root| root.as_str().to_owned())
@@ -1036,6 +1036,33 @@ mod parse_own_cgroup_v2_root {
         assert_eq!(parsed("0::relative\n"), None);
         // A process outside its cgroup namespace root reports a `..` path.
         assert_eq!(parsed("0::/../other.scope\n"), None);
+    }
+
+    #[test]
+    fn reads_unified_entry_from_file_and_returns_none_on_missing_or_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!(
+            "symbiote-cgroup-root-read-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t"),
+        ));
+        drop(std::fs::remove_dir_all(&dir));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let missing = dir.join("missing");
+        assert_eq!(read_cgroup_v2_root_from_path(&missing), None);
+
+        let invalid_utf8 = dir.join("invalid-utf8");
+        assert!(std::fs::write(&invalid_utf8, [0xff, 0xfe]).is_ok());
+        assert_eq!(read_cgroup_v2_root_from_path(&invalid_utf8), None);
+
+        let valid = dir.join("valid");
+        assert!(std::fs::write(&valid, "0::/user.slice/demo.scope\n").is_ok());
+        assert_eq!(
+            read_cgroup_v2_root_from_path(&valid).map(|root| root.as_str().to_owned()).as_deref(),
+            Some("/sys/fs/cgroup/user.slice/demo.scope")
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
 
