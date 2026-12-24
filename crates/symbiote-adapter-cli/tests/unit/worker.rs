@@ -1607,6 +1607,43 @@ mod cli_worker_port {
         }
 
         #[test]
+        fn sweep_stale_schema_dirs_with_cursor_resets_when_base_directory_changes_mid_sweep() {
+            use std::fs;
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+            use super::super::super::{
+                MAX_STALE_SCHEMA_SWEEP_ENTRIES, SchemaSweepCursor,
+                sweep_stale_schema_dirs_with_cursor,
+            };
+
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let root = std::env::temp_dir().join(format!(
+                "symbiote-cli-sweep-base-switch-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            let dir_a = root.join("a");
+            let dir_b = root.join("b");
+            drop(fs::remove_dir_all(&root));
+            assert!(fs::create_dir_all(&dir_a).is_ok());
+            assert!(fs::create_dir_all(&dir_b).is_ok());
+            for idx in 0..=(MAX_STALE_SCHEMA_SWEEP_ENTRIES + 4) {
+                assert!(fs::write(dir_a.join(format!("entry-{idx}")), b"").is_ok());
+            }
+            assert!(fs::write(dir_b.join("only-b"), b"").is_ok());
+
+            let cursor = SchemaSweepCursor::new();
+            let first = sweep_stale_schema_dirs_with_cursor(&dir_a, std::process::id(), &cursor);
+            assert_eq!(first.scanned, MAX_STALE_SCHEMA_SWEEP_ENTRIES);
+
+            // Switching to a different base resets the active cursor instead of continuing `dir_a`.
+            let switched = sweep_stale_schema_dirs_with_cursor(&dir_b, std::process::id(), &cursor);
+            assert_eq!(switched.scanned, 1);
+
+            drop(fs::remove_dir_all(&root));
+        }
+
+        #[test]
         fn codex_schema_temp_file_cleans_up_on_canonicalize_write_flush_and_exhaustion_errors() {
             use std::fs;
             use std::io::{self, Write as _};

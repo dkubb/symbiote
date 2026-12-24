@@ -22,6 +22,27 @@ mod managed_child_port {
                 assert_eq!(child.probe_reaped_group_absent().ok(), Some(true));
             }
         }
+
+        #[test]
+        fn observes_exited_unreaped_once_child_exits_before_reap() {
+            let mut control = OsProcessControl::new();
+            let spec = sample_spec("/bin/sh", &["-c", "exit 0"], "");
+            let child = spec.and_then(|s| control.spawn_child(&s, &ChildEnvPolicy::minimal()).ok());
+            assert!(child.is_some());
+            if let Some(mut child) = child {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut saw_zombie = false;
+                while Instant::now() < deadline {
+                    if matches!(child.poll_leader_state(), Ok(LeaderPollStatus::ExitedUnreaped)) {
+                        saw_zombie = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(saw_zombie);
+                reap_real_child(&mut child);
+            }
+        }
     }
 
     mod try_wait_exit {

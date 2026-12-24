@@ -108,6 +108,10 @@ fn keeps_only_a_candidate_that_proved_full_containment() {
 
 #[test]
 fn a_root_that_is_no_cgroup_directory_is_not_used() {
+    assert_eq!(
+        StdProcessRunner::with_containment_root(SystemClock::new(), None),
+        StdProcessRunner::new()
+    );
     let root = crate::cgroup::CgroupV2Root::try_new("/nonexistent/symbiote-cgroup").ok();
     assert!(root.is_some());
     let runner = StdProcessRunner::with_containment_root(SystemClock::new(), root.clone());

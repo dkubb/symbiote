@@ -654,6 +654,11 @@ fn gate_spec_io_and_digest_error_helpers_fail_closed() {
         use std::os::unix::fs::symlink;
         let alias = root.path().join("work-alias");
         symlink(&canon_work, &alias).expect("symlink");
+        // Passing the symlink alone appends its distinct canonical target.
+        let alias_only = canonical_protected_paths(&[working_dir(&alias)]);
+        assert!(alias_only.iter().any(|p| p == &alias));
+        assert!(alias_only.iter().any(|p| p == &canon_work));
+        // Passing canonical first avoids duplicating it when the symlink resolves to it.
         let dirs = vec![working_dir(&canon_work), working_dir(&alias)];
         let expanded = canonical_protected_paths(&dirs);
         assert!(expanded.iter().any(|p| p == &canon_work));
