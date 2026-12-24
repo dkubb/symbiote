@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+#[cfg(feature = "adapters")]
+#[path = "sim_scenarios/gemini_chaos.rs"]
+mod gemini_chaos;
+
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::{
