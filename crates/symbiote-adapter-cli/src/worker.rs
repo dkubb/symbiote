@@ -39,15 +39,19 @@ use self::prepare::RenderedCliJob;
 #[cfg(test)]
 use self::prepare::{append_steering_guidance, effective_cli_timeout, prepare_cli_job};
 use self::schema_temp::CodexSchemaTempFile;
+#[cfg(all(test, unix))]
+use self::schema_temp::says_that_process_is_dead;
 #[cfg(test)]
 use self::schema_temp::{
-    MAX_STALE_SCHEMA_SWEEP_ENTRIES, SchemaSweepCursor, SchemaSweepStats,
-    interpret_kill_zero_output, is_ascii_digits, parse_codex_schema_dir_pid,
+    CODEX_SCHEMA_DIR_PREFIX, MAX_STALE_SCHEMA_SWEEP_ENTRIES, SchemaSweepCursor, SchemaSweepStats,
+    is_ascii_digits, is_process_dead, parse_codex_schema_dir_pid,
     sweep_stale_schema_dirs_with_cursor, sweep_stale_schema_entries, try_remove_stale_schema_dir,
 };
 use crate::orphans::LastStop;
 use crate::provider::CliProviderConfig;
 use crate::routing::CapabilityTaskRouter;
+#[cfg(all(test, unix))]
+use crate::runner::Answer;
 use crate::runner::{
     BoxedSpawnedProcess, ProcessError, ProcessRunner, ProcessSpawner, ProcessStopStatus,
     SpawnedProcess, ThreadedProcessSpawner,

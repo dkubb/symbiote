@@ -4,12 +4,12 @@ use core::num::NonZeroU32;
 #[cfg(unix)]
 use std::io;
 use std::process::ExitStatus;
-#[cfg(unix)]
-use std::process::{Command, Stdio};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View;
 
+#[cfg(unix)]
+use super::helper::{Reads, ask};
 use super::types::{ExitCode, ProcessExit};
 
 /// Maximum valid signed POSIX process or process-group identifier (`i32::MAX as u32`).
@@ -213,15 +213,8 @@ pub(super) fn classify_kill_output(success: bool, stderr: &str) -> io::Result<Gr
 #[cfg(unix)]
 pub(super) fn kill_process_group(pgid: PosixPid) -> io::Result<GroupKillOutcome> {
     let target = format!("-{}", pgid.as_u32());
-    let output = Command::new("/bin/kill")
-        .env_clear()
-        .args(["-s", "KILL", "--", &target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    classify_kill_output(output.status.success(), &stderr)
+    let output = ask("/bin/kill", &["-s", "KILL", "--", &target], Reads::Stderr)?;
+    classify_kill_output(output.succeeded, &output.text)
 }
 
 /// Tell whether no member of the group can be signaled any more, its leader among them.
@@ -292,33 +285,19 @@ pub(super) fn classify_kill_zero_output(success: bool, stderr: &str) -> io::Resu
 #[cfg(unix)]
 pub(super) fn process_group_is_absent_via_kill_zero(pgid: PosixPid) -> io::Result<bool> {
     let target = format!("-{}", pgid.as_u32());
-    let output = Command::new("/bin/kill")
-        .env_clear()
-        .args(["-0", "--", &target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    classify_kill_zero_output(output.status.success(), &stderr)
+    let output = ask("/bin/kill", &["-0", "--", &target], Reads::Stderr)?;
+    classify_kill_zero_output(output.succeeded, &output.text)
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn process_group_has_only_zombies(leader_pid: PosixPid) -> io::Result<bool> {
     let raw_pid = leader_pid.as_u32();
     let pgid_arg = raw_pid.to_string();
-    let output = Command::new("/bin/ps")
-        .env_clear()
-        .args(["-o", "pid=,pgid=,stat=", "-g", &pgid_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
-    if !output.status.success() {
+    let output = ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &pgid_arg], Reads::Stdout)?;
+    if !output.succeeded {
         return Ok(false);
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_ps_group_has_only_zombies(&stdout, raw_pid).unwrap_or(false))
+    Ok(parse_ps_group_has_only_zombies(&output.text, raw_pid).unwrap_or(false))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -437,15 +416,8 @@ pub(super) fn probe_process_group_stopped(pgid: PosixPid) -> io::Result<GroupPro
     {
         let raw_pgid = pgid.as_u32();
         let pgid_arg = raw_pgid.to_string();
-        let output = Command::new("/bin/ps")
-            .env_clear()
-            .args(["-o", "pid=,pgid=,stat=", "-g", &pgid_arg])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        resolve_macos_group_probe(output.status.success(), &stdout, raw_pgid, &mut || {
+        let output = ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &pgid_arg], Reads::Stdout)?;
+        resolve_macos_group_probe(output.succeeded, &output.text, raw_pgid, &mut || {
             process_group_is_absent_via_kill_zero(pgid)
         })
     }
@@ -568,35 +540,21 @@ pub(super) fn probe_leader_is_zombie(pid: PosixPid) -> io::Result<bool> {
                 .ok_or_else(|| io::Error::other("failed to parse /proc child process status"));
         }
         let pid_arg = raw_pid.to_string();
-        let output = Command::new("/bin/ps")
-            .env_clear()
-            .args(["-o", "stat=,nlwp=", "-p", &pid_arg])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()?;
-        if !output.status.success() {
+        let output = ask("/bin/ps", &["-o", "stat=,nlwp=", "-p", &pid_arg], Reads::Stdout)?;
+        if !output.succeeded {
             return Err(io::Error::other("failed to inspect child process state"));
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_ps_linux_is_waitable_zombie(&stdout)
+        parse_ps_linux_is_waitable_zombie(&output.text)
             .ok_or_else(|| io::Error::other("malformed ps output while probing child state"))
     }
     #[cfg(not(target_os = "linux"))]
     {
         let pid_arg = raw_pid.to_string();
-        let output = Command::new("/bin/ps")
-            .env_clear()
-            .args(["-o", "stat=", "-p", &pid_arg])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()?;
-        if !output.status.success() {
+        let output = ask("/bin/ps", &["-o", "stat=", "-p", &pid_arg], Reads::Stdout)?;
+        if !output.succeeded {
             return Err(io::Error::other("failed to inspect child process state"));
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_ps_leader_is_zombie(&stdout).unwrap_or(false))
+        Ok(parse_ps_leader_is_zombie(&output.text).unwrap_or(false))
     }
 }
 

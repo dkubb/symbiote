@@ -54,6 +54,8 @@ pub use crate::routing::{
     render_routed_job_prompt_for_profile,
 };
 pub use crate::run_verdict::{RunVerdict, StoppedRun};
+#[cfg(unix)]
+pub use crate::runner::probe_helper_exit_code;
 pub use crate::runner::{
     BoxedSpawnedProcess, ChildOutputSender, ChildOutputStream, ChildStdinStream, CliTimeoutSecs,
     CommandArgs, CommandArgsError, CommandSpec, CommandStdin, CommandStdinError,

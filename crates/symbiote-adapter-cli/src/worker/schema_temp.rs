@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use symbiote_runtime::TempIdPort;
 
 use crate::provider::{CliArg, CliProviderKind};
+#[cfg(unix)]
+use crate::runner::{Answer, Reads, ask};
 
 pub(super) const CODEX_SCHEMA_DIR_PREFIX: &str = "symbiote-codex-schema-";
 pub(super) const CODEX_SCHEMA_FILE_NAME: &str = "provider-response.schema.json";
@@ -62,36 +64,22 @@ pub(super) fn parse_codex_schema_dir_pid(dir_name: &str) -> Option<crate::runner
 }
 
 #[cfg(unix)]
-pub(super) fn interpret_kill_zero_output(output: io::Result<std::process::Output>) -> bool {
-    let Ok(out) = output else {
-        return false;
-    };
-    if out.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&out.stderr).contains("No such process")
+pub(super) fn says_that_process_is_dead(answer: &Answer) -> bool {
+    !answer.succeeded && answer.text.contains("No such process")
 }
 
-pub(super) fn is_process_dead(pid: crate::runner::PosixPid) -> bool {
+/// No answer is an error and never counts as a dead process.
+pub(super) fn is_process_dead(pid: crate::runner::PosixPid) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        use std::process::{Command, Stdio};
-
         let pid_str = pid.as_u32().to_string();
-        interpret_kill_zero_output(
-            Command::new("/bin/kill")
-                .env_clear()
-                .args(["-0", "--", &pid_str])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output(),
-        )
+        ask("/bin/kill", &["-0", "--", &pid_str], Reads::Stderr)
+            .map(|answer| says_that_process_is_dead(&answer))
     }
     #[cfg(not(unix))]
     {
         let _ = pid;
-        false
+        Ok(false)
     }
 }
 
@@ -119,10 +107,15 @@ pub(super) fn try_remove_stale_schema_dir(dir_path: &Path) -> bool {
     fs::remove_dir(dir_path).is_ok()
 }
 
+/// Returns `true` when the sweep reaches the end of the directory iterator.
+///
+/// The first missing helper answer ends the sweep immediately so bounded timeouts
+/// cannot compound across entries; the next sweep resumes after that entry.
 pub(super) fn sweep_stale_schema_entries(
     entries: &mut dyn Iterator<Item = io::Result<(std::ffi::OsString, PathBuf)>>,
     current_pid: u32,
     scan_budget: usize,
+    is_dead: &mut dyn FnMut(crate::runner::PosixPid) -> io::Result<bool>,
     pid_dead_cache: &mut BTreeMap<crate::runner::PosixPid, bool>,
     stats: &mut SchemaSweepStats,
 ) -> bool {
@@ -145,8 +138,13 @@ pub(super) fn sweep_stale_schema_entries(
                 if entry_pid.as_u32() == current_pid {
                     continue;
                 }
-                let dead =
-                    *pid_dead_cache.entry(entry_pid).or_insert_with(|| is_process_dead(entry_pid));
+                let dead = match pid_dead_cache.get(&entry_pid) {
+                    Some(dead) => *dead,
+                    None => match is_dead(entry_pid) {
+                        Ok(dead) => *pid_dead_cache.entry(entry_pid).or_insert(dead),
+                        Err(_) => return false,
+                    },
+                };
                 if dead && try_remove_stale_schema_dir(&path) {
                     stats.removed += 1;
                 }
@@ -186,6 +184,7 @@ pub(super) fn sweep_stale_schema_dirs_with_cursor(
         &mut mapped,
         current_pid,
         MAX_STALE_SCHEMA_SWEEP_ENTRIES,
+        &mut is_process_dead,
         &mut pid_dead_cache,
         &mut stats,
     );

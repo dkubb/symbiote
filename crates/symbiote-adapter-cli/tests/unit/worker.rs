@@ -1491,29 +1491,81 @@ mod cli_worker_port {
 
         #[cfg(unix)]
         #[test]
-        fn interpret_kill_zero_output_fails_closed_on_spawn_error_and_non_esrch_failure() {
+        fn only_a_missing_process_is_dead() {
+            use super::super::super::{Answer, says_that_process_is_dead};
+
+            for (succeeded, text, is_dead) in [
+                (true, "", false),
+                (false, "kill: 999: No such process\n", true),
+                (false, "kill: 1: Operation not permitted\n", false),
+            ] {
+                let answer = Answer { succeeded, text: text.to_owned() };
+                assert_eq!(says_that_process_is_dead(&answer), is_dead, "{text}");
+            }
+        }
+
+        /// Each question without an answer can take seconds; stop on the first error and
+        /// continue behind that folder on the next sweep without treating it as dead.
+        #[test]
+        fn sweep_ends_at_the_first_question_without_an_answer_and_goes_on_behind_it() {
+            use std::collections::BTreeMap;
+            use std::fs;
             use std::io;
-            use std::os::unix::process::ExitStatusExt as _;
-            use std::process::{ExitStatus, Output};
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-            use super::super::super::interpret_kill_zero_output;
+            use super::super::super::{
+                CODEX_SCHEMA_DIR_PREFIX, SchemaSweepStats, sweep_stale_schema_entries,
+            };
 
-            assert!(!interpret_kill_zero_output(Err(io::Error::other("kill missing"))));
-            assert!(!interpret_kill_zero_output(Ok(Output {
-                status: ExitStatus::from_raw(0),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            })));
-            assert!(interpret_kill_zero_output(Ok(Output {
-                status: ExitStatus::from_raw(1 << 8),
-                stdout: Vec::new(),
-                stderr: b"kill: 999: No such process\n".to_vec(),
-            })));
-            assert!(!interpret_kill_zero_output(Ok(Output {
-                status: ExitStatus::from_raw(1 << 8),
-                stdout: Vec::new(),
-                stderr: b"kill: 1: Operation not permitted\n".to_vec(),
-            })));
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let root = std::env::temp_dir().join(format!(
+                "symbiote-cli-sweep-timeout-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            assert!(fs::create_dir_all(&root).is_ok());
+
+            let dirs: Vec<_> = [11u32, 12, 13]
+                .into_iter()
+                .map(|pid| {
+                    let name = format!("{CODEX_SCHEMA_DIR_PREFIX}{pid}-1");
+                    let path = root.join(&name);
+                    assert!(fs::create_dir(&path).is_ok());
+                    (name, path)
+                })
+                .collect();
+            let dir_11 = dirs[0].1.clone();
+            let dir_12 = dirs[1].1.clone();
+            let dir_13 = dirs[2].1.clone();
+
+            let mut entries = dirs.into_iter().map(|(name, path)| Ok((name.into(), path)));
+            let mut asked = Vec::new();
+            let mut stats = SchemaSweepStats::default();
+            for (at_the_end, total) in [(false, 2), (true, 3)] {
+                let ended = sweep_stale_schema_entries(
+                    &mut entries,
+                    1,
+                    16,
+                    &mut |pid| {
+                        asked.push(pid.as_u32());
+                        if pid.as_u32() == 12 {
+                            Err(io::ErrorKind::TimedOut.into())
+                        } else {
+                            Ok(true)
+                        }
+                    },
+                    &mut BTreeMap::new(),
+                    &mut stats,
+                );
+                assert_eq!((ended, asked.len()), (at_the_end, total));
+            }
+            assert_eq!(asked, [11, 12, 13]);
+            assert!(!dir_11.exists(), "dead PID 11 directory should be removed");
+            assert!(dir_12.exists(), "timed-out PID 12 probe must never treat the process as dead");
+            assert!(!dir_13.exists(), "next sweep should resume past PID 12 and remove PID 13");
+            assert_eq!(stats.removed, 2);
+
+            drop(fs::remove_dir_all(&root));
         }
 
         #[test]
@@ -1681,7 +1733,7 @@ mod cli_worker_port {
             use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
             use super::super::super::{
-                CodexSchemaTempFile, SchemaSweepStats, sweep_stale_schema_entries,
+                CodexSchemaTempFile, SchemaSweepStats, is_process_dead, sweep_stale_schema_entries,
                 try_remove_stale_schema_dir,
             };
 
@@ -1742,6 +1794,7 @@ mod cli_worker_port {
                         &mut iter,
                         std::process::id(),
                         5,
+                        &mut is_process_dead,
                         &mut cache,
                         &mut stats,
                     ));
@@ -1752,6 +1805,7 @@ mod cli_worker_port {
                         &mut iter,
                         std::process::id(),
                         16,
+                        &mut is_process_dead,
                         &mut cache,
                         &mut stats,
                     ));
@@ -3567,6 +3621,7 @@ mod concurrent_cli_worker_port {
                     &mut iter,
                     current_pid,
                     super::super::MAX_STALE_SCHEMA_SWEEP_ENTRIES,
+                    &mut super::super::is_process_dead,
                     &mut cache,
                     &mut stats,
                 );
