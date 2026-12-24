@@ -333,10 +333,14 @@ tasks:
 - id: T-HARDEN-CONTEXT-EXACT-BYTES-AND-BOUNDED-SLICES
   title: Prove exact symbiote-context byte sums and enforce BoundedSlices on kernel context joins
   description: 'Maturity: publishable. Strengthen Verus postconditions on symbiote-context checked_slices_byte_limit_streaming, try_from_slices_with_size_fn, extend_with_size_fn, and join_with_size_fn to prove exact item byte sums and exact overflow equivalence (deleting duplicate unproved byte loops in join_with_size_fn). Introduce Verus-verified BoundedSlices checking both MAX_CONTEXT_ITEMS and MAX_CONTEXT_TOTAL_BYTES on construction with infallible to_context(), and route symbiote-kernel context join and refusal paths through BoundedSlices. Keep uncovered 4-axis counts from growing. Pass cargo xtask ci, cargo xtask coverage --floor, cargo xtask deny, and cargo xtask verify.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-AUDIT-PROOF-AND-TYPE-HARDENING-PARITY
+  git_branch: dkubb/change/context-exact-bytes-and-bounded-slices
+  git_base_revision: d4c0399bf0e920d71ef84a4797bb57dd4bca4232
+  git_head_revision: 5c9f49833d1ffaa3af5a9727ae922ffc209d2ffe
+  evidence: Proved exact item-byte summation and overflow equivalence in symbiote-context (checked_slices_byte_limit_streaming, try_from_slices_with_size_fn, extend_with_size_fn, and join_with_size_fn via join_parts); introduced Verus-verified BoundedSlices checking both MAX_CONTEXT_ITEMS and MAX_CONTEXT_TOTAL_BYTES on construction with infallible to_context() and routed symbiote-kernel context joins through BoundedSlices. Verified with cargo xtask ci (symbiote-context 113 verified, symbiote-kernel 600 verified, 0 errors/0 escapes/0 auto-triggers), cargo xtask coverage --floor (100.00% 4-axis on all modified context/kernel paths), cargo xtask verify, and cargo xtask commit-msg.
 - id: T-HARDEN-HTTP-RUN-LIMITS-AND-LOCKED-FILE
   title: Add verified HttpRunLimits parity in symbiote-adapter-llm and private LockedFile reopen-sync encapsulation
   description: 'Maturity: publishable. Replace duplicated unverified deadline-budget math in symbiote-adapter-llm/src/worker.rs with Verus-verified http_budget_ms and shared HttpRunLimits::starting_now (using NonZeroU64 so 0 ms budgets are unrepresentable, matching CliRunLimits), and move LockedFile in symbiote-runtime/src/file_store into a private locked.rs module wrapping RAII FileLock with only created(FileLock) and reopened(FileLock) constructors so unsynced reopened handles cannot be constructed. Keep uncovered 4-axis counts from growing. Pass cargo xtask ci, cargo xtask coverage --floor, cargo xtask deny, and cargo xtask verify.'
