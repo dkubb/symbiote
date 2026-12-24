@@ -259,6 +259,14 @@ fn missing_helper_is_an_error() {
     assert_eq!(kind(&answer), Some(io::ErrorKind::NotFound));
 }
 
+#[test]
+fn probe_helper_exit_code_returns_exit_code_and_propagates_spawn_error() {
+    let ok = super::probe_helper_exit_code("/bin/sh", &["-c", "exit 0"], ENOUGH);
+    assert_eq!(ok.ok(), Some(Some(0)));
+    let err = super::probe_helper_exit_code("/no/such/helper", &[], ENOUGH);
+    assert_eq!(kind(&err), Some(io::ErrorKind::NotFound));
+}
+
 /// Deterministic scripted [`ReadyPipe`] for `read_all` edge-case testing.
 struct Scripted {
     ready: RefCell<VecDeque<io::Result<bool>>>,

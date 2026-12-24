@@ -3788,6 +3788,10 @@ mod state_fingerprint {
                 );
                 let mut fp_alt_marking_only = fp_alt_ctx;
                 fp_alt_marking_only.sessions.clone_from(&fp_base.sessions);
+                assert_eq!(
+                    check_fingerprint_match(&fp_base, &fp_alt_marking_only),
+                    Err(OracleError::StateMismatch { field: "context_owners" })
+                );
                 fp_alt_marking_only.context_owners.clone_from(&fp_base.context_owners);
                 assert_eq!(
                     check_fingerprint_match(&fp_base, &fp_alt_marking_only),
