@@ -252,9 +252,25 @@ mod workflow_net {
                             .ok()?;
                     let wf_c =
                         WorkflowNet::<u8, u8>::try_new(net, p1, p2, alloc::vec![p4, p3]).ok()?;
+                    let other_net = PetriNet::try_new(
+                        alloc::vec![p1, p2],
+                        alloc::vec![
+                            Transition::try_new(
+                                TransitionId::const_new::<1>(),
+                                alloc::vec![InputPort::dependency(p1, None)],
+                                alloc::vec![p2],
+                                TransitionBody::Atomic(2u8),
+                            )
+                            .ok()?,
+                        ],
+                    )
+                    .ok()?;
+                    let wf_other =
+                        WorkflowNet::<u8, u8>::try_new(other_net, p1, p2, alloc::vec![]).ok()?;
                     let rendered = alloc::format!("{wf_a:?}");
                     assert!(rendered.contains("WorkflowNet"));
                     assert!(rendered.contains("endpoints"));
+                    assert_ne!(wf_a, wf_other);
                     assert_ne!(wf_a, wf_b);
                     assert_ne!(wf_a, wf_c);
                     assert_eq!(wf_a, wf_a.clone());

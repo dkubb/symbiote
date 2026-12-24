@@ -592,6 +592,30 @@ mod transition_outputs {
                 assert!(serde_json::from_str::<TransitionOutputs>("123").is_err());
                 assert!(serde_json::from_str::<TransitionOutputs>("[0]").is_err());
             }
+
+            #[test]
+            fn deserializes_atomic_composite_and_rejects_malformed_transition_body() {
+                use crate::id::GuardTag;
+                use crate::net::TransitionBody;
+
+                let atomic =
+                    serde_json::from_str::<TransitionBody<u8, GuardTag>>(r#"{"Atomic":7}"#);
+                assert!(atomic.is_ok());
+                if let Ok(atomic) = atomic {
+                    assert!(serde_json::to_string(&atomic).is_ok());
+                }
+                let composite_json = r#"{"Composite":{"net":{"places":[1,2],"transitions":[{"id":1,"inputs":[{"place":1,"kind":"dependency"}],"outputs":[2],"body":{"Atomic":3}}]},"entry":1,"exit":2,"terminals":[]}}"#;
+                let composite =
+                    serde_json::from_str::<TransitionBody<u8, GuardTag>>(composite_json);
+                assert!(composite.is_ok());
+                if let Ok(composite) = composite {
+                    assert!(serde_json::to_string(&composite).is_ok());
+                }
+                assert!(
+                    serde_json::from_str::<TransitionBody<u8, GuardTag>>(r#"{"Unknown":1}"#)
+                        .is_err()
+                );
+            }
         }
     }
 
