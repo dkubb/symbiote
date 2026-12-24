@@ -74,6 +74,33 @@ verin::verus! {
         }
     }
 
+    /// One more sequence at the end adds its items at the end of [`spec_concat_slices`].
+    pub(crate) proof fn lemma_concat_slices_push<T>(slices: Seq<Seq<T>>, last: Seq<T>)
+        ensures
+            spec_concat_slices(slices.push(last)) =~= spec_concat_slices(slices) + last,
+    {
+        let count = slices.len() as int;
+        lemma_concat_slices_upto_push(slices, last, count);
+        assert(slices.push(last)[count] == last);
+        if count == 0 {
+            assert(spec_concat_slices(slices) =~= Seq::<T>::empty());
+        }
+    }
+
+    /// The first `count` sequences concatenate to the same items after one more is added.
+    proof fn lemma_concat_slices_upto_push<T>(slices: Seq<Seq<T>>, last: Seq<T>, count: int)
+        requires
+            0 <= count && count <= slices.len(),
+        ensures
+            spec_concat_slices_upto(slices.push(last), count)
+                == spec_concat_slices_upto(slices, count),
+        decreases count,
+    {
+        if count > 0 {
+            lemma_concat_slices_upto_push(slices, last, count - 1);
+        }
+    }
+
     /// Adds up the bytes of `items`, where `size` gives the bytes of one item.
     pub open spec fn spec_item_bytes<T>(items: Seq<T>, size: spec_fn(T) -> nat) -> nat
         decreases items.len(),

@@ -32,10 +32,10 @@ mod verus_proofs;
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 use verus_proofs::{
     join_preserves_common_prefix_and_port_order, join_respects_bound, join_singleton_is_identity,
-    lemma_common_prefix_unique, lemma_concat_slices_upto_prefix, lemma_concat_slices_upto_step,
-    lemma_item_bytes_prefix, lemma_item_bytes_push, lemma_suffix_concat_upto_mono,
-    lemma_suffix_concat_upto_step, spec_common_prefix_len, spec_concat_slices,
-    spec_concat_slices_upto, spec_context_views, spec_is_common_prefix,
+    lemma_common_prefix_unique, lemma_concat_slices_push, lemma_concat_slices_upto_prefix,
+    lemma_concat_slices_upto_step, lemma_item_bytes_prefix, lemma_item_bytes_push,
+    lemma_suffix_concat_upto_mono, lemma_suffix_concat_upto_step, spec_common_prefix_len,
+    spec_concat_slices, spec_concat_slices_upto, spec_context_views, spec_is_common_prefix,
     spec_is_maximal_common_prefix, spec_item_bytes, spec_join, spec_slice_views,
     spec_suffix_concat, spec_suffix_concat_upto,
 };
@@ -1034,6 +1034,54 @@ verin::verus! {
         prefix_len
     }
 
+    /// Return the first `prefix_len` items of the first slice, then the items of each slice
+    /// after its first `prefix_len`.
+    fn join_parts<'a, Item>(slices: &[&'a [Item]], prefix_len: usize) -> (parts: Vec<&'a [Item]>)
+        requires
+            slices@.len() > 0,
+            forall|k: int|
+                0 <= k && k < slices@.len() ==> prefix_len <= (#[trigger] slices@[k])@.len(),
+        ensures
+            spec_concat_slices(spec_slice_views(parts@))
+                == slices@[0]@.subrange(0, prefix_len as int)
+                    + spec_suffix_concat(spec_slice_views(slices@), prefix_len as int),
+    {
+        let mut parts = Vec::with_capacity(slices.len().saturating_add(1));
+        parts.push(slices[0].split_at(prefix_len).0);
+        let mut idx: usize = 0;
+        proof {
+            let views = spec_slice_views(parts@);
+            assert(spec_concat_slices_upto(views, 0) =~= Seq::<Item>::empty());
+            assert(spec_concat_slices(views) =~= slices@[0]@.subrange(0, prefix_len as int));
+        }
+        while idx < slices.len()
+            invariant
+                idx <= slices@.len(),
+                slices@.len() > 0,
+                forall|k: int|
+                    0 <= k && k < slices@.len() ==> prefix_len <= (#[trigger] slices@[k])@.len(),
+                parts@.len() == idx + 1,
+                spec_concat_slices(spec_slice_views(parts@))
+                    =~= slices@[0]@.subrange(0, prefix_len as int)
+                        + spec_suffix_concat_upto(
+                            spec_slice_views(slices@),
+                            prefix_len as int,
+                            idx as int,
+                        ),
+            decreases slices@.len() - idx,
+        {
+            let part = slices[idx].split_at(prefix_len).1;
+            proof {
+                let views = spec_slice_views(parts@);
+                lemma_concat_slices_push(views, part@);
+                assert(spec_slice_views(parts@.push(part)) =~= views.push(part@));
+            }
+            parts.push(part);
+            idx += 1;
+        }
+        parts
+    }
+
     impl<Item: Clone> Context<Item> {
         /// Verified generic concatenation of borrowed `slices`, enforcing both
         /// [`MAX_CONTEXT_ITEMS`] and [`MAX_CONTEXT_TOTAL_BYTES`] before cloning
@@ -1261,6 +1309,15 @@ verin::verus! {
                             ==> ctx@ =~= inputs_in_port_order@[0]@)
                     ))
                 ),
+                forall|size: spec_fn(Item) -> nat| #[trigger] spec_has_sizes(size_of, size) ==> {
+                    let bytes =
+                        spec_item_bytes(spec_join(spec_context_views(inputs_in_port_order@)), size);
+                    obeys_concrete_eq::<Item>() ==> match out {
+                        Ok(ctx) => ctx.spec_total_bytes() == bytes,
+                        Err(ContextError::ByteLimitExceeded) => bytes > MAX_CONTEXT_TOTAL_BYTES,
+                        Err(_) => true,
+                    }
+                },
         {
             if inputs_in_port_order.is_empty() {
                 return Err(ContextError::EmptyJoin);
@@ -1372,59 +1429,15 @@ verin::verus! {
                 }
             }
 
-            let mut acc = PayloadByteAccumulator::new();
-            let mut bp_idx: usize = 0;
-            while bp_idx < prefix_len
-                invariant
-                    inputs_in_port_order@.len() > 0,
-                    obeys_concrete_eq::<Item>()
-                        ==> spec_join(spec_context_views(inputs_in_port_order@)).len()
-                            <= MAX_CONTEXT_ITEMS,
-                    bp_idx <= prefix_len,
-                    prefix_len <= first_slice@.len(),
-                    forall|x: &Item| #[trigger] size_of.requires((x,)),
-                decreases prefix_len - bp_idx,
-            {
-                match acc.add_item_bytes(size_of(&first_slice[bp_idx])) {
-                    Ok(()) => {}
-                    Err(err) => return Err(err),
-                }
-                bp_idx += 1;
-            }
-            let mut bs_idx: usize = 0;
-            while bs_idx < slices.len()
-                invariant
-                    inputs_in_port_order@.len() > 0,
-                    obeys_concrete_eq::<Item>()
-                        ==> spec_join(spec_context_views(inputs_in_port_order@)).len()
-                            <= MAX_CONTEXT_ITEMS,
-                    bs_idx <= slices@.len(),
-                    forall|k: int|
-                        0 <= k && k < slices@.len() ==> prefix_len <= (#[trigger] slices@[k])@.len(),
-                    forall|x: &Item| #[trigger] size_of.requires((x,)),
-                decreases slices@.len() - bs_idx,
-            {
-                let slice = slices[bs_idx];
-                let mut bi_idx: usize = prefix_len;
-                while bi_idx < slice.len()
-                    invariant
-                        inputs_in_port_order@.len() > 0,
-                        obeys_concrete_eq::<Item>()
-                            ==> spec_join(spec_context_views(inputs_in_port_order@)).len()
-                                <= MAX_CONTEXT_ITEMS,
-                        prefix_len <= bi_idx && bi_idx <= slice@.len(),
-                        forall|x: &Item| #[trigger] size_of.requires((x,)),
-                    decreases slice@.len() - bi_idx,
-                {
-                    match acc.add_item_bytes(size_of(&slice[bi_idx])) {
-                        Ok(()) => {}
-                        Err(err) => return Err(err),
-                    }
-                    bi_idx += 1;
-                }
-                bs_idx += 1;
-            }
-            let total_bytes = acc.total();
+            let parts = join_parts(slices.as_slice(), prefix_len);
+            #[expect(
+                clippy::question_mark,
+                reason = "Verus proves the early return on the explicit match"
+            )]
+            let total_bytes = match checked_slices_byte_limit_streaming(&parts, size_of) {
+                Ok(bytes) => bytes,
+                Err(err) => return Err(err),
+            };
 
             let mut joined: Vec<Item> = Vec::with_capacity(total_len);
             let mut p_idx: usize = 0;
