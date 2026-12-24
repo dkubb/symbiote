@@ -2,7 +2,7 @@
 //! `OpenResponses` `/responses` and Gemini `generateContent` /
 //! `streamGenerateContent` HTTP providers.
 
-use core::num::NonZeroU8;
+use core::num::{NonZeroU8, NonZeroU64};
 use std::collections::{BTreeMap, VecDeque};
 
 use symbiote_adapter_cli::{LastStop, RunVerdict, StoppedRun};
@@ -488,6 +488,18 @@ verin::verus! {
         timeout.as_millis()
     }
 
+    /// Return the milliseconds from `now_ms` to `deadline_ms`, at most `timeout`.
+    const fn http_budget_ms(now_ms: u64, deadline_ms: u64, timeout: TimeoutSecs) -> (out: u64)
+        ensures
+            deadline_ms <= now_ms ==> out == 0,
+            now_ms < deadline_ms <= now_ms + timeout@ * 1_000 ==> out == deadline_ms - now_ms,
+            now_ms + timeout@ * 1_000 < deadline_ms ==> out == timeout@ * 1_000,
+    {
+        let timeout_ms = http_timeout_ms(timeout);
+        let remaining_ms = deadline_ms.saturating_sub(now_ms);
+        if remaining_ms < timeout_ms { remaining_ms } else { timeout_ms }
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         clippy::manual_div_ceil,
@@ -513,7 +525,45 @@ verin::verus! {
     }
 }
 
-/// Return whether either time limit of a `Job` has passed on `clock`.
+/// Time limits of one exchange, fixed when it starts.
+#[derive(Debug, Clone, Copy)]
+struct HttpRunLimits {
+    timeout_secs: TimeoutSecs,
+    budget_ms: Option<NonZeroU64>,
+    live_deadline: MonotonicInstant,
+}
+
+impl HttpRunLimits {
+    /// Return the limits of an exchange that starts now, or `None` when the deadline of its
+    /// `Job` has been reached.
+    fn starting_now(
+        timeout: TimeoutSecs,
+        deadline_epoch_ms: Option<EpochMillis>,
+        clock: &dyn ClockPort,
+    ) -> Option<Self> {
+        let start_mono = clock.now();
+        let Some(deadline_epoch) = deadline_epoch_ms else {
+            return Some(Self {
+                timeout_secs: timeout,
+                budget_ms: None,
+                live_deadline: start_mono.saturating_add_millis(http_timeout_ms(timeout)),
+            });
+        };
+        let now_epoch = clock.now_epoch_millis();
+        let budget_ms = NonZeroU64::new(http_budget_ms(
+            now_epoch.as_millis(),
+            deadline_epoch.as_millis(),
+            timeout,
+        ))?;
+        Some(Self {
+            timeout_secs: http_timeout_secs_for_remaining_ms(budget_ms.get(), timeout),
+            budget_ms: Some(budget_ms),
+            live_deadline: start_mono.saturating_add_millis(budget_ms.get()),
+        })
+    }
+}
+
+/// Return whether either time limit of a `Job` has been reached on `clock`.
 fn is_expired(
     deadline: MonotonicInstant,
     deadline_epoch_ms: Option<EpochMillis>,
@@ -812,26 +862,18 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
 
         let effective_timeout =
             effective_http_timeout(self.config.timeout_secs(), self.transport.max_timeout_secs());
-        let start_mono = self.clock.now();
-        let (budget_ms, live_deadline) = if let Some(deadline_epoch) = deadline_epoch_ms {
-            let now_epoch = self.clock.now_epoch_millis();
-            if now_epoch.has_reached(deadline_epoch) {
-                return Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut });
-            }
-            let remaining_ms = deadline_epoch
-                .as_millis()
-                .saturating_sub(now_epoch.as_millis())
-                .min(http_timeout_ms(effective_timeout));
-            request.timeout_secs =
-                http_timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-            let live_deadline = start_mono.saturating_add_millis(remaining_ms);
-            (Some(remaining_ms), live_deadline)
-        } else {
-            request.timeout_secs = effective_timeout;
-            (None, start_mono.saturating_add_millis(http_timeout_ms(effective_timeout)))
+        let Some(limits) =
+            HttpRunLimits::starting_now(effective_timeout, deadline_epoch_ms, &self.clock)
+        else {
+            return Some(WorkerReport::Failed { job: job_id, reason: FailureKind::TimedOut });
         };
+        request.timeout_secs = limits.timeout_secs;
 
-        let response = self.transport.post_json_with_stop_handle(&request, budget_ms, None);
+        let response = self.transport.post_json_with_stop_handle(
+            &request,
+            limits.budget_ms.map(NonZeroU64::get),
+            None,
+        );
         let response = match response {
             Ok(Some(resp)) => resp,
             Ok(None) => {
@@ -845,7 +887,7 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
                     let stop = UnconfirmedHttpStop::after_failed_exchange(
                         &err,
                         stop_handle,
-                        live_deadline,
+                        limits.live_deadline,
                         deadline_epoch_ms,
                         &self.clock,
                     );
@@ -861,7 +903,7 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
             },
         };
 
-        let expired = is_expired(live_deadline, deadline_epoch_ms, &self.clock);
+        let expired = is_expired(limits.live_deadline, deadline_epoch_ms, &self.clock);
         let run = StoppedRun::Finished(&response);
         let done = complete_stopped_exchange(job_id, run, expired, &self.config);
         self.usage.record_optional(done.accounting.as_ref());
@@ -1757,37 +1799,28 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
                     self.config.timeout_secs(),
                     self.spawner.max_timeout_secs(),
                 );
-                let start_mono = self.clock.now();
-                let (budget_ms, live_deadline) = if let Some(deadline_epoch) = job.deadline_epoch_ms
-                {
-                    let now_epoch = self.clock.now_epoch_millis();
-                    if now_epoch.has_reached(deadline_epoch) {
-                        self.reports.push_back(WorkerReport::Failed {
-                            job: job.job_id,
-                            reason: FailureKind::TimedOut,
-                        });
-                        return Ok(());
-                    }
-                    let remaining_ms = deadline_epoch
-                        .as_millis()
-                        .saturating_sub(now_epoch.as_millis())
-                        .min(http_timeout_ms(effective_timeout));
-                    request.timeout_secs =
-                        http_timeout_secs_for_remaining_ms(remaining_ms, effective_timeout);
-                    let live_deadline = start_mono.saturating_add_millis(remaining_ms);
-                    (Some(remaining_ms), live_deadline)
-                } else {
-                    request.timeout_secs = effective_timeout;
-                    (None, start_mono.saturating_add_millis(http_timeout_ms(effective_timeout)))
+                let Some(limits) = HttpRunLimits::starting_now(
+                    effective_timeout,
+                    job.deadline_epoch_ms,
+                    &self.clock,
+                ) else {
+                    self.reports.push_back(WorkerReport::Failed {
+                        job: job.job_id,
+                        reason: FailureKind::TimedOut,
+                    });
+                    return Ok(());
                 };
+                request.timeout_secs = limits.timeout_secs;
 
-                let spawn_result =
-                    self.spawner.spawn_post_json_with_stop_handle(&request, budget_ms);
+                let spawn_result = self.spawner.spawn_post_json_with_stop_handle(
+                    &request,
+                    limits.budget_ms.map(NonZeroU64::get),
+                );
                 match spawn_result {
                     Ok(handle) => InFlightHttpJob::Exchange(LiveExchange {
                         handle,
                         state: LiveExchangeState::Running,
-                        deadline: live_deadline,
+                        deadline: limits.live_deadline,
                         deadline_epoch_ms: job.deadline_epoch_ms,
                     }),
                     Err(failure) => match failure.confirm_stop() {
@@ -1796,7 +1829,7 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
                                 UnconfirmedHttpStop::after_failed_exchange(
                                     &err,
                                     stop_handle,
-                                    live_deadline,
+                                    limits.live_deadline,
                                     job.deadline_epoch_ms,
                                     &self.clock,
                                 ),
