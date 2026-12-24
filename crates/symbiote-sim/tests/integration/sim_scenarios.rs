@@ -4,6 +4,9 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 #[cfg(feature = "adapters")]
+#[path = "sim_scenarios/cli_stop_contract.rs"]
+mod cli_stop_contract;
+#[cfg(feature = "adapters")]
 #[path = "sim_scenarios/gemini_chaos.rs"]
 mod gemini_chaos;
 #[cfg(feature = "adapters")]
