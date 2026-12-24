@@ -1,0 +1,301 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{
+    ISOLATED_LIB_CHECK_FEATURES, UNIFIED_CHECK_FEATURES, collect_isolated_manifest_features,
+    collect_manifest_feature_flags, discover_isolated_lib_feature_checks,
+    discover_isolated_schemars_test_packages, discover_unified_check_features, has_library_crates,
+    plan_test_invocations, read_manifest_file, resolve_rti_mutants_bin, rti_env_vars, run_check,
+    run_check_with, run_deny, run_doc_build, run_docs, run_fmt_check, run_fmt_check_with, run_lint,
+    run_lint_with, run_rti, run_rti_with, run_status, run_test, run_test_with,
+};
+
+static RUNNER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct RunnerTempDir {
+    path: PathBuf,
+}
+
+impl RunnerTempDir {
+    fn new(label: &str) -> Result<Self, String> {
+        let id = RUNNER_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("symbiote-xtask-runner-{label}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        Ok(Self { path })
+    }
+
+    fn write(&self, rel: &str, content: &str) -> Result<PathBuf, String> {
+        let target = self.path.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&target, content).map_err(|e| e.to_string())?;
+        Ok(target)
+    }
+}
+
+impl Drop for RunnerTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+type EnvPair<'a> = (&'a str, String);
+
+fn fail_on_call_runner(
+    fail_on_call: Option<usize>,
+) -> impl FnMut(&Path, &str, &[&str], &[EnvPair<'_>]) -> Result<(), String> {
+    let mut count = 0usize;
+    move |_root: &Path, prog: &str, args: &[&str], envs: &[(&str, String)]| {
+        count += 1;
+        if fail_on_call == Some(count) {
+            return Err(format!("injected failure on call #{count} (`{prog}`)"));
+        }
+        let _ = (args, envs);
+        Ok(())
+    }
+}
+
+#[test]
+fn resolves_rti_mutants_bin_from_override_and_sibling_profiles() -> Result<(), String> {
+    let dir = RunnerTempDir::new("rti-bin")?;
+    let repo = dir.path.join("symbiote");
+    fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+
+    // Explicit non-empty override wins immediately.
+    assert_eq!(
+        resolve_rti_mutants_bin(&repo, Some("/custom/cargo-verus-mutants".to_owned())),
+        Some("/custom/cargo-verus-mutants".to_owned())
+    );
+
+    // Root path without parent returns None.
+    assert_eq!(resolve_rti_mutants_bin(Path::new("/"), None), None);
+
+    // Blank override falls through to sibling discovery (none present yet).
+    assert_eq!(resolve_rti_mutants_bin(&repo, Some("   ".to_owned())), None);
+
+    // Debug sibling found when release is absent.
+    let debug_bin = dir.write("verus-mutants/target/debug/cargo-verus-mutants", "")?;
+    assert_eq!(
+        resolve_rti_mutants_bin(&repo, None),
+        Some(debug_bin.to_string_lossy().into_owned())
+    );
+
+    // Release sibling takes precedence over debug.
+    let release_bin = dir.write("verus-mutants/target/release/cargo-verus-mutants", "")?;
+    assert_eq!(
+        resolve_rti_mutants_bin(&repo, None),
+        Some(release_bin.to_string_lossy().into_owned())
+    );
+
+    // `rti_env_vars` always includes PROPTEST_DISABLE_FAILURE_PERSISTENCE and RTI_COVERAGE_TOOLCHAIN.
+    let envs = rti_env_vars(&repo);
+    assert!(envs.iter().any(|(k, _)| *k == "PROPTEST_DISABLE_FAILURE_PERSISTENCE"));
+    assert!(envs.iter().any(|(k, _)| *k == "RTI_COVERAGE_TOOLCHAIN"));
+    Ok(())
+}
+
+#[test]
+fn run_status_and_public_wrappers_handle_spawn_and_exit_errors() -> Result<(), String> {
+    let dir = RunnerTempDir::new("status")?;
+    let spawn_err = run_status(
+        &dir.path,
+        "/nonexistent/symbiote-missing-program",
+        &["--help"],
+        &[("TEST_ENV", "1".to_owned())],
+    );
+    assert!(spawn_err.as_ref().is_err_and(|m| m.contains("failed to spawn")));
+
+    // Nonexistent working directory fails spawn cleanly without executing real tools.
+    let missing = Path::new("/nonexistent/symbiote-runner-missing-cwd");
+    assert!(run_check(missing).is_err());
+    assert!(run_fmt_check(missing).is_err());
+    assert!(run_lint(missing).is_err());
+    assert!(run_test(missing).is_err());
+    assert!(run_docs(missing).is_err());
+    assert!(run_doc_build(missing).is_err());
+    assert!(run_deny(missing).is_err());
+    assert!(run_rti(missing, false, &[]).is_err());
+    Ok(())
+}
+
+#[test]
+fn run_rti_fmt_check_lint_and_test_with_record_and_propagate_failures() -> Result<(), String> {
+    let dir = RunnerTempDir::new("with-runners")?;
+    dir.write(
+        "crates/alpha/Cargo.toml",
+        "[package]\nname = \"alpha\"\n[features]\nserde = []\nschemars = []\n",
+    )?;
+    dir.write("crates/alpha/src/lib.rs", "")?;
+    dir.write("crates/alpha/tests/schema_tests.rs", "")?;
+
+    // `run_rti_with` with and without `--all-functions`.
+    let mut rti_seen: Vec<Vec<String>> = Vec::new();
+    run_rti_with(
+        &dir.path,
+        false,
+        &["--extra".to_owned()],
+        "rti-bin",
+        &[("K", "V".to_owned())],
+        &mut |_, prog, args, envs| {
+            assert_eq!(prog, "rti-bin");
+            assert_eq!(envs, &[("K", "V".to_owned())]);
+            rti_seen.push(args.iter().map(|s| (*s).to_owned()).collect());
+            Ok(())
+        },
+    )?;
+    run_rti_with(&dir.path, true, &[], "rti-bin", &[], &mut |_, _, args, _| {
+        rti_seen.push(args.iter().map(|s| (*s).to_owned()).collect());
+        Ok(())
+    })?;
+    assert_eq!(
+        rti_seen,
+        vec![
+            vec!["--coverage".to_owned(), "--mutate".to_owned(), "--extra".to_owned()],
+            vec!["--coverage".to_owned(), "--mutate".to_owned(), "--all-functions".to_owned()],
+        ]
+    );
+
+    // `run_fmt_check_with` ok + fail at steps 1 and 2.
+    assert_eq!(run_fmt_check_with(&dir.path, &mut fail_on_call_runner(None)), Ok(()));
+    assert!(run_fmt_check_with(&dir.path, &mut fail_on_call_runner(Some(1))).is_err());
+    assert!(run_fmt_check_with(&dir.path, &mut fail_on_call_runner(Some(2))).is_err());
+
+    // `run_check_with` on empty repo (no features) and populated repo (with features + isolated libs).
+    let empty = RunnerTempDir::new("empty-check")?;
+    assert_eq!(run_check_with(&empty.path, &mut fail_on_call_runner(None)), Ok(()));
+    assert_eq!(run_check_with(&dir.path, &mut fail_on_call_runner(None)), Ok(()));
+    for step in 1..=5 {
+        assert!(run_check_with(&dir.path, &mut fail_on_call_runner(Some(step))).is_err());
+    }
+
+    // `run_lint_with` ok + failure.
+    assert_eq!(run_lint_with(&dir.path, &mut fail_on_call_runner(None)), Ok(()));
+    assert!(run_lint_with(&dir.path, &mut fail_on_call_runner(Some(1))).is_err());
+
+    // `run_test_with` ok + failure.
+    assert_eq!(run_test_with(&dir.path, &mut fail_on_call_runner(None)), Ok(()));
+    assert!(run_test_with(&dir.path, &mut fail_on_call_runner(Some(1))).is_err());
+
+    // `has_library_crates` true vs false and `plan_test_invocations` with libs + no unified features.
+    assert!(has_library_crates(&dir.path));
+    assert!(!has_library_crates(&empty.path));
+    let docs_only = plan_test_invocations(&[], &[], true);
+    assert!(docs_only.iter().any(|cmd| cmd == &["test", "--workspace", "--doc"]));
+    assert!(!docs_only.iter().any(|cmd| cmd.iter().any(|arg| arg == "--features")));
+
+    Ok(())
+}
+
+#[test]
+fn discovery_helpers_cover_skip_parse_missing_name_and_io_error_paths() -> Result<(), String> {
+    let dir = RunnerTempDir::new("discover-errors")?;
+    // Empty workspace returns empty vectors cleanly.
+    assert_eq!(discover_unified_check_features(&dir.path), Ok(Vec::new()));
+    assert_eq!(discover_isolated_lib_feature_checks(&dir.path), Ok(Vec::new()));
+    assert_eq!(discover_isolated_schemars_test_packages(&dir.path), Ok(Vec::new()));
+
+    // Non-manifest directory and bin-only crate are skipped cleanly.
+    dir.write("crates/no-manifest/README.md", "hi")?;
+    dir.write(
+        "crates/bin-only/Cargo.toml",
+        "[package]\nname = \"bin-only\"\n[features]\nserde = []\n",
+    )?;
+    dir.write("crates/bin-only/src/main.rs", "fn main() {}\n")?;
+    assert_eq!(discover_isolated_lib_feature_checks(&dir.path), Ok(Vec::new()));
+    assert_eq!(discover_isolated_schemars_test_packages(&dir.path), Ok(Vec::new()));
+    assert_eq!(discover_unified_check_features(&dir.path), Ok(vec!["bin-only/serde".to_owned()]));
+
+    // Invalid TOML triggers error in `collect_*` and in `run_check_with` / `run_lint_with` / `run_test_with`.
+    assert!(collect_isolated_manifest_features("[bad", ISOLATED_LIB_CHECK_FEATURES).is_err());
+    assert!(collect_manifest_feature_flags("[bad", UNIFIED_CHECK_FEATURES).is_err());
+    assert!(read_manifest_file(&dir.path.join("missing/Cargo.toml")).is_err());
+
+    // Bad schema manifest (invalid TOML and missing package name).
+    let bad_schema = RunnerTempDir::new("bad-schema")?;
+    bad_schema.write("crates/broken/Cargo.toml", "[bad")?;
+    bad_schema.write("crates/broken/tests/schema_tests.rs", "")?;
+    assert!(discover_isolated_schemars_test_packages(&bad_schema.path).is_err());
+    assert!(run_check_with(&bad_schema.path, &mut fail_on_call_runner(None)).is_err());
+    assert!(run_lint_with(&bad_schema.path, &mut fail_on_call_runner(None)).is_err());
+    assert!(run_test_with(&bad_schema.path, &mut fail_on_call_runner(None)).is_err());
+
+    // Valid unified feature discovery, then failing `discover_isolated_lib_feature_checks`
+    // (unnamed lib crate with serde) and failing `discover_isolated_schemars_test_packages`.
+    let unnamed_schema = RunnerTempDir::new("unnamed-schema")?;
+    unnamed_schema.write("crates/unnamed/Cargo.toml", "[features]\nschemars = []\n")?;
+    unnamed_schema.write("crates/unnamed/tests/schema_tests.rs", "")?;
+    assert!(
+        discover_isolated_schemars_test_packages(&unnamed_schema.path)
+            .as_ref()
+            .is_err_and(|m| m.contains("missing package name"))
+    );
+
+    // Valid unified features (no unified feature on unnamed crate), failing isolated schemars in `run_test_with`:
+    // Notice `schemars` IS in `UNIFIED_CHECK_FEATURES`, so give the crate a non-schemars feature?
+    // Actually `discover_unified_check_features` fails on missing package name too!
+    // To hit `discover_isolated_schemars_test_packages(...)?` in `run_test_with` AND
+    // `discover_isolated_lib_feature_checks(...)?` in `run_check_with`, use a crate with valid
+    // `Cargo.toml` for unified check and unreadable dir/manifest or invalid schema_tests manifest.
+    let bad_lib = RunnerTempDir::new("bad-lib-iso")?;
+    bad_lib.write("crates/broken-lib/Cargo.toml", "[bad")?;
+    bad_lib.write("crates/broken-lib/src/lib.rs", "")?;
+    assert!(discover_isolated_lib_feature_checks(&bad_lib.path).is_err());
+    // `run_test_with`: crate without schema_tests skips schemars discovery and fails unified check.
+    assert!(run_test_with(&bad_lib.path, &mut fail_on_call_runner(None)).is_err());
+
+    // `run_check_with`: unified check succeeds on step 2, then mutating the fixture causes
+    // `discover_isolated_lib_feature_checks` to fail.
+    let race_check = RunnerTempDir::new("race-check")?;
+    race_check.write(
+        "crates/alpha/Cargo.toml",
+        "[package]\nname = \"alpha\"\n[features]\nserde = []\n",
+    )?;
+    race_check.write("crates/alpha/src/lib.rs", "")?;
+    let mut step_count = 0usize;
+    let iso_err = run_check_with(&race_check.path, &mut |root, _, _, _| {
+        step_count += 1;
+        if step_count == 2 {
+            fs::write(root.join("crates/alpha/Cargo.toml"), "[bad").map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+    assert!(iso_err.is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let unreadable = RunnerTempDir::new("unreadable-crates")?;
+        let manifest =
+            unreadable.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+        unreadable.write("crates/demo/src/lib.rs", "")?;
+        unreadable.write("crates/demo/tests/schema_tests.rs", "")?;
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000))
+            .map_err(|e| e.to_string())?;
+        let r1 = discover_unified_check_features(&unreadable.path);
+        let r2 = discover_isolated_lib_feature_checks(&unreadable.path);
+        let r3 = discover_isolated_schemars_test_packages(&unreadable.path);
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644))
+            .map_err(|e| e.to_string())?;
+        assert!(r1.as_ref().is_err_and(|m| m.contains("failed to read")));
+        assert!(r2.as_ref().is_err_and(|m| m.contains("failed to read")));
+        assert!(r3.as_ref().is_err_and(|m| m.contains("failed to read")));
+
+        let crates_dir = unreadable.path.join("crates");
+        fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o000))
+            .map_err(|e| e.to_string())?;
+        let d1 = discover_unified_check_features(&unreadable.path);
+        let d2 = discover_isolated_lib_feature_checks(&unreadable.path);
+        let d3 = discover_isolated_schemars_test_packages(&unreadable.path);
+        fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        assert!(d1.as_ref().is_err_and(|m| m.contains("failed to read")));
+        assert!(d2.as_ref().is_err_and(|m| m.contains("failed to read")));
+        assert!(d3.as_ref().is_err_and(|m| m.contains("failed to read")));
+    }
+
+    Ok(())
+}
