@@ -716,3 +716,247 @@ fn verus_item_macros_reject_hidden_pub_trait_mod_or_include() -> Result<(), Stri
 
     Ok(())
 }
+
+#[test]
+fn port_parity_covers_catalog_macros_cycles_bin_targets_and_error_paths() -> Result<(), String> {
+    use super::super::port_parity::{PortTraitCatalog, insert_cfg_path_entry};
+
+    // 1. Top-level `check_port_parity` fails fast on empty tempdir.
+    let empty = TempDir::new("port-parity-empty")?;
+    assert!(check_port_parity(&empty.path).is_err());
+
+    // 2. Duplicate manifest entry, DomainTrait-only manifest (empty expected_ports),
+    //    and missing symbiote-sim/src directory.
+    let dir = TempDir::new("port-parity-misc")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait PureDomain {}\n")?;
+    let domain_only = [PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "PureDomain",
+        kind: PublicTraitKind::DomainTrait,
+    }];
+    assert_eq!(check_port_parity_with(&dir.path, &domain_only), Ok(()));
+
+    let dup_manifest = [domain_only[0], domain_only[0]];
+    assert!(check_port_parity_with(&dir.path, &dup_manifest).is_err());
+
+    let port_manifest = [PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "PureDomain",
+        kind: PublicTraitKind::Port,
+    }];
+    assert!(check_port_parity_with(&dir.path, &port_manifest).is_err());
+
+    // 3. `insert_cfg_path_entry` with unsat cfg, `PortTraitCatalog::match_resolved_trait`
+    //    (public miss, internal hit, internal miss), and `build_port_trait_catalog` edges.
+    let mut cat = PortTraitCatalog::default();
+    insert_cfg_path_entry(
+        &mut cat.public_paths,
+        vec!["a".to_owned()],
+        ("a".to_owned(), "T".to_owned()),
+        CfgExpr::False,
+    );
+    assert!(cat.public_paths.is_empty());
+    insert_cfg_path_entry(
+        &mut cat.internal_paths,
+        vec!["demo_rt".to_owned(), "ClockPort".to_owned()],
+        ("demo_rt".to_owned(), "ClockPort".to_owned()),
+        CfgExpr::True,
+    );
+    assert!(
+        cat.match_resolved_trait(
+            "demo_rt",
+            &["demo_rt".to_owned(), "ClockPort".to_owned()],
+            &CfgExpr::True
+        )
+        .is_some()
+    );
+    assert!(
+        cat.match_resolved_trait(
+            "other",
+            &["demo_rt".to_owned(), "ClockPort".to_owned()],
+            &CfgExpr::True
+        )
+        .is_none()
+    );
+    assert!(
+        cat.match_resolved_trait(
+            "demo_rt",
+            &["demo_rt".to_owned(), "Missing".to_owned()],
+            &CfgExpr::True
+        )
+        .is_none()
+    );
+    assert!(
+        cat.match_resolved_trait(
+            "demo_rt",
+            &["demo_rt".to_owned(), "ClockPort".to_owned()],
+            &CfgExpr::False
+        )
+        .is_none()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn port_parity_covers_bin_targets_and_trait_catalog_merging() -> Result<(), String> {
+    use super::super::port_parity::build_port_trait_catalog;
+
+    // `build_port_trait_catalog` with DomainTrait entry, unrequested trait, and bin-only trait.
+    let bin_dir = TempDir::new("port-parity-bin-cat")?;
+    bin_dir.write(
+        "crates/demo-bin/Cargo.toml",
+        "[package]\nname = \"demo-bin\"\n[[bin]]\nname = \"demo-bin\"\npath = \"src/main.rs\"\n",
+    )?;
+    bin_dir.write("crates/demo-bin/src/v.rs", "pub trait BinPort {}\npub trait Extra {}\n")?;
+    bin_dir.write("crates/demo-bin/src/main.rs", "mod v;\nfn main() {}\n")?;
+    bin_dir.write("crates/demo-bin/src/lib.rs", "pub mod v;\n")?;
+    let cat_built = build_port_trait_catalog(
+        &[("demo-bin".to_owned(), bin_dir.path.join("crates/demo-bin"))],
+        &[
+            PublicTraitManifestEntry {
+                crate_name: "demo-bin",
+                trait_name: "BinPort",
+                kind: PublicTraitKind::Port,
+            },
+            PublicTraitManifestEntry {
+                crate_name: "demo-bin",
+                trait_name: "Extra",
+                kind: PublicTraitKind::DomainTrait,
+            },
+        ],
+    )?;
+    assert!(!cat_built.public_paths.is_empty());
+
+    // Explicit `[[bin]]` before auto `lib` hits Bin -> Lib upgrade merge in discover_workspace_pub_traits.
+    bin_dir.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    bin_dir.write(
+        "crates/symbiote-sim/src/lib.rs",
+        "struct S;\nimpl S {}\nimpl demo_bin::v::BinPort for S {}\n",
+    )?;
+    assert_eq!(
+        check_port_parity_with(
+            &bin_dir.path,
+            &[
+                PublicTraitManifestEntry {
+                    crate_name: "demo-bin",
+                    trait_name: "BinPort",
+                    kind: PublicTraitKind::Port,
+                },
+                PublicTraitManifestEntry {
+                    crate_name: "demo-bin",
+                    trait_name: "Extra",
+                    kind: PublicTraitKind::DomainTrait,
+                },
+            ]
+        ),
+        Ok(())
+    );
+
+    // Bin-only port trait (no lib.rs) fails parity cleanly (build_expected_port_paths skips non-lib).
+    let bin_only = TempDir::new("port-parity-bin-only")?;
+    bin_only.write("crates/demo-bin/Cargo.toml", "[package]\nname = \"demo-bin\"\n")?;
+    bin_only.write("crates/demo-bin/src/main.rs", "pub trait OnlyBin {}\nfn main() {}\n")?;
+    bin_only.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    bin_only.write("crates/symbiote-sim/src/lib.rs", "pub struct S;\n")?;
+    assert!(
+        check_port_parity_with(
+            &bin_only.path,
+            &[PublicTraitManifestEntry {
+                crate_name: "demo-bin",
+                trait_name: "OnlyBin",
+                kind: PublicTraitKind::Port,
+            }]
+        )
+        .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn port_parity_covers_macro_safety_cycles_verus_and_io_errors() -> Result<(), String> {
+    // Macro safety, compile_error!, verus! nested group, macro_use merging, and include cycles.
+    let mac = TempDir::new("port-parity-macros")?;
+    mac.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    mac.write("crates/symbiote-sim/Cargo.toml", "[package]\nname = \"symbiote-sim\"\n")?;
+    mac.write(
+        "crates/symbiote-sim/src/lib.rs",
+        concat!(
+            "struct S;\n",
+            "impl demo_rt::ClockPort for S {}\n",
+            "#[cfg(feature = \"only_a\")] mod gated_inline { pub struct G; }\n",
+            "#[cfg(feature = \"only_a\")] mod gated_ext;\n",
+            "include!(\"cyc.inc\");\n",
+            "include!(\"unsat.inc\");\n",
+        ),
+    )?;
+    mac.write("crates/symbiote-sim/src/gated_ext.rs", "pub struct GE;\n")?;
+    mac.write("crates/symbiote-sim/src/cyc.inc", "include!(\"cyc.inc\");\n")?;
+    mac.write("crates/symbiote-sim/src/unsat.inc", "#![cfg(any())]\npub struct U;\n")?;
+
+    mac.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "compile_error!(\"allowed\");\n",
+            "verin::verus! { pub struct Ok; fn x() { let include = 1; let _ = include; } }\n",
+            "macro_rules! safe_ty { ($t:ty) => { const _: $crate::Ok = $crate::Ok; }; }\n",
+            "safe_ty!(u8);\n",
+            "macro_rules! outer_kept { () => {}; }\n",
+            "#[macro_use]\n",
+            "mod m_override {\n",
+            "    macro_rules! safe_ty { ($t:ty) => { const _: () = (); }; }\n",
+            "}\n",
+            "#[cfg_attr(any(), macro_use)]\n",
+            "#[cfg_attr(all(), bad = ,)]\n",
+            "mod m_unsat { macro_rules! hidden { () => {}; } }\n",
+            "include!(\"self_cyc.inc\");\n",
+        ),
+    )?;
+    mac.write("crates/demo-rt/src/self_cyc.inc", "include!(\"self_cyc.inc\");\n")?;
+    let clock_manifest = [PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: PublicTraitKind::Port,
+    }];
+    assert_eq!(check_port_parity_with(&mac.path, &clock_manifest), Ok(()));
+
+    // Unsafe macro patterns: nested macro call, unbound $var, unsafe metavar kind,
+    // empty macro_rules!, nested verus! group containing pub trait, qualified macro call.
+    for bad_lib in [
+        "pub trait ClockPort {}\nmacro_rules! nested { () => { other!(); }; }\nnested!();\n",
+        "pub trait ClockPort {}\nmacro_rules! unbound { () => { $x }; }\nunbound!();\n",
+        "pub trait ClockPort {}\nmacro_rules! ident_arg { ($x:ident) => { struct $x; }; }\nident_arg!(A);\n",
+        "pub trait ClockPort {}\nmacro_rules! empty_mac {}\nempty_mac!();\n",
+        "pub trait ClockPort {}\nverin::verus! { { pub trait Nested {} } }\n",
+        "pub trait ClockPort {}\nfoo::bar!();\n",
+        "pub trait ClockPort {}\n::bar!();\n",
+        "pub trait ClockPort {}\nstruct Broken(\n",
+    ] {
+        mac.write("crates/demo-rt/src/lib.rs", bad_lib)?;
+        assert!(
+            check_port_parity_with(&mac.path, &clock_manifest).is_err(),
+            "expected failure for `{bad_lib}`"
+        );
+    }
+
+    // Invalid UTF-8 in demo-rt and sim files fail closed.
+    mac.write_bytes("crates/demo-rt/src/lib.rs", &[0xff])?;
+    assert!(check_port_parity_with(&mac.path, &clock_manifest).is_err());
+
+    mac.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+    mac.write("crates/symbiote-sim/src/lib.rs", "struct Broken(\n")?;
+    assert!(check_port_parity_with(&mac.path, &clock_manifest).is_err());
+    mac.write_bytes("crates/symbiote-sim/src/lib.rs", &[0xff])?;
+    assert!(check_port_parity_with(&mac.path, &clock_manifest).is_err());
+
+    mac.write("crates/symbiote-sim/src/lib.rs", "include!(\"bad.inc\");\n")?;
+    mac.write("crates/symbiote-sim/src/bad.inc", "struct Broken(\n")?;
+    assert!(check_port_parity_with(&mac.path, &clock_manifest).is_err());
+    mac.write_bytes("crates/symbiote-sim/src/bad.inc", &[0xff])?;
+    assert!(check_port_parity_with(&mac.path, &clock_manifest).is_err());
+
+    Ok(())
+}

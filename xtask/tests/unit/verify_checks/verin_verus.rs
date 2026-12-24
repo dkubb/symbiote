@@ -293,3 +293,293 @@ fn verin_scope_resolves_out_of_line_crate_path_aliases() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn verin_verus_covers_scope_variants_and_reexports() {
+    // 1. Parse error in source_uses_verin_macros.
+    assert!(super::source_uses_verin_macros("struct Broken(").is_err());
+
+    // 2. Scope resolution: self::, super:: overflow, crate/prelude aliases & globs,
+    //    unresolved suffix fallback, direct prelude/attr re-aliases, and ::verin::prelude::domain.
+    for (label, src) in [
+        ("crate_inner_attr", "#![verin::domain(1..=2)]\npub struct S;\n"),
+        (
+            "self_import",
+            "mod a { pub use verin::domain as d; }\nuse self::a::d;\n#[d(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "self_attr",
+            "mod a { pub use verin::domain as d; }\n#[self::a::d(1..=2)] struct S(u8);\n",
+        ),
+        ("super_attr", "use verin::domain as d;\nmod inner { #[super::d(1..=2)] struct S(u8); }\n"),
+        ("crate_verin_fallback_attr", "#[crate::verin::domain(1..=2)] struct S(u8);\n"),
+        (
+            "leaf_crate_alias",
+            "mod a { pub use verin as v; }\nuse a::v as v2;\n#[v2::domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "leaf_crate_glob",
+            "mod a { pub use verin as v; }\nuse a::v::*;\n#[domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "leaf_prelude_alias",
+            "mod a { pub use verin::prelude as p; }\nuse a::p as p2;\n#[p2::domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "leaf_prelude_glob",
+            "mod a { pub use verin::prelude as p; }\nuse a::p::*;\n#[domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "multi_crate_prelude_alias",
+            "mod a { pub use verin as v; }\nuse a::v::prelude as p;\n#[p::domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "multi_crate_prelude_glob",
+            "mod a { pub use verin as v; }\nuse a::v::prelude::*;\n#[domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "multi_crate_item",
+            "mod a { pub use verin as v; }\nuse a::v::domain as d;\n#[d(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "multi_crate_prelude_item",
+            "mod a { pub use verin as v; }\nuse a::v::prelude::domain as d;\n#[d(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "multi_prelude_item",
+            "mod a { pub use verin::prelude as p; }\nuse a::p::domain as d;\n#[d(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "mod_edge_glob",
+            "mod a { pub mod b { pub use verin::domain as d; } }\nuse a::b::*;\n#[d(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "unresolved_verin_alias",
+            "mod u;\nuse crate::u::verin as v;\n#[v::domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "unresolved_verin_glob",
+            "mod u;\nuse crate::u::verin::*;\n#[domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "unresolved_verin_prelude_alias",
+            "mod u;\nuse crate::u::verin::prelude as p;\n#[p::domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "unresolved_verin_prelude_glob",
+            "mod u;\nuse crate::u::verin::prelude::*;\n#[domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "direct_leading_prelude_item",
+            "use ::verin::prelude::domain as d;\n#[d(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "direct_prelude_re_alias",
+            "use verin::prelude as p;\nuse p as p2;\n#[p2::domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "direct_prelude_glob",
+            "use verin::prelude as p;\nuse p::*;\n#[domain(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "direct_prelude_item",
+            "use verin::prelude as p;\nuse p::domain as d;\n#[d(1..=2)] struct S(u8);\n",
+        ),
+        (
+            "direct_attr_re_alias",
+            "use verin::domain as d;\nuse d as d2;\n#[d2(1..=2)] struct S(u8);\n",
+        ),
+    ] {
+        assert_eq!(
+            super::source_uses_verin_macros(src),
+            Ok(true),
+            "expected `{label}` to detect verin macro"
+        );
+    }
+}
+
+#[test]
+fn verin_verus_covers_items_traits_stmts_and_macro_token_variants() {
+    for (label, src) in [
+        ("union_item", "#[verin::model] union U { a: u8 }\n"),
+        ("type_item", "#[verin::domain(1..=2)] type T = u8;\n"),
+        ("const_attr", "#[verin::domain(1..=2)] const C: u8 = 1;\n"),
+        ("static_attr", "#[verin::domain(1..=2)] static S: u8 = 1;\n"),
+        ("fn_attr", "#[verin::model] fn f() {}\n"),
+        ("macro_attr", "#[verin::model] println!();\n"),
+        ("mod_attr", "#[verin::model] mod m {}\n"),
+        ("impl_attr", "#[verin::model] impl S {}\n"),
+        ("impl_fn_attr", "impl S { #[verin::model] fn f() {} }\n"),
+        ("impl_fn_body", "impl S { fn f() { #[verin::domain(1..=2)] struct L(u8); } }\n"),
+        ("impl_const_attr", "impl S { #[verin::model] const C: u8 = 1; }\n"),
+        ("impl_type_attr", "impl S { #[verin::model] type T = u8; }\n"),
+        ("impl_macro_attr", "impl S { #[verin::model] m!(); }\n"),
+        ("impl_macro_body", "impl S { m!(#[verin::domain(1..=2)] struct L(u8);); }\n"),
+        ("trait_attr", "#[verin::model] trait T {}\n"),
+        ("trait_fn_attr", "trait T { #[verin::model] fn f(); }\n"),
+        ("trait_fn_default", "trait T { fn f() { #[verin::domain(1..=2)] struct L(u8); } }\n"),
+        ("trait_const_attr", "trait T { #[verin::model] const C: u8; }\n"),
+        (
+            "trait_const_default",
+            "trait T { const C: () = { #[verin::domain(1..=2)] struct L(u8); }; }\n",
+        ),
+        ("trait_type_attr", "trait T { #[verin::model] type A; }\n"),
+        ("trait_macro_attr", "trait T { #[verin::model] m!(); }\n"),
+        ("trait_macro_body", "trait T { m!(#[verin::domain(1..=2)] struct L(u8);); }\n"),
+        ("local_attr", "fn f() { #[verin::model] let x = 1; }\n"),
+        (
+            "local_diverge",
+            "fn f(o: Option<u8>) { let Some(_) = o else { #[verin::domain(1..=2)] struct L(u8); return; }; }\n",
+        ),
+        ("stmt_expr", "fn f() { { #[verin::domain(1..=2)] struct L(u8); } }\n"),
+        ("stmt_macro_attr", "fn f() { #[verin::model] println!(); }\n"),
+        ("expr_macro", "const C: () = m!(#[verin::domain(1..=2)] ???);\n"),
+        (
+            "expr_short_circuit_blocks",
+            "const C: ((), ()) = ({ #[verin::domain(1..=2)] struct A(u8); }, { #[verin::domain(1..=2)] struct B(u8); });\n",
+        ),
+        (
+            "expr_short_circuit_macros",
+            "const C: ((), ()) = (m!(#[verin::domain(1..=2)] ???), m!(#[verin::domain(1..=2)] ???));\n",
+        ),
+        ("token_inner_attr", "wrap!(#![verin::domain(1..=2)] ???);\n"),
+        (
+            "macro_fwd_inner_attr",
+            "macro_rules! fwd { ($m:meta) => { #![$m] }; }\nfwd!(#[verin::domain(1..=2)] ???);\n",
+        ),
+        (
+            "macro_fwd_outer_attr",
+            "macro_rules! fwd { ($m:meta) => { #[$m] struct S; }; }\nfwd!(#[verin::domain(1..=2)] ???);\n",
+        ),
+        (
+            "path_non_fwd_macro_still_scanned",
+            "macro_rules! eat { ($x:ident) => { struct $x; }; }\nwrap!(foo::eat!(#[verin::domain(1..=2)] ???) ???);\n",
+        ),
+        (
+            "token_nested_macro_rules_hit",
+            "wrap!(macro_rules! inner { () => { #[verin::domain(1..=2)] struct S(u8); }; } ???);\n",
+        ),
+        (
+            "unresolved_prelude_item",
+            "mod u;\nuse crate::u::verin::prelude::domain as d;\n#[d(1..=2)] struct S(u8);\n",
+        ),
+        ("crate_verin_prelude_attr", "#[crate::verin::prelude::domain(1..=2)] struct S(u8);\n"),
+        ("tokens_with_local_use_binding", "wrap!(use verin::domain as d; #[d(1..=2)] ???);\n"),
+    ] {
+        assert_eq!(
+            super::source_uses_verin_macros(src),
+            Ok(true),
+            "expected `{label}` to detect verin macro"
+        );
+    }
+}
+
+#[test]
+fn verin_verus_covers_inert_cases_multifile_and_io_edges() -> Result<(), String> {
+    // Inert / false-branch cases: super overflow, non-forwarding macro in tokens,
+    //    unparseable cfg_attr, Verbatim impl/trait items, uninitialized let, non-matching paths.
+    let inert_misc = concat!(
+        "use super::super::something;\n",
+        "use verin::not_a_macro;\n",
+        "use ::other::verin;\n",
+        "#[super::super::unknown]\n",
+        "#[cfg_attr(all(), bad = ,)]\n",
+        "#[other::unknown]\n",
+        "struct Plain;\n",
+        "macro_rules! eat { ($x:ident) => { #![allow(all)] struct $x; }; }\n",
+        "wrap!(eat!(#[verin::domain(1..=2)] X) macro_rules! inner_ok { () => { struct S; }; } #![allow(all)] stringify!(#[verin::domain(1..=2)]) ???);\n",
+        "impl Plain { fn verbatim_item(); const C: u8 = 1; type T = u8; fn f() { let x; let _ = (1, 2); } }\n",
+        "trait Tr { default fn verbatim_trait() {} fn no_body(); const C: u8; type A; }\n",
+        "mod external_missing;\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(inert_misc), Ok(false));
+
+    // Crate-level inner attr in lib.rs and visited-file skip when extra.rs is declared via mod.
+    let inner_dir = TempDir::new("verin-verus-inner-attr")?;
+    inner_dir.write(
+        "crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    inner_dir.write("crates/demo/src/lib.rs", "#![verin::domain(1..=2)]\nmod extra;\n")?;
+    inner_dir.write("crates/demo/src/extra.rs", "pub struct Extra;\n")?;
+    assert_eq!(check_verin_crates_enable_verus(&inner_dir.path), Ok(()));
+    // Without inner attr, extra.rs is skipped in ordered_roots because lib.rs already visited it.
+    inner_dir.write("crates/demo/src/lib.rs", "mod extra;\n")?;
+    assert_eq!(check_verin_crates_enable_verus(&inner_dir.path), Ok(()));
+
+    Ok(())
+}
+
+#[test]
+fn verin_verus_covers_multifile_parse_and_permission_errors() -> Result<(), String> {
+    // Multi-file crate tests: top-level non-dir under crates/, dir without Cargo.toml,
+    //    pub out-of-line mod, inline mod with #[path], duplicate #[path] to same file,
+    //    out-of-line file with inner attr `#![verin::domain(1..=2)]`, invalid Cargo.toml,
+    //    invalid Rust syntax & invalid UTF-8 in lib.rs and child mod.
+    let dir = TempDir::new("verin-verus-multifile")?;
+    dir.write("crates/README.md", "ignored\n")?;
+    dir.write("crates/no-manifest/src/lib.rs", "#[verin::domain(1..=2)] struct Ignored(u8);\n")?;
+    dir.write(
+        "crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    dir.write(
+        "crates/demo/src/lib.rs",
+        concat!(
+            "pub mod child;\n",
+            "#[path = \"child.rs\"] mod dup_child;\n",
+            "#[path = \"sub\"] mod inline_with_path { mod leaf; }\n",
+            "mod missing;\n",
+        ),
+    )?;
+    dir.write("crates/demo/src/child.rs", "#![verin::domain(1..=2)]\npub struct C;\n")?;
+    dir.write("crates/demo/src/sub/leaf.rs", "pub struct Leaf;\n")?;
+    assert_eq!(check_verin_crates_enable_verus(&dir.path), Ok(()));
+
+    // Bad Cargo.toml (invalid TOML and invalid UTF-8) when crate uses verin.
+    dir.write("crates/demo/Cargo.toml", "bad = = =")?;
+    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
+    dir.write_bytes("crates/demo/Cargo.toml", &[0xff])?;
+    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
+
+    // Restore valid Cargo.toml; invalid Rust & invalid UTF-8 in child.rs and lib.rs.
+    dir.write(
+        "crates/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    dir.write("crates/demo/src/child.rs", "struct Broken(")?;
+    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
+    dir.write_bytes("crates/demo/src/child.rs", &[0xff])?;
+    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
+
+    dir.write("crates/demo/src/lib.rs", "struct Broken(")?;
+    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
+    dir.write_bytes("crates/demo/src/lib.rs", &[0xff])?;
+    assert!(check_verin_crates_enable_verus(&dir.path).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Unreadable crates/ dir hits fs::read_dir error.
+        let locked_crates = TempDir::new("verin-verus-locked-crates")?;
+        let cdir = locked_crates.path.join("crates");
+        fs::create_dir_all(&cdir).map_err(|e| e.to_string())?;
+        fs::set_permissions(&cdir, fs::Permissions::from_mode(0o000)).map_err(|e| e.to_string())?;
+        let res = check_verin_crates_enable_verus(&locked_crates.path);
+        fs::set_permissions(&cdir, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        assert!(res.is_err());
+
+        // Unreadable src/ subdir hits collect_files error.
+        let locked_src = TempDir::new("verin-verus-locked-src")?;
+        locked_src.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+        let sdir = locked_src.path.join("crates/demo/src/locked");
+        fs::create_dir_all(&sdir).map_err(|e| e.to_string())?;
+        fs::set_permissions(&sdir, fs::Permissions::from_mode(0o000)).map_err(|e| e.to_string())?;
+        let res = check_verin_crates_enable_verus(&locked_src.path);
+        fs::set_permissions(&sdir, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        assert!(res.is_err());
+    }
+
+    Ok(())
+}

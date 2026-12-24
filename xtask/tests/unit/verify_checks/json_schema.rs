@@ -644,3 +644,198 @@ fn macro_rules_scanners_ignore_matchers_and_inspect_expansion_bodies_only() {
         ";
     assert_eq!(super::source_uses_verin_macros(second_arm_body_still_caught), Ok(true));
 }
+
+#[test]
+fn generic_json_schema_id_covers_scope_items_tokens_macros_and_io_edges() -> Result<(), String> {
+    assert!(super::find_generic_json_schema_impl_missing_schema_id("struct Broken(").is_err());
+
+    // 1. Scope graph & import edges: self::, super::, ::schemars, crate aliases, trait re-aliases,
+    //    glob on submodule, unresolved suffix fallback, and all Item/Impl/Trait/Stmt/Expr forms.
+    for (label, src) in [
+        (
+            "self_import",
+            "mod a { pub use schemars::JsonSchema as JS; }\nuse self::a::JS;\nimpl<T> JS for X<T> {}\n",
+        ),
+        ("self_fallback", "mod u;\nuse self::u::JsonSchema as JS;\nimpl<T> JS for X<T> {}\n"),
+        (
+            "super_fallback",
+            "mod inner { use super::missing::JsonSchema as JS; impl<T> JS for X<T> {} }\n",
+        ),
+        (
+            "mod_edge_fallback",
+            "mod a {}\nuse a::missing::JsonSchema as JS;\nimpl<T> JS for X<T> {}\n",
+        ),
+        (
+            "mod_edge_crate_alias",
+            "mod a { pub use schemars as s; }\nuse a::s as s2;\nuse s2::JsonSchema as JS;\nimpl<T> JS for X<T> {}\n",
+        ),
+        (
+            "mod_edge_multi_crate",
+            "mod a { pub use schemars as s; }\nuse a::s::JsonSchema as JS;\nimpl<T> JS for X<T> {}\n",
+        ),
+        (
+            "mod_edge_glob",
+            "mod a { pub mod b { pub use schemars::JsonSchema as JS; } }\nuse a::b::*;\nimpl<T> JS for X<T> {}\n",
+        ),
+        (
+            "direct_leading_schemars_alias",
+            "use ::schemars as s;\nuse s::JsonSchema as JS;\nimpl<T> JS for X<T> {}\n",
+        ),
+        (
+            "direct_leading_json_schema",
+            "use ::schemars::JsonSchema as JS;\nimpl<T> JS for X<T> {}\n",
+        ),
+        ("direct_other_json_schema", "use other::api::JsonSchema as JS;\nimpl<T> JS for X<T> {}\n"),
+        (
+            "direct_trait_re_alias",
+            "use schemars::JsonSchema as JS;\nuse JS as JS2;\nimpl<T> JS2 for X<T> {}\n",
+        ),
+    ] {
+        assert!(
+            super::find_generic_json_schema_impl_missing_schema_id(src)?.is_some(),
+            "expected `{label}` to report missing schema_id"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn generic_json_schema_id_covers_item_stmt_expr_and_token_macro_variants() -> Result<(), String> {
+    for (label, src) in [
+        (
+            "self_qualified_trait",
+            "mod a { pub use schemars::JsonSchema as JS; }\nimpl<T> self::a::JS for X<T> {}\n",
+        ),
+        (
+            "super_qualified_trait",
+            "use schemars::JsonSchema as JS;\nmod inner { impl<T> super::JS for X<T> {} }\n",
+        ),
+        ("fn_body_impl", "fn f() { impl<T> schemars::JsonSchema for X<T> {} }\n"),
+        ("impl_fn_body", "impl S { fn f() { impl<T> schemars::JsonSchema for X<T> {} } }\n"),
+        ("impl_macro_body", "impl S { m!(impl<T> schemars::JsonSchema for X<T> {}); }\n"),
+        ("trait_fn_default", "trait Tr { fn f() { impl<T> schemars::JsonSchema for X<T> {} } }\n"),
+        (
+            "trait_const_default",
+            "trait Tr { const C: () = { impl<T> schemars::JsonSchema for X<T> {} }; }\n",
+        ),
+        ("trait_macro_body", "trait Tr { m!(impl<T> schemars::JsonSchema for X<T> {}); }\n"),
+        ("local_init_expr", "fn f() { let _ = { impl<T> schemars::JsonSchema for X<T> {} }; }\n"),
+        (
+            "local_diverge",
+            "fn f(o: Option<u8>) { let Some(_) = o else { impl<T> schemars::JsonSchema for X<T> {} return; }; }\n",
+        ),
+        ("stmt_expr", "fn f() { { impl<T> schemars::JsonSchema for X<T> {} } }\n"),
+        ("stmt_macro", "fn f() { m!(impl<T> schemars::JsonSchema for X<T> {}); }\n"),
+        ("expr_macro", "const C: () = m!(impl<T> schemars::JsonSchema for X<T> {} ???);\n"),
+        (
+            "expr_short_circuit_blocks",
+            "const C: ((), ()) = ({ impl<T> schemars::JsonSchema for A<T> {} }, { impl<T> schemars::JsonSchema for B<T> {} });\n",
+        ),
+        (
+            "expr_short_circuit_macros",
+            "const C: ((), ()) = (m!(impl<T> schemars::JsonSchema for A<T> {} ???), m!(impl<T> schemars::JsonSchema for B<T> {} ???));\n",
+        ),
+        (
+            "cfg_attr_unparseable_fallback",
+            "impl<T> schemars::JsonSchema for X<T> { #[cfg_attr(all(), bad = = (cfg))] fn schema_id() {} }\n",
+        ),
+        (
+            "token_impl_leading_colon_and_cfg_body",
+            "wrap!(impl<'a, T: Fn() -> i32> ::schemars::JsonSchema<T> for X<T> where T: Fn() -> i32 { #![allow(all)] #[bad = = (cfg)] fn schema_id() {} fn other() {} const K: u8 = 1; } ???);\n",
+        ),
+        (
+            "token_impl_macro_fwd_ident",
+            "macro_rules! fwd { ($t:ident) => { impl<T> schemars::JsonSchema for $t<T> {} }; }\nfwd!(impl<T> schemars::JsonSchema for X<T> {} ???);\n",
+        ),
+        (
+            "token_impl_path_non_fwd_macro",
+            "macro_rules! eat { ($x:ident) => { struct $x; }; }\nwrap!(foo::eat!(impl<T> schemars::JsonSchema for X<T> {} ???) ???);\n",
+        ),
+        (
+            "token_nested_macro_rules_hit",
+            "wrap!(macro_rules! inner { () => { impl<T> schemars::JsonSchema for X<T> {} }; } ???);\n",
+        ),
+        (
+            "token_nested_angle_generics",
+            "wrap!(impl<T: Foo<Bar>, U> schemars::JsonSchema for X<T, U> {} ???);\n",
+        ),
+    ] {
+        assert!(
+            super::find_generic_json_schema_impl_missing_schema_id(src)?.is_some(),
+            "expected `{label}` to report missing schema_id"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn generic_json_schema_id_covers_clean_tokens_and_multifile_io_edges() -> Result<(), String> {
+    // Clean / inert token & AST edge cases.
+    let clean_edges = concat!(
+        "use super::super::missing;\n",
+        "impl<T> super::super::Missing for X<T> {}\n",
+        "impl<T> ::other::Trait for X<T> {}\n",
+        "impl<T> a::b::Missing for X<T> {}\n",
+        "impl<T> schemars::JsonSchema for X<T> {\n",
+        "    const K: u8 = 1;\n",
+        "    #[cfg_attr(all(), bad = = (not_a_cfg))]\n",
+        "    fn schema_id() {}\n",
+        "}\n",
+        "impl S { type A = u8; fn f() { let x; let _ = (1, 2); } }\n",
+        "trait Tr { fn no_body(); const C: u8; type A; }\n",
+        "macro_rules! eat { ($x:ident) => { struct $x; }; }\n",
+        "wrap!(\n",
+        "    eat!(impl<T> schemars::JsonSchema for X<T> {})\n",
+        "    macro_rules! inner_ok { () => { struct S; }; }\n",
+        "    stringify!(impl<T> schemars::JsonSchema for X<T> {})\n",
+        "    impl Plain {}\n",
+        "    impl<T> {} \n",
+        "    impl<T> Other for X<T> {}\n",
+        "    impl<T> schemars::JsonSchema ;\n",
+        "    impl<T> schemars::JsonSchema {}\n",
+        "    impl<T> schemars::JsonSchema + ;\n",
+        "    impl<T> schemars::JsonSchema for X<T> ;\n",
+        "    impl<T> schemars::JsonSchema for X<T> { #[cfg(unix)] fn other() {} fn schema_id() {} }\n",
+        "    impl<T> schemars::JsonSchema for X<T> { #[cfg(unix)] const C: u8 = 1; fn schema_id() {} }\n",
+        "    impl<T> schemars::JsonSchema for X<T> where T: Fn() -> i32\n",
+        "    impl<T\n",
+        "    ???\n",
+        ");\n",
+    );
+    assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(clean_edges), Ok(None));
+
+    // 3. Multi-file directory & IO edge cases: inline mod + #[path], pub out-of-line mod,
+    //    duplicate #[path] skip, missing out-of-line mod, invalid UTF-8 / syntax, collect_files error.
+    let dir = TempDir::new("json-schema-multifile")?;
+    dir.write(
+        "crates/demo/src/lib.rs",
+        concat!(
+            "pub mod child;\n",
+            "#[path = \"child.rs\"] mod dup_child;\n",
+            "#[path = \"sub\"] pub mod inline_with_path { mod leaf; }\n",
+            "mod missing;\n",
+        ),
+    )?;
+    dir.write("crates/demo/src/child.rs", "pub struct C;\n")?;
+    dir.write("crates/demo/src/sub/leaf.rs", "pub struct Leaf;\n")?;
+    assert_eq!(check_generic_json_schema_id(&dir.path), Ok(()));
+
+    // Invalid syntax & UTF-8 in child.rs and lib.rs.
+    dir.write("crates/demo/src/child.rs", "struct Broken(")?;
+    assert!(check_generic_json_schema_id(&dir.path).is_err());
+    dir.write_bytes("crates/demo/src/child.rs", &[0xff])?;
+    assert!(check_generic_json_schema_id(&dir.path).is_err());
+
+    dir.write("crates/demo/src/lib.rs", "struct Broken(")?;
+    assert!(check_generic_json_schema_id(&dir.path).is_err());
+    dir.write_bytes("crates/demo/src/lib.rs", &[0xff])?;
+    assert!(check_generic_json_schema_id(&dir.path).is_err());
+
+    let file_crates = TempDir::new("json-schema-file-crates")?;
+    file_crates.write("crates", "not a dir")?;
+    assert!(check_generic_json_schema_id(&file_crates.path).is_err());
+
+    Ok(())
+}
