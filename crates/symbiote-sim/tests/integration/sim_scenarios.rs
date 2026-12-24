@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::wildcard_enum_match_arm)]
 
+#[cfg(feature = "file-store")]
+#[path = "sim_scenarios/atlas_contracts.rs"]
+mod atlas_contracts;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/cli_stop_contract.rs"]
 mod cli_stop_contract;
