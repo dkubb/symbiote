@@ -8,6 +8,7 @@
 
 mod contributions;
 mod domain;
+mod job_rules;
 mod proofs;
 mod protocol;
 mod revisions;

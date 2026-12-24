@@ -547,9 +547,3 @@ pub(super) enum TransitionEffect {
         guidance: SteeringGuidance,
     },
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ValidationMode {
-    Live,
-    Replay,
-}

@@ -9,7 +9,7 @@ use super::matching::{consume_enabled_inputs, dedup_causes};
 use super::model::{
     AdmitSpliceEffect, CreateJobEffect, EnterCompositeEffect, ExitCompositeEffect,
     GuidanceConsumptionSource, ScopeState, ScopeWorkflowOwner, SessionState, SucceedJobEffect,
-    TransitionEffect, UpdatePhaseEffect, ValidationMode,
+    TransitionEffect, UpdatePhaseEffect,
 };
 use super::{ExecutionState, WitnessedTransition};
 use crate::domain::{
@@ -20,11 +20,15 @@ use crate::domain::{
     ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount, SessionRunSalt,
     SessionStatus, SpliceAdmissibility, SpliceRejectionReason, SteeringGuidance,
 };
+use crate::job_rules::{
+    AcknowledgeRefusal, CancelRefusal, EvidenceRefusal, LateRefusal, RetryRefusal, ValidationMode,
+    admit_cancel_acknowledgement, admit_cancel_request, admit_late_notification, admit_retry,
+    admit_retry_evidence,
+};
 use crate::proofs::{
     DependencySource, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, SessionAction,
     SteeringAction, check_context_ownership, check_expansion_resolution, check_phase_transition,
-    check_retry_evidence_allowed, check_same_session_tokens, check_scope_action,
-    check_session_admission_allowed, check_session_late_notification_allowed,
+    check_same_session_tokens, check_scope_action, check_session_admission_allowed,
     check_session_transition, check_steering_guidance_queue_allowed, check_steering_transition,
     dependency_source,
 };
@@ -670,28 +674,12 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let JobLifecycle::InDoubt { in_doubt_event, cancel_request } = job_state.record.lifecycle
-        else {
-            return Err(KernelError::InvalidPhaseTransition {
-                job,
-                phase: job_state.record.phase(),
-            });
-        };
-        if matches!(mode, ValidationMode::Live)
-            && check_retry_evidence_allowed(
-                job_state.record.lifecycle,
-                job_state.doubt.evidence_count(),
-            )
-            .is_none()
-        {
-            if cancel_request.is_some() {
-                return Err(KernelError::CancelRequestedForbidsRetry(job));
-            }
-            return Err(KernelError::RetryEvidenceLimitExceeded {
-                job,
-                max: MAX_RETRY_EVIDENCE_PER_JOB,
-            });
-        }
+        let (in_doubt_event, _next_count) = admit_retry_evidence(
+            mode,
+            job_state.record.lifecycle,
+            job_state.doubt.evidence_count(),
+        )
+        .map_err(|refusal| evidence_error(&job_state.record, refusal))?;
         let causes = dedup_causes(&[in_doubt_event, job_state.latest_event]);
         let fact = Fact::RetryEvidenceRecorded { job, evidence, causes };
         Ok(WitnessedTransition {
@@ -720,13 +708,6 @@ impl ExecutionState {
         if self.jobs.contains_key(&replacement) {
             return Err(KernelError::DuplicateJob(replacement));
         }
-        let JobLifecycle::InDoubt { in_doubt_event, cancel_request } = job_state.record.lifecycle
-        else {
-            return Err(KernelError::InvalidPhaseTransition {
-                job: superseded,
-                phase: job_state.record.phase(),
-            });
-        };
         let has_evidence = match mode {
             ValidationMode::Live => job_state.doubt.has_evidence(evidence_event),
             // Logs persisted before evidence was scoped to its doubt may cite evidence from
@@ -735,14 +716,8 @@ impl ExecutionState {
                 self.view().retry_evidence(superseded, evidence_event).is_some()
             }
         };
-        if check_phase_transition(job_state.record.lifecycle, has_evidence, LifecycleAction::Retry)
-            .is_none()
-        {
-            if cancel_request.is_some() {
-                return Err(KernelError::CancelRequestedForbidsRetry(superseded));
-            }
-            return Err(KernelError::RetryEvidenceNotFound { job: superseded, evidence_event });
-        }
+        let in_doubt_event = admit_retry(job_state.record.lifecycle, has_evidence)
+            .map_err(|refusal| retry_error(&job_state.record, refusal, evidence_event))?;
         let causes = dedup_causes(&[evidence_event, in_doubt_event, job_state.latest_event]);
         let fact = Fact::JobRetried { superseded, replacement, evidence_event, causes };
         let replacement_record = JobRecord {
@@ -773,19 +748,8 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let Some(outcome) = check_phase_transition(
-            job_state.record.lifecycle,
-            false,
-            LifecycleAction::RequestCancel(event_id),
-        ) else {
-            return match job_state.record.lifecycle {
-                JobLifecycle::Submitted { cancel_request: Some(_) }
-                | JobLifecycle::Running { cancel_request: Some(_) } => {
-                    Err(KernelError::CancelAlreadyRequested(job))
-                }
-                other => Err(KernelError::InvalidPhaseTransition { job, phase: other.phase() }),
-            };
-        };
+        let next_lifecycle = admit_cancel_request(job_state.record.lifecycle, event_id)
+            .map_err(|refusal| cancel_error(&job_state.record, refusal))?;
         let fact = Fact::CancelRequested { job, causes: vec![job_state.latest_event] };
         Ok(WitnessedTransition {
             event_id,
@@ -793,7 +757,7 @@ impl ExecutionState {
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 session_id: job_state.record.session_id,
                 job,
-                next_lifecycle: outcome.next_lifecycle,
+                next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
                 guidance_source: GuidanceConsumptionSource::None,
@@ -810,30 +774,13 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
-        let expected = match job_state.record.lifecycle {
-            JobLifecycle::Running { cancel_request: Some(expected) } => expected,
-            JobLifecycle::Running { cancel_request: None } => {
-                return Err(KernelError::CancelNotRequested(job));
-            }
-            other => {
-                return Err(KernelError::InvalidPhaseTransition { job, phase: other.phase() });
-            }
-        };
-        let Some(outcome) = check_phase_transition(
+        let (expected, next_lifecycle) = admit_cancel_acknowledgement(
             job_state.record.lifecycle,
-            false,
-            LifecycleAction::AcknowledgeCancel {
-                cancel_event,
-                ack_event: event_id,
-                bounding_deadline: job_state.record.deadline_epoch_ms,
-            },
-        ) else {
-            return Err(KernelError::CancelRequestMismatch {
-                job,
-                expected,
-                supplied: cancel_event,
-            });
-        };
+            cancel_event,
+            event_id,
+            job_state.record.deadline_epoch_ms,
+        )
+        .map_err(|refusal| acknowledge_error(&job_state.record, refusal))?;
         let causes = dedup_causes(&[expected, job_state.latest_event]);
         let fact = Fact::CancelAcknowledged { job, causes };
         Ok(WitnessedTransition {
@@ -842,7 +789,7 @@ impl ExecutionState {
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
                 session_id: job_state.record.session_id,
                 job,
-                next_lifecycle: outcome.next_lifecycle,
+                next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
                 guidance_source: GuidanceConsumptionSource::None,
@@ -980,51 +927,13 @@ impl ExecutionState {
             .sessions
             .get(&session_id)
             .map_or(SessionLateNotificationCount::ZERO, |s| s.record.late_notification_count);
-        let phase = job_state.record.phase();
-        let (next_count, next_session_count) = match mode {
-            ValidationMode::Live => {
-                let Some(pair) = check_session_late_notification_allowed(
-                    phase,
-                    job_state.late_notification_count,
-                    session_late_count,
-                ) else {
-                    if !matches!(phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
-                    {
-                        return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
-                            job,
-                            phase,
-                        });
-                    }
-                    if !job_state.late_notification_count.can_record() {
-                        return Err(KernelError::LateNotificationLimitExceeded {
-                            job,
-                            max: MAX_LATE_NOTIFICATIONS_PER_JOB,
-                        });
-                    }
-                    return Err(KernelError::SessionLateNotificationLimitExceeded {
-                        max: MAX_LATE_NOTIFICATIONS_PER_SESSION,
-                    });
-                };
-                pair
-            }
-            ValidationMode::Replay => {
-                if !matches!(phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled) {
-                    return Err(KernelError::LateNotificationRequiresTerminalPredecessor {
-                        job,
-                        phase,
-                    });
-                }
-                let Some(next_count) = job_state.late_notification_count.increment() else {
-                    return Err(KernelError::LateNotificationLimitExceeded {
-                        job,
-                        max: MAX_LATE_NOTIFICATIONS_PER_JOB,
-                    });
-                };
-                let next_session_count =
-                    session_late_count.increment().unwrap_or(SessionLateNotificationCount::MAX);
-                (next_count, next_session_count)
-            }
-        };
+        let (next_count, next_session_count) = admit_late_notification(
+            mode,
+            job_state.record.phase(),
+            job_state.late_notification_count,
+            session_late_count,
+        )
+        .map_err(|refusal| late_error(&job_state.record, refusal))?;
         let fact =
             Fact::LateNotificationRecorded { job, detail, causes: vec![job_state.latest_event] };
         Ok(WitnessedTransition {
@@ -1226,5 +1135,66 @@ impl ExecutionState {
 
     pub(super) fn scope(&self, scope: ScopeInstanceId) -> Result<&ScopeState, KernelError> {
         self.scopes.get(&scope).ok_or(KernelError::UnknownScope(scope))
+    }
+}
+
+const fn phase_error(record: &JobRecord) -> KernelError {
+    KernelError::InvalidPhaseTransition { job: record.job_id, phase: record.phase() }
+}
+
+const fn evidence_error(record: &JobRecord, refusal: EvidenceRefusal) -> KernelError {
+    let job = record.job_id;
+    match refusal {
+        EvidenceRefusal::Phase => phase_error(record),
+        EvidenceRefusal::CancelRequested => KernelError::CancelRequestedForbidsRetry(job),
+        EvidenceRefusal::Limit => {
+            KernelError::RetryEvidenceLimitExceeded { job, max: MAX_RETRY_EVIDENCE_PER_JOB }
+        }
+    }
+}
+
+const fn retry_error(
+    record: &JobRecord,
+    refusal: RetryRefusal,
+    evidence_event: EventId,
+) -> KernelError {
+    let job = record.job_id;
+    match refusal {
+        RetryRefusal::Phase => phase_error(record),
+        RetryRefusal::CancelRequested => KernelError::CancelRequestedForbidsRetry(job),
+        RetryRefusal::NoEvidence => KernelError::RetryEvidenceNotFound { job, evidence_event },
+    }
+}
+
+const fn cancel_error(record: &JobRecord, refusal: CancelRefusal) -> KernelError {
+    match refusal {
+        CancelRefusal::Phase => phase_error(record),
+        CancelRefusal::AlreadyRequested => KernelError::CancelAlreadyRequested(record.job_id),
+    }
+}
+
+const fn acknowledge_error(record: &JobRecord, refusal: AcknowledgeRefusal) -> KernelError {
+    let job = record.job_id;
+    match refusal {
+        AcknowledgeRefusal::Phase => phase_error(record),
+        AcknowledgeRefusal::NotRequested => KernelError::CancelNotRequested(job),
+        AcknowledgeRefusal::Mismatch { expected, supplied } => {
+            KernelError::CancelRequestMismatch { job, expected, supplied }
+        }
+    }
+}
+
+const fn late_error(record: &JobRecord, refusal: LateRefusal) -> KernelError {
+    let (job, phase) = (record.job_id, record.phase());
+    match refusal {
+        LateRefusal::Phase => {
+            KernelError::LateNotificationRequiresTerminalPredecessor { job, phase }
+        }
+        LateRefusal::JobLimit => {
+            KernelError::LateNotificationLimitExceeded { job, max: MAX_LATE_NOTIFICATIONS_PER_JOB }
+        }
+        LateRefusal::SessionLimit => KernelError::SessionLateNotificationLimitExceeded {
+            max: MAX_LATE_NOTIFICATIONS_PER_SESSION,
+        },
     }
 }

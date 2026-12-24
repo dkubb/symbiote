@@ -28,13 +28,14 @@ use self::matching::find_matching_indices;
 use self::model::SortedEventIds;
 use self::model::{
     JobState, PendingExpansion, ScopeState, SessionState, TokenLineage, TransitionEffect,
-    ValidatedTransition, ValidationMode,
+    ValidatedTransition,
 };
 use crate::contributions::CachedContributions;
 use crate::domain::{
     CapabilityId, CoordinatorSteeringState, INITIAL_REVISION_ID, JobId, PendingSteeringGuidance,
     ScopeInstanceId, SessionId,
 };
+use crate::job_rules::ValidationMode;
 use crate::protocol::{Command, Fact, KernelError};
 use crate::revisions::SessionRevision;
 
