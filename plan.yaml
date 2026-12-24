@@ -354,10 +354,14 @@ tasks:
 - id: T-HARDEN-PETRI-FRESH-IDS-AND-TOKEN-REMOVAL
   title: Speed up symbiote-petri fresh ID allocation to O(N) and remove fired tokens in one pass
   description: 'Maturity: publishable. Replace the quadratic recursive collect_fresh_u16_in_range + slice_contains_u16 in symbiote-petri::allocate_fresh_u16_ids with a Verus-verified O(max_id + existing.len()) used-IDs boolean lookup table and iterative scan (with lowest-free-IDs property test), and add Marking::without(&BTreeSet<(PlaceId, usize)>) so PetriNet::fire removes validated tokens in one pass instead of grouping, sorting, and reverse-removing indices. Keep uncovered 4-axis counts from growing. Pass cargo xtask ci, cargo xtask coverage --floor, cargo xtask deny, and cargo xtask verify.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-AUDIT-PROOF-AND-TYPE-HARDENING-PARITY
+  git_branch: dkubb/change/petri-fresh-ids-and-token-removal
+  git_base_revision: 6e7a354a03301d01209c923ee43471e20349295f
+  git_head_revision: 53a5f2198746043fb4c2d33aaaca3a5971f32ccc
+  evidence: Replaced quadratic recursive collect_fresh_u16_in_range and slice_contains_u16 in crates/symbiote-petri/src/proofs.rs with Verus-verified O(max_id + existing.len()) used_ids boolean lookup table and iterative scan plus lowest-free-IDs proptest; added Marking::without(&BTreeSet<(PlaceId, usize)>) in crates/symbiote-petri/src/marking.rs and refactored PetriNet::fire to remove validated tokens in one pass. Verified with cargo xtask ci (14-package verus 0 errors/0 escapes/0 auto-triggers), cargo xtask coverage --floor (0 uncovered growth; petri proofs/fire/marking 100.00% 4-axis), cargo xtask deny, gh actions-lock --verify, cargo xtask verify, and cargo xtask commit-msg.
 - id: T-HARDEN-VERUS-EXACT-CONTRACTS
   title: Tighten Verus postconditions across kernel, scheduler, and CLI/LLM adapters
   description: 'Maturity: publishable. Tighten under-specified Verus postconditions without weakening runtime behavior: prove lexicographically smallest valid selection in assign_place_ports_greedy; prove exact error precedence (UnknownAlgorithm > InvalidLength > InvalidHex) in validate_artifact_digest_bytes and ArtifactDigest::try_new; replace unverified compare_job_tie_break with total Verus-verified compare_job_order in symbiote-scheduler; prove exact counter sums in TokenUsage::saturating_add and exact ceiling-rounded clamping in TokenPricing::estimate_cost; and add spec_build_cache preservation postconditions to ChildEnvPolicy. Keep uncovered 4-axis counts from growing. Pass cargo xtask ci, cargo xtask coverage --floor, cargo xtask deny, and cargo xtask verify.'
