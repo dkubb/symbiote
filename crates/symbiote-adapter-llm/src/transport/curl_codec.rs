@@ -77,18 +77,26 @@ pub(super) fn build_curl_command_spec_with_max_time(
     CommandSpec { program: program.clone(), args, stdin, working_dir: None }
 }
 
-pub(super) fn build_curl_command_spec(
+pub(super) fn build_curl_command_spec_with_limit(
     program: &ProgramName,
     request: &HttpRequest,
+    max_stdin_bytes: usize,
 ) -> Result<CommandSpec, TransportError> {
     validate_transport_security(request)?;
     let stdin_raw = build_curl_stdin_config(request);
-    let stdin = encode_curl_stdin_with_limit(stdin_raw, MAX_COMMAND_STDIN_BYTES)?;
+    let stdin = encode_curl_stdin_with_limit(stdin_raw, max_stdin_bytes)?;
     Ok(build_curl_command_spec_with_max_time(
         program,
         stdin,
         request.timeout_secs.into_inner().to_string(),
     ))
+}
+
+pub(super) fn build_curl_command_spec(
+    program: &ProgramName,
+    request: &HttpRequest,
+) -> Result<CommandSpec, TransportError> {
+    build_curl_command_spec_with_limit(program, request, MAX_COMMAND_STDIN_BYTES)
 }
 
 pub(super) fn interpret_curl_output(
@@ -216,7 +224,11 @@ verin::verus! {
     }
 }
 
-pub(super) fn prepare_curl_dispatch_with_clock<Clk: ClockPort>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal curl dispatch preparation helper with injectable clock, setup hook, and stdin byte cap"
+)]
+pub(super) fn prepare_curl_dispatch_with_clock_and_limit<Clk: ClockPort>(
     program: &ProgramName,
     request: &HttpRequest,
     runner_cap: Option<CliTimeoutSecs>,
@@ -224,6 +236,7 @@ pub(super) fn prepare_curl_dispatch_with_clock<Clk: ClockPort>(
     started_at: MonotonicInstant,
     clock: &Clk,
     setup_hook: &mut dyn FnMut(),
+    max_stdin_bytes: usize,
 ) -> Result<(CommandSpec, CliTimeoutSecs, u64), TransportError> {
     let request_budget_ms = curl_request_budget_ms(request, runner_cap, budget_ms);
     if request_budget_ms == 0 {
@@ -231,7 +244,7 @@ pub(super) fn prepare_curl_dispatch_with_clock<Clk: ClockPort>(
     }
     validate_transport_security(request)?;
     let stdin_raw = build_curl_stdin_config(request);
-    let stdin = encode_curl_stdin_with_limit(stdin_raw, MAX_COMMAND_STDIN_BYTES)?;
+    let stdin = encode_curl_stdin_with_limit(stdin_raw, max_stdin_bytes)?;
     setup_hook();
     let remaining_request_ms = remaining_budget_ms(started_at, clock, request_budget_ms);
     if remaining_request_ms == 0 {
@@ -244,6 +257,27 @@ pub(super) fn prepare_curl_dispatch_with_clock<Clk: ClockPort>(
     );
     let (timeout, process_budget_ms) = curl_process_limit(remaining_request_ms, runner_cap);
     Ok((spec, timeout, process_budget_ms))
+}
+
+pub(super) fn prepare_curl_dispatch_with_clock<Clk: ClockPort>(
+    program: &ProgramName,
+    request: &HttpRequest,
+    runner_cap: Option<CliTimeoutSecs>,
+    budget_ms: Option<u64>,
+    started_at: MonotonicInstant,
+    clock: &Clk,
+    setup_hook: &mut dyn FnMut(),
+) -> Result<(CommandSpec, CliTimeoutSecs, u64), TransportError> {
+    prepare_curl_dispatch_with_clock_and_limit(
+        program,
+        request,
+        runner_cap,
+        budget_ms,
+        started_at,
+        clock,
+        setup_hook,
+        MAX_COMMAND_STDIN_BYTES,
+    )
 }
 
 pub(super) fn map_curl_stop_status(status: ProcessStopStatus) -> HttpStopStatus {
