@@ -364,6 +364,12 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
         port_trait: "Ranker",
         rationale: "pure stateless causal-FIFO `Ranker`",
     },
+    ExemptPortImplementation {
+        crate_name: "symbiote-scheduler",
+        type_name: "SessionPriorityRanker",
+        port_trait: "Ranker",
+        rationale: "pure stateless session-priority `Ranker`",
+    },
 ];
 
 /// Explicit, shrinking-ratchet allowlist of non-defining files permitted to
