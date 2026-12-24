@@ -2129,3 +2129,38 @@ fn sim_29_multi_session_colored_petri_net_chaos_preserves_isolation_and_confluen
         }
     }
 }
+
+#[test]
+fn rt_39_plan_gate_loop_runtime_chaos_recovery_and_causal_replay() {
+    use symbiote_plan::MaxTaskTries;
+    use symbiote_sim::{
+        FaultProfile, Percent, PlanGateLoopMode, PlanGateLoopOutcome, run_plan_gate_loop_chaos,
+        run_plan_gate_loop_sweep,
+    };
+
+    let fault_profile = FaultProfile {
+        crash_recover_pct: Percent::const_new::<30>(),
+        store_fault_pct: Percent::const_new::<20>(),
+        reorder_pct: Percent::const_new::<50>(),
+        ..FaultProfile::clean()
+    };
+
+    let sweep = run_plan_gate_loop_sweep(1, 12, fault_profile);
+    assert!(sweep.is_ok(), "gate-loop DST sweep failed: {sweep:?}");
+    if let Ok(reports) = sweep {
+        assert_eq!(reports.len(), 12);
+        assert!(reports.iter().any(|r| r.outcome == PlanGateLoopOutcome::Completed));
+        assert!(reports.iter().any(|r| r.outcome == PlanGateLoopOutcome::HaltedStuck));
+        assert!(reports.iter().any(|r| r.gate_failures_fed_back > 0));
+        assert!(reports.iter().any(|r| r.crashes_recovered > 0));
+        assert!(reports.iter().any(|r| r.store_faults_recovered > 0));
+        for rep in &reports {
+            assert_eq!(rep.confluence_trials_passed, 6);
+        }
+    }
+
+    let tries = MaxTaskTries::const_new::<3>();
+    let a = run_plan_gate_loop_chaos(42, PlanGateLoopMode::RetryThenPass, tries, fault_profile);
+    let b = run_plan_gate_loop_chaos(42, PlanGateLoopMode::RetryThenPass, tries, fault_profile);
+    assert_eq!(a, b);
+}

@@ -45,6 +45,7 @@ mod nested_terminal_chaos;
 mod oracle;
 mod plan_atlas_tracks;
 mod plan_chaos;
+mod plan_gate_loop_chaos;
 mod ports;
 #[cfg(all(feature = "file-store", unix))]
 mod power_loss;
@@ -166,6 +167,10 @@ pub use crate::plan_atlas_tracks::{
 };
 pub use crate::plan_chaos::{
     PlanChaosReport, generate_random_task_graph, render_task_graph_yaml, run_plan_to_petri_chaos,
+};
+pub use crate::plan_gate_loop_chaos::{
+    GateLoopObservedTrace, PlanGateLoopChaosReport, PlanGateLoopMode, PlanGateLoopOutcome,
+    TaskGateScript, run_plan_gate_loop_chaos, run_plan_gate_loop_sweep, verify_gate_loop_oracle,
 };
 pub use crate::ports::{
     SimArtifactStore, SimClock, SimContextStoreSink, SimDrainWaitPort, SimEnv, SimRanker,
