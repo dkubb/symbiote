@@ -81,12 +81,12 @@ pub(crate) use skills::check_skills_artifacts;
 use skills::{extract_relative_markdown_links, parse_skill_frontmatter};
 pub(crate) use source_hygiene::{
     check_no_load_snapshot_unwrap_or_default, check_no_oracle_fingerprint_sort,
-    check_no_personal_paths,
+    check_no_personal_paths, check_no_unbounded_process_helpers,
 };
 #[cfg(test)]
 use source_hygiene::{
     check_no_oracle_fingerprint_sort_in_source, find_load_snapshot_unwrap_or_default,
-    find_personal_path_in_line,
+    find_personal_path_in_line, find_unbounded_process_helper,
 };
 pub(crate) use syn_helpers::{module_search_dirs, unraw_ident};
 #[cfg(test)]
@@ -278,6 +278,12 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         enforcement_owner: "xtask verify (xtask/src/verify_checks/domain_backing.rs::check_verin_domain_backing) (active)",
         revisit_when: "verin automatically infers minimal fixed-width and NonZero* integer backing types directly from declared #[verin::domain] bounds",
     },
+    VerifyCheckDescriptor {
+        name: "check_no_unbounded_process_helpers",
+        origin_task: "T-BUG-BOUNDED-CLI-PROCESS-HELPERS",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/source_hygiene.rs::check_no_unbounded_process_helpers) (active)",
+        revisit_when: "a workspace-wide Clippy disallowed-methods rule bans std::process::Command::output, Command::status, and Child::wait_with_output across crates/ and apps/",
+    },
 ];
 
 /// Structured provenance manifest covering every allowlist and exemption
@@ -354,6 +360,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
     check_doc_repo_path_references(repo_root)?;
     check_no_direct_os_clock_or_sleep(repo_root)?;
     check_verin_domain_backing(repo_root)?;
+    check_no_unbounded_process_helpers(repo_root)?;
     Ok(())
 }
 

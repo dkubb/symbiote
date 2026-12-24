@@ -141,3 +141,94 @@ impl StateFingerprint {
     assert!(check_no_oracle_fingerprint_sort(&dir.path).is_err());
     Ok(())
 }
+
+#[test]
+fn unbounded_process_helper_detector_catches_direct_kill_ps_and_blocking_calls()
+-> Result<(), String> {
+    assert!(
+        find_unbounded_process_helper(
+            "fn f() { let _ = std::process::Command::new(\"/bin/kill\").spawn(); other(); x.y(); }"
+        )?
+        .is_some()
+    );
+    assert!(
+        find_unbounded_process_helper("fn f() { let _ = Command::new(\"/bin/ps\").spawn(); }")?
+            .is_some()
+    );
+    assert!(
+        find_unbounded_process_helper(
+            "fn f(cmd: &mut Command) { let _ = cmd.output(); other(); x.y(); }"
+        )?
+        .is_some()
+    );
+    assert!(
+        find_unbounded_process_helper("fn f(child: Child) { let _ = child.wait_with_output(); }")?
+            .is_some()
+    );
+    assert!(
+        find_unbounded_process_helper(
+            "fn f() { let _ = Command::new(\"/bin/sh\").arg(\"-c\").status(); }"
+        )?
+        .is_some()
+    );
+
+    let safe = "\
+fn f(program: &str, task: &Task, cb: fn(), fns: &[fn()]) {
+    cb();
+    (cb)();
+    fns[0]();
+    let _ = single_call();
+    let _ = Other::new(\"/bin/kill\");
+    let _ = Command::other(\"/bin/kill\");
+    let _ = Command::new();
+    let _ = Command::new(123);
+    let _ = task.status();
+    let _ = task.status(1);
+    let _ = task.output(1);
+    let _ = task.wait_with_output(1);
+    let _ = Command::new(program).env_clear().spawn();
+}
+";
+    assert_eq!(find_unbounded_process_helper(safe)?, None);
+    assert!(find_unbounded_process_helper("fn broken(").is_err());
+    Ok(())
+}
+
+#[test]
+fn unbounded_process_helper_check_scans_prod_src_and_ignores_tests() -> Result<(), String> {
+    let dir = TempDir::new("unbounded-helpers")?;
+    dir.write(
+        "crates/demo/src/lib.rs",
+        "fn ok(program: &str) { let _ = Command::new(program).spawn(); }\n",
+    )?;
+    dir.write("crates/demo/src/README.md", "Command::new(\"/bin/kill\").output()\n")?;
+    dir.write(
+        "crates/demo/tests/unit/demo.rs",
+        "fn t() { let _ = Command::new(\"/bin/sh\").output(); }\n",
+    )?;
+    dir.write("apps/cli/src/main.rs", "fn main() {}\n")?;
+    assert_eq!(check_no_unbounded_process_helpers(&dir.path), Ok(()));
+
+    dir.write("apps/cli/src/main.rs", "fn bad() { let _ = Command::new(\"/bin/ps\").spawn(); }\n")?;
+    assert!(check_no_unbounded_process_helpers(&dir.path).is_err());
+
+    let broken = TempDir::new("unbounded-helpers-broken")?;
+    broken.write("crates/demo/src/lib.rs", "fn broken(\n")?;
+    assert!(check_no_unbounded_process_helpers(&broken.path).is_err());
+
+    let non_utf8 = TempDir::new("unbounded-helpers-non-utf8")?;
+    std::fs::create_dir_all(non_utf8.path.join("crates/demo/src"))
+        .map_err(|err| format!("mkdir failed: {err}"))?;
+    std::fs::write(non_utf8.path.join("crates/demo/src/bad.rs"), [0xff, 0xfe])
+        .map_err(|err| format!("write failed: {err}"))?;
+    assert!(check_no_unbounded_process_helpers(&non_utf8.path).is_err());
+    assert!(check_no_load_snapshot_unwrap_or_default(&non_utf8.path).is_err());
+    assert!(check_no_personal_paths(&non_utf8.path).is_err());
+    assert!(check_no_oracle_fingerprint_sort(&non_utf8.path).is_err());
+
+    let broken_snap = TempDir::new("load-snapshot-broken")?;
+    broken_snap.write("crates/demo/src/README.md", "ignore\n")?;
+    broken_snap.write("crates/demo/src/lib.rs", "fn broken(\n")?;
+    assert!(check_no_load_snapshot_unwrap_or_default(&broken_snap.path).is_err());
+    Ok(())
+}

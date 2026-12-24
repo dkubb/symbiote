@@ -214,3 +214,142 @@ pub(super) fn check_no_oracle_fingerprint_sort_in_source(source: &str) -> Result
     }
     Ok(())
 }
+
+/// Ban direct `/bin/kill` or `/bin/ps` `Command::new` invocations and unbounded
+/// `.output()`, `.wait_with_output()`, or `Command::new(...)...status()` calls
+/// in production source files under `crates/*/src/` and `apps/*/src/`.
+///
+/// All OS process helpers must run through bounded timeout + output-cap helpers
+/// (e.g. `symbiote_adapter_cli::runner::helper::ask`).
+pub(crate) fn check_no_unbounded_process_helpers(repo_root: &Path) -> Result<(), String> {
+    for root in ["crates", "apps"] {
+        let mut files = Vec::new();
+        collect_files(&repo_root.join(root), &mut files)?;
+        files.sort();
+        for file in files {
+            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = file.strip_prefix(repo_root).unwrap_or(&file);
+            let is_prod_src = rel.components().any(|component| component.as_os_str() == "src");
+            if !is_prod_src {
+                continue;
+            }
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            if let Some((reason, line_num)) =
+                find_unbounded_process_helper(&content).map_err(|err| {
+                    format!(
+                        "failed to parse `{}` for unbounded process helper check: {err}",
+                        file.display()
+                    )
+                })?
+            {
+                return Err(format!(
+                    "forbidden unbounded process helper ({reason}) found in `{}:{line_num}`",
+                    file.display(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_command_new_call(expr: &syn::Expr) -> Option<&syn::ExprCall> {
+    let syn::Expr::Call(call) = peel_parens_and_groups(expr) else {
+        return None;
+    };
+    let syn::Expr::Path(expr_path) = peel_parens_and_groups(&call.func) else {
+        return None;
+    };
+    let segments: Vec<String> =
+        expr_path.path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
+    if segments.len() >= 2
+        && segments[segments.len() - 2] == "Command"
+        && segments[segments.len() - 1] == "new"
+    {
+        Some(call)
+    } else {
+        None
+    }
+}
+
+fn is_rooted_at_command_new(mut expr: &syn::Expr) -> bool {
+    loop {
+        expr = peel_parens_and_groups(expr);
+        if is_command_new_call(expr).is_some() {
+            return true;
+        }
+        if let syn::Expr::MethodCall(call) = expr {
+            expr = &call.receiver;
+        } else {
+            return false;
+        }
+    }
+}
+
+fn first_string_arg(call: &syn::ExprCall) -> Option<String> {
+    let arg = call.args.first()?;
+    if let syn::Expr::Lit(expr_lit) = peel_parens_and_groups(arg)
+        && let syn::Lit::Str(lit_str) = &expr_lit.lit
+    {
+        return Some(lit_str.value());
+    }
+    None
+}
+
+pub(super) fn find_unbounded_process_helper(
+    source: &str,
+) -> Result<Option<(String, usize)>, String> {
+    const FORBIDDEN_DIRECT_HELPERS: &[&str] = &["/bin/kill", "/bin/ps"];
+
+    struct UnboundedProcessHelperVisitor {
+        violation: Option<(String, usize)>,
+    }
+
+    impl<'ast> Visit<'ast> for UnboundedProcessHelperVisitor {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if self.violation.is_some() {
+                return;
+            }
+            if let Some(call) = is_command_new_call(&syn::Expr::Call(node.clone()))
+                && let Some(program) = first_string_arg(call)
+                && FORBIDDEN_DIRECT_HELPERS.contains(&program.as_str())
+            {
+                let line = call.func.span().start().line;
+                self.violation = Some((format!("direct `Command::new(\"{program}\")`"), line));
+                return;
+            }
+            visit::visit_expr_call(self, node);
+        }
+
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if self.violation.is_some() {
+                return;
+            }
+            let method = unraw_ident(&node.method);
+            if node.args.is_empty() && matches!(method.as_str(), "output" | "wait_with_output") {
+                self.violation = Some((format!("`.{method}()`"), node.method.span().start().line));
+                return;
+            }
+            if node.args.is_empty()
+                && method == "status"
+                && is_rooted_at_command_new(&node.receiver)
+            {
+                self.violation = Some((
+                    "`Command::new(...)...status()`".to_owned(),
+                    node.method.span().start().line,
+                ));
+                return;
+            }
+            visit::visit_expr_method_call(self, node);
+        }
+    }
+
+    use syn::spanned::Spanned as _;
+
+    let parsed = syn::parse_file(source).map_err(|err| format!("invalid Rust syntax: {err}"))?;
+    let mut visitor = UnboundedProcessHelperVisitor { violation: None };
+    visitor.visit_file(&parsed);
+    Ok(visitor.violation)
+}
