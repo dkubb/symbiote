@@ -1806,6 +1806,17 @@ fn flex_covers_reject_splice_and_capped_late_notification_cursor_errors() {
             assert_eq!(rej_sp.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         }
         assert_eq!(rej_sp.view().pending_expansions().len(), 0);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+#[test]
+fn flex_covers_capped_late_notification_cursor_errors() {
+    let checked = (|| -> Option<()> {
+        let tag = GuardTag::const_new::<1>();
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let j1 = JobId::const_new::<1>();
 
         let mut idle_c = make_flex(1)?;
         drop(
@@ -1824,11 +1835,9 @@ fn flex_covers_reject_splice_and_capped_late_notification_cursor_errors() {
         idle_c.worker_mut().reports.extend([
             (WorkerReport::Started { job: JobId::const_new::<2>() }, None),
             (
-                WorkerReport::Succeeded {
+                WorkerReport::Failed {
                     job: JobId::const_new::<2>(),
-                    outcome: tag,
-                    context_delta: Vec::new(),
-                    expansion: None,
+                    reason: FailureKind::TimedOut,
                 },
                 None,
             ),
@@ -1844,8 +1853,9 @@ fn flex_covers_reject_splice_and_capped_late_notification_cursor_errors() {
             ));
             assert_eq!(idle_c.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
         }
+        // Session has no open jobs, no root exit, and no ready structural work: Idle && !has_ready_structural_work.
         for k in 0..crate::MAX_CAPPED_LATE_NOTIFICATIONS_DROPPED_PER_TICK {
-            let seq = crate::JobReportSeq::try_from_u64(500 + k as u64)?;
+            let seq = crate::JobReportSeq::try_from_u64(5_000 + k as u64)?;
             idle_c.worker_mut().reports.push_back((
                 WorkerReport::LateNotification { job: j1, detail: "idle".to_owned() },
                 Some(seq),
@@ -1856,7 +1866,7 @@ fn flex_covers_reject_splice_and_capped_late_notification_cursor_errors() {
             kind: crate::StoreIoErrorKind::Interrupted,
         });
         assert!(matches!(idle_c.tick(), Err(RuntimeError::Store(_))));
-        assert_eq!(idle_c.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(idle_c.tick().map(|o| o.kind()), Ok(TickKind::Idle));
         idle_c.pending_reports.push_back(crate::coordinator::PendingWorkerReport::new(
             WorkerReport::LateNotification { job: j1, detail: "queued-drop-err".to_owned() },
             Some(crate::JobReportSeq::const_new::<100_000>()),
@@ -1867,7 +1877,7 @@ fn flex_covers_reject_splice_and_capped_late_notification_cursor_errors() {
             kind: crate::StoreIoErrorKind::Interrupted,
         });
         assert!(matches!(idle_c.tick(), Err(RuntimeError::Store(_))));
-        assert_eq!(idle_c.tick().map(|o| o.kind()), Ok(TickKind::Completed));
+        assert_eq!(idle_c.tick().map(|o| o.kind()), Ok(TickKind::Idle));
         Some(())
     })();
     assert_eq!(checked, Some(()));

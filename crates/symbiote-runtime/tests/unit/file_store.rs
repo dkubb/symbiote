@@ -6184,3 +6184,399 @@ mod session_persistence_temp_id_seam {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod file_store_edge_coverage {
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use symbiote_context::{Context, ContextId};
+    use symbiote_event_log::EventId;
+
+    use super::*;
+    use crate::file_store::locking::{map_sync_file_error, map_try_lock_error};
+    use crate::file_store::wire::{
+        ContextLogLine, encode_rejected_line_bounded_with, probe_store_format_version,
+    };
+    use crate::file_store::{
+        AppendLog, CreateLockedError, DirAnchor, open_and_replay_existing_session_logs_for_dir,
+        open_session_logs_with_commit_ops_for_dir, verify_context_entry_round_trip,
+    };
+    use crate::{FormatVersion, OsTempIdPort};
+
+    #[cfg(unix)]
+    struct RestoreMode(PathBuf, u32);
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            drop(fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1)));
+        }
+    }
+
+    #[test]
+    fn wire_format_version_rejected_encoder_and_context_line_errors() {
+        assert!(matches!(
+            probe_store_format_version(
+                br#"{"format_version":999}"#,
+                PersistedArtifactKind::EventLog,
+                Some(1),
+            ),
+            Err(StoreError::UnsupportedFormatVersion(_))
+        ));
+
+        let mut calls = 0usize;
+        let non_size_err = encode_rejected_line_bounded_with("abcdef", &mut |slice| {
+            calls += 1;
+            if slice.is_empty() {
+                Ok(b"{}\n".to_vec())
+            } else if calls == 1 {
+                Err(StoreError::RecordTooLarge { actual: 99, limit: 10 })
+            } else {
+                Err(StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::Other })
+            }
+        });
+        assert_eq!(
+            non_size_err,
+            Err(StoreError::Io { op: StoreIoOp::WriteFile, kind: StoreIoErrorKind::Other })
+        );
+
+        let invalid_json_cases = [
+            "{1:2}",
+            r#"{"format_version":1,"format_version":1,"kind":"watermark","next_id":null}"#,
+            r#"{"format_version":"bad","kind":"watermark","next_id":null}"#,
+            r#"{"format_version":1,"kind":"entry","id":"bad","context":[]}"#,
+            r#"{"format_version":1,"kind":"watermark","next_id":"bad"}"#,
+        ];
+        for raw in invalid_json_cases {
+            assert!(serde_json::from_slice::<ContextLogLine<String>>(raw.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn locking_error_mappers_and_round_trip_verifier_cover_all_variants() {
+        assert_eq!(map_try_lock_error(fs::TryLockError::WouldBlock), StoreError::LockHeld);
+        assert_eq!(
+            map_try_lock_error(fs::TryLockError::Error(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "eintr",
+            ))),
+            StoreError::Io { op: StoreIoOp::LockFile, kind: StoreIoErrorKind::Interrupted }
+        );
+        assert_eq!(
+            map_sync_file_error(io::Error::other("sync-err")),
+            StoreError::Io { op: StoreIoOp::SyncFile, kind: StoreIoErrorKind::Other }
+        );
+
+        let id = ContextId::const_new::<1>();
+        let ctx = Context::empty();
+        assert_eq!(
+            verify_context_entry_round_trip(
+                Ok(ContextLogLine::Entry {
+                    format_version: FormatVersion::CURRENT,
+                    id,
+                    context: ctx.clone(),
+                }),
+                id,
+                &ctx,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_context_entry_round_trip(
+                Ok(ContextLogLine::Entry {
+                    format_version: FormatVersion::LEGACY_V0,
+                    id,
+                    context: ctx.clone(),
+                }),
+                id,
+                &ctx,
+            ),
+            Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch))
+        );
+        assert_eq!(
+            verify_context_entry_round_trip(
+                Ok(ContextLogLine::Watermark {
+                    format_version: FormatVersion::CURRENT,
+                    next_id: Some(id),
+                }),
+                id,
+                &ctx,
+            ),
+            Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch))
+        );
+        let decode_err = serde_json::from_str::<ContextLogLine<String>>("{bad");
+        assert_eq!(
+            verify_context_entry_round_trip(decode_err, id, &ctx),
+            Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripDecodeFailed))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locking_and_open_paths_handle_directory_permission_and_identity_faults() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let checked = (|| -> Option<()> {
+            // 1. Execute-only (0o111) directory passes ensure_session_dir but fails canonicalize_and_anchor_dir.
+            let dir = TempSessionDir::new("exec-only-anchor").ok()?;
+            fs::create_dir_all(dir.path()).ok()?;
+            let restore_exec = RestoreMode(dir.path().to_path_buf(), 0o755);
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o111)).ok()?;
+            assert!(matches!(
+                FileEventLogStore::open(dir.path()),
+                Err(StoreError::Io { op: StoreIoOp::OpenDirectory, .. })
+            ));
+            assert!(matches!(
+                FileContextLog::<String>::open(dir.path()),
+                Err(StoreError::Io { op: StoreIoOp::OpenDirectory, .. })
+            ));
+            assert!(matches!(
+                open_and_replay_existing_session_logs_for_dir::<String>(dir.path()),
+                Err(StoreError::Io { op: StoreIoOp::OpenDirectory, .. })
+            ));
+            drop(restore_exec);
+
+            // 2. locked_file_matches_path EACCES inside try_open_existing_locked_in_dir_with_hook.
+            let lock_dir = TempSessionDir::new("open-existing-eacces").ok()?;
+            fs::create_dir_all(lock_dir.path()).ok()?;
+            let log_path = lock_dir.path().join(EVENT_LOG_FILE_NAME);
+            fs::write(&log_path, b"").ok()?;
+            let anchor = DirAnchor::open(lock_dir.path()).ok()?;
+            let restore_lock = RestoreMode(lock_dir.path().to_path_buf(), 0o755);
+            let target_dir = lock_dir.path().to_path_buf();
+            let open_res = LockedFile::try_open_existing_locked_in_dir_with_hook(
+                &anchor,
+                lock_dir.path(),
+                &log_path,
+                &mut || {
+                    drop(fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o000)));
+                },
+            );
+            drop(restore_lock);
+            assert!(matches!(open_res, Err(StoreError::Io { op: StoreIoOp::InspectFile, .. })));
+
+            // 3. create_new_locked_in_dir_result_with_ops DirectoryIdentityCheck rollback & AlreadyExists dir swap.
+            let swap_root = TempSessionDir::new("create-locked-dir-swap").ok()?;
+            fs::create_dir_all(swap_root.path()).ok()?;
+            let active = swap_root.path().join("active");
+            let parked = swap_root.path().join("parked");
+            fs::create_dir(&active).ok()?;
+            let anchor_a = DirAnchor::open(&active).ok()?;
+            let log_a = active.join(EVENT_LOG_FILE_NAME);
+            let res_lock_fail = LockedFile::create_new_locked_in_dir_result_with_ops(
+                &anchor_a,
+                &active,
+                &log_a,
+                &OsTempIdPort::new(),
+                &mut |_| {},
+                &mut |_, _| {
+                    drop(fs::rename(&active, &parked));
+                    drop(fs::create_dir(&active));
+                    Err(StoreError::LockHeld)
+                },
+                &mut |a, b| fs::hard_link(a, b),
+                &mut |p| fs::remove_file(p),
+            );
+            assert!(matches!(
+                res_lock_fail,
+                Err(CreateLockedError::Fatal(StoreError::RollbackFailed {
+                    phase: StoreRollbackPhase::DirectoryIdentityCheck,
+                    ..
+                }))
+            ));
+
+            let active2 = swap_root.path().join("active2");
+            let parked2 = swap_root.path().join("parked2");
+            fs::create_dir(&active2).ok()?;
+            let anchor_b = DirAnchor::open(&active2).ok()?;
+            let log_b = active2.join(EVENT_LOG_FILE_NAME);
+            let res_exists_swap = LockedFile::create_new_locked_in_dir_result_with_ops(
+                &anchor_b,
+                &active2,
+                &log_b,
+                &OsTempIdPort::new(),
+                &mut |_| {},
+                &mut LockedFile::lock_ref,
+                &mut |_, _| Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists")),
+                &mut |tmp| {
+                    fs::remove_file(tmp)?;
+                    fs::rename(&active2, &parked2)?;
+                    fs::create_dir(&active2)
+                },
+            );
+            assert!(matches!(
+                res_exists_swap,
+                Err(CreateLockedError::Fatal(StoreError::IdentityLost(
+                    StoreIdentityTarget::SessionDirectory,
+                )))
+            ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_loader_and_append_write_failures_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let checked = (|| -> Option<()> {
+            // 1. Dangling symlink and corrupt JSON in load_snapshot_readonly.
+            let ro_dir = TempSessionDir::new("ro-dangling-corrupt").ok()?;
+            fs::create_dir_all(ro_dir.path()).ok()?;
+            let ev_path = ro_dir.path().join(EVENT_LOG_FILE_NAME);
+            symlink(ro_dir.path().join("missing-target"), &ev_path).ok()?;
+            assert!(matches!(
+                FileEventLogStore::load_snapshot_readonly(ro_dir.path()),
+                Err(StoreError::Io { op: StoreIoOp::OpenFile, .. })
+            ));
+            fs::remove_file(&ev_path).ok()?;
+            fs::create_dir(&ev_path).ok()?;
+            assert_eq!(
+                FileEventLogStore::load_snapshot_readonly(ro_dir.path()),
+                Err(StoreError::InvalidPath(StorePathError::NotARegularFile))
+            );
+            fs::remove_dir(&ev_path).ok()?;
+            fs::write(&ev_path, b"{not-json\n").ok()?;
+            assert!(matches!(
+                FileEventLogStore::load_snapshot_readonly(ro_dir.path()),
+                Err(StoreError::CorruptLog { .. })
+            ));
+
+            // 2. Append failure on persist_rejected_with_cursor and FileContextLog::persist_context.
+            let wr_dir = TempSessionDir::new("append-write-err").ok()?;
+            let mut ev_store = FileEventLogStore::open(wr_dir.path()).ok()?;
+            let ro_ev = OpenOptions::new().read(true).open(ev_store.path()).ok()?;
+            ev_store.log = AppendLog::new(
+                StoreKind::EventLog,
+                ev_store.path().to_path_buf(),
+                LockedFile::unchecked(ro_ev),
+                0,
+            );
+            assert_eq!(
+                ev_store.persist_rejected(EventId::try_new(2, 1).ok()?, "fail-append"),
+                Err(StoreError::Poisoned(StoreKind::EventLog))
+            );
+
+            let (mut ctx_log, _ctxs) = FileContextLog::<String>::open(wr_dir.path()).ok()?;
+            let ro_ctx = OpenOptions::new().read(true).open(ctx_log.path()).ok()?;
+            ctx_log.log = AppendLog::new(
+                StoreKind::ContextLog,
+                ctx_log.path().to_path_buf(),
+                LockedFile::unchecked(ro_ctx),
+                0,
+            );
+            assert_eq!(
+                ctx_log.persist_context(ContextId::const_new::<1>(), &Context::empty()),
+                Err(StoreError::Poisoned(StoreKind::ContextLog))
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_session_logs_with_commit_ops_covers_all_commit_and_rollback_paths_in_one_inst() {
+        #[derive(Clone, Copy)]
+        enum Case {
+            PrepareErr,
+            CommitOk,
+            CommitErr,
+            VerifyErrRollbackOk,
+            VerifyErrRollbackErr,
+            RollbackCreatedErr,
+        }
+
+        let checked = (|| -> Option<()> {
+            for case in [
+                Case::PrepareErr,
+                Case::CommitOk,
+                Case::CommitErr,
+                Case::VerifyErrRollbackOk,
+                Case::VerifyErrRollbackErr,
+                Case::RollbackCreatedErr,
+            ] {
+                let root = TempSessionDir::new("commit-ops-unified").ok()?;
+                let dir = root.path().join("session");
+                fs::create_dir_all(&dir).ok()?;
+                if matches!(case, Case::VerifyErrRollbackOk | Case::VerifyErrRollbackErr) {
+                    fs::write(dir.join(EVENT_LOG_FILE_NAME), b"").ok()?;
+                    fs::write(dir.join(CONTEXT_LOG_FILE_NAME), b"").ok()?;
+                }
+                let mut sync_dir = DirAnchor::sync_all;
+                let mut truncate = crate::sync_probe::truncate_and_sync_file;
+                let mut remove = |p: &Path| fs::remove_file(p);
+                let mut commit_remove = |p: &Path| {
+                    if matches!(case, Case::RollbackCreatedErr) {
+                        Err(io::Error::other("injected-commit-remove-err"))
+                    } else {
+                        fs::remove_file(p)
+                    }
+                };
+                let res =
+                    open_session_logs_with_commit_ops_for_dir::<String, StoreError, _, _, _, ()>(
+                        &dir,
+                        &OsTempIdPort::new(),
+                        |_, _, _| {
+                            if matches!(case, Case::PrepareErr) {
+                                Err(StoreError::LockHeld)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |canon_dir, verify_logs| {
+                            let _ = verify_logs();
+                            match case {
+                                Case::CommitOk | Case::PrepareErr => Ok(()),
+                                Case::CommitErr | Case::RollbackCreatedErr => {
+                                    Err(StoreError::LockHeld)
+                                }
+                                Case::VerifyErrRollbackOk | Case::VerifyErrRollbackErr => {
+                                    let ev_path = canon_dir.join(EVENT_LOG_FILE_NAME);
+                                    drop(fs::remove_file(&ev_path));
+                                    drop(fs::write(&ev_path, b""));
+                                    Ok(())
+                                }
+                            }
+                        },
+                        |()| {
+                            if matches!(case, Case::VerifyErrRollbackErr) {
+                                Err(StoreError::LockHeld)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        &mut sync_dir,
+                        &mut truncate,
+                        &mut remove,
+                        &mut commit_remove,
+                    );
+                match case {
+                    Case::CommitOk => assert!(res.is_ok()),
+                    Case::PrepareErr | Case::CommitErr => {
+                        assert_eq!(res.err(), Some(StoreError::LockHeld));
+                    }
+                    Case::VerifyErrRollbackOk => assert!(matches!(
+                        res.err(),
+                        Some(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
+                    )),
+                    Case::VerifyErrRollbackErr => assert!(matches!(
+                        res.err(),
+                        Some(StoreError::RollbackFailed {
+                            phase: StoreRollbackPhase::CommitRollback,
+                            ..
+                        })
+                    )),
+                    Case::RollbackCreatedErr => {
+                        assert!(matches!(res.err(), Some(StoreError::RollbackFailed { .. })));
+                    }
+                }
+            }
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

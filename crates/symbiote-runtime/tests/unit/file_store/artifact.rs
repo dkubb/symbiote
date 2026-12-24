@@ -943,6 +943,18 @@ mod file_artifact_store {
 
                 let ro = FileArtifactStore::open_readonly(&dir.path);
                 assert_eq!(ro.get(&first), ArtifactLookup::Available(payload.to_vec()));
+
+                let bad_digest = store.put_with_digest_and_sync_dir(
+                    b"invalid-digest-check",
+                    |_| Err(symbiote_kernel::ArtifactDigestError::InvalidHex),
+                    &mut |_| Ok(()),
+                );
+                assert_eq!(
+                    bad_digest,
+                    Err(ArtifactStoreError::InvalidDigest(
+                        symbiote_kernel::ArtifactDigestError::InvalidHex
+                    ))
+                );
                 Some(())
             })();
             assert_eq!(checked, Some(()));

@@ -9298,3 +9298,39 @@ fn rt_38_multi_session_coordinator_recovers_and_isolates_pause_guidance_and_canc
     })();
     assert_eq!(checked, Some(()));
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn reopens_file_event_log_store_ignoring_torn_trailing_line() {
+    use std::fs;
+
+    use symbiote_runtime::{EVENT_LOG_FILE_NAME, EventLogStore as _, FileEventLogStore};
+
+    let checked = (|| -> Option<()> {
+        let dir = std::env::temp_dir()
+            .join(format!("symbiote-runtime-torn-tail-scenario-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).ok()?;
+
+        let mut store = FileEventLogStore::open(&dir).ok()?;
+        let rej_id = EventId::try_new(2, 1).ok()?;
+        store.persist_rejected(rej_id, "complete-record").ok()?;
+        drop(store);
+
+        let log_path = dir.join(EVENT_LOG_FILE_NAME);
+        let mut bytes = fs::read(&log_path).ok()?;
+        bytes.extend_from_slice(br#"{"kind":"rejected","partial"#);
+        fs::write(&log_path, bytes).ok()?;
+
+        let (ro_snap, health) = FileEventLogStore::load_snapshot_readonly_with_health(&dir).ok()?;
+        assert!(health.is_torn());
+        assert_eq!(ro_snap.rejected, [rej_id]);
+
+        let reopened = FileEventLogStore::open(&dir).ok()?;
+        assert_eq!(reopened.load_snapshot().ok()?.rejected, [rej_id]);
+        drop(reopened);
+        drop(fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
