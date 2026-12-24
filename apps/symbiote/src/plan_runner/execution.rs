@@ -5,9 +5,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use symbiote_adapter_cli::{
-    ConcurrentCliWorkerPort, OrderedConcurrentCliWorkerPort, ProcessSpawner,
-};
+use symbiote_adapter_cli::{ConcurrentCliWorkerPort, ProcessSpawner};
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
@@ -15,7 +13,7 @@ use symbiote_kernel::{
     RetryWitnessId, SessionId,
 };
 use symbiote_petri::{GuardTag, TransitionId};
-use symbiote_plan::{CompiledPlan, PlanStepKind, TaskBinding};
+use symbiote_plan::{CompiledPlan, TaskBinding};
 use symbiote_runtime::{
     ArtifactStore, ContextStoreSink, Coordinator, DeterministicEnv, DrainWaitKind, EventLogStore,
     InMemoryArtifactStore, InMemoryEventLogStore, NoopContextSink, RuntimeError, TempIdPort,
@@ -35,6 +33,7 @@ use crate::session::{
     checked_context, checked_event_count, derive_final_context, starter_catalog_ids,
 };
 
+use super::gate_worker::PlanGateWorkerPort;
 use super::ndjson::{
     WorkerTelemetryEvent, format_completed_ndjson, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, format_halted_ndjson,
@@ -261,9 +260,7 @@ pub(super) fn classify_admitted_jobs(
             Some(record.capability),
         );
         if record.phase() == JobPhase::InDoubt {
-            let is_synthetic = binding.is_some_and(|b| {
-                matches!(b.kind(), PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
-            });
+            let is_synthetic = binding.is_some_and(|b| b.kind().is_synthetic());
             if is_synthetic && !record.is_cancel_requested() {
                 synthetic_in_doubt = synthetic_in_doubt.or_else(|| {
                     Some((job_id, view.current_retry_evidence(job_id).last().copied()))
@@ -522,7 +519,7 @@ pub(super) type PlanCoordinator<S, C, SP, Clk, T, A = InMemoryArtifactStore> = C
     String,
     S,
     symbiote_atlas::InMemoryPatternCatalog<CapabilityId, GuardTag>,
-    OrderedConcurrentCliWorkerPort<SP, Clk, T>,
+    PlanGateWorkerPort<SP, Clk, T>,
     DeterministicEnv,
     CausalFifoRanker,
     C,
@@ -540,7 +537,7 @@ pub(super) fn finish_budget_stop<S, C, SP, Clk, T, A>(
 where
     S: EventLogStore,
     SP: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort,
+    Clk: symbiote_runtime::ClockPort + Clone,
     T: TempIdPort,
 {
     use symbiote_runtime::WorkerPort as _;
@@ -706,7 +703,7 @@ where
     S: EventLogStore,
     C: ContextStoreSink<String>,
     SP: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort,
+    Clk: symbiote_runtime::ClockPort + Clone,
     T: TempIdPort,
     A: ArtifactStore,
 {
@@ -750,7 +747,7 @@ where
         emit_progressed_fact(
             &accepted,
             params.compiled,
-            coord.worker().inner(),
+            coord.worker().cli_inner(),
             telemetry,
             progress,
         );
@@ -864,7 +861,7 @@ where
     S: EventLogStore,
     C: ContextStoreSink<String>,
     SP: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort,
+    Clk: symbiote_runtime::ClockPort + Clone,
     T: TempIdPort,
     A: ArtifactStore,
 {
@@ -923,7 +920,7 @@ where
         );
         let outcome = coord.tick_with_mode(tick_mode)?;
         if matches!(outcome, TickOutcome::Blocked(_)) {
-            let active = coord.worker().inner().active_job_telemetry();
+            let active = coord.worker().cli_inner().active_job_telemetry();
             telemetry.emit_active(&active, progress);
         }
         if let TickOutcome::Progressed(ref accepted) = outcome {
@@ -944,7 +941,7 @@ where
                 emit_progressed_fact(
                     accepted,
                     params.compiled,
-                    coord.worker().inner(),
+                    coord.worker().cli_inner(),
                     &mut telemetry,
                     progress_out,
                 );
@@ -1093,11 +1090,11 @@ pub(super) fn catalog_ids_for_mode(mode: CatalogMode) -> Vec<symbiote_atlas::Pat
 
 pub(super) fn execute_fresh_in_memory<
     S: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort,
+    Clk: symbiote_runtime::ClockPort + Clone,
     T: TempIdPort,
 >(
     params: &PlanLoopParams<'_>,
-    worker: OrderedConcurrentCliWorkerPort<S, Clk, T>,
+    worker: PlanGateWorkerPort<S, Clk, T>,
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),

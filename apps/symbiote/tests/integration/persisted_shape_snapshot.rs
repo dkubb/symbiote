@@ -90,6 +90,7 @@ fn run_diamond_plan_for_snapshot(dir: &std::path::Path) -> Option<std::path::Pat
         resume: ResumeMode::Fresh,
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     };
 
@@ -279,6 +280,7 @@ fn assert_plan_json_shapes(
         resume: ResumeMode::Fresh,
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     };
     let PlanExecutionOutput::DryRun(dry_summary) = execute_plan_with_spawner_and_clock(

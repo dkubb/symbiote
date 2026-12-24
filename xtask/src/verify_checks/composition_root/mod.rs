@@ -192,6 +192,12 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
     },
     ExemptPortImplementation {
         crate_name: "symbiote",
+        type_name: "PlanGateWorkerPort",
+        port_trait: "WorkerPort",
+        rationale: "generic injectable worker decorator routing external gate transitions through an injected `ProcessSpawner` and `ClockPort`",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote",
         type_name: "ReadyProcessHandle",
         port_trait: "SpawnedProcess",
         rationale: "in-memory handle wrapping an already-completed synchronous `ProcessOutput`",
@@ -201,6 +207,12 @@ pub(in crate::verify_checks) const EXEMPT_PORT_IMPLEMENTATIONS: &[ExemptPortImpl
         type_name: "ReconcileWorker",
         port_trait: "WorkerPort",
         rationale: "non-spawning reconcile-only worker adapter that refuses live job execution",
+    },
+    ExemptPortImplementation {
+        crate_name: "symbiote",
+        type_name: "SharedSpawner",
+        port_trait: "ProcessSpawner",
+        rationale: "single-threaded forwarding wrapper sharing one injected `ProcessSpawner` across CLI and gate execution",
     },
     ExemptPortImplementation {
         crate_name: "symbiote",

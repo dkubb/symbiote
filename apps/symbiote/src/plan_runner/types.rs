@@ -15,9 +15,9 @@ use symbiote_event_log::EventCapacity;
 use symbiote_kernel::{CapabilityId, JobId, ScopeInstanceId, SessionId};
 use symbiote_petri::TransitionId;
 use symbiote_plan::{
-    BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompiledPlan, JoinedLeaves, MAX_PLAN_TASKS,
-    MAX_PLAN_YAML_BYTES, PlanStepKind, PlanYaml, TaskBranch, TaskId, TaskStatus, TaskTitle,
-    parse_plan_yaml,
+    BoundGate, BoundGatePass, BoundTask, CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileMode, CompiledPlan,
+    JoinedLeaves, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanStepKind, PlanYaml, TaskAttempt,
+    TaskBranch, TaskId, TaskStatus, TaskTitle, parse_plan_yaml,
 };
 use symbiote_scheduler::Capacity;
 
@@ -279,6 +279,22 @@ pub enum CompiledStepSummary {
         /// Resolved [`WorkingDir`] for executing this `PlanTask`.
         working_dir: WorkingDir,
     },
+    /// Product-executed external verification gate step (`2025..=3048`).
+    Gate {
+        /// `TransitionId` inside the compiled `WorkflowNet`.
+        transition_id: TransitionId,
+        /// Validated gate binding payload (`task_id` and bounded [`TaskAttempt`]).
+        gate: BoundGate,
+        /// Resolved [`WorkingDir`] where the external gate commands execute.
+        working_dir: WorkingDir,
+    },
+    /// Synthetic pass-through step advancing a passed gate `Token` to task exit (`3049..=4072`).
+    GatePass {
+        /// `TransitionId` inside the compiled `WorkflowNet`.
+        transition_id: TransitionId,
+        /// Validated gate-pass binding payload (`task_id` and bounded [`TaskAttempt`]).
+        gate_pass: BoundGatePass,
+    },
     /// Synthetic multi-leaf `PlanJoin` step (`CAP_PLAN_JOIN`).
     PlanJoin {
         /// `TransitionId` inside the compiled `WorkflowNet`.
@@ -296,6 +312,8 @@ impl CompiledStepSummary {
         match self {
             Self::PlanFork { .. } => CAP_PLAN_FORK,
             Self::Task { task, .. } => task.capability_id(),
+            Self::Gate { gate, .. } => gate.capability_id(),
+            Self::GatePass { gate_pass, .. } => gate_pass.capability_id(),
             Self::PlanJoin { .. } => CAP_PLAN_JOIN,
         }
     }
@@ -307,6 +325,8 @@ impl CompiledStepSummary {
         match self {
             Self::PlanFork { transition_id }
             | Self::Task { transition_id, .. }
+            | Self::Gate { transition_id, .. }
+            | Self::GatePass { transition_id, .. }
             | Self::PlanJoin { transition_id, .. } => *transition_id,
         }
     }
@@ -318,17 +338,22 @@ impl CompiledStepSummary {
         match self {
             Self::PlanFork { .. } => PlanStepKind::PlanFork,
             Self::Task { .. } => PlanStepKind::Task,
+            Self::Gate { .. } => PlanStepKind::Gate,
+            Self::GatePass { .. } => PlanStepKind::GatePass,
             Self::PlanJoin { .. } => PlanStepKind::PlanJoin,
         }
     }
 
-    /// Borrow the validated [`BoundTask`] payload for `Task`, or `None` for synthetic steps.
+    /// Borrow the validated [`BoundTask`] payload for `Task`, or `None` for other steps.
     #[inline]
     #[must_use]
     pub const fn task(&self) -> Option<&BoundTask> {
         match self {
             Self::Task { task, .. } => Some(task),
-            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+            Self::PlanFork { .. }
+            | Self::Gate { .. }
+            | Self::GatePass { .. }
+            | Self::PlanJoin { .. } => None,
         }
     }
 
@@ -338,37 +363,60 @@ impl CompiledStepSummary {
     pub const fn joined_leaves(&self) -> Option<&JoinedLeaves> {
         match self {
             Self::PlanJoin { leaves, .. } => Some(leaves),
-            Self::PlanFork { .. } | Self::Task { .. } => None,
+            Self::PlanFork { .. }
+            | Self::Task { .. }
+            | Self::Gate { .. }
+            | Self::GatePass { .. } => None,
         }
     }
 
-    /// Return the bound [`TaskId`] for `Task`, or `None` for synthetic steps.
+    /// Return the bound [`TaskAttempt`] for gate-loop work, gate, or gate-pass steps.
+    #[inline]
+    #[must_use]
+    pub const fn attempt(&self) -> Option<TaskAttempt> {
+        match self {
+            Self::Task { task, .. } => task.attempt(),
+            Self::Gate { gate, .. } => Some(gate.attempt()),
+            Self::GatePass { gate_pass, .. } => Some(gate_pass.attempt()),
+            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+        }
+    }
+
+    /// Return the bound [`TaskId`] for `Task`, `Gate`, or `GatePass`, or `None` for fork/join.
     #[inline]
     #[must_use]
     pub const fn task_id(&self) -> Option<&TaskId> {
         match self {
             Self::Task { task, .. } => Some(task.task_id()),
+            Self::Gate { gate, .. } => Some(gate.task_id()),
+            Self::GatePass { gate_pass, .. } => Some(gate_pass.task_id()),
             Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
         }
     }
 
-    /// Return the bound [`TaskTitle`] for `Task`, or `None` for synthetic steps.
+    /// Return the bound [`TaskTitle`] for `Task`, or `None` for non-work steps.
     #[inline]
     #[must_use]
     pub const fn title(&self) -> Option<&TaskTitle> {
         match self {
             Self::Task { task, .. } => Some(task.title()),
-            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+            Self::PlanFork { .. }
+            | Self::Gate { .. }
+            | Self::GatePass { .. }
+            | Self::PlanJoin { .. } => None,
         }
     }
 
-    /// Return the bound [`TaskStatus`] for `Task`, or `None` for synthetic steps.
+    /// Return the bound [`TaskStatus`] for `Task`, or `None` for non-work steps.
     #[inline]
     #[must_use]
     pub const fn status(&self) -> Option<TaskStatus> {
         match self {
             Self::Task { task, .. } => Some(task.status()),
-            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+            Self::PlanFork { .. }
+            | Self::Gate { .. }
+            | Self::GatePass { .. }
+            | Self::PlanJoin { .. } => None,
         }
     }
 
@@ -377,29 +425,32 @@ impl CompiledStepSummary {
     #[must_use]
     pub fn depends_on(&self) -> &[TaskId] {
         match self {
-            Self::PlanFork { .. } => &[],
+            Self::PlanFork { .. } | Self::Gate { .. } | Self::GatePass { .. } => &[],
             Self::Task { task, .. } => task.depends_on(),
             Self::PlanJoin { leaves, .. } => leaves.as_slice(),
         }
     }
 
-    /// Return the optional Git [`TaskBranch`] for `Task`, or `None` for synthetic steps.
+    /// Return the optional Git [`TaskBranch`] for `Task`, or `None` for non-work steps.
     #[inline]
     #[must_use]
     pub const fn git_branch(&self) -> Option<&TaskBranch> {
         match self {
             Self::Task { task, .. } => task.git_branch(),
-            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+            Self::PlanFork { .. }
+            | Self::Gate { .. }
+            | Self::GatePass { .. }
+            | Self::PlanJoin { .. } => None,
         }
     }
 
-    /// Return the resolved [`WorkingDir`] for `Task`, or `None` for synthetic steps.
+    /// Return the resolved [`WorkingDir`] for `Task` or `Gate`, or `None` for synthetic steps.
     #[inline]
     #[must_use]
     pub const fn working_dir(&self) -> Option<&WorkingDir> {
         match self {
-            Self::Task { working_dir, .. } => Some(working_dir),
-            Self::PlanFork { .. } | Self::PlanJoin { .. } => None,
+            Self::Task { working_dir, .. } | Self::Gate { working_dir, .. } => Some(working_dir),
+            Self::PlanFork { .. } | Self::GatePass { .. } | Self::PlanJoin { .. } => None,
         }
     }
 }
@@ -742,16 +793,17 @@ pub enum PlanExecutionOutput {
     Executed(PlanRunSummary),
 }
 
-/// Read, bound-check, parse, and compile a `dag-chart` `plan.yaml` file.
+/// Read, bound-check, parse, and compile a `dag-chart` `plan.yaml` file under `mode`.
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] if the file cannot be read, exceeds
 /// `MAX_PLAN_YAML_BYTES`, fails UTF-8 or YAML validation, or yields a
-/// compilation error under `filter`.
-pub fn load_and_compile_plan(
+/// compilation error under `filter` and `mode`.
+pub fn load_and_compile_plan_with_mode(
     plan_path: &PlanPath,
     filter: PlanFilterMode,
+    mode: CompileMode,
 ) -> Result<CompiledPlan, AppError> {
     let path = Path::new(plan_path.as_str());
     let file = File::open(path).map_err(|err| AppError::Io {
@@ -777,5 +829,19 @@ pub fn load_and_compile_plan(
     let yaml = PlanYaml::try_new(raw)
         .map_err(|err| AppError::InvalidConfig { field: "plan_path", detail: err.to_string() })?;
     let graph = parse_plan_yaml(&yaml)?;
-    Ok(graph.compile(filter.to_plan_filter())?)
+    Ok(graph.compile_with_mode(filter.to_plan_filter(), mode)?)
+}
+
+/// Read, bound-check, parse, and compile a `dag-chart` `plan.yaml` file in direct mode.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if the file cannot be read, exceeds
+/// `MAX_PLAN_YAML_BYTES`, fails UTF-8 or YAML validation, or yields a
+/// compilation error under `filter`.
+pub fn load_and_compile_plan(
+    plan_path: &PlanPath,
+    filter: PlanFilterMode,
+) -> Result<CompiledPlan, AppError> {
+    load_and_compile_plan_with_mode(plan_path, filter, CompileMode::Direct)
 }

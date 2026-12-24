@@ -353,14 +353,18 @@ pub use crate::format::{
 #[cfg(feature = "sim")]
 pub use crate::format::{format_demo_report, format_dst_reports};
 pub use crate::plan_runner::{
-    BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
-    InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,
-    PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, WorkerTelemetryEvent,
-    build_plan_router, execute_plan_with_ports, execute_plan_with_spawner_clock_and_temp_id,
+    BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, GateCliConfig,
+    GateCommandLine, GateCommandSpec, GateSpecFormatVersion, GateSpecPath, GateSpecSource,
+    InDoubtJobList, InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_GATE_COMMANDS,
+    MAX_GATE_EXCERPT_BYTES, MAX_GATE_FEEDBACK_BYTES, MAX_GATE_SPEC_BYTES, MAX_TOTAL_BLOCKED_POLLS,
+    PlanDryRunSummary, PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence,
+    WorkerTelemetryEvent, bounded_excerpt_limit, build_plan_router, execute_plan_with_ports,
+    execute_plan_with_spawner_clock_and_temp_id,
     execute_plan_with_spawner_clock_temp_id_and_interrupt, format_fact_progress_ndjson,
     format_fact_progress_ndjson_with_diagnostic, format_interrupted_ndjson,
     format_process_containment_ndjson, format_steering_applied_ndjson,
-    format_worker_telemetry_ndjson, load_and_compile_plan, validate_concurrent_write_workdirs,
+    format_worker_telemetry_ndjson, load_and_compile_plan, load_and_compile_plan_with_mode,
+    validate_concurrent_write_workdirs,
 };
 pub use crate::provenance::{
     GitCommitOid, MAX_PROVENANCE_ARTIFACT_BYTES, MAX_PROVENANCE_LOG_BYTES,
@@ -381,6 +385,7 @@ pub use crate::session::{
     build_cli_provider_config, build_starter_catalog, build_starter_workflow,
     execute_session_with_worker, resolve_openresponses_config, starter_catalog_ids,
 };
+pub use symbiote_plan::{MaxTaskTries, TaskAttempt, TaskTryNumber};
 pub use symbiote_runtime::LogTailHealth;
 
 pub use crate::status::{

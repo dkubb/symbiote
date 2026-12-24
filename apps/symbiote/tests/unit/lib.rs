@@ -1112,6 +1112,7 @@ mod execute_plan_with_spawner {
                 max_blocked_polls: MaxBlockedPolls::const_new::<16>(),
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                gate_config: None,
                 format: OutputFormat::Json,
             };
             let out = execute_plan_with_spawner(

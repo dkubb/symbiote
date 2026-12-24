@@ -263,18 +263,51 @@ fn compiled_steps_json(steps: &[CompiledStepSummary]) -> Vec<Value> {
             CompiledStepSummary::Task { transition_id, task, working_dir } => {
                 let deps: Vec<&str> =
                     task.depends_on().iter().map(symbiote_plan::TaskId::as_str).collect();
-                json!({
-                    "capability_id": *task.capability_id().as_inner(),
-                    "transition_id": *transition_id.as_inner(),
-                    "kind": symbiote_plan::PlanStepKind::Task.as_str(),
-                    "task_id": task.task_id().as_str(),
-                    "title": task.title().as_str(),
-                    "status": task.status().as_str(),
-                    "depends_on": deps,
-                    "git_branch": task.git_branch().map(symbiote_plan::TaskBranch::as_str),
-                    "working_dir": working_dir.as_str(),
-                })
+                let mut obj = Map::from_iter([
+                    ("capability_id".to_owned(), Value::from(task.capability_id().as_u16())),
+                    ("transition_id".to_owned(), Value::from(transition_id.as_u16())),
+                    ("kind".to_owned(), Value::from(symbiote_plan::PlanStepKind::Task.as_str())),
+                    ("task_id".to_owned(), Value::from(task.task_id().as_str())),
+                    ("title".to_owned(), Value::from(task.title().as_str())),
+                    ("status".to_owned(), Value::from(task.status().as_str())),
+                    ("depends_on".to_owned(), json!(deps)),
+                    (
+                        "git_branch".to_owned(),
+                        json!(task.git_branch().map(symbiote_plan::TaskBranch::as_str)),
+                    ),
+                    ("working_dir".to_owned(), Value::from(working_dir.as_str())),
+                ]);
+                if let Some(attempt) = task.attempt() {
+                    drop(obj.insert(
+                        "try_number".to_owned(),
+                        Value::from(attempt.try_number().as_u8()),
+                    ));
+                    drop(
+                        obj.insert(
+                            "max_tries".to_owned(),
+                            Value::from(attempt.max_tries().as_u8()),
+                        ),
+                    );
+                }
+                Value::Object(obj)
             }
+            CompiledStepSummary::Gate { transition_id, gate, working_dir } => json!({
+                "capability_id": *gate.capability_id().as_inner(),
+                "transition_id": *transition_id.as_inner(),
+                "kind": symbiote_plan::PlanStepKind::Gate.as_str(),
+                "task_id": gate.task_id().as_str(),
+                "try_number": gate.attempt().try_number().as_u8(),
+                "max_tries": gate.attempt().max_tries().as_u8(),
+                "working_dir": working_dir.as_str(),
+            }),
+            CompiledStepSummary::GatePass { transition_id, gate_pass } => json!({
+                "capability_id": *gate_pass.capability_id().as_inner(),
+                "transition_id": *transition_id.as_inner(),
+                "kind": symbiote_plan::PlanStepKind::GatePass.as_str(),
+                "task_id": gate_pass.task_id().as_str(),
+                "try_number": gate_pass.attempt().try_number().as_u8(),
+                "max_tries": gate_pass.attempt().max_tries().as_u8(),
+            }),
         })
         .collect()
 }

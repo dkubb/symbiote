@@ -55,6 +55,10 @@ name = "task_outcome"
 path = "tests/integration/task_outcome.rs"
 
 [[test]]
+name = "gate_loop"
+path = "tests/integration/gate_loop.rs"
+
+[[test]]
 name = "persisted_shape_snapshot"
 path = "tests/integration/persisted_shape_snapshot.rs"
 

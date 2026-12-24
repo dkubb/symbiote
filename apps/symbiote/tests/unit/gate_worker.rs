@@ -1,0 +1,559 @@
+use core::num::{NonZeroU16, NonZeroU64};
+use std::collections::{BTreeMap, VecDeque};
+
+use symbiote_adapter_cli::{
+    BoxedSpawnedProcess, CapabilityTaskRouter, CliExecutionMode, CliProviderKind, CliTimeoutSecs,
+    CommandArgs, CommandSpec, ConcurrentCliWorkerPort, ExitCode, ProcessError, ProcessExit,
+    ProcessFailure, ProcessOutput, ProcessSpawner, ProgramName, SpawnedProcess, TaskRouteKey,
+    UnroutedJobPolicy, WorkingDir,
+};
+use symbiote_context::{Context, EffectiveInput};
+use symbiote_event_log::EventId;
+use symbiote_kernel::{CapabilityId, FailureKind, JobId, ScopeInstanceId, SessionId};
+use symbiote_petri::TransitionId;
+use symbiote_plan::{GATE_FAIL_GUARD, MaxTaskTries, TaskAttempt, TaskId, TaskTryNumber};
+use symbiote_runtime::{
+    CancelSignal, DispatchedJob, JobDeadlineTarget, JobReportCursor, JobReportSeq, OsTempIdPort,
+    ProducerProvenance, SessionBinding, SessionOriginDigest, SteeringGuidance, SystemClock,
+    WorkerJobOwnership, WorkerPort, WorkerReport, WorkerRetentionState, WorkerSessionError,
+};
+
+use super::*;
+use crate::cli::CliEnvPassthrough;
+use crate::plan_runner::routing::PinnedWorktreeSpawner;
+use crate::session::build_cli_provider_config;
+
+struct ScriptHandle {
+    result: Option<Result<ProcessOutput, ProcessError>>,
+    killed: bool,
+}
+
+impl SpawnedProcess for ScriptHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        match self.result.take() {
+            Some(Ok(out)) => Ok(Some(out)),
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        self.killed = true;
+        Ok(())
+    }
+}
+
+enum SpawnOutcome {
+    Ready(Result<ProcessOutput, ProcessError>),
+    Pending,
+    SpawnErr(ProcessError),
+    Unconfirmed(ProcessError),
+    UnconfirmedNoHandle(ProcessError),
+}
+
+struct MockSpawner {
+    queue: VecDeque<SpawnOutcome>,
+}
+
+impl MockSpawner {
+    fn new(items: Vec<SpawnOutcome>) -> Self {
+        Self { queue: VecDeque::from(items) }
+    }
+}
+
+impl ProcessSpawner for MockSpawner {
+    type Handle = ScriptHandle;
+
+    fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+        Some(CliTimeoutSecs::const_new::<60>())
+    }
+
+    fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        match self.queue.pop_front().unwrap_or(SpawnOutcome::Pending) {
+            SpawnOutcome::Ready(res) => Ok(ScriptHandle { result: Some(res), killed: false }),
+            SpawnOutcome::Pending => Ok(ScriptHandle { result: None, killed: false }),
+            SpawnOutcome::SpawnErr(err)
+            | SpawnOutcome::Unconfirmed(err)
+            | SpawnOutcome::UnconfirmedNoHandle(err) => Err(err),
+        }
+    }
+
+    fn spawn_with_env_policy(
+        &mut self,
+        _spec: &CommandSpec,
+        _env_policy: &ChildEnvPolicy,
+        _timeout: Option<CliTimeoutSecs>,
+        _budget_ms: Option<u64>,
+    ) -> Result<Self::Handle, ProcessFailure> {
+        match self.queue.pop_front().unwrap_or(SpawnOutcome::Pending) {
+            SpawnOutcome::Ready(res) => Ok(ScriptHandle { result: Some(res), killed: false }),
+            SpawnOutcome::Pending => Ok(ScriptHandle { result: None, killed: false }),
+            SpawnOutcome::SpawnErr(err) => Err(ProcessFailure::Terminal(err)),
+            SpawnOutcome::Unconfirmed(err) => Err(ProcessFailure::Unconfirmed {
+                error: err,
+                stop_handle: Some(BoxedSpawnedProcess::new(Box::new(ScriptHandle {
+                    result: None,
+                    killed: false,
+                }))),
+            }),
+            SpawnOutcome::UnconfirmedNoHandle(err) => {
+                Err(ProcessFailure::Unconfirmed { error: err, stop_handle: None })
+            }
+        }
+    }
+}
+
+fn make_port(
+    outcomes: Vec<SpawnOutcome>,
+    routes: GateRouteTable,
+) -> PlanGateWorkerPort<MockSpawner, SystemClock, OsTempIdPort> {
+    let clock = SystemClock::new();
+    let shared = SharedSpawner::new(MockSpawner::new(outcomes));
+    let cli_spawner = PinnedWorktreeSpawner::new(shared.clone(), clock);
+    let gate_spawner = PinnedWorktreeSpawner::new(shared, clock);
+    let provider_cfg = build_cli_provider_config(
+        CliProviderKind::Agy,
+        None,
+        CliExecutionMode::ReadOnly,
+        &CliEnvPassthrough::default(),
+    );
+    let task_router =
+        CapabilityTaskRouter::new().with_unrouted_policy(UnroutedJobPolicy::FailClosed);
+    let ordered = ConcurrentCliWorkerPort::with_clock_and_temp_id(
+        provider_cfg,
+        cli_spawner,
+        clock,
+        OsTempIdPort::new(),
+        Vec::new(),
+    )
+    .with_task_router(task_router)
+    .into_ordered();
+    PlanGateWorkerPort::new(ordered, gate_spawner, clock, routes)
+}
+
+fn gate_route(commands: Vec<GateCommandSpec>) -> (TaskRouteKey, GateTaskRoute) {
+    let key = TaskRouteKey::new(
+        ScopeInstanceId::const_new::<1>(),
+        TransitionId::const_new::<2>(),
+        CapabilityId::const_new::<2025>(),
+    );
+    let route = GateTaskRoute {
+        task_id: TaskId::try_new("T-A".to_owned()).expect("id"),
+        attempt: TaskAttempt::try_new(
+            TaskTryNumber::const_new::<1>(),
+            MaxTaskTries::const_new::<2>(),
+        )
+        .expect("attempt"),
+        working_dir: WorkingDir::try_new(
+            std::fs::canonicalize(std::env::temp_dir())
+                .expect("canon temp dir")
+                .to_str()
+                .expect("utf8")
+                .to_owned(),
+        )
+        .expect("wd"),
+        commands,
+    };
+    (key, route)
+}
+
+fn gate_cmd(prog: &str, timeout_secs: Option<CliTimeoutSecs>) -> GateCommandSpec {
+    GateCommandSpec {
+        program: ProgramName::try_new(prog.to_owned()).expect("prog"),
+        args: CommandArgs::default(),
+        timeout_secs,
+    }
+}
+
+fn make_job(job_id: u64, transition: u16, capability: u16) -> DispatchedJob<String> {
+    let cap = CapabilityId::try_new(NonZeroU16::new(capability).expect("nz")).expect("cap");
+    DispatchedJob {
+        job_id: JobId::try_new(NonZeroU64::new(job_id).expect("nz")).expect("job"),
+        scope: ScopeInstanceId::const_new::<1>(),
+        transition: TransitionId::try_new(NonZeroU16::new(transition).expect("nz")).expect("trans"),
+        input: EffectiveInput::new(cap, Context::empty()),
+        deadline_epoch_ms: None,
+    }
+}
+
+#[test]
+fn gate_worker_covers_timeout_spawn_error_empty_commands_and_poll_paths() {
+    let (key, route_empty) = gate_route(Vec::new());
+    let mut routes = BTreeMap::new();
+    drop(routes.insert(key, route_empty));
+    let mut port = make_port(Vec::new(), routes);
+    assert!(port.current_epoch_millis().is_some());
+    assert_eq!(port.retention_state(), WorkerRetentionState::Clean);
+    assert!(port.session_binding().is_none());
+    assert!(port.session_initial_context().is_none());
+
+    // Empty commands emit Started then Failed(ValidationRejected).
+    let job = make_job(1, 2, 2025);
+    assert_eq!(port.producer_provenance(&job), ProducerProvenance::Synthetic);
+    assert_eq!(port.steered_producer_provenance(&job, &[]), ProducerProvenance::Synthetic);
+    port.dispatch(job).expect("dispatch");
+    assert_eq!(port.job_ownership(JobId::const_new::<1>()), WorkerJobOwnership::Owned);
+    assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+
+    // DirtyUnbound session checks while unbound gate work is retained.
+    let binding = SessionBinding::new(
+        SessionId::const_new::<1>(),
+        SessionOriginDigest::from_bytes(b"gate-unit"),
+    );
+    let empty_ctx = Context::empty();
+    assert_eq!(port.verify_session_binding(binding), Err(WorkerSessionError::DirtyUnbound));
+    assert_eq!(port.bind_session(binding), Err(WorkerSessionError::DirtyUnbound));
+    assert_eq!(
+        port.verify_session_binding_with_context(binding, &empty_ctx),
+        Err(WorkerSessionError::DirtyUnbound)
+    );
+    assert_eq!(
+        port.bind_session_with_context(binding, &empty_ctx),
+        Err(WorkerSessionError::DirtyUnbound)
+    );
+
+    // Drain via poll_sequenced_report.
+    let r1 = port.poll_sequenced_report().expect("started");
+    assert!(matches!(r1.report, WorkerReport::Started { .. }));
+    let r2 = port.poll_sequenced_report().expect("failed");
+    assert!(matches!(
+        r2.report,
+        WorkerReport::Failed { reason: FailureKind::ValidationRejected, .. }
+    ));
+    assert!(port.poll_report().is_none());
+
+    // Bind session on a clean unbound port succeeds (cover unbound clean paths before binding).
+    let mut clean_port = make_port(Vec::new(), BTreeMap::new());
+    assert!(clean_port.verify_session_binding(binding).is_ok());
+    assert!(clean_port.verify_session_binding_with_context(binding, &empty_ctx).is_ok());
+    assert!(clean_port.bind_session(binding).is_ok());
+    // Re-binding an already-bound port exercises the already-bound branch on bind_session.
+    assert!(clean_port.bind_session(binding).is_ok());
+    let mut clean_port2 = make_port(Vec::new(), BTreeMap::new());
+    assert!(clean_port2.bind_session_with_context(binding, &empty_ctx).is_ok());
+    assert!(clean_port2.verify_session_binding_with_context(binding, &empty_ctx).is_ok());
+    assert!(clean_port2.verify_session_binding(binding).is_ok());
+    assert_eq!(clean_port2.session_binding(), Some(binding));
+    assert_eq!(clean_port2.session_initial_context(), Some(&empty_ctx));
+}
+
+#[test]
+fn gate_worker_covers_timeouts_spawn_errors_cancel_and_cli_fallthrough() {
+    // Spawn timeout -> GATE_FAIL_GUARD with timed_out feedback; spawn error -> CapabilityError.
+    let (key, route_two) = gate_route(vec![
+        gate_cmd("cmd1", Some(CliTimeoutSecs::const_new::<10>())),
+        gate_cmd("cmd2", Some(CliTimeoutSecs::const_new::<15>())),
+    ]);
+    let mut routes = BTreeMap::new();
+    drop(routes.insert(key, route_two));
+    let mut port = make_port(
+        vec![
+            SpawnOutcome::SpawnErr(ProcessError::TimedOut {
+                timeout: CliTimeoutSecs::const_new::<10>(),
+            }),
+            SpawnOutcome::Unconfirmed(ProcessError::NoScriptedResponse),
+            SpawnOutcome::UnconfirmedNoHandle(ProcessError::NoScriptedResponse),
+            // 3rd job: cmd1 succeeds, cmd2 times out on spawn.
+            SpawnOutcome::Ready(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                String::new(),
+                String::new(),
+            ))),
+            SpawnOutcome::SpawnErr(ProcessError::TimedOut {
+                timeout: CliTimeoutSecs::const_new::<15>(),
+            }),
+            // 4th job: cmd1 succeeds, cmd2 fails to spawn.
+            SpawnOutcome::Ready(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                String::new(),
+                String::new(),
+            ))),
+            SpawnOutcome::SpawnErr(ProcessError::NoScriptedResponse),
+            // 5th job: cmd1 times out during try_wait.
+            SpawnOutcome::Ready(Err(ProcessError::TimedOut {
+                timeout: CliTimeoutSecs::const_new::<10>(),
+            })),
+            // 6th job: cmd1 errors during try_wait.
+            SpawnOutcome::Ready(Err(ProcessError::NoScriptedResponse)),
+        ],
+        routes,
+    );
+
+    // Deadline calculation sums per-command timeouts.
+    let deadline = port.next_job_deadline(JobDeadlineTarget {
+        scope: ScopeInstanceId::const_new::<1>(),
+        transition: TransitionId::const_new::<2>(),
+        capability: CapabilityId::const_new::<2025>(),
+    });
+    assert!(deadline.is_some());
+
+    // Job 10: immediate spawn timeout -> GATE_FAIL_GUARD (including re-polling active Gate source).
+    port.dispatch_with_guidance(make_job(10, 2, 2025), &[]).expect("dispatch");
+    assert!(matches!(port.poll_durable_report(), Some(WorkerReport::Started { .. })));
+    assert!(matches!(port.poll_durable_report(), Some(WorkerReport::Started { .. })));
+    assert!(port.unacknowledged_report().is_some());
+    assert!(port.unacknowledged_report_seq().is_some());
+    // Acknowledging a mismatched JobId retains ActivePollSource::Gate.
+    port.acknowledge_report(JobId::const_new::<999>());
+    assert!(port.unacknowledged_report().is_some());
+    port.acknowledge_report(JobId::const_new::<10>());
+    let rep = port.poll_durable_report().expect("timeout feedback");
+    assert!(matches!(
+        rep,
+        WorkerReport::Succeeded { outcome, .. } if outcome == GATE_FAIL_GUARD
+    ));
+    port.acknowledge_report(JobId::const_new::<10>());
+    assert!(port.unacknowledged_report().is_none());
+
+    // Job 11: unconfirmed spawn error (with and without stop_handle) reports CapabilityError.
+    port.dispatch(make_job(11, 2, 2025)).expect("dispatch");
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    assert!(matches!(
+        port.poll_report(),
+        Some(WorkerReport::Failed { reason: FailureKind::CapabilityError, .. })
+    ));
+    port.dispatch(make_job(111, 2, 2025)).expect("dispatch no handle");
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    assert!(matches!(
+        port.poll_report(),
+        Some(WorkerReport::Failed { reason: FailureKind::CapabilityError, .. })
+    ));
+
+    // Job 12: cmd1 ok -> cmd2 spawn timeout -> GATE_FAIL_GUARD.
+    port.dispatch(make_job(12, 2, 2025)).expect("dispatch");
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    assert!(matches!(
+        port.poll_report(),
+        Some(WorkerReport::Succeeded { outcome, .. }) if outcome == GATE_FAIL_GUARD
+    ));
+
+    // Job 13: cmd1 ok -> cmd2 spawn error -> CapabilityError.
+    port.dispatch(make_job(13, 2, 2025)).expect("dispatch");
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    assert!(matches!(
+        port.poll_report(),
+        Some(WorkerReport::Failed { reason: FailureKind::CapabilityError, .. })
+    ));
+
+    // Job 14: cmd1 try_wait timeout -> GATE_FAIL_GUARD.
+    port.dispatch(make_job(14, 2, 2025)).expect("dispatch");
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    assert!(matches!(
+        port.poll_report(),
+        Some(WorkerReport::Succeeded { outcome, .. }) if outcome == GATE_FAIL_GUARD
+    ));
+
+    // Job 15: cmd1 try_wait error -> CapabilityError.
+    port.dispatch(make_job(15, 2, 2025)).expect("dispatch");
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    assert!(matches!(
+        port.poll_report(),
+        Some(WorkerReport::Failed { reason: FailureKind::CapabilityError, .. })
+    ));
+}
+
+#[test]
+fn gate_worker_covers_cancel_cursor_cli_fallthrough_and_shared_spawner() {
+    let (key, route_one) = gate_route(vec![gate_cmd("cmd1", None)]);
+    let mut routes = BTreeMap::new();
+    drop(routes.insert(key, route_one));
+    let mut port = make_port(vec![SpawnOutcome::Pending], routes);
+
+    // Restore cursor (including repeated restore for same job) + cancel + CLI delegation paths.
+    let _ = port.cli_inner();
+    port.restore_job_report_cursor(
+        JobId::const_new::<20>(),
+        JobReportCursor::Next(JobReportSeq::const_new::<3>()),
+    );
+    port.restore_job_report_cursor(
+        JobId::const_new::<20>(),
+        JobReportCursor::Next(JobReportSeq::const_new::<5>()),
+    );
+    port.restore_job_report_cursor(JobId::const_new::<20>(), JobReportCursor::Exhausted);
+    port.deliver_steering_guidance(
+        JobId::const_new::<20>(),
+        &[SteeringGuidance::try_new("focus".to_owned()).expect("guidance")],
+    );
+    // Cancel pending gate job with Requested emits CancelAcknowledged + Failed(Cancelled).
+    port.dispatch(make_job(21, 2, 2025)).expect("dispatch pending");
+    assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+    assert_eq!(port.job_ownership(JobId::const_new::<21>()), WorkerJobOwnership::Owned);
+    let cancel_ev = EventId::try_new(1, 9).expect("cancel event id");
+    port.send_cancel(JobId::const_new::<21>(), CancelSignal::Requested(cancel_ev));
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    assert!(matches!(port.poll_report(), Some(WorkerReport::CancelAcknowledged { .. })));
+    assert!(matches!(
+        port.poll_report(),
+        Some(WorkerReport::Failed { reason: FailureKind::Cancelled, .. })
+    ));
+    // Cancel non-gate job delegates to cli_worker.
+    port.send_cancel(JobId::const_new::<99>(), CancelSignal::FenceRetired);
+
+    // Unrouted CLI job falls through to cli_worker (FailClosed -> Failed(ValidationRejected)).
+    let cli_job = make_job(30, 99, 1);
+    assert_eq!(port.producer_provenance(&cli_job), ProducerProvenance::Synthetic);
+    assert_eq!(port.steered_producer_provenance(&cli_job, &[]), ProducerProvenance::Synthetic);
+    assert!(
+        port.next_job_deadline(JobDeadlineTarget {
+            scope: ScopeInstanceId::const_new::<1>(),
+            transition: TransitionId::const_new::<99>(),
+            capability: CapabilityId::const_new::<1>(),
+        })
+        .is_some()
+    );
+    port.dispatch(cli_job).expect("cli dispatch");
+    assert!(matches!(
+        port.poll_durable_report(),
+        Some(WorkerReport::Failed { reason: FailureKind::ValidationRejected, .. })
+    ));
+    assert!(matches!(
+        port.poll_durable_report(),
+        Some(WorkerReport::Failed { reason: FailureKind::ValidationRejected, .. })
+    ));
+    assert!(port.unacknowledged_report().is_some());
+    assert!(port.unacknowledged_report_seq().is_some());
+    // Acknowledging a mismatched JobId retains ActivePollSource::Cli.
+    port.acknowledge_report(JobId::const_new::<999>());
+    assert!(port.unacknowledged_report().is_some());
+    port.acknowledge_report(JobId::const_new::<30>());
+    // Sequenced poll fallthrough to cli_worker.
+    port.dispatch_with_guidance(make_job(31, 99, 1), &[]).expect("cli dispatch 2");
+    assert!(matches!(
+        port.poll_sequenced_report().map(|r| r.report),
+        Some(WorkerReport::Failed { reason: FailureKind::ValidationRejected, .. })
+    ));
+    // Acknowledge when active_poll_source is None is a safe no-op.
+    port.acknowledge_report(JobId::const_new::<30>());
+    assert!(port.unacknowledged_report().is_none());
+    assert!(port.unacknowledged_report_seq().is_none());
+
+    // Verify SharedSpawner direct trait methods work.
+    let mut shared = SharedSpawner::new(MockSpawner::new(vec![
+        SpawnOutcome::Ready(Ok(ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::const_new::<1>()),
+            String::new(),
+            String::new(),
+        ))),
+        SpawnOutcome::Pending,
+        SpawnOutcome::Pending,
+        SpawnOutcome::Pending,
+    ]));
+    assert_eq!(shared.max_timeout(), Some(CliTimeoutSecs::const_new::<60>()));
+    let dummy_spec = CommandSpec {
+        program: ProgramName::try_new("true".to_owned()).expect("prog"),
+        args: CommandArgs::default(),
+        stdin: CommandStdin::empty(),
+        working_dir: None,
+    };
+    assert!(shared.spawn(&dummy_spec).is_ok());
+    assert!(shared.spawn_with_timeout(&dummy_spec, CliTimeoutSecs::const_new::<5>()).is_ok());
+    assert!(shared.spawn_with_budget(&dummy_spec, CliTimeoutSecs::const_new::<5>(), 1_000).is_ok());
+    assert!(shared.spawn_with_stop_handle(&dummy_spec, None, None).is_ok());
+}
+
+#[test]
+fn gate_worker_covers_multi_command_pass_non_zero_fail_pending_and_delegation_paths() {
+    let mut routes = GateRouteTable::new();
+    let attempt =
+        TaskAttempt::try_new(TaskTryNumber::const_new::<1>(), MaxTaskTries::const_new::<2>())
+            .expect("attempt");
+    let workdir = WorkingDir::try_new(
+        std::fs::canonicalize(std::env::temp_dir())
+            .expect("canon temp")
+            .to_str()
+            .expect("utf8")
+            .to_owned(),
+    )
+    .expect("workdir");
+    let cmd = gate_cmd("true", None);
+    drop(routes.insert(
+        TaskRouteKey::root(TransitionId::const_new::<40>(), CapabilityId::const_new::<1>()),
+        GateTaskRoute {
+            task_id: TaskId::try_new("T-PASS".to_owned()).expect("tid"),
+            attempt,
+            working_dir: workdir.clone(),
+            commands: vec![cmd.clone(), cmd.clone()],
+        },
+    ));
+    drop(routes.insert(
+        TaskRouteKey::root(TransitionId::const_new::<41>(), CapabilityId::const_new::<1>()),
+        GateTaskRoute {
+            task_id: TaskId::try_new("T-FAIL".to_owned()).expect("tid"),
+            attempt,
+            working_dir: workdir,
+            commands: vec![cmd],
+        },
+    ));
+
+    let mut port = make_port(
+        vec![
+            SpawnOutcome::Pending,
+            SpawnOutcome::Ready(Ok(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<1>()),
+                "fail stdout".to_owned(),
+                "fail stderr".to_owned(),
+            ))),
+        ],
+        routes.clone(),
+    );
+    // Empty durable poll + unknown job_ownership + cancel of unknown job.
+    assert!(port.poll_durable_report().is_none());
+    assert_eq!(port.job_ownership(JobId::const_new::<404>()), WorkerJobOwnership::Unknown);
+    port.send_cancel(JobId::const_new::<404>(), CancelSignal::FenceRetired);
+
+    // Pending command stays active across poll_report (covers `Ok(None)` in `advance_gate_jobs`),
+    // and FenceRetired cancels it cleanly without emitting CancelAcknowledged.
+    port.dispatch(make_job(40, 40, 1)).expect("dispatch pending");
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    assert!(port.poll_report().is_none());
+    assert_eq!(port.retention_state(), WorkerRetentionState::RetainingWork);
+    port.send_cancel(JobId::const_new::<40>(), CancelSignal::FenceRetired);
+    assert!(port.poll_report().is_none());
+
+    // Non-zero exit emits GATE_FAIL_GUARD with feedback context.
+    port.dispatch(make_job(41, 41, 1)).expect("dispatch fail");
+    assert!(matches!(port.poll_report(), Some(WorkerReport::Started { .. })));
+    let fail_rep = port.poll_report().expect("gate fail report");
+    assert!(matches!(
+        fail_rep,
+        WorkerReport::Succeeded { outcome, ref context_delta, .. }
+            if outcome == GATE_FAIL_GUARD && context_delta[0].contains("exit=code_1")
+    ));
+
+    // Fresh port where 2-command gate succeeds on both commands -> GATE_PASS_GUARD.
+    let ok_out = || {
+        SpawnOutcome::Ready(Ok(ProcessOutput::new(
+            ProcessExit::Exited(ExitCode::const_new::<0>()),
+            String::new(),
+            String::new(),
+        )))
+    };
+    let mut pass_port = make_port(vec![ok_out(), ok_out()], routes);
+    pass_port.dispatch(make_job(42, 40, 1)).expect("dispatch 2-cmd pass");
+    assert!(matches!(pass_port.poll_report(), Some(WorkerReport::Started { .. })));
+    let pass_rep = pass_port.poll_report().expect("gate pass report");
+    assert!(matches!(
+        pass_rep,
+        WorkerReport::Succeeded { outcome, ref context_delta, .. }
+            if outcome == GATE_PASS_GUARD && context_delta[0].contains("commands=2")
+    ));
+
+    // bind_session_with_context rejects mismatched rebind cleanly.
+    let ctx = Context::empty();
+    pass_port
+        .bind_session_with_context(
+            SessionBinding::new(SessionId::const_new::<1>(), SessionOriginDigest::from_bytes(b"a")),
+            &ctx,
+        )
+        .expect("bind a");
+    assert!(matches!(
+        pass_port.bind_session_with_context(
+            SessionBinding::new(
+                SessionId::const_new::<2>(),
+                SessionOriginDigest::from_bytes(b"b"),
+            ),
+            &ctx,
+        ),
+        Err(WorkerSessionError::AlreadyBound { .. })
+    ));
+}

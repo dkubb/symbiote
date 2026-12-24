@@ -1261,6 +1261,7 @@ fn app_12_run_plan_executes_concurrent_diamond_recovers_via_resume_and_reports_s
             max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let mut part1_events = Vec::new();
@@ -1413,6 +1414,7 @@ fn run_plan_resume_auto_retries_interrupted_synthetic_plan_fork_to_completion() 
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let part1_res = execute_plan_with_spawner(
@@ -1526,6 +1528,7 @@ tasks:
                 max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                gate_config: None,
                 format: OutputFormat::Json,
             };
             let part1_res = execute_plan_with_spawner(
@@ -1681,6 +1684,7 @@ fn child_scope_part1_options(plan_path: PlanPath, state_dir: StateDirPath) -> Ru
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     }
 }
@@ -1813,6 +1817,7 @@ fn make_workspace_write_plan_opts(plan_path: PlanPath, state_dir: StateDirPath) 
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     }
 }
@@ -1993,6 +1998,7 @@ fn app_15_run_plan_progress_ndjson_surfaces_job_failed_diagnostics() {
             max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
 
@@ -2117,6 +2123,7 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
             max_blocked_polls: MaxBlockedPolls::const_new::<5>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let first_err = execute_plan_with_spawner(&opts, NeverCompletingSpawner, |_| {}, |_| {});
@@ -2162,18 +2169,16 @@ fn app_16_reconcile_unstrands_in_doubt_session_and_resumes_to_completion() {
 
         // 4. `symbiote reconcile --state-dir <DIR> --all --evidence "..." --json` via live binary
         //    auto-truncates the torn line, records RetrySafetyEvidence, and queues a replacement Job!
-        let rec_out = Command::new(bin)
-            .args([
-                "reconcile",
-                "--state-dir",
-                state_dir.as_str(),
-                "--all",
-                "--evidence",
-                "verified worker process terminated",
-                "--json",
-            ])
-            .output()
-            .ok()?;
+        let rec_args = [
+            "reconcile",
+            "--state-dir",
+            state_dir.as_str(),
+            "--all",
+            "--evidence",
+            "verified worker process terminated",
+            "--json",
+        ];
+        let rec_out = Command::new(bin).args(rec_args).output().ok()?;
         assert_eq!(rec_out.status.code(), Some(0));
         let rec_json: Value = serde_json::from_slice(&rec_out.stdout).ok()?;
         assert_eq!(rec_json["remaining_in_doubt"], 0);
@@ -2328,6 +2333,7 @@ fn app_17_run_plan_starter_catalog_executes_pattern_ref_splices_and_persists_cat
             max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let mut mem_runner = FakeProcessRunner::new();
@@ -2532,6 +2538,7 @@ tasks:
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     };
     let part1_res = execute_plan_with_spawner(
@@ -2613,6 +2620,7 @@ fn assert_single_task_completes_during_drain() -> Option<()> {
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     };
     let out = execute_plan_with_spawner(
@@ -2656,6 +2664,7 @@ fn assert_hung_worker_never_returns_resumable_rc3() -> Option<()> {
         max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     };
     let tick_err = execute_plan_with_spawner(
@@ -2777,6 +2786,7 @@ tasks:
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         assert_eq!(
@@ -2868,6 +2878,7 @@ tasks:
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         assert_eq!(
@@ -2952,6 +2963,7 @@ fn app_22_plan_options(
         max_blocked_polls,
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     }
 }
@@ -3355,6 +3367,7 @@ fn run_plan_forwards_scoped_child_env_policies_through_sync_and_pinned_spawners(
                 max_blocked_polls: MaxBlockedPolls::const_new::<200>(),
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                gate_config: None,
                 format: OutputFormat::Json,
             };
             let out = execute_plan_with_spawner(
@@ -3566,6 +3579,7 @@ fn app_23_plan_bindings_writes_v2_loads_v0_v1_v2_fixtures_and_fails_closed_on_fu
             max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let clock = Arc::new(ManualClock::new());
@@ -3634,13 +3648,10 @@ fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it()
         let task_dir_canonical = fs::canonicalize(&task_dir).ok()?;
         let task_dir_str = task_dir_canonical.to_str()?;
         let plan_path = dir.0.join("plan.yaml");
-        fs::write(
-            &plan_path,
-            format!(
-                "tasks:\n  - id: T-PROV-A\n    title: Provenance task\n    status: pending\n    git_worktree_path: {task_dir_str}\n"
-            ),
-        )
-        .ok()?;
+        let yaml = format!(
+            "tasks:\n  - id: T-PROV-A\n    title: Provenance task\n    status: pending\n    git_worktree_path: {task_dir_str}\n"
+        );
+        fs::write(&plan_path, yaml).ok()?;
         let state_path = dir.0.join("state");
         let state_dir = StateDirPath::try_new(state_path.to_str()?.to_owned()).ok()?;
         let model = symbiote_atlas::ModelName::try_new("gpt-5".to_owned()).ok()?;
@@ -3662,6 +3673,7 @@ fn app_24_durable_run_plan_persists_producer_descriptor_and_status_resolves_it()
             resume: ResumeMode::Fresh,
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
 
@@ -3773,6 +3785,7 @@ fn setup_app_25_durable_run()
         resume: ResumeMode::Fresh,
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     };
     let mut runner = FakeProcessRunner::new();
@@ -4262,6 +4275,7 @@ fn app_26_cli_json_and_run_plan_ndjson_emit_format_version_one_matching_golden_f
             resume: ResumeMode::Fresh,
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let mut live_ndjson = Vec::new();
@@ -4448,6 +4462,7 @@ fn app_27_concurrent_writable_tasks_require_exclusive_working_directories() {
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let err = execute_plan_with_spawner(
@@ -4496,6 +4511,7 @@ fn assert_app_28_synthetic_plan_fork_status_and_resume(tmp_dir: &Path) -> Option
         max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     };
     assert_eq!(
@@ -4661,6 +4677,7 @@ fn app_28_plain_resume_persisted_capacity_quiescence_and_synthetic_status_parity
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         assert_eq!(
@@ -4809,6 +4826,7 @@ fn setup_app_29_two_step_session()
         max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     };
     let mut first_runner = FakeProcessRunner::new();
@@ -5274,6 +5292,7 @@ fn app_31_typed_session_run_config_enforces_structural_resume_and_shared_validat
             max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let mut first_runner = FakeProcessRunner::new();
@@ -5840,6 +5859,7 @@ fn app_36_run_plan_records_git_worktree_start_and_end_commits_and_status_detects
             resume: ResumeMode::Fresh,
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Json,
         };
         let out = execute_plan_with_spawner_and_clock(
@@ -6465,6 +6485,7 @@ fn build_app_39_base_options(
         max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     }
 }

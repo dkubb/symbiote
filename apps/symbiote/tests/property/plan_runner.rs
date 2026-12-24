@@ -500,6 +500,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                gate_config: None,
                 format: OutputFormat::Json,
             };
             for (catalog, worker_mode, expect_err_field) in [
@@ -598,6 +599,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                gate_config: None,
                 format: OutputFormat::Json,
             };
             let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
@@ -755,6 +757,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                gate_config: None,
                 format: OutputFormat::Json,
             };
             let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
@@ -869,6 +872,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_blocked_polls: MaxBlockedPolls::const_new::<100>(),
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                gate_config: None,
                 format: OutputFormat::Json,
             };
             let Ok(compiled) = load_and_compile_plan(&plan_path, PlanFilterMode::Runnable)
@@ -1174,6 +1178,7 @@ mod execute_plan_with_spawner_and_clock {
                 capacity: cap_a,
                 pass_env: Vec::new(),
                 pass_secret_env: Vec::new(),
+                gate_loop: None,
             };
             prop_assert_eq!(cfg.scheduler_policy().capacity(), cap_a);
             prop_assert_eq!(cfg.verify_structural_match(&cfg), Ok(()));
@@ -1242,6 +1247,8 @@ mod execute_plan_with_spawner_and_clock {
                 description: None,
                 git_branch: None,
                 working_dir: Some("/tmp/abs".to_owned()),
+                try_number: None,
+                max_tries: None,
             };
             let rel_task = super::super::bindings::PersistedPlanBinding {
                 working_dir: Some("relative".to_owned()),
@@ -1355,6 +1362,7 @@ mod execute_plan_with_spawner_and_clock {
                 max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
                 liveness_timeout_secs: None,
                 build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                gate_config: None,
                 format: OutputFormat::Json,
             };
             let mut r1 = FakeProcessRunner::new();
@@ -1550,6 +1558,7 @@ mod execute_plan_with_spawner_and_clock {
                         max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                        gate_config: None,
                         format: OutputFormat::Json,
                     };
                     let r1 = execute_plan_with_spawner(
@@ -1626,6 +1635,7 @@ mod execute_plan_with_spawner_and_clock {
                         max_blocked_polls: MaxBlockedPolls::const_new::<3>(),
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                        gate_config: None,
                         format: OutputFormat::Json,
                     };
                     let res = execute_plan_with_spawner(
@@ -1674,6 +1684,7 @@ mod execute_plan_with_spawner_and_clock {
                         max_blocked_polls: MaxBlockedPolls::const_new::<32>(),
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                        gate_config: None,
                         format: OutputFormat::Json,
                     };
                     let res = execute_plan_with_spawner(
@@ -1718,6 +1729,7 @@ mod execute_plan_with_spawner_and_clock {
                         max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                        gate_config: None,
                         format: OutputFormat::Json,
                     };
                     // Tick 8 submits Job 2 (hung) while Jobs 3 & 4 stay Created; hung quiesce marks Job 2 InDoubt / halts rc=4.

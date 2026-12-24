@@ -3,6 +3,8 @@
 
 mod bindings;
 mod execution;
+mod gate_worker;
+mod gates;
 mod ndjson;
 mod platform;
 mod resume;
@@ -15,13 +17,12 @@ use std::fs;
 use std::path::Path;
 
 use symbiote_adapter_cli::{
-    CliExecutionMode, ConcurrentCliWorkerPort, OrderedConcurrentCliWorkerPort, ProcessSpawner,
-    UnroutedJobPolicy,
+    CliExecutionMode, ConcurrentCliWorkerPort, ProcessSpawner, UnroutedJobPolicy,
 };
 use symbiote_context::{Context, ContextStore};
 use symbiote_kernel::SessionId;
 use symbiote_petri::GuardTag;
-use symbiote_plan::CompiledPlan;
+use symbiote_plan::{CompileMode, CompiledPlan};
 use symbiote_runtime::{
     ClockPort, Coordinator, DeterministicEnv, DrainWaitKind, DrainWaitPort, FileContextLog,
     FileEventLogStore, RuntimeError, SessionPersistence, StoreError, TempIdPort,
@@ -35,6 +36,11 @@ use crate::provenance::DurableProvenanceIndex;
 use crate::session::{AppError, build_cli_provider_config, checked_event_count};
 use crate::status::{ContextLogTailHealth, OpenReadOnlyRegularError, open_readonly_regular_file};
 
+pub use self::gates::{
+    GateCliConfig, GateCommandLine, GateCommandSpec, GateSpecFormatVersion, GateSpecPath,
+    GateSpecSource, MAX_GATE_COMMANDS, MAX_GATE_EXCERPT_BYTES, MAX_GATE_FEEDBACK_BYTES,
+    MAX_GATE_SPEC_BYTES, bounded_excerpt_limit,
+};
 pub use self::ndjson::{
     WorkerTelemetryEvent, format_fact_progress_ndjson, format_fact_progress_ndjson_with_diagnostic,
     format_interrupted_ndjson, format_process_containment_ndjson, format_steering_applied_ndjson,
@@ -48,6 +54,7 @@ pub use self::types::{
     BlockedPollCount, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
     InDoubtJobSummary, MAX_COMPILED_STEPS, MAX_TOTAL_BLOCKED_POLLS, PlanDryRunSummary,
     PlanExecutionOutput, PlanRunSummary, SyntheticStepPresence, load_and_compile_plan,
+    load_and_compile_plan_with_mode,
 };
 
 pub(crate) use self::bindings::{
@@ -58,6 +65,8 @@ pub(crate) use self::resume::replay_with_context_fallback;
 pub(crate) use self::resume::restore_rejected_ids;
 
 #[cfg(test)]
+use self::bindings::build_persisted_plan_bindings;
+#[cfg(test)]
 use self::bindings::{
     MAX_PLAN_BINDINGS_BYTES, PersistedRunConfig, PlanBindingsSaveOps, SessionRunConfig,
     decode_plan_bindings_bytes, remove_plan_file_ignoring_not_found_with, save_plan_bindings,
@@ -65,7 +74,7 @@ use self::bindings::{
 };
 use self::bindings::{
     PersistedPlanBindings, PublishedPlanBindings, SerializedPlanBindings,
-    build_persisted_plan_bindings, remove_plan_path,
+    build_persisted_plan_bindings_with_gates, remove_plan_path,
     save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync,
 };
 #[cfg(all(test, unix))]
@@ -82,6 +91,7 @@ use self::execution::{
     PlanLoopParams, WorktreeProvenanceTracker, active_worktree_starts, catalog_for_mode,
     catalog_ids_for_mode, drive_plan_coordinator, execute_fresh_in_memory, initial_plan_context,
 };
+use self::gate_worker::{GateRouteTable, PlanGateWorkerPort, SharedSpawner};
 use self::ndjson::format_session_recovered_ndjson;
 #[cfg(test)]
 use self::ndjson::{
@@ -102,7 +112,9 @@ use self::resume::{
     reject_parent_traversal_through_missing_dir, validate_initial_context_for_store,
     validate_resume_snapshot_and_plan, verify_resumed_plan,
 };
-use self::routing::{PinnedWorktreeSpawner, build_plan_router_with_base};
+#[cfg(test)]
+use self::routing::build_plan_router_with_base;
+use self::routing::{PinnedWorktreeSpawner, build_plan_router_with_gates};
 
 fn open_session_persistence_and_anchor_with_dyn<'a>(
     state_dir: &StateDirPath,
@@ -438,11 +450,11 @@ where
     clippy::too_many_arguments,
     reason = "internal helper forwards fresh durable state, TempIdPort, interrupt flag, and wait callback"
 )]
-fn execute_fresh_persistent<S: ProcessSpawner, Clk: ClockPort, T: TempIdPort>(
+fn execute_fresh_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort>(
     state_dir: &StateDirPath,
     bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
-    worker: OrderedConcurrentCliWorkerPort<S, Clk, T>,
+    worker: PlanGateWorkerPort<S, Clk, T>,
     temp_id: &dyn TempIdPort,
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
@@ -504,12 +516,12 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: ClockPort, T: TempIdPort>(
     clippy::too_many_arguments,
     reason = "internal helper forwards resumed state, TempIdPort, interrupt flag, and wait callback"
 )]
-fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort, T: TempIdPort>(
+fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort>(
     state_dir: &StateDirPath,
     steps: &[CompiledStepSummary],
     expected_bindings: &PersistedPlanBindings,
     params: &PlanLoopParams<'_>,
-    worker: OrderedConcurrentCliWorkerPort<S, Clk, T>,
+    worker: PlanGateWorkerPort<S, Clk, T>,
     temp_id: &dyn TempIdPort,
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
@@ -604,6 +616,7 @@ fn prepare_plan_execution(
             CompiledPlan,
             CompiledStepList,
             symbiote_adapter_cli::CapabilityTaskRouter,
+            GateRouteTable,
             PersistedPlanBindings,
             symbiote_adapter_cli::CliProviderConfig,
             symbiote_scheduler::Capacity,
@@ -639,9 +652,19 @@ fn prepare_plan_execution(
         });
     }
     let fresh_capacity = options.capacity.resolve_fresh();
-    let compiled = load_and_compile_plan(&options.plan_path, options.filter)?;
-    let (mut router, steps, base_dir) =
-        build_plan_router_with_base(&options.plan_path, &compiled, options.execution_mode)?;
+    let compile_mode = options
+        .gate_config
+        .as_ref()
+        .map_or(CompileMode::Direct, |cfg| CompileMode::GateLoop(cfg.max_tries));
+    let compiled =
+        load_and_compile_plan_with_mode(&options.plan_path, options.filter, compile_mode)?;
+
+    let (mut router, gate_routes, steps, base_dir, gate_policy) = build_plan_router_with_gates(
+        &options.plan_path,
+        &compiled,
+        options.execution_mode,
+        options.gate_config.as_ref(),
+    )?;
     if options.resume == ResumeMode::Fresh {
         validate_concurrent_write_workdirs(steps.as_slice(), options.worker_mode, fresh_capacity)?;
     }
@@ -669,8 +692,14 @@ fn prepare_plan_execution(
         return Ok(Err(Box::new(dry_run)));
     }
 
-    let persisted_bindings =
-        build_persisted_plan_bindings(&compiled, &steps, options, fresh_capacity, &base_dir);
+    let persisted_bindings = build_persisted_plan_bindings_with_gates(
+        &compiled,
+        &steps,
+        options,
+        fresh_capacity,
+        &base_dir,
+        gate_policy.map(|policy| policy.persisted().clone()),
+    );
     let mut provider_config = build_cli_provider_config(
         options.provider.to_cli_provider_kind(),
         options.model.clone(),
@@ -684,7 +713,15 @@ fn prepare_plan_execution(
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {
         router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
     }
-    Ok(Ok(Box::new((compiled, steps, router, persisted_bindings, provider_config, fresh_capacity))))
+    Ok(Ok(Box::new((
+        compiled,
+        steps,
+        router,
+        gate_routes,
+        persisted_bindings,
+        provider_config,
+        fresh_capacity,
+    ))))
 }
 
 fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
@@ -696,20 +733,27 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanExecutionOutput, AppError> {
-    let (compiled, steps, router, persisted_bindings, provider_config, fresh_capacity) =
+    let (compiled, steps, router, gate_routes, persisted_bindings, provider_config, fresh_capacity) =
         match prepare_plan_execution(options)? {
             Err(dry_run) => return Ok(PlanExecutionOutput::DryRun(*dry_run)),
             Ok(run) => *run,
         };
-    let worker = ConcurrentCliWorkerPort::with_clock_and_temp_id(
+    let shared_spawner = SharedSpawner::new(spawner);
+    let cli_worker = ConcurrentCliWorkerPort::with_clock_and_temp_id(
         provider_config,
-        PinnedWorktreeSpawner::new(spawner, clock),
+        PinnedWorktreeSpawner::new(shared_spawner.clone(), clock),
         clock,
         temp_id,
         catalog_ids_for_mode(options.catalog),
     )
     .with_task_router(router)
     .into_ordered();
+    let worker = PlanGateWorkerPort::new(
+        cli_worker,
+        PinnedWorktreeSpawner::new(shared_spawner, clock),
+        clock,
+        gate_routes,
+    );
     let params = PlanLoopParams {
         options,
         compiled: &compiled,

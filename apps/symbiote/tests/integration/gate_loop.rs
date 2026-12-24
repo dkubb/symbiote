@@ -1,0 +1,800 @@
+//! Integration tests verifying bounded Petri-net work-gates-feedback loops,
+//! immutable external gate authority, failure-context feedback, `not_done` and
+//! retry-exhaustion halts, `--resume` parity, and `sym status` inspection.
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use serde_json::json;
+use symbiote::{
+    AppError, CliCommand, CliParseError, HaltKind, OutputFormat, PlanExecutionOutput,
+    ReconcileEvidence, ReconcileOptions, ReconcileTarget, StateDirPath, StatusDisposition,
+    execute_plan_with_spawner, execute_plan_with_spawner_clock_and_interrupt,
+    format_plan_execution_output, inspect_session_status, parse_cli_args, reconcile_session_jobs,
+};
+use symbiote_adapter_cli::{
+    CommandSpec, ExitCode, ProcessError, ProcessExit, ProcessOutput, ProcessSpawner, SpawnedProcess,
+};
+use symbiote_runtime::SystemClock;
+
+static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const CHAIN_PLAN: &str = "tasks:\n- id: T-A\n  title: Build feature\n  status: pending\n- id: T-B\n  title: Integrate feature\n  status: pending\n  depends_on:\n  - T-A\n";
+
+struct OwnedTempDir(PathBuf);
+
+impl OwnedTempDir {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let seq = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!("symbiote-gate-loop-{tag}-{}-{seq}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+struct ReadyHandle(Option<Result<ProcessOutput, ProcessError>>);
+
+impl SpawnedProcess for ReadyHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        match self.0.take() {
+            Some(Ok(out)) => Ok(Some(out)),
+            Some(Err(err)) => Err(err),
+            None => Ok(None),
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        Ok(())
+    }
+}
+
+struct HangingHandle {
+    killed: std::sync::Arc<AtomicBool>,
+}
+
+impl SpawnedProcess for HangingHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        Ok(None)
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        self.killed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+struct ScriptedGateAndProvider<'a> {
+    work_outcomes: VecDeque<(u16, String)>,
+    gate_results: VecDeque<Result<ProcessOutput, ProcessError>>,
+    work_prompts: &'a mut Vec<String>,
+    gate_invocations: &'a mut Vec<(String, Vec<String>)>,
+}
+
+impl ProcessSpawner for ScriptedGateAndProvider<'_> {
+    type Handle = ReadyHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        let prog = spec.program.as_str();
+        if prog == "agy" || prog == "codex" {
+            let prompt = format!("{}\n{}", spec.args.as_slice().join(" "), spec.stdin.as_str());
+            self.work_prompts.push(prompt);
+            let (outcome, delta) =
+                self.work_outcomes.pop_front().ok_or(ProcessError::NoScriptedResponse)?;
+            let answer = json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": outcome, "context_delta": [delta] }
+            });
+            let output =
+                ProcessOutput::new(ProcessExit::SUCCESS, answer.to_string(), String::new());
+            Ok(ReadyHandle(Some(Ok(output))))
+        } else {
+            self.gate_invocations.push((prog.to_owned(), spec.args.as_slice().to_vec()));
+            let res = self.gate_results.pop_front().ok_or(ProcessError::NoScriptedResponse)?;
+            Ok(ReadyHandle(Some(res)))
+        }
+    }
+}
+
+fn parse_run_plan(args: &[&str]) -> Result<symbiote::RunPlanOptions, Box<dyn Error>> {
+    match parse_cli_args(args)? {
+        CliCommand::RunPlan(opts) => Ok(opts),
+        _ => Err("expected RunPlan".into()),
+    }
+}
+
+#[test]
+fn gate_loop_routes_done_claim_to_external_gate_feeds_failure_and_unblocks_dependent()
+-> Result<(), Box<dyn Error>> {
+    let root = OwnedTempDir::new("retry-pass")?;
+    let workdir = root.path().join("workspace");
+    fs::create_dir_all(&workdir)?;
+    let plan = workdir.join("plan.yaml");
+    let state = root.path().join("state");
+    fs::write(&plan, CHAIN_PLAN)?;
+
+    let opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--state-dir",
+        state.to_str().ok_or("utf8")?,
+        "--gate-cmd",
+        "cargo test --quiet",
+        "--gate-cmd",
+        "cargo clippy --quiet",
+        "--max-task-tries",
+        "3",
+    ])?;
+
+    let mut work_prompts = Vec::new();
+    let mut gate_invocations = Vec::new();
+    let mut ndjson = Vec::new();
+    let spawner = ScriptedGateAndProvider {
+        // T-A try 1 -> done, T-A try 2 -> done, T-B try 1 -> done
+        work_outcomes: VecDeque::from([
+            (1, "alpha-work-1".to_owned()),
+            (1, "alpha-work-2".to_owned()),
+            (1, "bravo-work-1".to_owned()),
+        ]),
+        // T-A try 1 gate cmd 1 fails (cmd 2 must NOT run -> fail-fast!),
+        // T-A try 2 gate cmd 1 + cmd 2 both pass,
+        // T-B try 1 gate cmd 1 + cmd 2 both pass.
+        gate_results: VecDeque::from([
+            Ok(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<1>()),
+                "FAIL test_alpha".to_owned(),
+                "assertion left != right".to_owned(),
+            )),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new())),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "clean".to_owned(), String::new())),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new())),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "clean".to_owned(), String::new())),
+        ]),
+        work_prompts: &mut work_prompts,
+        gate_invocations: &mut gate_invocations,
+    };
+
+    let output = execute_plan_with_spawner(
+        &opts,
+        spawner,
+        |_| {},
+        |line| {
+            ndjson.push(line.to_owned());
+        },
+    )?;
+    let PlanExecutionOutput::Executed(summary) = output else {
+        return Err("expected Executed".into());
+    };
+    assert_eq!(work_prompts.len(), 3);
+    assert!(work_prompts[0].contains("Attempt: 1 of 3"));
+    assert!(work_prompts[1].contains("Attempt: 2 of 3"));
+    assert!(work_prompts[1].contains("gate_failed task=T-A try=1/3"));
+    assert!(work_prompts[1].contains("assertion left != right"));
+    assert!(work_prompts[1].contains("FAIL test_alpha"));
+    assert!(work_prompts[2].contains("plan task `T-B`"));
+    assert!(work_prompts[2].contains("gate_passed task=T-A try=2/3 commands=2"));
+
+    // 1 failing gate cmd on T-A try 1 + 2 passing on T-A try 2 + 2 passing on T-B try 1 = 5
+    assert_eq!(gate_invocations.len(), 5);
+    assert_eq!(gate_invocations[0].0, "cargo");
+    assert_eq!(gate_invocations[0].1, ["test", "--quiet"]);
+    assert_eq!(gate_invocations[1].1, ["test", "--quiet"]);
+    assert_eq!(gate_invocations[2].1, ["clippy", "--quiet"]);
+
+    // Verify NDJSON surfaces task, gate, and gate_pass step kinds with attempt numbers.
+    assert!(
+        ndjson
+            .iter()
+            .any(|l| l.contains("\"step_kind\":\"gate\"") && l.contains("\"try_number\":1"))
+    );
+    assert!(
+        ndjson
+            .iter()
+            .any(|l| l.contains("\"step_kind\":\"gate_pass\"") && l.contains("\"try_number\":2"))
+    );
+
+    let final_items = summary.final_context.items();
+    assert!(final_items.iter().any(|i| i.contains("gate_passed task=T-A try=2/3")));
+    assert!(final_items.iter().any(|i| i.contains("gate_passed task=T-B try=1/3")));
+
+    let status = inspect_session_status(opts.state_dir.as_ref().ok_or("state dir")?)?;
+    assert_eq!(status.disposition, StatusDisposition::Completed);
+    // T-A: W1, G1, W2, G2, Pass2 (5) + T-B: W1, G1, Pass1 (3) = 8 jobs
+    assert_eq!(status.jobs.len(), 8);
+    Ok(())
+}
+
+#[test]
+fn gate_loop_not_done_stops_immediately_without_running_gates_or_dependents()
+-> Result<(), Box<dyn Error>> {
+    let root = OwnedTempDir::new("not-done")?;
+    let workdir = root.path().join("workspace");
+    fs::create_dir_all(&workdir)?;
+    let plan = workdir.join("plan.yaml");
+    let state = root.path().join("state");
+    fs::write(&plan, CHAIN_PLAN)?;
+
+    let opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--state-dir",
+        state.to_str().ok_or("utf8")?,
+        "--gate-cmd",
+        "cargo test",
+        "--max-task-tries",
+        "3",
+    ])?;
+
+    let mut work_prompts = Vec::new();
+    let mut gate_invocations = Vec::new();
+    let spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::from([(2, "blocked".to_owned())]),
+        gate_results: VecDeque::new(),
+        work_prompts: &mut work_prompts,
+        gate_invocations: &mut gate_invocations,
+    };
+
+    let err = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {});
+    assert_eq!(err, Err(AppError::SessionHalted(HaltKind::Idle)));
+    assert_eq!(work_prompts.len(), 1);
+    assert_eq!(gate_invocations.len(), 0);
+    let status = inspect_session_status(opts.state_dir.as_ref().ok_or("state dir")?)?;
+    assert_eq!(status.disposition, StatusDisposition::Idle);
+    assert_eq!(status.jobs.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn gate_loop_exhausting_retries_halts_cleanly_without_unblocking_dependents()
+-> Result<(), Box<dyn Error>> {
+    let root = OwnedTempDir::new("exhausted")?;
+    let workdir = root.path().join("workspace");
+    fs::create_dir_all(&workdir)?;
+    let plan = workdir.join("plan.yaml");
+    let state = root.path().join("state");
+    fs::write(&plan, CHAIN_PLAN)?;
+
+    let opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--state-dir",
+        state.to_str().ok_or("utf8")?,
+        "--gate-cmd",
+        "cargo test",
+        "--max-task-tries",
+        "2",
+    ])?;
+
+    let mut work_prompts = Vec::new();
+    let mut gate_invocations = Vec::new();
+    let spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::from([(1, "try-1".to_owned()), (1, "try-2".to_owned())]),
+        gate_results: VecDeque::from([
+            Ok(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<1>()),
+                String::new(),
+                "fail-1".to_owned(),
+            )),
+            Err(ProcessError::TimedOut {
+                timeout: symbiote_adapter_cli::CliTimeoutSecs::const_new::<30>(),
+            }),
+        ]),
+        work_prompts: &mut work_prompts,
+        gate_invocations: &mut gate_invocations,
+    };
+
+    let err = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {});
+    assert_eq!(err, Err(AppError::SessionHalted(HaltKind::Stuck)));
+    // Only T-A tries 1 and 2 ran; T-B never ran.
+    assert_eq!(work_prompts.len(), 2);
+    assert!(work_prompts.iter().all(|p| p.contains("plan task `T-A`")));
+    assert_eq!(gate_invocations.len(), 2);
+
+    let status = inspect_session_status(opts.state_dir.as_ref().ok_or("state dir")?)?;
+    assert_eq!(status.disposition, StatusDisposition::Stuck);
+    // W1, G1, W2, G2 recorded in durable EventLog
+    assert_eq!(status.jobs.len(), 4);
+    Ok(())
+}
+
+fn run_dummy_gate_plan(opts: &symbiote::RunPlanOptions) -> Result<PlanExecutionOutput, AppError> {
+    let (mut wp, mut gi) = (Vec::new(), Vec::new());
+    let spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::new(),
+        gate_results: VecDeque::new(),
+        work_prompts: &mut wp,
+        gate_invocations: &mut gi,
+    };
+    execute_plan_with_spawner(opts, spawner, |_| {}, |_| {})
+}
+
+#[test]
+fn gate_loop_enforces_immutable_external_authority_and_manifest_resumability()
+-> Result<(), Box<dyn Error>> {
+    let root = OwnedTempDir::new("authority-resume")?;
+    let workdir = root.path().join("workspace");
+    let task_wt = root.path().join("task-wt");
+    let ext_dir = root.path().join("external-gates");
+    fs::create_dir_all(&workdir)?;
+    fs::create_dir_all(&task_wt)?;
+    fs::create_dir_all(&ext_dir)?;
+    let plan = workdir.join("plan.yaml");
+    fs::write(
+        &plan,
+        format!(
+            "tasks:\n- id: T-A\n  title: Build\n  status: pending\n  git_worktree_path: {}\n- id: T-B\n  title: Integrate\n  status: pending\n  depends_on:\n  - T-A\n",
+            task_wt.display()
+        ),
+    )?;
+
+    // 1. Reject --gate-spec located inside provider working directory.
+    let inside_spec = workdir.join("gates.json");
+    fs::write(
+        &inside_spec,
+        r#"{"format_version":1,"gates":[{"program":"cargo","args":["test"]}]}"#,
+    )?;
+    let inside_opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--gate-spec",
+        inside_spec.to_str().ok_or("utf8")?,
+        "--dry-run",
+    ])?;
+    assert!(matches!(
+        run_dummy_gate_plan(&inside_opts),
+        Err(AppError::InvalidConfig { field: "gate_spec", .. })
+    ));
+
+    // 2. Reject relative executable, executable inside workdir, and relative/inside path args.
+    let inside_bin = workdir.join("fake_gate.sh");
+    fs::write(&inside_bin, "#!/bin/sh\nexit 0\n")?;
+    for bad_cmd in [
+        "./fake_gate.sh".to_owned(),
+        inside_bin.to_str().ok_or("utf8")?.to_owned(),
+        "sh ./fake_gate.sh".to_owned(),
+        format!("sh {}", inside_bin.display()),
+    ] {
+        let bad_opts = parse_run_plan(&[
+            "run-plan",
+            plan.to_str().ok_or("utf8")?,
+            "--gate-cmd",
+            &bad_cmd,
+            "--dry-run",
+        ])?;
+        assert!(
+            matches!(
+                run_dummy_gate_plan(&bad_opts),
+                Err(AppError::InvalidConfig { field: "gate_cmd", .. })
+            ),
+            "expected rejection for `{bad_cmd}`"
+        );
+    }
+
+    // 3. Dry-run with valid external manifest emits Gate and GatePass steps cleanly in JSON and text.
+    let ext_spec = ext_dir.join("gates.json");
+    let orig_manifest = json!({
+        "format_version": 1,
+        "gates": [{ "program": "cargo", "args": ["test"] }],
+        "task_gates": { "T-A": [{ "program": "cargo", "args": ["check"] }] }
+    })
+    .to_string();
+    fs::write(&ext_spec, &orig_manifest)?;
+    let dry_opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--gate-spec",
+        ext_spec.to_str().ok_or("utf8")?,
+        "--max-task-tries",
+        "2",
+        "--dry-run",
+        "--json",
+    ])?;
+    let dry_out = run_dummy_gate_plan(&dry_opts)?;
+    let dry_json = format_plan_execution_output(&dry_out, OutputFormat::Json);
+    assert!(dry_json.contains("\"kind\": \"gate\""));
+    assert!(dry_json.contains("\"kind\": \"gate_pass\""));
+    assert!(dry_json.contains("\"try_number\": 2"));
+    assert!(format_plan_execution_output(&dry_out, OutputFormat::Text).contains("kind=gate"));
+    Ok(())
+}
+
+#[test]
+fn gate_loop_manifest_tamper_detection_and_resume() -> Result<(), Box<dyn Error>> {
+    let root = OwnedTempDir::new("manifest-resume")?;
+    let workdir = root.path().join("workspace");
+    let ext_dir = root.path().join("external-gates");
+    fs::create_dir_all(&workdir)?;
+    fs::create_dir_all(&ext_dir)?;
+    let plan = workdir.join("plan.yaml");
+    fs::write(&plan, CHAIN_PLAN)?;
+    let ext_spec = ext_dir.join("gates.json");
+    let orig_manifest = json!({
+        "format_version": 1,
+        "gates": [{ "program": "cargo", "args": ["test"] }],
+        "task_gates": { "T-A": [{ "program": "cargo", "args": ["check"] }] }
+    })
+    .to_string();
+    fs::write(&ext_spec, &orig_manifest)?;
+
+    // Run part 1 stopping at tick budget mid-loop (after T-A W1 + G1 fail!).
+    let state = root.path().join("resume-state");
+    let part1_opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--state-dir",
+        state.to_str().ok_or("utf8")?,
+        "--gate-spec",
+        ext_spec.to_str().ok_or("utf8")?,
+        "--max-task-tries",
+        "2",
+        "--max-ticks",
+        "8",
+    ])?;
+    let mut wp_p1 = Vec::new();
+    let mut gi_p1 = Vec::new();
+    let p1_res = execute_plan_with_spawner(
+        &part1_opts,
+        ScriptedGateAndProvider {
+            work_outcomes: VecDeque::from([(1, "p1-work-1".to_owned())]),
+            gate_results: VecDeque::from([Ok(ProcessOutput::new(
+                ProcessExit::Exited(ExitCode::const_new::<1>()),
+                String::new(),
+                "p1-gate-fail".to_owned(),
+            ))]),
+            work_prompts: &mut wp_p1,
+            gate_invocations: &mut gi_p1,
+        },
+        |_| {},
+        |_| {},
+    );
+    assert!(matches!(p1_res, Err(AppError::TickBudgetExceeded { .. })), "{p1_res:?}");
+    assert_eq!(gi_p1.len(), 1);
+    assert_eq!(gi_p1[0].1, ["check"]);
+
+    // Tampering with the external gate manifest before --resume MUST fail closed!
+    fs::write(&ext_spec, r#"{"format_version":1,"gates":[{"program":"true","args":[]}]}"#)?;
+    let resume_opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--state-dir",
+        state.to_str().ok_or("utf8")?,
+        "--gate-spec",
+        ext_spec.to_str().ok_or("utf8")?,
+        "--max-task-tries",
+        "2",
+        "--resume",
+    ])?;
+    let (mut wp_tamper, mut gi_tamper) = (Vec::new(), Vec::new());
+    let tamper_spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::new(),
+        gate_results: VecDeque::new(),
+        work_prompts: &mut wp_tamper,
+        gate_invocations: &mut gi_tamper,
+    };
+    let tamper_res = execute_plan_with_spawner(&resume_opts, tamper_spawner, |_| {}, |_| {});
+    assert!(matches!(tamper_res, Err(AppError::InvalidConfig { field: "gate_loop", .. })));
+
+    // Restore original manifest and resume cleanly to Completed!
+    fs::write(&ext_spec, &orig_manifest)?;
+    let (mut wp_p2, mut gi_p2) = (Vec::new(), Vec::new());
+    let p2_spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::from([(1, "p2-work-2".to_owned()), (1, "p2-bravo-1".to_owned())]),
+        gate_results: VecDeque::from([
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new())),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new())),
+        ]),
+        work_prompts: &mut wp_p2,
+        gate_invocations: &mut gi_p2,
+    };
+    let p2_res = execute_plan_with_spawner(&resume_opts, p2_spawner, |_| {}, |_| {})?;
+    assert!(matches!(p2_res, PlanExecutionOutput::Executed(_)));
+    assert_eq!(wp_p2.len(), 2);
+    assert!(wp_p2[0].contains("p1-gate-fail"));
+    assert_eq!(gi_p2[0].1, ["check"]);
+    assert_eq!(gi_p2[1].1, ["test"]);
+
+    let status = inspect_session_status(resume_opts.state_dir.as_ref().ok_or("state dir")?)?;
+    assert_eq!(status.disposition, StatusDisposition::Completed);
+    Ok(())
+}
+
+struct CancelGateSpawner {
+    gate_killed: std::sync::Arc<AtomicBool>,
+    interrupt_on_gate: std::sync::Arc<AtomicBool>,
+}
+
+enum EitherHandle {
+    Ready(ReadyHandle),
+    Hang(HangingHandle),
+}
+
+impl SpawnedProcess for EitherHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        match self {
+            Self::Ready(h) => h.try_wait(),
+            Self::Hang(h) => h.try_wait(),
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        match self {
+            Self::Ready(h) => h.kill(),
+            Self::Hang(h) => h.kill(),
+        }
+    }
+}
+
+impl ProcessSpawner for CancelGateSpawner {
+    type Handle = EitherHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        if spec.program.as_str() == "agy" {
+            let answer = json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["done"] }
+            });
+            Ok(EitherHandle::Ready(ReadyHandle(Some(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                answer.to_string(),
+                String::new(),
+            ))))))
+        } else {
+            self.interrupt_on_gate.store(true, Ordering::Release);
+            Ok(EitherHandle::Hang(HangingHandle {
+                killed: std::sync::Arc::clone(&self.gate_killed),
+            }))
+        }
+    }
+}
+
+struct HangingGateSpawner {
+    gate_spawned: std::sync::Arc<AtomicBool>,
+}
+
+enum GateOrWorkHandle {
+    Ready(ReadyHandle),
+    Hang,
+}
+
+impl SpawnedProcess for GateOrWorkHandle {
+    fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+        match self {
+            Self::Ready(h) => h.try_wait(),
+            Self::Hang => Ok(None),
+        }
+    }
+
+    fn kill(&mut self) -> Result<(), ProcessError> {
+        Ok(())
+    }
+}
+
+impl ProcessSpawner for HangingGateSpawner {
+    type Handle = GateOrWorkHandle;
+
+    fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+        if spec.program.as_str() == "agy" {
+            let answer = json!({
+                "status": "SUCCESS",
+                "structured_output": { "outcome": 1, "context_delta": ["work-done"] }
+            });
+            Ok(GateOrWorkHandle::Ready(ReadyHandle(Some(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                answer.to_string(),
+                String::new(),
+            ))))))
+        } else {
+            self.gate_spawned.store(true, Ordering::Release);
+            Ok(GateOrWorkHandle::Hang)
+        }
+    }
+}
+
+#[test]
+fn gate_loop_cli_validation_and_cooperative_gate_cancellation() -> Result<(), Box<dyn Error>> {
+    // Reject --max-task-tries without gates and conflicting --gate-cmd + --gate-spec.
+    assert!(matches!(
+        parse_cli_args(["run-plan", "plan.yaml", "--max-task-tries", "2"]),
+        Err(CliParseError::MissingRequiredFlag("--gate-cmd or --gate-spec"))
+    ));
+    assert!(matches!(
+        parse_cli_args([
+            "run-plan",
+            "plan.yaml",
+            "--gate-cmd",
+            "cargo test",
+            "--gate-spec",
+            "/tmp/gates.json"
+        ]),
+        Err(CliParseError::ConflictingFlags { first: "--gate-cmd", second: "--gate-spec" })
+    ));
+
+    // Cooperative interrupt kills an in-flight external gate process cleanly.
+    let root = OwnedTempDir::new("cancel-gate")?;
+    let workdir = root.path().join("workspace");
+    fs::create_dir_all(&workdir)?;
+    let plan = workdir.join("plan.yaml");
+    fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")?;
+    let opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--gate-cmd",
+        "cargo test",
+        "--max-task-tries",
+        "1",
+    ])?;
+
+    let gate_killed = std::sync::Arc::new(AtomicBool::new(false));
+    let interrupt = std::sync::Arc::new(AtomicBool::new(false));
+    let spawner = CancelGateSpawner {
+        gate_killed: std::sync::Arc::clone(&gate_killed),
+        interrupt_on_gate: std::sync::Arc::clone(&interrupt),
+    };
+    let res = execute_plan_with_spawner_clock_and_interrupt(
+        &opts,
+        spawner,
+        SystemClock::new(),
+        &interrupt,
+        |_| {},
+        |_| {},
+    );
+    assert!(matches!(res, Err(AppError::Interrupted { .. })), "{res:?}");
+    assert!(gate_killed.load(Ordering::Acquire));
+    Ok(())
+}
+
+#[test]
+fn gate_loop_in_doubt_external_gate_requires_reconcile_and_completes_on_resume()
+-> Result<(), Box<dyn Error>> {
+    let root = OwnedTempDir::new("reconcile-gate")?;
+    let workdir = root.path().join("workspace");
+    let state_dir = root.path().join("state");
+    fs::create_dir_all(&workdir)?;
+    let plan = workdir.join("plan.yaml");
+    fs::write(&plan, "tasks:\n- id: T-A\n  title: Alpha\n  status: pending\n")?;
+
+    let first_opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--state-dir",
+        state_dir.to_str().ok_or("utf8")?,
+        "--gate-cmd",
+        "cargo test",
+        "--max-task-tries",
+        "2",
+        "--max-blocked-polls",
+        "1",
+    ])?;
+
+    let gate_spawned = std::sync::Arc::new(AtomicBool::new(false));
+    let first_res = execute_plan_with_spawner(
+        &first_opts,
+        HangingGateSpawner { gate_spawned: std::sync::Arc::clone(&gate_spawned) },
+        |_| {},
+        |_| {},
+    );
+    assert!(gate_spawned.load(Ordering::Acquire));
+    match first_res {
+        Err(AppError::JobsInDoubt(list)) => {
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].task_id.as_ref().map(symbiote_plan::TaskId::as_str), Some("T-A"));
+        }
+        other => return Err(format!("expected JobsInDoubt, got {other:?}").into()),
+    }
+
+    // Status must classify the external Gate job as InDoubt (never auto-retried as synthetic).
+    let state_dir_path = StateDirPath::try_new(state_dir.to_str().ok_or("utf8")?.to_owned())?;
+    let status = inspect_session_status(&state_dir_path)?;
+    assert_eq!(status.disposition, StatusDisposition::InDoubt);
+    assert_eq!(status.admission_count.as_usize(), 1);
+
+    // Reconcile the InDoubt Gate job with operator evidence.
+    let reconcile = reconcile_session_jobs(&ReconcileOptions {
+        state_dir: state_dir_path.clone(),
+        target: ReconcileTarget::All,
+        evidence: ReconcileEvidence::try_new("confirmed gate did not mutate state".to_owned())?,
+        format: OutputFormat::Json,
+    })?;
+    assert_eq!(reconcile.reconciled_jobs.len(), 1);
+
+    // Resume now re-executes the external gate cleanly and completes the plan.
+    let resume_opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--state-dir",
+        state_dir.to_str().ok_or("utf8")?,
+        "--resume",
+        "--gate-cmd",
+        "cargo test",
+        "--max-task-tries",
+        "2",
+    ])?;
+    let mut work_prompts = Vec::new();
+    let mut gate_invocations = Vec::new();
+    let resume_spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::new(),
+        gate_results: VecDeque::from([Ok(ProcessOutput::new(
+            ProcessExit::SUCCESS,
+            "gate ok".to_owned(),
+            String::new(),
+        ))]),
+        work_prompts: &mut work_prompts,
+        gate_invocations: &mut gate_invocations,
+    };
+    let resumed = execute_plan_with_spawner(&resume_opts, resume_spawner, |_| {}, |_| {})?;
+    let PlanExecutionOutput::Executed(resumed_summary) = resumed else {
+        return Err("expected Executed".into());
+    };
+    assert!(resumed_summary.accepted_events.as_usize() > 0);
+    assert_eq!(work_prompts, Vec::<String>::new());
+    assert_eq!(gate_invocations.len(), 1);
+    assert_eq!(gate_invocations[0].0, "cargo");
+
+    let final_status = inspect_session_status(&state_dir_path)?;
+    assert_eq!(final_status.disposition, StatusDisposition::Completed);
+    Ok(())
+}
+
+#[test]
+fn gate_loop_timeout_retries_with_feedback_and_deduplicates_workspace_write_workdirs()
+-> Result<(), Box<dyn Error>> {
+    let root = OwnedTempDir::new("timeout-and-write")?;
+    let workdir = root.path().join("workspace");
+    fs::create_dir_all(&workdir)?;
+    let plan = workdir.join("plan.yaml");
+    fs::write(&plan, CHAIN_PLAN)?;
+
+    // Multi-try gate loop under --worker-mode workspace-write --capacity 2 deduplicates per-task
+    // workdirs across tries and retries cleanly after a gate command timeout with feedback Context.
+    let opts = parse_run_plan(&[
+        "run-plan",
+        plan.to_str().ok_or("utf8")?,
+        "--worker-mode",
+        "workspace-write",
+        "--capacity",
+        "2",
+        "--gate-cmd",
+        "cargo test",
+        "--max-task-tries",
+        "2",
+    ])?;
+    let mut work_prompts = Vec::new();
+    let mut gate_invocations = Vec::new();
+    let spawner = ScriptedGateAndProvider {
+        work_outcomes: VecDeque::from([
+            (1, "a-try1".to_owned()),
+            (1, "a-try2".to_owned()),
+            (1, "b-try1".to_owned()),
+        ]),
+        gate_results: VecDeque::from([
+            Err(ProcessError::TimedOut {
+                timeout: symbiote_adapter_cli::CliTimeoutSecs::const_new::<30>(),
+            }),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new())),
+            Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new())),
+        ]),
+        work_prompts: &mut work_prompts,
+        gate_invocations: &mut gate_invocations,
+    };
+    let out = execute_plan_with_spawner(&opts, spawner, |_| {}, |_| {})?;
+    assert!(matches!(out, PlanExecutionOutput::Executed(_)));
+    assert_eq!(work_prompts.len(), 3);
+    assert!(work_prompts[1].contains("exit=timed_out"));
+    assert_eq!(gate_invocations.len(), 3);
+    Ok(())
+}

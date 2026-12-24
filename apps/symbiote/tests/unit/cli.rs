@@ -702,6 +702,7 @@ mod parse_cli_args {
             max_blocked_polls: MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>(),
             liveness_timeout_secs: None,
             build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+            gate_config: None,
             format: OutputFormat::Text,
         }
     }
@@ -761,6 +762,7 @@ mod parse_cli_args {
                         max_blocked_polls: MaxBlockedPolls::const_new::<500>(),
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                        gate_config: None,
                         format: OutputFormat::Json,
                     }))
                 );
@@ -793,6 +795,7 @@ mod parse_cli_args {
                         ),
                         liveness_timeout_secs: None,
                         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+                        gate_config: None,
                         format: OutputFormat::Text,
                     }))
                 );
@@ -1916,5 +1919,138 @@ mod requested_output_format_os {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn parses_run_plan_gate_loop_flags_fail_closed() {
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--gate-cmd", "--json"]),
+            Err(CliParseError::MissingFlagValue("--gate-cmd"))
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--gate-spec", "--json"]),
+            Err(CliParseError::MissingFlagValue("--gate-spec"))
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--max-task-tries", "--json"]),
+            Err(CliParseError::MissingFlagValue("--max-task-tries"))
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--gate-cmd", "-x"]),
+            Err(CliParseError::MissingFlagValue("--gate-cmd"))
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--gate-spec", "-x"]),
+            Err(CliParseError::MissingFlagValue("--gate-spec"))
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--max-task-tries", "-1"]),
+            Err(CliParseError::MissingFlagValue("--max-task-tries"))
+        );
+        assert!(matches!(
+            parse_cli_args(["run-plan", "plan.yaml", "--gate-cmd", ""]),
+            Err(CliParseError::InvalidFlagValue { flag: "--gate-cmd", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args(["run-plan", "plan.yaml", "--gate-spec", ""]),
+            Err(CliParseError::InvalidFlagValue { flag: "--gate-spec", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--gate-cmd",
+                "true",
+                "--max-task-tries",
+                "0"
+            ]),
+            Err(CliParseError::InvalidFlagValue { flag: "--max-task-tries", .. })
+        ));
+        assert!(matches!(
+            parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--gate-cmd",
+                "true",
+                "--max-task-tries",
+                "9"
+            ]),
+            Err(CliParseError::InvalidFlagValue { flag: "--max-task-tries", .. })
+        ));
+        let mut over_args: Vec<&str> = vec!["run-plan", "plan.yaml"];
+        for _ in 0..=crate::MAX_GATE_COMMANDS {
+            over_args.push("--gate-cmd");
+            over_args.push("true");
+        }
+        assert!(matches!(
+            parse_cli_args(over_args),
+            Err(CliParseError::InvalidFlagValue { flag: "--gate-cmd", .. })
+        ));
+        assert_eq!(
+            parse_cli_args([
+                "run-plan",
+                "plan.yaml",
+                "--gate-cmd",
+                "true",
+                "--gate-spec",
+                "/ext/gates.json"
+            ]),
+            Err(CliParseError::ConflictingFlags { first: "--gate-cmd", second: "--gate-spec" })
+        );
+        assert_eq!(
+            parse_cli_args(["run-plan", "plan.yaml", "--max-task-tries", "2"]),
+            Err(CliParseError::MissingRequiredFlag("--gate-cmd or --gate-spec"))
+        );
+    }
+
+    #[test]
+    fn parses_run_plan_gate_loop_flags_valid_combinations() {
+        let cmd_default =
+            parse_cli_args(["run-plan", "plan.yaml", "--gate-cmd", "cargo test"]).expect("cmd");
+        assert!(matches!(
+            cmd_default,
+            CliCommand::RunPlan(ref opts)
+                if opts.gate_config.as_ref().map(|c| c.max_tries)
+                    == Some(symbiote_plan::MaxTaskTries::DEFAULT)
+        ));
+
+        let cmd_tries = parse_cli_args([
+            "run-plan",
+            "plan.yaml",
+            "--gate-cmd",
+            "cargo test",
+            "--max-task-tries",
+            "3",
+        ])
+        .expect("cmd tries");
+        assert!(matches!(
+            cmd_tries,
+            CliCommand::RunPlan(ref opts)
+                if opts.gate_config.as_ref().map(|c| c.max_tries.as_u8()) == Some(3)
+        ));
+
+        let spec_default =
+            parse_cli_args(["run-plan", "plan.yaml", "--gate-spec", "/ext/g.json"]).expect("spec");
+        assert!(matches!(
+            spec_default,
+            CliCommand::RunPlan(ref opts)
+                if opts.gate_config.as_ref().map(|c| c.max_tries)
+                    == Some(symbiote_plan::MaxTaskTries::DEFAULT)
+        ));
+
+        let spec_tries = parse_cli_args([
+            "run-plan",
+            "plan.yaml",
+            "--gate-spec",
+            "/ext/g.json",
+            "--max-task-tries",
+            "4",
+        ])
+        .expect("spec tries");
+        assert!(matches!(
+            spec_tries,
+            CliCommand::RunPlan(ref opts)
+                if opts.gate_config.as_ref().map(|c| c.max_tries.as_u8()) == Some(4)
+        ));
     }
 }

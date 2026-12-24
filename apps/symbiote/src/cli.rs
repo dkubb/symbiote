@@ -17,12 +17,16 @@ use symbiote_adapter_cli::{
 };
 use symbiote_adapter_llm::{EndpointUrl, ModelName};
 use symbiote_kernel::JobId;
-use symbiote_plan::PlanFilter;
+use symbiote_plan::{MaxTaskTries, PlanFilter};
 use symbiote_scheduler::Capacity;
 #[cfg(feature = "sim")]
 use symbiote_sim::SimSeed;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::int;
+
+use crate::plan_runner::{
+    GateCliConfig, GateCommandLine, GateSpecPath, GateSpecSource, MAX_GATE_COMMANDS,
+};
 
 verin::verus! {
     /// Default initial seed for the `demo` and `dst` subcommands (`1`).
@@ -776,6 +780,8 @@ pub struct RunPlanOptions {
     pub liveness_timeout_secs: Option<LivenessTimeoutSecs>,
     /// Shared Rust build cache configuration injected into isolated worker environments.
     pub build_cache: SharedBuildCacheMode,
+    /// Optional external verification gate-loop configuration (`--gate-cmd` or `--gate-spec`).
+    pub gate_config: Option<GateCliConfig>,
     /// Output formatting mode (`Text` or `Json`).
     pub format: OutputFormat,
 }
@@ -906,7 +912,7 @@ pub const fn usage_text() -> &'static str {
             "  dst      [--start-seed <u64>] [--seeds <1..=100000>] [--json]\n",
             "  schema\n",
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
-            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--json]\n",
+            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
         )
@@ -918,7 +924,7 @@ pub const fn usage_text() -> &'static str {
             "Commands:\n",
             "  schema\n",
             "  run      --provider <agy|codex|openresponses> --goal <TEXT> [--model <NAME>] [--base-url <URL>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--max-ticks <1..=10000>] [--json]\n",
-            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--json]\n",
+            "  run-plan <plan.yaml> [--provider <agy|codex>] [--worker-mode <read-only|workspace-write>] [--pass-env <NAME>]... [--pass-secret-env <NAME>]... [--model <NAME>] [--capacity <1..=64>] [--filter <runnable|all|pending>] [--catalog <none|starter>] [--state-dir <DIR>] [--resume] [--dry-run] [--max-ticks <1..=10000>] [--poll-ms <1..=60000>] [--max-blocked-polls <1..=172800>] [--liveness-timeout-secs <1..=3600>] [--build-cache <disabled|sccache|target-dir:DIR>] [--gate-cmd <CMD>]... [--gate-spec <FILE>] [--max-task-tries <1..=8>] [--json]\n",
             "  status    <state-dir> [--json]\n",
             "  reconcile --state-dir <DIR> (--job <ID> | --all) --evidence <REASON> [--json]",
         )
@@ -1094,6 +1100,20 @@ struct ClapRunPlanArgs {
     /// Shared Rust build cache mode for worker environments (disabled, sccache, target-dir:DIR).
     #[arg(long = "build-cache", value_parser = parse_build_cache_clap)]
     build_cache: Option<SharedBuildCacheMode>,
+    /// External verification gate command executed by Symbiote after a task done claim (repeatable; outside worker directories).
+    #[arg(
+        long = "gate-cmd",
+        value_name = "CMD",
+        action = ArgAction::Append,
+        value_parser = parse_gate_cmd_clap
+    )]
+    gate_cmd: Vec<GateCommandLine>,
+    /// Path to an external verification gate JSON manifest file located outside worker directories.
+    #[arg(long = "gate-spec", value_name = "FILE", value_parser = parse_gate_spec_clap)]
+    gate_spec: Option<GateSpecPath>,
+    /// Maximum bounded work-gate attempts per task when external gates are configured (1..=8, default 3).
+    #[arg(long = "max-task-tries", value_parser = parse_max_task_tries_clap)]
+    max_task_tries: Option<MaxTaskTries>,
     /// Emit pretty-printed JSON output.
     #[arg(long, action = ArgAction::SetTrue)]
     json: bool,
@@ -1223,6 +1243,18 @@ fn parse_build_cache_clap(raw: &str) -> Result<SharedBuildCacheMode, String> {
     SharedBuildCacheMode::from_str(raw).map_err(|err| err.to_string())
 }
 
+fn parse_gate_cmd_clap(raw: &str) -> Result<GateCommandLine, String> {
+    GateCommandLine::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_gate_spec_clap(raw: &str) -> Result<GateSpecPath, String> {
+    GateSpecPath::try_new(raw.to_owned()).map_err(|err| err.to_string())
+}
+
+fn parse_max_task_tries_clap(raw: &str) -> Result<MaxTaskTries, String> {
+    MaxTaskTries::from_str(raw).map_err(|err| err.to_string())
+}
+
 fn parse_job_id_value(raw: &str) -> Result<JobId, String> {
     JobId::from_str(raw).map_err(|err| err.to_string())
 }
@@ -1278,6 +1310,9 @@ fn canonical_flag_name(raw: &str) -> &'static str {
         "--max-blocked-polls" => "--max-blocked-polls",
         "--liveness-timeout-secs" => "--liveness-timeout-secs",
         "--build-cache" => "--build-cache",
+        "--gate-cmd" => "--gate-cmd",
+        "--gate-spec" => "--gate-spec",
+        "--max-task-tries" => "--max-task-tries",
         "--job" => "--job",
         "--all" => "--all",
         "--evidence" => "--evidence",
@@ -1327,6 +1362,9 @@ fn value_taking_flag_name(token: &str) -> Option<&'static str> {
         "--max-blocked-polls" => Some("--max-blocked-polls"),
         "--liveness-timeout-secs" => Some("--liveness-timeout-secs"),
         "--build-cache" => Some("--build-cache"),
+        "--gate-cmd" => Some("--gate-cmd"),
+        "--gate-spec" => Some("--gate-spec"),
+        "--max-task-tries" => Some("--max-task-tries"),
         "--job" => Some("--job"),
         "--evidence" => Some("--evidence"),
         _ => None,
@@ -1609,6 +1647,37 @@ fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliPa
     if resume == ResumeMode::Resume && args.state_dir.is_none() {
         return Err(CliParseError::MissingRequiredFlag("--state-dir"));
     }
+    let gate_config = match (args.gate_cmd.is_empty(), args.gate_spec) {
+        (false, Some(_)) => {
+            return Err(CliParseError::ConflictingFlags {
+                first: "--gate-cmd",
+                second: "--gate-spec",
+            });
+        }
+        (true, None) => {
+            if args.max_task_tries.is_some() {
+                return Err(CliParseError::MissingRequiredFlag("--gate-cmd or --gate-spec"));
+            }
+            None
+        }
+        (false, None) => {
+            if args.gate_cmd.len() > MAX_GATE_COMMANDS {
+                return Err(CliParseError::InvalidFlagValue {
+                    flag: "--gate-cmd",
+                    value: args.gate_cmd.len().to_string(),
+                    detail: format!("gate command count exceeds maximum {MAX_GATE_COMMANDS}"),
+                });
+            }
+            Some(GateCliConfig {
+                source: GateSpecSource::Commands(args.gate_cmd),
+                max_tries: args.max_task_tries.unwrap_or(MaxTaskTries::DEFAULT),
+            })
+        }
+        (true, Some(spec_path)) => Some(GateCliConfig {
+            source: GateSpecSource::ManifestFile(spec_path),
+            max_tries: args.max_task_tries.unwrap_or(MaxTaskTries::DEFAULT),
+        }),
+    };
     let env_passthrough = build_env_passthrough(args.pass_env, args.pass_secret_env)?;
     Ok(RunPlanOptions {
         plan_path: args.plan_path,
@@ -1629,6 +1698,7 @@ fn build_run_plan_options(args: ClapRunPlanArgs) -> Result<RunPlanOptions, CliPa
             .unwrap_or(MaxBlockedPolls::const_new::<DEFAULT_MAX_BLOCKED_POLLS>()),
         liveness_timeout_secs: args.liveness_timeout_secs,
         build_cache: args.build_cache.unwrap_or(SharedBuildCacheMode::Disabled),
+        gate_config,
         format: if args.json { OutputFormat::Json } else { OutputFormat::Text },
     })
 }

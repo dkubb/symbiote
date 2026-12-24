@@ -28,6 +28,7 @@ use crate::cli::{
 use crate::session::AppError;
 use crate::status::{OpenReadOnlyRegularError, open_readonly_regular_file};
 
+use super::gates::{PersistedGateLoopConfig, validate_persisted_gate_loop_config};
 use super::platform::{
     PlanDirAnchor, PlanDirLockGuard, PlanFileIdentity, PlanIdentityOutcome, PlanPathIdentityCheck,
     classify_plan_dir_and_file_identity, create_temp_plan_bindings_file,
@@ -48,6 +49,10 @@ pub(super) struct PersistedPlanBinding {
     pub(super) description: Option<String>,
     pub(super) git_branch: Option<String>,
     pub(super) working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) try_number: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) max_tries: Option<u8>,
 }
 
 pub(super) const fn default_legacy_plan_capacity() -> Capacity {
@@ -123,16 +128,19 @@ pub(crate) struct SessionRunConfig {
     pub(crate) pass_env: Vec<OperationalEnvVarName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pass_secret_env: Vec<SecretEnvVarName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gate_loop: Option<PersistedGateLoopConfig>,
 }
 
 impl SessionRunConfig {
-    /// Construct a typed [`SessionRunConfig`] from validated `run-plan` options
-    /// and canonicalized base directory.
+    /// Construct a typed [`SessionRunConfig`] from validated `run-plan` options,
+    /// canonicalized base directory, and optional persisted gate-loop policy.
     #[must_use]
     pub(crate) fn from_plan_options(
         options: &RunPlanOptions,
         capacity: Capacity,
         base_dir: WorkingDir,
+        gate_loop: Option<PersistedGateLoopConfig>,
     ) -> Self {
         Self {
             worker_mode: options.worker_mode,
@@ -143,6 +151,7 @@ impl SessionRunConfig {
             capacity,
             pass_env: options.env_passthrough.operational_vars().to_vec(),
             pass_secret_env: options.env_passthrough.secret_vars().to_vec(),
+            gate_loop,
         }
     }
 
@@ -168,6 +177,7 @@ impl SessionRunConfig {
             capacity,
             pass_env,
             pass_secret_env,
+            gate_loop,
         } = self;
         if *capacity != expected.capacity {
             return Err(AppError::InvalidConfig {
@@ -230,6 +240,13 @@ impl SessionRunConfig {
             return Err(AppError::InvalidConfig {
                 field: "pass_secret_env",
                 detail: "resumed --pass-secret-env variable names do not match persisted pass_secret_env in plan_bindings.json"
+                    .to_owned(),
+            });
+        }
+        if gate_loop != &expected.gate_loop {
+            return Err(AppError::InvalidConfig {
+                field: "gate_loop",
+                detail: "resumed external gate configuration does not match persisted gate_loop in plan_bindings.json"
                     .to_owned(),
             });
         }
@@ -308,6 +325,7 @@ impl LegacySessionRunConfig {
             capacity: self.capacity,
             pass_env: self.pass_env.clone(),
             pass_secret_env: self.pass_secret_env.clone(),
+            gate_loop: None,
         })
     }
 }
@@ -375,6 +393,8 @@ struct RawPersistedPlanBindings {
     pass_env: Vec<OperationalEnvVarName>,
     #[serde(default)]
     pass_secret_env: Vec<SecretEnvVarName>,
+    #[serde(default)]
+    gate_loop: Option<PersistedGateLoopConfig>,
     bindings: Vec<PersistedPlanBinding>,
 }
 
@@ -451,19 +471,36 @@ impl PersistedStatusPlan {
         let synthetic_steps = decoded
             .bindings
             .iter()
-            .filter(|b| matches!(b.kind, PlanStepKind::PlanFork | PlanStepKind::PlanJoin))
+            .filter(|b| {
+                matches!(
+                    b.kind,
+                    PlanStepKind::PlanFork | PlanStepKind::GatePass | PlanStepKind::PlanJoin
+                )
+            })
             .map(|b| (b.transition_id, b.capability_id))
             .collect();
         Self { run_config: decoded.run_config.clone(), synthetic_steps }
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_persisted_plan_bindings(
     compiled: &CompiledPlan,
     steps: &CompiledStepList,
     options: &RunPlanOptions,
     capacity: Capacity,
     base_dir: &WorkingDir,
+) -> PersistedPlanBindings {
+    build_persisted_plan_bindings_with_gates(compiled, steps, options, capacity, base_dir, None)
+}
+
+pub(super) fn build_persisted_plan_bindings_with_gates(
+    compiled: &CompiledPlan,
+    steps: &CompiledStepList,
+    options: &RunPlanOptions,
+    capacity: Capacity,
+    base_dir: &WorkingDir,
+    gate_loop: Option<PersistedGateLoopConfig>,
 ) -> PersistedPlanBindings {
     let bindings = steps
         .iter()
@@ -474,6 +511,7 @@ pub(super) fn build_persisted_plan_bindings(
                 .get(&cap)
                 .and_then(TaskBinding::description)
                 .map(|desc| desc.as_str().to_owned());
+            let attempt = step.attempt();
             PersistedPlanBinding {
                 capability_id: cap,
                 transition_id: step.transition_id(),
@@ -483,13 +521,20 @@ pub(super) fn build_persisted_plan_bindings(
                 description,
                 git_branch: step.git_branch().map(|b| b.as_str().to_owned()),
                 working_dir: step.working_dir().map(|d| d.as_str().to_owned()),
+                try_number: attempt.map(|a| a.try_number().as_u8()),
+                max_tries: attempt.map(|a| a.max_tries().as_u8()),
             }
         })
         .collect();
     PersistedPlanBindings {
         format_version: FormatVersion::CURRENT,
         filter: options.filter,
-        run_config: SessionRunConfig::from_plan_options(options, capacity, base_dir.clone()),
+        run_config: SessionRunConfig::from_plan_options(
+            options,
+            capacity,
+            base_dir.clone(),
+            gate_loop,
+        ),
         bindings,
     }
 }
@@ -1317,6 +1362,9 @@ pub(super) fn decode_plan_bindings_bytes(
                 ),
             }
         })?;
+    if let Some(gate_loop) = &raw.gate_loop {
+        validate_persisted_gate_loop_config(gate_loop)?;
+    }
     let pass_env = passthrough.operational_vars().to_vec();
     let pass_secret_env = passthrough.secret_vars().to_vec();
     let run_config = match (raw.provider, raw.base_dir) {
@@ -1329,6 +1377,7 @@ pub(super) fn decode_plan_bindings_bytes(
             capacity,
             pass_env,
             pass_secret_env,
+            gate_loop: raw.gate_loop,
         }),
         (provider, base_dir) => PersistedRunConfig::Legacy(LegacySessionRunConfig {
             worker_mode: raw.worker_mode,

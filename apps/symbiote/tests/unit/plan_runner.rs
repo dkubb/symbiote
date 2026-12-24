@@ -163,6 +163,7 @@ fn base_options(plan_path: PlanPath) -> RunPlanOptions {
         max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
         liveness_timeout_secs: None,
         build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
+        gate_config: None,
         format: OutputFormat::Json,
     }
 }
@@ -4076,6 +4077,43 @@ tasks:
         assert_eq!(checked, Some(()));
     }
 
+    fn make_oversized_gate_worker(
+        opts: &RunPlanOptions,
+        base_dir: &symbiote_adapter_cli::WorkingDir,
+        router: &symbiote_adapter_cli::CapabilityTaskRouter,
+    ) -> super::super::gate_worker::PlanGateWorkerPort<
+        ThreadedProcessSpawner<FakeProcessRunner>,
+        Arc<symbiote_runtime::ManualClock>,
+        symbiote_runtime::OsTempIdPort,
+    > {
+        let mut cfg = super::super::build_cli_provider_config(
+            opts.provider.to_cli_provider_kind(),
+            opts.model.clone(),
+            opts.worker_mode,
+            &crate::cli::CliEnvPassthrough::empty(),
+        );
+        cfg.working_dir = Some(base_dir.clone());
+        let clock = Arc::new(symbiote_runtime::ManualClock::new());
+        let shared = super::super::gate_worker::SharedSpawner::new(ThreadedProcessSpawner::new(
+            FakeProcessRunner::new(),
+        ));
+        let spawner = super::super::PinnedWorktreeSpawner::new(shared.clone(), Arc::clone(&clock));
+        let cli_worker = super::super::ConcurrentCliWorkerPort::with_clock(
+            cfg,
+            spawner,
+            Arc::clone(&clock),
+            Vec::new(),
+        )
+        .with_task_router(router.clone())
+        .into_ordered();
+        super::super::gate_worker::PlanGateWorkerPort::new(
+            cli_worker,
+            super::super::PinnedWorktreeSpawner::new(shared, Arc::clone(&clock)),
+            clock,
+            super::super::gate_worker::GateRouteTable::new(),
+        )
+    }
+
     #[test]
     fn oversized_escaped_plan_bindings_fail_closed_before_creating_session_logs() {
         let checked = (|| -> Option<()> {
@@ -4112,22 +4150,7 @@ tasks:
                     > super::super::MAX_PLAN_BINDINGS_BYTES
             );
 
-            let make_worker = || {
-                let mut cfg = super::super::build_cli_provider_config(
-                    oversized_opts.provider.to_cli_provider_kind(),
-                    oversized_opts.model.clone(),
-                    oversized_opts.worker_mode,
-                    &crate::cli::CliEnvPassthrough::empty(),
-                );
-                cfg.working_dir = Some(base_dir.clone());
-                let clock = Arc::new(symbiote_runtime::ManualClock::new());
-                let spawner = super::super::PinnedWorktreeSpawner::new(
-                    ThreadedProcessSpawner::new(FakeProcessRunner::new()),
-                    Arc::clone(&clock),
-                );
-                super::super::ConcurrentCliWorkerPort::with_clock(cfg, spawner, clock, Vec::new())
-                    .with_task_router(router.clone())
-            };
+            let make_worker = || make_oversized_gate_worker(&oversized_opts, &base_dir, &router);
             let params = super::super::PlanLoopParams {
                 options: &oversized_opts,
                 compiled: &compiled,
@@ -4146,7 +4169,7 @@ tasks:
                     target,
                     &oversized_bindings,
                     &params,
-                    make_worker().into_ordered(),
+                    make_worker(),
                     &temp_id,
                     &interrupt,
                     &mut |_, duration| std::thread::sleep(duration),
@@ -6770,6 +6793,7 @@ tasks:
                 capacity: Capacity::const_new::<2>(),
                 pass_env: Vec::new(),
                 pass_secret_env: Vec::new(),
+                gate_loop: None,
             };
             assert_eq!(base_cfg.scheduler_policy().capacity(), Capacity::const_new::<2>());
             assert_eq!(base_cfg.verify_structural_match(&base_cfg), Ok(()));
@@ -6851,6 +6875,7 @@ tasks:
                 capacity: Capacity::const_new::<2>(),
                 pass_env: Vec::new(),
                 pass_secret_env: Vec::new(),
+                gate_loop: None,
             };
             let legacy_omitted = super::super::PersistedRunConfig::Legacy(
                 super::super::bindings::LegacySessionRunConfig {
@@ -6873,6 +6898,8 @@ tasks:
                 description: None,
                 git_branch: None,
                 working_dir: Some("relative/path".to_owned()),
+                try_number: None,
+                max_tries: None,
             };
             assert!(matches!(
                 legacy_omitted.resolve_for_resume(&base_cfg, PlanCapacity::Default, &[rel_syn]),
@@ -9129,13 +9156,21 @@ mod streaming_telemetry_and_interrupt {
                 opts.worker_mode,
                 &opts.env_passthrough,
             );
-            let worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
+            let shared = super::super::gate_worker::SharedSpawner::new(spawner);
+            let clock = Arc::new(ManualClock::new());
+            let cli_worker = symbiote_adapter_cli::ConcurrentCliWorkerPort::with_clock(
                 provider_cfg,
-                spawner,
-                Arc::new(ManualClock::new()),
+                super::super::PinnedWorktreeSpawner::new(shared.clone(), Arc::clone(&clock)),
+                Arc::clone(&clock),
                 Vec::new(),
             )
             .into_ordered();
+            let worker = super::super::gate_worker::PlanGateWorkerPort::new(
+                cli_worker,
+                super::super::PinnedWorktreeSpawner::new(shared, Arc::clone(&clock)),
+                clock,
+                super::super::gate_worker::GateRouteTable::new(),
+            );
             let mut coord = symbiote_runtime::Coordinator::with_context_sink(
                 symbiote_runtime::InMemoryEventLogStore::new(),
                 symbiote_atlas::InMemoryPatternCatalog::new(),
@@ -9975,25 +10010,14 @@ mod execute_plan_with_ports_tests {
 
             // 1. Fresh durable run hitting tick budget while T-1 is in flight -> enters DrainOnly
             //    and exercises both BlockedPoll (or WorkerDrain) waits through ManualDrainWait.
-            let fresh_opts = RunPlanOptions {
-                plan_path: PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?,
-                provider: crate::CliProviderChoice::Agy,
-                worker_mode: CliExecutionMode::ReadOnly,
-                env_passthrough: crate::CliEnvPassthrough::empty(),
-                model: None,
-                capacity: crate::PlanCapacity::Explicit(Capacity::const_new::<1>()),
-                filter: crate::PlanFilterMode::Runnable,
-                catalog: crate::CatalogMode::None,
-                state_dir: Some(StateDirPath::try_new(state_dir.to_str()?.to_owned()).ok()?),
-                resume: crate::ResumeMode::Fresh,
-                execution_mode: crate::ExecutionMode::Execute,
-                max_ticks: crate::MaxTicks::const_new::<3>(),
-                poll_ms: crate::PollIntervalMs::const_new::<25>(),
-                max_blocked_polls: crate::MaxBlockedPolls::const_new::<16>(),
-                liveness_timeout_secs: None,
-                build_cache: symbiote_adapter_cli::SharedBuildCacheMode::Disabled,
-                format: crate::OutputFormat::Json,
-            };
+            let mut fresh_opts =
+                base_options(PlanPath::try_new(plan_file.to_str()?.to_owned()).ok()?);
+            fresh_opts.capacity = crate::PlanCapacity::Explicit(Capacity::const_new::<1>());
+            fresh_opts.state_dir =
+                Some(StateDirPath::try_new(state_dir.to_str()?.to_owned()).ok()?);
+            fresh_opts.max_ticks = crate::MaxTicks::const_new::<3>();
+            fresh_opts.poll_ms = crate::PollIntervalMs::const_new::<25>();
+            fresh_opts.max_blocked_polls = crate::MaxBlockedPolls::const_new::<16>();
             let first = execute_plan_with_ports(
                 &fresh_opts,
                 DelayedCompleteSpawner { polls_before_done: 2, stdout: agy_ok.clone() },

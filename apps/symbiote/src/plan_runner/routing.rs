@@ -18,6 +18,8 @@ use symbiote_scheduler::Capacity;
 use crate::cli::{ExecutionMode, PlanPath};
 use crate::session::AppError;
 
+use super::gate_worker::{GateRouteTable, GateTaskRoute};
+use super::gates::ResolvedGatePolicy;
 use super::types::{CompiledStepList, CompiledStepSummary};
 
 pub(super) fn validated_working_dir(
@@ -382,6 +384,21 @@ pub(super) fn render_task_instructions(task: &BoundTask) -> Result<PromptText, A
     if let Some(branch) = task.git_branch() {
         let _ = writeln!(text, "Git branch: {}", branch.as_str());
     }
+    if let Some(attempt) = task.attempt() {
+        let try_num = attempt.try_number().as_u8();
+        let max_tries = attempt.max_tries().as_u8();
+        if attempt.is_first_try() {
+            let _ = writeln!(
+                text,
+                "Attempt: {try_num} of {max_tries}. Reporting outcome 1 routes to external verification gates."
+            );
+        } else {
+            let _ = writeln!(
+                text,
+                "Attempt: {try_num} of {max_tries}. Previous external verification gates failed; inspect the gate failure feedback in the job context, fix the underlying issue, and report outcome 1 when ready for re-verification or outcome 2 if you cannot complete the task."
+            );
+        }
+    }
     let _ = write!(
         text,
         "Complete this bounded task in the configured working directory and return ONLY the structured JSON response (`outcome`, `context_delta`, and optional `expansion`) conforming to the schema."
@@ -406,55 +423,129 @@ pub(super) fn build_plan_router_with_base(
     compiled: &CompiledPlan,
     mode: ExecutionMode,
 ) -> Result<(CapabilityTaskRouter, CompiledStepList, WorkingDir), AppError> {
+    let (router, _gate_routes, steps, base_dir, _policy) =
+        build_plan_router_with_gates(plan_path, compiled, mode, None)?;
+    Ok((router, steps, base_dir))
+}
+
+pub(super) fn build_plan_router_with_gates(
+    plan_path: &PlanPath,
+    compiled: &CompiledPlan,
+    mode: ExecutionMode,
+    gate_config: Option<&super::gates::GateCliConfig>,
+) -> Result<
+    (
+        CapabilityTaskRouter,
+        GateRouteTable,
+        CompiledStepList,
+        WorkingDir,
+        Option<ResolvedGatePolicy>,
+    ),
+    AppError,
+> {
     let fallback_dir = fallback_plan_working_dir(plan_path, mode)?;
     let mut router = CapabilityTaskRouter::new();
+    let mut gate_routes = GateRouteTable::new();
     let mut steps = Vec::with_capacity(compiled.bindings().len());
+    let mut workdirs_by_task: BTreeMap<TaskId, WorkingDir> = BTreeMap::new();
+    let mut protected_dirs = vec![fallback_dir.clone()];
+
+    for binding in compiled.bindings().values() {
+        if let TaskBindingBody::Task(task) = binding.body()
+            && !workdirs_by_task.contains_key(task.task_id())
+        {
+            let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
+            if !protected_dirs.contains(&working_dir) {
+                protected_dirs.push(working_dir.clone());
+            }
+            drop(workdirs_by_task.insert(task.task_id().clone(), working_dir));
+        }
+    }
+
+    let gate_policy = match gate_config {
+        Some(cfg) => {
+            Some(ResolvedGatePolicy::resolve(cfg, compiled.task_order(), &protected_dirs)?)
+        }
+        None => None,
+    };
 
     for binding in compiled.bindings().values() {
         let route_key = TaskRouteKey::root(binding.transition_id(), binding.capability_id());
-        let step = match binding.body() {
-            TaskBindingBody::PlanFork => {
-                let route =
-                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
-                insert_plan_route(&mut router, route_key, route)?;
-                CompiledStepSummary::PlanFork { transition_id: binding.transition_id() }
-            }
-            TaskBindingBody::PlanJoin(leaves) => {
-                let route =
-                    TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()));
-                insert_plan_route(&mut router, route_key, route)?;
+        let (maybe_route, step) = match binding.body() {
+            TaskBindingBody::PlanFork => (
+                Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()))),
+                CompiledStepSummary::PlanFork { transition_id: binding.transition_id() },
+            ),
+            TaskBindingBody::PlanJoin(leaves) => (
+                Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()))),
                 CompiledStepSummary::PlanJoin {
                     transition_id: binding.transition_id(),
                     leaves: leaves.clone(),
-                }
-            }
+                },
+            ),
             TaskBindingBody::Task(task) => {
                 let instructions = render_task_instructions(task)?;
-                let working_dir = resolve_task_working_dir(task, &fallback_dir, mode)?;
+                let working_dir =
+                    workdirs_by_task.get(task.task_id()).unwrap_or(&fallback_dir).clone();
                 let route = TaskRoute::Cli(
                     CliTaskRoute::new(Some(instructions), Some(working_dir.clone()))
                         .with_answer_rule(AnswerRule::DoneOrNotDone),
                 );
-                insert_plan_route(&mut router, route_key, route)?;
-                CompiledStepSummary::Task {
+                (
+                    Some(route),
+                    CompiledStepSummary::Task {
+                        transition_id: binding.transition_id(),
+                        task: task.clone(),
+                        working_dir,
+                    },
+                )
+            }
+            TaskBindingBody::Gate(gate) => {
+                let Some(policy) = gate_policy.as_ref() else {
+                    return Err(AppError::InvalidConfig {
+                        field: "gate_loop",
+                        detail: "gate-loop routing requires configured external gate policy"
+                            .to_owned(),
+                    });
+                };
+                let working_dir =
+                    workdirs_by_task.get(gate.task_id()).unwrap_or(&fallback_dir).clone();
+                let commands = policy.commands_for_task(gate.task_id()).to_vec();
+                drop(gate_routes.insert(
+                    route_key,
+                    GateTaskRoute {
+                        task_id: gate.task_id().clone(),
+                        attempt: gate.attempt(),
+                        working_dir: working_dir.clone(),
+                        commands,
+                    },
+                ));
+                (
+                    None,
+                    CompiledStepSummary::Gate {
+                        transition_id: binding.transition_id(),
+                        gate: gate.clone(),
+                        working_dir,
+                    },
+                )
+            }
+            TaskBindingBody::GatePass(gate_pass) => (
+                Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()))),
+                CompiledStepSummary::GatePass {
                     transition_id: binding.transition_id(),
-                    task: task.clone(),
-                    working_dir,
-                }
-            }
-            TaskBindingBody::Gate(_) | TaskBindingBody::GatePass(_) => {
-                return Err(AppError::InvalidConfig {
-                    field: "gate_loop",
-                    detail: "gate-loop routing requires configured external gate policy".to_owned(),
-                });
-            }
+                    gate_pass: gate_pass.clone(),
+                },
+            ),
         };
+        if let Some(route) = maybe_route {
+            insert_plan_route(&mut router, route_key, route)?;
+        }
         steps.push(step);
     }
 
     steps.sort_by_key(CompiledStepSummary::transition_id);
     let step_list = CompiledStepList::from_proven_bounded(steps);
-    Ok((router, step_list, fallback_dir))
+    Ok((router, gate_routes, step_list, fallback_dir, gate_policy))
 }
 
 /// Build a [`CapabilityTaskRouter`] and bounded [`CompiledStepList`] from `compiled`.
@@ -568,9 +659,12 @@ pub fn validate_concurrent_write_workdirs(
         return Ok(());
     }
     let mut tasks: Vec<(&BoundTask, &WorkingDir)> = Vec::new();
+    let mut seen_tasks: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut by_dir: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for step in steps {
-        if let CompiledStepSummary::Task { task, working_dir, .. } = step {
+        if let CompiledStepSummary::Task { task, working_dir, .. } = step
+            && seen_tasks.insert(task.task_id().as_str())
+        {
             let idx = tasks.len();
             tasks.push((task, working_dir));
             by_dir.entry(working_dir.as_str()).or_default().push(idx);

@@ -37,14 +37,23 @@ fn format_job_created_json(
     transition: symbiote_petri::TransitionId,
 ) -> Value {
     let binding = compiled_binding_for_job(compiled, scope, transition, None);
-    json!({
-        "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
-        "event": "job_created", "event_id": event_id, "depth": depth,
-        "scope_id": scope.as_u64(), "revision": revision.as_u64(),
-        "job_id": job.as_u64(), "transition_id": transition.as_inner(),
-        "step_kind": binding.map(|b| b.kind().as_str()),
-        "task_id": binding.and_then(TaskBinding::task_id).map(TaskId::as_str),
-    })
+    let mut obj = serde_json::Map::from_iter([
+        ("format_version".to_owned(), Value::from(CliOutputFormatVersion::CURRENT.as_u8())),
+        ("event".to_owned(), Value::from("job_created")),
+        ("event_id".to_owned(), Value::from(event_id)),
+        ("depth".to_owned(), Value::from(depth)),
+        ("scope_id".to_owned(), Value::from(scope.as_u64())),
+        ("revision".to_owned(), Value::from(revision.as_u64())),
+        ("job_id".to_owned(), Value::from(job.as_u64())),
+        ("transition_id".to_owned(), Value::from(transition.as_u16())),
+        ("step_kind".to_owned(), json!(binding.map(|b| b.kind().as_str()))),
+        ("task_id".to_owned(), json!(binding.and_then(TaskBinding::task_id).map(TaskId::as_str))),
+    ]);
+    if let Some(attempt) = binding.and_then(TaskBinding::attempt) {
+        drop(obj.insert("try_number".to_owned(), Value::from(attempt.try_number().as_u8())));
+        drop(obj.insert("max_tries".to_owned(), Value::from(attempt.max_tries().as_u8())));
+    }
+    Value::Object(obj)
 }
 
 fn format_job_failed_json(
