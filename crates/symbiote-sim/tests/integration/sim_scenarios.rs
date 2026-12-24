@@ -23,6 +23,9 @@ mod kernel_fuzz;
 #[cfg(all(feature = "adapters", unix))]
 #[path = "sim_scenarios/runner_contract.rs"]
 mod runner_contract;
+#[cfg(feature = "file-store")]
+#[path = "sim_scenarios/tier0_reference_models.rs"]
+mod tier0_reference_models;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/transport_contract.rs"]
 mod transport_contract;
