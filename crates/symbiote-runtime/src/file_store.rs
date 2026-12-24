@@ -2,6 +2,7 @@
 
 mod append_log;
 mod artifact;
+mod locked;
 mod locking;
 mod platform;
 mod snapshot;

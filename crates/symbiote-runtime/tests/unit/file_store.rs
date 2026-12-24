@@ -6093,6 +6093,32 @@ mod reopen_durability_sync {
         })();
         assert_eq!(checked, Some(()));
     }
+
+    /// A copy of the handle must not keep the lock after a failed open.
+    #[test]
+    fn a_failed_sync_of_an_existing_log_releases_its_lock() {
+        let checked = (|| -> Option<()> {
+            let dir = TempSessionDir::new("sync-lock").ok()?;
+            fs::create_dir_all(dir.path()).ok()?;
+            let path = dir.path().join(EVENT_LOG_FILE_NAME);
+            fs::write(&path, b"").ok()?;
+            let open = || super::LockedFile::try_open_existing_locked_with_hook(&path, || {});
+            let copies = Rc::new(RefCell::new(Vec::new()));
+            let kept = Rc::clone(&copies);
+            let other = || fs::OpenOptions::new().read(true).append(true).open(&path).ok();
+            let competing = other()?;
+            let fail: SyncFn = Rc::new(move |file: &fs::File| {
+                assert!(matches!(competing.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                kept.borrow_mut().push(file.try_clone()?);
+                Err(io::Error::other("sync failed"))
+            });
+            assert!(with_sync(fail, open).is_err());
+            assert_eq!(copies.borrow().len(), 1);
+            assert!(other()?.try_lock().is_ok());
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
 }
 
 mod session_persistence_temp_id_seam {

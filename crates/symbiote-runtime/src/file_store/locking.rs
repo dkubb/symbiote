@@ -13,6 +13,8 @@ use crate::sync_probe::Synced;
 use crate::temp_id::OsTempIdPort;
 use crate::temp_id::TempIdPort;
 
+use super::locked::FileLock;
+pub(super) use super::locked::LockedFile;
 use super::platform::{
     DirAnchor, DirLockGuard, FileIdentityOutcome, PathIdentityCheck,
     classify_dir_and_file_identity, ensure_locked_file_still_at_path,
@@ -478,24 +480,12 @@ impl CreateLockedError {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct LockedFile(File);
-
 impl LockedFile {
-    #[cfg(test)]
-    pub(super) const fn unchecked(file: File) -> Self {
-        Self(file)
-    }
     pub(super) fn lock_ref(file: &File, _path: &Path) -> Result<(), StoreError> {
         file.try_lock().map_err(|err| match err {
             TryLockError::WouldBlock => StoreError::LockHeld,
             TryLockError::Error(io_err) => io_store_error(StoreIoOp::LockFile, &io_err),
         })
-    }
-
-    pub(super) fn lock(file: File, path: &Path) -> Result<Self, StoreError> {
-        Self::lock_ref(&file, path)?;
-        Ok(Self(file))
     }
 
     pub(super) fn try_open_existing_locked_in_dir_with_hook(
@@ -512,16 +502,15 @@ impl LockedFile {
                 Err(err) => return Err(io_store_error(StoreIoOp::OpenFile, &err)),
             };
             before_lock();
-            let locked = Self::lock(file, path)?;
+            Self::lock_ref(&file, path)?;
+            let lock = FileLock::held(file);
             dir_anchor.ensure_matches(parent_dir)?;
-            if locked_file_matches_path(locked.as_file(), path)? {
-                // A killed writer may have left bytes that only the page cache holds.
-                // Replay treats every line it reads as durable, so make that true first.
-                crate::sync_probe::sync_data(locked.as_file())
-                    .map_err(|err| io_store_error(StoreIoOp::SyncFile, &err))?;
-                return Ok(Some(locked));
+            if locked_file_matches_path(lock.as_file(), path)? {
+                return Self::reopened(lock)
+                    .map(Some)
+                    .map_err(|err| io_store_error(StoreIoOp::SyncFile, &err));
             }
-            drop(locked);
+            drop(lock);
         }
         Err(StoreError::IdentityLost(StoreIdentityTarget::LogFile))
     }
@@ -585,7 +574,7 @@ impl LockedFile {
             };
             return Err(CreateLockedError::Fatal(err));
         }
-        let locked = Self(file);
+        let locked = Self::created(FileLock::held(file));
         before_publish(&tmp_path);
         let dir_lock = dir_anchor.lock_exclusive(parent_dir).map_err(CreateLockedError::Fatal)?;
         verify_temp_locked_file_with_recovery_locked(
@@ -1023,20 +1012,6 @@ impl LockedFile {
             return Err(rollback_pair_error(&pair, dir_anchor, spec, err, remove, sync_dir));
         }
         Ok(pair)
-    }
-
-    pub(super) const fn as_file(&self) -> &File {
-        &self.0
-    }
-
-    pub(super) const fn as_file_mut(&mut self) -> &mut File {
-        &mut self.0
-    }
-}
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        drop(self.0.unlock());
     }
 }
 
