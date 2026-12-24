@@ -123,7 +123,7 @@ fn macro_rules_extractors_and_item_attrs_cover_edge_variants() -> Result<(), Str
 
     let mut metavars: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let matcher_stream: TokenStream =
-        "($a:expr, ($b:ident), +x:y, $c; $d)".parse().map_err(|err| format!("lex error: {err}"))?;
+        "($a:expr, ($b:ident), +x:y, $c; d)".parse().map_err(|err| format!("lex error: {err}"))?;
     collect_matcher_metavars(matcher_stream, &mut metavars);
     assert!(metavars.get("a").is_some_and(|k| k.contains("expr")));
     assert!(metavars.get("b").is_some_and(|k| k.contains("ident")));

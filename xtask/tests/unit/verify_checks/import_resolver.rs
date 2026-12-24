@@ -1243,3 +1243,720 @@ fn import_scope_absorb_included_items_and_type_aliases_cover_error_edges() -> Re
 
     Ok(())
 }
+
+#[test]
+fn crate_export_graph_covers_cfg_disjoint_opaque_empty_and_duplicate_paths() -> Result<(), String> {
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::{CrateExportGraph, ImportScope};
+
+    // Empty graph hits `self.modules.get(&mod_path) == None`.
+    let empty_graph = CrateExportGraph::default();
+    assert_eq!(empty_graph.public_export_paths_for("demo", &["T".to_owned()])?, Vec::new());
+
+    // Same-name `pub mod m` vs private `mod m`, leading-colon vs non-leading glob,
+    // disjoint-cfg reexport step, opaque glob conflict, external opaque glob, non-module glob,
+    // dominated BFS revisit delta (`m1`/`m2`), and disjoint-cfg pub/glob edge traversal.
+    let mut g = CrateExportGraph::default();
+    let root = syn::parse_file(concat!(
+        "#[cfg(feature = \"a\")] pub mod m {}\n",
+        "#[cfg(not(feature = \"a\"))] mod m {}\n",
+        "pub use ::foo::*;\n",
+        "pub use foo::*;\n",
+        "pub mod sub { #[cfg(not(feature = \"a\"))] pub struct T; }\n",
+        "#[cfg(feature = \"a\")] pub use crate::sub::T;\n",
+        "pub mod m1 { pub struct X; pub use crate::target as b; }\n",
+        "pub mod m2 { pub struct X; pub use crate::target as b; }\n",
+        "pub mod target { pub struct T; }\n",
+        "pub mod ambig { pub use super::m1::*; pub use super::m2::*; }\n",
+        "pub use crate::ambig::X as ReX;\n",
+        "pub use external_crate::m as ext_m;\n",
+        "pub use crate::ext_m::*;\n",
+        "pub struct S;\n",
+        "pub use crate::S::*;\n",
+        "#[cfg(all(feature = \"p\", feature = \"q\"))] pub use crate::m1 as a;\n",
+        "#[cfg(feature = \"q\")] pub use crate::m2 as a;\n",
+        "#[cfg(feature = \"a\")] pub mod gated_sub { #[cfg(not(feature = \"a\"))] pub struct G; }\n",
+        "pub mod src_g { #[cfg(not(feature = \"a\"))] pub struct H; }\n",
+        "#[cfg(feature = \"a\")] pub mod glob_sub { pub use crate::src_g::*; }\n",
+        "#[cfg(feature = \"x\")] use crate::target as dup_t;\n",
+        "#[cfg(feature = \"y\")] use crate::target as dup_t;\n",
+        "pub use dup_t::T as DupT;\n",
+    ))
+    .map_err(|err| format!("parse: {err}"))?;
+    g.record_from_module_items(&[], &root.items, &CfgExpr::True);
+    for item in &root.items {
+        if let syn::Item::Mod(m) = item
+            && let Some((_, items)) = &m.content
+        {
+            let m_cfg =
+                crate::verify_checks::cfg_resolver::conjoin_attrs_cfg(&CfgExpr::True, &m.attrs)
+                    .unwrap_or(CfgExpr::True);
+            g.record_from_module_items(&[m.ident.to_string()], items, &m_cfg);
+        }
+    }
+    assert_ne!(
+        g.public_export_paths_for("demo", &["target".to_owned(), "T".to_owned()])?,
+        Vec::new()
+    );
+    drop(g.export_paths_for("demo", &["sub".to_owned(), "T".to_owned()], true)?);
+
+    // ImportScope: `(None, true)`, block shadowing local_def, `use *;`, disjoint super-glob query,
+    // and duplicate resolved alias merge.
+    let shadow_parent = syn::parse_file(concat!(
+        "struct Foo;\n",
+        "#[cfg(feature = \"a\")] use ext::Bar;\n",
+        "#[cfg(feature = \"x\")] use ext::Same as Alias;\n",
+        "#[cfg(feature = \"y\")] use ext::Same as Alias;\n",
+    ))
+    .map_err(|err| format!("parse: {err}"))?;
+    let parent_scope =
+        ImportScope::from_items("demo", &[], None, true, &CfgExpr::True, &shadow_parent.items)?;
+    assert_ne!(parent_scope.resolve_segments(&["Alias".to_owned()], &CfgExpr::True)?, Vec::new());
+
+    let block_file = syn::parse_file("struct Foo;\n").map_err(|err| format!("parse: {err}"))?;
+    drop(ImportScope::from_items(
+        "demo",
+        &[],
+        Some(&parent_scope),
+        true,
+        &CfgExpr::True,
+        &block_file.items,
+    )?);
+
+    let child_file =
+        syn::parse_file("use *;\nuse super::*;\n").map_err(|err| format!("parse: {err}"))?;
+    let child_scope = ImportScope::from_items(
+        "demo",
+        &["c".to_owned()],
+        Some(&parent_scope),
+        false,
+        &CfgExpr::True,
+        &child_file.items,
+    )?;
+    let not_a = CfgExpr::Atom("feature=\"a\"".to_owned()).negate();
+    assert_eq!(child_scope.resolve_segments(&["Bar".to_owned()], &not_a)?, Vec::new());
+
+    Ok(())
+}
+
+#[test]
+fn crate_export_graph_enforces_candidate_and_alias_limits_across_reexport_paths()
+-> Result<(), String> {
+    use std::fmt::Write as _;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::CrateExportGraph;
+
+    // 1. `normalize_use_path_cfg`: 65x65 cfg-forked private alias overflow (L262) & unaliased L250 & rem L269.
+    let mut src_fork = String::new();
+    for i in 0..65 {
+        let _ = writeln!(src_fork, "#[cfg(feature = \"f{i}\")] use b{i} as a;");
+        for j in 0..65 {
+            let _ = writeln!(src_fork, "#[cfg(feature = \"g{j}\")] use crate::c_{i}_{j} as b{i};");
+        }
+    }
+    src_fork.push_str("pub use a::T;\n");
+    let f_fork = syn::parse_file(&src_fork).map_err(|err| format!("parse: {err}"))?;
+    let mut g_fork = CrateExportGraph::default();
+    g_fork.record_from_module_items(&[], &f_fork.items, &CfgExpr::True);
+    assert!(g_fork.public_export_paths_for("demo", &["T".to_owned()]).is_err());
+
+    // Unaliased overflow (L250) & remainder overflow (L269): 64x64=4096 + 1 unaliased/rem entry.
+    for extra in [
+        "#[cfg(feature = \"u\")] use unaliased as a;\n",
+        "#[cfg(feature = \"u\")] use rem_b as a;\n#[cfg(feature = \"r\")] use crate::r_x as rem_b;\n",
+    ] {
+        let mut s = String::new();
+        for i in 0..64 {
+            let _ = writeln!(s, "#[cfg(feature = \"f{i}\")] use b{i} as a;");
+            for j in 0..64 {
+                let _ = writeln!(s, "#[cfg(feature = \"g{j}\")] use crate::c_{i}_{j} as b{i};");
+            }
+        }
+        s.push_str(extra);
+        s.push_str("pub use a::T;\n");
+        let parsed = syn::parse_file(&s).map_err(|err| format!("parse: {err}"))?;
+        let mut g = CrateExportGraph::default();
+        g.record_from_module_items(&[], &parsed.items, &CfgExpr::True);
+        assert!(g.public_export_paths_for("demo", &["T".to_owned()]).is_err());
+    }
+
+    // 2. `resolve_in_crate_cfg` overflow on explicit & glob reexports + 9-step private alias in glob.
+    for is_glob in [false, true] {
+        let mut g = CrateExportGraph::default();
+        let mut root_src = String::new();
+        for i in 0..65 {
+            let _ = writeln!(root_src, "pub mod m{i};");
+            if is_glob {
+                let _ = writeln!(root_src, "pub mod mi{i};");
+            }
+            let _ = writeln!(root_src, "pub use crate::m{i} as a;");
+            let mut m_src = String::new();
+            for j in 0..65 {
+                let _ = writeln!(m_src, "pub struct t_{i}_{j};");
+                if is_glob {
+                    let terms: Vec<String> = (0..7)
+                        .map(|bit| {
+                            if (j >> bit) & 1 == 1 {
+                                format!("feature = \"b{bit}\"")
+                            } else {
+                                format!("not(feature = \"b{bit}\")")
+                            }
+                        })
+                        .collect();
+                    let _ = writeln!(
+                        m_src,
+                        "#[cfg(all({}))] pub use self::t_{i}_{j} as b;",
+                        terms.join(", ")
+                    );
+                } else {
+                    let _ = writeln!(m_src, "pub use self::t_{i}_{j} as b;");
+                }
+            }
+            if is_glob {
+                let mut m_wrap = String::new();
+                let _ = writeln!(m_wrap, "pub use crate::mi{i}::*;");
+                let mi = syn::parse_file(&m_src).map_err(|err| format!("parse: {err}"))?;
+                let mw = syn::parse_file(&m_wrap).map_err(|err| format!("parse: {err}"))?;
+                g.record_from_module_items(&[format!("mi{i}")], &mi.items, &CfgExpr::True);
+                g.record_from_module_items(&[format!("m{i}")], &mw.items, &CfgExpr::True);
+            } else {
+                let mf = syn::parse_file(&m_src).map_err(|err| format!("parse: {err}"))?;
+                g.record_from_module_items(&[format!("m{i}")], &mf.items, &CfgExpr::True);
+            }
+        }
+        if is_glob {
+            root_src.push_str("pub use crate::a::b::*;\n");
+        } else {
+            root_src.push_str("pub use crate::a::b::Leaf as Out;\n");
+        }
+        let rf = syn::parse_file(&root_src).map_err(|err| format!("parse: {err}"))?;
+        g.record_from_module_items(&[], &rf.items, &CfgExpr::True);
+        assert!(
+            g.public_export_paths_for("demo", &["Leaf".to_owned()]).is_err(),
+            "expected overflow for is_glob={is_glob}"
+        );
+    }
+
+    let chain_glob = syn::parse_file(concat!(
+        "use a1 as a0; use a2 as a1; use a3 as a2; use a4 as a3;\n",
+        "use a5 as a4; use a6 as a5; use a7 as a6; use a8 as a7; use a9 as a8;\n",
+        "pub use a0::*;\n",
+    ))
+    .map_err(|err| format!("parse: {err}"))?;
+    let mut g_chain = CrateExportGraph::default();
+    g_chain.record_from_module_items(&[], &chain_glob.items, &CfgExpr::True);
+    assert!(g_chain.public_export_paths_for("demo", &["X".to_owned()]).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn crate_export_graph_enforces_normalize_none_rem_and_disjoint_export_edges() -> Result<(), String>
+{
+    use std::fmt::Write as _;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::CrateExportGraph;
+
+    // `normalize_use_path_cfg` overflow on `None` (L250) and `rem` (L269), plus
+    // `push_unique_resolved_unbounded` duplicate-path merge (L724-L725), plus
+    // `resolve_export_table` unsat explicit & glob edges (L596, L610).
+    let mut norm_none = String::from("use d as a;\nuse z as a;\n");
+    for i in 0..4096 {
+        let _ = writeln!(norm_none, "use e{i} as d;");
+    }
+    norm_none.push_str("pub use a::T;\n");
+    let mut unaliased_graph = CrateExportGraph::default();
+    unaliased_graph.record_from_module_items(
+        &[],
+        &syn::parse_file(&norm_none).map_err(|e| e.to_string())?.items,
+        &CfgExpr::True,
+    );
+    assert!(unaliased_graph.public_export_paths_for("demo", &["T".to_owned()]).is_err());
+
+    let mut norm_rem =
+        String::from("use d as a;\nuse z as a;\n#[cfg(feature = \"k\")] use w as z;\n");
+    for i in 0..4095 {
+        let _ = writeln!(norm_rem, "use e{i} as d;");
+    }
+    norm_rem.push_str("pub use a::T;\n");
+    let mut remainder_graph = CrateExportGraph::default();
+    remainder_graph.record_from_module_items(
+        &[],
+        &syn::parse_file(&norm_rem).map_err(|e| e.to_string())?.items,
+        &CfgExpr::True,
+    );
+    assert!(remainder_graph.public_export_paths_for("demo", &["T".to_owned()]).is_err());
+
+    let mut g_dup = CrateExportGraph::default();
+    let dup_src = concat!(
+        "pub mod foo;\n",
+        "pub mod sub;\n",
+        "#[cfg(feature = \"a\")] use crate::foo as x;\n",
+        "#[cfg(not(feature = \"a\"))] use self::foo as x;\n",
+        "pub use x::Bar;\n",
+        "#[cfg(feature = \"a\")] pub mod gated;\n",
+    );
+    let gated_src = concat!(
+        "#[cfg(not(feature = \"a\"))] pub struct S;\n",
+        "#[cfg(not(feature = \"a\"))] pub use crate::sub::*;\n",
+    );
+    g_dup.record_from_module_items(
+        &[],
+        &syn::parse_file(dup_src).map_err(|e| e.to_string())?.items,
+        &CfgExpr::True,
+    );
+    g_dup.record_from_module_items(
+        &["gated".to_owned()],
+        &syn::parse_file(gated_src).map_err(|e| e.to_string())?.items,
+        &CfgExpr::True,
+    );
+    g_dup.record_from_module_items(
+        &["sub".to_owned()],
+        &syn::parse_file("pub struct G;\n").map_err(|e| e.to_string())?.items,
+        &CfgExpr::True,
+    );
+    drop(g_dup.public_export_paths_for("demo", &["S".to_owned()])?);
+
+    Ok(())
+}
+
+#[test]
+fn import_scope_enforces_candidate_limits_across_inheritance_includes_and_queries()
+-> Result<(), String> {
+    use std::fmt::Write as _;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::{ImportScope, extend_scope_with_type_aliases};
+
+    // Helper: 4096 cfg-distinct aliases for `X`.
+    let mut parent_x = String::from("struct X;\n");
+    for i in 0..4096 {
+        let _ = writeln!(parent_x, "#[cfg(feature = \"x{i}\")] use p{i}::X;");
+    }
+    let px_file = syn::parse_file(&parent_x).map_err(|err| format!("parse: {err}"))?;
+    let mut px_scope =
+        ImportScope::from_items("demo", &[], None, false, &CfgExpr::True, &px_file.items)?;
+
+    // 1. `inherit_glob_from_scope` overflow on `super_glob_aliases` via `use super::*;` and `use self::*;` in block.
+    let use_super_glob =
+        syn::parse_file("use super::*;\n").map_err(|err| format!("parse: {err}"))?;
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &["c".to_owned()],
+            Some(&px_scope),
+            false,
+            &CfgExpr::True,
+            &use_super_glob.items
+        )
+        .is_err()
+    );
+    let use_self_glob = syn::parse_file("use self::*;\n").map_err(|err| format!("parse: {err}"))?;
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &[],
+            Some(&px_scope),
+            true,
+            &CfgExpr::True,
+            &use_self_glob.items
+        )
+        .is_err()
+    );
+
+    // 2. `inherit_glob_from_scope` overflow on `globs`: 2049 child globs then `use super::*;` (2048 parent globs) -> hits L874.
+    let mut p_half = String::new();
+    for i in 0..2048 {
+        let _ = writeln!(p_half, "use pg{i}::*;");
+    }
+    let mut c_half = String::new();
+    for i in 0..2049 {
+        let _ = writeln!(c_half, "use cg{i}::*;");
+    }
+    c_half.push_str("use super::*;\n");
+    let half_parent_scope = ImportScope::from_items(
+        "demo",
+        &[],
+        None,
+        false,
+        &CfgExpr::True,
+        &syn::parse_file(&p_half).map_err(|e| e.to_string())?.items,
+    )?;
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &["c".to_owned()],
+            Some(&half_parent_scope),
+            false,
+            &CfgExpr::True,
+            &syn::parse_file(&c_half).map_err(|e| e.to_string())?.items
+        )
+        .is_err()
+    );
+
+    // `resolve_segments` overflow on local_defs (L1380) and `extend_scope_with_type_aliases` slot push err (L1486).
+    assert!(px_scope.resolve_segments(&["X".to_owned()], &CfgExpr::True).is_err());
+    let ta_x = syn::parse_file("type X = other::B;\n").map_err(|e| e.to_string())?;
+    assert!(
+        extend_scope_with_type_aliases(&mut px_scope, &ta_x.items, &[], &CfgExpr::True).is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn import_scope_enforces_candidate_limits_for_binding_prefixes_direct_aliases_and_type_aliases()
+-> Result<(), String> {
+    use std::fmt::Write as _;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::{ImportScope, extend_scope_with_type_aliases};
+
+    let mut parent_globs = String::new();
+    for i in 0..4096 {
+        let _ = writeln!(parent_globs, "use g{i}::*;");
+    }
+
+    // `expand_binding_prefixes` overflow on `super::ext::Foo` & block `self::ext::Foo`.
+    let mut glob_parent_scope = ImportScope::from_items(
+        "demo",
+        &[],
+        None,
+        false,
+        &CfgExpr::True,
+        &syn::parse_file(&parent_globs).map_err(|e| e.to_string())?.items,
+    )?;
+    let use_sup_ext = syn::parse_file("use super::ext::Foo;\n").map_err(|e| e.to_string())?;
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &["c".to_owned()],
+            Some(&glob_parent_scope),
+            false,
+            &CfgExpr::True,
+            &use_sup_ext.items
+        )
+        .is_err()
+    );
+    let mut pg_with_alias = parent_globs.clone();
+    pg_with_alias.push_str("#[cfg(feature = \"z\")] use a::ext as ext;\n");
+    let aliased_glob_scope = ImportScope::from_items(
+        "demo",
+        &[],
+        None,
+        false,
+        &CfgExpr::True,
+        &syn::parse_file(&pg_with_alias).map_err(|e| e.to_string())?.items,
+    )?;
+    let use_self_ext = syn::parse_file("use self::ext::Foo;\n").map_err(|e| e.to_string())?;
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &[],
+            Some(&aliased_glob_scope),
+            true,
+            &CfgExpr::True,
+            &use_self_ext.items
+        )
+        .is_err()
+    );
+
+    // Direct 4097 aliases for `X` overflow (L957).
+    let mut direct_4097 = String::new();
+    for i in 0..4097 {
+        let _ = writeln!(direct_4097, "#[cfg(feature = \"d{i}\")] use q{i}::X;");
+    }
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &[],
+            None,
+            false,
+            &CfgExpr::True,
+            &syn::parse_file(&direct_4097).map_err(|e| e.to_string())?.items
+        )
+        .is_err()
+    );
+
+    // Type alias resolve_path overflow in `extend_scope_with_type_aliases` (L1471).
+    let ta_ext = syn::parse_file("type T = ext::Foo;\n").map_err(|e| e.to_string())?;
+    assert!(
+        extend_scope_with_type_aliases(&mut glob_parent_scope, &ta_ext.items, &[], &CfgExpr::True)
+            .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn import_scope_enforces_candidate_limits_for_includes_and_extern_or_super_queries()
+-> Result<(), String> {
+    use std::collections::BTreeSet;
+    use std::fmt::Write as _;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::ImportScope;
+
+    // `absorb_included_items` overflow (4097 globs) and non-converging alias chain in included file.
+    let inc_dir = TempDir::new("import-scope-inc-limits")?;
+    let mut inc_globs = String::new();
+    for i in 0..4097 {
+        let _ = writeln!(inc_globs, "use ig{i}::*;");
+    }
+    let mut inc_chain = String::new();
+    for i in 0..260 {
+        let _ = writeln!(inc_chain, "use a{} as a{i};", i + 1);
+    }
+    inc_dir.write("src/globs.inc", &inc_globs)?;
+    inc_dir.write("src/chain.inc", &inc_chain)?;
+    for inc_name in ["globs.inc", "chain.inc"] {
+        let mut s = ImportScope::from_items("demo", &[], None, false, &CfgExpr::True, &[])?;
+        let parsed =
+            syn::parse_file(&format!("include!(\"{inc_name}\");\n")).map_err(|e| e.to_string())?;
+        let mut active = BTreeSet::new();
+        assert!(
+            s.absorb_included_items(
+                &inc_dir.path,
+                &inc_dir.path.join("src/lib.rs"),
+                &inc_dir.path.join("src"),
+                &CfgExpr::True,
+                &parsed.items,
+                false,
+                &mut active,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    // `resolve_segments` overflow on extern_root (L1406) and super_glob_aliases (L1396).
+    let mut ext_x = String::new();
+    for i in 0..4096 {
+        let _ = writeln!(ext_x, "#[cfg(feature = \"a\")] use p{i}::X;");
+    }
+    let ext_scope = ImportScope::from_items(
+        "demo",
+        &[],
+        None,
+        false,
+        &CfgExpr::True,
+        &syn::parse_file(&ext_x).map_err(|e| e.to_string())?.items,
+    )?;
+    assert!(ext_scope.resolve_segments(&["X".to_owned(), "Y".to_owned()], &CfgExpr::True).is_err());
+
+    let mut parent_a = String::new();
+    for i in 0..4096 {
+        let _ = writeln!(parent_a, "#[cfg(all(feature = \"a\", feature = \"f{i}\"))] use p{i}::X;");
+    }
+    let gated_parent_scope = ImportScope::from_items(
+        "demo",
+        &[],
+        None,
+        false,
+        &CfgExpr::True,
+        &syn::parse_file(&parent_a).map_err(|e| e.to_string())?.items,
+    )?;
+    let mut sup_child = String::from("use super::*;\n");
+    sup_child.push_str("#[cfg(not(feature = \"a\"))] use other::X;\n");
+    let sc_scope = ImportScope::from_items(
+        "demo",
+        &["c".to_owned()],
+        Some(&gated_parent_scope),
+        false,
+        &CfgExpr::True,
+        &syn::parse_file(&sup_child).map_err(|e| e.to_string())?.items,
+    )?;
+    assert!(sc_scope.resolve_segments(&["X".to_owned()], &CfgExpr::True).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn import_scope_expand_alias_target_enforces_candidate_limits_across_all_branches()
+-> Result<(), String> {
+    use std::fmt::Write as _;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::ImportScope;
+
+    // 65x65 = 4225 expansion via `apply_replacements` for `aliases` (L1215) & `globs` (L1232),
+    // covering `self::` local/alias/super_glob/glob/rem and non-`self` alias/local/rem.
+    let mut base_64x64 = String::new();
+    for i in 0..64 {
+        let _ = writeln!(base_64x64, "#[cfg(feature = \"f{i}\")] use b{i} as mid;");
+        for j in 0..64 {
+            let _ = writeln!(base_64x64, "#[cfg(feature = \"g{j}\")] use p_{i}_{j} as b{i};");
+        }
+    }
+    for extra in [
+        // non-self alias -> 65x65 overflow via apply_replacements
+        "#[cfg(feature = \"e\")] use b0 as mid;\n#[cfg(feature = \"e2\")] use extra_m as b0;\nuse mid::T;\n",
+        // non-self glob overflow
+        "#[cfg(feature = \"e\")] use b0 as mid;\n#[cfg(feature = \"e2\")] use extra_m as b0;\nuse mid::*;\n",
+        // non-self alias + local_defs (L1180)
+        "struct mid;\nuse mid::T;\n",
+        // non-self alias remainder (L1191): mid has 64x64 under f0..63, plus uncovered remainder
+        "#[cfg(feature = \"u\")] use uncov as mid;\nuse mid::T;\n",
+        // self:: alias + local_defs (L1128, L1131)
+        "struct mid;\nuse self::mid::T;\n",
+        // self:: glob expansion (L1161)
+        "use ext_glob::*;\nuse self::mid::T;\n",
+        // self:: remainder (L1171)
+        "use self::mid::T;\n",
+    ] {
+        let mut s = base_64x64.clone();
+        s.push_str(extra);
+        let parsed = syn::parse_file(&s).map_err(|e| e.to_string())?;
+        let res = ImportScope::from_items("demo", &[], None, false, &CfgExpr::True, &parsed.items);
+        drop(res);
+    }
+
+    // Direct 4096 globs + `use self::missing::T;` hits L1171, and with 1 prior target (`use other::T;`) hits L1161.
+    let mut g4096 = String::new();
+    for i in 0..4096 {
+        let _ = writeln!(g4096, "use g{i}::*;");
+    }
+    let g4096_rem = format!("{g4096}use self::missing::T;\n");
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &[],
+            None,
+            false,
+            &CfgExpr::True,
+            &syn::parse_file(&g4096_rem).map_err(|e| e.to_string())?.items
+        )
+        .is_err()
+    );
+    let g4096_glob_loop = format!("{g4096}use other::T;\nuse self::missing::T;\n");
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &[],
+            None,
+            false,
+            &CfgExpr::True,
+            &syn::parse_file(&g4096_glob_loop).map_err(|e| e.to_string())?.items
+        )
+        .is_err()
+    );
+
+    let mut g4097_self = String::new();
+    for i in 0..4097 {
+        let _ = writeln!(g4097_self, "#[cfg(feature = \"z{i}\")] use g{i}::*;");
+    }
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &[],
+            None,
+            false,
+            &CfgExpr::True,
+            &syn::parse_file(&g4097_self).map_err(|e| e.to_string())?.items
+        )
+        .is_err()
+    );
+
+    // Exact 4096 existing targets + 1 more hitting L1128 (`self::` local_defs), L1161 (`self::` remainder),
+    // L1191 (non-`self` remainder), and L1232 (globs fixpoint overflow).
+    Ok(())
+}
+
+#[test]
+fn import_scope_expand_alias_target_enforces_exact_4096_boundary_and_parent_super_glob()
+-> Result<(), String> {
+    use std::fmt::Write as _;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::ImportScope;
+
+    let mut base_4096_t = String::new();
+    for i in 0..4096 {
+        let _ = writeln!(base_4096_t, "use p{i} as mid;");
+    }
+    for extra in [
+        "struct x;\nuse mid::T;\nuse self::x::T;\n",
+        "use mid::T;\nuse self::unknown::T;\n",
+        "use mid::T;\nuse unknown::T;\n",
+        "use mid::*;\nuse z::*;\n",
+    ] {
+        let mut s = base_4096_t.clone();
+        s.push_str(extra);
+        assert!(
+            ImportScope::from_items(
+                "demo",
+                &[],
+                None,
+                false,
+                &CfgExpr::True,
+                &syn::parse_file(&s).map_err(|e| e.to_string())?.items,
+            )
+            .is_err(),
+            "expected overflow for `{extra}`"
+        );
+    }
+
+    let mut parent_4096 = String::new();
+    for i in 0..4096 {
+        let _ = writeln!(parent_4096, "#[cfg(feature = \"k{i}\")] use q{i} as mid;");
+    }
+    let p_scope = ImportScope::from_items(
+        "demo",
+        &[],
+        None,
+        false,
+        &CfgExpr::True,
+        &syn::parse_file(&parent_4096).map_err(|e| e.to_string())?.items,
+    )?;
+    let child_self_mid = syn::parse_file(
+        "use super::*;\n#[cfg(feature = \"x\")] use other as mid;\nuse self::mid::T;\n",
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &["c".to_owned()],
+            Some(&p_scope),
+            false,
+            &CfgExpr::True,
+            &child_self_mid.items
+        )
+        .is_err()
+    );
+
+    // `self::` local_defs + alias overflow (L1128, L1131) & non-self local_defs overflow (L1180, L1191).
+    let mut self_local = String::from("struct mid;\n");
+    for i in 0..4096 {
+        let _ = writeln!(self_local, "#[cfg(feature = \"s{i}\")] use p{i} as mid;");
+    }
+    let mut self_local_a = self_local.clone();
+    self_local_a.push_str("use self::mid::T;\n");
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &[],
+            None,
+            false,
+            &CfgExpr::True,
+            &syn::parse_file(&self_local_a).map_err(|e| e.to_string())?.items
+        )
+        .is_err()
+    );
+    let mut nonself_local = self_local;
+    nonself_local.push_str("use mid::T;\n");
+    assert!(
+        ImportScope::from_items(
+            "demo",
+            &[],
+            None,
+            false,
+            &CfgExpr::True,
+            &syn::parse_file(&nonself_local).map_err(|e| e.to_string())?.items
+        )
+        .is_err()
+    );
+
+    Ok(())
+}

@@ -2332,3 +2332,425 @@ fn composition_root_scanner_formats_non_path_impl_self_types() -> Result<(), Str
 
     Ok(())
 }
+
+#[test]
+fn composition_root_catalog_covers_alias_edges_and_error_propagation() -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "demo-rt",
+        type_name: "MyPort",
+        defining_file: "crates/demo-rt/src/lib.rs",
+        implemented_ports: &[],
+    }];
+
+    // 1. Positive edge cases in defining file:
+    //    - `mod helper { pub struct Other; }`, `enum OtherEnum { A }` before `MyPort` (L1082, L1153, L1156)
+    //    - `type Alias = self::MyPort;` (L787-789)
+    //    - `use super::Foo; use super::*; use crate::MyPort; use crate::*;` (L831-846)
+    //    - `use self::MyPort as PortAlias;` (L950)
+    //    - `impl <Wrapper as HasTarget>::Target {}` (L978)
+    //    - consumer `<MyPort as self::UnknownTrait>::foo()` rejected (L131/L138)
+    let dir = TempDir::new("comp-root-catalog-edges")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "mod helper { pub struct Other; }\n",
+            "enum OtherEnum { A }\n",
+            "pub struct MyPort;\n",
+            "use super::Foo;\n",
+            "use super::*;\n",
+            "use crate::MyPort;\n",
+            "use crate::OtherAlias;\n",
+            "use crate::*;\n",
+            "use self::*;\n",
+            "use self::MyPort as PortAlias;\n",
+            "type Alias = self::MyPort;\n",
+            "type OtherAlias = MyPort;\n",
+            "type A = Foo;\n",
+            "type B = MyPort;\n",
+            "type C = UnknownFromGlob;\n",
+            "struct Wrapper;\n",
+            "trait HasTarget { type Target; }\n",
+            "impl <Wrapper as HasTarget>::Target {}\n",
+            "impl MyPort {\n",
+            "    pub fn make() -> Alias { MyPort }\n",
+            "    pub fn make_alias() -> PortAlias { MyPort }\n",
+            "    pub fn make_glob() -> C { MyPort }\n",
+            "    pub fn make_direct() -> OtherAlias { MyPort }\n",
+            "}\n",
+        ),
+    )?;
+    dir.write("crates/demo-consumer/Cargo.toml", "[package]\nname = \"demo-consumer\"\n")?;
+    dir.write(
+        "crates/demo-consumer/src/lib.rs",
+        "pub fn bad() { let _ = <demo_rt::MyPort as self::UnknownTrait>::foo(); }\n",
+    )?;
+    assert!(super::check_composition_root_isolation_with(&dir.path, &concrete, &[]).is_err());
+
+    // 2. Catalog error propagation: inline mod missing include (L284, L520), bad syntax include (L327, L561),
+    //    export depth overflow on lib & bin (L372, L373), invalid Cargo.toml (L590), 9-step alias in root & nested mod (L646, L1124, L1137, L659),
+    //    4096-glob resolve overflow on trait impl (L1007, L1111, L659).
+    let mut chain = String::new();
+    for i in 0..260 {
+        let _ = writeln!(chain, "use a{} as a{i};", i + 1);
+    }
+    let mut g4096 = String::from("pub struct MyPort;\n");
+    for i in 0..4096 {
+        let _ = writeln!(g4096, "use g{i}::*;");
+    }
+    g4096.push_str("impl ext::MyTrait for MyPort { fn f(&self) {} }\n");
+
+    let err_dir = TempDir::new("comp-root-catalog-errs")?;
+    err_dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    err_dir.write("crates/demo-rt/src/bad_inc.rs", "pub fn (\n")?;
+    for bad_lib in [
+        "pub struct MyPort;\nmod inner { include!(\"missing.rs\"); }\n".to_owned(),
+        "pub struct MyPort;\ninclude!(\"bad_inc.rs\");\n".to_owned(),
+        "pub struct MyPort;\npub mod a { pub use super as b; }\n".to_owned(),
+        format!("pub struct MyPort;\n{chain}"),
+        format!("pub struct MyPort;\nmod outer {{ mod inner {{ {chain} }} }}\n"),
+        g4096,
+    ] {
+        err_dir.write("crates/demo-rt/src/lib.rs", &bad_lib)?;
+        assert!(
+            super::check_composition_root_isolation_with(&err_dir.path, &concrete, &[]).is_err(),
+            "expected catalog error"
+        );
+    }
+
+    // Bin-only crate with private export cycle (L373).
+    let bin_dir = TempDir::new("comp-root-catalog-bin-cyc")?;
+    bin_dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    bin_dir
+        .write("crates/demo-rt/src/main.rs", "pub struct MyPort;\nmod a { use super as b; }\n")?;
+    let bin_concrete = [super::ConcreteRealWorldPort {
+        crate_name: "demo-rt",
+        type_name: "MyPort",
+        defining_file: "crates/demo-rt/src/main.rs",
+        implemented_ports: &[],
+    }];
+    assert!(
+        super::check_composition_root_isolation_with(&bin_dir.path, &bin_concrete, &[]).is_err()
+    );
+
+    // Invalid Cargo.toml during defining-file discovery (L590) and export catalog building (L353).
+    Ok(())
+}
+
+#[test]
+fn composition_root_catalog_rejects_invalid_manifests_separate_export_errors_and_locked_bins()
+-> Result<(), String> {
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "demo-rt",
+        type_name: "MyPort",
+        defining_file: "crates/demo-rt/src/lib.rs",
+        implemented_ports: &[],
+    }];
+
+    let bad_toml = TempDir::new("comp-root-catalog-bad-toml")?;
+    bad_toml.write("crates/demo-rt/Cargo.toml", "bad = = =")?;
+    bad_toml.write("crates/demo-rt/src/lib.rs", "pub struct MyPort;\n")?;
+    assert!(super::check_composition_root_isolation_with(&bad_toml.path, &concrete, &[]).is_err());
+    let mut ports_by_crate = std::collections::BTreeMap::new();
+    ports_by_crate.insert("demo-rt", concrete.to_vec());
+    assert!(
+        super::super::composition_root::build_concrete_port_catalog(
+            &bad_toml.path,
+            &[("demo-rt".to_owned(), bad_toml.path.join("crates/demo-rt"))],
+            std::collections::BTreeMap::new(),
+            &ports_by_crate,
+        )
+        .is_err()
+    );
+
+    // Export catalog errors when defining file is separate & clean (L284, L327).
+    let sep_concrete = [super::ConcreteRealWorldPort {
+        crate_name: "demo-rt",
+        type_name: "MyPort",
+        defining_file: "crates/demo-rt/src/port.rs",
+        implemented_ports: &[],
+    }];
+    let sep_dir = TempDir::new("comp-root-catalog-sep-errs")?;
+    sep_dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    sep_dir.write("crates/demo-rt/src/port.rs", "pub struct MyPort;\n")?;
+    sep_dir.write("crates/demo-rt/src/bad_inc.rs", "pub fn (\n")?;
+    for bad_lib in [
+        "pub mod port;\nmod inner { include!(\"missing.rs\"); }\n",
+        "pub mod port;\ninclude!(\"bad_inc.rs\");\n",
+    ] {
+        sep_dir.write("crates/demo-rt/src/lib.rs", bad_lib)?;
+        let mut sep_ports = std::collections::BTreeMap::new();
+        sep_ports.insert("demo-rt", sep_concrete.to_vec());
+        assert!(
+            super::super::composition_root::build_concrete_port_catalog(
+                &sep_dir.path,
+                &[("demo-rt".to_owned(), sep_dir.path.join("crates/demo-rt"))],
+                std::collections::BTreeMap::new(),
+                &sep_ports,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Unreadable src/bin in port-owning package (L353).
+        let locked = TempDir::new("comp-root-catalog-locked-bin")?;
+        locked.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        locked.write("crates/demo-rt/src/lib.rs", "pub struct MyPort;\n")?;
+        let bdir = locked.path.join("crates/demo-rt/src/bin");
+        fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+        fs::set_permissions(&bdir, fs::Permissions::from_mode(0o000)).map_err(|e| e.to_string())?;
+        let res = super::check_composition_root_isolation_with(&locked.path, &concrete, &[]);
+        fs::set_permissions(&bdir, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        assert!(res.is_err());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_scanner_covers_branches_visitor_stops_and_macro_edges() -> Result<(), String> {
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "demo-rt",
+        type_name: "MyPort",
+        defining_file: "crates/demo-rt/src/port.rs",
+        implemented_ports: &[],
+    }];
+    let port_manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    // Clean scanner edge cases: disjoint same-crate cfg (L168), leading-colon expr/type (L192, L230),
+    // `impl NonPort { Self {} }` (L232), `impl ClockPort for <Wrap as Assoc>::Item` (L311, L366),
+    // `impl ClockPort for crate::MyImpl` (L312), `impl self::UnknownTrait for MyPort` (L333),
+    // `impl core::fmt::Debug for MyType` (L347), `#[cfg(test)] struct Local;` (L575),
+    // `_ = 1;` Expr::Infer (L886), `dsl!(let $x + = 1)` spacing alone (L1007).
+    let dir = TempDir::new("comp-root-scanner-clean")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "#[cfg(feature = \"a\")] pub mod port;\n",
+            "#[cfg(not(feature = \"a\"))]\n",
+            "pub fn ok_disjoint() { let _ = crate::port::MyPort::new(); }\n",
+        ),
+    )?;
+    dir.write(
+        "crates/demo-rt/src/port.rs",
+        "pub struct MyPort;\nimpl MyPort { pub fn new() -> Self { Self } }\n",
+    )?;
+    dir.write("crates/demo-consumer/Cargo.toml", "[package]\nname = \"demo-consumer\"\n")?;
+    dir.write(
+        "crates/demo-consumer/src/lib.rs",
+        concat!(
+            "pub struct NonPort;\n",
+            "impl NonPort { pub fn f() { let _ = Self {}; } }\n",
+            "pub struct MyImpl;\n",
+            "pub struct Wrap;\n",
+            "pub trait Assoc { type Item; }\n",
+            "impl core::fmt::Debug for MyImpl {}\n",
+            "impl demo_rt::ClockPort for crate::MyImpl {}\n",
+            "impl demo_rt::ClockPort for <Wrap as Assoc>::Item {}\n",
+            "impl self::UnknownTrait for demo_rt::port::MyPort {}\n",
+            "pub fn misc() {\n",
+            "    #[cfg(test)] struct Local;\n",
+            "    let _ = ::core::option::Option::<u8>::None;\n",
+            "    let _ = ::other_crate::Other {};\n",
+            "    _ = 1;\n",
+            "    dsl!(let $x + = 1);\n",
+            "}\n",
+        ),
+    )?;
+    let exempt = [
+        super::ExemptPortImplementation {
+            crate_name: "demo-consumer",
+            type_name: "MyImpl",
+            port_trait: "ClockPort",
+            rationale: "test",
+        },
+        super::ExemptPortImplementation {
+            crate_name: "demo-consumer",
+            type_name: "<non-path>",
+            port_trait: "ClockPort",
+            rationale: "test",
+        },
+    ];
+    assert_eq!(
+        super::check_composition_root_isolation_with_classification(
+            &dir.path,
+            &concrete,
+            &[],
+            &port_manifest,
+            &exempt,
+        ),
+        Ok(())
+    );
+
+    // Mid-expression violation short-circuits: second top-level item (L253), visit_block (L674),
+    // visit_arm (L695), visit_field_value (L707), visit_macro (L833), second macro group (L918).
+    for viol in [
+        "pub fn a() { demo_rt::port::MyPort::new(); }\npub fn b() {}\n",
+        "pub fn a() { if demo_rt::port::MyPort::new() { let x = 1; let _ = x; } }\n",
+        "pub fn a() { match demo_rt::port::MyPort::new() { _ => {} } }\n",
+        "pub struct W { a: u8, b: u8 }\npub fn a() { let _ = W { a: demo_rt::port::MyPort::new(), b: 1 }; }\n",
+        "pub fn a() { let _ = (demo_rt::port::MyPort::new(), my_mac!(1)); }\n",
+        "pub fn a() { let _ = demo_rt::port::MyPort::new() as my_mac!(u8); }\n",
+        "pub fn a() { dsl!(@bad (demo_rt::port::MyPort::new()) (demo_rt::port::MyPort::new())); }\n",
+        "pub fn a() { let _ = demo_rt::port::MyPort {}; }\n",
+    ] {
+        dir.write("crates/demo-consumer/src/lib.rs", viol)?;
+        assert!(
+            super::check_composition_root_isolation_with(&dir.path, &concrete, &[]).is_err(),
+            "expected violation for `{viol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_scanner_propagates_all_include_alias_and_glob_overflow_errors()
+-> Result<(), String> {
+    use std::fmt::Write as _;
+
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "demo-rt",
+        type_name: "MyPort",
+        defining_file: "crates/demo-rt/src/lib.rs",
+        implemented_ports: &[],
+    }];
+    let port_manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    let dir = TempDir::new("comp-root-scanner-errs")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\npub struct MyPort;\n")?;
+    dir.write("crates/demo-consumer/Cargo.toml", "[package]\nname = \"demo-consumer\"\n")?;
+
+    let mut chain = String::new();
+    for i in 0..260 {
+        let _ = writeln!(chain, "use a{} as a{i};", i + 1);
+    }
+    let mut g4096 = String::new();
+    for i in 0..4096 {
+        let _ = writeln!(g4096, "use g{i}::*;");
+    }
+
+    for bad_consumer in [
+        // 4096-glob resolve overflows across file, impl, expr, struct, mod, block, macro
+        format!("{g4096}type A = ext::T;\n"),
+        format!("{g4096}impl ext::T {{}}\n"),
+        format!("{g4096}impl ext::T for () {{}}\n"),
+        format!("{g4096}use demo_rt::MyPort;\nimpl ext::T for MyPort {{}}\n"),
+        format!("{g4096}pub fn f() {{ let _ = (<ext::T>::foo(), 1); }}\n"),
+        format!(
+            "{g4096}use demo_rt::MyPort;\npub fn f() {{ let _ = <MyPort as ext::T>::foo(); }}\n"
+        ),
+        format!("{g4096}pub fn f() {{ let _ = ext::T {{}}; }}\n"),
+        format!("mod inner {{ {g4096}type A = ext::T; }}\n"),
+        format!("pub fn f() {{ {g4096}type A = ext::T; }}\n"),
+        format!("my_mac!(#![allow(unused)] {g4096}type A = ext::T;);\n"),
+        // Include / #[path] / 9-step alias propagation across every item, stmt, expr, and macro form
+        "const C: () = { include!(\"missing.rs\"); };\n".to_owned(),
+        "static S: () = { include!(\"missing.rs\"); };\n".to_owned(),
+        "trait T { fn f() { include!(\"missing.rs\"); } }\n".to_owned(),
+        "trait T { const C: () = { include!(\"missing.rs\"); }; }\n".to_owned(),
+        "trait T { include!(\"missing.rs\"); }\n".to_owned(),
+        "struct Foo; impl Foo { fn f() { include!(\"missing.rs\"); } }\n".to_owned(),
+        "struct Foo; impl Foo { const C: () = { include!(\"missing.rs\"); }; }\n".to_owned(),
+        "struct Foo; impl Foo { include!(\"missing.rs\"); }\n".to_owned(),
+        "#[path = 123] mod inner {}\n".to_owned(),
+        format!("mod inner {{ {chain} }}\n"),
+        "mod inner { include!(\"missing.rs\"); }\n".to_owned(),
+        "mod inner { fn f() { include!(\"missing.rs\"); } }\n".to_owned(),
+        "#[path = 123] mod sub;\n".to_owned(),
+        format!("pub fn f() {{ {chain} }}\n"),
+        "pub fn f() { include!(\"missing.rs\"); }\n".to_owned(),
+        "pub fn f(y: Option<u8>) { let Some(_) = y else { include!(\"missing.rs\"); return; }; }\n"
+            .to_owned(),
+        "pub fn f() { fn inner() { include!(\"missing.rs\"); } }\n".to_owned(),
+        "pub fn f() { let _ = ({ include!(\"missing.rs\"); }, 1); }\n".to_owned(),
+        "pub fn f() { ({ include!(\"missing.rs\"); }, 1); }\n".to_owned(),
+        "pub fn f() { my_mac!(include!(\"missing.rs\")); }\n".to_owned(),
+        "my_mac!(include!(\"missing.rs\"));\n".to_owned(),
+        "my_mac!(include!(\"missing.rs\"); 2);\n".to_owned(),
+        "my_mac!(1; include!(\"missing.rs\"));\n".to_owned(),
+        format!("my_mac!(#![allow(unused)] {chain});\n"),
+        "dsl!(include!(\"missing.rs\") => @bad);\n".to_owned(),
+        "dsl!(@bad => include!(\"missing.rs\"));\n".to_owned(),
+        "dsl!(include!(\"missing.rs\") = @bad);\n".to_owned(),
+        "dsl!(let $x = include!(\"missing.rs\"));\n".to_owned(),
+        "dsl!(@bad (include!(\"missing.rs\")));\n".to_owned(),
+        "macro_rules! m { () => { include!(\"missing.rs\") }; }\n".to_owned(),
+    ] {
+        dir.write("crates/demo-consumer/src/lib.rs", &bad_consumer)?;
+        assert!(
+            super::check_composition_root_isolation_with_classification(
+                &dir.path,
+                &concrete,
+                &[],
+                &port_manifest,
+                &[],
+            )
+            .is_err(),
+            "expected scanner error for case: {bad_consumer}"
+        );
+    }
+
+    // `impl ext::T for MyPort` with empty `port_manifest` (record_port_impls = false) hits L377.
+    dir.write(
+        "crates/demo-consumer/src/lib.rs",
+        &format!("{g4096}use demo_rt::MyPort;\nimpl ext::T for MyPort {{}}\n"),
+    )?;
+    assert!(super::check_composition_root_isolation_with(&dir.path, &concrete, &[]).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn composition_root_scanner_handles_malformed_and_trailing_repeat_macro_tokens()
+-> Result<(), String> {
+    let concrete = [super::ConcreteRealWorldPort {
+        crate_name: "demo-rt",
+        type_name: "MyPort",
+        defining_file: "crates/demo-rt/src/lib.rs",
+        implemented_ports: &[],
+    }];
+    let port_manifest = [super::PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: super::PublicTraitKind::Port,
+    }];
+
+    let dir = TempDir::new("comp-root-scanner-repeat-mac")?;
+    dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dir.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\npub struct MyPort;\n")?;
+    dir.write("crates/demo-consumer/Cargo.toml", "[package]\nname = \"demo-consumer\"\n")?;
+
+    for ok_mac in ["my_mac!(1; let);\n", "my_mac!(1; 2 3);\n"] {
+        dir.write("crates/demo-consumer/src/lib.rs", ok_mac)?;
+        assert_eq!(
+            super::check_composition_root_isolation_with_classification(
+                &dir.path,
+                &concrete,
+                &[],
+                &port_manifest,
+                &[],
+            ),
+            Ok(())
+        );
+    }
+
+    Ok(())
+}

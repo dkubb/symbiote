@@ -960,3 +960,223 @@ fn port_parity_covers_macro_safety_cycles_verus_and_io_errors() -> Result<(), St
 
     Ok(())
 }
+
+#[test]
+fn port_parity_covers_duplicate_traits_macro_edges_and_sim_error_propagation() -> Result<(), String>
+{
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+
+    let clock_manifest = [PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: PublicTraitKind::Port,
+    }];
+
+    // 1. Malformed Cargo.toml in crates/ fails discover_package_dirs (L171).
+    let bad_toml = TempDir::new("port-parity-bad-toml")?;
+    bad_toml.write("crates/bad/Cargo.toml", "bad = = =")?;
+    assert!(check_port_parity_with(&bad_toml.path, &clock_manifest).is_err());
+
+    // 2. Duplicate pub trait across two files (L185 F) and same file via two #[path] mods (L187 F).
+    let dup = TempDir::new("port-parity-dup")?;
+    dup.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    dup.write("crates/demo-rt/src/lib.rs", "pub mod a; pub mod b;\n")?;
+    dup.write("crates/demo-rt/src/a.rs", "pub trait ClockPort {}\n")?;
+    dup.write("crates/demo-rt/src/b.rs", "pub trait ClockPort {}\n")?;
+    assert!(check_port_parity_with(&dup.path, &clock_manifest).is_err());
+
+    dup.write(
+        "crates/demo-rt/src/lib.rs",
+        "#[path = \"a.rs\"] pub mod m1;\n#[path = \"a.rs\"] pub mod m2;\n",
+    )?;
+    assert!(check_port_parity_with(&dup.path, &clock_manifest).is_err());
+
+    // 3. Disjoint-cfg internal trait lookup (L329 F), `build_port_trait_catalog` export-depth errors (L403, L410) & manifest error (L678).
+    let cat_dir = TempDir::new("port-parity-cat")?;
+    cat_dir.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    cat_dir
+        .write("crates/demo-rt/src/lib.rs", "#[cfg(feature = \"a\")] pub trait ClockPort {}\n")?;
+    let catalog = super::super::port_parity::build_port_trait_catalog(
+        &[("demo-rt".to_owned(), cat_dir.path.join("crates/demo-rt"))],
+        &clock_manifest,
+    )?;
+    let not_a = CfgExpr::Atom("feature=\"a\"".to_owned()).negate();
+    assert!(
+        catalog
+            .match_resolved_trait(
+                "demo_rt",
+                &["demo_rt".to_owned(), "ClockPort".to_owned()],
+                &not_a
+            )
+            .is_none()
+    );
+
+    cat_dir.write(
+        "crates/demo-rt/src/lib.rs",
+        "pub trait ClockPort {}\npub mod a { pub use super as b; }\n",
+    )?;
+    assert!(
+        super::super::port_parity::build_port_trait_catalog(
+            &[("demo-rt".to_owned(), cat_dir.path.join("crates/demo-rt"))],
+            &clock_manifest,
+        )
+        .is_err()
+    );
+
+    let bin_cat = TempDir::new("port-parity-bin-cat")?;
+    bin_cat.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    bin_cat.write(
+        "crates/demo-rt/src/main.rs",
+        "pub trait ClockPort {}\nmod a { use super as b; }\n",
+    )?;
+    assert!(
+        super::super::port_parity::build_port_trait_catalog(
+            &[("demo-rt".to_owned(), bin_cat.path.join("crates/demo-rt"))],
+            &clock_manifest,
+        )
+        .is_err()
+    );
+    bin_cat.write("crates/demo-rt/Cargo.toml", "bad = = =")?;
+    assert!(
+        super::super::port_parity::build_port_trait_catalog(
+            &[("demo-rt".to_owned(), bin_cat.path.join("crates/demo-rt"))],
+            &clock_manifest,
+        )
+        .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn port_parity_covers_trait_discovery_macro_use_and_bad_path_edges() -> Result<(), String> {
+    let clock_manifest = [PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: PublicTraitKind::Port,
+    }];
+
+    // Trait discovery macro_use / cfg_attr / bad #[path] / unnamed macro_rules!() edges.
+    let disc = TempDir::new("port-parity-disc")?;
+    disc.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    disc.write("crates/symbiote-sim/src/lib.rs", "impl demo_rt::ClockPort for () {}\n")?;
+    disc.write(
+        "crates/demo-rt/src/lib.rs",
+        concat!(
+            "pub trait ClockPort {}\n",
+            "#[cfg_attr] mod m_no_list {}\n",
+            "#[cfg(feature = \"a\")] macro_rules! m_drop { () => {}; }\n",
+            "#[cfg_attr(feature = \"a\", macro_use)]\n",
+            "mod m_drop_same { macro_rules! m_drop { () => {}; } }\n",
+            "#[cfg_attr(not(feature = \"a\"), macro_use)]\n",
+            "mod m_disjoint { #[cfg(feature = \"a\")] macro_rules! m_disjoint_only { () => {}; } }\n",
+            "macro_rules! m_uncond { () => {}; }\n",
+            "#[macro_use] mod m_uncond_mod { macro_rules! m_uncond { () => {}; } }\n",
+            "macro_rules!();\n",
+        ),
+    )?;
+    assert_eq!(check_port_parity_with(&disc.path, &clock_manifest), Ok(()));
+
+    for bad_rt in [
+        "pub trait ClockPort {}\n#[path = 123] mod inner {}\n",
+        "pub trait ClockPort {}\n#[path = 123] mod sub;\n",
+        "pub trait ClockPort {}\nmod sub;\n",
+    ] {
+        disc.write("crates/demo-rt/src/lib.rs", bad_rt)?;
+        disc.write("crates/demo-rt/src/sub.rs", "struct Broken(\n")?;
+        assert!(
+            check_port_parity_with(&disc.path, &clock_manifest).is_err(),
+            "expected err for `{bad_rt}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn port_parity_covers_sim_include_cycle_indeterminate_cfg_and_error_paths() -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    let clock_manifest = [PublicTraitManifestEntry {
+        crate_name: "demo-rt",
+        trait_name: "ClockPort",
+        kind: PublicTraitKind::Port,
+    }];
+
+    // Omit `crates/symbiote-sim/Cargo.toml` so trait discovery skips sim while `collect_sim_implemented_ports` scans it.
+    let sim = TempDir::new("port-parity-sim-edges")?;
+    sim.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+    sim.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+
+    // Indeterminate cfg (exhausts DPLL 256-step budget: possibly sat, not definitely sat) for inline/out-of-line mod & included file.
+    let indet_cfg = concat!(
+        "all(",
+        "any(a0, b0), any(a1, b1), any(a2, b2), any(a3, b3), ",
+        "any(a4, b4), any(a5, b5), any(a6, b6), any(a7, b7), ",
+        "any(c, d), any(c, not(d)), any(not(c), d), any(not(c), not(d))",
+        ")"
+    );
+    let mut ok_sim = String::from("impl demo_rt::ClockPort for () {}\n");
+    ok_sim.push_str("#[path = \"lib.rs\"] mod self_cyc;\n");
+    ok_sim.push_str("macro_rules! noop { () => {}; }\nnoop!();\n");
+    ok_sim.push_str("include!(\"unsat.inc\");\n");
+    ok_sim.push_str("include!(\"indet.inc\");\n");
+    let _ = writeln!(ok_sim, "#[cfg_attr({indet_cfg}, path = \"alt\")] mod indet_inline {{}}");
+    let _ = writeln!(ok_sim, "#[cfg_attr({indet_cfg}, path = \"alt.rs\")] mod indet_out;");
+    sim.write("crates/symbiote-sim/src/lib.rs", &ok_sim)?;
+    sim.write("crates/symbiote-sim/src/alt.rs", "pub struct Alt;\n")?;
+    sim.write("crates/symbiote-sim/src/indet_out.rs", "pub struct DefOut;\n")?;
+    sim.write(
+        "crates/symbiote-sim/src/unsat.inc",
+        "#![cfg(all(feature = \"a\", not(feature = \"a\")))]\npub struct Unsat;\n",
+    )?;
+    sim.write(
+        "crates/symbiote-sim/src/indet.inc",
+        &format!("#![cfg({indet_cfg})]\npub struct Indet;\n"),
+    )?;
+    assert_eq!(check_port_parity_with(&sim.path, &clock_manifest), Ok(()));
+
+    // Error propagation in `collect_sim_impls_*`.
+    let mut chain = String::new();
+    for i in 0..260 {
+        let _ = writeln!(chain, "use a{} as a{i};", i + 1);
+    }
+    sim.write("crates/symbiote-sim/src/bad_mod.inc", "#[path = 123] mod bad;\n")?;
+    sim.write("crates/symbiote-sim/src/sub.rs", "struct Broken(\n")?;
+    for bad_sim in [
+        chain.clone(),
+        "include!(\"missing.inc\");\n".to_owned(),
+        "include!(\"bad_mod.inc\");\n".to_owned(),
+        "#[path = 123] mod inner {}\n".to_owned(),
+        format!("mod inner {{ {chain} }}\n"),
+        "mod inner { include!(\"missing.inc\"); }\n".to_owned(),
+        "mod inner { #[path = 123] mod nested; }\n".to_owned(),
+        "#[path = 123] mod sub;\n".to_owned(),
+        "mod sub;\n".to_owned(),
+    ] {
+        sim.write("crates/symbiote-sim/src/lib.rs", &bad_sim)?;
+        assert!(
+            check_port_parity_with(&sim.path, &clock_manifest).is_err(),
+            "expected err for `{bad_sim}`"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let locked_sim = TempDir::new("port-parity-sim-locked-bin")?;
+        locked_sim.write("crates/demo-rt/Cargo.toml", "[package]\nname = \"demo-rt\"\n")?;
+        locked_sim.write("crates/demo-rt/src/lib.rs", "pub trait ClockPort {}\n")?;
+        locked_sim
+            .write("crates/symbiote-sim/src/lib.rs", "impl demo_rt::ClockPort for () {}\n")?;
+        let bdir = locked_sim.path.join("crates/symbiote-sim/src/bin");
+        fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+        fs::set_permissions(&bdir, fs::Permissions::from_mode(0o000)).map_err(|e| e.to_string())?;
+        let res = check_port_parity_with(&locked_sim.path, &clock_manifest);
+        fs::set_permissions(&bdir, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        assert!(res.is_err());
+    }
+
+    Ok(())
+}
