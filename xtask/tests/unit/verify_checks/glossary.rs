@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 #[test]
@@ -385,6 +387,144 @@ fn glossary_parser_and_format_version_edge_cases() -> Result<(), String> {
         parsed.get(&GlossaryScope::Core).and_then(|m| m.get("ledger")).map(Vec::as_slice),
         Some(&["EventLog".to_owned()][..])
     );
+
+    Ok(())
+}
+
+#[test]
+fn glossary_covers_all_scopes_word_boundaries_ast_edges_and_io_errors() -> Result<(), String> {
+    // 5-column header without `Scope` at column 3 fails closed.
+    assert!(
+        parse_glossary_forbidden_synonyms(
+            "| Term | Role | Category | Definition | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `X` | Noun | `core` | Def | `bad` |\n"
+        )
+        .is_err()
+    );
+
+    // Synonym matching boundary edges: index 0, end of line, dot-prefixed, path-suffixed, underscore-joined.
+    let synonyms = BTreeMap::from([("ledger".to_owned(), vec!["EventLog".to_owned()])]);
+    assert_eq!(
+        find_glossary_synonym_in_line("ledger", &synonyms),
+        Some(("ledger".to_owned(), "EventLog".to_owned()))
+    );
+    assert_eq!(find_glossary_synonym_in_line("self.ledger", &synonyms), None);
+    assert_eq!(find_glossary_synonym_in_line("ledger::Item", &synonyms), None);
+    assert_eq!(find_glossary_synonym_in_line("my_ledger", &synonyms), None);
+
+    // Missing glossary fails; glossary with zero synonyms fails.
+    let empty = TempDir::new("glossary-missing")?;
+    assert!(check_glossary_forbidden_synonyms(&empty.path).is_err());
+    assert!(super::super::glossary::check_glossary_format_version_parity(&empty.path).is_err());
+
+    let no_syn = TempDir::new("glossary-no-syn")?;
+    no_syn.write(
+        "spec/GLOSSARY.md",
+        "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `EventLog` | Noun | `core` | History. | (none) |\n",
+    )?;
+    assert!(check_glossary_forbidden_synonyms(&no_syn.path).is_err());
+
+    // Feature path scopes (atlas, runtime, adapter-cli, app), missing scope map, and non-matching extensions.
+    let scoped_dir = TempDir::new("glossary-all-scopes")?;
+    scoped_dir.write(
+        "spec/GLOSSARY.md",
+        "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `EventLog` | Noun | `core` | History. | `ledger` |\n",
+    )?;
+    scoped_dir.write("spec/features/notes.txt", "ledger\n")?;
+    scoped_dir.write("spec/features/atlas.feature", "Feature: Atlas\n")?;
+    scoped_dir.write("spec/features/runtime.feature", "Feature: Runtime\n")?;
+    scoped_dir.write("spec/features/adapter-cli.feature", "Feature: Cli\n")?;
+    scoped_dir.write("spec/features/app.feature", "Feature: App\n")?;
+    scoped_dir.write("crates/symbiote-petri/README.md", "ledger\n")?;
+    scoped_dir.write("crates/symbiote-petri/src/lib.rs", "/// Clean.\npub struct N;\n")?;
+    assert_eq!(check_glossary_forbidden_synonyms(&scoped_dir.path), Ok(()));
+
+    Ok(())
+}
+
+#[test]
+fn glossary_format_version_parity_and_io_error_edges() -> Result<(), String> {
+    // FormatVersion parity edge cases: missing glossary, missing current token (range present),
+    // invalid Rust syntax, trait impl, non-path self_ty, other impl items, duplicate CURRENT,
+    // and non-path / non-const / non-int call expressions.
+    let fv = TempDir::new("glossary-fv-edges")?;
+    fv.write(
+        "crates/symbiote-runtime/src/domain.rs",
+        concat!(
+            "trait Marker {}\n",
+            "impl Marker for FormatVersion {}\n",
+            "impl (FormatVersion,) {}\n",
+            "impl OtherType { const CURRENT: u16 = 1; }\n",
+            "impl FormatVersion {\n",
+            "    pub fn helper() {}\n",
+            "    pub const OTHER: u8 = 0;\n",
+            "    pub const CURRENT: Self = Self::const_new::<2>();\n",
+            "}\n",
+        ),
+    )?;
+    // Missing glossary file in parity check.
+    assert!(super::super::glossary::check_glossary_format_version_parity(&fv.path).is_err());
+
+    // Range `0..=2` present but standalone `2` absent -> fails closed.
+    fv.write(
+        "spec/GLOSSARY.md",
+        "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `FormatVersion` | Noun | `runtime` | Range `0..=2`. | `ver` |\n",
+    )?;
+    assert!(super::super::glossary::check_glossary_format_version_parity(&fv.path).is_err());
+
+    // Now valid glossary passes against complex impl items.
+    fv.write(
+        "spec/GLOSSARY.md",
+        "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `FormatVersion` | Noun | `runtime` | Range `0..=2` current `2`. | `ver` |\n",
+    )?;
+    assert_eq!(super::super::glossary::check_glossary_format_version_parity(&fv.path), Ok(()));
+
+    for bad_domain in [
+        "impl FormatVersion { invalid syntax !!!",
+        "impl FormatVersion { pub const CURRENT: Self = Self::const_new::<1>(); pub const CURRENT: Self = Self::const_new::<2>(); }",
+        "impl FormatVersion { pub const CURRENT: Self = (f)(1); }",
+        "impl FormatVersion { pub const CURRENT: Self = Self::const_new::<u8>(); }",
+        "impl FormatVersion { pub const CURRENT: Self = Self::const_new::<\"bad\">(); }",
+        "impl FormatVersion { pub const CURRENT: Self = Self::new(\"bad\"); }",
+    ] {
+        fv.write("crates/symbiote-runtime/src/domain.rs", bad_domain)?;
+        assert!(
+            super::super::glossary::check_glossary_format_version_parity(&fv.path).is_err(),
+            "expected error for `{bad_domain}`"
+        );
+    }
+
+    // Non-directory spec/features or crates and invalid UTF-8 files fail closed.
+    let bad_feat_dir = TempDir::new("glossary-file-features")?;
+    bad_feat_dir.write(
+        "spec/GLOSSARY.md",
+        "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `EventLog` | Noun | `core` | History. | `ledger` |\n",
+    )?;
+    bad_feat_dir.write("spec/features", "not a dir")?;
+    assert!(check_glossary_forbidden_synonyms(&bad_feat_dir.path).is_err());
+
+    let bad_feat_utf8 = TempDir::new("glossary-utf8-feature")?;
+    bad_feat_utf8.write(
+        "spec/GLOSSARY.md",
+        "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `EventLog` | Noun | `core` | History. | `ledger` |\n",
+    )?;
+    bad_feat_utf8.write_bytes("spec/features/bad.feature", &[0xff])?;
+    assert!(check_glossary_forbidden_synonyms(&bad_feat_utf8.path).is_err());
+
+    let bad_crates_dir = TempDir::new("glossary-file-crates")?;
+    bad_crates_dir.write(
+        "spec/GLOSSARY.md",
+        "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `EventLog` | Noun | `core` | History. | `ledger` |\n",
+    )?;
+    bad_crates_dir.write("crates", "not a dir")?;
+    assert!(check_glossary_forbidden_synonyms(&bad_crates_dir.path).is_err());
+
+    let bad_rs_utf8 = TempDir::new("glossary-utf8-rs")?;
+    bad_rs_utf8.write(
+        "spec/GLOSSARY.md",
+        "| Term | Role | Scope | Def | Forbidden Synonyms |\n| --- | --- | --- | --- | --- |\n| `EventLog` | Noun | `core` | History. | `ledger` |\n",
+    )?;
+    bad_rs_utf8.write_bytes("crates/symbiote-petri/src/bad.rs", &[0xff])?;
+    assert!(check_glossary_forbidden_synonyms(&bad_rs_utf8.path).is_err());
 
     Ok(())
 }

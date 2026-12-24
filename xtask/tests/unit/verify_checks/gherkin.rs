@@ -40,10 +40,19 @@ fn gherkin_scenario_tag_parity_enforces_strict_bidirectional_binding() -> Result
     )?;
     assert_eq!(check_gherkin_scenario_tag_parity(&dir.path), Ok(()));
 
-    // Orphaned test tag missing from `spec/features/` must fail.
+    // Orphaned test tag missing from `spec/features/` must fail with orphaned-tag error.
     dir.write(
         "crates/symbiote-demo/tests/demo_scenarios.rs",
-        "/// Scenarios `@DEMO-01`, `@DEMO-02`, and `@DEMO-99`.\n",
+        "/// Scenarios `@DEMO-01`, `@DEMO-02`, and `@DEMO-99`.\n#[test]\nfn demo() {}\n",
+    )?;
+    let orphan_err =
+        check_gherkin_scenario_tag_parity(&dir.path).err().ok_or("expected orphaned tag error")?;
+    assert!(orphan_err.contains("orphaned Gherkin scenario tag `@DEMO-99`"), "{orphan_err}");
+
+    // Unparseable Rust file containing a `@TAG` must fail closed.
+    dir.write(
+        "crates/symbiote-demo/tests/demo_scenarios.rs",
+        "/// `@DEMO-01` dangling doc comment\n",
     )?;
     assert!(check_gherkin_scenario_tag_parity(&dir.path).is_err());
 
@@ -333,6 +342,80 @@ fn gherkin_scenario_tag_parity_handles_cfg_attr_tests_and_block_comments() -> Re
         err.contains("`@DEMO-03`") && !err.contains("`@DEMO-01`") && !err.contains("`@DEMO-02`"),
         "unexpected error: {err}"
     );
+
+    Ok(())
+}
+
+#[test]
+fn gherkin_checks_cover_stmt_proptest_attrs_non_matching_files_and_io_errors() -> Result<(), String>
+{
+    assert_eq!(extract_scenario_tags("@DEMO-01 at start"), vec!["@DEMO-01"]);
+    assert_eq!(extract_scenario_tags("@DEMO-01_suffix"), Vec::<String>::new());
+
+    // Direct test of extend_upward_preceding_comments for line 1, single-line inner block doc,
+    // and stray `*/` without an opening `/*`.
+    assert_eq!(super::super::gherkin::extend_upward_preceding_comments(&["#[test]"], 1), 1);
+    assert_eq!(
+        super::super::gherkin::extend_upward_preceding_comments(&["/*! inner */", "#[test]"], 2),
+        2
+    );
+    assert_eq!(
+        super::super::gherkin::extend_upward_preceding_comments(&["stray */", "#[test]"], 2),
+        2
+    );
+
+    let dir = TempDir::new("gherkin-edges")?;
+    dir.write("spec/features/notes.txt", "ignored non-feature file\n")?;
+    dir.write(
+        "spec/features/demo.feature",
+        "Feature: Demo\n  @DEMO-01\n  Scenario: Bound via stmt proptest\n",
+    )?;
+    dir.write("crates/symbiote-demo/README.md", "ignored non-rs file\n")?;
+    dir.write("crates/symbiote-demo/src/plain.rs", "pub fn no_tags_here() {}\n")?;
+    dir.write(
+        "crates/symbiote-demo/tests/demo.rs",
+        concat!(
+            "#[doc = \"note\"]\n",
+            "#[cfg_attr(feature = \"demo\", bad = ,)]\n",
+            "#[allow(dead_code)]\n",
+            "fn wrapper() {\n",
+            "    /// Bound to `@DEMO-01`.\n",
+            "    #[allow(dead_code)]\n",
+            "    proptest! {\n",
+            "        #[not valid meta !!!]\n",
+            "        #(paren_group)\n",
+            "        !(bang_group)\n",
+            "        # not_bracket\n",
+            "        #[test]\n",
+            "        fn stmt_prop(x in 0u8..2) { assert!(x < 2); }\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    assert_eq!(check_gherkin_scenario_tag_parity(&dir.path), Ok(()));
+    assert_eq!(check_gherkin_no_implementation_leakage(&dir.path), Ok(()));
+
+    // Non-directory spec/features or crates triggers collect_files errors.
+    let file_features = TempDir::new("gherkin-file-features")?;
+    file_features.write("spec/features", "not a dir")?;
+    assert!(check_gherkin_scenario_tag_parity(&file_features.path).is_err());
+    assert!(check_gherkin_no_implementation_leakage(&file_features.path).is_err());
+
+    let file_crates = TempDir::new("gherkin-file-crates")?;
+    file_crates.write("spec/features/demo.feature", "Feature: Demo\n")?;
+    file_crates.write("crates", "not a dir")?;
+    assert!(check_gherkin_scenario_tag_parity(&file_crates.path).is_err());
+
+    // Invalid UTF-8 feature and Rust files fail closed.
+    let bad_feature = TempDir::new("gherkin-utf8-feature")?;
+    bad_feature.write_bytes("spec/features/bad.feature", &[0xff])?;
+    assert!(check_gherkin_scenario_tag_parity(&bad_feature.path).is_err());
+    assert!(check_gherkin_no_implementation_leakage(&bad_feature.path).is_err());
+
+    let bad_rs = TempDir::new("gherkin-utf8-rs")?;
+    bad_rs.write("spec/features/demo.feature", "Feature: Demo\n")?;
+    bad_rs.write_bytes("crates/symbiote-demo/src/bad.rs", &[0xff])?;
+    assert!(check_gherkin_scenario_tag_parity(&bad_rs.path).is_err());
 
     Ok(())
 }

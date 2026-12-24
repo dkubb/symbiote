@@ -380,5 +380,34 @@ fn verin_domain_backing_check_scans_crates_apps_and_xtask_and_passes_real_repo()
         .parent()
         .ok_or("xtask manifest must live under repo root")?;
     check_verin_domain_backing(repo_root)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Unreadable crates/ dir hits discover_package_dirs error propagation.
+        let locked_crates = TempDir::new("domain-backing-locked-crates")?;
+        let crates_dir = locked_crates.path.join("crates");
+        fs::create_dir_all(&crates_dir).map_err(|err| err.to_string())?;
+        fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o000))
+            .map_err(|err| err.to_string())?;
+        let res = check_verin_domain_backing(&locked_crates.path);
+        fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(res.is_err());
+
+        // Unreadable subdir under src/ hits collect_files error propagation.
+        let locked_src = TempDir::new("domain-backing-locked-src")?;
+        locked_src.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+        let sub = locked_src.path.join("crates/demo/src/locked");
+        fs::create_dir_all(&sub).map_err(|err| err.to_string())?;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000))
+            .map_err(|err| err.to_string())?;
+        let res = check_verin_domain_backing(&locked_src.path);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(res.is_err());
+    }
+
     Ok(())
 }

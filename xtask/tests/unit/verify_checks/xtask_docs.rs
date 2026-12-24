@@ -99,3 +99,86 @@ fn markdown_separator_cell_requires_at_least_one_hyphen_and_valid_alignment_colo
         );
     }
 }
+
+#[test]
+fn xtask_command_doc_parity_covers_fences_tables_wrapping_and_io_errors() -> Result<(), String> {
+    let dir = TempDir::new("xtask-cmd-doc-edges")?;
+    dir.write("docs/ignore.txt", "Run `cargo xtask not-a-cmd`.\n")?;
+    dir.write(
+        "docs/edges.md",
+        concat!(
+            "Flags `cargo xtask --help`, empty `cargo xtask .`, double ``foo ` bar`` trailing `\n",
+            "Unclosed backtick `cargo xtask verify\n",
+            "```bash\n",
+            "# cargo xtask commented-out\n",
+            "cargo xtask future-fenced # planned (T-FUTURE)\n",
+            "```\n",
+            "Prefix sentence. planned (T-PREV)\n",
+            "`cargo xtask from-prev-cut`.\n",
+            "- planned (T-LIST)\n",
+            "  `cargo xtask from-list-prev`.\n",
+            "Multi-line forward\n",
+            "`cargo xtask from-multi-next`\n",
+            "continues without punctuation\n",
+            "and ends with planned (T-NEXT). Trailing clause.\n",
+            "| `cargo xtask in-table` planned (T-TBL) | ok |\n",
+            "## Heading\n",
+            "`cargo xtask after-heading` planned (T-H)\n",
+            "\n",
+            "```text\n",
+            "fence\n",
+            "```\n",
+            "| tbl |\n",
+            "`cargo xtask after-table` planned (T-T)\n",
+            "Sentence ended.\n",
+            "`cargo xtask after-period` planned (T-P).\n",
+            "`cargo xtask before-list` planned (T-L)\n",
+            "- next list item\n",
+            "Final line `cargo xtask at-eof` planned (T-EOF)",
+        ),
+    )?;
+    assert_eq!(check_xtask_command_doc_parity(&dir.path), Ok(()));
+
+    // Unclosed angle placeholder `<broken` is treated as unknown command and rejected.
+    let bad_angle = TempDir::new("xtask-cmd-bad-angle")?;
+    bad_angle.write("docs/bad.md", "Run `cargo xtask <unclosed`.\n")?;
+    assert!(check_xtask_command_doc_parity(&bad_angle.path).is_err());
+
+    // Table cell boundary prevents planned() in next cell or next line from excusing previous cell.
+    let bad_table = TempDir::new("xtask-cmd-bad-table")?;
+    bad_table.write("docs/bad.md", "| `cargo xtask bogus` | planned (T-1) |\n")?;
+    assert!(check_xtask_command_doc_parity(&bad_table.path).is_err());
+    bad_table.write("docs/bad.md", "| `cargo xtask bogus`\nplanned (T-1)\n")?;
+    assert!(check_xtask_command_doc_parity(&bad_table.path).is_err());
+
+    // Block breaks stop backward/forward sentence search (heading, blank, table, fence, list).
+    for (label, md) in [
+        ("blank before", "planned (T-1)\n\n`cargo xtask bogus`\n"),
+        ("heading before", "# planned (T-1)\n`cargo xtask bogus`\n"),
+        ("table before", "| planned (T-1) |\n`cargo xtask bogus`\n"),
+        ("fence before", "```\nplanned (T-1)\n```\n`cargo xtask bogus`\n"),
+        ("period before", "planned (T-1).\n`cargo xtask bogus`\n"),
+        ("blank after", "`cargo xtask bogus`\n\nplanned (T-1)\n"),
+        ("list after", "`cargo xtask bogus`\n- planned (T-1)\n"),
+        ("list self", "- `cargo xtask bogus`\n"),
+        ("eof without planned", "`cargo xtask bogus`"),
+    ] {
+        let case_dir = TempDir::new("xtask-cmd-break")?;
+        case_dir.write("docs/case.md", md)?;
+        assert!(
+            check_xtask_command_doc_parity(&case_dir.path).is_err(),
+            "expected `{label}` to reject unannotated command"
+        );
+    }
+
+    // Non-directory docs path triggers collect_files error; invalid UTF-8 triggers read error.
+    let file_docs = TempDir::new("xtask-cmd-file-docs")?;
+    file_docs.write("docs", "not a dir")?;
+    assert!(check_xtask_command_doc_parity(&file_docs.path).is_err());
+
+    let bad_utf8 = TempDir::new("xtask-cmd-utf8")?;
+    bad_utf8.write_bytes("docs/bad.md", &[0xff, 0xfe])?;
+    assert!(check_xtask_command_doc_parity(&bad_utf8.path).is_err());
+
+    Ok(())
+}

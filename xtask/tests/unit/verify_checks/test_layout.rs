@@ -137,3 +137,127 @@ fn external_test_layout_rejects_inline_test_mods_combined_cfg_and_flat_tests() -
 
     Ok(())
 }
+
+#[test]
+fn test_layout_checks_cover_nested_block_order_xtask_attrs_and_io_errors() -> Result<(), String> {
+    // Module ordering edge cases: nested violation before sibling item/stmt,
+    // duplicate proptests, and valid mod order inside blocks.
+    assert_eq!(
+        check_tests_before_proptests_in_source(
+            "mod inner { mod proptests {} mod proptests {} mod tests {} } mod after {}"
+        )?,
+        Some((1, 1))
+    );
+    assert_eq!(
+        check_tests_before_proptests_in_source(
+            "fn ok() { mod other {} mod tests {} mod proptests {} }\n"
+        )?,
+        None
+    );
+    assert_eq!(
+        check_tests_before_proptests_in_source(
+            "fn bad() { { mod proptests {} mod proptests {} mod tests {} } let _ = 1; }\n"
+        )?,
+        Some((1, 1))
+    );
+
+    // check_tests_before_proptests: non-.rs file, invalid UTF-8, syntax error, and collect_files error.
+    let order_dir = TempDir::new("mod-order-edges")?;
+    order_dir.write("crates/demo/README.md", "mod proptests {} mod tests {}\n")?;
+    order_dir.write("crates/demo/src/lib.rs", "mod tests {}\nmod proptests {}\n")?;
+    assert_eq!(check_tests_before_proptests(&order_dir.path), Ok(()));
+
+    order_dir.write("crates/demo/src/bad.rs", "mod broken {\n")?;
+    assert!(check_tests_before_proptests(&order_dir.path).is_err());
+
+    order_dir.write_bytes("crates/demo/src/bad.rs", &[0xff])?;
+    assert!(check_tests_before_proptests(&order_dir.path).is_err());
+
+    let file_crates = TempDir::new("mod-order-file-crates")?;
+    file_crates.write("crates", "not a dir")?;
+    assert!(check_tests_before_proptests(&file_crates.path).is_err());
+
+    // check_external_test_layout: top-level non-dir under crates/, package without src/ or tests/,
+    // xtask/ dir, non-.rs files in src/ and tests/, non-test #[path] mods, bare #[cfg],
+    // multi-segment #[core::cfg(...)], `tests/` prefix path, duplicate inline violations,
+    // syntax error, and invalid UTF-8.
+    let ext_dir = TempDir::new("ext-layout-edges")?;
+    ext_dir.write("crates/README.md", "top-level non-dir\n")?;
+    ext_dir.write("crates/no-src/Cargo.toml", "[package]\nname = \"no-src\"\n")?;
+    ext_dir.write("crates/demo/src/README.md", "ignored non-rs\n")?;
+    ext_dir.write(
+        "crates/demo/src/lib.rs",
+        concat!(
+            "mod inline_non_test {}\n",
+            "mod bare_out_of_line;\n",
+            "#[path = \"helper.rs\"]\n",
+            "mod helper;\n",
+            "#[core::cfg(test)]\n",
+            "#[cfg]\n",
+            "#[allow(dead_code)]\n",
+            "#[path = \"tests/unit/ok.rs\"]\n",
+            "mod ok_tests;\n",
+        ),
+    )?;
+    ext_dir.write("crates/demo/tests/README.md", "ignored non-rs in tests/\n")?;
+    ext_dir.write("xtask/src/lib.rs", "pub fn ok() {}\n")?;
+    assert_eq!(check_external_test_layout(&ext_dir.path), Ok(()));
+
+    // Combined cfg(all(test, ...)) with `tests/` prefix (starts_with("tests/")).
+    ext_dir.write(
+        "crates/demo/src/bad_prefix.rs",
+        "#[cfg(all(test, unix))]\n#[path = \"tests/unit/bad.rs\"]\nmod tests;\n",
+    )?;
+    assert!(check_external_test_layout(&ext_dir.path).is_err());
+
+    // Multiple inline `mod tests` hits early-return guard in visit_item_mod.
+    ext_dir.write("crates/demo/src/bad_prefix.rs", "mod tests {} mod tests {}\n")?;
+    assert!(check_external_test_layout(&ext_dir.path).is_err());
+
+    // Syntax error and invalid UTF-8 fail closed.
+    ext_dir.write("crates/demo/src/bad_prefix.rs", "mod broken {\n")?;
+    assert!(check_external_test_layout(&ext_dir.path).is_err());
+
+    ext_dir.write_bytes("crates/demo/src/bad_prefix.rs", &[0xff])?;
+    assert!(check_external_test_layout(&ext_dir.path).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Unreadable crates/ dir hits fs::read_dir(&dir) error.
+        let locked_crates = TempDir::new("ext-layout-locked-crates")?;
+        let cdir = locked_crates.path.join("crates");
+        fs::create_dir_all(&cdir).map_err(|err| err.to_string())?;
+        fs::set_permissions(&cdir, fs::Permissions::from_mode(0o000))
+            .map_err(|err| err.to_string())?;
+        let res = check_external_test_layout(&locked_crates.path);
+        fs::set_permissions(&cdir, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(res.is_err());
+
+        // Unreadable subdir under src/ hits collect_files(&src_dir) error.
+        let locked_src = TempDir::new("ext-layout-locked-src")?;
+        let sdir = locked_src.path.join("crates/demo/src/locked");
+        fs::create_dir_all(&sdir).map_err(|err| err.to_string())?;
+        fs::set_permissions(&sdir, fs::Permissions::from_mode(0o000))
+            .map_err(|err| err.to_string())?;
+        let res = check_external_test_layout(&locked_src.path);
+        fs::set_permissions(&sdir, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(res.is_err());
+
+        // Unreadable tests/ dir hits fs::read_dir(&tests_dir) error.
+        let locked_tests = TempDir::new("ext-layout-locked-tests")?;
+        let tdir = locked_tests.path.join("crates/demo/tests");
+        fs::create_dir_all(&tdir).map_err(|err| err.to_string())?;
+        fs::set_permissions(&tdir, fs::Permissions::from_mode(0o000))
+            .map_err(|err| err.to_string())?;
+        let res = check_external_test_layout(&locked_tests.path);
+        fs::set_permissions(&tdir, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(res.is_err());
+    }
+
+    Ok(())
+}

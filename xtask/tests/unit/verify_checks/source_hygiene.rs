@@ -232,3 +232,73 @@ fn unbounded_process_helper_check_scans_prod_src_and_ignores_tests() -> Result<(
     assert!(check_no_load_snapshot_unwrap_or_default(&broken_snap.path).is_err());
     Ok(())
 }
+
+#[test]
+fn source_hygiene_covers_ast_edge_cases_and_io_errors() -> Result<(), String> {
+    // Personal path: collect_files error and invalid UTF-8 read error.
+    let file_crates = TempDir::new("hygiene-file-crates")?;
+    file_crates.write("crates", "not a dir")?;
+    assert!(check_no_personal_paths(&file_crates.path).is_err());
+    assert!(check_no_load_snapshot_unwrap_or_default(&file_crates.path).is_err());
+
+    let bad_utf8 = TempDir::new("hygiene-utf8")?;
+    bad_utf8.write_bytes("crates/demo/src/bad.rs", &[0xff])?;
+    assert!(check_no_personal_paths(&bad_utf8.path).is_err());
+    assert!(check_no_load_snapshot_unwrap_or_default(&bad_utf8.path).is_err());
+
+    // load_snapshot: non-.rs file skipped, syntax error fails closed, AST edge variants.
+    let load_dir = TempDir::new("hygiene-load-edges")?;
+    load_dir.write("crates/demo/README.md", "s.load_snapshot().unwrap_or_default()\n")?;
+    load_dir.write("crates/demo/src/ok.rs", "pub fn ok() {}\n")?;
+    assert_eq!(check_no_load_snapshot_unwrap_or_default(&load_dir.path), Ok(()));
+
+    load_dir.write("crates/demo/src/bad.rs", "fn broken(\n")?;
+    assert!(check_no_load_snapshot_unwrap_or_default(&load_dir.path).is_err());
+
+    assert_eq!(
+        find_load_snapshot_unwrap_or_default(concat!(
+            "fn ok(x: Option<u8>, s: &S) {\n",
+            "    let _ = x.unwrap_or_default();\n",
+            "    let _ = s.other().unwrap_or_default();\n",
+            "    let _ = s.ok(1).unwrap_or_default();\n",
+            "    let _ = s.load_snapshot(1).unwrap_or_default();\n",
+            "}\n",
+        ))?,
+        None
+    );
+    assert_eq!(
+        find_load_snapshot_unwrap_or_default(
+            "fn dup(s: &S) { let _ = (s.load_snapshot().unwrap_or_default(), s.load_snapshot().unwrap_or_default()); }\n"
+        )?,
+        Some(1)
+    );
+
+    // oracle fingerprint sort: missing file, Paren/non-path self_ty, trait impl, const item,
+    // and short-circuiting on multiple sorts / multiple impls.
+    let missing_oracle = TempDir::new("hygiene-missing-oracle")?;
+    assert!(check_no_oracle_fingerprint_sort(&missing_oracle.path).is_err());
+
+    let clean_oracle = concat!(
+        "trait Marker {}\n",
+        "impl Marker for StateFingerprint {}\n",
+        "impl &StateFingerprint {}\n",
+        "impl OtherType { fn from_view() { xs.sort(); } }\n",
+        "impl (StateFingerprint) {\n",
+        "    const X: u8 = 1;\n",
+        "    pub fn from_view() {}\n",
+        "}\n",
+    );
+    assert_eq!(check_no_oracle_fingerprint_sort_in_source(clean_oracle), Ok(()));
+
+    let multi_sort = concat!(
+        "impl StateFingerprint {\n",
+        "    pub fn from_view() { xs.sort(); ys.sort(); }\n",
+        "}\n",
+        "impl StateFingerprint {\n",
+        "    pub fn other() {}\n",
+        "}\n",
+    );
+    assert!(check_no_oracle_fingerprint_sort_in_source(multi_sort).is_err());
+
+    Ok(())
+}

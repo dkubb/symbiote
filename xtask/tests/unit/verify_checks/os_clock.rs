@@ -134,5 +134,78 @@ fn direct_os_clock_check_allows_clock_rs_and_rejects_other_crate_sources() -> Re
 
     dir.write("crates/symbiote-adapter-cli/src/lib.rs", "pub fn broken(\n")?;
     assert!(check_no_direct_os_clock_or_sleep(&dir.path).is_err());
+
+    // Invalid UTF-8 file fails closed.
+    dir.write_bytes("crates/symbiote-adapter-cli/src/lib.rs", &[0xff])?;
+    assert!(check_no_direct_os_clock_or_sleep(&dir.path).is_err());
+
+    // Additional AST visitor edge cases: non-matching ::now/::sleep, out-of-line mod,
+    // Verbatim impl item, cfg(test) ExprPath attr, and short-circuiting after first violation.
+    let clean_edges = concat!(
+        "mod external_mod;\n",
+        "struct Custom;\n",
+        "impl Custom {\n",
+        "    fn verbatim_sig_without_body();\n",
+        "    fn now() {}\n",
+        "    fn sleep() {}\n",
+        "}\n",
+        "fn ok() {\n",
+        "    Custom::now();\n",
+        "    Custom::sleep();\n",
+        "    let _ = #[cfg(test)] std::time::Instant::now;\n",
+        "}\n",
+    );
+    assert_eq!(find_direct_os_clock_or_sleep(clean_edges)?, None);
+
+    let multi_violations = concat!(
+        "fn first() {\n",
+        "    let _ = (std::time::Instant::now(), std::time::SystemTime::now());\n",
+        "    { let _ = std::time::Instant::now(); }\n",
+        "}\n",
+        "fn second() { let _ = std::time::Instant::now(); }\n",
+        "impl Holder {\n",
+        "    fn a() { let _ = std::time::Instant::now(); }\n",
+        "    fn b() { let _ = std::time::Instant::now(); }\n",
+        "}\n",
+    );
+    assert!(find_direct_os_clock_or_sleep(multi_violations)?.is_some());
+
+    // Short-circuit within impl methods directly.
+    let multi_impl = concat!(
+        "impl Holder {\n",
+        "    fn a() { let _ = std::time::Instant::now(); }\n",
+        "    fn b() { let _ = std::time::Instant::now(); }\n",
+        "}\n",
+    );
+    assert!(find_direct_os_clock_or_sleep(multi_impl)?.is_some());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Unreadable crates/ dir hits discover_package_dirs error.
+        let locked_crates = TempDir::new("os-clock-locked-crates")?;
+        let cdir = locked_crates.path.join("crates");
+        fs::create_dir_all(&cdir).map_err(|err| err.to_string())?;
+        fs::set_permissions(&cdir, fs::Permissions::from_mode(0o000))
+            .map_err(|err| err.to_string())?;
+        let res = check_no_direct_os_clock_or_sleep(&locked_crates.path);
+        fs::set_permissions(&cdir, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(res.is_err());
+
+        // Unreadable subdir under src/ hits collect_files error.
+        let locked_src = TempDir::new("os-clock-locked-src")?;
+        locked_src.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+        let sub = locked_src.path.join("crates/demo/src/locked");
+        fs::create_dir_all(&sub).map_err(|err| err.to_string())?;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000))
+            .map_err(|err| err.to_string())?;
+        let res = check_no_direct_os_clock_or_sleep(&locked_src.path);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        assert!(res.is_err());
+    }
+
     Ok(())
 }

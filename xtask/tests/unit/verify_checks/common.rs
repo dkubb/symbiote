@@ -42,6 +42,10 @@ impl TempDir {
     }
 
     pub(super) fn write(&self, rel: &str, content: &str) -> Result<(), String> {
+        self.write_bytes(rel, content.as_bytes())
+    }
+
+    pub(super) fn write_bytes(&self, rel: &str, content: &[u8]) -> Result<(), String> {
         let target = self.path.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
