@@ -237,10 +237,10 @@ impl CodexSchemaTempFile {
         )
     }
 
-    pub(super) fn create_in_with_hooks<T: TempIdPort>(
+    pub(super) fn create_in_with_hooks(
         base: &Path,
         schema_json: &str,
-        temp_id: &T,
+        temp_id: &dyn TempIdPort,
         max_attempts: usize,
         canonicalize_dir: &mut dyn FnMut(&Path) -> io::Result<PathBuf>,
     ) -> io::Result<Self> {

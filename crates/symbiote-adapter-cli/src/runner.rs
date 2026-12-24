@@ -1389,8 +1389,8 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
     }
 }
 
-fn dispatch_runner_with_optional_env_policy<R: ProcessRunner>(
-    runner: &mut R,
+fn dispatch_runner_with_optional_env_policy(
+    runner: &mut dyn ProcessRunner,
     spec: &CommandSpec,
     env_policy: Option<&ChildEnvPolicy>,
     timeout: Option<CliTimeoutSecs>,
@@ -1404,13 +1404,53 @@ fn dispatch_runner_with_optional_env_policy<R: ProcessRunner>(
     }
 }
 
-fn remaining_budget_ms<Clk: ClockPort>(
-    started_at: MonotonicInstant,
-    clock: &Clk,
-    budget_ms: u64,
-) -> u64 {
+fn remaining_budget_ms(started_at: MonotonicInstant, clock: &dyn ClockPort, budget_ms: u64) -> u64 {
     let elapsed_ms = clock.now().saturating_duration_since(started_at);
     budget_ms.saturating_sub(elapsed_ms)
+}
+
+fn run_threaded_worker(
+    runner: &mut dyn ProcessRunner,
+    spec: &CommandSpec,
+    env_policy: Option<&ChildEnvPolicy>,
+    effective_limit: Option<(CliTimeoutSecs, u64)>,
+    started_at: MonotonicInstant,
+    clock: &dyn ClockPort,
+    cancelled: &AtomicBool,
+) -> RunEnd {
+    if cancelled.load(AtomicOrdering::Acquire) {
+        return RunEnd::of_call(Ok(None));
+    }
+    let call_result = match effective_limit {
+        Some((limit, limit_ms)) => {
+            let remaining_ms = remaining_budget_ms(started_at, clock, limit_ms);
+            if remaining_ms == 0 {
+                Err(ProcessFailure::from_error(ProcessError::TimedOut { timeout: limit }))
+            } else {
+                dispatch_runner_with_optional_env_policy(
+                    runner,
+                    spec,
+                    env_policy,
+                    Some(limit),
+                    Some(remaining_ms),
+                    Some(cancelled),
+                )
+            }
+        }
+        None => dispatch_runner_with_optional_env_policy(
+            runner,
+            spec,
+            env_policy,
+            None,
+            None,
+            Some(cancelled),
+        ),
+    };
+    let mut end = RunEnd::of_call(call_result);
+    if cancelled.load(AtomicOrdering::Acquire) {
+        end = end.without_result();
+    }
+    end
 }
 
 fn shortest_cli_limit(
@@ -1524,39 +1564,15 @@ impl<R: ProcessRunner + Clone + Send + 'static, C: ClockPort + Clone + Send + 's
 
         let worker_handle = spawn_thread(Box::new(move || {
             let _resource = resource_of_thread;
-            if cancelled_worker.load(AtomicOrdering::Acquire) {
-                drop(tx.send(RunEnd::of_call(Ok(None))));
-                return;
-            }
-            let call_result = match effective_limit {
-                Some((limit, limit_ms)) => {
-                    let remaining_ms = remaining_budget_ms(started_at, &worker_clock, limit_ms);
-                    if remaining_ms == 0 {
-                        Err(ProcessFailure::from_error(ProcessError::TimedOut { timeout: limit }))
-                    } else {
-                        dispatch_runner_with_optional_env_policy(
-                            &mut runner,
-                            &owned_spec,
-                            owned_env_policy.as_ref(),
-                            Some(limit),
-                            Some(remaining_ms),
-                            Some(&cancelled_worker),
-                        )
-                    }
-                }
-                None => dispatch_runner_with_optional_env_policy(
-                    &mut runner,
-                    &owned_spec,
-                    owned_env_policy.as_ref(),
-                    None,
-                    None,
-                    Some(&cancelled_worker),
-                ),
-            };
-            let mut end = RunEnd::of_call(call_result);
-            if cancelled_worker.load(AtomicOrdering::Acquire) {
-                end = end.without_result();
-            }
+            let end = run_threaded_worker(
+                &mut runner,
+                &owned_spec,
+                owned_env_policy.as_ref(),
+                effective_limit,
+                started_at,
+                &worker_clock,
+                &cancelled_worker,
+            );
             drop(tx.send(end));
         }))
         .map_err(|err| ProcessError::SpawnFailed {
