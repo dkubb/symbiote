@@ -32,11 +32,12 @@ mod verus_proofs;
 #[cfg(all(feature = "verus", verus_keep_ghost))]
 use verus_proofs::{
     join_preserves_common_prefix_and_port_order, join_respects_bound, join_singleton_is_identity,
-    lemma_common_prefix_unique, lemma_concat_slices_upto_mono, lemma_concat_slices_upto_step,
-    lemma_suffix_concat_upto_mono, lemma_suffix_concat_upto_step, spec_common_prefix_len,
-    spec_concat_slices, spec_concat_slices_upto, spec_context_views, spec_is_common_prefix,
-    spec_is_maximal_common_prefix, spec_join, spec_slice_views, spec_suffix_concat,
-    spec_suffix_concat_upto,
+    lemma_common_prefix_unique, lemma_concat_slices_upto_prefix, lemma_concat_slices_upto_step,
+    lemma_item_bytes_prefix, lemma_item_bytes_push, lemma_suffix_concat_upto_mono,
+    lemma_suffix_concat_upto_step, spec_common_prefix_len, spec_concat_slices,
+    spec_concat_slices_upto, spec_context_views, spec_is_common_prefix,
+    spec_is_maximal_common_prefix, spec_item_bytes, spec_join, spec_slice_views,
+    spec_suffix_concat, spec_suffix_concat_upto,
 };
 
 verin::verus! {
@@ -781,6 +782,18 @@ verin::verus! {
         Ok(acc.total())
     }
 
+    /// `true` when the contract of `size_of` allows only `size(item)` as the result for `item`.
+    ///
+    /// No `size` fits a `size_of` whose contract leaves its result open.
+    #[verifier::prophetic]
+    pub(crate) closed spec fn spec_has_sizes<Item, F: Fn(&Item) -> usize>(
+        size_of: F,
+        size: spec_fn(Item) -> nat,
+    ) -> bool {
+        forall|item: &Item, bytes: usize|
+            #[trigger] size_of.ensures((item,), bytes) ==> bytes == size(*item)
+    }
+
     /// Streams raw payload byte counts across borrowed `slices` directly into
     /// [`PayloadByteAccumulator`] without allocating an intermediate `Vec`,
     /// exiting immediately on the first item that overflows [`MAX_CONTEXT_TOTAL_BYTES`].
@@ -793,6 +806,13 @@ verin::verus! {
         ensures
             out matches Ok(total) ==> total <= MAX_CONTEXT_TOTAL_BYTES,
             out matches Err(err) ==> err == ContextError::ByteLimitExceeded,
+            forall|size: spec_fn(Item) -> nat| #[trigger] spec_has_sizes(size_of, size) ==> {
+                let bytes = spec_item_bytes(spec_concat_slices(spec_slice_views(slices@)), size);
+                match out {
+                    Ok(total) => total == bytes,
+                    Err(_) => bytes > MAX_CONTEXT_TOTAL_BYTES,
+                }
+            },
     {
         let mut acc = PayloadByteAccumulator::new();
         let mut s: usize = 0;
@@ -800,6 +820,11 @@ verin::verus! {
             invariant
                 s <= slices@.len(),
                 forall|x: &Item| #[trigger] size_of.requires((x,)),
+                forall|size: spec_fn(Item) -> nat| #[trigger] spec_has_sizes(size_of, size)
+                    ==> acc.spec_total() == spec_item_bytes(
+                        spec_concat_slices_upto(spec_slice_views(slices@), s as int),
+                        size,
+                    ),
             decreases slices@.len() - s,
         {
             let slice = slices[s];
@@ -808,14 +833,54 @@ verin::verus! {
                 invariant
                     i <= slice@.len(),
                     forall|x: &Item| #[trigger] size_of.requires((x,)),
+                    s < slices@.len(),
+                    slice@ == slices@[s as int]@,
+                    forall|size: spec_fn(Item) -> nat| #[trigger] spec_has_sizes(size_of, size)
+                        ==> acc.spec_total() == spec_item_bytes(
+                            spec_concat_slices_upto(spec_slice_views(slices@), s as int)
+                                + slice@.subrange(0, i as int),
+                            size,
+                        ),
                 decreases slice@.len() - i,
             {
                 let item_bytes = size_of(&slice[i]);
+                proof {
+                    let views = spec_slice_views(slices@);
+                    let before = spec_concat_slices_upto(views, s as int);
+                    let next = before + slice@.subrange(0, i + 1);
+                    assert(next =~= (before + slice@.subrange(0, i as int)).push(slice@[i as int]));
+                    lemma_concat_slices_upto_prefix(views, s + 1, views.len() as int);
+                    let all = spec_concat_slices(views);
+                    assert(spec_concat_slices_upto(views, s + 1) =~= before + slice@);
+                    assert((before + slice@).subrange(0, next.len() as int) =~= next);
+                    let rest = all.subrange(next.len() as int, all.len() as int);
+                    assert(all.subrange(0, next.len() as int) =~= next) by {
+                        let start = before + slice@;
+                        assert(all.subrange(0, start.len() as int).subrange(0, next.len() as int)
+                            =~= all.subrange(0, next.len() as int));
+                    };
+                    assert(all =~= next + rest);
+                    assert forall|size: spec_fn(Item) -> nat|
+                        #[trigger] spec_has_sizes(size_of, size) implies
+                        acc.spec_total() + item_bytes == spec_item_bytes(next, size)
+                        && spec_item_bytes(next, size)
+                            <= spec_item_bytes(all, size) by {
+                        lemma_item_bytes_push(
+                            before + slice@.subrange(0, i as int),
+                            slice@[i as int],
+                            size,
+                        );
+                        lemma_item_bytes_prefix(next, rest, size);
+                    }
+                }
                 match acc.add_item_bytes(item_bytes) {
                     Ok(()) => {}
                     Err(err) => return Err(err),
                 }
                 i += 1;
+            }
+            proof {
+                assert(slice@.subrange(0, slice@.len() as int) =~= slice@);
             }
             s += 1;
         }
@@ -987,6 +1052,15 @@ verin::verus! {
                     && (obeys_clone_eq::<Item>()
                         ==> ctx@ =~= spec_concat_slices(spec_slice_views(slices@)))
                 ),
+                forall|size: spec_fn(Item) -> nat| #[trigger] spec_has_sizes(size_of, size) ==> {
+                    let bytes =
+                        spec_item_bytes(spec_concat_slices(spec_slice_views(slices@)), size);
+                    match out {
+                        Ok(ctx) => ctx.spec_total_bytes() == bytes,
+                        Err(ContextError::ByteLimitExceeded) => bytes > MAX_CONTEXT_TOTAL_BYTES,
+                        Err(_) => true,
+                    }
+                },
                 out matches Err(ContextError::LimitExceeded) ==> (
                     spec_concat_slices(spec_slice_views(slices@)).len() > MAX_CONTEXT_ITEMS
                 ),
@@ -1012,7 +1086,7 @@ verin::verus! {
                     proof {
                         let views = spec_slice_views(slices@);
                         lemma_concat_slices_upto_step(views, (s_idx + 1) as int);
-                        lemma_concat_slices_upto_mono(views, (s_idx + 1) as int, views.len() as int);
+                        lemma_concat_slices_upto_prefix(views, (s_idx + 1) as int, views.len() as int);
                     }
                     return Err(ContextError::LimitExceeded);
                 }
@@ -1110,6 +1184,14 @@ verin::verus! {
                     && ctx.spec_total_bytes() <= MAX_CONTEXT_TOTAL_BYTES
                     && (obeys_clone_eq::<Item>() ==> ctx@ =~= self@ + suffix@)
                 ),
+                forall|size: spec_fn(Item) -> nat| #[trigger] spec_has_sizes(size_of, size) ==> {
+                    let bytes = spec_item_bytes(self@ + suffix@, size);
+                    match out {
+                        Ok(ctx) => ctx.spec_total_bytes() == bytes,
+                        Err(ContextError::ByteLimitExceeded) => bytes > MAX_CONTEXT_TOTAL_BYTES,
+                        Err(_) => true,
+                    }
+                },
                 out matches Err(ContextError::LimitExceeded) ==> (
                     self@.len() + suffix@.len() > MAX_CONTEXT_ITEMS
                 ),

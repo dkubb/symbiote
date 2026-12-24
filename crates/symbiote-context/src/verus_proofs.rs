@@ -49,18 +49,65 @@ verin::verus! {
     {
     }
 
-    /// Monotonicity of [`spec_concat_slices_upto`] length as `count` increases.
-    pub(crate) proof fn lemma_concat_slices_upto_mono<T>(slices: Seq<Seq<T>>, lo: int, hi: int)
+    /// The first `lo` sequences are a prefix of the first `hi` in [`spec_concat_slices_upto`].
+    pub(crate) proof fn lemma_concat_slices_upto_prefix<T>(
+        slices: Seq<Seq<T>>,
+        lo: int,
+        hi: int,
+    )
         requires
             0 <= lo && lo <= hi && hi <= slices.len(),
         ensures
-            spec_concat_slices_upto(slices, lo).len()
-                <= spec_concat_slices_upto(slices, hi).len(),
+            ({
+                let start = spec_concat_slices_upto(slices, lo);
+                let all = spec_concat_slices_upto(slices, hi);
+                start.len() <= all.len() && all.subrange(0, start.len() as int) =~= start
+            }),
         decreases hi - lo,
     {
         if lo < hi {
-            lemma_concat_slices_upto_mono(slices, lo, hi - 1);
-            lemma_concat_slices_upto_step(slices, hi);
+            lemma_concat_slices_upto_prefix(slices, lo, hi - 1);
+            let start = spec_concat_slices_upto(slices, lo);
+            let shorter = spec_concat_slices_upto(slices, hi - 1);
+            assert(spec_concat_slices_upto(slices, hi) =~= shorter + slices[hi - 1]);
+            assert(shorter.subrange(0, start.len() as int) =~= start);
+        }
+    }
+
+    /// Adds up the bytes of `items`, where `size` gives the bytes of one item.
+    pub open spec fn spec_item_bytes<T>(items: Seq<T>, size: spec_fn(T) -> nat) -> nat
+        decreases items.len(),
+    {
+        if items.len() == 0 {
+            0
+        } else {
+            spec_item_bytes(items.drop_last(), size) + size(items.last())
+        }
+    }
+
+    /// Adding one item adds its bytes to [`spec_item_bytes`].
+    pub(crate) proof fn lemma_item_bytes_push<T>(items: Seq<T>, item: T, size: spec_fn(T) -> nat)
+        ensures
+            spec_item_bytes(items.push(item), size) == spec_item_bytes(items, size) + size(item),
+    {
+        assert(items.push(item).drop_last() =~= items);
+    }
+
+    /// A prefix never holds more bytes than the whole sequence.
+    pub(crate) proof fn lemma_item_bytes_prefix<T>(
+        prefix: Seq<T>,
+        rest: Seq<T>,
+        size: spec_fn(T) -> nat,
+    )
+        ensures
+            spec_item_bytes(prefix, size) <= spec_item_bytes(prefix + rest, size),
+        decreases rest.len(),
+    {
+        if rest.len() == 0 {
+            assert(prefix + rest =~= prefix);
+        } else {
+            assert((prefix + rest).drop_last() =~= prefix + rest.drop_last());
+            lemma_item_bytes_prefix(prefix, rest.drop_last(), size);
         }
     }
 
