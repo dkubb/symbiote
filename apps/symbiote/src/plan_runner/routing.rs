@@ -112,13 +112,18 @@ pub(super) fn verify_pinned_working_dir(spec: &CommandSpec) -> Result<(), Proces
 
 fn verify_and_deduct_budget_dyn(
     clock: &dyn symbiote_runtime::ClockPort,
-    started_at: symbiote_runtime::MonotonicInstant,
-    ceiling: Option<CliTimeoutSecs>,
+    ceiling_fn: &mut dyn FnMut() -> Option<CliTimeoutSecs>,
     spec: &CommandSpec,
     timeout: Option<CliTimeoutSecs>,
     budget_ms: Option<u64>,
 ) -> Result<Option<(CliTimeoutSecs, u64)>, ProcessError> {
-    let limit = shortest_pinned_limit(timeout, ceiling, budget_ms);
+    if budget_ms == Some(0) {
+        let limit_secs = shortest_pinned_limit(timeout, ceiling_fn(), Some(0))
+            .map_or(CliTimeoutSecs::DEFAULT, |(secs, _)| secs);
+        return Err(ProcessError::TimedOut { timeout: limit_secs });
+    }
+    let started_at = clock.now();
+    let limit = shortest_pinned_limit(timeout, ceiling_fn(), budget_ms);
     verify_pinned_working_dir(spec)?;
     match limit {
         Some((limit_secs, limit_ms)) => {
@@ -135,13 +140,17 @@ fn verify_and_deduct_budget_dyn(
 
 fn verify_and_deduct_required_budget_dyn(
     clock: &dyn symbiote_runtime::ClockPort,
-    started_at: symbiote_runtime::MonotonicInstant,
-    ceiling: Option<CliTimeoutSecs>,
+    ceiling_fn: &mut dyn FnMut() -> Option<CliTimeoutSecs>,
     spec: &CommandSpec,
     timeout: CliTimeoutSecs,
     budget_ms: Option<u64>,
 ) -> Result<(CliTimeoutSecs, u64), ProcessError> {
-    let limit_secs = ceiling.map_or(timeout, |cap| timeout.min(cap));
+    if budget_ms == Some(0) {
+        let limit_secs = ceiling_fn().map_or(timeout, |cap| timeout.min(cap));
+        return Err(ProcessError::TimedOut { timeout: limit_secs });
+    }
+    let started_at = clock.now();
+    let limit_secs = ceiling_fn().map_or(timeout, |cap| timeout.min(cap));
     let limit_ms = budget_ms.map_or(limit_secs.as_millis(), |ms| limit_secs.as_millis().min(ms));
     verify_pinned_working_dir(spec)?;
     let elapsed_ms = clock.now().saturating_duration_since(started_at);
@@ -159,14 +168,13 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> PinnedWorktreeSpawner<
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Option<(CliTimeoutSecs, u64)>, ProcessError> {
-        if budget_ms == Some(0) {
-            let limit_secs = shortest_pinned_limit(timeout, self.inner.max_timeout(), Some(0))
-                .map_or(CliTimeoutSecs::DEFAULT, |(secs, _)| secs);
-            return Err(ProcessError::TimedOut { timeout: limit_secs });
-        }
-        let started_at = self.clock.now();
-        let ceiling = self.inner.max_timeout();
-        verify_and_deduct_budget_dyn(&self.clock, started_at, ceiling, spec, timeout, budget_ms)
+        verify_and_deduct_budget_dyn(
+            &self.clock,
+            &mut || self.inner.max_timeout(),
+            spec,
+            timeout,
+            budget_ms,
+        )
     }
 
     fn verify_and_deduct_required_budget(
@@ -175,16 +183,9 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> PinnedWorktreeSpawner<
         timeout: CliTimeoutSecs,
         budget_ms: Option<u64>,
     ) -> Result<(CliTimeoutSecs, u64), ProcessError> {
-        if budget_ms == Some(0) {
-            let limit_secs = self.inner.max_timeout().map_or(timeout, |cap| timeout.min(cap));
-            return Err(ProcessError::TimedOut { timeout: limit_secs });
-        }
-        let started_at = self.clock.now();
-        let ceiling = self.inner.max_timeout();
         verify_and_deduct_required_budget_dyn(
             &self.clock,
-            started_at,
-            ceiling,
+            &mut || self.inner.max_timeout(),
             spec,
             timeout,
             budget_ms,
@@ -202,10 +203,10 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
     }
 
     fn spawn(&mut self, spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
-        match self.verify_and_deduct_budget(spec, None, None)? {
+        self.verify_and_deduct_budget(spec, None, None).and_then(|budget| match budget {
             Some((limit, remaining_ms)) => self.inner.spawn_with_budget(spec, limit, remaining_ms),
             None => self.inner.spawn(spec),
-        }
+        })
     }
 
     fn spawn_with_timeout(
@@ -213,8 +214,9 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         spec: &CommandSpec,
         timeout: CliTimeoutSecs,
     ) -> Result<Self::Handle, ProcessError> {
-        let (limit, remaining_ms) = self.verify_and_deduct_required_budget(spec, timeout, None)?;
-        self.inner.spawn_with_budget(spec, limit, remaining_ms)
+        self.verify_and_deduct_required_budget(spec, timeout, None).and_then(
+            |(limit, remaining_ms)| self.inner.spawn_with_budget(spec, limit, remaining_ms),
+        )
     }
 
     fn spawn_with_budget(
@@ -223,9 +225,9 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: CliTimeoutSecs,
         budget_ms: u64,
     ) -> Result<Self::Handle, ProcessError> {
-        let (limit, remaining_ms) =
-            self.verify_and_deduct_required_budget(spec, timeout, Some(budget_ms))?;
-        self.inner.spawn_with_budget(spec, limit, remaining_ms)
+        self.verify_and_deduct_required_budget(spec, timeout, Some(budget_ms)).and_then(
+            |(limit, remaining_ms)| self.inner.spawn_with_budget(spec, limit, remaining_ms),
+        )
     }
 
     fn spawn_with_stop_handle(
@@ -234,11 +236,12 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
-        let (limit, remaining_ms) = self
-            .verify_and_deduct_budget(spec, timeout, budget_ms)
-            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?
-            .unzip();
-        self.inner.spawn_with_stop_handle(spec, limit, remaining_ms)
+        self.verify_and_deduct_budget(spec, timeout, budget_ms)
+            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)
+            .and_then(|budget| {
+                let (limit, remaining_ms) = budget.unzip();
+                self.inner.spawn_with_stop_handle(spec, limit, remaining_ms)
+            })
     }
 
     fn spawn_with_env_policy(
@@ -248,11 +251,12 @@ impl<S: ProcessSpawner, Clk: symbiote_runtime::ClockPort> ProcessSpawner
         timeout: Option<CliTimeoutSecs>,
         budget_ms: Option<u64>,
     ) -> Result<Self::Handle, symbiote_adapter_cli::ProcessFailure> {
-        let (limit, remaining_ms) = self
-            .verify_and_deduct_budget(spec, timeout, budget_ms)
-            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)?
-            .unzip();
-        self.inner.spawn_with_env_policy(spec, env_policy, limit, remaining_ms)
+        self.verify_and_deduct_budget(spec, timeout, budget_ms)
+            .map_err(symbiote_adapter_cli::ProcessFailure::from_error)
+            .and_then(|budget| {
+                let (limit, remaining_ms) = budget.unzip();
+                self.inner.spawn_with_env_policy(spec, env_policy, limit, remaining_ms)
+            })
     }
 }
 
@@ -298,8 +302,8 @@ pub(super) fn fallback_plan_working_dir_with(
             });
         }
     };
-    let raw = path_to_utf8_str("plan_path", "plan parent directory", &resolved)?;
-    validated_working_dir("plan_path", raw)
+    path_to_utf8_str("plan_path", "plan parent directory", &resolved)
+        .and_then(|raw| validated_working_dir("plan_path", raw))
 }
 
 pub(super) fn fallback_plan_working_dir(
@@ -349,8 +353,8 @@ pub(super) fn resolve_task_working_dir_with(
     } else {
         std::path::absolute(&joined).unwrap_or(joined)
     };
-    let raw = path_to_utf8_str("git_worktree_path", "task worktree directory", &resolved_path)?;
-    validated_working_dir("git_worktree_path", raw)
+    path_to_utf8_str("git_worktree_path", "task worktree directory", &resolved_path)
+        .and_then(|raw| validated_working_dir("git_worktree_path", raw))
 }
 
 pub(super) fn resolve_task_working_dir(
@@ -428,6 +432,87 @@ pub(super) fn build_plan_router_with_base(
     Ok((router, steps, base_dir))
 }
 
+fn route_plan_binding(
+    binding: &TaskBinding,
+    workdirs_by_task: &BTreeMap<TaskId, WorkingDir>,
+    fallback_dir: &WorkingDir,
+    gate_policy: Option<&ResolvedGatePolicy>,
+    router: &mut CapabilityTaskRouter,
+    gate_routes: &mut GateRouteTable,
+) -> Result<CompiledStepSummary, AppError> {
+    let route_key = TaskRouteKey::root(binding.transition_id(), binding.capability_id());
+    let (maybe_route, step) = match binding.body() {
+        TaskBindingBody::PlanFork => (
+            Ok(Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())))),
+            CompiledStepSummary::PlanFork { transition_id: binding.transition_id() },
+        ),
+        TaskBindingBody::PlanJoin(leaves) => (
+            Ok(Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())))),
+            CompiledStepSummary::PlanJoin {
+                transition_id: binding.transition_id(),
+                leaves: leaves.clone(),
+            },
+        ),
+        TaskBindingBody::Task(task) => {
+            let working_dir = workdirs_by_task.get(task.task_id()).unwrap_or(fallback_dir).clone();
+            let route_res = render_task_instructions(task).map(|instructions| {
+                TaskRoute::Cli(
+                    CliTaskRoute::new(Some(instructions), Some(working_dir.clone()))
+                        .with_answer_rule(AnswerRule::DoneOrNotDone),
+                )
+            });
+            (
+                route_res.map(Some),
+                CompiledStepSummary::Task {
+                    transition_id: binding.transition_id(),
+                    task: task.clone(),
+                    working_dir,
+                },
+            )
+        }
+        TaskBindingBody::Gate(gate) => {
+            let Some(policy) = gate_policy else {
+                return Err(AppError::InvalidConfig {
+                    field: "gate_loop",
+                    detail: "gate-loop routing requires configured external gate policy".to_owned(),
+                });
+            };
+            let working_dir = workdirs_by_task.get(gate.task_id()).unwrap_or(fallback_dir).clone();
+            let commands = policy.commands_for_task(gate.task_id()).to_vec();
+            drop(gate_routes.insert(
+                route_key,
+                GateTaskRoute {
+                    task_id: gate.task_id().clone(),
+                    attempt: gate.attempt(),
+                    working_dir: working_dir.clone(),
+                    commands,
+                },
+            ));
+            (
+                Ok(None),
+                CompiledStepSummary::Gate {
+                    transition_id: binding.transition_id(),
+                    gate: gate.clone(),
+                    working_dir,
+                },
+            )
+        }
+        TaskBindingBody::GatePass(gate_pass) => (
+            Ok(Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>())))),
+            CompiledStepSummary::GatePass {
+                transition_id: binding.transition_id(),
+                gate_pass: gate_pass.clone(),
+            },
+        ),
+    };
+    maybe_route
+        .and_then(|opt| match opt {
+            Some(route) => insert_plan_route(router, route_key, route),
+            None => Ok(()),
+        })
+        .map(|()| step)
+}
+
 pub(super) fn build_plan_router_with_gates(
     plan_path: &PlanPath,
     compiled: &CompiledPlan,
@@ -462,90 +547,30 @@ pub(super) fn build_plan_router_with_gates(
         }
     }
 
-    let gate_policy = match gate_config {
-        Some(cfg) => {
-            Some(ResolvedGatePolicy::resolve(cfg, compiled.task_order(), &protected_dirs)?)
-        }
-        None => None,
-    };
-
-    for binding in compiled.bindings().values() {
-        let route_key = TaskRouteKey::root(binding.transition_id(), binding.capability_id());
-        let (maybe_route, step) = match binding.body() {
-            TaskBindingBody::PlanFork => (
-                Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()))),
-                CompiledStepSummary::PlanFork { transition_id: binding.transition_id() },
-            ),
-            TaskBindingBody::PlanJoin(leaves) => (
-                Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()))),
-                CompiledStepSummary::PlanJoin {
-                    transition_id: binding.transition_id(),
-                    leaves: leaves.clone(),
-                },
-            ),
-            TaskBindingBody::Task(task) => {
-                let instructions = render_task_instructions(task)?;
-                let working_dir =
-                    workdirs_by_task.get(task.task_id()).unwrap_or(&fallback_dir).clone();
-                let route = TaskRoute::Cli(
-                    CliTaskRoute::new(Some(instructions), Some(working_dir.clone()))
-                        .with_answer_rule(AnswerRule::DoneOrNotDone),
-                );
-                (
-                    Some(route),
-                    CompiledStepSummary::Task {
-                        transition_id: binding.transition_id(),
-                        task: task.clone(),
-                        working_dir,
-                    },
-                )
-            }
-            TaskBindingBody::Gate(gate) => {
-                let Some(policy) = gate_policy.as_ref() else {
-                    return Err(AppError::InvalidConfig {
-                        field: "gate_loop",
-                        detail: "gate-loop routing requires configured external gate policy"
-                            .to_owned(),
-                    });
-                };
-                let working_dir =
-                    workdirs_by_task.get(gate.task_id()).unwrap_or(&fallback_dir).clone();
-                let commands = policy.commands_for_task(gate.task_id()).to_vec();
-                drop(gate_routes.insert(
-                    route_key,
-                    GateTaskRoute {
-                        task_id: gate.task_id().clone(),
-                        attempt: gate.attempt(),
-                        working_dir: working_dir.clone(),
-                        commands,
-                    },
-                ));
-                (
-                    None,
-                    CompiledStepSummary::Gate {
-                        transition_id: binding.transition_id(),
-                        gate: gate.clone(),
-                        working_dir,
-                    },
-                )
-            }
-            TaskBindingBody::GatePass(gate_pass) => (
-                Some(TaskRoute::Synthetic(SyntheticOutcome::empty(GuardTag::const_new::<1>()))),
-                CompiledStepSummary::GatePass {
-                    transition_id: binding.transition_id(),
-                    gate_pass: gate_pass.clone(),
-                },
-            ),
-        };
-        if let Some(route) = maybe_route {
-            insert_plan_route(&mut router, route_key, route)?;
-        }
-        steps.push(step);
-    }
-
-    steps.sort_by_key(CompiledStepSummary::transition_id);
-    let step_list = CompiledStepList::from_proven_bounded(steps);
-    Ok((router, gate_routes, step_list, fallback_dir, gate_policy))
+    gate_config
+        .map(|cfg| ResolvedGatePolicy::resolve(cfg, compiled.task_order(), &protected_dirs))
+        .transpose()
+        .and_then(|gate_policy| {
+            compiled
+                .bindings()
+                .values()
+                .try_for_each(|binding| {
+                    route_plan_binding(
+                        binding,
+                        &workdirs_by_task,
+                        &fallback_dir,
+                        gate_policy.as_ref(),
+                        &mut router,
+                        &mut gate_routes,
+                    )
+                    .map(|step| steps.push(step))
+                })
+                .map(|()| {
+                    steps.sort_by_key(CompiledStepSummary::transition_id);
+                    let step_list = CompiledStepList::from_proven_bounded(steps);
+                    (router, gate_routes, step_list, fallback_dir, gate_policy)
+                })
+        })
 }
 
 /// Build a [`CapabilityTaskRouter`] and bounded [`CompiledStepList`] from `compiled`.

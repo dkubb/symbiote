@@ -1235,4 +1235,40 @@ mod execute_command_with_ports_tests {
         assert!(temp_id.peek_next_seq() > seq_after_plan);
         Ok(())
     }
+
+    #[test]
+    fn execute_command_propagates_openresponses_session_and_reconcile_errors() -> Result<(), String>
+    {
+        let open_cmd = parse_cli_args([
+            "run",
+            "--provider",
+            "openresponses",
+            "--goal",
+            "fail",
+            "--max-ticks",
+            "1",
+        ])
+        .map_err(|err| format!("parse openresponses cmd: {err}"))?;
+        let env_lookup = |key: &str| match key {
+            "OPENRESPONSES_BASE_URL" => Some("https://api.example.invalid/v1/responses".to_owned()),
+            "OPENRESPONSES_MODEL" => Some("gpt-5".to_owned()),
+            "OPENRESPONSES_API_KEY" => Some("test-key".to_owned()),
+            _ => None,
+        };
+        let open_err = execute_command_with(&open_cmd, FakeProcessRunner::new(), env_lookup);
+        assert!(matches!(open_err, Err(AppError::TickBudgetExceeded { .. })));
+
+        let rec_cmd = parse_cli_args([
+            "reconcile",
+            "--state-dir",
+            "/nonexistent/symbiote-unit-reconcile-dir",
+            "--all",
+            "--evidence",
+            "confirmed stopped",
+        ])
+        .map_err(|err| format!("parse reconcile cmd: {err}"))?;
+        let rec_err = execute_command_with(&rec_cmd, FakeProcessRunner::new(), |_| None);
+        assert!(matches!(rec_err, Err(AppError::InvalidConfig { field: "state_dir", .. })));
+        Ok(())
+    }
 }

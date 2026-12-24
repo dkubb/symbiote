@@ -810,46 +810,98 @@ pub fn execute_session_with_worker<W: WorkerPort<String>>(
     execute_session_with_diagnostics(provider, goal, max_ticks, worker, &mut std::io::stderr())
 }
 
-fn execute_session_with_diagnostics<W: WorkerPort<String>>(
+trait SessionCoordOps {
+    fn start_starter_session(
+        &mut self,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        initial_context: Context<String>,
+    ) -> Result<(), RuntimeError>;
+    fn tick(&mut self) -> Result<TickOutcome, RuntimeError>;
+    fn max_stored_refusals_of_job(&self) -> usize;
+    fn view(&self) -> ExecutionView<'_>;
+    fn contexts(&self) -> &ContextStore<String>;
+    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError>;
+}
+
+impl<W: WorkerPort<String>> SessionCoordOps
+    for Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >
+{
+    fn start_starter_session(
+        &mut self,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        initial_context: Context<String>,
+    ) -> Result<(), RuntimeError> {
+        self.start_session(
+            SessionId::const_new::<1>(),
+            workflow,
+            initial_context,
+            GuardTag::const_new::<1>(),
+        )
+        .map(|_| ())
+    }
+
+    fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
+        Self::tick(self)
+    }
+
+    fn max_stored_refusals_of_job(&self) -> usize {
+        Self::max_stored_refusals_of_job(self)
+    }
+
+    fn view(&self) -> ExecutionView<'_> {
+        Self::view(self)
+    }
+
+    fn contexts(&self) -> &ContextStore<String> {
+        Self::contexts(self)
+    }
+
+    fn load_snapshot(&self) -> Result<EventLogSnapshot, StoreError> {
+        self.store().load_snapshot()
+    }
+}
+
+fn drive_session_with_diagnostics(
+    coord: &mut dyn SessionCoordOps,
     provider: ProviderChoice,
     goal: &GoalText,
     max_ticks: MaxTicks,
-    worker: W,
     diagnostics: &mut dyn std::io::Write,
 ) -> Result<SessionSummary, AppError> {
-    let workflow = build_starter_workflow().ok_or(AppError::SessionHalted(HaltKind::Idle))?;
-    let initial_context = checked_context(vec![goal.as_str().to_owned()])?;
-
-    let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
-        build_starter_catalog(),
-        worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(DEFAULT_SESSION_CAPACITY, CausalFifoRanker),
-        ContextStore::new(),
-    );
-    drop(coord.start_session(
-        SessionId::const_new::<1>(),
-        workflow,
-        initial_context,
-        GuardTag::const_new::<1>(),
-    )?);
+    build_starter_workflow().ok_or(AppError::SessionHalted(HaltKind::Idle)).and_then(
+        |workflow| {
+            checked_context(vec![goal.as_str().to_owned()]).and_then(|initial_context| {
+                coord.start_starter_session(workflow, initial_context).map_err(AppError::from)
+            })
+        },
+    )?;
 
     let limit = max_ticks.as_usize();
     for tick in 1..=limit {
         let outcome = coord.tick()?;
         match outcome {
             TickOutcome::Completed(exit_tokens) => {
-                let ticks = checked_tick_count(tick)?;
-                log_refusal_soft_limit(coord.max_stored_refusals_of_job(), &mut std::io::stderr());
-                return summarize_completed_session(
-                    provider,
-                    ticks,
-                    coord.view(),
-                    coord.contexts(),
-                    &exit_tokens,
-                    coord.store().load_snapshot(),
-                );
+                return checked_tick_count(tick).and_then(|ticks| {
+                    log_refusal_soft_limit(
+                        coord.max_stored_refusals_of_job(),
+                        &mut std::io::stderr(),
+                    );
+                    summarize_completed_session(
+                        provider,
+                        ticks,
+                        coord.view(),
+                        coord.contexts(),
+                        &exit_tokens,
+                        coord.load_snapshot(),
+                    )
+                });
             }
             TickOutcome::ReportDropped { job, cause } => {
                 drop(writeln!(
@@ -872,8 +924,34 @@ fn execute_session_with_diagnostics<W: WorkerPort<String>>(
     })
 }
 
+fn execute_session_with_diagnostics<W: WorkerPort<String>>(
+    provider: ProviderChoice,
+    goal: &GoalText,
+    max_ticks: MaxTicks,
+    worker: W,
+    diagnostics: &mut dyn std::io::Write,
+) -> Result<SessionSummary, AppError> {
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        build_starter_catalog(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(DEFAULT_SESSION_CAPACITY, CausalFifoRanker),
+        ContextStore::new(),
+    );
+    drive_session_with_diagnostics(&mut coord, provider, goal, max_ticks, diagnostics)
+}
+
 pub(crate) fn checked_context(items: Vec<String>) -> Result<Context<String>, AppError> {
     Context::try_new(items).map_err(|err| AppError::Runtime(RuntimeError::Context(err)))
+}
+
+pub(crate) fn store_err_to_app(err: StoreError) -> AppError {
+    AppError::Runtime(RuntimeError::Store(err))
+}
+
+pub(crate) fn kernel_err_to_app(err: symbiote_kernel::KernelError) -> AppError {
+    AppError::Runtime(RuntimeError::Kernel(err))
 }
 
 fn checked_tick_count(tick: usize) -> Result<MaxTicks, AppError> {
@@ -909,19 +987,23 @@ fn summarize_completed_session(
         .filter(|accepted| matches!(accepted.payload(), Fact::SpliceAdmitted { .. }))
         .count();
     let final_context = derive_final_context(contexts, exit_tokens)?;
-    let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
-    let rejected_events = checked_event_count("rejected_events", snapshot.rejected.len())?;
-    let splices_admitted = checked_event_count("splices_admitted", splices_admitted)?;
     let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
-
-    Ok(SessionSummary {
-        provider,
-        ticks,
-        accepted_events,
-        rejected_events,
-        splices_admitted,
-        final_context,
-        scope_rollup,
+    checked_event_count("accepted_events", snapshot.accepted.len()).and_then(|accepted_events| {
+        checked_event_count("rejected_events", snapshot.rejected.len()).and_then(
+            |rejected_events| {
+                checked_event_count("splices_admitted", splices_admitted).map(|splices_admitted| {
+                    SessionSummary {
+                        provider,
+                        ticks,
+                        accepted_events,
+                        rejected_events,
+                        splices_admitted,
+                        final_context,
+                        scope_rollup,
+                    }
+                })
+            },
+        )
     })
 }
 

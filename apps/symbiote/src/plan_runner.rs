@@ -33,7 +33,7 @@ use crate::cli::{
     StateDirPath,
 };
 use crate::provenance::DurableProvenanceIndex;
-use crate::session::{AppError, build_cli_provider_config, checked_event_count};
+use crate::session::{AppError, build_cli_provider_config, checked_event_count, store_err_to_app};
 use crate::status::{ContextLogTailHealth, OpenReadOnlyRegularError, open_readonly_regular_file};
 
 pub use self::gates::{
@@ -105,13 +105,13 @@ use self::platform::{
     create_temp_plan_bindings_file, create_temp_plan_bindings_file_with,
     ensure_plan_dir_identity_matches, plan_path_identity_check,
 };
-#[cfg(test)]
-use self::resume::verify_snapshot_contexts_present;
 use self::resume::{
     LoadedContextLog, LockedOpenError, ValidatedResumeState, build_validated_resume_state,
     reject_parent_traversal_through_missing_dir, validate_initial_context_for_store,
     validate_resume_snapshot_and_plan, verify_resumed_plan,
 };
+#[cfg(test)]
+use self::resume::{started_session_and_workflow, verify_snapshot_contexts_present};
 #[cfg(test)]
 use self::routing::build_plan_router_with_base;
 use self::routing::{PinnedWorktreeSpawner, build_plan_router_with_gates};
@@ -121,10 +121,11 @@ fn open_session_persistence_and_anchor_with_dyn<'a>(
     temp_id: &'a dyn TempIdPort,
     anchor_fn: &mut dyn FnMut(&Path) -> Result<PlanDirAnchor, AppError>,
 ) -> Result<(SessionPersistence<&'a dyn TempIdPort>, PlanDirAnchor), AppError> {
-    let persistence = SessionPersistence::open_with_temp_id(state_dir.as_str(), temp_id)
-        .map_err(RuntimeError::Store)?;
-    let dir_anchor = anchor_fn(Path::new(state_dir.as_str()))?;
-    Ok((persistence, dir_anchor))
+    SessionPersistence::open_with_temp_id(state_dir.as_str(), temp_id)
+        .map_err(store_err_to_app)
+        .and_then(|persistence| {
+            anchor_fn(Path::new(state_dir.as_str())).map(|dir_anchor| (persistence, dir_anchor))
+        })
 }
 
 #[cfg(test)]
@@ -135,9 +136,9 @@ fn open_session_persistence_and_anchor_with<A>(
 where
     A: FnMut(&Path) -> Result<PlanDirAnchor, AppError>,
 {
-    let persistence = SessionPersistence::open(state_dir.as_str()).map_err(RuntimeError::Store)?;
-    let dir_anchor = anchor_fn(Path::new(state_dir.as_str()))?;
-    Ok((persistence, dir_anchor))
+    SessionPersistence::open(state_dir.as_str()).map_err(store_err_to_app).and_then(|persistence| {
+        anchor_fn(Path::new(state_dir.as_str())).map(|dir_anchor| (persistence, dir_anchor))
+    })
 }
 
 fn open_session_persistence_and_anchor<'a>(
@@ -154,37 +155,39 @@ fn validate_fresh_dir_empty(state_dir: &StateDirPath, dir: &Path) -> Result<(), 
             detail: format!("state directory `{}` is not a directory", state_dir.as_str()),
         });
     }
-    let mut entries = fs::read_dir(dir).map_err(|err| AppError::Io {
-        operation: "read state directory",
-        detail: format!("`{}`: {err}", dir.display()),
-    })?;
-    let Some(first_entry) = entries.next() else {
+    let first_entry = fs::read_dir(dir)
+        .and_then(|mut entries| entries.next().transpose())
+        .map_err(|err| AppError::Io {
+            operation: "read state directory",
+            detail: format!("`{}`: {err}", dir.display()),
+        })?;
+    if first_entry.is_none() {
         return Ok(());
-    };
-    drop(first_entry.map_err(|err| AppError::Io {
-        operation: "read state directory",
-        detail: format!("`{}`: {err}", dir.display()),
-    })?);
-    let readonly = SessionPersistence::open_readonly(dir).map_err(RuntimeError::Store)?;
-    if readonly.event_log_path().exists() {
-        let snapshot = readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
-        if !snapshot.is_empty() {
-            return Err(AppError::InvalidConfig {
+    }
+    SessionPersistence::open_readonly(dir)
+        .map_err(store_err_to_app)
+        .and_then(|readonly| {
+            if readonly.event_log_path().exists() {
+                let snapshot =
+                    readonly.load_readonly_event_log_snapshot().map_err(RuntimeError::Store)?;
+                if !snapshot.is_empty() {
+                    return Err(AppError::InvalidConfig {
+                        field: "state_dir",
+                        detail: format!(
+                            "state directory `{}` already contains an event log; pass --resume to recover",
+                            state_dir.as_str()
+                        ),
+                    });
+                }
+            }
+            Err(AppError::InvalidConfig {
                 field: "state_dir",
                 detail: format!(
-                    "state directory `{}` already contains an event log; pass --resume to recover",
+                    "state directory `{}` is not empty; use a new or empty directory or pass --resume to recover",
                     state_dir.as_str()
                 ),
-            });
-        }
-    }
-    Err(AppError::InvalidConfig {
-        field: "state_dir",
-        detail: format!(
-            "state directory `{}` is not empty; use a new or empty directory or pass --resume to recover",
-            state_dir.as_str()
-        ),
-    })
+            })
+        })
 }
 
 fn validate_fresh_state_readonly(state_dir: &StateDirPath) -> Result<(), AppError> {
@@ -266,9 +269,9 @@ pub(crate) fn validate_session_state_readonly(
 pub(crate) fn load_validated_resume_state_readonly(
     state_dir: &StateDirPath,
 ) -> Result<ValidatedResumeState, AppError> {
-    let persistence =
-        SessionPersistence::open_readonly(state_dir.as_str()).map_err(RuntimeError::Store)?;
-    validate_session_state_readonly(state_dir, persistence)
+    SessionPersistence::open_readonly(state_dir.as_str())
+        .map_err(store_err_to_app)
+        .and_then(|persistence| validate_session_state_readonly(state_dir, persistence))
 }
 
 fn empty_resume_state_error(state_dir: &StateDirPath) -> AppError {
@@ -295,25 +298,27 @@ fn validate_resume_state_readonly(
             detail: format!("cannot resume missing state directory `{}`", state_dir.as_str()),
         });
     }
-    let persistence = SessionPersistence::open_readonly(dir).map_err(RuntimeError::Store)?;
-    if !persistence.event_log_path().is_file() {
-        return Err(empty_resume_state_error(state_dir));
-    }
-    let validated = validate_session_state_readonly(state_dir, persistence)?;
-    if validated.snapshot().is_empty() {
-        return Err(empty_resume_state_error(state_dir));
-    }
-    drop(verify_resumed_plan(
-        dir,
-        validated.state().view(),
-        compiled,
-        steps,
-        expected_bindings,
-        requested_capacity,
-    )?);
-    validated.require_verified_contexts()?;
-    crate::status::require_intact_job_artifacts(dir, validated.state().view())?;
-    Ok(validated)
+    SessionPersistence::open_readonly(dir).map_err(store_err_to_app).and_then(|persistence| {
+        if !persistence.event_log_path().is_file() {
+            return Err(empty_resume_state_error(state_dir));
+        }
+        validate_session_state_readonly(state_dir, persistence).and_then(|validated| {
+            if validated.snapshot().is_empty() {
+                return Err(empty_resume_state_error(state_dir));
+            }
+            drop(verify_resumed_plan(
+                dir,
+                validated.state().view(),
+                compiled,
+                steps,
+                expected_bindings,
+                requested_capacity,
+            )?);
+            validated.require_verified_contexts()?;
+            crate::status::require_intact_job_artifacts(dir, validated.state().view())?;
+            Ok(validated)
+        })
+    })
 }
 
 #[expect(
@@ -332,42 +337,42 @@ fn open_fresh_persistent_logs_and_bindings_dyn(
 ) -> Result<(FileEventLogStore, FileContextLog<String>, ContextStore<String>), AppError> {
     validate_fresh_state_readonly(state_dir)?;
     before_open();
-    let (persistence, dir_anchor) = open_session_persistence_and_anchor(state_dir, temp_id)?;
-    persistence
-        .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, (
-            PublishedPlanBindings,
-            &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
-        )>(
-            |canonical_dir, snapshot, contexts| {
-                validate_fresh_state_under_guard(
-                    state_dir,
-                    canonical_dir,
-                    snapshot,
-                    contexts,
-                    initial_context,
-                )?;
-                after_guard(canonical_dir)?;
-                Ok(())
-            },
-            |canonical_dir, verify_logs| {
-                before_commit(canonical_dir)?;
-                verify_logs().map_err(LockedOpenError::from)?;
-                let published = save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync(
-                    canonical_dir,
-                    &dir_anchor,
-                    encoded_bindings,
-                    temp_id,
-                    &mut *sync_bindings_dir,
-                )?;
-                Ok((published, sync_bindings_dir))
-            },
-            |(published, sync_bindings_dir)| {
-                published
-                    .rollback_with(&dir_anchor, &mut remove_plan_path, sync_bindings_dir)
-                    .map_err(LockedOpenError::from)
-            },
-        )
-        .map_err(|err| err.0)
+    open_session_persistence_and_anchor(state_dir, temp_id).and_then(|(persistence, dir_anchor)| {
+        persistence
+            .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, (
+                PublishedPlanBindings,
+                &mut dyn FnMut(&PlanDirAnchor, &Path) -> Result<(), AppError>,
+            )>(
+                |canonical_dir, snapshot, contexts| {
+                    validate_fresh_state_under_guard(
+                        state_dir,
+                        canonical_dir,
+                        snapshot,
+                        contexts,
+                        initial_context,
+                    )?;
+                    after_guard(canonical_dir).map_err(LockedOpenError)
+                },
+                |canonical_dir, verify_logs| {
+                    before_commit(canonical_dir)?;
+                    verify_logs().map_err(LockedOpenError::from)?;
+                    let published = save_plan_bindings_bytes_with_anchor_temp_id_and_dir_sync(
+                        canonical_dir,
+                        &dir_anchor,
+                        encoded_bindings,
+                        temp_id,
+                        &mut *sync_bindings_dir,
+                    )?;
+                    Ok((published, sync_bindings_dir))
+                },
+                |(published, sync_bindings_dir)| {
+                    published
+                        .rollback_with(&dir_anchor, &mut remove_plan_path, sync_bindings_dir)
+                        .map_err(LockedOpenError::from)
+                },
+            )
+            .map_err(|err| err.0)
+    })
 }
 
 #[cfg(test)]
@@ -460,56 +465,64 @@ fn execute_fresh_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempId
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
-    let encoded_bindings = SerializedPlanBindings::try_encode(bindings)?;
-    let initial_context = initial_plan_context(params.options)?;
-    let (store, context_log, contexts) = open_fresh_persistent_logs_and_bindings_dyn(
-        state_dir,
-        &encoded_bindings,
-        &initial_context,
-        temp_id,
-        &mut || {},
-        &mut |_| Ok(()),
-        &mut |_| Ok(()),
-        &mut PlanDirAnchor::sync_all,
-    )?;
-    let canonical_dir = store.dir().to_path_buf();
-    let persistence = SessionPersistence::open_with_temp_id(&canonical_dir, temp_id)
-        .map_err(RuntimeError::Store)?;
-    let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
-    let mut provenance_artifacts = artifact_store.clone();
-    let mut coord = Coordinator::with_context_sink(
-        store,
-        catalog_for_mode(bindings.run_config.catalog),
-        worker,
-        DeterministicEnv::new(),
-        bindings.run_config.scheduler_policy(),
-        contexts,
-        context_log,
-    )
-    .with_artifact_store(artifact_store);
-    let session_id = SessionId::const_new::<1>();
-    let started = coord.start_session(
-        session_id,
-        params.compiled.workflow().clone(),
-        initial_context,
-        GuardTag::const_new::<1>(),
-    )?;
-    progress(&format_fact_progress_ndjson(&started, params.compiled));
-    let mut tracker = WorktreeProvenanceTracker::new(
-        &canonical_dir,
-        &mut provenance_artifacts,
-        params.steps,
-        std::collections::BTreeMap::new(),
-    );
-    drive_plan_coordinator(
-        &mut coord,
-        session_id,
-        params,
-        Some(&mut tracker),
-        interrupt,
-        wait,
-        progress,
-    )
+    SerializedPlanBindings::try_encode(bindings).and_then(|encoded_bindings| {
+        initial_plan_context(params.options).and_then(|initial_context| {
+            let (store, context_log, contexts) = open_fresh_persistent_logs_and_bindings_dyn(
+                state_dir,
+                &encoded_bindings,
+                &initial_context,
+                temp_id,
+                &mut || {},
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+                &mut PlanDirAnchor::sync_all,
+            )?;
+            let canonical_dir = store.dir().to_path_buf();
+            SessionPersistence::open_with_temp_id(&canonical_dir, temp_id)
+                .and_then(|persistence| persistence.open_artifact_store())
+                .map_err(store_err_to_app)
+                .and_then(|artifact_store| {
+                    let mut provenance_artifacts = artifact_store.clone();
+                    let mut coord = Coordinator::with_context_sink(
+                        store,
+                        catalog_for_mode(bindings.run_config.catalog),
+                        worker,
+                        DeterministicEnv::new(),
+                        bindings.run_config.scheduler_policy(),
+                        contexts,
+                        context_log,
+                    )
+                    .with_artifact_store(artifact_store);
+                    let session_id = SessionId::const_new::<1>();
+                    coord
+                        .start_session(
+                            session_id,
+                            params.compiled.workflow().clone(),
+                            initial_context,
+                            GuardTag::const_new::<1>(),
+                        )
+                        .map_err(AppError::from)
+                        .and_then(|started| {
+                            progress(&format_fact_progress_ndjson(&started, params.compiled));
+                            let mut tracker = WorktreeProvenanceTracker::new(
+                                &canonical_dir,
+                                &mut provenance_artifacts,
+                                params.steps,
+                                std::collections::BTreeMap::new(),
+                            );
+                            drive_plan_coordinator(
+                                &mut coord,
+                                session_id,
+                                params,
+                                Some(&mut tracker),
+                                interrupt,
+                                wait,
+                                progress,
+                            )
+                        })
+                })
+        })
+    })
 }
 
 #[expect(
@@ -535,73 +548,125 @@ fn execute_resumed_persistent<S: ProcessSpawner, Clk: ClockPort + Clone, T: Temp
         params.options.capacity,
     )?;
     drop(validated);
-    let persistence = SessionPersistence::open_with_temp_id(state_dir.as_str(), temp_id)
-        .map_err(RuntimeError::Store)?;
-    let mut resolved_config = expected_bindings.run_config.clone();
-    let (store, context_log, contexts) = persistence
-        .open_session_logs_with_commit::<String, LockedOpenError, _, _, _, ()>(
-            |canonical_dir, snapshot, contexts| {
-                let (_session_id, cfg) = validate_resume_snapshot_and_plan(
-                    state_dir,
-                    canonical_dir,
-                    snapshot,
+    SessionPersistence::open_with_temp_id(state_dir.as_str(), temp_id)
+        .map_err(store_err_to_app)
+        .and_then(|persistence| {
+            let mut resolved_config = expected_bindings.run_config.clone();
+            let dir_for_guard = persistence.dir().to_path_buf();
+            let (store, context_log, contexts) = persistence
+                .open_session_logs_with_guard::<String, LockedOpenError, _>(|snapshot, contexts| {
+                    validate_resume_snapshot_and_plan(
+                        state_dir,
+                        &dir_for_guard,
+                        snapshot,
+                        contexts,
+                        params.compiled,
+                        steps,
+                        expected_bindings,
+                        params.options.capacity,
+                    )
+                    .map(|(_session_id, cfg)| {
+                        resolved_config = cfg;
+                    })
+                    .map_err(LockedOpenError)
+                })
+                .map_err(|err| err.0)?;
+            let canonical_dir = store.dir().to_path_buf();
+            persistence.open_artifact_store().map_err(store_err_to_app).and_then(|artifact_store| {
+                let mut provenance_artifacts = artifact_store.clone();
+                let active_starts = active_worktree_starts(
+                    &DurableProvenanceIndex::load(&canonical_dir)?,
+                    &provenance_artifacts,
+                );
+                Coordinator::recover_with_context_sink(
+                    store,
+                    catalog_for_mode(resolved_config.catalog),
+                    worker,
+                    DeterministicEnv::new(),
+                    resolved_config.scheduler_policy(),
                     contexts,
-                    params.compiled,
-                    steps,
-                    expected_bindings,
-                    params.options.capacity,
-                )?;
-                resolved_config = cfg;
-                Ok(())
-            },
-            |_, _| Ok(()),
-            |()| Ok(()),
-        )
-        .map_err(|err| err.0)?;
-    let canonical_dir = store.dir().to_path_buf();
-    let artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
-    let mut provenance_artifacts = artifact_store.clone();
-    let active_starts = active_worktree_starts(
-        &DurableProvenanceIndex::load(&canonical_dir)?,
-        &provenance_artifacts,
-    );
-    let mut coord = Coordinator::recover_with_context_sink(
-        store,
-        catalog_for_mode(resolved_config.catalog),
-        worker,
-        DeterministicEnv::new(),
-        resolved_config.scheduler_policy(),
-        contexts,
-        context_log,
-    )?
-    .with_artifact_store(artifact_store);
-    let (recovered_session, effective_config) = verify_resumed_plan(
-        &canonical_dir,
-        coord.view(),
-        params.compiled,
-        steps,
-        expected_bindings,
-        params.options.capacity,
-    )?;
-    let resumed_params =
-        PlanLoopParams { effective_capacity: effective_config.capacity, ..*params };
-    let recovered_count = coord.view().event_log().accepted().len();
-    progress(&format_session_recovered_ndjson(recovered_session, recovered_count));
-    let mut tracker = WorktreeProvenanceTracker::new(
-        &canonical_dir,
-        &mut provenance_artifacts,
-        steps,
-        active_starts,
-    );
-    drive_plan_coordinator(
-        &mut coord,
-        recovered_session,
-        &resumed_params,
-        Some(&mut tracker),
-        interrupt,
-        wait,
-        progress,
-    )
+                    context_log,
+                )
+                .map_err(AppError::from)
+                .and_then(|coord| {
+                    let mut coord = coord.with_artifact_store(artifact_store);
+                    verify_resumed_plan(
+                        &canonical_dir,
+                        coord.view(),
+                        params.compiled,
+                        steps,
+                        expected_bindings,
+                        params.options.capacity,
+                    )
+                    .and_then(|(recovered_session, effective_config)| {
+                        let resumed_params = PlanLoopParams {
+                            effective_capacity: effective_config.capacity,
+                            ..*params
+                        };
+                        let recovered_count = coord.view().event_log().accepted().len();
+                        progress(&format_session_recovered_ndjson(
+                            recovered_session,
+                            recovered_count,
+                        ));
+                        let mut tracker = WorktreeProvenanceTracker::new(
+                            &canonical_dir,
+                            &mut provenance_artifacts,
+                            steps,
+                            active_starts,
+                        );
+                        drive_plan_coordinator(
+                            &mut coord,
+                            recovered_session,
+                            &resumed_params,
+                            Some(&mut tracker),
+                            interrupt,
+                            wait,
+                            progress,
+                        )
+                    })
+                })
+            })
+        })
+}
+
+fn build_plan_dry_run_summary(
+    options: &RunPlanOptions,
+    fresh_capacity: symbiote_scheduler::Capacity,
+    compiled: &CompiledPlan,
+    steps: CompiledStepList,
+) -> Result<Box<PlanDryRunSummary>, AppError> {
+    checked_event_count("task_count", compiled.task_order().len()).and_then(|task_count| {
+        checked_event_count("transition_count", compiled.workflow().net().transitions().len())
+            .and_then(|transition_count| {
+                checked_event_count("place_count", compiled.workflow().net().places().len()).map(
+                    |place_count| {
+                        Box::new(PlanDryRunSummary {
+                            plan_path: options.plan_path.clone(),
+                            filter: options.filter,
+                            provider: options.provider,
+                            worker_mode: options.worker_mode,
+                            capacity: fresh_capacity,
+                            task_count,
+                            transition_count,
+                            place_count,
+                            has_plan_fork: SyntheticStepPresence::from_present(
+                                compiled.has_plan_fork(),
+                            ),
+                            has_plan_join: SyntheticStepPresence::from_present(
+                                compiled.has_plan_join(),
+                            ),
+                            steps,
+                        })
+                    },
+                )
+            })
+    })
+}
+
+enum PlanExecutionTarget {
+    FreshInMemory,
+    FreshPersistent(StateDirPath),
+    ResumedPersistent(StateDirPath),
 }
 
 #[expect(
@@ -620,6 +685,7 @@ fn prepare_plan_execution(
             PersistedPlanBindings,
             symbiote_adapter_cli::CliProviderConfig,
             symbiote_scheduler::Capacity,
+            PlanExecutionTarget,
         )>,
         Box<PlanDryRunSummary>,
     >,
@@ -670,26 +736,7 @@ fn prepare_plan_execution(
     }
 
     if options.execution_mode == ExecutionMode::DryRun {
-        let dry_run = PlanDryRunSummary {
-            plan_path: options.plan_path.clone(),
-            filter: options.filter,
-            provider: options.provider,
-            worker_mode: options.worker_mode,
-            capacity: fresh_capacity,
-            task_count: checked_event_count("task_count", compiled.task_order().len())?,
-            transition_count: checked_event_count(
-                "transition_count",
-                compiled.workflow().net().transitions().len(),
-            )?,
-            place_count: checked_event_count(
-                "place_count",
-                compiled.workflow().net().places().len(),
-            )?,
-            has_plan_fork: SyntheticStepPresence::from_present(compiled.has_plan_fork()),
-            has_plan_join: SyntheticStepPresence::from_present(compiled.has_plan_join()),
-            steps,
-        };
-        return Ok(Err(Box::new(dry_run)));
+        return build_plan_dry_run_summary(options, fresh_capacity, &compiled, steps).map(Err);
     }
 
     let persisted_bindings = build_persisted_plan_bindings_with_gates(
@@ -713,6 +760,19 @@ fn prepare_plan_execution(
     if options.worker_mode == CliExecutionMode::WorkspaceWrite {
         router = router.with_unrouted_policy(UnroutedJobPolicy::FailClosed);
     }
+    let target = match (&options.state_dir, options.resume) {
+        (None, ResumeMode::Fresh) => PlanExecutionTarget::FreshInMemory,
+        (Some(state_dir), ResumeMode::Fresh) => {
+            PlanExecutionTarget::FreshPersistent(state_dir.clone())
+        }
+        (Some(state_dir), ResumeMode::Resume) => {
+            PlanExecutionTarget::ResumedPersistent(state_dir.clone())
+        }
+        (None, ResumeMode::Resume) => {
+            return Err(AppError::MissingConfig("--state-dir (required with --resume)"));
+        }
+    };
+
     Ok(Ok(Box::new((
         compiled,
         steps,
@@ -721,6 +781,7 @@ fn prepare_plan_execution(
         persisted_bindings,
         provider_config,
         fresh_capacity,
+        target,
     ))))
 }
 
@@ -733,11 +794,19 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanExecutionOutput, AppError> {
-    let (compiled, steps, router, gate_routes, persisted_bindings, provider_config, fresh_capacity) =
-        match prepare_plan_execution(options)? {
-            Err(dry_run) => return Ok(PlanExecutionOutput::DryRun(*dry_run)),
-            Ok(run) => *run,
-        };
+    let (
+        compiled,
+        steps,
+        router,
+        gate_routes,
+        persisted_bindings,
+        provider_config,
+        fresh_capacity,
+        target,
+    ) = match prepare_plan_execution(options)? {
+        Err(dry_run) => return Ok(PlanExecutionOutput::DryRun(*dry_run)),
+        Ok(run) => *run,
+    };
     let shared_spawner = SharedSpawner::new(spawner);
     let cli_worker = ConcurrentCliWorkerPort::with_clock_and_temp_id(
         provider_config,
@@ -764,12 +833,12 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
         max_blocked_polls: options.max_blocked_polls,
     };
 
-    let summary = match (&options.state_dir, options.resume) {
-        (None, ResumeMode::Fresh) => {
-            execute_fresh_in_memory(&params, worker, interrupt, wait, progress)?
+    let summary = match target {
+        PlanExecutionTarget::FreshInMemory => {
+            execute_fresh_in_memory(&params, worker, interrupt, wait, progress)
         }
-        (Some(state_dir), ResumeMode::Fresh) => execute_fresh_persistent(
-            state_dir,
+        PlanExecutionTarget::FreshPersistent(state_dir) => execute_fresh_persistent(
+            &state_dir,
             &persisted_bindings,
             &params,
             worker,
@@ -777,9 +846,9 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
             interrupt,
             wait,
             progress,
-        )?,
-        (Some(state_dir), ResumeMode::Resume) => execute_resumed_persistent(
-            state_dir,
+        ),
+        PlanExecutionTarget::ResumedPersistent(state_dir) => execute_resumed_persistent(
+            &state_dir,
             steps.as_slice(),
             &persisted_bindings,
             &params,
@@ -788,13 +857,18 @@ fn execute_plan_with_wait_dyn<S: ProcessSpawner>(
             interrupt,
             wait,
             progress,
-        )?,
-        (None, ResumeMode::Resume) => {
-            return Err(AppError::MissingConfig("--state-dir (required with --resume)"));
-        }
+        ),
     };
 
-    Ok(PlanExecutionOutput::Executed(summary))
+    summary.map(PlanExecutionOutput::Executed)
+}
+
+fn forward_drain_wait(drain_wait: &dyn DrainWaitPort) -> impl FnMut(DrainWaitKind, Duration) + '_ {
+    move |kind, duration| drain_wait.wait(kind, duration)
+}
+
+fn forward_sleep_wait(sleep: &mut dyn FnMut(Duration)) -> impl FnMut(DrainWaitKind, Duration) + '_ {
+    move |_kind, duration| sleep(duration)
 }
 
 /// Compile and execute (or dry-run) a `dag-chart` `plan.yaml` through
@@ -833,7 +907,7 @@ where
         &clock,
         &temp_id,
         interrupt,
-        &mut |kind, duration| drain_wait.wait(kind, duration),
+        &mut forward_drain_wait(&drain_wait),
         &mut progress,
     )
 }
@@ -869,7 +943,7 @@ where
         &clock,
         &temp_id,
         interrupt,
-        &mut |_kind, duration| sleep(duration),
+        &mut forward_sleep_wait(&mut sleep),
         &mut progress,
     )
 }

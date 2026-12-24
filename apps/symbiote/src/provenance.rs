@@ -468,13 +468,22 @@ fn encode_json_bytes<T: serde::Serialize>(
         .map_err(|err| AppError::InvalidConfig { field, detail: err.to_string() })
 }
 
+fn put_json_artifact_bytes(
+    artifacts: &mut dyn ArtifactStore,
+    encoded: Result<Vec<u8>, AppError>,
+) -> Result<ArtifactDigest, AppError> {
+    encoded.and_then(|bytes| {
+        artifacts.put(&bytes).map_err(|err| AppError::Runtime(RuntimeError::Artifact(err)))
+    })
+}
+
 /// Persist a [`WorktreeCommitSpan`] as a content-addressed JSON blob in `artifacts`.
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] if serialization or `ArtifactStore::put` fails.
-pub(crate) fn store_worktree_commit_span<A: ArtifactStore + ?Sized>(
-    artifacts: &mut A,
+pub(crate) fn store_worktree_commit_span(
+    artifacts: &mut dyn ArtifactStore,
     span: &WorktreeCommitSpan,
 ) -> Result<ArtifactDigest, AppError> {
     let wire = WorktreeCommitArtifactWire {
@@ -483,8 +492,7 @@ pub(crate) fn store_worktree_commit_span<A: ArtifactStore + ?Sized>(
         start_commit: span.start_commit.as_str().to_owned(),
         end_commit: span.end_commit.as_ref().map(|oid| oid.as_str().to_owned()),
     };
-    let bytes = encode_json_bytes(&wire, "worktree_commits")?;
-    artifacts.put(&bytes).map_err(|err| AppError::Runtime(RuntimeError::Artifact(err)))
+    put_json_artifact_bytes(artifacts, encode_json_bytes(&wire, "worktree_commits"))
 }
 
 fn decode_worktree_commit_span_bytes(
@@ -565,8 +573,7 @@ pub(crate) fn store_reconcile_rationale_artifact<A: ArtifactStore>(
         kind: RECONCILE_ARTIFACT_KIND.to_owned(),
         rationale: evidence.as_str().to_owned(),
     };
-    let bytes = encode_json_bytes(&wire, "reconcile_rationale")?;
-    artifacts.put(&bytes).map_err(|err| AppError::Runtime(RuntimeError::Artifact(err)))
+    put_json_artifact_bytes(artifacts, encode_json_bytes(&wire, "reconcile_rationale"))
 }
 
 fn decode_reconcile_rationale_bytes(
@@ -1046,21 +1053,22 @@ fn append_provenance_line(
 ) -> Result<(), AppError> {
     let path = state_dir.join(PROVENANCE_LOG_FILE_NAME);
     let existed = fs::symlink_metadata(&path).is_ok();
-    let mut encoded = encode_json_bytes(line, "provenance")?;
-    encoded.push(b'\n');
-    let mut open = |p: &Path| OpenOptions::new().create(true).append(true).open(p);
-    let mut meta = File::metadata;
-    let mut write = |f: &mut File, data: &[u8]| f.write_all(data);
-    let mut sync_file = symbiote_runtime::sync_probe::sync_data;
-    let mut sync_dir = sync_provenance_dir;
-    let mut ops = ProvenanceAppendOps {
-        open: &mut open,
-        meta: &mut meta,
-        write: &mut write,
-        sync_file: &mut sync_file,
-        sync_dir: &mut sync_dir,
-    };
-    append_provenance_bytes_with(state_dir, &path, &encoded, existed, &mut ops)
+    encode_json_bytes(line, "provenance").and_then(|mut encoded| {
+        encoded.push(b'\n');
+        let mut open = |p: &Path| OpenOptions::new().create(true).append(true).open(p);
+        let mut meta = File::metadata;
+        let mut write = |f: &mut File, data: &[u8]| f.write_all(data);
+        let mut sync_file = symbiote_runtime::sync_probe::sync_data;
+        let mut sync_dir = sync_provenance_dir;
+        let mut ops = ProvenanceAppendOps {
+            open: &mut open,
+            meta: &mut meta,
+            write: &mut write,
+            sync_file: &mut sync_file,
+            sync_dir: &mut sync_dir,
+        };
+        append_provenance_bytes_with(state_dir, &path, &encoded, existed, &mut ops)
+    })
 }
 
 /// Durably store `span` in `artifacts` and append a `worktree_commits` entry to `<state_dir>/provenance.jsonl`.
@@ -1068,9 +1076,9 @@ fn append_provenance_line(
 /// # Errors
 ///
 /// Returns [`AppError`] if storing the artifact blob or appending and syncing `provenance.jsonl` fails.
-pub(crate) fn record_worktree_commit_provenance<A: ArtifactStore + ?Sized>(
+pub(crate) fn record_worktree_commit_provenance(
     state_dir: &Path,
-    artifacts: &mut A,
+    artifacts: &mut dyn ArtifactStore,
     job_id: JobId,
     span: &WorktreeCommitSpan,
 ) -> Result<ArtifactDigest, AppError> {

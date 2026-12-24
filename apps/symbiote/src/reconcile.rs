@@ -33,7 +33,7 @@ use crate::provenance::{
     DurableProvenanceIndex, load_provenance_index_readonly, record_reconcile_rationale_provenance,
     store_reconcile_rationale_artifact,
 };
-use crate::session::{AppError, EventCount, checked_event_count};
+use crate::session::{AppError, EventCount, checked_event_count, store_err_to_app};
 use crate::status::{MAX_STATUS_JOBS, StatusDisposition, classify_offline_status_disposition};
 
 verin::verus! {
@@ -554,39 +554,40 @@ fn validate_reconcile_readonly(
             ),
         });
     }
-    let readonly = SessionPersistence::open_readonly(dir).map_err(RuntimeError::Store)?;
-    if !readonly.event_log_path().is_file() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "cannot reconcile empty state directory `{}` with zero persisted events",
-                options.state_dir.as_str()
-            ),
-        });
-    }
-    let validated =
-        crate::plan_runner::validate_session_state_readonly(&options.state_dir, readonly)?;
-    if validated.snapshot().is_empty() {
-        return Err(AppError::InvalidConfig {
-            field: "state_dir",
-            detail: format!(
-                "cannot reconcile empty state directory `{}` with zero persisted events",
-                options.state_dir.as_str()
-            ),
-        });
-    }
-    let view = validated.state().view();
-    let session_id = require_reconcile_session_id(view)?;
-    validated.require_verified_contexts()?;
-    validated
-        .persistence()
-        .open_readonly_artifact_store()
-        .check_directory_health()
-        .map_err(RuntimeError::Store)?;
-    drop(crate::plan_runner::load_persisted_status_plan(dir)?);
-    drop(load_provenance_index_readonly(dir)?);
-    drop(validate_reconcile_targets_and_capacity(view, session_id, options, max_events)?);
-    Ok(())
+    SessionPersistence::open_readonly(dir).map_err(store_err_to_app).and_then(|readonly| {
+        if !readonly.event_log_path().is_file() {
+            return Err(AppError::InvalidConfig {
+                field: "state_dir",
+                detail: format!(
+                    "cannot reconcile empty state directory `{}` with zero persisted events",
+                    options.state_dir.as_str()
+                ),
+            });
+        }
+        let validated =
+            crate::plan_runner::validate_session_state_readonly(&options.state_dir, readonly)?;
+        if validated.snapshot().is_empty() {
+            return Err(AppError::InvalidConfig {
+                field: "state_dir",
+                detail: format!(
+                    "cannot reconcile empty state directory `{}` with zero persisted events",
+                    options.state_dir.as_str()
+                ),
+            });
+        }
+        let view = validated.state().view();
+        let session_id = require_reconcile_session_id(view)?;
+        validated.require_verified_contexts()?;
+        validated
+            .persistence()
+            .open_readonly_artifact_store()
+            .check_directory_health()
+            .map_err(RuntimeError::Store)?;
+        drop(crate::plan_runner::load_persisted_status_plan(dir)?);
+        drop(load_provenance_index_readonly(dir)?);
+        drop(validate_reconcile_targets_and_capacity(view, session_id, options, max_events)?);
+        Ok(())
+    })
 }
 
 /// Reconcile targeted `InDoubt` (or orphaned `Submitted`/`Running`) `Job`s in
@@ -649,95 +650,191 @@ fn checked_reconciled_job_list(
     })
 }
 
+type ReconcileCoordinator = Coordinator<
+    String,
+    symbiote_runtime::FileEventLogStore,
+    InMemoryPatternCatalog<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>,
+    symbiote_runtime::OrderedWorkerPort<ReconcileWorker, String>,
+    DeterministicEnv,
+    symbiote_scheduler::CausalFifoRanker,
+    symbiote_runtime::FileContextLog<String>,
+>;
+
+fn reconcile_single_job(
+    coord: &mut ReconcileCoordinator,
+    canonical_dir: &Path,
+    session_id: SessionId,
+    job_id: JobId,
+    evidence: &ReconcileEvidence,
+    rationale_digest: &symbiote_runtime::ArtifactDigest,
+) -> Result<ReconciledJobEntry, AppError> {
+    let cancel_requested =
+        coord.view().job(job_id).is_some_and(symbiote_kernel::JobRecord::is_cancel_requested);
+    let mark_res = if coord
+        .view()
+        .job(job_id)
+        .is_some_and(|rec| matches!(rec.phase(), JobPhase::Submitted | JobPhase::Running))
+    {
+        coord.mark_in_doubt(job_id).map(|_| ()).map_err(AppError::from)
+    } else {
+        Ok(())
+    };
+    mark_res.and_then(|()| {
+        if cancel_requested {
+            coord.resolve_in_doubt_cancelled(job_id).map_err(AppError::from).and_then(|cancelled| {
+                record_reconcile_rationale_provenance(canonical_dir, job_id, None, rationale_digest)
+                    .map(|()| ReconciledJobEntry {
+                        original_job: job_id,
+                        resolution: ReconcileResolution::Cancelled {
+                            cancelled_event: cancelled.id(),
+                        },
+                    })
+            })
+        } else {
+            let job_session = coord.view().job(job_id).map_or(session_id, |rec| rec.session_id);
+            let witness = derive_retry_witness_id(job_session, job_id, evidence);
+            let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
+            let evidence_res = if let Some(existing_id) =
+                find_matching_evidence_for_current_in_doubt(coord.view(), job_id, expected_safety)
+            {
+                Ok(existing_id)
+            } else {
+                coord
+                    .record_retry_evidence(job_id, expected_safety)
+                    .map(|ev| ev.id())
+                    .map_err(AppError::from)
+            };
+            evidence_res.and_then(|evidence_event| {
+                coord.retry_job(job_id, evidence_event).map_err(AppError::from).and_then(
+                    |retried| {
+                        record_reconcile_rationale_provenance(
+                            canonical_dir,
+                            job_id,
+                            Some(witness),
+                            rationale_digest,
+                        )
+                        .and_then(|()| extract_replacement_job(job_id, retried.payload()))
+                        .map(|replacement_job| ReconciledJobEntry {
+                            original_job: job_id,
+                            resolution: ReconcileResolution::Retried {
+                                replacement_job,
+                                evidence_event,
+                            },
+                        })
+                    },
+                )
+            })
+        }
+    })
+}
+
+fn build_reconcile_summary(
+    options: &ReconcileOptions,
+    session_id: SessionId,
+    coord: &ReconcileCoordinator,
+    plan: &crate::plan_runner::PersistedStatusPlan,
+    reconciled: Vec<ReconciledJobEntry>,
+) -> Result<ReconcileSummary, AppError> {
+    classify_offline_status_disposition(coord.view(), plan).and_then(|(post_jobs, disposition)| {
+        let remaining_count =
+            post_jobs.iter().filter(|job| is_reconcilable_phase(job.phase)).count();
+        checked_reconciled_job_list(reconciled).and_then(|reconciled_jobs| {
+            checked_event_count("remaining_in_doubt", remaining_count).map(|remaining_in_doubt| {
+                ReconcileSummary {
+                    state_dir: options.state_dir.clone(),
+                    session_id,
+                    evidence: options.evidence.clone(),
+                    reconciled_jobs,
+                    remaining_in_doubt,
+                    disposition,
+                }
+            })
+        })
+    })
+}
+
 fn reconcile_session_jobs_with_max_events(
     options: &ReconcileOptions,
     max_events: EventCapacity,
 ) -> Result<ReconcileSummary, AppError> {
     validate_reconcile_readonly(options, max_events)?;
 
-    let persistence =
-        SessionPersistence::open(options.state_dir.as_str()).map_err(RuntimeError::Store)?;
-    let (store, context_log, contexts) = persistence
-        .open_session_logs_with_guard::<String, LockedReconcileError, _>(|snapshot, contexts| {
-            validate_reconcile_snapshot(options, snapshot, contexts, max_events)?;
-            Ok(())
-        })
-        .map_err(|err| err.0)?;
-    let plan =
-        crate::plan_runner::load_persisted_status_plan(Path::new(options.state_dir.as_str()))?;
-    let mut coord = Coordinator::recover_with_context_sink(
-        store,
-        InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(),
-        symbiote_runtime::OrderedWorkerPort::new(ReconcileWorker::default()),
-        DeterministicEnv::new(),
-        plan.scheduler_policy(),
-        contexts,
-        context_log,
-    )?;
-
-    let session_id = require_reconcile_session_id(coord.view())?;
-    let targets =
-        validate_reconcile_targets_and_capacity(coord.view(), session_id, options, max_events)?;
-    let canonical_dir = coord.store().dir().to_path_buf();
-    drop(DurableProvenanceIndex::load(&canonical_dir)?);
-    let mut artifact_store = persistence.open_artifact_store().map_err(RuntimeError::Store)?;
-    let rationale_digest =
-        store_reconcile_rationale_artifact(&mut artifact_store, &options.evidence)?;
-    let mut reconciled = Vec::with_capacity(targets.len());
-
-    for job_id in targets {
-        let cancel_requested =
-            coord.view().job(job_id).is_some_and(symbiote_kernel::JobRecord::is_cancel_requested);
-        if coord
-            .view()
-            .job(job_id)
-            .is_some_and(|rec| matches!(rec.phase(), JobPhase::Submitted | JobPhase::Running))
-        {
-            drop(coord.mark_in_doubt(job_id)?);
-        }
-        let resolution = if cancel_requested {
-            let cancelled = coord.resolve_in_doubt_cancelled(job_id)?;
-            record_reconcile_rationale_provenance(&canonical_dir, job_id, None, &rationale_digest)?;
-            ReconcileResolution::Cancelled { cancelled_event: cancelled.id() }
-        } else {
-            let job_session = coord.view().job(job_id).map_or(session_id, |rec| rec.session_id);
-            let witness = derive_retry_witness_id(job_session, job_id, &options.evidence);
-            let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
-            let evidence_event = if let Some(existing_id) =
-                find_matching_evidence_for_current_in_doubt(coord.view(), job_id, expected_safety)
-            {
-                existing_id
-            } else {
-                coord.record_retry_evidence(job_id, expected_safety)?.id()
-            };
-            let retried = coord.retry_job(job_id, evidence_event)?;
-            record_reconcile_rationale_provenance(
-                &canonical_dir,
-                job_id,
-                Some(witness),
-                &rationale_digest,
-            )?;
-            let replacement_job = extract_replacement_job(job_id, retried.payload())?;
-            ReconcileResolution::Retried { replacement_job, evidence_event }
-        };
-        reconciled.push(ReconciledJobEntry { original_job: job_id, resolution });
-    }
-
-    let (post_jobs, disposition) = classify_offline_status_disposition(coord.view(), &plan)?;
-    let remaining_count = post_jobs.iter().filter(|job| is_reconcilable_phase(job.phase)).count();
-    let reconciled_jobs = checked_reconciled_job_list(reconciled)?;
-    let remaining_in_doubt = checked_event_count("remaining_in_doubt", remaining_count)?;
-
-    drop(coord);
-
-    Ok(ReconcileSummary {
-        state_dir: options.state_dir.clone(),
-        session_id,
-        evidence: options.evidence.clone(),
-        reconciled_jobs,
-        remaining_in_doubt,
-        disposition,
-    })
+    SessionPersistence::open(options.state_dir.as_str()).map_err(store_err_to_app).and_then(
+        |persistence| {
+            let (store, context_log, contexts) = persistence
+                .open_session_logs_with_guard::<String, LockedReconcileError, _>(
+                    |snapshot, contexts| {
+                        validate_reconcile_snapshot(options, snapshot, contexts, max_events)
+                            .map_err(LockedReconcileError)
+                    },
+                )
+                .map_err(|err| err.0)?;
+            crate::plan_runner::load_persisted_status_plan(Path::new(options.state_dir.as_str()))
+                .and_then(|plan| {
+                    Coordinator::recover_with_context_sink(
+                        store,
+                        InMemoryPatternCatalog::<
+                            symbiote_kernel::CapabilityId,
+                            symbiote_petri::GuardTag,
+                        >::new(),
+                        symbiote_runtime::OrderedWorkerPort::new(ReconcileWorker::default()),
+                        DeterministicEnv::new(),
+                        plan.scheduler_policy(),
+                        contexts,
+                        context_log,
+                    )
+                    .map_err(AppError::from)
+                    .and_then(|mut coord| {
+                        let canonical_dir = coord.store().dir().to_path_buf();
+                        require_reconcile_session_id(coord.view()).and_then(|session_id| {
+                            validate_reconcile_targets_and_capacity(
+                                coord.view(),
+                                session_id,
+                                options,
+                                max_events,
+                            )
+                            .and_then(|targets| {
+                                DurableProvenanceIndex::load(&canonical_dir).and_then(|_| {
+                                    persistence
+                                        .open_artifact_store()
+                                        .map_err(store_err_to_app)
+                                        .and_then(|mut artifact_store| {
+                                            store_reconcile_rationale_artifact(
+                                                &mut artifact_store,
+                                                &options.evidence,
+                                            )
+                                        })
+                                        .and_then(|rationale_digest| {
+                                            targets
+                                                .into_iter()
+                                                .try_fold(Vec::new(), |mut acc, job_id| {
+                                                    reconcile_single_job(
+                                                        &mut coord,
+                                                        &canonical_dir,
+                                                        session_id,
+                                                        job_id,
+                                                        &options.evidence,
+                                                        &rationale_digest,
+                                                    )
+                                                    .map(|entry| {
+                                                        acc.push(entry);
+                                                        acc
+                                                    })
+                                                })
+                                                .and_then(|reconciled| {
+                                                    build_reconcile_summary(
+                                                        options, session_id, &coord, &plan,
+                                                        reconciled,
+                                                    )
+                                                })
+                                        })
+                                })
+                            })
+                        })
+                    })
+                })
+        },
+    )
 }
 
 #[cfg(test)]

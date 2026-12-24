@@ -213,7 +213,7 @@ fn execute_run_command_dyn(
         let worker =
             CliWorkerPort::with_clock_and_temp_id(cfg, dyn_runner, clock, temp_id, catalog_ids)
                 .into_ordered();
-        execute_session_with_worker(opts.provider, &opts.goal, opts.max_ticks, worker)?
+        execute_session_with_worker(opts.provider, &opts.goal, opts.max_ticks, worker)
     } else {
         let cfg = resolve_openresponses_config(opts, env_get)?;
         let transport = CurlHttpTransport::with_clock(dyn_runner, clock);
@@ -224,9 +224,9 @@ fn execute_run_command_dyn(
             &opts.goal,
             opts.max_ticks,
             worker,
-        )?
+        )
     };
-    Ok(format_session_summary(&summary, opts.format))
+    summary.map(|summary| format_session_summary(&summary, opts.format))
 }
 
 fn execute_command_dyn(
@@ -247,17 +247,15 @@ fn execute_command_dyn(
                 DemoMode::Chaos => FaultProfile::chaos(),
                 DemoMode::Clean => FaultProfile::clean(),
             };
-            let report = run_hierarchical_splice_demo(opts.seed.as_u64(), profile)?;
-            Ok(format_demo_report(&report, opts.format))
+            run_hierarchical_splice_demo(opts.seed.as_u64(), profile)
+                .map_err(AppError::from)
+                .map(|report| format_demo_report(&report, opts.format))
         }
         #[cfg(feature = "sim")]
         CliCommand::Dst(opts) => {
-            let reports = run_seed_sweep(
-                opts.start_seed.as_u64(),
-                opts.seeds.as_u64(),
-                FaultProfile::chaos(),
-            )?;
-            Ok(format_dst_reports(opts.start_seed, &reports, opts.format))
+            run_seed_sweep(opts.start_seed.as_u64(), opts.seeds.as_u64(), FaultProfile::chaos())
+                .map_err(AppError::from)
+                .map(|reports| format_dst_reports(opts.start_seed, &reports, opts.format))
         }
         CliCommand::Schema => Ok(format_provider_schema()),
         CliCommand::Run(opts) => execute_run_command_dyn(opts, runner, env_get, clock, temp_id),
@@ -265,10 +263,8 @@ fn execute_command_dyn(
             let status = inspect_session_status(&opts.state_dir)?;
             Ok(format_session_status(&status, opts.format))
         }
-        CliCommand::Reconcile(opts) => {
-            let summary = reconcile_session_jobs(opts)?;
-            Ok(format_reconcile_summary(&summary, opts.format))
-        }
+        CliCommand::Reconcile(opts) => reconcile_session_jobs(opts)
+            .map(|summary| format_reconcile_summary(&summary, opts.format)),
         CliCommand::RunPlan(opts) => {
             let spawner = SyncRunnerSpawner(runner);
             let interrupt = AtomicBool::new(false);
@@ -582,8 +578,9 @@ where
     S: Into<std::ffi::OsString>,
     O: FnMut(&str),
 {
-    let command = parse_cli_args_os(args)?;
-    execute_cli_command_with_system(&command, interrupt, &mut progress)
+    parse_cli_args_os(args)
+        .map_err(AppError::from)
+        .and_then(|command| execute_cli_command_with_system(&command, interrupt, &mut progress))
 }
 
 /// Parse OS-native CLI arguments and execute the selected [`AppCommand`] with

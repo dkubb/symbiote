@@ -5186,9 +5186,11 @@ tasks:
             ));
             assert!(super::super::PlanDirAnchor::open(&tmp.path.join("missing")).is_err());
             assert!(
-                super::super::PlanDirAnchor::open_with(&dir, fs::File::open, |_| {
-                    Err(io::Error::other("meta err"))
-                })
+                super::super::PlanDirAnchor::open_with(
+                    &dir,
+                    |p| fs::File::open(p),
+                    |_| { Err(io::Error::other("meta err")) }
+                )
                 .is_err()
             );
             let anchor = super::super::PlanDirAnchor::open(&dir).ok()?;
@@ -7189,9 +7191,27 @@ tasks:
                     |_, _| Ok::<_, ()>(()),
                 )
                 .ok()?;
+            let entered_ev = ev_log
+                .admit(
+                    Proposal::new(
+                        EventId::try_new(1, 4).ok()?,
+                        Fact::CompositeEntered {
+                            parent_scope: ROOT_SCOPE_ID,
+                            parent_revision: RevisionId::const_new::<1>(),
+                            transition: TransitionId::const_new::<1>(),
+                            child_scope: ScopeInstanceId::const_new::<2>(),
+                            consumed_tokens: vec![tok_present],
+                            entry_context_id: present_ctx,
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            causes: vec![],
+                        },
+                    ),
+                    |_, _| Ok::<_, ()>(()),
+                )
+                .ok()?;
             assert!(
                 super::super::verify_snapshot_contexts_present(
-                    &[rejected_ev, exited_ev],
+                    &[rejected_ev, exited_ev, entered_ev],
                     &ctx_store
                 )
                 .is_ok()
@@ -10067,5 +10087,24 @@ mod execute_plan_with_ports_tests {
             Some(())
         })();
         assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn started_session_and_workflow_returns_none_for_non_session_started_head_and_err_mappers() {
+        let non_started =
+            symbiote_kernel::Fact::AdmissionsPaused { session: None, causes: Vec::new() };
+        assert!(super::super::started_session_and_workflow(&non_started).is_none());
+        assert!(matches!(
+            crate::session::store_err_to_app(symbiote_runtime::StoreError::InvalidPath(
+                symbiote_runtime::StorePathError::NotARegularFile,
+            )),
+            AppError::Runtime(symbiote_runtime::RuntimeError::Store(_))
+        ));
+        assert!(matches!(
+            crate::session::kernel_err_to_app(symbiote_kernel::KernelError::MissingContext(
+                symbiote_context::ContextId::const_new::<1>(),
+            )),
+            AppError::Runtime(symbiote_runtime::RuntimeError::Kernel(_))
+        ));
     }
 }

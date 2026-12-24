@@ -12,7 +12,7 @@ use symbiote_runtime::{
 };
 
 use crate::cli::{PlanCapacity, StateDirPath};
-use crate::session::AppError;
+use crate::session::{AppError, kernel_err_to_app};
 use crate::status::{
     ContextLogTailHealth, ContextRecoveryStatus, StatusDiagnostic, bound_diagnostic,
 };
@@ -20,6 +20,18 @@ use crate::status::{
 use super::bindings::{PersistedPlanBindings, SessionRunConfig, load_plan_bindings};
 use super::routing::validate_concurrent_write_workdirs;
 use super::types::CompiledStepSummary;
+
+pub(super) fn started_session_and_workflow(
+    fact: &Fact,
+) -> Option<(
+    SessionId,
+    &symbiote_petri::WorkflowNet<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>,
+)> {
+    match fact {
+        Fact::SessionStarted { session, workflow, .. } => Some((*session, workflow)),
+        _ => None,
+    }
+}
 
 pub(super) fn verify_resumed_plan(
     state_dir: &Path,
@@ -29,11 +41,11 @@ pub(super) fn verify_resumed_plan(
     expected_bindings: &PersistedPlanBindings,
     requested_capacity: PlanCapacity,
 ) -> Result<(SessionId, SessionRunConfig), AppError> {
-    let Some((session_id, started_workflow)) =
-        view.event_log().accepted().first().and_then(|ev| match ev.payload() {
-            Fact::SessionStarted { session, workflow, .. } => Some((*session, workflow)),
-            _ => None,
-        })
+    let Some((session_id, started_workflow)) = view
+        .event_log()
+        .accepted()
+        .first()
+        .and_then(|ev| started_session_and_workflow(ev.payload()))
     else {
         return Err(AppError::InvalidConfig {
             field: "state_dir",
@@ -56,16 +68,18 @@ pub(super) fn verify_resumed_plan(
         steps,
         resolved_config.worker_mode,
         resolved_config.capacity,
-    )?;
-    if persisted_bindings.filter != expected_bindings.filter
-        || persisted_bindings.bindings != expected_bindings.bindings
-    {
-        return Err(AppError::InvalidConfig {
-            field: "plan_path",
-            detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
-        });
-    }
-    Ok((session_id, resolved_config))
+    )
+    .and_then(|()| {
+        if persisted_bindings.filter != expected_bindings.filter
+            || persisted_bindings.bindings != expected_bindings.bindings
+        {
+            return Err(AppError::InvalidConfig {
+                field: "plan_path",
+                detail: "compiled plan bindings do not match persisted plan_bindings.json; cannot resume drifted plan".to_owned(),
+            });
+        }
+        Ok((session_id, resolved_config))
+    })
 }
 
 /// Closed context verification outcome carried inside [`ValidatedResumeState`].
@@ -267,9 +281,13 @@ pub(super) fn build_validated_resume_state(
         }
     };
 
-    restore_rejected_ids(&mut state, &snapshot.rejected)?;
-
-    Ok(ValidatedResumeState { persistence, snapshot, event_log_tail_health, state, context_replay })
+    restore_rejected_ids(&mut state, &snapshot.rejected).map(|()| ValidatedResumeState {
+        persistence,
+        snapshot,
+        event_log_tail_health,
+        state,
+        context_replay,
+    })
 }
 
 pub(super) fn verify_snapshot_contexts_present(
@@ -400,9 +418,17 @@ pub(super) fn validate_resume_event_snapshot(
             ),
         });
     }
-    let mut state = ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-    restore_rejected_ids(&mut state, &snapshot.rejected)?;
-    verify_resumed_plan(dir, state.view(), compiled, steps, expected_bindings, requested_capacity)
+    ExecutionState::replay(&snapshot.accepted).map_err(kernel_err_to_app).and_then(|mut state| {
+        restore_rejected_ids(&mut state, &snapshot.rejected)?;
+        verify_resumed_plan(
+            dir,
+            state.view(),
+            compiled,
+            steps,
+            expected_bindings,
+            requested_capacity,
+        )
+    })
 }
 
 #[expect(
@@ -419,7 +445,7 @@ pub(super) fn validate_resume_snapshot_and_plan(
     expected_bindings: &PersistedPlanBindings,
     requested_capacity: PlanCapacity,
 ) -> Result<(SessionId, SessionRunConfig), AppError> {
-    let verified = validate_resume_event_snapshot(
+    validate_resume_event_snapshot(
         state_dir,
         canonical_dir,
         snapshot,
@@ -427,11 +453,16 @@ pub(super) fn validate_resume_snapshot_and_plan(
         steps,
         expected_bindings,
         requested_capacity,
-    )?;
-    verify_snapshot_contexts_present(&snapshot.accepted, contexts)?;
-    let state = ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
-        .map_err(RuntimeError::Kernel)?;
-    // Repeated under the writer locks, because artifacts can change after the read-only pass.
-    crate::status::require_intact_job_artifacts(canonical_dir, state.view())?;
-    Ok(verified)
+    )
+    .and_then(|verified| {
+        verify_snapshot_contexts_present(&snapshot.accepted, contexts).and_then(|()| {
+            ExecutionState::replay_with_contexts(&snapshot.accepted, contexts)
+                .map_err(kernel_err_to_app)
+                .and_then(|state| {
+                    // Repeated under the writer locks, because artifacts can change after the read-only pass.
+                    crate::status::require_intact_job_artifacts(canonical_dir, state.view())
+                        .map(|()| verified)
+                })
+        })
+    })
 }

@@ -728,7 +728,7 @@ fn prepare_plan_execution_and_bindings_cover_gate_loop_unit_paths() {
     let prepared = prepare_plan_execution(&options)
         .expect("prepare ok")
         .expect("execute mode returns prepared tuple");
-    let (compiled, steps, _router, gate_routes, persisted, _provider_cfg, cap) = *prepared;
+    let (compiled, steps, _router, gate_routes, persisted, _provider_cfg, cap, _target) = *prepared;
     assert_eq!(gate_routes.len(), 4);
     assert!(persisted.run_config.gate_loop.is_some());
 

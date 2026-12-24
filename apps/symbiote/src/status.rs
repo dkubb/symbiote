@@ -471,11 +471,9 @@ fn open_regular_file_nonblocking_verified(
         }
         Err(err) => return Err(OpenReadOnlyRegularError::Io(err)),
     };
-    let fmeta = file.metadata().map_err(OpenReadOnlyRegularError::Io)?;
-    if !fmeta.is_file() {
-        return Err(OpenReadOnlyRegularError::NonRegular);
-    }
-    Ok(file)
+    file.metadata().map_err(OpenReadOnlyRegularError::Io).and_then(|fmeta| {
+        if fmeta.is_file() { Ok(file) } else { Err(OpenReadOnlyRegularError::NonRegular) }
+    })
 }
 
 #[cfg(test)]
@@ -667,16 +665,18 @@ pub(crate) fn classify_offline_status_disposition(
     view: ExecutionView<'_>,
     plan: &PersistedStatusPlan,
 ) -> Result<(JobStatusList, StatusDisposition), AppError> {
-    let jobs =
-        collect_job_summaries::<FileArtifactStore>(view.event_log().accepted(), view, None, None)?;
-    let disposition = classify_status_disposition(
-        view,
-        jobs.as_slice(),
-        WriterLockState::Inactive,
-        plan,
-        ContextRecoveryStatus::Verified,
-    );
-    Ok((jobs, disposition))
+    collect_job_summaries::<FileArtifactStore>(view.event_log().accepted(), view, None, None).map(
+        |jobs| {
+            let disposition = classify_status_disposition(
+                view,
+                jobs.as_slice(),
+                WriterLockState::Inactive,
+                plan,
+                ContextRecoveryStatus::Verified,
+            );
+            (jobs, disposition)
+        },
+    )
 }
 
 fn checked_reconcile_provenance_list(
@@ -837,11 +837,11 @@ fn collect_job_summaries<A: ArtifactStore>(
                             digest,
                         ));
                     }
-                    checked_reconcile_provenance_list(resolved)?
+                    checked_reconcile_provenance_list(resolved)
                 }
-                _ => ReconcileProvenanceList::default(),
+                _ => Ok(ReconcileProvenanceList::default()),
             };
-            jobs.push(JobStatusSummary {
+            jobs.push(reconciliations.map(|reconciliations| JobStatusSummary {
                 job_id: record.job_id,
                 scope: record.scope,
                 transition: record.transition,
@@ -851,10 +851,10 @@ fn collect_job_summaries<A: ArtifactStore>(
                 producer,
                 worktree_commits,
                 reconciliations,
-            });
+            }));
         }
     }
-    Ok(JobStatusList::from_proven_bounded(jobs))
+    jobs.into_iter().collect::<Result<Vec<_>, _>>().map(JobStatusList::from_proven_bounded)
 }
 
 /// Resolve every artifact that the replayed `Job`s reference, read-only.
@@ -935,35 +935,40 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
     let final_context = match (disposition, validated.verified_contexts()) {
         (StatusDisposition::Completed, Some(contexts)) => {
-            Some(derive_final_context(contexts, &view.root_exit_tokens())?)
+            derive_final_context(contexts, &view.root_exit_tokens()).map(Some)
         }
-        _ => None,
+        _ => Ok(None),
     };
 
-    Ok(SessionStatusSummary {
-        state_dir: state_dir.clone(),
-        session_id: view.session_id(),
-        sessions: SessionRecordList::from_proven_bounded(
-            view.sessions().into_iter().cloned().collect(),
-        ),
-        disposition,
-        context_status,
-        context_warning: validated.context_warning(),
-        event_log_tail_health: validated.event_log_tail_health(),
-        context_log_tail_health: validated.context_log_tail_health(),
-        provenance_log_tail_health,
-        accepted_events: checked_event_count(
-            "accepted_events",
-            validated.snapshot().accepted.len(),
-        )?,
-        rejected_events: checked_event_count(
-            "rejected_events",
-            validated.snapshot().rejected.len(),
-        )?,
-        admission_count: checked_event_count("admission_count", view.admission_count())?,
-        scope_rollup,
-        jobs,
-        final_context,
+    final_context.and_then(|final_context| {
+        checked_event_count("accepted_events", validated.snapshot().accepted.len()).and_then(
+            |accepted_events| {
+                checked_event_count("rejected_events", validated.snapshot().rejected.len())
+                    .and_then(|rejected_events| {
+                        checked_event_count("admission_count", view.admission_count()).map(
+                            |admission_count| SessionStatusSummary {
+                                state_dir: state_dir.clone(),
+                                session_id: view.session_id(),
+                                sessions: SessionRecordList::from_proven_bounded(
+                                    view.sessions().into_iter().cloned().collect(),
+                                ),
+                                disposition,
+                                context_status,
+                                context_warning: validated.context_warning(),
+                                event_log_tail_health: validated.event_log_tail_health(),
+                                context_log_tail_health: validated.context_log_tail_health(),
+                                provenance_log_tail_health,
+                                accepted_events,
+                                rejected_events,
+                                admission_count,
+                                scope_rollup,
+                                jobs,
+                                final_context,
+                            },
+                        )
+                    })
+            },
+        )
     })
 }
 

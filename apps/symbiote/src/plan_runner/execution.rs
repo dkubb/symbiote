@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use symbiote_adapter_cli::{ConcurrentCliWorkerPort, ProcessSpawner};
+use symbiote_adapter_cli::ProcessSpawner;
 use symbiote_context::{Context, ContextStore};
 use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{
@@ -31,6 +31,7 @@ use crate::provenance::{
 use crate::session::{
     AppError, BudgetStopResumability, HaltKind, ScopeRollupList, build_starter_catalog,
     checked_context, checked_event_count, derive_final_context, starter_catalog_ids,
+    store_err_to_app,
 };
 
 use super::gate_worker::PlanGateWorkerPort;
@@ -194,6 +195,7 @@ pub(super) fn active_worktree_starts(
     starts
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TerminalViewOutcome {
     Completed,
     Halted(HaltKind),
@@ -213,7 +215,9 @@ pub(super) fn classify_terminal_view(
     }
     if !view.unmatched_guarded_tokens().is_empty() {
         Some(TerminalViewOutcome::Halted(HaltKind::Stuck))
-    } else if view.is_root_exited() && view.is_all_scopes_drained() {
+    } else if view.is_root_exited() {
+        // Every open-job, ready-transition, pending-expansion, and unmatched-guard
+        // check above is empty, which implies `view.is_all_scopes_drained()`.
         Some(TerminalViewOutcome::Completed)
     } else {
         Some(TerminalViewOutcome::Halted(HaltKind::Idle))
@@ -311,6 +315,7 @@ pub(super) fn unrecoverable_in_doubt_at_budget(
     Some(InDoubtJobList::from_proven_bounded(admitted.external_in_doubt))
 }
 
+#[cfg(test)]
 pub(super) fn step_synthetic_in_doubt_recovery<S, C, W, A>(
     coord: &mut Coordinator<
         String,
@@ -333,13 +338,30 @@ where
     let Some((job_id, existing_evidence)) = admitted.synthetic_in_doubt else {
         return Ok(None);
     };
-    let accepted = if let Some(evidence_event) = existing_evidence {
-        coord.retry_job(job_id, evidence_event)?
+    let res = if let Some(evidence_event) = existing_evidence {
+        coord.retry_job(job_id, evidence_event)
     } else {
         let witness_id = RetryWitnessId::from(job_id);
-        coord.record_retry_evidence(job_id, RetrySafetyEvidence::typed_semantics(witness_id))?
+        coord.record_retry_evidence(job_id, RetrySafetyEvidence::typed_semantics(witness_id))
     };
-    Ok(Some(accepted))
+    res.map(Some).map_err(AppError::from)
+}
+
+fn step_synthetic_in_doubt_recovery_dyn(
+    coord: &mut dyn PlanCoordinatorOps,
+    compiled: &CompiledPlan,
+) -> Result<Option<Accepted<Fact>>, AppError> {
+    let admitted = classify_admitted_jobs(coord.view(), compiled);
+    let Some((job_id, existing_evidence)) = admitted.synthetic_in_doubt else {
+        return Ok(None);
+    };
+    let res = if let Some(evidence_event) = existing_evidence {
+        coord.retry_job(job_id, evidence_event)
+    } else {
+        let witness_id = RetryWitnessId::from(job_id);
+        coord.record_retry_evidence(job_id, RetrySafetyEvidence::typed_semantics(witness_id))
+    };
+    res.map(Some).map_err(AppError::from)
 }
 
 #[derive(Clone, Copy)]
@@ -526,32 +548,150 @@ pub(super) type PlanCoordinator<S, C, SP, Clk, T, A = InMemoryArtifactStore> = C
     A,
 >;
 
-pub(super) fn finish_budget_stop<S, C, SP, Clk, T, A>(
-    coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
+trait PlanCoordinatorOps {
+    fn view(&self) -> ExecutionView<'_>;
+    fn policy(&self) -> SchedulerPolicy<CausalFifoRanker>;
+    fn contexts(&self) -> &ContextStore<String>;
+    fn load_snapshot(
+        &self,
+    ) -> Result<symbiote_runtime::EventLogSnapshot, symbiote_runtime::StoreError>;
+    fn max_stored_refusals_of_job(&self) -> usize;
+    fn steering_state(&self) -> symbiote_kernel::CoordinatorSteeringState;
+    fn pending_guidance_len(&self) -> usize;
+    fn pause_admissions(&mut self) -> Result<Accepted<Fact>, RuntimeError>;
+    fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError>;
+    fn retry_job(
+        &mut self,
+        job_id: JobId,
+        evidence_event: EventId,
+    ) -> Result<Accepted<Fact>, RuntimeError>;
+    fn record_retry_evidence(
+        &mut self,
+        job_id: JobId,
+        evidence: RetrySafetyEvidence,
+    ) -> Result<Accepted<Fact>, RuntimeError>;
+    fn tick_with_mode(&mut self, tick_mode: TickMode) -> Result<TickOutcome, RuntimeError>;
+    fn send_cancel(&mut self, job_id: JobId, signal: symbiote_runtime::CancelSignal);
+    fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry>;
+    fn failure_diagnostic(
+        &self,
+        job_id: JobId,
+    ) -> Option<&symbiote_adapter_cli::CliFailureDiagnostic>;
+    fn completed_job_telemetry(
+        &self,
+        job_id: JobId,
+    ) -> Option<symbiote_adapter_cli::WorkerProgressTelemetry>;
+}
+
+impl<S, C, SP, Clk, T, A> PlanCoordinatorOps for PlanCoordinator<S, C, SP, Clk, T, A>
+where
+    S: EventLogStore,
+    C: ContextStoreSink<String>,
+    SP: ProcessSpawner,
+    Clk: symbiote_runtime::ClockPort + Clone,
+    T: TempIdPort,
+    A: ArtifactStore,
+{
+    fn view(&self) -> ExecutionView<'_> {
+        Self::view(self)
+    }
+
+    fn policy(&self) -> SchedulerPolicy<CausalFifoRanker> {
+        *Self::policy(self)
+    }
+
+    fn contexts(&self) -> &ContextStore<String> {
+        Self::contexts(self)
+    }
+
+    fn load_snapshot(
+        &self,
+    ) -> Result<symbiote_runtime::EventLogSnapshot, symbiote_runtime::StoreError> {
+        self.store().load_snapshot()
+    }
+
+    fn max_stored_refusals_of_job(&self) -> usize {
+        Self::max_stored_refusals_of_job(self)
+    }
+
+    fn steering_state(&self) -> symbiote_kernel::CoordinatorSteeringState {
+        Self::steering_state(self)
+    }
+
+    fn pending_guidance_len(&self) -> usize {
+        Self::pending_guidance(self).len()
+    }
+
+    fn pause_admissions(&mut self) -> Result<Accepted<Fact>, RuntimeError> {
+        Self::pause_admissions(self)
+    }
+
+    fn request_cancel(&mut self, job_id: JobId) -> Result<Accepted<Fact>, RuntimeError> {
+        Self::request_cancel(self, job_id)
+    }
+
+    fn retry_job(
+        &mut self,
+        job_id: JobId,
+        evidence_event: EventId,
+    ) -> Result<Accepted<Fact>, RuntimeError> {
+        Self::retry_job(self, job_id, evidence_event)
+    }
+
+    fn record_retry_evidence(
+        &mut self,
+        job_id: JobId,
+        evidence: RetrySafetyEvidence,
+    ) -> Result<Accepted<Fact>, RuntimeError> {
+        Self::record_retry_evidence(self, job_id, evidence)
+    }
+
+    fn tick_with_mode(&mut self, tick_mode: TickMode) -> Result<TickOutcome, RuntimeError> {
+        Self::tick_with_mode(self, tick_mode)
+    }
+
+    fn send_cancel(&mut self, job_id: JobId, signal: symbiote_runtime::CancelSignal) {
+        use symbiote_runtime::WorkerPort as _;
+        self.worker_mut().send_cancel(job_id, signal);
+    }
+
+    fn active_job_telemetry(&self) -> Vec<symbiote_adapter_cli::WorkerProgressTelemetry> {
+        self.worker().cli_inner().active_job_telemetry()
+    }
+
+    fn failure_diagnostic(
+        &self,
+        job_id: JobId,
+    ) -> Option<&symbiote_adapter_cli::CliFailureDiagnostic> {
+        self.worker().cli_inner().failure_diagnostic(job_id)
+    }
+
+    fn completed_job_telemetry(
+        &self,
+        job_id: JobId,
+    ) -> Option<symbiote_adapter_cli::WorkerProgressTelemetry> {
+        self.worker().cli_inner().completed_job_telemetry(job_id)
+    }
+}
+
+fn finish_budget_stop_dyn(
+    coord: &mut dyn PlanCoordinatorOps,
     session_id: SessionId,
     params: &PlanLoopParams<'_>,
     trigger: BudgetTrigger,
     counts: LoopProgress,
     progress: &mut dyn FnMut(&str),
-) -> Result<PlanRunSummary, AppError>
-where
-    S: EventLogStore,
-    SP: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort + Clone,
-    T: TempIdPort,
-{
-    use symbiote_runtime::WorkerPort as _;
-
+) -> Result<PlanRunSummary, AppError> {
     let view = coord.view();
     match classify_budget_stop(
         view,
         params.compiled,
-        *coord.policy(),
+        coord.policy(),
         StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref()),
     ) {
         BudgetStopDisposition::Completed => {
             let exit_tokens = view.root_exit_tokens();
-            finalize_plan_summary(
+            finalize_plan_summary_dyn(
                 params,
                 session_id,
                 coord,
@@ -571,7 +711,7 @@ where
                     symbiote_runtime::CancelSignal::FenceRetired,
                     symbiote_runtime::CancelSignal::Requested,
                 );
-                coord.worker_mut().send_cancel(job.job_id, signal);
+                coord.send_cancel(job.job_id, signal);
             }
             progress(&format_in_doubt_halted_ndjson(&stranded));
             Err(AppError::JobsInDoubt(stranded))
@@ -639,25 +779,21 @@ fn emit_progressed_fact_inner(
     }
 }
 
-pub(super) fn emit_progressed_fact<SP, Clk, T>(
+fn emit_progressed_fact_dyn(
     accepted: &Accepted<Fact>,
     compiled: &CompiledPlan,
-    worker: &ConcurrentCliWorkerPort<SP, Clk, T>,
+    coord: &dyn PlanCoordinatorOps,
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
-) where
-    SP: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort,
-    T: TempIdPort,
-{
+) {
     let failure_diagnostic = match accepted.payload() {
-        Fact::JobFailed { job, .. } => worker.failure_diagnostic(*job),
+        Fact::JobFailed { job, .. } => coord.failure_diagnostic(*job),
         _ => None,
     };
     let completed_telemetry = match accepted.payload() {
         Fact::JobSucceeded { job, .. }
         | Fact::JobFailed { job, .. }
-        | Fact::JobCancelled { job, .. } => worker.completed_job_telemetry(*job),
+        | Fact::JobCancelled { job, .. } => coord.completed_job_telemetry(*job),
         _ => None,
     };
     emit_progressed_fact_inner(
@@ -691,68 +827,80 @@ fn finish_interrupt_emission(
     AppError::Interrupted { resumability }
 }
 
-fn handle_interrupt<S, C, SP, Clk, T, A>(
-    coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
+fn handle_interrupt_dyn(
+    coord: &mut dyn PlanCoordinatorOps,
     params: &PlanLoopParams<'_>,
     persistence: StatePersistenceMode,
     mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
     telemetry: &mut TelemetryEmissionTracker,
     progress: &mut dyn FnMut(&str),
-) -> Result<AppError, AppError>
-where
-    S: EventLogStore,
-    C: ContextStoreSink<String>,
-    SP: ProcessSpawner,
-    Clk: symbiote_runtime::ClockPort + Clone,
-    T: TempIdPort,
-    A: ArtifactStore,
-{
-    use symbiote_runtime::WorkerPort as _;
-
-    if !coord.steering_state().is_paused() {
-        let paused = coord.pause_admissions()?;
-        progress(&format_fact_progress_ndjson(&paused, params.compiled));
-    }
-    progress(&format_steering_applied_ndjson(
-        coord.steering_state(),
-        coord.pending_guidance().len(),
-        None,
-    ));
-    let admitted = classify_admitted_jobs(coord.view(), params.compiled);
-    let actions = plan_interrupt_cancellations(&admitted);
-    let mut cancelled_job_ids = Vec::with_capacity(actions.len());
-    for (job_id, already_requested) in actions {
-        cancelled_job_ids.push(job_id);
-        if already_requested {
-            let signal = coord.view().cancel_requested_event(job_id).map_or(
-                symbiote_runtime::CancelSignal::FenceRetired,
-                symbiote_runtime::CancelSignal::Requested,
-            );
-            coord.worker_mut().send_cancel(job_id, signal);
-        } else {
-            let accepted = coord.request_cancel(job_id)?;
-            progress(&format_fact_progress_ndjson(&accepted, params.compiled));
-        }
-    }
-    let drain_cap = cancelled_job_ids.len().saturating_mul(3).saturating_add(4);
-    for _ in 0..drain_cap {
-        let TickOutcome::Progressed(accepted) = coord.tick_with_mode(TickMode::DrainOnly)? else {
-            break;
-        };
-        WorktreeProvenanceTracker::on_progressed_fact_opt(
-            worktree_tracker.as_deref_mut(),
-            coord.view(),
-            accepted.payload(),
-        )?;
-        emit_progressed_fact(
-            &accepted,
-            params.compiled,
-            coord.worker().cli_inner(),
-            telemetry,
-            progress,
-        );
-    }
-    Ok(finish_interrupt_emission(persistence, &cancelled_job_ids, progress))
+) -> Result<AppError, AppError> {
+    let pause_res = if coord.steering_state().is_paused() {
+        Ok(())
+    } else {
+        coord.pause_admissions().map_err(AppError::from).map(|paused| {
+            progress(&format_fact_progress_ndjson(&paused, params.compiled));
+        })
+    };
+    pause_res.and_then(|()| {
+        progress(&format_steering_applied_ndjson(
+            coord.steering_state(),
+            coord.pending_guidance_len(),
+            None,
+        ));
+        let admitted = classify_admitted_jobs(coord.view(), params.compiled);
+        let actions = plan_interrupt_cancellations(&admitted);
+        let mut cancelled_job_ids = Vec::with_capacity(actions.len());
+        actions
+            .into_iter()
+            .try_for_each(|(job_id, already_requested)| {
+                cancelled_job_ids.push(job_id);
+                if already_requested {
+                    let signal = coord.view().cancel_requested_event(job_id).map_or(
+                        symbiote_runtime::CancelSignal::FenceRetired,
+                        symbiote_runtime::CancelSignal::Requested,
+                    );
+                    coord.send_cancel(job_id, signal);
+                    Ok(())
+                } else {
+                    coord.request_cancel(job_id).map_err(AppError::from).map(|accepted| {
+                        progress(&format_fact_progress_ndjson(&accepted, params.compiled));
+                    })
+                }
+            })
+            .and_then(|()| {
+                let drain_cap = cancelled_job_ids.len().saturating_mul(3).saturating_add(4);
+                let mut draining = true;
+                (0..drain_cap).try_for_each(|_| {
+                    if !draining {
+                        return Ok(());
+                    }
+                    coord.tick_with_mode(TickMode::DrainOnly).map_err(AppError::from).and_then(
+                        |outcome| {
+                            let TickOutcome::Progressed(accepted) = outcome else {
+                                draining = false;
+                                return Ok(());
+                            };
+                            WorktreeProvenanceTracker::on_progressed_fact_opt(
+                                worktree_tracker.as_deref_mut(),
+                                coord.view(),
+                                accepted.payload(),
+                            )
+                            .map(|()| {
+                                emit_progressed_fact_dyn(
+                                    &accepted,
+                                    params.compiled,
+                                    coord,
+                                    telemetry,
+                                    progress,
+                                );
+                            })
+                        },
+                    )
+                })
+            })
+            .map(|()| finish_interrupt_emission(persistence, &cancelled_job_ids, progress))
+    })
 }
 
 pub(super) fn check_normal_in_doubt_halt(
@@ -848,11 +996,179 @@ pub(super) fn apply_tick_outcome(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threads coordinator, trackers, and callbacks for one tick"
+)]
+fn step_plan_tick_dyn(
+    coord: &mut dyn PlanCoordinatorOps,
+    session_id: SessionId,
+    params: &PlanLoopParams<'_>,
+    mode: LoopMode,
+    counts: &mut LoopProgress,
+    consecutive_blocked: &mut usize,
+    worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
+    telemetry: &mut TelemetryEmissionTracker,
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
+    progress: &mut dyn FnMut(&str),
+) -> Result<Option<PlanRunSummary>, AppError> {
+    let tick_mode =
+        if matches!(mode, LoopMode::Normal) { TickMode::Normal } else { TickMode::DrainOnly };
+    let mut tracker = worktree_tracker;
+    WorktreeProvenanceTracker::prepare_for_tick_opt(
+        tracker.as_deref_mut(),
+        coord.view(),
+        coord.policy(),
+        tick_mode,
+    );
+    coord.tick_with_mode(tick_mode).map_err(AppError::from).and_then(|outcome| {
+        if matches!(outcome, TickOutcome::Blocked(_)) {
+            let active = coord.active_job_telemetry();
+            telemetry.emit_active(&active, progress);
+        }
+        let track_res = if let TickOutcome::Progressed(ref accepted) = outcome {
+            WorktreeProvenanceTracker::on_progressed_fact_opt(
+                tracker,
+                coord.view(),
+                accepted.payload(),
+            )
+        } else {
+            Ok(())
+        };
+        track_res.and_then(|()| {
+            apply_tick_outcome(
+                outcome,
+                coord.view(),
+                params,
+                mode,
+                counts,
+                consecutive_blocked,
+                &mut |accepted, progress_out| {
+                    emit_progressed_fact_dyn(
+                        accepted,
+                        params.compiled,
+                        coord,
+                        telemetry,
+                        progress_out,
+                    );
+                },
+                wait,
+                progress,
+            )
+            .and_then(|step| match step {
+                None => Ok(None),
+                Some(Err(trigger)) => {
+                    finish_budget_stop_dyn(coord, session_id, params, trigger, *counts, progress)
+                        .map(Some)
+                }
+                Some(Ok(exit_tokens)) => finalize_plan_summary_dyn(
+                    params,
+                    session_id,
+                    coord,
+                    counts.ticks,
+                    counts.blocked_polls,
+                    &exit_tokens,
+                    progress,
+                )
+                .map(Some),
+            })
+        })
+    })
+}
+
+fn drive_plan_coordinator_dyn(
+    coord: &mut dyn PlanCoordinatorOps,
+    session_id: SessionId,
+    params: &PlanLoopParams<'_>,
+    mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
+    interrupt: &AtomicBool,
+    wait: &mut dyn FnMut(DrainWaitKind, Duration),
+    progress: &mut dyn FnMut(&str),
+) -> Result<PlanRunSummary, AppError> {
+    let tick_limit = params.max_ticks.as_usize();
+    let persistence = StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref());
+    let mut mode = LoopMode::Normal;
+    let mut counts = LoopProgress::default();
+    let mut consecutive_blocked: usize = 0;
+    let mut telemetry = TelemetryEmissionTracker::default();
+
+    loop {
+        if interrupt.load(Ordering::Acquire) {
+            return handle_interrupt_dyn(
+                coord,
+                params,
+                persistence,
+                worktree_tracker,
+                &mut telemetry,
+                progress,
+            )
+            .and_then(Err);
+        }
+
+        let step = match mode {
+            LoopMode::Normal if counts.ticks >= tick_limit => {
+                let trigger = BudgetTrigger::Tick(params.max_ticks);
+                if persistence == StatePersistenceMode::Durable
+                    && has_drain_work(coord.view(), params.compiled)
+                {
+                    mode = LoopMode::Draining(trigger);
+                    consecutive_blocked = 0;
+                    continue;
+                }
+                return finish_budget_stop_dyn(
+                    coord, session_id, params, trigger, counts, progress,
+                );
+            }
+            LoopMode::Normal => step_synthetic_in_doubt_recovery_dyn(coord, params.compiled)
+                .and_then(|recovered| match recovered {
+                    Some(accepted) => {
+                        counts.ticks += 1;
+                        consecutive_blocked = 0;
+                        progress(&format_fact_progress_ndjson(&accepted, params.compiled));
+                        Ok(None)
+                    }
+                    None => step_plan_tick_dyn(
+                        coord,
+                        session_id,
+                        params,
+                        mode,
+                        &mut counts,
+                        &mut consecutive_blocked,
+                        worktree_tracker.as_deref_mut(),
+                        &mut telemetry,
+                        wait,
+                        progress,
+                    ),
+                })?,
+            LoopMode::Draining(trigger) if !has_drain_work(coord.view(), params.compiled) => {
+                return finish_budget_stop_dyn(
+                    coord, session_id, params, trigger, counts, progress,
+                );
+            }
+            LoopMode::Draining(_) => step_plan_tick_dyn(
+                coord,
+                session_id,
+                params,
+                mode,
+                &mut counts,
+                &mut consecutive_blocked,
+                worktree_tracker.as_deref_mut(),
+                &mut telemetry,
+                wait,
+                progress,
+            )?,
+        };
+        if let Some(summary) = step {
+            return Ok(summary);
+        }
+    }
+}
+
 pub(super) fn drive_plan_coordinator<S, C, SP, Clk, T, A>(
     coord: &mut PlanCoordinator<S, C, SP, Clk, T, A>,
     session_id: SessionId,
     params: &PlanLoopParams<'_>,
-    mut worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
+    worktree_tracker: Option<&mut WorktreeProvenanceTracker<'_>>,
     interrupt: &AtomicBool,
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
@@ -865,107 +1181,15 @@ where
     T: TempIdPort,
     A: ArtifactStore,
 {
-    let tick_limit = params.max_ticks.as_usize();
-    let persistence = StatePersistenceMode::from_state_dir(params.options.state_dir.as_ref());
-    let mut mode = LoopMode::Normal;
-    let mut counts = LoopProgress::default();
-    let mut consecutive_blocked: usize = 0;
-    let mut telemetry = TelemetryEmissionTracker::default();
-
-    loop {
-        if interrupt.load(Ordering::Acquire) {
-            return Err(handle_interrupt(
-                coord,
-                params,
-                persistence,
-                worktree_tracker,
-                &mut telemetry,
-                progress,
-            )?);
-        }
-
-        match mode {
-            LoopMode::Normal if counts.ticks >= tick_limit => {
-                let trigger = BudgetTrigger::Tick(params.max_ticks);
-                if persistence == StatePersistenceMode::Durable
-                    && has_drain_work(coord.view(), params.compiled)
-                {
-                    mode = LoopMode::Draining(trigger);
-                    consecutive_blocked = 0;
-                    continue;
-                }
-                return finish_budget_stop(coord, session_id, params, trigger, counts, progress);
-            }
-            LoopMode::Normal => {
-                if let Some(accepted) = step_synthetic_in_doubt_recovery(coord, params.compiled)? {
-                    counts.ticks += 1;
-                    consecutive_blocked = 0;
-                    progress(&format_fact_progress_ndjson(&accepted, params.compiled));
-                    continue;
-                }
-            }
-            LoopMode::Draining(trigger) if !has_drain_work(coord.view(), params.compiled) => {
-                return finish_budget_stop(coord, session_id, params, trigger, counts, progress);
-            }
-            LoopMode::Draining(_) => {}
-        }
-
-        let tick_mode =
-            if matches!(mode, LoopMode::Normal) { TickMode::Normal } else { TickMode::DrainOnly };
-        WorktreeProvenanceTracker::prepare_for_tick_opt(
-            worktree_tracker.as_deref_mut(),
-            coord.view(),
-            *coord.policy(),
-            tick_mode,
-        );
-        let outcome = coord.tick_with_mode(tick_mode)?;
-        if matches!(outcome, TickOutcome::Blocked(_)) {
-            let active = coord.worker().cli_inner().active_job_telemetry();
-            telemetry.emit_active(&active, progress);
-        }
-        if let TickOutcome::Progressed(ref accepted) = outcome {
-            WorktreeProvenanceTracker::on_progressed_fact_opt(
-                worktree_tracker.as_deref_mut(),
-                coord.view(),
-                accepted.payload(),
-            )?;
-        }
-        match apply_tick_outcome(
-            outcome,
-            coord.view(),
-            params,
-            mode,
-            &mut counts,
-            &mut consecutive_blocked,
-            &mut |accepted, progress_out| {
-                emit_progressed_fact(
-                    accepted,
-                    params.compiled,
-                    coord.worker().cli_inner(),
-                    &mut telemetry,
-                    progress_out,
-                );
-            },
-            wait,
-            progress,
-        )? {
-            None => {}
-            Some(Err(trigger)) => {
-                return finish_budget_stop(coord, session_id, params, trigger, counts, progress);
-            }
-            Some(Ok(exit_tokens)) => {
-                return finalize_plan_summary(
-                    params,
-                    session_id,
-                    coord,
-                    counts.ticks,
-                    counts.blocked_polls,
-                    &exit_tokens,
-                    progress,
-                );
-            }
-        }
-    }
+    drive_plan_coordinator_dyn(
+        coord,
+        session_id,
+        params,
+        worktree_tracker,
+        interrupt,
+        wait,
+        progress,
+    )
 }
 
 #[expect(
@@ -990,41 +1214,84 @@ fn build_plan_run_summary(
         .count();
 
     crate::session::log_execution_soft_limits(view, contexts, &mut std::io::stderr());
-    let final_context = derive_final_context(contexts, exit_tokens)?;
     let scope_rollup = ScopeRollupList::from_proven_bounded(view.scope_rollup());
-    let ticks = checked_event_count("ticks", progress_ticks)?;
-    let accepted_events = checked_event_count("accepted_events", snapshot.accepted.len())?;
-    let rejected_events = checked_event_count("rejected_events", snapshot.rejected.len())?;
-    let splices_admitted = checked_event_count("splices_admitted", splices_admitted)?;
-    let task_count = checked_event_count("task_count", params.compiled.task_order().len())?;
-
-    progress(&format_completed_ndjson(
-        session_id,
-        progress_ticks,
-        blocked_polls.as_u64(),
-        snapshot.accepted.len(),
-    ));
-
-    Ok(PlanRunSummary {
-        plan_path: params.options.plan_path.clone(),
-        provider: params.options.provider,
-        worker_mode: params.options.worker_mode,
-        filter: params.options.filter,
-        capacity: params.effective_capacity,
-        resume: params.options.resume,
-        state_dir: params.options.state_dir.clone(),
-        session_id,
-        ticks,
-        blocked_polls,
-        accepted_events,
-        rejected_events,
-        splices_admitted,
-        task_count,
-        final_context,
-        scope_rollup,
+    derive_final_context(contexts, exit_tokens).and_then(|final_context| {
+        checked_event_count("ticks", progress_ticks).and_then(|ticks| {
+            checked_event_count("accepted_events", snapshot.accepted.len()).and_then(
+                |accepted_events| {
+                    checked_event_count("rejected_events", snapshot.rejected.len()).and_then(
+                        |rejected_events| {
+                            checked_event_count("splices_admitted", splices_admitted).and_then(
+                                |splices_admitted| {
+                                    checked_event_count(
+                                        "task_count",
+                                        params.compiled.task_order().len(),
+                                    )
+                                    .map(|task_count| {
+                                        progress(&format_completed_ndjson(
+                                            session_id,
+                                            progress_ticks,
+                                            blocked_polls.as_u64(),
+                                            snapshot.accepted.len(),
+                                        ));
+                                        PlanRunSummary {
+                                            plan_path: params.options.plan_path.clone(),
+                                            provider: params.options.provider,
+                                            worker_mode: params.options.worker_mode,
+                                            filter: params.options.filter,
+                                            capacity: params.effective_capacity,
+                                            resume: params.options.resume,
+                                            state_dir: params.options.state_dir.clone(),
+                                            session_id,
+                                            ticks,
+                                            blocked_polls,
+                                            accepted_events,
+                                            rejected_events,
+                                            splices_admitted,
+                                            task_count,
+                                            final_context,
+                                            scope_rollup,
+                                        }
+                                    })
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        })
     })
 }
 
+fn finalize_plan_summary_dyn(
+    params: &PlanLoopParams<'_>,
+    session_id: SessionId,
+    coord: &dyn PlanCoordinatorOps,
+    progress_ticks: usize,
+    blocked_polls: BlockedPollCount,
+    exit_tokens: &[symbiote_kernel::KernelToken],
+    progress: &mut dyn FnMut(&str),
+) -> Result<PlanRunSummary, AppError> {
+    crate::session::log_refusal_soft_limit(
+        coord.max_stored_refusals_of_job(),
+        &mut std::io::stderr(),
+    );
+    coord.load_snapshot().map_err(store_err_to_app).and_then(|snapshot| {
+        build_plan_run_summary(
+            params,
+            session_id,
+            coord.view(),
+            coord.contexts(),
+            &snapshot,
+            progress_ticks,
+            blocked_polls,
+            exit_tokens,
+            progress,
+        )
+    })
+}
+
+#[cfg(test)]
 pub(super) fn finalize_plan_summary<S, C, W, A>(
     params: &PlanLoopParams<'_>,
     session_id: SessionId,
@@ -1050,18 +1317,19 @@ where
         coord.max_stored_refusals_of_job(),
         &mut std::io::stderr(),
     );
-    let snapshot = coord.store().load_snapshot().map_err(RuntimeError::Store)?;
-    build_plan_run_summary(
-        params,
-        session_id,
-        coord.view(),
-        coord.contexts(),
-        &snapshot,
-        progress_ticks,
-        blocked_polls,
-        exit_tokens,
-        progress,
-    )
+    coord.store().load_snapshot().map_err(store_err_to_app).and_then(|snapshot| {
+        build_plan_run_summary(
+            params,
+            session_id,
+            coord.view(),
+            coord.contexts(),
+            &snapshot,
+            progress_ticks,
+            blocked_polls,
+            exit_tokens,
+            progress,
+        )
+    })
 }
 
 pub(super) fn initial_plan_context(options: &RunPlanOptions) -> Result<Context<String>, AppError> {
@@ -1099,23 +1367,30 @@ pub(super) fn execute_fresh_in_memory<
     wait: &mut dyn FnMut(DrainWaitKind, Duration),
     progress: &mut dyn FnMut(&str),
 ) -> Result<PlanRunSummary, AppError> {
-    let initial_context = initial_plan_context(params.options)?;
-    let mut coord = Coordinator::with_context_sink(
-        InMemoryEventLogStore::new(),
-        catalog_for_mode(params.options.catalog),
-        worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(params.effective_capacity, CausalFifoRanker),
-        ContextStore::new(),
-        NoopContextSink,
-    );
-    let session_id = SessionId::const_new::<1>();
-    let started = coord.start_session(
-        session_id,
-        params.compiled.workflow().clone(),
-        initial_context,
-        GuardTag::const_new::<1>(),
-    )?;
-    progress(&format_fact_progress_ndjson(&started, params.compiled));
-    drive_plan_coordinator(&mut coord, session_id, params, None, interrupt, wait, progress)
+    initial_plan_context(params.options).and_then(|initial_context| {
+        let mut coord = Coordinator::with_context_sink(
+            InMemoryEventLogStore::new(),
+            catalog_for_mode(params.options.catalog),
+            worker,
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(params.effective_capacity, CausalFifoRanker),
+            ContextStore::new(),
+            NoopContextSink,
+        );
+        let session_id = SessionId::const_new::<1>();
+        coord
+            .start_session(
+                session_id,
+                params.compiled.workflow().clone(),
+                initial_context,
+                GuardTag::const_new::<1>(),
+            )
+            .map_err(AppError::from)
+            .and_then(|started| {
+                progress(&format_fact_progress_ndjson(&started, params.compiled));
+                drive_plan_coordinator(
+                    &mut coord, session_id, params, None, interrupt, wait, progress,
+                )
+            })
+    })
 }
