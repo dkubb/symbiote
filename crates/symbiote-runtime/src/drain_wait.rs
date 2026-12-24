@@ -81,14 +81,9 @@ impl<C: ClockPort> DrainWaitPort for ClockDrainWait<C> {
 }
 
 fn atomic_saturating_add(target: &AtomicU64, delta: u64) {
-    let mut current = target.load(Ordering::Acquire);
-    loop {
-        let next = current.saturating_add(delta);
-        match target.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
-            Err(observed) => current = observed,
-        }
-    }
+    let _ = target.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        Some(current.saturating_add(delta))
+    });
 }
 
 /// Deterministic virtual [`DrainWaitPort`] backed by [`ManualClock`] that

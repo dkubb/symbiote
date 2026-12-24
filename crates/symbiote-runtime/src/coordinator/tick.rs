@@ -474,7 +474,7 @@ where
         })
     }
 
-    fn admit_pending_worker_command(
+    pub(super) fn admit_pending_worker_command(
         &mut self,
         pending: &mut PendingWorkerReport<Item>,
         event_id: EventId,
@@ -537,7 +537,7 @@ where
         }
     }
 
-    fn admit_worker_command_with_id(
+    pub(super) fn admit_worker_command_with_id(
         &mut self,
         pending: &PendingWorkerReport<Item>,
         event_id: EventId,

@@ -125,6 +125,26 @@ pub(super) fn refusal_persist_error_origin(
     }
 }
 
+pub(super) fn map_restore_rejected_error(err: KernelError) -> RuntimeError {
+    match err {
+        KernelError::EventLogCapacityExceeded => RuntimeError::EventLogCapacityExceeded,
+        KernelError::EventIdConflict(id) => RuntimeError::SnapshotConflict(id),
+        other => RuntimeError::Kernel(other),
+    }
+}
+
+fn restore_rejected_ids(
+    state: &mut ExecutionState,
+    rejected: &[EventId],
+) -> Result<(), RuntimeError> {
+    for &rejected_id in rejected {
+        if let Err(err) = state.restore_rejected(rejected_id) {
+            return Err(map_restore_rejected_error(err));
+        }
+    }
+    Ok(())
+}
+
 impl<S: EventLogStore> PersistedState<S> {
     pub(super) fn ensure_empty_store_for_fresh_start(&self) -> Result<(), RuntimeError> {
         if self.fresh_store_check == FreshStoreCheck::PreexistingHistoryDetected {
@@ -142,22 +162,6 @@ impl<S: EventLogStore> PersistedState<S> {
         Ok(())
     }
 
-    fn restore_rejected_ids(
-        state: &mut ExecutionState,
-        rejected: &[EventId],
-    ) -> Result<(), RuntimeError> {
-        for &rejected_id in rejected {
-            if let Err(err) = state.restore_rejected(rejected_id) {
-                return Err(match err {
-                    KernelError::EventLogCapacityExceeded => RuntimeError::EventLogCapacityExceeded,
-                    KernelError::EventIdConflict(id) => RuntimeError::SnapshotConflict(id),
-                    other => RuntimeError::Kernel(other),
-                });
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn replay_store<Item: Clone + Eq + Hash + ContextItemBytes>(
         store: &S,
         contexts: &ContextStore<Item>,
@@ -168,7 +172,7 @@ impl<S: EventLogStore> PersistedState<S> {
             Err(err) => {
                 let mut unchecked =
                     ExecutionState::replay(&snapshot.accepted).map_err(RuntimeError::Kernel)?;
-                Self::restore_rejected_ids(&mut unchecked, &snapshot.rejected)?;
+                restore_rejected_ids(&mut unchecked, &snapshot.rejected)?;
                 return Err(match err {
                     KernelError::MissingContext(missing) => {
                         RuntimeError::IncompleteContextRecovery(missing)
@@ -177,7 +181,7 @@ impl<S: EventLogStore> PersistedState<S> {
                 });
             }
         };
-        Self::restore_rejected_ids(&mut state, &snapshot.rejected)?;
+        restore_rejected_ids(&mut state, &snapshot.rejected)?;
         Ok(state)
     }
 

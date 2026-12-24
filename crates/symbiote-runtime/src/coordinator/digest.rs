@@ -248,11 +248,11 @@ fn encode_workflow_net(
     }
 }
 
-pub(super) fn derive_session_identity<'a, Item: ContextItemBytes>(
-    view: ExecutionView<'_>,
+pub(super) fn derive_session_identity_from_events<'a, Item: ContextItemBytes>(
+    accepted_events: &[symbiote_event_log::Accepted<Fact>],
     contexts: &'a ContextStore<Item>,
 ) -> Option<(SessionBinding, ContextId, &'a Context<Item>)> {
-    for accepted in view.event_log().accepted() {
+    for accepted in accepted_events {
         if let Fact::SessionStarted {
             session,
             workflow,
@@ -290,6 +290,13 @@ pub(super) fn derive_session_identity<'a, Item: ContextItemBytes>(
         }
     }
     None
+}
+
+pub(super) fn derive_session_identity<'a, Item: ContextItemBytes>(
+    view: ExecutionView<'_>,
+    contexts: &'a ContextStore<Item>,
+) -> Option<(SessionBinding, ContextId, &'a Context<Item>)> {
+    derive_session_identity_from_events(view.event_log().accepted(), contexts)
 }
 
 pub(super) fn check_worker_binding_compatible<Item: PartialEq, W: WorkerPort<Item>>(
