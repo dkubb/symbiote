@@ -244,7 +244,7 @@ fn run_with_cargo(
     toolchain_override: Option<&OsStr>,
     cargo_program: &OsStr,
     extra_envs: &[(OsString, OsString)],
-    out: &mut impl std::io::Write,
+    out: &mut dyn std::io::Write,
 ) -> Result<(), String> {
     let mode = parse_mode(extra_args)?;
     let toolchain = resolve_coverage_toolchain(toolchain_override)?;
@@ -299,10 +299,16 @@ fn run_with_cargo(
 }
 
 fn resolve_coverage_toolchain(override_value: Option<&OsStr>) -> Result<CoverageToolchain, String> {
+    resolve_coverage_toolchain_with(override_value, DEFAULT_COVERAGE_TOOLCHAIN)
+}
+
+fn resolve_coverage_toolchain_with(
+    override_value: Option<&OsStr>,
+    default_toolchain: &str,
+) -> Result<CoverageToolchain, String> {
     match override_value {
-        None => CoverageToolchain::try_new(DEFAULT_COVERAGE_TOOLCHAIN.to_owned()).map_err(|err| {
-            format!("invalid default toolchain `{DEFAULT_COVERAGE_TOOLCHAIN}`: {err}")
-        }),
+        None => CoverageToolchain::try_new(default_toolchain.to_owned())
+            .map_err(|err| format!("invalid default toolchain `{default_toolchain}`: {err}")),
         Some(raw_os) => {
             let raw = raw_os.to_str().ok_or_else(|| {
                 format!(

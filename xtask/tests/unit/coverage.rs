@@ -7,6 +7,7 @@ use super::{
     build_command_specs, build_xtask_command_specs, decode_report_stdout, evaluate_gate,
     evaluate_gate_with_floor, evaluate_gate_with_floor_and_slack, format_report,
     format_report_with_floor, parse_llvm_cov_totals, parse_mode, resolve_coverage_toolchain,
+    resolve_coverage_toolchain_with, run,
 };
 
 fn sample_json(
@@ -128,6 +129,8 @@ fn resolves_default_pinned_nightly_toolchain_and_validates_overrides() {
     assert!(resolve_coverage_toolchain(Some(OsStr::new("   "))).is_err());
     assert!(resolve_coverage_toolchain(Some(OsStr::new("nightly bad"))).is_err());
     assert!(resolve_coverage_toolchain(Some(OsStr::new("nightly/evil"))).is_err());
+    let bad_default = resolve_coverage_toolchain_with(None, "bad default");
+    assert!(bad_default.as_ref().is_err_and(|msg| msg.contains("invalid default toolchain")));
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt as _;
@@ -442,6 +445,31 @@ fn rejects_malformed_or_inconsistent_llvm_cov_json() {
     );
     let covered_gt_count = sample_json((10, 11, 0), (5, 5), (5, 5), (0, 0, 0));
     assert!(parse_llvm_cov_totals(&covered_gt_count).is_err());
+
+    // Omitted `notcovered` with `covered > count` triggers the None-branch error,
+    // and invalid `lines` / `branches` axes also fail closed.
+    let omitted_notcovered_gt = sample_json((10, 10, 0), (5, 6), (5, 5), (2, 2, 0));
+    let omitted_err = parse_llvm_cov_totals(&omitted_notcovered_gt);
+    assert!(omitted_err.as_ref().is_err_and(|msg| msg.contains("covered (6) exceeds count (5)")));
+    let invalid_lines = sample_json((10, 10, 0), (5, 5), (5, 6), (2, 2, 0));
+    assert!(parse_llvm_cov_totals(&invalid_lines).is_err());
+    let invalid_branches = sample_json((10, 10, 0), (5, 5), (5, 5), (2, 2, 1));
+    assert!(parse_llvm_cov_totals(&invalid_branches).is_err());
+
+    // Summing multiple `data` entries past `u64::MAX` triggers overflow rejection.
+    let overflow_json = format!(
+        r#"{{"data":[
+            {{"totals":{{"regions":{{"count":{max},"covered":{max},"notcovered":0}},"functions":{{"count":1,"covered":1}},"lines":{{"count":1,"covered":1}},"branches":{{"count":1,"covered":1,"notcovered":0}}}}}},
+            {{"totals":{{"regions":{{"count":1,"covered":1,"notcovered":0}},"functions":{{"count":1,"covered":1}},"lines":{{"count":1,"covered":1}},"branches":{{"count":1,"covered":1,"notcovered":0}}}}}}
+        ]}}"#,
+        max = u64::MAX
+    );
+    let overflow_err = parse_llvm_cov_totals(&overflow_json);
+    assert!(overflow_err.as_ref().is_err_and(|msg| msg.contains("overflowed u64")));
+
+    // Public `run` validates CLI flags before invoking cargo.
+    let bad_run = run(std::path::Path::new("."), &["--unsupported".to_owned()]);
+    assert!(bad_run.as_ref().is_err_and(|msg| msg.contains("unsupported coverage arguments")));
 }
 
 #[cfg(unix)]
@@ -455,7 +483,10 @@ mod subprocess_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use super::super::{WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR, run_with_cargo};
+    use super::super::{
+        WORKSPACE_COVERAGE_FLOOR, XTASK_COVERAGE_FLOOR, build_command_specs_with, run_command_spec,
+        run_command_stdout, run_with_cargo,
+    };
     use super::{CoverageAxis, sample_json};
 
     static TEST_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -543,6 +574,25 @@ mod subprocess_tests {
         }
     }
 
+    struct FailOnWriteNumber {
+        fail_on: usize,
+        seen: usize,
+    }
+
+    impl std::io::Write for FailOnWriteNumber {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.seen += 1;
+            if self.seen == self.fail_on {
+                return Err(std::io::Error::other("simulated write failure"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn install_fake_cargo(
         dir: &TestTempDir,
         json_payload: &str,
@@ -561,13 +611,25 @@ case \"$2\" in
       printf 'simulated clean failure\\n' >&2
       exit 7
     fi
+    case \"$*\" in
+      *xtask/Cargo.toml*)
+        if [ \"$FAKE_CARGO_MODE\" = \"fail-xtask-clean\" ]; then
+          exit 7
+        fi
+        ;;
+    esac
     exit 0
     ;;
   report)
-    printf 'warning: noisy stderr that must stay separate from stdout\\n' >&2
+    if [ \"$FAKE_CARGO_MODE\" != \"ok-silent\" ]; then
+      printf 'warning: noisy stderr that must stay separate from stdout\\n' >&2
+    fi
     report_file=\"$FAKE_CARGO_JSON_FILE\"
     case \"$*\" in
       *xtask/Cargo.toml*)
+        if [ \"$FAKE_CARGO_MODE\" = \"fail-xtask-report\" ]; then
+          exit 9
+        fi
         if [ -n \"$FAKE_CARGO_XTASK_JSON_FILE\" ]; then
           report_file=\"$FAKE_CARGO_XTASK_JSON_FILE\"
         fi
@@ -589,6 +651,13 @@ case \"$2\" in
       printf 'simulated test failure\\n' >&2
       exit 8
     fi
+    case \"$*\" in
+      *xtask/Cargo.toml*)
+        if [ \"$FAKE_CARGO_MODE\" = \"fail-xtask-test\" ]; then
+          exit 8
+        fi
+        ;;
+    esac
     exit 0
     ;;
   *)
@@ -875,6 +944,157 @@ esac
             .map_err(|err| format!("failed to read `{}`: {err}", xtask_log.display()))?;
         assert_eq!(dual_log.lines().count(), 6);
         assert!(dual_log.contains("--manifest-path xtask/Cargo.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn handles_silent_stderr_writer_spawn_and_xtask_stage_failures() -> Result<(), String> {
+        let ok_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+        let xtask_dir = TestTempDir::new("gate-xtask-errors")?;
+        let (xtask_repo, xtask_cargo, xtask_log, xtask_json) =
+            install_fake_cargo(&xtask_dir, &ok_json)?;
+        let xtask_only_json = xtask_dir.write_file("xtask-report.json", &ok_json)?;
+        fs::create_dir_all(xtask_repo.join("xtask"))
+            .map_err(|err| format!("failed to create xtask dir: {err}"))?;
+        fs::write(xtask_repo.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
+            .map_err(|err| format!("failed to write xtask/Cargo.toml: {err}"))?;
+        let mut xtask_envs = base_envs(&xtask_log, &xtask_json, "ok");
+        xtask_envs.push((
+            OsString::from("FAKE_CARGO_XTASK_JSON_FILE"),
+            xtask_only_json.as_os_str().to_os_string(),
+        ));
+
+        // Silent-stderr report path plus write failures on workspace and xtask reports.
+        let silent_envs = base_envs(&xtask_log, &xtask_json, "ok-silent");
+        let mut silent_out = Vec::new();
+        assert_eq!(
+            run_with_cargo(
+                &xtask_repo,
+                &["--report-only".to_owned()],
+                None,
+                xtask_cargo.as_os_str(),
+                &silent_envs,
+                &mut silent_out,
+            ),
+            Ok(())
+        );
+
+        let ws_write_err = run_with_cargo(
+            &xtask_repo,
+            &["--report-only".to_owned()],
+            None,
+            xtask_cargo.as_os_str(),
+            &xtask_envs,
+            &mut FailOnWriteNumber { fail_on: 1, seen: 0 },
+        );
+        assert!(
+            ws_write_err.as_ref().is_err_and(|m| m.contains("failed to write coverage report"))
+        );
+
+        let xtask_write_err = run_with_cargo(
+            &xtask_repo,
+            &["--report-only".to_owned()],
+            None,
+            xtask_cargo.as_os_str(),
+            &xtask_envs,
+            &mut FailOnWriteNumber { fail_on: 2, seen: 0 },
+        );
+        assert!(
+            xtask_write_err
+                .as_ref()
+                .is_err_and(|m| m.contains("failed to write xtask coverage report"))
+        );
+
+        // Spawn failures for both `run_command_spec` and `run_command_stdout`.
+        let (bad_clean, _, bad_report) = build_command_specs_with(
+            OsStr::new("/nonexistent/symbiote-missing-cargo"),
+            "nightly",
+            &[],
+        );
+        let spec_spawn_err = run_command_spec(&xtask_repo, &bad_clean);
+        assert!(spec_spawn_err.as_ref().is_err_and(|m| m.contains("failed to spawn")));
+        let stdout_spawn_err = run_command_stdout(&xtask_repo, &bad_report);
+        assert!(stdout_spawn_err.as_ref().is_err_and(|m| m.contains("failed to spawn")));
+        Ok(())
+    }
+
+    #[test]
+    fn propagates_invalid_toolchain_and_xtask_stage_failures() -> Result<(), String> {
+        let ok_json = sample_json((100, 100, 0), (20, 20), (80, 80), (12, 12, 0));
+        let xtask_dir = TestTempDir::new("gate-xtask-stages")?;
+        let (xtask_repo, xtask_cargo, xtask_log, xtask_json) =
+            install_fake_cargo(&xtask_dir, &ok_json)?;
+        let xtask_only_json = xtask_dir.write_file("xtask-report.json", &ok_json)?;
+        fs::create_dir_all(xtask_repo.join("xtask"))
+            .map_err(|err| format!("failed to create xtask dir: {err}"))?;
+        fs::write(xtask_repo.join("xtask/Cargo.toml"), "[package]\nname = \"xtask\"\n")
+            .map_err(|err| format!("failed to write xtask/Cargo.toml: {err}"))?;
+        let mut xtask_envs = base_envs(&xtask_log, &xtask_json, "ok");
+        xtask_envs.push((
+            OsString::from("FAKE_CARGO_XTASK_JSON_FILE"),
+            xtask_only_json.as_os_str().to_os_string(),
+        ));
+
+        // Invalid toolchain override, invalid workspace JSON, and xtask stage/JSON failures.
+        let mut scratch_out = Vec::new();
+        let bad_tc_err = run_with_cargo(
+            &xtask_repo,
+            &["--report-only".to_owned()],
+            Some(OsStr::new("bad toolchain")),
+            xtask_cargo.as_os_str(),
+            &xtask_envs,
+            &mut scratch_out,
+        );
+        assert!(bad_tc_err.as_ref().is_err_and(|m| m.contains("LLVM_COV_TOOLCHAIN")));
+
+        let bad_json_file = xtask_dir.write_file("bad.json", "{not-json")?;
+        let bad_ws_envs = base_envs(&xtask_log, &bad_json_file, "ok");
+        let bad_ws_err = run_with_cargo(
+            &xtask_repo,
+            &["--report-only".to_owned()],
+            None,
+            xtask_cargo.as_os_str(),
+            &bad_ws_envs,
+            &mut scratch_out,
+        );
+        assert!(bad_ws_err.as_ref().is_err_and(|m| m.contains("failed to parse llvm-cov JSON")));
+
+        for fail_mode in ["fail-xtask-clean", "fail-xtask-test", "fail-xtask-report"] {
+            let mut mode_envs = base_envs(&xtask_log, &xtask_json, fail_mode);
+            mode_envs.push((
+                OsString::from("FAKE_CARGO_XTASK_JSON_FILE"),
+                xtask_only_json.as_os_str().to_os_string(),
+            ));
+            let err = run_with_cargo(
+                &xtask_repo,
+                &["--report-only".to_owned()],
+                None,
+                xtask_cargo.as_os_str(),
+                &mode_envs,
+                &mut scratch_out,
+            );
+            assert!(
+                err.as_ref().is_err_and(|m| m.contains("exited with")),
+                "mode `{fail_mode}` expected exit error, got: {err:?}"
+            );
+        }
+
+        let mut bad_xtask_json_envs = base_envs(&xtask_log, &xtask_json, "ok");
+        bad_xtask_json_envs.push((
+            OsString::from("FAKE_CARGO_XTASK_JSON_FILE"),
+            bad_json_file.as_os_str().to_os_string(),
+        ));
+        let bad_xtask_json_err = run_with_cargo(
+            &xtask_repo,
+            &["--report-only".to_owned()],
+            None,
+            xtask_cargo.as_os_str(),
+            &bad_xtask_json_envs,
+            &mut scratch_out,
+        );
+        assert!(
+            bad_xtask_json_err.as_ref().is_err_and(|m| m.contains("failed to parse llvm-cov JSON"))
+        );
         Ok(())
     }
 
