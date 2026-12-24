@@ -9,8 +9,8 @@ use symbiote_runtime::{
     CancelSignal, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, JobReportCursor,
     JobReportSeq, OrderedWorkerPort, ProducerProvenance, SequencedWorkerReport, SessionBinding,
     SteeringGuidance, TempIdPort, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerRetentionState, WorkerSessionContextSlot, WorkerSessionError,
-    verify_worker_session_binding,
+    WorkerRetentionState, WorkerSessionContextSlot, WorkerSessionError, ownership_among,
+    retention_of, verify_worker_session_binding,
 };
 
 use super::diagnostics::{
@@ -24,7 +24,6 @@ use super::prepare::{
 use super::schema_temp::CodexSchemaTempFile;
 use super::{
     CliReportLatch, CliWorkerPort, OrderedCliWorkerPort, PendingCliJob, UnconfirmedCliStop,
-    merge_cancel_signal,
 };
 use crate::provider::CliProviderConfig;
 use crate::routing::{CapabilityTaskRouter, TaskRoute, TaskRouteKey};
@@ -304,6 +303,15 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> CliWorkerPort<R, C, T> {
 
         self.execute_job(entry.job_id, entry.deadline_epoch_ms, entry.rendered)
     }
+
+    fn held_jobs(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.report_latch
+            .unacked_job()
+            .into_iter()
+            .chain(self.reports.iter().map(WorkerReport::job_id))
+            .chain(self.pending.iter().map(|entry| entry.job_id))
+            .chain(self.unconfirmed_stops.keys().copied())
+    }
 }
 
 impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWorkerPort<R, C, T> {
@@ -332,7 +340,7 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     fn send_cancel(&mut self, job: JobId, signal: CancelSignal) {
         for entry in &mut self.pending {
             if entry.job_id == job {
-                entry.cancel_signal = Some(merge_cancel_signal(entry.cancel_signal, signal));
+                entry.cancel_signal = Some(CancelSignal::merge_option(entry.cancel_signal, signal));
             }
         }
     }
@@ -371,15 +379,7 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
-        if self.report_latch.owns_job(job)
-            || self.reports.iter().any(|report| report.job_id() == job)
-            || self.pending.iter().any(|entry| entry.job_id == job)
-            || self.unconfirmed_stops.contains_key(&job)
-        {
-            WorkerJobOwnership::Owned
-        } else {
-            WorkerJobOwnership::Unknown
-        }
+        ownership_among(&mut self.held_jobs(), job)
     }
 
     fn session_binding(&self) -> Option<SessionBinding> {
@@ -387,15 +387,7 @@ impl<R: ProcessRunner, C: ClockPort, T: TempIdPort> WorkerPort<String> for CliWo
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.report_latch.is_unacked()
-            || !self.reports.is_empty()
-            || !self.pending.is_empty()
-            || !self.unconfirmed_stops.is_empty()
-        {
-            WorkerRetentionState::RetainingWork
-        } else {
-            WorkerRetentionState::Clean
-        }
+        retention_of(&mut self.held_jobs())
     }
 
     fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {

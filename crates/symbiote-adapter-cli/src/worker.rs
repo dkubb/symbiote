@@ -110,18 +110,6 @@ struct PendingCliJob {
     cancel_signal: Option<CancelSignal>,
 }
 
-const fn merge_cancel_signal(
-    existing: Option<CancelSignal>,
-    incoming: CancelSignal,
-) -> CancelSignal {
-    match (existing, incoming) {
-        (Some(CancelSignal::Requested(ev)), CancelSignal::FenceRetired) => {
-            CancelSignal::Requested(ev)
-        }
-        _ => incoming,
-    }
-}
-
 /// Type alias for a [`CliWorkerPort`] wrapped in [`OrderedWorkerPort`] to enforce
 /// monotonic per-job report delivery.
 pub type OrderedCliWorkerPort<R, C = SystemClock, T = OsTempIdPort> =
@@ -186,12 +174,8 @@ impl CliReportLatch {
         }
     }
 
-    fn owns_job(&self, job: JobId) -> bool {
-        self.unacked.as_ref().is_some_and(|(report, _)| report.job_id() == job)
-    }
-
-    const fn is_unacked(&self) -> bool {
-        self.unacked.is_some()
+    fn unacked_job(&self) -> Option<JobId> {
+        self.unacked.as_ref().map(|(report, _)| report.job_id())
     }
 }
 

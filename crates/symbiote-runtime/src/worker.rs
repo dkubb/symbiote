@@ -117,10 +117,14 @@ pub struct DispatchedJob<Item> {
     pub deadline_epoch_ms: Option<EpochMillis>,
 }
 
+verin::verus! {
 /// Typed cancellation signal delivered to [`WorkerPort::send_cancel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(
+    all(feature = "serde", not(verus_keep_ghost)),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(all(feature = "serde", not(verus_keep_ghost)), serde(deny_unknown_fields))]
 pub enum CancelSignal {
     /// Cooperative cancellation correlated with the accepted
     /// `Fact::CancelRequested` `EventId`.
@@ -131,15 +135,92 @@ pub enum CancelSignal {
 }
 
 impl CancelSignal {
-    /// Return the correlated `Fact::CancelRequested` `EventId`, or `None` for
-    /// [`Self::FenceRetired`].
-    #[inline]
-    #[must_use]
-    pub const fn cancel_event(self) -> Option<EventId> {
+    /// Spec view of the correlated `Fact::CancelRequested` `EventId`.
+    pub open spec fn spec_cancel_event(self) -> Option<EventId> {
         match self {
             Self::Requested(cancel_event) => Some(cancel_event),
             Self::FenceRetired => None,
         }
+    }
+
+    /// Spec view of merging an existing [`CancelSignal`] with an incoming one.
+    pub open spec fn spec_merge(self, incoming: Self) -> Self {
+        match (self, incoming) {
+            (Self::Requested(ev), Self::FenceRetired) => Self::Requested(ev),
+            (_, next) => next,
+        }
+    }
+
+    /// Return the correlated `Fact::CancelRequested` `EventId`, or `None` for
+    /// [`Self::FenceRetired`].
+    #[inline]
+    #[must_use]
+    pub const fn cancel_event(self) -> (out: Option<EventId>)
+        ensures
+            out == self.spec_cancel_event(),
+    {
+        match self {
+            Self::Requested(cancel_event) => Some(cancel_event),
+            Self::FenceRetired => None,
+        }
+    }
+
+    /// Merge an incoming cancellation signal with an existing one.
+    ///
+    /// A bare [`Self::FenceRetired`] never overwrites an already-recorded
+    /// [`Self::Requested`] event, while an incoming [`Self::Requested`]
+    /// always supersedes [`Self::FenceRetired`] or an earlier request.
+    #[inline]
+    #[must_use]
+    pub const fn merge(self, incoming: Self) -> (out: Self)
+        ensures
+            out == self.spec_merge(incoming),
+            self.spec_cancel_event().is_some() ==> out.spec_cancel_event().is_some(),
+            incoming.spec_cancel_event().is_some() ==> out == incoming,
+    {
+        match (self, incoming) {
+            (Self::Requested(ev), Self::FenceRetired) => Self::Requested(ev),
+            (_, next) => next,
+        }
+    }
+
+    /// Merge an incoming cancellation signal into an optional existing one.
+    #[inline]
+    #[must_use]
+    pub const fn merge_option(existing: Option<Self>, incoming: Self) -> (out: Self)
+        ensures
+            match existing {
+                Some(prev) => out == prev.spec_merge(incoming),
+                None => out == incoming,
+            },
+            incoming.spec_cancel_event().is_some() ==> out == incoming,
+    {
+        match existing {
+            Some(prev) => prev.merge(incoming),
+            None => incoming,
+        }
+    }
+}
+} // verin::verus!
+
+/// Classify ownership of `job` from a worker's single source of held `JobId`s.
+#[must_use]
+pub fn ownership_among(held: &mut dyn Iterator<Item = JobId>, job: JobId) -> WorkerJobOwnership {
+    for id in held {
+        if id == job {
+            return WorkerJobOwnership::Owned;
+        }
+    }
+    WorkerJobOwnership::Unknown
+}
+
+/// Classify retention state from a worker's single source of held `JobId`s.
+#[must_use]
+pub fn retention_of(held: &mut dyn Iterator<Item = JobId>) -> WorkerRetentionState {
+    if held.next().is_some() {
+        WorkerRetentionState::RetainingWork
+    } else {
+        WorkerRetentionState::Clean
     }
 }
 

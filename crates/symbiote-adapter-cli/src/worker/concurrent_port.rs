@@ -9,8 +9,8 @@ use symbiote_runtime::{
     CancelSignal, ClockPort, DispatchedJob, EpochMillis, JobDeadlineTarget, JobReportCursor,
     JobReportSeq, OrderedWorkerPort, ProducerProvenance, SequencedWorkerReport, SessionBinding,
     SteeringGuidance, TempIdPort, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerRetentionState, WorkerSessionContextSlot, WorkerSessionError,
-    verify_worker_session_binding,
+    WorkerRetentionState, WorkerSessionContextSlot, WorkerSessionError, ownership_among,
+    retention_of, verify_worker_session_binding,
 };
 
 use super::diagnostics::{
@@ -28,7 +28,6 @@ use super::prepare::{
 use super::schema_temp::CodexSchemaTempFile;
 use super::{
     CliReportLatch, ConcurrentCliWorkerPort, OrderedConcurrentCliWorkerPort, UnconfirmedCliStop,
-    merge_cancel_signal,
 };
 use crate::answer_rule::AnswerRule;
 use crate::provider::CliProviderConfig;
@@ -369,6 +368,14 @@ impl<S: ProcessSpawner, C, T> ConcurrentCliWorkerPort<S, C, T> {
         self.enqueue_completed_job(done);
         self.reports.pop_front()
     }
+
+    fn held_jobs(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.report_latch
+            .unacked_job()
+            .into_iter()
+            .chain(self.reports.iter().map(WorkerReport::job_id))
+            .chain(self.in_flight.keys().copied())
+    }
 }
 
 impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
@@ -421,13 +428,16 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
                             | StopReason::TimedOut
                             | StopReason::LivenessTimedOut { .. },
                         ..
+                    } => return,
+                    LiveProcessState::UnconfirmedStop { ref mut reason } => {
+                        reason.merge_cancel(signal);
+                        return;
                     }
-                    | LiveProcessState::UnconfirmedStop { .. } => return,
                     LiveProcessState::Stopping {
                         reason: StopReason::Cancelled(ref mut held),
                         ref mut attempts_remaining,
                     } => {
-                        *held = merge_cancel_signal(Some(*held), signal);
+                        *held = held.merge(signal);
                         let merged = *held;
                         let Ok(output) = LiveProcess::kill_and_take_output(&mut live.handle) else {
                             *attempts_remaining = attempts_remaining.saturating_sub(1);
@@ -504,14 +514,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
-        if self.report_latch.owns_job(job)
-            || self.reports.iter().any(|report| report.job_id() == job)
-            || self.in_flight.contains_key(&job)
-        {
-            WorkerJobOwnership::Owned
-        } else {
-            WorkerJobOwnership::Unknown
-        }
+        ownership_among(&mut self.held_jobs(), job)
     }
 
     fn session_binding(&self) -> Option<SessionBinding> {
@@ -519,12 +522,7 @@ impl<S: ProcessSpawner, C: ClockPort, T: TempIdPort> WorkerPort<String>
     }
 
     fn retention_state(&self) -> WorkerRetentionState {
-        if self.report_latch.is_unacked() || !self.reports.is_empty() || !self.in_flight.is_empty()
-        {
-            WorkerRetentionState::RetainingWork
-        } else {
-            WorkerRetentionState::Clean
-        }
+        retention_of(&mut self.held_jobs())
     }
 
     fn verify_session_binding(&self, expected: SessionBinding) -> Result<(), WorkerSessionError> {

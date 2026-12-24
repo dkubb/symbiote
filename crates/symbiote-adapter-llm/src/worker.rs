@@ -17,8 +17,8 @@ use symbiote_runtime::{
     JobReportCursor, JobReportSeq, JobReportSequencer, MonotonicInstant, OrderedWorkerPort,
     ProducerProvenance, ProviderName, RecordedProducer, SequencedWorkerReport, SessionBinding,
     SteeringGuidance, SystemClock, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
-    WorkerRetentionState, WorkerSessionContextSlot, WorkerSessionError,
-    verify_worker_session_binding,
+    WorkerRetentionState, WorkerSessionContextSlot, WorkerSessionError, ownership_among,
+    retention_of, verify_worker_session_binding,
 };
 
 use crate::accounting::{CostMicros, TokenPricing, TokenUsage, ToolCall};
@@ -566,18 +566,6 @@ enum PendingCancelState {
     Cancelled(CancelSignal),
 }
 
-const fn merge_cancel_signal(
-    existing: Option<CancelSignal>,
-    incoming: CancelSignal,
-) -> CancelSignal {
-    match (existing, incoming) {
-        (Some(CancelSignal::Requested(ev)), CancelSignal::FenceRetired) => {
-            CancelSignal::Requested(ev)
-        }
-        _ => incoming,
-    }
-}
-
 #[derive(Debug)]
 struct PendingHttpJob {
     job_id: JobId,
@@ -641,12 +629,8 @@ impl HttpReportLatch {
         }
     }
 
-    fn owns_job(&self, job: JobId) -> bool {
-        self.unacked.as_ref().is_some_and(|(report, _)| report.job_id() == job)
-    }
-
-    const fn is_unacked(&self) -> bool {
-        self.unacked.is_some()
+    fn unacked_job(&self) -> Option<JobId> {
+        self.unacked.as_ref().map(|(report, _)| report.job_id())
     }
 }
 
@@ -918,12 +902,10 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
     {
         for entry in &mut self.pending {
             if entry.job_id == job {
-                let existing = match entry.cancel_state {
-                    PendingCancelState::Active => None,
-                    PendingCancelState::Cancelled(sig) => Some(sig),
-                };
-                entry.cancel_state =
-                    PendingCancelState::Cancelled(merge_cancel_signal(existing, signal));
+                entry.cancel_state = PendingCancelState::Cancelled(match entry.cancel_state {
+                    PendingCancelState::Active => signal,
+                    PendingCancelState::Cancelled(existing) => existing.merge(signal),
+                });
             }
         }
     }
@@ -1004,28 +986,21 @@ impl<T: HttpTransport, C: ClockPort, P> OpenResponsesWorkerPort<T, C, P> {
         self.report_latch.restore_cursor(job, cursor);
     }
 
+    fn held_jobs(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.report_latch
+            .unacked_job()
+            .into_iter()
+            .chain(self.reports.iter().map(WorkerReport::job_id))
+            .chain(self.pending.iter().map(|entry| entry.job_id))
+            .chain(self.unconfirmed_stops.keys().copied())
+    }
+
     fn job_ownership_impl(&self, job: JobId) -> WorkerJobOwnership {
-        if self.report_latch.owns_job(job)
-            || self.reports.iter().any(|report| report.job_id() == job)
-            || self.pending.iter().any(|entry| entry.job_id == job)
-            || self.unconfirmed_stops.contains_key(&job)
-        {
-            WorkerJobOwnership::Owned
-        } else {
-            WorkerJobOwnership::Unknown
-        }
+        ownership_among(&mut self.held_jobs(), job)
     }
 
     fn retention_state_impl(&self) -> WorkerRetentionState {
-        if self.report_latch.is_unacked()
-            || !self.reports.is_empty()
-            || !self.pending.is_empty()
-            || !self.unconfirmed_stops.is_empty()
-        {
-            WorkerRetentionState::RetainingWork
-        } else {
-            WorkerRetentionState::Clean
-        }
+        retention_of(&mut self.held_jobs())
     }
 
     fn verify_session_binding_impl(
@@ -1337,6 +1312,13 @@ impl HttpStopReason {
                 follow_up: None,
                 accounting: None,
             },
+        }
+    }
+
+    const fn merge_cancel(&mut self, signal: CancelSignal) {
+        match self {
+            Self::Cancelled(held) => *held = held.merge(signal),
+            Self::TimedOut | Self::PollFailure(_) => {}
         }
     }
 }
@@ -1855,13 +1837,16 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
             LiveExchangeState::Stopping {
                 reason: HttpStopReason::PollFailure(_) | HttpStopReason::TimedOut,
                 ..
+            } => return,
+            LiveExchangeState::UnconfirmedStop { ref mut reason } => {
+                reason.merge_cancel(signal);
+                return;
             }
-            | LiveExchangeState::UnconfirmedStop { .. } => return,
             LiveExchangeState::Stopping {
                 reason: HttpStopReason::Cancelled(ref mut held),
                 ref mut attempts_remaining,
             } => {
-                *held = merge_cancel_signal(Some(*held), signal);
+                *held = held.merge(signal);
                 let merged = *held;
                 let Ok(response) = LiveExchange::cancel_and_take_response(&mut live.handle) else {
                     if let Some(next) = attempts_remaining.decrement() {
@@ -1983,24 +1968,20 @@ impl<S: HttpTransportSpawner, C: ClockPort, P> ConcurrentOpenResponsesWorkerPort
         self.report_latch.restore_cursor(job, cursor);
     }
 
+    fn held_jobs(&self) -> impl Iterator<Item = JobId> + '_ {
+        self.report_latch
+            .unacked_job()
+            .into_iter()
+            .chain(self.reports.iter().map(WorkerReport::job_id))
+            .chain(self.in_flight.keys().copied())
+    }
+
     fn job_ownership_impl(&self, job: JobId) -> WorkerJobOwnership {
-        if self.report_latch.owns_job(job)
-            || self.reports.iter().any(|report| report.job_id() == job)
-            || self.in_flight.contains_key(&job)
-        {
-            WorkerJobOwnership::Owned
-        } else {
-            WorkerJobOwnership::Unknown
-        }
+        ownership_among(&mut self.held_jobs(), job)
     }
 
     fn retention_state_impl(&self) -> WorkerRetentionState {
-        if self.report_latch.is_unacked() || !self.reports.is_empty() || !self.in_flight.is_empty()
-        {
-            WorkerRetentionState::RetainingWork
-        } else {
-            WorkerRetentionState::Clean
-        }
+        retention_of(&mut self.held_jobs())
     }
 
     fn verify_session_binding_impl(

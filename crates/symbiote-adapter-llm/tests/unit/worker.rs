@@ -2080,6 +2080,135 @@ mod concurrent_open_responses_worker_port {
         assert_eq!(checked, Some(()));
     }
 
+    struct UnconfirmedCancelHttpHandle {
+        cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
+        status: Arc<Mutex<crate::transport::HttpStopStatus>>,
+    }
+    impl SpawnedHttpRequest for UnconfirmedCancelHttpHandle {
+        fn try_poll(&mut self) -> Result<Option<HttpResponse>, TransportError> {
+            Ok(None)
+        }
+        fn cancel(&mut self) -> Result<(), TransportError> {
+            let _ = self.cancel_calls.fetch_add(1, AtomicOrdering::AcqRel);
+            Err(TransportError::IoFailed("EPERM".to_owned()))
+        }
+        fn poll_stop_status(&mut self) -> crate::transport::HttpStopStatus {
+            self.status
+                .lock()
+                .map_or(crate::transport::HttpStopStatus::Inconclusive, |guard| guard.clone())
+        }
+    }
+    struct UnconfirmedCancelHttpSpawner(Option<UnconfirmedCancelHttpHandle>);
+    impl HttpTransportSpawner for UnconfirmedCancelHttpSpawner {
+        type Handle = UnconfirmedCancelHttpHandle;
+        fn spawn_post_json(&mut self, _: &HttpRequest) -> Result<Self::Handle, TransportError> {
+            self.0.take().ok_or(TransportError::NoScriptedResponse)
+        }
+    }
+
+    #[test]
+    fn unconfirmed_cancel_stop_learns_later_cancel_request_token_without_retrying_cancel() {
+        use crate::config::TimeoutSecs;
+        use crate::transport::HttpStopStatus;
+
+        let checked = sample_config(false).map(|cfg| {
+            let cfg = cfg.with_timeout_secs(TimeoutSecs::const_new::<60>());
+            let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let status = Arc::new(Mutex::new(HttpStopStatus::StillRunning));
+            let clock = Arc::new(ManualClock::new());
+            let mut port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg,
+                UnconfirmedCancelHttpSpawner(Some(UnconfirmedCancelHttpHandle {
+                    cancel_calls: Arc::clone(&cancel_calls),
+                    status: Arc::clone(&status),
+                })),
+                Arc::clone(&clock),
+                Vec::new(),
+            );
+            let job = JobId::const_new::<194>();
+            assert_eq!(
+                port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+            // FenceRetired enters Stopping and exhausts cancel retries into UnconfirmedStop.
+            port.send_cancel(job, CancelSignal::FenceRetired);
+            for _ in 0..usize::from(MAX_STOPPING_CANCEL_ATTEMPTS) + 2 {
+                assert_eq!(port.poll_report(), None);
+            }
+            let expected_cancels = 1 + usize::from(MAX_STOPPING_CANCEL_ATTEMPTS);
+            assert_eq!(cancel_calls.load(AtomicOrdering::Acquire), expected_cancels);
+
+            // A Requested(ev) arriving during UnconfirmedStop must be recorded without retrying
+            // cancel(), and a later FenceRetired must not erase it.
+            let mut requested_ev = None;
+            with_cancel_event(|ev| {
+                requested_ev = Some(ev);
+                port.send_cancel(job, CancelSignal::Requested(ev));
+            });
+            port.send_cancel(job, CancelSignal::FenceRetired);
+            assert_eq!(cancel_calls.load(AtomicOrdering::Acquire), expected_cancels);
+
+            if let Ok(mut guard) = status.lock() {
+                *guard = HttpStopStatus::ConfirmedStopped;
+            }
+            let ev = requested_ev.expect("cancel event");
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::CancelAcknowledged { job, cancel_event: ev })
+            );
+            assert_eq!(
+                port.poll_report(),
+                Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
+            );
+            assert_eq!(port.poll_report(), None);
+        });
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn unconfirmed_timeout_stop_ignores_later_cancel_without_retrying_cancel() {
+        use crate::config::TimeoutSecs;
+        use crate::transport::HttpStopStatus;
+
+        let checked = sample_config(false).map(|cfg| {
+            let timeout_cancels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let timeout_status = Arc::new(Mutex::new(HttpStopStatus::StillRunning));
+            let timeout_clock = Arc::new(ManualClock::new());
+            let mut timeout_port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg.with_timeout_secs(TimeoutSecs::const_new::<1>()),
+                UnconfirmedCancelHttpSpawner(Some(UnconfirmedCancelHttpHandle {
+                    cancel_calls: Arc::clone(&timeout_cancels),
+                    status: Arc::clone(&timeout_status),
+                })),
+                Arc::clone(&timeout_clock),
+                Vec::new(),
+            );
+            let j2 = JobId::const_new::<196>();
+            assert_eq!(
+                timeout_port.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])),
+                Ok(())
+            );
+            assert_eq!(timeout_port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+            assert_eq!(timeout_clock.advance_millis(2_000), MonotonicInstant::from_millis(2_000));
+            for _ in 0..usize::from(MAX_STOPPING_CANCEL_ATTEMPTS) + 3 {
+                assert_eq!(timeout_port.poll_report(), None);
+            }
+            let cancels_before = timeout_cancels.load(AtomicOrdering::Acquire);
+            with_cancel_event(|ev| timeout_port.send_cancel(j2, CancelSignal::Requested(ev)));
+            assert_eq!(timeout_cancels.load(AtomicOrdering::Acquire), cancels_before);
+            if let Ok(mut guard) = timeout_status.lock() {
+                *guard = HttpStopStatus::ConfirmedStopped;
+            }
+            assert_eq!(
+                timeout_port.poll_report(),
+                Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+            );
+        });
+        assert_eq!(checked, Some(()));
+    }
+
     #[test]
     fn threaded_http_cancel_retains_capacity_until_worker_thread_exits() {
         use crate::transport::{HttpStatusCode, HttpTransport};

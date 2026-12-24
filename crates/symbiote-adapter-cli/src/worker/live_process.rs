@@ -60,6 +60,13 @@ impl StopReason {
         }
     }
 
+    pub(super) const fn merge_cancel(&mut self, signal: CancelSignal) {
+        match self {
+            Self::Cancelled(held) => *held = held.merge(signal),
+            Self::TimedOut | Self::LivenessTimedOut { .. } | Self::PollFailure(_) => {}
+        }
+    }
+
     pub(super) fn into_confirmed_completion(self, job_id: JobId) -> CompletedCliJob {
         let diagnostic = self.diagnostic();
         let failed = WorkerReport::Failed { job: job_id, reason: diagnostic.reason() };

@@ -2543,3 +2543,79 @@ mod job_report_sequencer {
         assert_eq!(seq.next_seq(j3, false), None);
     }
 }
+
+mod cancel_signal_and_held_jobs {
+    use symbiote_event_log::ProducerId;
+
+    use super::*;
+    use crate::{CancelSignal, DeterministicEnv, RuntimeEnv, ownership_among, retention_of};
+
+    #[test]
+    fn cancel_signal_merge_preserves_requested_over_fence_and_adopts_new_requests() {
+        let mut env = DeterministicEnv::new();
+        let ev1 = env.next_event_id(ProducerId::const_new::<1>()).ok();
+        let ev2 = env.next_event_id(ProducerId::const_new::<1>()).ok();
+        assert!(ev1.is_some() && ev2.is_some());
+        let (Some(ev1), Some(ev2)) = (ev1, ev2) else {
+            return;
+        };
+
+        assert_eq!(CancelSignal::FenceRetired.cancel_event(), None);
+        assert_eq!(CancelSignal::Requested(ev1).cancel_event(), Some(ev1));
+
+        assert_eq!(
+            CancelSignal::FenceRetired.merge(CancelSignal::FenceRetired),
+            CancelSignal::FenceRetired
+        );
+        assert_eq!(
+            CancelSignal::FenceRetired.merge(CancelSignal::Requested(ev1)),
+            CancelSignal::Requested(ev1)
+        );
+        assert_eq!(
+            CancelSignal::Requested(ev1).merge(CancelSignal::FenceRetired),
+            CancelSignal::Requested(ev1)
+        );
+        assert_eq!(
+            CancelSignal::Requested(ev1).merge(CancelSignal::Requested(ev2)),
+            CancelSignal::Requested(ev2)
+        );
+
+        assert_eq!(
+            CancelSignal::merge_option(None, CancelSignal::FenceRetired),
+            CancelSignal::FenceRetired
+        );
+        assert_eq!(
+            CancelSignal::merge_option(None, CancelSignal::Requested(ev1)),
+            CancelSignal::Requested(ev1)
+        );
+        assert_eq!(
+            CancelSignal::merge_option(
+                Some(CancelSignal::Requested(ev1)),
+                CancelSignal::FenceRetired
+            ),
+            CancelSignal::Requested(ev1)
+        );
+        assert_eq!(
+            CancelSignal::merge_option(
+                Some(CancelSignal::FenceRetired),
+                CancelSignal::Requested(ev2)
+            ),
+            CancelSignal::Requested(ev2)
+        );
+    }
+
+    #[test]
+    fn ownership_among_and_retention_of_agree_on_held_job_iterators() {
+        let j1 = JobId::const_new::<1>();
+        let j2 = JobId::const_new::<2>();
+        let empty: [JobId; 0] = [];
+        let non_empty = [j1];
+
+        assert_eq!(ownership_among(&mut empty.into_iter(), j1), WorkerJobOwnership::Unknown);
+        assert_eq!(retention_of(&mut empty.into_iter()), WorkerRetentionState::Clean);
+
+        assert_eq!(ownership_among(&mut non_empty.into_iter(), j1), WorkerJobOwnership::Owned);
+        assert_eq!(ownership_among(&mut non_empty.into_iter(), j2), WorkerJobOwnership::Unknown);
+        assert_eq!(retention_of(&mut non_empty.into_iter()), WorkerRetentionState::RetainingWork);
+    }
+}

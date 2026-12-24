@@ -4202,6 +4202,134 @@ mod concurrent_cli_worker_port {
         assert_eq!(try_wait_calls.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
+    struct UnconfirmedCancelHandle {
+        kill_calls: Arc<std::sync::atomic::AtomicUsize>,
+        status: Arc<Mutex<crate::runner::ProcessStopStatus>>,
+    }
+    impl SpawnedProcess for UnconfirmedCancelHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            let _ = self.kill_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Err(ProcessError::IoFailed("EPERM".to_owned()))
+        }
+        fn poll_stop_status(&mut self) -> crate::runner::ProcessStopStatus {
+            self.status
+                .lock()
+                .map_or(crate::runner::ProcessStopStatus::Inconclusive, |guard| guard.clone())
+        }
+    }
+    struct UnconfirmedCancelSpawner(Option<UnconfirmedCancelHandle>);
+    impl ProcessSpawner for UnconfirmedCancelSpawner {
+        type Handle = UnconfirmedCancelHandle;
+        fn spawn(&mut self, _: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            self.0.take().ok_or(ProcessError::NoScriptedResponse)
+        }
+    }
+
+    #[test]
+    fn unconfirmed_cancel_stop_learns_later_cancel_request_token_without_retrying_kill() {
+        use crate::runner::ProcessStopStatus;
+
+        let kill_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let status = Arc::new(Mutex::new(ProcessStopStatus::StillRunning));
+        let clock = Arc::new(ManualClock::new());
+        let mut port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<60>()),
+            UnconfirmedCancelSpawner(Some(UnconfirmedCancelHandle {
+                kill_calls: Arc::clone(&kill_calls),
+                status: Arc::clone(&status),
+            })),
+            Arc::clone(&clock),
+            Vec::new(),
+        );
+
+        let job = JobId::const_new::<193>();
+        assert_eq!(port.dispatch(make_job(job, CapabilityId::const_new::<1>(), vec![])), Ok(()));
+        assert_eq!(port.poll_report(), Some(WorkerReport::Started { job }));
+
+        // FenceRetired enters Stopping and exhausts kill retries into UnconfirmedStop.
+        port.send_cancel(job, CancelSignal::FenceRetired);
+        for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 2 {
+            assert_eq!(port.poll_report(), None);
+        }
+        let expected_kills = 1 + usize::from(MAX_STOPPING_KILL_ATTEMPTS);
+        assert_eq!(kill_calls.load(std::sync::atomic::Ordering::Acquire), expected_kills);
+
+        // A Requested(ev) arriving during UnconfirmedStop must be recorded without retrying
+        // kill(), and a later FenceRetired must not erase it.
+        let mut requested_ev = None;
+        with_cancel_event(|ev| {
+            requested_ev = Some(ev);
+            port.send_cancel(job, CancelSignal::Requested(ev));
+        });
+        port.send_cancel(job, CancelSignal::FenceRetired);
+        assert_eq!(kill_calls.load(std::sync::atomic::Ordering::Acquire), expected_kills);
+
+        if let Ok(mut guard) = status.lock() {
+            *guard = ProcessStopStatus::ConfirmedStopped(
+                crate::runner::ConfirmedTermination::from_reaped_group(
+                    crate::runner::ContainmentTier::ProcessGroupOnly,
+                    crate::runner::SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                ),
+            );
+        }
+        let ev = requested_ev.expect("cancel event");
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::CancelAcknowledged { job, cancel_event: ev })
+        );
+        assert_eq!(
+            port.poll_report(),
+            Some(WorkerReport::Failed { job, reason: FailureKind::Cancelled })
+        );
+        assert_eq!(port.poll_report(), None);
+    }
+
+    #[test]
+    fn unconfirmed_timeout_stop_ignores_later_cancel_without_retrying_kill() {
+        use crate::runner::ProcessStopStatus;
+
+        let timeout_kills = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let timeout_status = Arc::new(Mutex::new(ProcessStopStatus::StillRunning));
+        let timeout_clock = Arc::new(ManualClock::new());
+        let mut timeout_port = ConcurrentCliWorkerPort::with_clock(
+            CliProviderConfig::agy().with_timeout_secs(CliTimeoutSecs::const_new::<1>()),
+            UnconfirmedCancelSpawner(Some(UnconfirmedCancelHandle {
+                kill_calls: Arc::clone(&timeout_kills),
+                status: Arc::clone(&timeout_status),
+            })),
+            Arc::clone(&timeout_clock),
+            Vec::new(),
+        );
+        let j2 = JobId::const_new::<195>();
+        assert_eq!(
+            timeout_port.dispatch(make_job(j2, CapabilityId::const_new::<1>(), vec![])),
+            Ok(())
+        );
+        assert_eq!(timeout_port.poll_report(), Some(WorkerReport::Started { job: j2 }));
+        assert_eq!(timeout_clock.advance_millis(2_000), MonotonicInstant::from_millis(2_000));
+        for _ in 0..usize::from(MAX_STOPPING_KILL_ATTEMPTS) + 3 {
+            assert_eq!(timeout_port.poll_report(), None);
+        }
+        let kills_before = timeout_kills.load(std::sync::atomic::Ordering::Acquire);
+        with_cancel_event(|ev| timeout_port.send_cancel(j2, CancelSignal::Requested(ev)));
+        assert_eq!(timeout_kills.load(std::sync::atomic::Ordering::Acquire), kills_before);
+        if let Ok(mut guard) = timeout_status.lock() {
+            *guard = ProcessStopStatus::ConfirmedStopped(
+                crate::runner::ConfirmedTermination::from_reaped_group(
+                    crate::runner::ContainmentTier::ProcessGroupOnly,
+                    crate::runner::SessionEscapeStatus::UnverifiedProcessGroupOnly,
+                ),
+            );
+        }
+        assert_eq!(
+            timeout_port.poll_report(),
+            Some(WorkerReport::Failed { job: j2, reason: FailureKind::TimedOut })
+        );
+    }
+
     #[test]
     fn poll_crossing_deadline_classifies_late_cli_output_as_timed_out_without_extra_kill() {
         use crate::runner::CliTimeoutSecs;
