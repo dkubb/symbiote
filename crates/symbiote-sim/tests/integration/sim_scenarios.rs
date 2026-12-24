@@ -6,6 +6,9 @@
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/gemini_chaos.rs"]
 mod gemini_chaos;
+#[cfg(feature = "adapters")]
+#[path = "sim_scenarios/transport_contract.rs"]
+mod transport_contract;
 
 use symbiote_atlas::{InMemoryPatternCatalog, sequence};
 use symbiote_context::{Context, ContextStore};
