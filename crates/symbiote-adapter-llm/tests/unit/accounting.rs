@@ -97,6 +97,25 @@ mod token_usage {
             assert_eq!(doubled.reasoning_tokens().as_u64(), 240);
         }
 
+        let max = TokenCount::const_new::<1_000_000_000>();
+        let full = TokenUsage::try_new(max, TokenCount::ZERO, TokenCount::ZERO, TokenCount::ZERO);
+        let more = TokenUsage::try_new(
+            TokenCount::const_new::<9>(),
+            TokenCount::const_new::<4>(),
+            TokenCount::const_new::<3>(),
+            TokenCount::const_new::<2>(),
+        );
+        let total = full.and_then(|sum| more.map(|usage| sum.saturating_add(usage)));
+        assert_eq!(
+            total.map(|usage| [
+                usage.input_tokens().as_u64(),
+                usage.cached_input_tokens().as_u64(),
+                usage.output_tokens().as_u64(),
+                usage.reasoning_tokens().as_u64(),
+            ]),
+            Ok([1_000_000_000, 4, 3, 2])
+        );
+
         assert_eq!(
             TokenUsage::try_new(
                 TokenCount::const_new::<10>(),

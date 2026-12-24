@@ -71,6 +71,15 @@ impl Default for TokenCount {
 }
 
 verin::verus! {
+    /// Specification of a token total clamped at [`MAX_TOKEN_COUNT`].
+    pub open spec fn spec_saturated_tokens(total: int) -> int {
+        if total <= MAX_TOKEN_COUNT {
+            total
+        } else {
+            MAX_TOKEN_COUNT as int
+        }
+    }
+
     impl TokenCount {
         /// Return the underlying `u32` token count in `0..=MAX_TOKEN_COUNT`.
         #[inline]
@@ -412,9 +421,19 @@ verin::verus! {
 
         /// Accumulate `rhs` into `self` with saturating addition while preserving
         /// both subset invariants (`cached_input <= input` and `reasoning <= output`).
+        ///
+        /// Each counter stops at [`MAX_TOKEN_COUNT`] on its own. A counter at that maximum
+        /// means "at least this many", so a value computed from it, such as the uncached
+        /// input or the cache hit ratio, may then be wrong.
         #[must_use]
         pub fn saturating_add(self, rhs: Self) -> (out: Self)
             ensures
+                out.spec_input() == spec_saturated_tokens(self.spec_input() + rhs.spec_input()),
+                out.spec_cached_input()
+                    == spec_saturated_tokens(self.spec_cached_input() + rhs.spec_cached_input()),
+                out.spec_output() == spec_saturated_tokens(self.spec_output() + rhs.spec_output()),
+                out.spec_reasoning()
+                    == spec_saturated_tokens(self.spec_reasoning() + rhs.spec_reasoning()),
                 out.spec_cached_input() <= out.spec_input(),
                 out.spec_reasoning() <= out.spec_output(),
         {
