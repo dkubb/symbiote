@@ -821,6 +821,7 @@ fn plan_11_task_binding_constrains_task_capabilities_to_1001_through_2024() -> T
     Ok(())
 }
 
+/// Bound to `spec/features/plan.feature` (`@PLAN-12`).
 #[test]
 fn plan_12_gate_loop_compiles_acyclic_bounded_work_gates_feedback_net() -> TestResult {
     use symbiote_petri::FireError;

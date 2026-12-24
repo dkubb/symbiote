@@ -101,3 +101,15 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       And CapabilityId 1000 fails closed with a reserved-task-capability rejection
       And CapabilityId 2025 fails closed with an out-of-range task-capability rejection
       And raw task capability indexing maps 0..=1023 to 1001..=2024 and rejects 1024
+
+  Rule: Gate-loop compilation unrolls each PlanTask as a bounded acyclic work-gates-feedback chain
+
+    @PLAN-12
+    Scenario: Gate-loop compilation unrolls each PlanTask into bounded acyclic work, external gate, and gate-pass Transitions
+      Given an acyclic TaskGraph with dependent PlanTasks and a bounded MaxTaskTries ceiling
+      When TaskGraph compilation runs in GateLoop CompileMode
+      Then each PlanTask compiles into strictly acyclic statically unrolled tries from 1 up to MaxTaskTries
+      And each try assigns disjoint CapabilityIds across work (1001..=2024), external gate (2025..=3048), and synthetic gate-pass (3049..=4072) bindings
+      And each work Transition routes outcome 1 to its try's external gate Transition while unmatched outcomes never enable the gate or dependent PlanTasks
+      And each external gate Transition routes outcome 1 through its synthetic gate-pass Transition to the task exit Place and routes outcome 2 to the next try's work Transition when tries remain
+      And exhausting MaxTaskTries without a gate pass leaves no retry arc so execution halts without unblocking dependent PlanTasks

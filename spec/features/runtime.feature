@@ -411,3 +411,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then recovery reconstructs SessionStatus Completed for the first Session, CoordinatorSteeringState Paused with intact SteeringGuidance for the second Session, and SessionStatus Cancelled for the third Session
       When the recovered Coordinator resumes the second Session and ticks to completion
       Then the second Session's Job receives its SteeringGuidance exclusively and transitions cleanly to SessionStatus Completed
+
+  Rule: Coordinator executes bounded acyclic gate-loop WorkflowNets with feedback propagation, crash recovery, and causal replay
+
+    @RT-39 @DST
+    Scenario: Gate-loop WorkflowNets propagate gate failure Context across retries, block dependents on halt, and survive crashes with replay confluence
+      Given randomized acyclic TaskGraphs compiled in GateLoop CompileMode with bounded MaxTaskTries
+      When Coordinator executes the compiled WorkflowNets under mid-flight crash recovery, transient EventLogStore faults, and completion reordering
+      Then failing an external gate routes structured gate failure Context into the next try's work Transition before passing and unblocking dependent PlanTasks
+      And an unmatched provider outcome halts execution without running the task's external gate or unblocking dependent PlanTasks
+      And exhausting MaxTaskTries halts cleanly without unblocking dependent PlanTasks
+      And every work attempt, external gate check, and gate-pass transition matches the independent oracle and preserves Context-verified causal replay confluence

@@ -410,3 +410,18 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then both outputs include the multi-Session summary listing each SessionId, SessionStatus, and head ContextId
       When offline reconciliation retries the InDoubt Job
       Then reconciliation resolves only the second Session's InDoubt Job with zero remaining InDoubt Jobs while preserving the completed first Session intact
+
+  Rule: run-plan executes configured immutable external verification gates in a bounded work-gates-feedback loop
+
+    @APP-42
+    Scenario: run-plan enforces immutable external gate authority, feeds gate failure Context into retries, halts cleanly on not done or exhaustion, and preserves resume and reconciliation parity
+      Given a multi-Task plan where a dependent PlanTask waits on a prerequisite PlanTask
+      And external verification gates configured via --gate-cmd or an external --gate-spec manifest with bounded --max-task-tries
+      When a gate specification file, executable, or path argument resolves inside a provider-writable working directory
+      Then run-plan rejects the configuration fail-closed before launching any worker process
+      When the prerequisite provider claims done and an external gate fails on try 1 before passing on try 2
+      Then Symbiote executes the external gate commands directly without provider involvement, appends bounded gate failure details into try 2 Context, and unblocks the dependent PlanTask only after all gates pass
+      When the prerequisite provider answers not done or exhausts MaxTaskTries without passing external gates
+      Then run-plan halts cleanly without running gates after not done and without starting the dependent PlanTask
+      And tampering with a persisted external gate manifest fails closed on --resume while restoring it resumes cleanly with persisted gate feedback
+      And an interrupted external gate Job surfaces as InDoubt under status inspection, requires explicit operator reconciliation, and completes cleanly on --resume without re-running completed work

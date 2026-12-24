@@ -2130,6 +2130,7 @@ fn sim_29_multi_session_colored_petri_net_chaos_preserves_isolation_and_confluen
     }
 }
 
+/// Bound to `spec/features/runtime.feature` (`@RT-39`).
 #[test]
 fn rt_39_plan_gate_loop_runtime_chaos_recovery_and_causal_replay() {
     use symbiote_plan::MaxTaskTries;

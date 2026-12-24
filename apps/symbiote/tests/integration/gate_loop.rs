@@ -118,6 +118,7 @@ fn parse_run_plan(args: &[&str]) -> Result<symbiote::RunPlanOptions, Box<dyn Err
     }
 }
 
+/// Bound to `spec/features/app.feature` (`@APP-42`).
 #[test]
 fn gate_loop_routes_done_claim_to_external_gate_feeds_failure_and_unblocks_dependent()
 -> Result<(), Box<dyn Error>> {
