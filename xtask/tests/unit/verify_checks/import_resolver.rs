@@ -930,3 +930,316 @@ fn export_graph_merges_duplicate_cfg_branches_and_handles_opaque_reexports() -> 
 
     Ok(())
 }
+
+#[test]
+fn import_resolver_direct_edge_cases_cover_export_graph_and_scope_paths() -> Result<(), String> {
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::{
+        ImportTarget, push_unique_resolved_bounded, push_unique_target_bounded,
+    };
+
+    // 1. Bounded collector edge cases: empty path, False cfg, duplicate cfg merge.
+    let mut resolved = Vec::new();
+    push_unique_resolved_bounded(&mut resolved, vec![], CfgExpr::True, 4)?;
+    push_unique_resolved_bounded(&mut resolved, vec!["a".to_owned()], CfgExpr::False, 4)?;
+    push_unique_resolved_bounded(
+        &mut resolved,
+        vec!["a".to_owned()],
+        CfgExpr::Atom("x".to_owned()),
+        4,
+    )?;
+    push_unique_resolved_bounded(
+        &mut resolved,
+        vec!["a".to_owned()],
+        CfgExpr::Atom("y".to_owned()),
+        4,
+    )?;
+    assert_eq!(resolved.len(), 1);
+
+    let mut targets = Vec::new();
+    push_unique_target_bounded(
+        &mut targets,
+        ImportTarget { path: vec![], absolute: false, cfg: CfgExpr::True },
+        4,
+    )?;
+    push_unique_target_bounded(
+        &mut targets,
+        ImportTarget { path: vec!["a".to_owned()], absolute: false, cfg: CfgExpr::False },
+        4,
+    )?;
+    assert_eq!(targets, Vec::new());
+
+    Ok(())
+}
+
+#[test]
+fn crate_export_graph_covers_globs_cfg_merging_and_non_convergence() -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::CrateExportGraph;
+
+    // CrateExportGraph edge cases:
+    // - TraitAlias, Enum, Union, qself Type alias, duplicate local defs with same/different is_pub_mod
+    // - ExternCrate pub/priv, `use ::*;` empty binding path
+    // - `super` past root -> None
+    // - self-referential private alias, contradictory cfg private alias, partial cfg private alias
+    // - resolving through glob exports (both Local and Opaque, plus contradictory cfg)
+    // - merging identical glob exports and disjoint-cfg glob exports
+    // - opaque glob target (`pub use unknown::*;`)
+    // - visited key delta satisfiable & subsumed in `export_paths_for`
+    let mut graph = CrateExportGraph::default();
+    let root_src = syn::parse_file(concat!(
+        "mod inner;\n",
+        "mod g1;\n",
+        "mod g2;\n",
+        "mod g3;\n",
+        "mod g_mod;\n",
+        "mod g_dual;\n",
+        "mod g_dual_same;\n",
+        "type QSelf = <Foo as Bar>::Assoc;\n",
+        "trait MyAlias = Copy;\n",
+        "enum MyEnum { A }\n",
+        "union MyUnion { a: u8 }\n",
+        "#[cfg(feature = \"a\")] struct Dup;\n",
+        "#[cfg(feature = \"b\")] struct Dup;\n",
+        "#[cfg(feature = \"a\")] mod mixed_mod {}\n",
+        "#[cfg(feature = \"b\")] pub mod mixed_mod {}\n",
+        "pub extern crate ext_a as ext_alias;\n",
+        "pub use ::*;\n",
+        "pub use super::BeyondRoot;\n",
+        "use foo::bar as foo;\n",
+        "pub use foo::Baz;\n",
+        "#[cfg(feature = \"a\")] use inner as cond_alias;\n",
+        "#[cfg(not(feature = \"a\"))] pub use cond_alias::Target;\n",
+        "pub use cond_alias::Target as PartialTarget;\n",
+        "pub use unknown_crate::*;\n",
+        "#[cfg(feature = \"a\")] pub use g1::*;\n",
+        "#[cfg(feature = \"b\")] pub use g2::*;\n",
+        "#[cfg(not(feature = \"a\"))] pub use g3::*;\n",
+        "pub use g_mod::*;\n",
+        "pub use via_glob_mod::Target as ViaGlob;\n",
+        "#[cfg(feature = \"a\")] pub use via_glob_mod::OpaqueViaGlob as ViaGlobOpaque;\n",
+        "#[cfg(not(feature = \"a\"))] pub use via_glob_mod::Target as ViaGlobContra;\n",
+        "#[cfg(feature = \"x\")] pub use inner as dual;\n",
+        "#[cfg(feature = \"y\")] pub use g_dual::*;\n",
+        "pub use inner as dual_same;\n",
+        "pub use g_dual_same::*;\n",
+    ))
+    .map_err(|err| format!("parse root: {err}"))?;
+    let inner_src =
+        syn::parse_file("pub trait Target {}\n").map_err(|err| format!("parse inner: {err}"))?;
+    let g1_src = syn::parse_file(
+        "pub use crate::inner::Target;\npub use crate::inner::Target as Disjoint;\n",
+    )
+    .map_err(|err| format!("parse g1: {err}"))?;
+    let g2_src = syn::parse_file("pub use crate::inner::Target;\n")
+        .map_err(|err| format!("parse g2: {err}"))?;
+    let g3_src =
+        syn::parse_file("pub struct Disjoint;\n").map_err(|err| format!("parse g3: {err}"))?;
+    let g_mod_src = syn::parse_file(concat!(
+        "#[cfg(feature = \"a\")] pub use crate::inner as via_glob_mod;\n",
+        "pub mod empty_mod {}\n",
+    ))
+    .map_err(|err| format!("parse g_mod: {err}"))?;
+    let g_dual_src = syn::parse_file("pub use crate::inner as dual;\n")
+        .map_err(|err| format!("parse g_dual: {err}"))?;
+    let g_dual_same_src = syn::parse_file("pub use crate::inner as dual_same;\n")
+        .map_err(|err| format!("parse g_dual_same: {err}"))?;
+
+    graph.record_from_module_items(&[], &root_src.items, &CfgExpr::True);
+    graph.record_from_module_items(&["inner".to_owned()], &inner_src.items, &CfgExpr::True);
+    graph.record_from_module_items(&["g1".to_owned()], &g1_src.items, &CfgExpr::True);
+    graph.record_from_module_items(&["g2".to_owned()], &g2_src.items, &CfgExpr::True);
+    graph.record_from_module_items(&["g3".to_owned()], &g3_src.items, &CfgExpr::True);
+    graph.record_from_module_items(&["g_mod".to_owned()], &g_mod_src.items, &CfgExpr::True);
+    graph.record_from_module_items(&["g_dual".to_owned()], &g_dual_src.items, &CfgExpr::True);
+    graph.record_from_module_items(
+        &["g_dual_same".to_owned()],
+        &g_dual_same_src.items,
+        &CfgExpr::True,
+    );
+    let paths =
+        graph.public_export_paths_for("demo", &["inner".to_owned(), "Target".to_owned()])?;
+    assert_ne!(paths.len(), 0);
+
+    // 3. Reexport fixpoint non-convergence (`max_iters = 16` with 18-hop `pub use` chain).
+    let mut non_conv_graph = CrateExportGraph::default();
+    let mut hop_src = String::from("pub struct H0;\n");
+    for i in 0..18 {
+        let _ = writeln!(hop_src, "pub use self::H{i} as H{};", i + 1);
+    }
+    let hop_file = syn::parse_file(&hop_src).map_err(|err| format!("parse hops: {err}"))?;
+    non_conv_graph.record_from_module_items(&[], &hop_file.items, &CfgExpr::True);
+    let reexport_err = non_conv_graph
+        .public_export_paths_for("demo", &["H0".to_owned()])
+        .err()
+        .ok_or_else(|| "expected reexport fixpoint non-convergence error".to_owned())?;
+    assert!(reexport_err.contains("fixpoint did not converge"), "unexpected: {reexport_err}");
+
+    Ok(())
+}
+
+#[test]
+fn import_scope_direct_edge_cases_cover_super_self_and_shadowing() -> Result<(), String> {
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::ImportScope;
+
+    // ImportScope edge cases:
+    // - root `use super::*;`, `use super;`, `use super::Foo;`, `use self;`, `use self::*;`, `use ::*;`
+    // - TraitAlias, Enum, Union, self-referential alias, contradictory cfg alias & glob
+    // - conditional shadowing of local_defs, aliases, and super_glob_aliases in child fn scope
+    // - `self::` resolving via `super_glob_aliases` and glob cycle prevention
+    let root_scope_file = syn::parse_file(concat!(
+        "trait TA = Copy;\n",
+        "enum En { A }\n",
+        "union Un { a: u8 }\n",
+        "struct LocalS;\n",
+        "use super::*;\n",
+        "use super;\n",
+        "use super::RootSuper;\n",
+        "use self;\n",
+        "use self::*;\n",
+        "use ::*;\n",
+        "use foo::bar as foo;\n",
+        "#[cfg(feature = \"a\")] use demo_rt as cond_rt;\n",
+        "#[cfg(not(feature = \"a\"))] use cond_rt::Clock as ContraClock;\n",
+        "#[cfg(feature = \"a\")] use demo_rt::*;\n",
+        "#[cfg(not(feature = \"a\"))] use self::Other as ContraSelf;\n",
+        "use demo_rt::clock::*;\n",
+        "use self::clock::*;\n",
+        "pub use demo_rt::SystemClock as ParentAlias;\n",
+    ))
+    .map_err(|err| format!("parse root scope: {err}"))?;
+    let root_scope =
+        ImportScope::from_items("demo", &[], None, false, &CfgExpr::True, &root_scope_file.items)?;
+
+    // Resolve edge cases on root_scope (no parent).
+    assert_eq!(root_scope.resolve_segments(&["a".to_owned()], &CfgExpr::False)?, Vec::new());
+    assert_eq!(root_scope.resolve_segments(&["super".to_owned()], &CfgExpr::True)?, Vec::new());
+    assert_eq!(
+        root_scope.resolve_segments(&["super".to_owned(), "X".to_owned()], &CfgExpr::True)?,
+        vec![(vec!["X".to_owned()], CfgExpr::True)]
+    );
+    let path_a: syn::Path = syn::parse_str("a::b").map_err(|err| format!("parse path: {err}"))?;
+    assert_eq!(root_scope.resolve_path(&path_a, &CfgExpr::False)?, Vec::new());
+    // `self::unknown::Path` sets `allow_extern_root = false` and contradicts `feature = "a"` glob.
+    drop(root_scope.resolve_segments(
+        &["self".to_owned(), "unknown".to_owned(), "Path".to_owned()],
+        &CfgExpr::Atom("feature=\"a\"".to_owned()).negate(),
+    )?);
+
+    // Child module with `use super::*;` then `use self::ParentAlias as ViaSuperGlob;`
+    // and resolving `ParentAlias` directly + shadowing in block scope with partial cfg.
+    let child_file =
+        syn::parse_file(concat!("use super::*;\n", "use self::ParentAlias as ViaSuperGlob;\n",))
+            .map_err(|err| format!("parse child: {err}"))?;
+    let child_scope = ImportScope::from_items(
+        "demo",
+        &["child".to_owned()],
+        Some(&root_scope),
+        false,
+        &CfgExpr::True,
+        &child_file.items,
+    )?;
+    let via_super = child_scope.resolve_segments(&["ParentAlias".to_owned()], &CfgExpr::True)?;
+    assert_ne!(via_super.len(), 0);
+    let contra_super = child_scope
+        .resolve_segments(&["LocalS".to_owned()], &CfgExpr::Atom("feature=\"z\"".to_owned()))?;
+    assert_ne!(contra_super.len(), 0);
+
+    // Function scope inheriting `child_scope` and conditionally shadowing local_defs, aliases,
+    // and super_glob_aliases (keeps `!feature("a")` remainder in `restrict_targets_by_not_cfg`).
+    let fn_file = syn::parse_file(concat!(
+        "#[cfg(feature = \"a\")] struct LocalS;\n",
+        "#[cfg(feature = \"a\")] struct ViaSuperGlob;\n",
+        "#[cfg(feature = \"a\")] struct ParentAlias;\n",
+    ))
+    .map_err(|err| format!("parse fn: {err}"))?;
+    let _fn_scope = ImportScope::from_items(
+        "demo",
+        &["child".to_owned()],
+        Some(&child_scope),
+        true,
+        &CfgExpr::True,
+        &fn_file.items,
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn import_scope_absorb_included_items_and_type_aliases_cover_error_edges() -> Result<(), String> {
+    use std::collections::BTreeSet;
+
+    use crate::verify_checks::cfg_resolver::CfgExpr;
+    use crate::verify_checks::import_resolver::{ImportScope, extend_scope_with_type_aliases};
+
+    // `absorb_included_items` error paths: missing file, invalid UTF-8, bad Rust syntax,
+    // `#![cfg(test)]` inner attr, and self-include cycle.
+    let dir = TempDir::new("import-resolver-include-edges")?;
+    dir.write_bytes("src/bad_utf8.inc", &[0xff])?;
+    dir.write("src/bad_syntax.inc", "fn broken( {")?;
+    dir.write("src/cfg_test.inc", "#![cfg(test)]\nstruct Ignored;\n")?;
+    dir.write("src/cycle.inc", "include!(\"cycle.inc\");\n")?;
+    let mut scope_inc = ImportScope::from_items("demo", &[], None, false, &CfgExpr::True, &[])?;
+    for (src, expected_sub) in [
+        ("include!(\"missing.inc\");\n", "does not exist"),
+        ("include!(\"bad_utf8.inc\");\n", "failed to read"),
+        ("include!(\"bad_syntax.inc\");\n", "failed to parse"),
+    ] {
+        let parsed = syn::parse_file(src).map_err(|err| format!("parse: {err}"))?;
+        let mut active = BTreeSet::new();
+        let err = scope_inc
+            .absorb_included_items(
+                &dir.path,
+                &dir.path.join("src/lib.rs"),
+                &dir.path.join("src"),
+                &CfgExpr::True,
+                &parsed.items,
+                false,
+                &mut active,
+                None,
+            )
+            .err()
+            .ok_or_else(|| format!("expected error for `{src}`"))?;
+        assert!(err.contains(expected_sub), "got: {err}");
+    }
+    let ok_inc = syn::parse_file("include!(\"cfg_test.inc\");\ninclude!(\"cycle.inc\");\n")
+        .map_err(|err| format!("parse: {err}"))?;
+    let mut active = BTreeSet::new();
+    scope_inc.absorb_included_items(
+        &dir.path,
+        &dir.path.join("src/lib.rs"),
+        &dir.path.join("src"),
+        &CfgExpr::True,
+        &ok_inc.items,
+        false,
+        &mut active,
+        None,
+    )?;
+
+    // 6. `extend_scope_with_type_aliases`: qself, non-path type, self-local `type SelfA = SelfA;`,
+    // and non-converging growing alias `type Grow = Grow::Sub;`.
+    let benign_aliases = syn::parse_file(concat!(
+        "type Q = <Foo as Bar>::Assoc;\n",
+        "type Tup = (u8, u8);\n",
+        "type SelfA = SelfA;\n",
+    ))
+    .map_err(|err| format!("parse: {err}"))?;
+    let mut alias_scope =
+        ImportScope::from_items("demo", &[], None, false, &CfgExpr::True, &benign_aliases.items)?;
+    extend_scope_with_type_aliases(&mut alias_scope, &benign_aliases.items, &[], &CfgExpr::True)?;
+
+    let grow_file =
+        syn::parse_file("type Grow = Grow::Sub;\n").map_err(|err| format!("parse: {err}"))?;
+    let mut grow_scope =
+        ImportScope::from_items("demo", &[], None, false, &CfgExpr::True, &grow_file.items)?;
+    let grow_err =
+        extend_scope_with_type_aliases(&mut grow_scope, &grow_file.items, &[], &CfgExpr::True)
+            .err()
+            .ok_or_else(|| "expected non-converging type alias error".to_owned())?;
+    assert!(grow_err.contains("incomplete type-alias resolution"), "unexpected: {grow_err}");
+
+    Ok(())
+}

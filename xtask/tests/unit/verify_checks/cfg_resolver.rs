@@ -917,3 +917,249 @@ fn raw_cfg_identifiers_are_normalized_for_test_and_boolean_combinators() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn cfg_expr_parser_dpll_eval_and_mod_path_edge_cases() -> Result<(), String> {
+    use crate::verify_checks::cfg_resolver::{
+        CfgExpr, Satisfiability, parse_cfg_attr_args, parse_cfg_expr_tokens,
+    };
+
+    // Simplify `Any(a, !a) -> True`, plus direct `substitute` & `first_atom` on True/False.
+    let a = CfgExpr::Atom("a".to_owned());
+    assert_eq!(CfgExpr::or(a.clone(), a.negate()), CfgExpr::True);
+    assert_eq!(CfgExpr::True.substitute("a", true), CfgExpr::True);
+    assert_eq!(CfgExpr::False.substitute("a", false), CfgExpr::False);
+    assert_eq!(CfgExpr::True.first_atom(), None);
+    assert_eq!(CfgExpr::False.first_atom(), None);
+
+    // DPLL budget exhaustion on the `true` branch:
+    // 1) `any(not(x), hard9)` -> `x=true` exhausts budget (Indeterminate), `x=false` returns Sat.
+    // 2) `hard9` alone -> `a0=true` exhausts budget (Indeterminate), `a0=false` also Indeterminate.
+    let hard9 = concat!(
+        "all(",
+        "any(a0, b0), any(a1, b1), any(a2, b2), any(a3, b3), any(a4, b4), ",
+        "any(a5, b5), any(a6, b6), any(a7, b7), any(a8, b8), ",
+        "any(c, d), any(c, not(d)), any(not(c), d), any(not(c), not(d))",
+        ")"
+    );
+    let hard9_expr =
+        parse_cfg_expr_tokens(hard9.parse().map_err(|err| format!("lex hard9: {err}"))?)
+            .ok_or_else(|| "hard9 should parse".to_owned())?;
+    assert_eq!(hard9_expr.satisfiability(), Satisfiability::Indeterminate);
+
+    let sat_after_indet = format!("any(not(x), {hard9})");
+    let sat_after_indet_expr = parse_cfg_expr_tokens(
+        sat_after_indet.parse().map_err(|err| format!("lex sat_after_indet: {err}"))?,
+    )
+    .ok_or_else(|| "sat_after_indet should parse".to_owned())?;
+    assert_eq!(sat_after_indet_expr.satisfiability(), Satisfiability::Sat);
+
+    // `parse_cfg_expr_tokens` and `parse_cfg_attr_args` edge forms.
+    for valid in [
+        "::a",
+        "a::b",
+        "a::<T>",
+        "not(feature = \"a\",)",
+        "custom_fn(foo, bar)",
+        "key = 123",
+        "all(key = 123, other)",
+    ] {
+        let ts: proc_macro2::TokenStream =
+            valid.parse().map_err(|err| format!("lex `{valid}`: {err}"))?;
+        assert!(parse_cfg_expr_tokens(ts).is_some(), "expected `{valid}` to parse");
+    }
+    for invalid in ["123", "all(123)", "any(123)", "not(123)", "not(a, b)"] {
+        let ts: proc_macro2::TokenStream =
+            invalid.parse().map_err(|err| format!("lex `{invalid}`: {err}"))?;
+        assert_eq!(parse_cfg_expr_tokens(ts), None, "expected `{invalid}` to fail");
+    }
+    let trailing_empty: proc_macro2::TokenStream =
+        "all(),".parse().map_err(|err| format!("lex: {err}"))?;
+    assert!(parse_cfg_attr_args(trailing_empty).is_some_and(|(_, metas)| metas.is_empty()));
+    for bad_attr in ["123, foo", "all() extra"] {
+        let ts: proc_macro2::TokenStream =
+            bad_attr.parse().map_err(|err| format!("lex `{bad_attr}`: {err}"))?;
+        assert!(parse_cfg_attr_args(ts).is_none(), "expected `{bad_attr}` to fail");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn cfg_static_str_eval_and_mod_path_resolution_cover_edge_cases() -> Result<(), String> {
+    use std::path::Path;
+
+    use crate::verify_checks::cfg_resolver::{
+        eval_static_str_tokens, extract_unconditional_mod_path_attrs,
+        resolve_include_macro_file_strict,
+    };
+
+    // `eval_static_str_tokens` edge cases: literals, negative numbers, namespaces, env!, errors.
+    let manifest = Path::new("/tmp/pkg");
+    for (expr, expected) in [
+        ("\"hi\",", Some("hi".to_owned())),
+        (
+            "::core::concat!(\"a\", 'b', 42, 1.5, true, -7, -2.5)",
+            Some("ab421.5true-7-2.5".to_owned()),
+        ),
+        (
+            "::std::concat!(9999999999999999999999999999999999999999, -9999999999999999999999999999999999999999)",
+            Some(
+                "9999999999999999999999999999999999999999-9999999999999999999999999999999999999999"
+                    .to_owned(),
+            ),
+        ),
+        ("core::concat!(, \"x\",)", Some("x".to_owned())),
+        ("std::concat!()", Some(String::new())),
+        ("env!(\"CARGO_MANIFEST_DIR\", \"missing\")", Some("/tmp/pkg".to_owned())),
+        ("env!(\"OTHER_VAR\")", None),
+        ("env!(unknown!())", None),
+        ("concat!(b\"bytes\")", None),
+        ("concat!(not_a_bool)", None),
+        ("concat!(-\"bad\")", None),
+        ("concat!(+1)", None),
+        ("concat!(-ident)", None),
+        ("concat!(unknown!(), \"a\")", None),
+        ("concat!(\"a\", unknown!())", None),
+        ("unknown!(\"a\")", None),
+        ("foo()", None),
+        ("foo + ()", None),
+        (":foo!()", None),
+        ("other::concat!(\"a\")", None),
+    ] {
+        let ts: proc_macro2::TokenStream =
+            expr.parse().map_err(|err| format!("lex `{expr}`: {err}"))?;
+        assert_eq!(eval_static_str_tokens(ts, Some(manifest)), expected, "expr: {expr}");
+    }
+
+    // `resolve_include_macro_file_strict` missing target file error.
+    let dir = TempDir::new("cfg-resolver-mod-edges")?;
+    let missing_inc: syn::Macro =
+        syn::parse_str("include!(\"does_not_exist.rs\")").map_err(|err| format!("parse: {err}"))?;
+    let inc_err = resolve_include_macro_file_strict(
+        &missing_inc,
+        &dir.path,
+        &dir.path,
+        &dir.path.join("lib.rs"),
+    )
+    .err()
+    .ok_or_else(|| "expected missing include target error".to_owned())?;
+    assert!(inc_err.contains("does not exist"), "unexpected error: {inc_err}");
+
+    // `extract_unconditional_mod_path_attrs` ignores non-string path and malformed cfg_attr.
+    let attrs_item: syn::ItemMod = syn::parse_str(concat!(
+        "#[path = 123]\n",
+        "#[path(bad)]\n",
+        "#[cfg_attr = \"bad\"]\n",
+        "#[cfg_attr(123, path = \"ignored.rs\")]\n",
+        "#[cfg_attr(all(), path = \"good.rs\")]\n",
+        "mod m;\n",
+    ))
+    .map_err(|err| format!("parse mod: {err}"))?;
+    let mut extracted = Vec::new();
+    for attr in &attrs_item.attrs {
+        extract_unconditional_mod_path_attrs(&attr.meta, &mut extracted);
+    }
+    assert_eq!(extracted, vec!["good.rs"]);
+
+    Ok(())
+}
+
+#[test]
+fn cfg_out_of_line_and_inline_mod_path_resolution_merges_and_rejects_invalid() -> Result<(), String>
+{
+    use crate::verify_checks::cfg_resolver::{
+        CfgExpr, resolve_inline_mod_dirs, resolve_out_of_line_mod_files_all,
+    };
+
+    let dir = TempDir::new("cfg-resolver-mod-merge-edges")?;
+    // `resolve_out_of_line_mod_files_all` & `resolve_inline_mod_dirs`:
+    // - False `mod_cfg` early return
+    // - invalid `#[path = 123]` error propagation (both direct and nested cfg_attr)
+    // - duplicate `#[cfg_attr(..., path = "same.rs")]` merging & missing file skip
+    // - nested `sub/mod.rs` fallback
+    // - inline mod with `#[path]` merging and matching `default_dir` merging
+    dir.write("src/same.rs", "")?;
+    dir.write("src/sub/mod.rs", "")?;
+    let bad_path_mod: syn::ItemMod = syn::parse_str("#[cfg_attr(all(), path = 123)] mod bad;")
+        .map_err(|err| format!("parse: {err}"))?;
+    assert_eq!(
+        resolve_out_of_line_mod_files_all(
+            &bad_path_mod,
+            &dir.path.join("src"),
+            &dir.path.join("src"),
+            &dir.path.join("src/lib.rs"),
+            &CfgExpr::False,
+        )?,
+        Vec::new()
+    );
+    let bad_err = resolve_out_of_line_mod_files_all(
+        &bad_path_mod,
+        &dir.path.join("src"),
+        &dir.path.join("src"),
+        &dir.path.join("src/lib.rs"),
+        &CfgExpr::True,
+    )
+    .err()
+    .ok_or_else(|| "expected invalid #[path = 123] error".to_owned())?;
+    assert!(bad_err.contains("unsupported `#[path = ...]`"), "unexpected error: {bad_err}");
+
+    let dup_out_mod: syn::ItemMod = syn::parse_str(concat!(
+        "#[cfg_attr(feature = \"a\", path = \"same.rs\")]\n",
+        "#[cfg_attr(feature = \"b\", path = \"same.rs\")]\n",
+        "#[cfg_attr(feature = \"c\", path = \"missing.rs\")]\n",
+        "#[cfg_attr = \"ignored\"]\n",
+        "mod sub;\n",
+    ))
+    .map_err(|err| format!("parse: {err}"))?;
+    let resolved_out = resolve_out_of_line_mod_files_all(
+        &dup_out_mod,
+        &dir.path.join("src"),
+        &dir.path.join("src"),
+        &dir.path.join("src/lib.rs"),
+        &CfgExpr::True,
+    )?;
+    assert_eq!(resolved_out.len(), 2);
+
+    let bad_inline: syn::ItemMod =
+        syn::parse_str("#[path = 123] mod bad {}").map_err(|err| format!("parse: {err}"))?;
+    assert!(
+        resolve_inline_mod_dirs(
+            &bad_inline,
+            &dir.path.join("src"),
+            &dir.path.join("src"),
+            &dir.path.join("src/lib.rs"),
+            &CfgExpr::True,
+        )
+        .is_err()
+    );
+
+    let dup_inline: syn::ItemMod = syn::parse_str(concat!(
+        "#[cfg_attr(feature = \"a\", path = \"sub\")]\n",
+        "#[cfg_attr(feature = \"b\", path = \"sub\")]\n",
+        "mod sub {}\n",
+    ))
+    .map_err(|err| format!("parse: {err}"))?;
+    let merged_dirs = resolve_inline_mod_dirs(
+        &dup_inline,
+        &dir.path.join("src"),
+        &dir.path.join("src"),
+        &dir.path.join("src/lib.rs"),
+        &CfgExpr::True,
+    )?;
+    assert_eq!(merged_dirs.len(), 1);
+    assert!(merged_dirs[0].1.is_definitely_satisfiable());
+
+    let uncond_inline: syn::ItemMod =
+        syn::parse_str("#[path = \"custom\"] mod m {}").map_err(|err| format!("parse: {err}"))?;
+    let uncond_dirs = resolve_inline_mod_dirs(
+        &uncond_inline,
+        &dir.path.join("src"),
+        &dir.path.join("src"),
+        &dir.path.join("src/lib.rs"),
+        &CfgExpr::True,
+    )?;
+    assert_eq!(uncond_dirs, vec![(dir.path.join("src/custom"), CfgExpr::True)]);
+
+    Ok(())
+}
