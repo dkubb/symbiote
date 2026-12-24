@@ -2,6 +2,7 @@
 //! `cargo xtask commit-msg [RANGE]`.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -53,10 +54,20 @@ fn parse_commit_range(extra_args: &[String]) -> Result<CommitRangeSpec, String> 
 /// ID exists in `plan.yaml`, and cleanly accepts optional `Generated-by:`
 /// trailers.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
-    let count = run_with_baseline(repo_root, extra_args, DEFAULT_COMMIT_MSG_BASELINE)?;
-    let range_label = match parse_commit_range(extra_args)? {
+    run_and_print_with(repo_root, extra_args, DEFAULT_COMMIT_MSG_BASELINE, OsStr::new("git"))
+}
+
+pub(crate) fn run_and_print_with(
+    repo_root: &Path,
+    extra_args: &[String],
+    baseline_sha: &str,
+    git_program: &OsStr,
+) -> Result<(), String> {
+    let range_spec = parse_commit_range(extra_args)?;
+    let count = run_with_baseline_and_git(repo_root, extra_args, baseline_sha, git_program)?;
+    let range_label = match range_spec {
         CommitRangeSpec::DefaultSinceBaseline => {
-            format!("{}..HEAD", &DEFAULT_COMMIT_MSG_BASELINE[..8])
+            format!("{}..HEAD", short_commit_sha(baseline_sha))
         }
         CommitRangeSpec::Explicit(range) => range,
     };
@@ -64,22 +75,32 @@ pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn run_with_baseline(
     repo_root: &Path,
     extra_args: &[String],
     baseline_sha: &str,
 ) -> Result<usize, String> {
+    run_with_baseline_and_git(repo_root, extra_args, baseline_sha, OsStr::new("git"))
+}
+
+pub(crate) fn run_with_baseline_and_git(
+    repo_root: &Path,
+    extra_args: &[String],
+    baseline_sha: &str,
+    git_program: &OsStr,
+) -> Result<usize, String> {
     let range_spec = parse_commit_range(extra_args)?;
     let valid_task_ids = load_plan_task_ids(repo_root)?;
     let rev_range = match range_spec {
         CommitRangeSpec::DefaultSinceBaseline => {
-            ensure_baseline_is_ancestor(repo_root, baseline_sha)?;
+            ensure_baseline_is_ancestor_with(repo_root, baseline_sha, git_program)?;
             format!("{baseline_sha}..HEAD")
         }
         CommitRangeSpec::Explicit(range) => range,
     };
 
-    let commits = read_non_merge_commits(repo_root, &rev_range)?;
+    let commits = read_non_merge_commits_with(repo_root, &rev_range, git_program)?;
     for (sha, raw_message) in &commits {
         validate_commit_message(sha, raw_message, &valid_task_ids)?;
     }
@@ -138,8 +159,12 @@ fn load_plan_task_ids(repo_root: &Path) -> Result<BTreeSet<TaskId>, String> {
     Ok(ids)
 }
 
-fn ensure_baseline_is_ancestor(repo_root: &Path, baseline_sha: &str) -> Result<(), String> {
-    let status = Command::new("git")
+fn ensure_baseline_is_ancestor_with(
+    repo_root: &Path,
+    baseline_sha: &str,
+    git_program: &OsStr,
+) -> Result<(), String> {
+    let status = Command::new(git_program)
         .arg("-C")
         .arg(repo_root)
         .args(["merge-base", "--is-ancestor", baseline_sha, "HEAD"])
@@ -154,21 +179,11 @@ fn ensure_baseline_is_ancestor(repo_root: &Path, baseline_sha: &str) -> Result<(
     Ok(())
 }
 
-fn read_non_merge_commits(
-    repo_root: &Path,
+fn parse_non_merge_commits_stdout(
+    raw_stdout: Vec<u8>,
     rev_range: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["log", "--no-merges", "--format=%H%x1f%B%x1e", rev_range])
-        .output()
-        .map_err(|err| format!("failed to run `git log` for `{rev_range}`: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("`git log` failed for `{rev_range}`: {}", stderr.trim()));
-    }
-    let stdout = String::from_utf8(output.stdout)
+    let stdout = String::from_utf8(raw_stdout)
         .map_err(|err| format!("`git log` output for `{rev_range}` was not valid UTF-8: {err}"))?;
 
     let mut commits = Vec::new();
@@ -183,6 +198,24 @@ fn read_non_merge_commits(
         commits.push((sha.trim().to_owned(), msg.to_owned()));
     }
     Ok(commits)
+}
+
+fn read_non_merge_commits_with(
+    repo_root: &Path,
+    rev_range: &str,
+    git_program: &OsStr,
+) -> Result<Vec<(String, String)>, String> {
+    let output = Command::new(git_program)
+        .arg("-C")
+        .arg(repo_root)
+        .args(["log", "--no-merges", "--format=%H%x1f%B%x1e", rev_range])
+        .output()
+        .map_err(|err| format!("failed to run `git log` for `{rev_range}`: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`git log` failed for `{rev_range}`: {}", stderr.trim()));
+    }
+    parse_non_merge_commits_stdout(output.stdout, rev_range)
 }
 
 fn short_commit_sha(sha: &str) -> &str {
@@ -214,12 +247,12 @@ fn validate_commit_message(
         ));
     }
 
-    let Some((verb, summary)) = subject_trimmed.split_once(' ') else {
+    let Some((verb, _summary)) = subject_trimmed.split_once(' ') else {
         return Err(format!(
             "commit `{short_sha}` subject `{subject_trimmed}` must follow `<Verb> <summary>` using an `atomic-changes` verb"
         ));
     };
-    if AtomicCommitVerb::parse(verb).is_err() || summary.trim().is_empty() {
+    if AtomicCommitVerb::parse(verb).is_err() {
         let valid_verbs: Vec<&str> =
             AtomicCommitVerb::members().iter().map(|v| v.as_str()).collect();
         return Err(format!(
@@ -234,19 +267,11 @@ fn validate_commit_message(
         ));
     };
     let trailer_lines = &lines[last_blank_idx + 1..];
-    if trailer_lines.is_empty() {
-        return Err(format!(
-            "commit `{short_sha}` (`{subject_trimmed}`) is missing a required `Task: <ID>` trailer"
-        ));
-    }
 
     let mut parsed_trailers: Vec<(String, String)> = Vec::new();
     for &line in trailer_lines {
-        if let Some(caps) = GIT_TRAILER_LINE_RE.captures(line)
-            && let (Some(key_match), Some(val_match)) = (caps.get(1), caps.get(2))
-        {
-            parsed_trailers
-                .push((key_match.as_str().to_owned(), val_match.as_str().trim().to_owned()));
+        if let Some(caps) = GIT_TRAILER_LINE_RE.captures(line) {
+            parsed_trailers.push((caps[1].to_owned(), caps[2].trim().to_owned()));
             continue;
         }
         if (line.starts_with(' ') || line.starts_with('\t'))

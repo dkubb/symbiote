@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    CommitRangeSpec, DEFAULT_COMMIT_MSG_BASELINE, parse_commit_range, run_with_baseline,
-    validate_commit_message,
+    CommitRangeSpec, DEFAULT_COMMIT_MSG_BASELINE, load_task_ids_from_manifest, parse_commit_range,
+    parse_non_merge_commits_stdout, run_and_print_with, run_with_baseline,
+    run_with_baseline_and_git, validate_commit_message,
 };
 use crate::domain::{AtomicCommitVerb, TaskId};
 
@@ -125,6 +127,24 @@ Task: T-TASK-TWO
 ";
     assert_eq!(validate_commit_message("abcdef0123456789", multi_task, &ids), Ok(()));
 
+    // Trailing blank lines and RFC822 folded trailer continuation lines (space onto non-empty,
+    // tab onto empty) are accepted cleanly.
+    let folded_and_trailing_blanks = "\
+Add folded trailer support
+
+Generated-by: antigravity
+  continuation-line
+Co-authored-by:
+\tDan Kubb <dan.kubb@gmail.com>
+Task: T-TASK-ONE
+
+   
+";
+    assert_eq!(
+        validate_commit_message("abcdef0123456789", folded_and_trailing_blanks, &ids),
+        Ok(())
+    );
+
     Ok(())
 }
 
@@ -135,6 +155,7 @@ fn rejects_missing_unknown_or_malformed_trailers_and_wip_or_non_atomic_subjects(
 
     for (label, msg, expected_fragment) in [
         ("empty message", "", "empty commit message"),
+        ("blank subject line", "   \n\nTask: T-TASK-ONE\n", "empty subject line"),
         ("wip uppercase", "[WIP] checkpoint\n\nTask: T-TASK-ONE\n", "[WIP]"),
         ("wip lowercase", "[wip] checkpoint\n\nTask: T-TASK-ONE\n", "[WIP]"),
         ("single word subject", "Add\n\nTask: T-TASK-ONE\n", "<Verb> <summary>"),
@@ -144,6 +165,11 @@ fn rejects_missing_unknown_or_malformed_trailers_and_wip_or_non_atomic_subjects(
             "only generated-by trailer",
             "Add parser check\n\nGenerated-by: antigravity\n",
             "missing a required `Task: <ID>`",
+        ),
+        (
+            "indented line without prior trailer",
+            "Add parser check\n\n  indented orphan line\n",
+            "not a valid git trailer block",
         ),
         (
             "task buried in body prose",
@@ -318,6 +344,57 @@ fn resolves_task_trailers_across_plan_yaml_and_optional_archive() -> Result<(), 
     dir.write("docs/plan-archive.yaml", "other: []\n")?;
     let bad_archive = run_with_baseline(&dir.path, &[], &baseline);
     assert!(bad_archive.as_ref().is_err_and(|m| m.contains("missing `tasks:` sequence")));
+
+    Ok(())
+}
+
+#[test]
+fn reports_manifest_read_git_spawn_utf8_record_and_default_range_print_paths() -> Result<(), String>
+{
+    let dir = CommitTempDir::new("git-edge-paths")?;
+    run_git_ok(&dir.path, &["init", "--quiet"])?;
+    run_git_ok(&dir.path, &["config", "user.email", "test@example.com"])?;
+    run_git_ok(&dir.path, &["config", "user.name", "Test User"])?;
+    dir.write("plan.yaml", "tasks:\n- id: T-LIVE\n  status: pending\n")?;
+    run_git_ok(&dir.path, &["add", "plan.yaml"])?;
+    run_git_ok(&dir.path, &["commit", "--quiet", "-m", "Baseline commit"])?;
+    let baseline = run_git(&dir.path, &["rev-parse", "HEAD"])?;
+
+    // Default-since-baseline formatting path inside `run_and_print_with`.
+    assert_eq!(run_and_print_with(&dir.path, &[], &baseline, OsStr::new("git")), Ok(()));
+
+    // Invalid args rejected immediately by both `run_and_print_with` and `run_with_baseline_and_git`.
+    let bad_args =
+        run_and_print_with(&dir.path, &["--bad".to_owned()], &baseline, OsStr::new("git"));
+    assert!(bad_args.as_ref().is_err_and(|m| m.contains("unsupported commit-msg arguments")));
+    let bad_baseline_args =
+        run_with_baseline_and_git(&dir.path, &["--bad".to_owned()], &baseline, OsStr::new("git"));
+    assert!(
+        bad_baseline_args.as_ref().is_err_and(|m| m.contains("unsupported commit-msg arguments"))
+    );
+
+    // Missing file triggers `load_task_ids_from_manifest` read error.
+    let mut ids = BTreeSet::new();
+    let read_err = load_task_ids_from_manifest(&dir.path.join("does-not-exist.yaml"), &mut ids);
+    assert!(read_err.as_ref().is_err_and(|m| m.contains("failed to read")));
+
+    // Missing git binary triggers both `merge-base` and `git log` spawn error paths.
+    let missing_git = OsStr::new("/nonexistent/symbiote-missing-git");
+    let merge_base_err = run_with_baseline_and_git(&dir.path, &[], &baseline, missing_git);
+    assert!(
+        merge_base_err
+            .as_ref()
+            .is_err_and(|m| m.contains("failed to run `git merge-base --is-ancestor`"))
+    );
+    let log_err =
+        run_with_baseline_and_git(&dir.path, &["HEAD..HEAD".to_owned()], &baseline, missing_git);
+    assert!(log_err.as_ref().is_err_and(|m| m.contains("failed to run `git log`")));
+
+    // Non-UTF-8 stdout and malformed records missing `\x1f` fail closed.
+    let utf8_err = parse_non_merge_commits_stdout(vec![0xff, 0xfe], "HEAD~1..HEAD");
+    assert!(utf8_err.as_ref().is_err_and(|m| m.contains("was not valid UTF-8")));
+    let malformed_err = parse_non_merge_commits_stdout(b"deadbeef-no-sep\x1e".to_vec(), "HEAD");
+    assert!(malformed_err.as_ref().is_err_and(|m| m.contains("malformed `git log` record")));
 
     Ok(())
 }
