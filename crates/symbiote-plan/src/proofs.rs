@@ -812,6 +812,36 @@ verin::verus! {
         exists|path: Seq<int>| #[trigger] spec_is_reduced_path(edges, path, u, v)
     }
 
+    /// Split a forward path of length > 2 into its prefix `u ->+ w` and final edge `w -> v`.
+    proof fn lemma_path_split_last(
+        edges: Seq<(usize, usize)>,
+        path: Seq<int>,
+        u: int,
+        v: int,
+    )
+        requires
+            spec_is_path(edges, path, u, v),
+            path.len() > 2,
+        ensures
+            spec_is_path(edges, path.subrange(0, path.len() - 1), u, path[path.len() - 2]),
+            path[path.len() - 2] < v,
+            spec_has_edge(edges, path[path.len() - 2], v),
+    {
+        let prefix = path.subrange(0, path.len() - 1);
+        let last = path.len() - 2;
+        assert(prefix.len() == path.len() - 1);
+        assert(prefix[0] == path[0]);
+        assert(prefix[prefix.len() - 1] == path[last]);
+        assert(path[last] < path[last + 1] && spec_has_edge(edges, path[last], path[last + 1]));
+        assert forall|i: int| 0 <= i && i < prefix.len() - 1 implies (
+            #[trigger] prefix[i] < prefix[i + 1]
+            && spec_has_edge(edges, prefix[i], prefix[i + 1])
+        ) by {
+            assert(prefix[i] == path[i]);
+            assert(prefix[i + 1] == path[i + 1]);
+        };
+    }
+
     /// Prove that every valid forward path is strictly increasing from `path[0]` to `path[len - 1]`.
     proof fn lemma_path_strictly_increasing(
         edges: Seq<(usize, usize)>,
@@ -830,15 +860,8 @@ verin::verus! {
         } else {
             let prefix = path.subrange(0, path.len() - 1);
             let w = path[path.len() - 2];
-            assert forall|i: int| 0 <= i && i < prefix.len() - 1 implies (
-                #[trigger] prefix[i] < prefix[i + 1]
-                && spec_has_edge(edges, prefix[i], prefix[i + 1])
-            ) by {
-                assert(prefix[i] == path[i]);
-                assert(prefix[i + 1] == path[i + 1]);
-            };
+            lemma_path_split_last(edges, path, u, v);
             lemma_path_strictly_increasing(edges, prefix, u, w);
-            assert(path[path.len() - 2] < path[path.len() - 1]);
         }
     }
 
@@ -859,18 +882,9 @@ verin::verus! {
         } else {
             let prefix = path.subrange(0, path.len() - 1);
             let w = path[path.len() - 2];
-            assert forall|i: int| 0 <= i && i < prefix.len() - 1 implies (
-                #[trigger] prefix[i] < prefix[i + 1]
-                && spec_has_edge(edges, prefix[i], prefix[i + 1])
-            ) by {
-                assert(prefix[i] == path[i]);
-                assert(prefix[i + 1] == path[i + 1]);
-            };
-            assert(spec_is_path(edges, prefix, u, w));
+            lemma_path_split_last(edges, path, u, v);
             lemma_path_strictly_increasing(edges, prefix, u, w);
             assert(spec_reachable(edges, u, w));
-            assert(path[path.len() - 2] < path[path.len() - 1]);
-            assert(spec_has_edge(edges, w, v));
             assert(spec_is_transitive_edge(edges, u, v));
         }
     }
