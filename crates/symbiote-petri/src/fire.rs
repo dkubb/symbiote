@@ -1,6 +1,6 @@
 //! Colored `Token` enablement and non-FIFO `Transition` firing.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use crate::id::{PlaceId, TransitionId};
@@ -81,13 +81,15 @@ impl<T> FireOutcome<T> {
     }
 }
 
+type SelectedTokens = BTreeSet<(PlaceId, usize)>;
+
 impl<A, G: Eq> PetriNet<A, G> {
     fn validate_fire_selection<T: GuardedToken<G>>(
         &self,
         marking: &Marking<T>,
         transition_id: TransitionId,
         selected_indices: &[usize],
-    ) -> Result<&Transition<A, G>, FireError> {
+    ) -> Result<(&Transition<A, G>, SelectedTokens), FireError> {
         let Some(transition) = self.transition(transition_id) else {
             return Err(FireError::UnknownTransition(transition_id));
         };
@@ -123,7 +125,7 @@ impl<A, G: Eq> PetriNet<A, G> {
             }
         }
 
-        Ok(transition)
+        Ok((transition, seen))
     }
 
     /// Return `true` when `transition_id` can fire using the non-FIFO `selected_indices`.
@@ -162,25 +164,17 @@ impl<A, G: Eq> PetriNet<A, G> {
         selected_indices: &[usize],
         produced_token: &T,
     ) -> Result<FireOutcome<T>, FireError> {
-        let transition = self.validate_fire_selection(marking, transition_id, selected_indices)?;
-        let inputs = transition.inputs();
+        let (transition, selected) =
+            self.validate_fire_selection(marking, transition_id, selected_indices)?;
 
         // Snapshot consumed tokens in declared input-port order before removal.
-        let mut consumed = Vec::with_capacity(inputs.len());
-        let mut removals: BTreeMap<PlaceId, Vec<usize>> = BTreeMap::new();
-        for (port, &token_index) in inputs.iter().zip(selected_indices.iter()) {
-            let place = port.place();
-            consumed.push(marking.tokens_at(place)[token_index].clone());
-            removals.entry(place).or_default().push(token_index);
-        }
-
-        let mut next = marking.clone();
-        for (place, mut indices) in removals {
-            indices.sort_unstable();
-            for index in indices.into_iter().rev() {
-                drop(next.remove_at(place, index));
-            }
-        }
+        let consumed = transition
+            .inputs()
+            .iter()
+            .zip(selected_indices)
+            .map(|(port, &index)| marking.tokens_at(port.place())[index].clone())
+            .collect();
+        let mut next = marking.without(&selected);
 
         for &out_place in transition.outputs() {
             next.push(out_place, produced_token.clone());

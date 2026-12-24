@@ -159,3 +159,18 @@ fn marking_deserialize_rejects_duplicate_place_keys_and_preserves_multiplicity()
     )));
     assert!(Marking::<u8>::deserialize(outer_bad_entry).is_err());
 }
+
+#[test]
+fn without_takes_every_index_from_the_original_marking() {
+    let (p1, p2) = (PlaceId::const_new::<1>(), PlaceId::const_new::<2>());
+    let mut marking: Marking<u32> = Marking::empty();
+    for token in [10, 20, 30] {
+        marking.push(p1, token);
+    }
+    marking.push(p2, 98);
+    marking.push(p2, 99);
+
+    let rest = marking.without(&[(p1, 0), (p1, 1), (p2, 1), (p2, 2)].into());
+
+    assert_eq!(rest.places().collect::<Vec<_>>(), [(p1, &[30][..]), (p2, &[98][..])]);
+}

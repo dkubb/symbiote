@@ -1,6 +1,6 @@
 //! Non-FIFO colored `Marking` multiset mapping each `Place` to its unconsumed `Token`s.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -80,6 +80,30 @@ impl<T> Marking<T> {
     /// Iterate over every occupied `PlaceId` and its non-empty `Token` slice in ascending ID order.
     pub fn places(&self) -> impl Iterator<Item = (PlaceId, &[T])> {
         self.places.iter().map(|(&place, tokens)| (place, tokens.as_slice()))
+    }
+}
+
+impl<T: Clone> Marking<T> {
+    /// Return a copy without the `Token`s at `selected`, each named by its `Place` and its
+    /// index in this `Marking`.
+    ///
+    /// All indices refer to `self`, so selection order cannot shift later indices.
+    /// A selection naming no `Token` has no effect.
+    #[must_use]
+    pub fn without(&self, selected: &BTreeSet<(PlaceId, usize)>) -> Self {
+        let mut places = BTreeMap::new();
+        for (&place, tokens) in &self.places {
+            let kept: Vec<T> = tokens
+                .iter()
+                .enumerate()
+                .filter(|&(index, _)| !selected.contains(&(place, index)))
+                .map(|(_, token)| token.clone())
+                .collect();
+            if !kept.is_empty() {
+                drop(places.insert(place, kept));
+            }
+        }
+        Self { places }
     }
 }
 
