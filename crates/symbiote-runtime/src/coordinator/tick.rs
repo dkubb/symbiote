@@ -317,12 +317,13 @@ where
             .next_lost(&|job| view.job(job).map(symbiote_kernel::JobRecord::phase), &|job| {
                 self.worker.job_ownership(job).is_owned()
             })?;
-        let witness = UnownedJobWitness::probe(job, self.worker.job_ownership(job)).ok()?;
-        let command = match lost {
-            LostJob::Doubt => Command::MarkInDoubt { job },
-            LostJob::Cancel => Command::ReportFailure { job, reason: FailureKind::Cancelled },
-        };
-        Some((witness, command))
+        UnownedJobWitness::probe(job, self.worker.job_ownership(job)).ok().map(|witness| {
+            let command = match lost {
+                LostJob::Doubt => Command::MarkInDoubt { job },
+                LostJob::Cancel => Command::ReportFailure { job, reason: FailureKind::Cancelled },
+            };
+            (witness, command)
+        })
     }
 
     fn reconcile_expired_cancel_observed_job(

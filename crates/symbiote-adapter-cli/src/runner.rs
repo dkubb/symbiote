@@ -533,12 +533,22 @@ impl<C: ClockPort + Clone + Send + 'static> StdProcessRunner<C, OsProcessControl
 
     /// Use `root` only if it passes the self-test.
     fn with_containment_root(clock: C, root: Option<CgroupV2Root>) -> Self {
+        Self::with_containment_root_and_probe(clock, root, |candidate| {
+            probe_full_containment(candidate)
+        })
+    }
+
+    fn with_containment_root_and_probe(
+        clock: C,
+        root: Option<CgroupV2Root>,
+        probe: fn(&mut Self) -> bool,
+    ) -> Self {
         let Some(root) = root else {
             return Self::with_clock(clock);
         };
         let control = OsProcessControl::with_cgroup_v2_root(root);
         let mut candidate = Self::with_clock_and_control(clock.clone(), control);
-        if probe_full_containment(&mut candidate) { candidate } else { Self::with_clock(clock) }
+        if probe(&mut candidate) { candidate } else { Self::with_clock(clock) }
     }
 }
 

@@ -43,8 +43,7 @@ impl LockedFile {
 
     /// Sync a locked log that existed before and take it.
     pub(super) fn reopened(lock: FileLock) -> io::Result<Self> {
-        crate::sync_probe::sync_data(lock.as_file())?;
-        Ok(Self(lock))
+        crate::sync_probe::sync_data(lock.as_file()).map(|()| Self(lock))
     }
 
     /// Take a file that is neither locked nor synced, to make writes fail.

@@ -136,8 +136,7 @@ impl<Clk: ClockPort> Helpers<Clk> {
             }
         };
         let answer = read_all(pipe, &in_time).and_then(|text| {
-            let status = wait_for(&mut child, &self.clock, &in_time)?;
-            Ok((status, text))
+            wait_for(&mut child, &self.clock, &in_time).map(|status| (status, text))
         });
         if answer.is_err() {
             self.stop(child);
@@ -191,7 +190,7 @@ fn waited(answer: io::Result<Option<ExitStatus>>) -> Waited {
     }
 }
 
-fn read_all(mut pipe: impl ReadyPipe, in_time: &impl Fn() -> io::Result<()>) -> io::Result<String> {
+fn read_all(mut pipe: impl ReadyPipe, in_time: &dyn Fn() -> io::Result<()>) -> io::Result<String> {
     let mut text = Vec::new();
     let mut buffer = [0; 8_192];
     loop {
@@ -218,16 +217,16 @@ fn read_all(mut pipe: impl ReadyPipe, in_time: &impl Fn() -> io::Result<()>) -> 
 /// expires never counts as an answer.
 fn wait_for(
     child: &mut Child,
-    clock: &impl ClockPort,
-    in_time: &impl Fn() -> io::Result<()>,
+    clock: &dyn ClockPort,
+    in_time: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<ExitStatus> {
     wait_for_with(&mut || child.try_wait(), clock, in_time)
 }
 
 fn wait_for_with(
     try_wait: &mut dyn FnMut() -> io::Result<Option<ExitStatus>>,
-    clock: &impl ClockPort,
-    in_time: &impl Fn() -> io::Result<()>,
+    clock: &dyn ClockPort,
+    in_time: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<ExitStatus> {
     loop {
         let ended = try_wait();
