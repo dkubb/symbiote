@@ -38,14 +38,21 @@ static ASCII_IDENT_RUN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[A-Za-z0-9_]+").expect("ASCII_IDENT_RUN_RE must compile")
 });
 
+pub(crate) fn read_dir_entries(dir: &Path) -> Result<Vec<fs::DirEntry>, String> {
+    fs::read_dir(dir)
+        .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
+        .map_err(|err| format!("failed to read directory `{}`: {err}", dir.display()))
+}
+
+pub(crate) fn canonical_or_original(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub(crate) fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
-    let entries = fs::read_dir(dir)
-        .map_err(|err| format!("failed to read directory `{}`: {err}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read entry: {err}"))?;
+    for entry in read_dir_entries(dir)? {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -597,8 +604,8 @@ pub(crate) fn check_rust_hygiene(repo_root: &Path) -> Result<(), String> {
 }
 
 fn find_crate_manifest_dir(file: &Path, repo_root: &Path) -> Option<PathBuf> {
-    let abs_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let abs_file = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let abs_root = canonical_or_original(repo_root);
+    let abs_file = canonical_or_original(file);
     let mut current = abs_file.parent();
     while let Some(dir) = current {
         if !dir.starts_with(&abs_root) {
@@ -623,7 +630,7 @@ fn scan_rust_file_hygiene(
     visited: &mut BTreeMap<PathBuf, Vec<VisitedFileState>>,
     violations: &mut Vec<String>,
 ) -> Result<(), String> {
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let canonical = canonical_or_original(file);
     let seen_states = visited.entry(canonical).or_default();
     if seen_states.iter().any(|prev| {
         (!flags.require_syn_file || prev.require_syn_file)

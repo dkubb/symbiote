@@ -180,7 +180,7 @@ fn collect_concrete_port_exports_in_file(
     reexports: &mut CrateExportGraph,
     found_targets: &mut FoundConcreteTargets,
 ) -> Result<(), String> {
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let canonical = crate::canonical_or_original(file);
     if !active_stack.insert(canonical.clone()) {
         return Ok(());
     }
@@ -437,7 +437,7 @@ fn collect_file_mod_paths_in_file(
     active_stack: &mut BTreeSet<PathBuf>,
     out_mod_paths: &mut BTreeSet<Vec<String>>,
 ) -> Result<(), String> {
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let canonical = crate::canonical_or_original(file);
     if !active_stack.insert(canonical.clone()) {
         return Ok(());
     }

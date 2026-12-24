@@ -45,7 +45,7 @@ pub(crate) fn check_generic_json_schema_id(repo_root: &Path) -> Result<(), Strin
 
         let mut visited_files = BTreeSet::new();
         for entry_file in ordered {
-            let canonical = fs::canonicalize(&entry_file).unwrap_or_else(|_| entry_file.clone());
+            let canonical = crate::canonical_or_original(&entry_file);
             if !visited_files.insert(canonical) {
                 continue;
             }
@@ -181,12 +181,7 @@ impl JsonSchemaScopeGraph {
     }
 
     fn is_non_forwarding_macro_path(&self, path: &syn::Path) -> bool {
-        path.leading_colon.is_none()
-            && path.segments.len() == 1
-            && self
-                .macro_forwards
-                .get(&unraw_ident(&path.segments[0].ident))
-                .is_some_and(|&forwards| !forwards)
+        path.get_ident().is_some_and(|id| self.is_non_forwarding_macro_name(&unraw_ident(id)))
     }
 
     fn is_non_forwarding_macro_name(&self, name: &str) -> bool {
@@ -313,11 +308,7 @@ impl JsonSchemaScopeGraph {
         if !binding.leading_colon {
             if let ["crate", rest @ ..] = segs.as_slice() {
                 self.eval_from_nodes(mod_id, BTreeSet::from([0]), rest, local_name, &mut delta);
-                if matches!(rest, [.., "JsonSchema"])
-                    && let Some(alias) = local_name
-                {
-                    delta.traits.insert(alias.to_owned());
-                }
+                record_unresolved_json_schema_alias(rest, local_name, &mut delta);
                 return delta;
             }
             if let ["self", rest @ ..] = segs.as_slice() {
@@ -328,11 +319,7 @@ impl JsonSchemaScopeGraph {
                     local_name,
                     &mut delta,
                 );
-                if matches!(rest, [.., "JsonSchema"])
-                    && let Some(alias) = local_name
-                {
-                    delta.traits.insert(alias.to_owned());
-                }
+                record_unresolved_json_schema_alias(rest, local_name, &mut delta);
                 return delta;
             }
             let super_count = segs.iter().take_while(|&&seg| seg == "super").count();
@@ -346,22 +333,15 @@ impl JsonSchemaScopeGraph {
                         &mut delta,
                     );
                 }
-                if matches!(&segs[super_count..], [.., "JsonSchema"])
-                    && let Some(alias) = local_name
-                {
-                    delta.traits.insert(alias.to_owned());
-                }
+                record_unresolved_json_schema_alias(&segs[super_count..], local_name, &mut delta);
                 return delta;
             }
-            if let [head, rest @ ..] = segs.as_slice()
-                && let Some(targets) = self.nodes[mod_id].scope.mod_edges.get(*head)
+            if let Some(targets) =
+                segs.first().and_then(|head| self.nodes[mod_id].scope.mod_edges.get(*head))
             {
+                let rest = &segs[1..];
                 self.eval_from_nodes(mod_id, targets.clone(), rest, local_name, &mut delta);
-                if matches!(rest, [.., "JsonSchema"])
-                    && let Some(alias) = local_name
-                {
-                    delta.traits.insert(alias.to_owned());
-                }
+                record_unresolved_json_schema_alias(rest, local_name, &mut delta);
                 return delta;
             }
         }
@@ -401,15 +381,13 @@ impl JsonSchemaScopeGraph {
                 [name] => {
                     for &id in &frontier {
                         let source = self.view_ns(viewer, id);
-                        if source.crates.contains(*name)
-                            && let Some(alias) = local_name
-                        {
-                            delta.crates.insert(alias.to_owned());
-                        }
-                        if source.traits.contains(*name)
-                            && let Some(alias) = local_name
-                        {
-                            delta.traits.insert(alias.to_owned());
+                        if let Some(alias) = local_name {
+                            if source.crates.contains(*name) {
+                                delta.crates.insert(alias.to_owned());
+                            }
+                            if source.traits.contains(*name) {
+                                delta.traits.insert(alias.to_owned());
+                            }
                         }
                         if let Some(targets) = source.mod_edges.get(*name) {
                             for &target in targets {
@@ -424,13 +402,13 @@ impl JsonSchemaScopeGraph {
                     return;
                 }
                 [head, tail @ ..] => {
-                    for &id in &frontier {
-                        let source = self.view_ns(viewer, id);
-                        if let [root, "JsonSchema"] = rest
-                            && source.crates.contains(*root)
-                            && let Some(alias) = local_name
-                        {
-                            delta.traits.insert(alias.to_owned());
+                    if let [root, "JsonSchema"] = rest
+                        && let Some(alias) = local_name
+                    {
+                        for &id in &frontier {
+                            if self.view_ns(viewer, id).crates.contains(*root) {
+                                delta.traits.insert(alias.to_owned());
+                            }
                         }
                     }
                     let mut next = BTreeSet::new();
@@ -447,6 +425,18 @@ impl JsonSchemaScopeGraph {
     }
 }
 
+fn record_unresolved_json_schema_alias(
+    segs: &[&str],
+    local_name: Option<&str>,
+    delta: &mut JsonSchemaNs,
+) {
+    if let Some(alias) = local_name
+        && matches!(segs, [.., "JsonSchema"])
+    {
+        delta.traits.insert(alias.to_owned());
+    }
+}
+
 fn eval_direct_json_schema_binding(
     lookup: &JsonSchemaNs,
     leading_colon: bool,
@@ -454,29 +444,24 @@ fn eval_direct_json_schema_binding(
     local_name: Option<&str>,
     delta: &mut JsonSchemaNs,
 ) {
+    let Some(alias) = local_name else {
+        return;
+    };
     let is_schemars_root = |root: &str| {
         if leading_colon { root == "schemars" } else { lookup.crates.contains(root) }
     };
     match segs {
         [root] if is_schemars_root(root) => {
-            if let Some(alias) = local_name {
-                delta.crates.insert(alias.to_owned());
-            }
+            delta.crates.insert(alias.to_owned());
         }
         [root, "JsonSchema"] if is_schemars_root(root) => {
-            if let Some(alias) = local_name {
-                delta.traits.insert(alias.to_owned());
-            }
+            delta.traits.insert(alias.to_owned());
         }
         [.., "JsonSchema"] => {
-            if let Some(alias) = local_name {
-                delta.traits.insert(alias.to_owned());
-            }
+            delta.traits.insert(alias.to_owned());
         }
         [item] if !leading_colon && lookup.traits.contains(*item) => {
-            if let Some(alias) = local_name {
-                delta.traits.insert(alias.to_owned());
-            }
+            delta.traits.insert(alias.to_owned());
         }
         _ => {}
     }
@@ -1060,12 +1045,12 @@ fn find_missing_schema_id_in_items(items: &[syn::Item], env: JsonSchemaEnv<'_>) 
             syn::Item::Mod(item_mod) => {
                 if let Some((_, mod_items)) = &item_mod.content {
                     let name = unraw_ident(&item_mod.ident);
-                    if let Some(&child_id) = env.graph.nodes[env.mod_id].inline_children.get(&name)
-                    {
-                        let child_env = JsonSchemaEnv { graph: env.graph, mod_id: child_id };
-                        if let Some(line) = find_missing_schema_id_in_items(mod_items, child_env) {
-                            return Some(line);
-                        }
+                    let child_env = env.graph.nodes[env.mod_id].inline_children.get(&name).map_or(
+                        env,
+                        |&child_id| JsonSchemaEnv { graph: env.graph, mod_id: child_id },
+                    );
+                    if let Some(line) = find_missing_schema_id_in_items(mod_items, child_env) {
+                        return Some(line);
                     }
                 }
             }
@@ -1195,7 +1180,7 @@ fn load_json_schema_module_files(
         } else if let Some((mod_file, is_path_attr)) =
             resolve_out_of_line_mod_file(m, path_attr_dir, submod_dir)
         {
-            let canonical = fs::canonicalize(&mod_file).unwrap_or_else(|_| mod_file.clone());
+            let canonical = crate::canonical_or_original(&mod_file);
             if !visited_files.insert(canonical) {
                 continue;
             }

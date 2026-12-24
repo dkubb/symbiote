@@ -1,7 +1,6 @@
 //! `#[cfg(...)]` satisfiability solver and cfg-aware `include!`/`#[path]` module resolution.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -156,10 +155,8 @@ impl CfgExpr {
     }
 
     fn satisfiability_dpll(expr: &Self, budget: &mut usize) -> Satisfiability {
-        match expr {
-            Self::True => return Satisfiability::Sat,
-            Self::False => return Satisfiability::Unsat,
-            _ => {}
+        if matches!(expr, Self::False) {
+            return Satisfiability::Unsat;
         }
         if let Some((atom, val)) = expr.first_unit_literal() {
             let next = expr.substitute(&atom, val);
@@ -198,14 +195,7 @@ impl CfgExpr {
 }
 
 fn path_unraw_single_ident(path: &syn::Path) -> Option<String> {
-    if path.leading_colon.is_none()
-        && path.segments.len() == 1
-        && let Some(seg) = path.segments.first()
-        && seg.arguments.is_empty()
-    {
-        return Some(unraw_ident(&seg.ident));
-    }
-    None
+    path.get_ident().map(unraw_ident)
 }
 
 fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
@@ -235,7 +225,7 @@ fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
             }
             return Ok(CfgExpr::Not(Box::new(inner)));
         }
-        let raw: TokenStream = content.parse()?;
+        let raw: TokenStream = content.parse().unwrap_or_default();
         return Ok(CfgExpr::Atom(format!("{key}({raw})")));
     }
     if input.parse::<syn::Token![=]>().is_ok() {
@@ -243,8 +233,9 @@ fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
             return Ok(CfgExpr::Atom(format!("{key}={:?}", lit.value())));
         }
         let mut raw = Vec::new();
-        while !input.is_empty() && !input.peek(syn::Token![,]) {
-            let tt: TokenTree = input.parse()?;
+        while !input.peek(syn::Token![,])
+            && let Ok(tt) = input.parse::<TokenTree>()
+        {
             raw.push(tt);
         }
         let raw_stream: TokenStream = raw.into_iter().collect();
@@ -340,12 +331,12 @@ pub(crate) fn eval_static_str_tokens(
 }
 
 fn eval_concat_literal_tokens(tokens: &[TokenTree], allow_concat_literals: bool) -> Option<String> {
-    if tokens.len() == 1 && matches!(tokens[0], TokenTree::Literal(_)) {
-        let single: TokenStream = tokens.iter().cloned().collect();
-        if let Ok(lit) = syn::parse2::<syn::LitStr>(single.clone()) {
-            return Some(lit.value());
+    if let [TokenTree::Literal(raw_lit)] = tokens {
+        let lit = syn::Lit::new(raw_lit.clone());
+        if let syn::Lit::Str(str_lit) = lit {
+            return Some(str_lit.value());
         }
-        if allow_concat_literals && let Ok(lit) = syn::parse2::<syn::Lit>(single) {
+        if allow_concat_literals {
             return match lit {
                 syn::Lit::Char(c) => Some(c.value().to_string()),
                 syn::Lit::Int(i) => Some(
@@ -364,22 +355,18 @@ fn eval_concat_literal_tokens(tokens: &[TokenTree], allow_concat_literals: bool)
         }
     }
     if allow_concat_literals
-        && tokens.len() == 2
-        && matches!(&tokens[0], TokenTree::Punct(p) if p.as_char() == '-')
-        && matches!(tokens[1], TokenTree::Literal(_))
+        && let [TokenTree::Punct(p), TokenTree::Literal(raw_lit)] = tokens
+        && p.as_char() == '-'
     {
-        let lit_stream: TokenStream = std::iter::once(tokens[1].clone()).collect();
-        if let Ok(lit) = syn::parse2::<syn::Lit>(lit_stream) {
-            return match lit {
-                syn::Lit::Int(i) => Some(format!(
-                    "-{}",
-                    i.base10_parse::<u128>()
-                        .map_or_else(|_| i.base10_digits().to_owned(), |v| v.to_string())
-                )),
-                syn::Lit::Float(f) => Some(format!("-{}", f.base10_digits())),
-                _ => None,
-            };
-        }
+        return match syn::Lit::new(raw_lit.clone()) {
+            syn::Lit::Int(i) => Some(format!(
+                "-{}",
+                i.base10_parse::<u128>()
+                    .map_or_else(|_| i.base10_digits().to_owned(), |v| v.to_string())
+            )),
+            syn::Lit::Float(f) => Some(format!("-{}", f.base10_digits())),
+            _ => None,
+        };
     }
     None
 }
@@ -413,8 +400,7 @@ fn eval_static_str_tokens_inner(
     ) {
         idx += 3;
     }
-    let [TokenTree::Ident(name), TokenTree::Punct(bang), TokenTree::Group(group)] =
-        tokens.get(idx..)?
+    let [TokenTree::Ident(name), TokenTree::Punct(bang), TokenTree::Group(group)] = &tokens[idx..]
     else {
         return None;
     };
@@ -597,8 +583,8 @@ pub(super) fn resolve_out_of_line_mod_files_all(
     let mut resolved: Vec<(PathBuf, bool, CfgExpr)> = Vec::new();
     let mut index_by_key: BTreeMap<(PathBuf, bool), usize> = BTreeMap::new();
     let mut push_if_file = |candidate: PathBuf, is_path_attr: bool, cfg: CfgExpr| {
-        if cfg.is_possibly_satisfiable() && candidate.is_file() {
-            let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if candidate.is_file() {
+            let canonical = crate::canonical_or_original(&candidate);
             if let Some(&idx) = index_by_key.get(&(canonical.clone(), is_path_attr)) {
                 resolved[idx].2 = CfgExpr::or(resolved[idx].2.clone(), cfg);
             } else {

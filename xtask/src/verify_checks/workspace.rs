@@ -85,17 +85,12 @@ fn is_workspace_excluded(rel_dir: &str, excludes: &[String]) -> bool {
 }
 
 fn read_child_workspace_dirs(cur_dir: &Path) -> Result<Vec<String>, String> {
-    let entries = fs::read_dir(cur_dir)
-        .map_err(|err| format!("failed to read `{}`: {err}", cur_dir.display()))?;
     let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read workspace entry: {err}"))?;
+    for entry in crate::read_dir_entries(cur_dir)? {
         if !entry.path().is_dir() {
             continue;
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
+        let name = entry.file_name().to_string_lossy().into_owned();
         if matches!(name.as_str(), ".git" | "target" | ".tools" | "mutants.out") {
             continue;
         }
@@ -326,10 +321,7 @@ pub(super) fn discover_package_dirs(root_dir: &Path) -> Result<Vec<(String, Path
         return Ok(Vec::new());
     }
     let mut dirs = Vec::new();
-    let entries = fs::read_dir(root_dir)
-        .map_err(|err| format!("failed to read `{}`: {err}", root_dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read directory entry: {err}"))?;
+    for entry in crate::read_dir_entries(root_dir)? {
         let pkg_dir = entry.path();
         let manifest_path = pkg_dir.join("Cargo.toml");
         if !pkg_dir.is_dir() || !manifest_path.is_file() {
@@ -383,7 +375,7 @@ pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<CrateEntry
     let mut seen_canonical = BTreeSet::new();
     let mut push_root = |kind: CrateTargetKind, candidate: PathBuf| {
         if candidate.is_file() {
-            let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            let canonical = crate::canonical_or_original(&candidate);
             if seen_canonical.insert((kind, canonical)) {
                 roots.push(CrateEntryFile { kind, path: candidate });
             }
@@ -444,13 +436,8 @@ pub(super) fn collect_crate_entry_files(pkg_dir: &Path) -> Result<Vec<CrateEntry
         push_root(CrateTargetKind::Bin, src_dir.join("main.rs"));
         let bin_dir = src_dir.join("bin");
         if bin_dir.is_dir() {
-            let mut bin_entries: Vec<PathBuf> = fs::read_dir(&bin_dir)
-                .map_err(|err| format!("failed to read `{}`: {err}", bin_dir.display()))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| format!("failed to read directory entry: {err}"))?
-                .into_iter()
-                .map(|entry| entry.path())
-                .collect();
+            let mut bin_entries: Vec<PathBuf> =
+                crate::read_dir_entries(&bin_dir)?.into_iter().map(|entry| entry.path()).collect();
             bin_entries.sort();
             for entry in bin_entries {
                 if entry.is_file() && entry.extension().and_then(|ext| ext.to_str()) == Some("rs") {

@@ -29,10 +29,7 @@ pub(crate) fn check_verin_crates_enable_verus(repo_root: &Path) -> Result<(), St
             continue;
         }
         let mut pkg_dirs = Vec::new();
-        let entries = fs::read_dir(&root_dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", root_dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("failed to read package entry: {err}"))?;
+        for entry in crate::read_dir_entries(&root_dir)? {
             let path = entry.path();
             if path.is_dir() && path.join("Cargo.toml").is_file() {
                 pkg_dirs.push(path);
@@ -41,9 +38,7 @@ pub(crate) fn check_verin_crates_enable_verus(repo_root: &Path) -> Result<(), St
         pkg_dirs.sort();
 
         for pkg_dir in pkg_dirs {
-            let Some(dir_name) = pkg_dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
+            let dir_name = pkg_dir.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
             pkg_targets.push((format!("{root}/{dir_name}"), pkg_dir));
         }
     }
@@ -177,12 +172,7 @@ impl VerinScopeGraph {
     }
 
     fn is_non_forwarding_macro_path(&self, path: &syn::Path) -> bool {
-        path.leading_colon.is_none()
-            && path.segments.len() == 1
-            && self
-                .macro_forwards
-                .get(&unraw_ident(&path.segments[0].ident))
-                .is_some_and(|&forwards| !forwards)
+        path.get_ident().is_some_and(|id| self.is_non_forwarding_macro_name(&unraw_ident(id)))
     }
 
     fn is_non_forwarding_macro_name(&self, name: &str) -> bool {
@@ -337,9 +327,10 @@ impl VerinScopeGraph {
                 eval_verin_unresolved_suffix_fallback(&segs[super_count..], local_name, &mut delta);
                 return delta;
             }
-            if let [head, rest @ ..] = segs.as_slice()
-                && let Some(targets) = self.nodes[mod_id].scope.mod_edges.get(*head)
+            if let Some(targets) =
+                segs.first().and_then(|head| self.nodes[mod_id].scope.mod_edges.get(*head))
             {
+                let rest = &segs[1..];
                 self.eval_from_nodes(mod_id, targets.clone(), rest, local_name, &mut delta);
                 eval_verin_unresolved_suffix_fallback(rest, local_name, &mut delta);
                 return delta;
@@ -455,12 +446,7 @@ fn eval_verin_multi_in_ns(
                 delta.insert_all_attrs();
             }
         }
-        [root, item] if source.crates.contains(*root) && VERIN_ATTR_MACROS.contains(item) => {
-            if let Some(alias) = local_name {
-                delta.attrs.insert(alias.to_owned());
-            }
-        }
-        [root, "prelude", item]
+        [root, item] | [root, "prelude", item]
             if source.crates.contains(*root) && VERIN_ATTR_MACROS.contains(item) =>
         {
             if let Some(alias) = local_name {
@@ -534,12 +520,9 @@ fn eval_direct_verin_binding(
                 delta.insert_all_attrs();
             }
         }
-        [root, item] if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) => {
-            if let Some(alias) = local_name {
-                delta.attrs.insert(alias.to_owned());
-            }
-        }
-        [root, "prelude", item] if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) => {
+        [root, item] | [root, "prelude", item]
+            if is_verin_root(root) && VERIN_ATTR_MACROS.contains(item) =>
+        {
             if let Some(alias) = local_name {
                 delta.attrs.insert(alias.to_owned());
             }
@@ -944,10 +927,11 @@ fn item_uses_verin(item: &syn::Item, env: VerinEnv<'_>) -> bool {
             }
             if let Some((_, mod_items)) = &m.content {
                 let name = unraw_ident(&m.ident);
-                if let Some(&child_id) = env.graph.nodes[env.mod_id].inline_children.get(&name) {
-                    let child_env = VerinEnv { graph: env.graph, mod_id: child_id };
-                    return items_use_verin(mod_items, child_env);
-                }
+                let child_env = env.graph.nodes[env.mod_id]
+                    .inline_children
+                    .get(&name)
+                    .map_or(env, |&child_id| VerinEnv { graph: env.graph, mod_id: child_id });
+                return items_use_verin(mod_items, child_env);
             }
             false
         }
@@ -1034,7 +1018,7 @@ fn load_verin_module_files(
         } else if let Some((mod_file, is_path_attr)) =
             resolve_out_of_line_mod_file(m, path_attr_dir, submod_dir)
         {
-            let canonical = fs::canonicalize(&mod_file).unwrap_or_else(|_| mod_file.clone());
+            let canonical = crate::canonical_or_original(&mod_file);
             if !visited_files.insert(canonical) {
                 continue;
             }
@@ -1094,7 +1078,7 @@ fn crate_src_uses_verin_macros(src_dir: &Path) -> Result<bool, String> {
     }
 
     for entry_file in ordered_roots {
-        let canonical = fs::canonicalize(&entry_file).unwrap_or_else(|_| entry_file.clone());
+        let canonical = crate::canonical_or_original(&entry_file);
         if !visited_files.insert(canonical) {
             continue;
         }

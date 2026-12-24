@@ -92,12 +92,8 @@ fn collect_doc_ref_markdown_files(repo_root: &Path) -> Result<Vec<PathBuf>, Stri
         if !dir.is_dir() {
             continue;
         }
-        let entries = fs::read_dir(&dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
         let mut dir_md = Vec::new();
-        for entry in entries {
-            let entry = entry
-                .map_err(|err| format!("failed to read entry in `{}`: {err}", dir.display()))?;
+        for entry in crate::read_dir_entries(&dir)? {
             let path = entry.path();
             if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("md") {
                 dir_md.push(path);

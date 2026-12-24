@@ -735,7 +735,7 @@ fn collect_pub_traits_in_file(
     reexports: &mut CrateExportGraph,
     out: &mut Vec<DiscoveredPubTrait>,
 ) -> Result<CfgExpr, String> {
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let canonical = crate::canonical_or_original(file);
     if !active_stack.insert(canonical.clone()) {
         return Ok(CfgExpr::False);
     }
@@ -1045,7 +1045,7 @@ fn collect_sim_impls_in_file(
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let canonical = crate::canonical_or_original(file);
     if !active_stack.insert(canonical.clone()) {
         return Ok(());
     }
@@ -1287,7 +1287,7 @@ fn collect_sim_impls_in_included_file(
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
 ) -> Result<(), String> {
-    let canonical = fs::canonicalize(inc_file).unwrap_or_else(|_| inc_file.to_path_buf());
+    let canonical = crate::canonical_or_original(inc_file);
     if !active_stack.insert(canonical.clone()) {
         return Ok(());
     }

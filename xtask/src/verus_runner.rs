@@ -452,7 +452,7 @@ fn read_local_verus_version(dir: &Path) -> Result<String, String> {
 }
 
 fn validate_verus_dir_version(dir: &Path, pinned_version: &str) -> Result<PathBuf, String> {
-    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical = crate::canonical_or_original(dir);
     let local_version = read_local_verus_version(&canonical)?;
     if local_version != pinned_version {
         return Err(format!(

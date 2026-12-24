@@ -138,10 +138,7 @@ pub(crate) fn check_external_test_layout(repo_root: &Path) -> Result<(), String>
         if !dir.is_dir() {
             continue;
         }
-        let entries = fs::read_dir(&dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("failed to read entry: {err}"))?;
+        for entry in crate::read_dir_entries(&dir)? {
             if entry.path().is_dir() {
                 pkg_dirs.push(entry.path());
             }
@@ -171,11 +168,8 @@ pub(crate) fn check_external_test_layout(repo_root: &Path) -> Result<(), String>
 
         let tests_dir = pkg_dir.join("tests");
         if tests_dir.is_dir() {
-            let entries = fs::read_dir(&tests_dir)
-                .map_err(|err| format!("failed to read `{}`: {err}", tests_dir.display()))?;
             let mut flat_rs = Vec::new();
-            for entry in entries {
-                let entry = entry.map_err(|err| format!("failed to read entry: {err}"))?;
+            for entry in crate::read_dir_entries(&tests_dir)? {
                 let path = entry.path();
                 if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
                     flat_rs.push(path);

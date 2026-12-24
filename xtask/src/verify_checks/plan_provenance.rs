@@ -283,16 +283,16 @@ fn is_commit_ancestor_of_head(
     repo_root: &Path,
     oid: &GitOid,
 ) -> Result<bool, String> {
-    let output = run_git_output(
+    run_git_output(
         git_bin,
         repo_root,
         &["merge-base", "--is-ancestor", oid.as_str(), "HEAD"],
         "git merge-base --is-ancestor",
-    )?;
-    Ok(output.status.success())
+    )
+    .map(|output| output.status.success())
 }
 
-fn resolve_head_ancestor_oids_batch(
+pub(super) fn resolve_head_ancestor_oids_batch(
     git_bin: &str,
     repo_root: &Path,
     oids: &[&GitOid],

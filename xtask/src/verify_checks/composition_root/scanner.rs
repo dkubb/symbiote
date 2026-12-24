@@ -51,7 +51,7 @@ pub(super) fn scan_file_for_concrete_ports(
     observed_allowances: &mut BTreeSet<(String, String)>,
     observed_port_impls: &mut Vec<ObservedPortImpl>,
 ) -> Result<(), String> {
-    let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let canonical = crate::canonical_or_original(file);
     if !active_stack.insert(canonical.clone()) {
         return Ok(());
     }
@@ -1082,7 +1082,7 @@ fn scan_macro_for_concrete_ports(
     if let Some(inc_file) =
         resolve_include_macro_file_strict(mac, ctx.file_dir, ctx.pkg_dir, ctx.source_file)?
     {
-        let canonical = fs::canonicalize(&inc_file).unwrap_or_else(|_| inc_file.clone());
+        let canonical = crate::canonical_or_original(&inc_file);
         if !ctx.active_stack.insert(canonical.clone()) {
             return Ok(());
         }

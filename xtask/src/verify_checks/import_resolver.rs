@@ -974,7 +974,7 @@ impl ImportScope {
             else {
                 continue;
             };
-            let canonical = fs::canonicalize(&inc_file).unwrap_or_else(|_| inc_file.clone());
+            let canonical = crate::canonical_or_original(&inc_file);
             if !active_includes.insert(canonical.clone()) {
                 continue;
             }

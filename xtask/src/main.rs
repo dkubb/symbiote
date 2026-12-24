@@ -23,13 +23,15 @@ use std::process::ExitCode;
 use dst_cov::{
     aggregate_dst_coverage_by_crate, is_negative_numeric_value, plan_dst_coverage_run_args,
 };
+pub(crate) use hygiene::{
+    canonical_or_original, collect_files, parse_workspace_dependencies, read_dir_entries,
+};
 #[cfg(test)]
 use hygiene::{
     check_no_python, check_rust_hygiene, check_tcb_manifest, check_tier0_isolation,
     contains_identifier_word, find_forbidden_tier0_manifest_dep, find_rust_hygiene_violations,
     has_python_shebang, is_python_program,
 };
-pub(crate) use hygiene::{collect_files, parse_workspace_dependencies};
 #[cfg(test)]
 use runner::{
     ISOLATED_LIB_CHECK_FEATURES, UNIFIED_CHECK_FEATURES, collect_isolated_manifest_features,

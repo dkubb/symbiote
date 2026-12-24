@@ -64,10 +64,7 @@ pub(crate) fn check_skills_artifacts(repo_root: &Path) -> Result<(), String> {
     };
 
     let mut subdirs = Vec::new();
-    let entries = fs::read_dir(&skills_dir)
-        .map_err(|err| format!("failed to read `{}`: {err}", skills_dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read skills entry: {err}"))?;
+    for entry in crate::read_dir_entries(&skills_dir)? {
         let path = entry.path();
         if path.is_dir() {
             subdirs.push(path);
@@ -76,40 +73,7 @@ pub(crate) fn check_skills_artifacts(repo_root: &Path) -> Result<(), String> {
     subdirs.sort();
 
     for subdir in subdirs {
-        let dir_name = skill_dir_name(&subdir)?;
-        if !SKILL_DIR_NAME_RE.is_match(dir_name) {
-            return Err(format!(
-                "skill directory `{dir_name}` must start with `symbiote-` and use lowercase hyphenated names"
-            ));
-        }
-
-        let skill_md = subdir.join("SKILL.md");
-        if !skill_md.is_file() {
-            return Err(format!(
-                "skill directory `{dir_name}` is missing `{}`",
-                skill_md.display()
-            ));
-        }
-        let content = fs::read_to_string(&skill_md)
-            .map_err(|err| format!("failed to read `{}`: {err}", skill_md.display()))?;
-        let frontmatter = parse_skill_frontmatter(&content)
-            .map_err(|err| format!("invalid frontmatter in `{}`: {err}", skill_md.display()))?;
-        if frontmatter.name != dir_name {
-            return Err(format!(
-                "skill frontmatter `name: {}` does not match directory `{dir_name}` in `{}`",
-                frontmatter.name,
-                skill_md.display(),
-            ));
-        }
-        if let Some(readme) = &readme_content {
-            let expected_entry = format!("{dir_name}/SKILL.md");
-            if !readme.contains(&expected_entry) {
-                return Err(format!(
-                    "skill `{dir_name}` (`{expected_entry}`) is missing from `{}`",
-                    readme_path.display(),
-                ));
-            }
-        }
+        validate_skill_subdir(&subdir, &readme_path, readme_content.as_deref())?;
     }
 
     let mut md_files = Vec::new();
@@ -134,6 +98,45 @@ pub(crate) fn check_skills_artifacts(repo_root: &Path) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+pub(super) fn validate_skill_subdir(
+    subdir: &Path,
+    readme_path: &Path,
+    readme_content: Option<&str>,
+) -> Result<(), String> {
+    let dir_name = skill_dir_name(subdir)?;
+    if !SKILL_DIR_NAME_RE.is_match(dir_name) {
+        return Err(format!(
+            "skill directory `{dir_name}` must start with `symbiote-` and use lowercase hyphenated names"
+        ));
+    }
+
+    let skill_md = subdir.join("SKILL.md");
+    if !skill_md.is_file() {
+        return Err(format!("skill directory `{dir_name}` is missing `{}`", skill_md.display()));
+    }
+    let content = fs::read_to_string(&skill_md)
+        .map_err(|err| format!("failed to read `{}`: {err}", skill_md.display()))?;
+    let frontmatter = parse_skill_frontmatter(&content)
+        .map_err(|err| format!("invalid frontmatter in `{}`: {err}", skill_md.display()))?;
+    if frontmatter.name != dir_name {
+        return Err(format!(
+            "skill frontmatter `name: {}` does not match directory `{dir_name}` in `{}`",
+            frontmatter.name,
+            skill_md.display(),
+        ));
+    }
+    if let Some(readme) = readme_content {
+        let expected_entry = format!("{dir_name}/SKILL.md");
+        if !readme.contains(&expected_entry) {
+            return Err(format!(
+                "skill `{dir_name}` (`{expected_entry}`) is missing from `{}`",
+                readme_path.display(),
+            ));
+        }
+    }
     Ok(())
 }
 

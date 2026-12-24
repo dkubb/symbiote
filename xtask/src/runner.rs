@@ -144,10 +144,7 @@ pub(crate) fn discover_package_dirs(repo_root: &Path) -> Result<Vec<PathBuf>, St
         if !dir.is_dir() {
             continue;
         }
-        let entries = fs::read_dir(&dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
+        for entry in crate::read_dir_entries(&dir)? {
             dirs.push(entry.path());
         }
     }
