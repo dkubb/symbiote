@@ -63,7 +63,7 @@ fn run_with_program(
     extra_args: &[String],
     cargo_program: &OsStr,
     extra_envs: &[(OsString, OsString)],
-    out: &mut impl io::Write,
+    out: &mut dyn io::Write,
 ) -> Result<(), String> {
     let config = parse_args(extra_args)?;
     let isolated_dir = repo_root.join("target").join(ISOLATED_TARGET_SUBDIR);
