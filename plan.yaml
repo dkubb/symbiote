@@ -351,10 +351,14 @@ tasks:
 - id: T-HARDEN-KERNEL-SPLICES-LINEAGE-REVISIONS-REFUSALS
   title: Harden symbiote-kernel splice exits, dependency lineage, cached contributions, revisions, and refusal precedence
   description: 'Maturity: publishable. Unify nested splice ancestor exit, terminal-target, and exit-fanout walks into one Verus-verified ContinuationArena exit-places/reservation derivation; add Verus-verified dependency-only filtering and dependency_source classification across context joins and apply paths; encapsulate CachedContributions behind a store-validated capability accessor; separate SessionRevision (proved monotonic advance) from ScopeRevision (with structural event, reader set, and proved cite); and add Verus-verified typed refusal-precedence admission rules adapted to JobLifecycle and per-session late notification limits. Keep uncovered 4-axis counts from growing. Pass cargo xtask ci, cargo xtask coverage --floor, cargo xtask deny, and cargo xtask verify.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-HARDEN-CONTEXT-EXACT-BYTES-AND-BOUNDED-SLICES
+  git_branch: dkubb/change/kernel-splices-lineage-revisions-refusals
+  git_base_revision: 7582b50e34dc7ba1e02c3dae1c4f8e197e42df1a
+  git_head_revision: 06d5a979801420959deabb7fa4081d19e046cf61
+  evidence: 'Hardened symbiote-kernel across five atomic commits: unified nested splice exits/terminals/fanout behind Verus-proved ContinuationArena ancestry and exit_places/exit_reservation; unified all five manual dependency filters behind Verus-proved dependencies and dependency_source; encapsulated cached context provenance behind store-checked CachedContributions; separated SessionRevision and ScopeRevision with proved monotonic advance and splice citations; and added Verus-proved job_rules refusal precedence adapted to JobLifecycle and per-session late notification limits. Verified with symbiote-kernel tests (306/306), clippy, cargo-verus (677 verified, 0 errors), 4-axis coverage (100.00% on all new/modified modules, 0 uncovered growth), cargo xtask verify, and cargo xtask commit-msg.'
 - id: T-HARDEN-PETRI-FRESH-IDS-AND-TOKEN-REMOVAL
   title: Speed up symbiote-petri fresh ID allocation to O(N) and remove fired tokens in one pass
   description: 'Maturity: publishable. Replace the quadratic recursive collect_fresh_u16_in_range + slice_contains_u16 in symbiote-petri::allocate_fresh_u16_ids with a Verus-verified O(max_id + existing.len()) used-IDs boolean lookup table and iterative scan (with lowest-free-IDs property test), and add Marking::without(&BTreeSet<(PlaceId, usize)>) so PetriNet::fire removes validated tokens in one pass instead of grouping, sorting, and reverse-removing indices. Keep uncovered 4-axis counts from growing. Pass cargo xtask ci, cargo xtask coverage --floor, cargo xtask deny, and cargo xtask verify.'
