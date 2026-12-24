@@ -18,6 +18,8 @@ mod fs_hostile;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/gemini_chaos.rs"]
 mod gemini_chaos;
+#[path = "sim_scenarios/kernel_fuzz.rs"]
+mod kernel_fuzz;
 #[cfg(all(feature = "adapters", unix))]
 #[path = "sim_scenarios/runner_contract.rs"]
 mod runner_contract;
