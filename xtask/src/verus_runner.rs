@@ -655,8 +655,8 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-petri/src/proofs.rs",
-        fn_name: "slice_contains_u16",
-        ensures: "out <==> (exists | i : int | 0 <= i < haystack @. len () && (# [trigger] haystack @ [i]) == needle)",
+        fn_name: "used_ids",
+        ensures: "used @. len () == max_id as int + 1 , forall | id : int | 0 <= id <= max_id ==> ((# [trigger] used @ [id]) <==> (exists | i : int | 0 <= i < existing @. len () && (# [trigger] existing @ [i]) as int == id))",
     },
     ExportedHelperEnsures {
         rel_path: "crates/symbiote-event-log/src/log.rs",

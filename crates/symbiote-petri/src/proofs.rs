@@ -1,5 +1,6 @@
 //! Verus-verified structural kernels and formal proofs for `symbiote-petri`.
 
+use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Map, Seq, int, nat, old};
@@ -463,38 +464,40 @@ verin::verus! {
         };
     }
 
-    /// Check whether `needle` appears in `haystack[lo..hi]` with logarithmic stack depth.
-    fn contains_in_range(haystack: &[u16], lo: usize, hi: usize, needle: u16) -> (out: bool)
-        requires
-            lo <= hi <= haystack@.len(),
+    /// Mark in a table of `0..=max_id` which IDs appear in `existing`.
+    ///
+    /// One pass over `existing`, so that a search for fresh IDs does not scan it again for
+    /// each candidate.
+    pub(crate) fn used_ids(existing: &[u16], max_id: u16) -> (used: Vec<bool>)
         ensures
-            out <==> (
-                exists|i: int| lo <= i < hi && (#[trigger] haystack@[i]) == needle
-            ),
-        decreases hi - lo,
+            used@.len() == max_id as int + 1,
+            forall|id: int|
+                0 <= id <= max_id ==> ((#[trigger] used@[id]) <==> (
+                    exists|i: int| 0 <= i < existing@.len() && (#[trigger] existing@[i]) as int == id
+                )),
     {
-        let len = hi - lo;
-        if len == 0 {
-            return false;
+        let mut used = vec![false; usize::from(max_id) + 1];
+        let mut idx = 0;
+        while idx < existing.len()
+            invariant
+                idx <= existing@.len(),
+                used@.len() == max_id as int + 1,
+                forall|id: int|
+                    0 <= id <= max_id ==> ((#[trigger] used@[id]) <==> (
+                        exists|i: int| 0 <= i < idx && (#[trigger] existing@[i]) as int == id
+                    )),
+            decreases existing@.len() - idx,
+        {
+            let id = existing[idx];
+            if id <= max_id {
+                used[usize::from(id)] = true;
+            }
+            proof {
+                assert(existing@[idx as int] == id);
+            }
+            idx += 1;
         }
-        if len == 1 {
-            return haystack[lo] == needle;
-        }
-        let mid = lo + len / 2;
-        if contains_in_range(haystack, lo, mid, needle) {
-            return true;
-        }
-        contains_in_range(haystack, mid, hi, needle)
-    }
-
-    /// Check whether `needle` appears anywhere in `haystack`.
-    pub(crate) fn slice_contains_u16(haystack: &[u16], needle: u16) -> (out: bool)
-        ensures
-            out <==> (
-                exists|i: int| 0 <= i < haystack@.len() && (#[trigger] haystack@[i]) == needle
-            ),
-    {
-        contains_in_range(haystack, 0, haystack.len(), needle)
+        used
     }
 
     /// Specification predicate: all elements in `ids` lie in `1..=max_id`, are strictly
@@ -521,23 +524,6 @@ verin::verus! {
             } else {
                 tail + 1
             }
-        }
-    }
-
-    /// Prove that `spec_fresh_count_in_range` splits additively across `[lo..=mid]` and `[mid+1..=hi]`.
-    proof fn lemma_fresh_count_split(existing: Seq<u16>, lo: int, mid: int, hi: int)
-        requires
-            lo <= mid < hi,
-        ensures
-            spec_fresh_count_in_range(existing, lo, hi)
-                == spec_fresh_count_in_range(existing, lo, mid)
-                    + spec_fresh_count_in_range(existing, mid + 1, hi),
-        decreases mid - lo,
-    {
-        if lo < mid {
-            lemma_fresh_count_split(existing, lo + 1, mid, hi);
-        } else {
-            assert(spec_fresh_count_in_range(existing, lo + 1, mid) == 0);
         }
     }
 
@@ -636,56 +622,6 @@ verin::verus! {
         }
     }
 
-    /// Collect up to `target_count` fresh `u16` IDs from `[lo..=hi]` disjoint from `existing`.
-    fn collect_fresh_u16_in_range(
-        existing: &[u16],
-        lo: u16,
-        hi: u16,
-        target_count: usize,
-        max_id: u16,
-        out: &mut Vec<u16>,
-    )
-        requires
-            1 <= lo <= hi <= max_id,
-            old(out)@.len() <= target_count,
-            spec_fresh_ids(old(out)@, existing@, max_id),
-            forall|k: int| 0 <= k < old(out)@.len() ==> (#[trigger] old(out)@[k]) < lo,
-        ensures
-            forall|k: int| 0 <= k < old(out)@.len()
-                ==> (#[trigger] final(out)@[k]) == old(out)@[k],
-            forall|k: int| old(out)@.len() <= k < final(out)@.len()
-                ==> lo <= (#[trigger] final(out)@[k]),
-            final(out)@.len() <= target_count,
-            final(out)@.len() >= old(out)@.len(),
-            final(out)@.len() == if old(out)@.len() + spec_fresh_count_in_range(existing@, lo as int, hi as int) <= target_count as nat {
-                old(out)@.len() + spec_fresh_count_in_range(existing@, lo as int, hi as int)
-            } else {
-                target_count as nat
-            },
-            spec_fresh_ids(final(out)@, existing@, max_id),
-            forall|k: int| 0 <= k < final(out)@.len() ==> (#[trigger] final(out)@[k]) <= hi,
-        decreases hi - lo,
-    {
-        if out.len() == target_count {
-            return;
-        }
-        if lo == hi {
-            proof {
-                assert(spec_fresh_count_in_range(existing@, lo as int + 1, hi as int) == 0);
-            }
-            if !slice_contains_u16(existing, lo) {
-                out.push(lo);
-            }
-            return;
-        }
-        let mid = lo + (hi - lo) / 2;
-        proof {
-            lemma_fresh_count_split(existing@, lo as int, mid as int, hi as int);
-        }
-        collect_fresh_u16_in_range(existing, lo, mid, target_count, max_id, out);
-        collect_fresh_u16_in_range(existing, mid + 1, hi, target_count, max_id, out);
-    }
-
     /// Allocate up to `count` fresh strictly increasing IDs in `1..=max_id` disjoint from `existing`,
     /// returning exactly `count` IDs whenever `existing.len() + count <= max_id`.
     pub(crate) fn allocate_fresh_u16_ids(
@@ -706,7 +642,28 @@ verin::verus! {
             spec_fresh_ids(out@, existing@, max_id),
     {
         let mut fresh = Vec::with_capacity(count.min(usize::from(max_id)));
-        collect_fresh_u16_in_range(existing, 1, max_id, count, max_id, &mut fresh);
+        let used = used_ids(existing, max_id);
+        let mut id = 0;
+        while id < max_id && fresh.len() < count
+            invariant
+                id <= max_id,
+                used@.len() == max_id as int + 1,
+                forall|other: int|
+                    0 <= other <= max_id ==> ((#[trigger] used@[other]) <==> (
+                        exists|i: int| 0 <= i < existing@.len() && (#[trigger] existing@[i]) as int == other
+                    )),
+                fresh@.len() <= count,
+                fresh@.len() + spec_fresh_count_in_range(existing@, id as int + 1, max_id as int)
+                    == spec_fresh_count_in_range(existing@, 1, max_id as int),
+                spec_fresh_ids(fresh@, existing@, max_id),
+                forall|k: int| 0 <= k < fresh@.len() ==> (#[trigger] fresh@[k]) <= id,
+            decreases max_id - id,
+        {
+            id += 1;
+            if !used[usize::from(id)] {
+                fresh.push(id);
+            }
+        }
         proof {
             lemma_fresh_count_lower_bound(existing@, 1, max_id as int);
         }
@@ -1483,3 +1440,7 @@ verin::verus! {
 #[cfg(test)]
 #[path = "../tests/unit/proofs.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/proofs.rs"]
+mod proptests;
