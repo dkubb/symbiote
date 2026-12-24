@@ -60,11 +60,9 @@ Rules:
   CLI parsing, and syscall or FFI arguments and returns). Parse valid inputs
   immediately at the boundary into constrained `verin` or smart-constructor
   domain types and carry those typed witnesses throughout the inner system
-  without unwrapping back to raw primitives until egress. Audit today via
+  without unwrapping back to raw primitives until egress. Audit via
   `cargo xtask primitive-audit` (report-only by default, with `--strict` as an
-  opt-in burn-down target); blocking `--strict` workspace enforcement with
-  allowlists restricted to explicit boundary modules is
-  `planned (T-TEST-COVERAGE-100-BURNDOWN)`.
+  opt-in burn-down mode).
 - Enforce **Verus constraint completeness** via `state-space-minimization` and
   `state-space-minimization-formal` (pre-context during authoring and
   post-context during trailing audits):
