@@ -1,6 +1,8 @@
 //! Opt-in DST-only LLVM-cov runner (`cargo xtask dst-cov`).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -423,12 +425,62 @@ pub(crate) fn plan_dst_coverage_run_args(extra_args: &[String]) -> Result<Vec<St
 }
 
 pub(crate) fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    let mut stdout = io::stdout();
+    run_dst_coverage_with(repo_root, extra_args, "cargo", &mut stdout)
+}
+
+fn format_dst_coverage_table(rows: &[(String, domain::CoverageTotals)]) -> Result<String, String> {
+    let mut total = domain::CoverageTotals::default();
+    let mut out = String::new();
+    let _ =
+        writeln!(out, "=== DST-ONLY PRODUCTION COVERAGE (symbiote-sim --test sim_scenarios) ===");
+    let _ = writeln!(out, "{:<24} {:>10} {:>10} {:>10}", "Crate", "Regions", "Functions", "Lines");
+    let _ = writeln!(out, "{}", "-".repeat(58));
+    for (name, counts) in rows {
+        total = total
+            .checked_add(*counts)
+            .ok_or_else(|| "DST llvm-cov coverage totals overflowed u64".to_owned())?;
+        let _ = writeln!(
+            out,
+            "{:<24} {:>10} {:>10} {:>10}",
+            name,
+            counts.axis(domain::CoverageAxis::Regions).format_dst_pct(),
+            counts.axis(domain::CoverageAxis::Functions).format_dst_pct(),
+            counts.axis(domain::CoverageAxis::Lines).format_dst_pct(),
+        );
+    }
+    let _ = writeln!(out, "{}", "-".repeat(58));
+    let total_lines = total.axis(domain::CoverageAxis::Lines);
+    let _ = writeln!(
+        out,
+        "{:<24} {:>10} {:>10} {:>10}  (lines: {}/{})",
+        "TOTAL",
+        total.axis(domain::CoverageAxis::Regions).format_dst_pct(),
+        total.axis(domain::CoverageAxis::Functions).format_dst_pct(),
+        total_lines.format_dst_pct(),
+        total_lines.covered_count(),
+        total_lines.total_count(),
+    );
+    Ok(out)
+}
+
+fn run_dst_coverage_with(
+    repo_root: &Path,
+    extra_args: &[String],
+    cargo_program: &str,
+    out: &mut dyn io::Write,
+) -> Result<(), String> {
     let target_dir = repo_root.join("target").join("dst-cov");
     let target_env = target_dir.to_string_lossy().into_owned();
 
     let run_args = plan_dst_coverage_run_args(extra_args)?;
     let run_arg_refs: Vec<&str> = run_args.iter().map(String::as_str).collect();
-    run_status(repo_root, "cargo", &run_arg_refs, &[("CARGO_TARGET_DIR", target_env.clone())])?;
+    run_status(
+        repo_root,
+        cargo_program,
+        &run_arg_refs,
+        &[("CARGO_TARGET_DIR", target_env.clone())],
+    )?;
 
     let report_args = [
         "llvm-cov",
@@ -438,7 +490,7 @@ pub(crate) fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Resul
         "--ignore-filename-regex",
         r"(crates/symbiote-sim/|apps/|tests/|\.tools/)",
     ];
-    let output = Command::new("cargo")
+    let output = Command::new(cargo_program)
         .current_dir(repo_root)
         .env("CARGO_TARGET_DIR", &target_env)
         .args(report_args)
@@ -454,32 +506,12 @@ pub(crate) fn run_dst_coverage(repo_root: &Path, extra_args: &[String]) -> Resul
     })?;
 
     let rows = aggregate_dst_coverage_by_crate(&stdout)?;
-    let mut total = domain::CoverageTotals::default();
-    println!("=== DST-ONLY PRODUCTION COVERAGE (symbiote-sim --test sim_scenarios) ===");
-    println!("{:<24} {:>10} {:>10} {:>10}", "Crate", "Regions", "Functions", "Lines");
-    println!("{}", "-".repeat(58));
-    for (name, counts) in &rows {
-        total = total
-            .checked_add(*counts)
-            .ok_or_else(|| "DST llvm-cov coverage totals overflowed u64".to_owned())?;
-        println!(
-            "{:<24} {:>10} {:>10} {:>10}",
-            name,
-            counts.axis(domain::CoverageAxis::Regions).format_dst_pct(),
-            counts.axis(domain::CoverageAxis::Functions).format_dst_pct(),
-            counts.axis(domain::CoverageAxis::Lines).format_dst_pct(),
-        );
-    }
-    println!("{}", "-".repeat(58));
-    let total_lines = total.axis(domain::CoverageAxis::Lines);
-    println!(
-        "{:<24} {:>10} {:>10} {:>10}  (lines: {}/{})",
-        "TOTAL",
-        total.axis(domain::CoverageAxis::Regions).format_dst_pct(),
-        total.axis(domain::CoverageAxis::Functions).format_dst_pct(),
-        total_lines.format_dst_pct(),
-        total_lines.covered_count(),
-        total_lines.total_count(),
-    );
+    let rendered = format_dst_coverage_table(&rows)?;
+    out.write_all(rendered.as_bytes())
+        .map_err(|err| format!("failed to write DST coverage report: {err}"))?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/dst_cov.rs"]
+mod tests;
