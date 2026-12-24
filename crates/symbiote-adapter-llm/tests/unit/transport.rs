@@ -2154,6 +2154,67 @@ mod threaded_http_transport_spawner {
             );
             assert!(matches!(explicit_exhausted, Err(TransportError::TimedOut(_))));
 
+            // 4) Zero initial budget, insecure endpoint, and tight stdin cap on ManualClock.
+            let zero_budget = super::super::prepare_curl_dispatch_with_clock(
+                &ProgramName::CURL,
+                &req,
+                Some(cap),
+                Some(0),
+                started3,
+                clk3.as_ref(),
+                &mut || {},
+            );
+            assert!(matches!(zero_budget, Err(TransportError::TimedOut(_))));
+
+            if let (Ok(http_url), Ok(token)) = (
+                EndpointUrl::from_str("http://remote.example.com/v1/responses"),
+                BearerToken::try_new("secret-token".to_owned()),
+            ) {
+                let insecure_req = HttpRequest {
+                    url: http_url,
+                    headers: HttpHeaders::for_json_request(Some(token)),
+                    body: req.body.clone(),
+                    timeout_secs: req.timeout_secs,
+                };
+                assert_eq!(
+                    super::super::prepare_curl_dispatch_with_clock(
+                        &ProgramName::CURL,
+                        &insecure_req,
+                        Some(cap),
+                        None,
+                        started3,
+                        clk3.as_ref(),
+                        &mut || {},
+                    ),
+                    Err(TransportError::InsecureAuthorizationEndpoint)
+                );
+                assert_eq!(
+                    super::super::build_curl_command_spec_with_limit(
+                        &ProgramName::CURL,
+                        &insecure_req,
+                        1,
+                    ),
+                    Err(TransportError::InsecureAuthorizationEndpoint)
+                );
+            }
+            assert!(matches!(
+                super::super::build_curl_command_spec_with_limit(&ProgramName::CURL, &req, 1),
+                Err(TransportError::RequestBodyTooLarge { max: 1, .. })
+            ));
+            assert!(matches!(
+                super::super::prepare_curl_dispatch_with_clock_and_limit(
+                    &ProgramName::CURL,
+                    &req,
+                    Some(cap),
+                    None,
+                    started3,
+                    clk3.as_ref(),
+                    &mut || {},
+                    1,
+                ),
+                Err(TransportError::RequestBodyTooLarge { max: 1, .. })
+            ));
+
             let mut curl = CurlHttpTransport::new(CurlCeilingSpyRunner {
                 ceiling: Some(cap),
                 ..Default::default()

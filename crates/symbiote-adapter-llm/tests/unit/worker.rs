@@ -723,6 +723,16 @@ mod open_responses_worker_port {
                 Some(WorkerReport::Failed { job: sync_jid(9), reason: FailureKind::TimedOut })
             );
 
+            // Double-cancel and FenceRetired on MatrixSyncTransport cover pre-execution cancel merge.
+            assert_eq!(worker.dispatch(sync_job_with_deadline(11, None, "fence")), Ok(()));
+            assert_eq!(worker.poll_report(), Some(WorkerReport::Started { job: sync_jid(11) }));
+            worker.send_cancel(sync_jid(11), CancelSignal::FenceRetired);
+            worker.send_cancel(sync_jid(11), CancelSignal::FenceRetired);
+            assert_eq!(
+                worker.poll_report(),
+                Some(WorkerReport::Failed { job: sync_jid(11), reason: FailureKind::Cancelled })
+            );
+
             let long_path = "a".repeat(2044 - "https://example.com/".len());
             if let Ok(long_url) = EndpointUrl::from_str(&format!("https://example.com/{long_path}"))
                 && let Ok(model) = ModelName::from_str("gpt-5.4")
@@ -4036,7 +4046,8 @@ mod concurrent_open_responses_worker_port {
                 let mut h17 = MatrixHttpHandle::new(Arc::clone(&clock));
                 h17.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
                 h17.cancels.push_back((0, Err(TransportError::IoFailed("busy".to_owned()))));
-                h17.stop_statuses.push_back((3_000, HttpStopStatus::ConfirmedWithResponse(resp)));
+                h17.stop_statuses
+                    .push_back((3_000, HttpStopStatus::ConfirmedWithResponse(resp.clone())));
                 worker.spawner_mut().outcomes.push_back(Ok(h17));
                 assert_eq!(
                     worker.dispatch(matrix_job_with_deadline(17, None, "u-resp-exp")),
@@ -4054,6 +4065,22 @@ mod concurrent_open_responses_worker_port {
                         reason: FailureKind::TimedOut,
                     })
                 );
+
+                // Cancel succeeds while the response already arrived on poll_stop_status.
+                let mut h18 = MatrixHttpHandle::new(Arc::clone(&clock));
+                h18.cancels.push_back((0, Ok(())));
+                h18.stop_statuses.push_back((0, HttpStopStatus::ConfirmedWithResponse(resp)));
+                worker.spawner_mut().outcomes.push_back(Ok(h18));
+                assert_eq!(
+                    worker.dispatch(matrix_job_with_deadline(18, None, "cancel-resp")),
+                    Ok(())
+                );
+                assert_eq!(
+                    worker.poll_report(),
+                    Some(WorkerReport::Started { job: matrix_jid(18) })
+                );
+                worker.send_cancel(matrix_jid(18), CancelSignal::Requested(cancel_event));
+                assert!(matches!(worker.poll_report(), Some(WorkerReport::Succeeded { .. })));
             });
         });
         assert_eq!(checked, Some(()));

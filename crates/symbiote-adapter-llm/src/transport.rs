@@ -40,8 +40,9 @@ use self::curl_codec::{
 };
 #[cfg(test)]
 use self::curl_codec::{
-    build_curl_stdin_config, cli_timeout_from_u16, curl_process_limit, curl_request_budget_ms,
-    encode_curl_stdin_with_limit, parse_curl_stdout, validate_transport_security,
+    build_curl_command_spec_with_limit, build_curl_stdin_config, cli_timeout_from_u16,
+    curl_process_limit, curl_request_budget_ms, encode_curl_stdin_with_limit, parse_curl_stdout,
+    prepare_curl_dispatch_with_clock_and_limit, validate_transport_security,
 };
 use self::ports::adopt_transport_failure_stop_handle;
 #[cfg(test)]
