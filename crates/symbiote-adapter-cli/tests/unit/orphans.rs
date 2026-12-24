@@ -405,16 +405,15 @@ fn observe_orphans_delegates_to_global_pool_soft_limit_observer() {
             self.0 += 1;
         }
     }
-
-    let mut observer = CountObserver(0);
-    super::observe_orphans(&mut observer);
-    assert!(observer.0 <= 1);
-
     struct DefaultOrphan;
     impl super::Orphan for DefaultOrphan {
         fn try_confirm_stopped(&mut self, _failed: super::FailedTries) -> bool {
             true
         }
     }
+
+    let mut observer = CountObserver(0);
+    super::observe_orphans(&mut observer);
+    assert!(observer.0 <= 1);
     assert!(super::Orphan::needs_cleanup(&DefaultOrphan));
 }

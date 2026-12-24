@@ -6989,13 +6989,8 @@ fn kernel_24_per_session_pause_guidance_and_cancellation_stay_isolated_across_re
 
 #[test]
 fn multi_session_isolation_lifecycle_and_replay_guards_reject_invalid_commands() -> TestResult {
-    let p1 = PlaceId::const_new::<1>();
-    let p2 = PlaceId::const_new::<2>();
-    let p3 = PlaceId::const_new::<3>();
     let t1 = TransitionId::const_new::<1>();
-    let t2 = TransitionId::const_new::<2>();
     let g1 = GuardTag::const_new::<1>();
-    let g2 = GuardTag::const_new::<2>();
     let cap = CapabilityId::const_new::<1>();
     let s1 = SessionId::const_new::<1>();
     let s2 = SessionId::const_new::<2>();
@@ -7020,7 +7015,7 @@ fn multi_session_isolation_lifecycle_and_replay_guards_reject_invalid_commands()
         })?,
         Refusal::DomainRejected(KernelError::SessionWorkflowMismatch { session: s2 })
     );
-    drop(d.start(2, wf.clone(), c2, g1)?);
+    drop(d.start(2, wf, c2, g1)?);
 
     // 2. SubmitJob on already-submitted job -> InvalidPhaseTransition; ReportSuccess with another session's context -> ContextOwnedByAnotherSession.
     d.ok(Command::CreateJob {
@@ -7097,9 +7092,21 @@ fn multi_session_isolation_lifecycle_and_replay_guards_reject_invalid_commands()
         ExecutionState::replay(&[start_acc, bad_cancel_ack]),
         Err(KernelError::ReplayLogMismatch(bad_ev))
     );
+    Ok(())
+}
 
-    // 6. Composite transition with 2 input ports (tests CrossSessionTokenMix, SessionNotActive, ContextOwnedByAnotherSession)
-    //    plus guarded-only place for unmatched_guarded_tokens skipping an inactive session.
+#[test]
+fn multi_session_composite_guards_reject_cross_session_and_inactive_entries() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let t1 = TransitionId::const_new::<1>();
+    let g1 = GuardTag::const_new::<1>();
+    let cap = CapabilityId::const_new::<1>();
+    let s1 = SessionId::const_new::<1>();
+    let s2 = SessionId::const_new::<2>();
+    let c1 = ContextId::const_new::<1>();
+    let c2 = ContextId::const_new::<2>();
+
     let child_wf = linear_chain_workflow(1, cap)?;
     let comp_2in_wf = WorkflowNet::try_new(
         PetriNet::try_new(
@@ -7108,7 +7115,7 @@ fn multi_session_isolation_lifecycle_and_replay_guards_reject_invalid_commands()
                 t1,
                 vec![InputPort::dependency(p1, None), InputPort::dependency(p1, None)],
                 vec![p2],
-                child_wf.clone(),
+                child_wf,
             )?],
         )?,
         p1,
@@ -7137,6 +7144,21 @@ fn multi_session_isolation_lifecycle_and_replay_guards_reject_invalid_commands()
         })?,
         Refusal::DomainRejected(KernelError::CrossSessionTokenMix { expected: s1, actual: s2 })
     );
+    Ok(())
+}
+
+#[test]
+fn multi_session_composite_guards_reject_foreign_context_and_inactive_session() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let t1 = TransitionId::const_new::<1>();
+    let g1 = GuardTag::const_new::<1>();
+    let cap = CapabilityId::const_new::<1>();
+    let s1 = SessionId::const_new::<1>();
+    let s2 = SessionId::const_new::<2>();
+    let c1 = ContextId::const_new::<1>();
+    let c2 = ContextId::const_new::<2>();
+    let child_wf = linear_chain_workflow(1, cap)?;
 
     let comp_1in_wf = WorkflowNet::try_new(
         PetriNet::try_new(
@@ -7195,8 +7217,22 @@ fn multi_session_isolation_lifecycle_and_replay_guards_reject_invalid_commands()
             status: symbiote_kernel::SessionStatus::Cancelled,
         })
     );
+    Ok(())
+}
 
-    // 7. Guarded-only place: cancelled session's unmatched token is skipped by unmatched_guarded_tokens.
+#[test]
+fn unmatched_guarded_tokens_skips_cancelled_sessions() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let t1 = TransitionId::const_new::<1>();
+    let t2 = TransitionId::const_new::<2>();
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    let cap = CapabilityId::const_new::<1>();
+    let s1 = SessionId::const_new::<1>();
+    let c1 = ContextId::const_new::<1>();
+
     let guarded_wf = WorkflowNet::try_new(
         PetriNet::try_new(
             vec![p1, p2, p3],
@@ -7223,7 +7259,7 @@ fn multi_session_isolation_lifecycle_and_replay_guards_reject_invalid_commands()
     drop(gd.start(1, guarded_wf, c1, GuardTag::const_new::<9>())?);
     assert_eq!(gd.state.view().unmatched_guarded_tokens().len(), 1);
     gd.ok(Command::CancelSession { session: s1 })?;
-    assert!(gd.state.view().unmatched_guarded_tokens().is_empty());
+    assert_eq!(gd.state.view().unmatched_guarded_tokens().len(), 0);
 
     Ok(())
 }

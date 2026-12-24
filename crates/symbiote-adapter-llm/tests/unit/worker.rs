@@ -4065,8 +4065,25 @@ mod concurrent_open_responses_worker_port {
                         reason: FailureKind::TimedOut,
                     })
                 );
+            });
+        });
+        assert_eq!(checked, Some(()));
+    }
 
-                // Cancel succeeds while the response already arrived on poll_stop_status.
+    #[test]
+    fn concurrent_worker_cancel_confirmed_with_response_succeeds() {
+        use symbiote_runtime::EpochMillis;
+
+        use crate::transport::HttpStopStatus;
+
+        let checked = sample_config(false).zip(matrix_ok_http_response()).map(|(cfg, resp)| {
+            let clock = Arc::new(ManualClock::at_epoch(
+                MonotonicInstant::ZERO,
+                EpochMillis::from_millis(100_000),
+            ));
+            let mut worker = make_matrix_concurrent_worker(cfg, Arc::clone(&clock));
+
+            with_cancel_event(|cancel_event| {
                 let mut h18 = MatrixHttpHandle::new(Arc::clone(&clock));
                 h18.cancels.push_back((0, Ok(())));
                 h18.stop_statuses.push_back((0, HttpStopStatus::ConfirmedWithResponse(resp)));
