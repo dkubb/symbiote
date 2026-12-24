@@ -109,24 +109,33 @@ struct LiveTree {
 
 impl LiveTree {
     fn scan(&mut self, dir: &Path) -> io::Result<Entry> {
-        let dir_meta = fs::metadata(dir)?;
-        let entries = fs::read_dir(dir)?;
-        let mut listing = Listing::new();
-        for item in entries.flatten() {
-            let path = item.path();
-            let meta = item.metadata()?;
-            let entry = if meta.is_dir() {
-                self.scan(&path)?
-            } else {
-                let id = Ident::of(&meta);
-                drop(self.files.insert(id, path));
-                Entry { id, is_dir: false }
-            };
-            let _ = listing.insert(item.file_name(), entry);
-        }
-        let id = Ident::of(&dir_meta);
-        drop(self.dirs.insert(id, listing));
-        Ok(Entry { id, is_dir: true })
+        fs::metadata(dir).and_then(|dir_meta| {
+            fs::read_dir(dir).and_then(|entries| {
+                let mut listing = Listing::new();
+                entries
+                    .flatten()
+                    .try_for_each(|item| {
+                        let path = item.path();
+                        item.metadata().and_then(|meta| {
+                            let entry_res = if meta.is_dir() {
+                                self.scan(&path)
+                            } else {
+                                let id = Ident::of(&meta);
+                                drop(self.files.insert(id, path));
+                                Ok(Entry { id, is_dir: false })
+                            };
+                            entry_res.map(|entry| {
+                                let _ = listing.insert(item.file_name(), entry);
+                            })
+                        })
+                    })
+                    .map(|()| {
+                        let id = Ident::of(&dir_meta);
+                        drop(self.dirs.insert(id, listing));
+                        Entry { id, is_dir: true }
+                    })
+            })
+        })
     }
 }
 
@@ -149,12 +158,23 @@ impl PowerDisk {
     /// Returns an I/O error if `root` cannot be read.
     pub fn mount(root: &Path, order: DirOrder) -> io::Result<Self> {
         let mut live = LiveTree::default();
-        let _root_entry = live.scan(root)?;
-        let mut files = BTreeMap::new();
-        for (&id, path) in &live.files {
-            drop(files.insert(id, fs::read(path)?));
-        }
-        Ok(Self { root: root.to_path_buf(), order, files, dirs: live.dirs, paths: live.files })
+        live.scan(root).and_then(|_root_entry| {
+            let mut files = BTreeMap::new();
+            live.files
+                .iter()
+                .try_for_each(|(&id, path)| {
+                    fs::read(path).map(|bytes| {
+                        drop(files.insert(id, bytes));
+                    })
+                })
+                .map(|()| Self {
+                    root: root.to_path_buf(),
+                    order,
+                    files,
+                    dirs: live.dirs,
+                    paths: live.files,
+                })
+        })
     }
 
     /// Return the directory durability model configured on this disk.
@@ -170,25 +190,30 @@ impl PowerDisk {
     ///
     /// Returns an I/O error if metadata or tree scanning fails.
     pub fn completed(&mut self, file: &File) -> io::Result<()> {
-        let meta = file.metadata()?;
-        let id = Ident::of(&meta);
-        let mut live = LiveTree::default();
-        let _root_entry = live.scan(&self.root)?;
-        if let Some(path) = live.files.get(&id) {
-            drop(self.files.insert(id, fs::read(path)?));
-        }
-        match self.order {
-            DirOrder::Posix => {
-                if let Some(listing) = live.dirs.remove(&id) {
-                    drop(self.dirs.insert(id, listing));
-                }
-            }
-            DirOrder::Journaled => {
-                self.dirs = live.dirs;
-            }
-        }
-        self.paths = live.files;
-        Ok(())
+        file.metadata().and_then(|meta| {
+            let id = Ident::of(&meta);
+            let mut live = LiveTree::default();
+            live.scan(&self.root).and_then(|_root_entry| {
+                let file_sync = live.files.get(&id).map_or(Ok(()), |path| {
+                    fs::read(path).map(|bytes| {
+                        drop(self.files.insert(id, bytes));
+                    })
+                });
+                file_sync.map(|()| {
+                    match self.order {
+                        DirOrder::Posix => {
+                            if let Some(listing) = live.dirs.remove(&id) {
+                                drop(self.dirs.insert(id, listing));
+                            }
+                        }
+                        DirOrder::Journaled => {
+                            self.dirs = live.dirs;
+                        }
+                    }
+                    self.paths = live.files;
+                })
+            })
+        })
     }
 
     /// Sample one legal post-power-loss image of the tree rooted at `self.root`.

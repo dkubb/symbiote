@@ -190,4 +190,30 @@ mod run_power_loss_chaos_track {
             }
         }
     }
+
+    #[test]
+    fn is_corrupt_log_returns_false_for_none_and_non_corrupt_errors() {
+        use symbiote_runtime::{
+            CorruptLogReason, PersistedArtifactKind, StoreError, StoreIoErrorKind, StoreIoOp,
+        };
+
+        assert!(!super::super::is_corrupt_log(
+            None,
+            PersistedArtifactKind::EventLog,
+            CorruptLogReason::MalformedJson,
+        ));
+        assert!(!super::super::is_corrupt_log(
+            Some(StoreError::Io { op: StoreIoOp::ReadFile, kind: StoreIoErrorKind::NotFound }),
+            PersistedArtifactKind::EventLog,
+            CorruptLogReason::MalformedJson,
+        ));
+        assert!(matches!(
+            super::super::disk_step_to_flow(Err(crate::scenario::SimError::TickBudgetExceeded {
+                limit: 1,
+            })),
+            core::ops::ControlFlow::Break(Err(crate::scenario::SimError::TickBudgetExceeded {
+                limit: 1,
+            }))
+        ));
+    }
 }

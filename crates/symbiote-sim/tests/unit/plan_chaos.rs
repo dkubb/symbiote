@@ -806,5 +806,15 @@ mod render_task_graph_yaml {
                 assert_eq!(plan.task_order().len(), 1);
             }
         }
+        assert_eq!(
+            super::super::resolve_plan_compile_result(
+                &graph,
+                super::PlanFilter::All,
+                Err(symbiote_plan::CompileError::PlaceLimitExceeded { required: 10, max: 5 }),
+            ),
+            Err(crate::scenario::SimError::Oracle(crate::oracle::OracleError::StateMismatch {
+                field: "plan_compile",
+            }))
+        );
     }
 }

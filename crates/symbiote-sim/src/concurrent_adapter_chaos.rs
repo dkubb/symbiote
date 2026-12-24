@@ -28,12 +28,12 @@ use symbiote_adapter_llm::{
 };
 use symbiote_atlas::{InMemoryPatternCatalog, PatternId};
 use symbiote_context::{Context, ContextStore};
-use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
+use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
-    ClockPort as _, Coordinator, DeterministicEnv, DispatchedJob, InMemoryEventLogStore,
-    SteeringGuidance, SystemClock, TickKind, TickOutcome, WorkerError, WorkerJobOwnership,
-    WorkerPort, WorkerReport,
+    ArtifactStore, ClockPort as _, Coordinator, DeterministicEnv, DispatchedJob, EventLogStore,
+    InMemoryEventLogStore, SteeringGuidance, SystemClock, TickKind, TickOutcome, WorkerError,
+    WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -42,9 +42,9 @@ use crate::oracle::{verify_producer_provenance, verify_replay_confluence_with_co
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, all_true, ensure_oracle, load_snapshot_for_sim,
-    retry_coord_write_with_contexts, start_session_with_retries, step_tick_with_store_parity,
-    verify_coord_step_with_contexts_and_parity,
+    FaultyEventLogStore, SimTickStep, all_true, drive_ticks_until_done_dyn, ensure_oracle,
+    load_snapshot_for_sim, retry_coord_write_with_contexts, start_session_with_retries,
+    step_sim_tick_with_store_parity, verify_coord_step_with_contexts_and_parity,
 };
 
 /// Capability identifier for the concurrent adapter fork `Transition`.
@@ -669,32 +669,41 @@ fn stage_concurrent_llm_job(
     }
 }
 
-fn drive_simple_coord_to_context<W: WorkerPort<String>>(
-    port: W,
-    wf: WorkflowNet<CapabilityId, GuardTag>,
-    init: Context<String>,
+trait SimpleCoordOps {
+    fn tick(&mut self) -> Result<TickOutcome, symbiote_runtime::RuntimeError>;
+    fn first_token_items(&self, tokens: &[symbiote_kernel::KernelToken]) -> Vec<String>;
+}
+
+impl<W: WorkerPort<String>> SimpleCoordOps
+    for Coordinator<
+        String,
+        InMemoryEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        W,
+        DeterministicEnv,
+        CausalFifoRanker,
+    >
+{
+    fn tick(&mut self) -> Result<TickOutcome, symbiote_runtime::RuntimeError> {
+        Coordinator::tick(self)
+    }
+
+    fn first_token_items(&self, tokens: &[symbiote_kernel::KernelToken]) -> Vec<String> {
+        tokens
+            .first()
+            .and_then(|tok| self.contexts().get(*tok.data()))
+            .map_or_default(|c| c.items().to_vec())
+    }
+}
+
+fn drive_simple_coord_loop_dyn(
+    coord: &mut dyn SimpleCoordOps,
     max_steps: usize,
     yield_on_block: bool,
 ) -> Option<Vec<String>> {
-    let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
-        InMemoryPatternCatalog::new(),
-        port,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
-        ContextStore::new(),
-    );
-    coord.start_session(SessionId::const_new::<1>(), wf, init, GuardTag::const_new::<1>()).ok()?;
     for step in 0..max_steps {
         match coord.tick().ok()? {
-            TickOutcome::Completed(tokens) => {
-                return Some(
-                    tokens
-                        .first()
-                        .and_then(|tok| coord.contexts().get(*tok.data()))
-                        .map_or_default(|c| c.items().to_vec()),
-                );
-            }
+            TickOutcome::Completed(tokens) => return Some(coord.first_token_items(&tokens)),
             TickOutcome::Blocked { .. } if yield_on_block => {
                 if step < 32 {
                     std::thread::yield_now();
@@ -712,6 +721,27 @@ fn drive_simple_coord_to_context<W: WorkerPort<String>>(
         }
     }
     None
+}
+
+fn drive_simple_coord_to_context<W: WorkerPort<String>>(
+    port: W,
+    wf: WorkflowNet<CapabilityId, GuardTag>,
+    init: Context<String>,
+    max_steps: usize,
+    yield_on_block: bool,
+) -> Option<Vec<String>> {
+    let mut coord = Coordinator::new(
+        InMemoryEventLogStore::new(),
+        InMemoryPatternCatalog::new(),
+        port,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+        ContextStore::new(),
+    );
+    coord
+        .start_session(SessionId::const_new::<1>(), wf, init, GuardTag::const_new::<1>())
+        .ok()
+        .and_then(|_| drive_simple_coord_loop_dyn(&mut coord, max_steps, yield_on_block))
 }
 
 fn verify_threaded_cli_spawner(provider: CliProviderKind) -> bool {
@@ -756,8 +786,11 @@ fn verify_threaded_llm_spawner() -> bool {
         })
 }
 
-fn wait_spawned_process(handle: &mut impl SpawnedProcess) -> Result<ProcessOutput, ProcessError> {
-    for step in 0..2048 {
+fn wait_spawned_process_with_limit(
+    handle: &mut dyn SpawnedProcess,
+    max_steps: usize,
+) -> Result<ProcessOutput, ProcessError> {
+    for step in 0..max_steps {
         if let Some(output) = handle.try_wait()? {
             return Ok(output);
         }
@@ -768,6 +801,10 @@ fn wait_spawned_process(handle: &mut impl SpawnedProcess) -> Result<ProcessOutpu
         }
     }
     Err(ProcessError::IoFailed("timed out waiting for spawned child".to_owned()))
+}
+
+fn wait_spawned_process(handle: &mut impl SpawnedProcess) -> Result<ProcessOutput, ProcessError> {
+    wait_spawned_process_with_limit(handle, 2048)
 }
 
 fn verify_cli_runner_domain_boundaries() -> bool {
@@ -1037,88 +1074,104 @@ type ConcCoordinator<W> = Coordinator<
     CausalFifoRanker,
 >;
 
-fn finalize_concurrent_run<W: WorkerPort<String>>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "non-generic report finalizer avoids per-worker monomorphization splits"
+)]
+fn finalize_concurrent_run_dyn(
     seed: SimSeed,
-    coord: &ConcCoordinator<W>,
+    store: &impl EventLogStore,
+    view: ExecutionView<'_>,
+    artifacts: &impl ArtifactStore,
+    contexts: &ContextStore<String>,
     exit_tokens: &[symbiote_kernel::KernelToken],
     counters: &ConcLoopCounters,
     threaded_spawner_verified: bool,
 ) -> Result<ConcurrentAdapterChaosReport, SimError> {
-    let snapshot = load_snapshot_for_sim(coord.store())?;
-    let resolved_provenance =
-        verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
-    ensure_oracle(resolved_provenance > 0, "concurrent_adapter_producer_provenance_empty")?;
-    let conf = verify_replay_confluence_with_contexts(
-        &snapshot,
-        coord.contexts(),
-        seed.as_u64() ^ 0x369d_ea0f_31a5_3f85,
-        8,
-    )
-    .map_err(SimError::Oracle)?;
-    let mut cancelled_jobs = 0usize;
-    let mut failed_jobs = 0usize;
-    let mut submitted_deadlines = Vec::new();
-    for ev in &snapshot.accepted {
-        match ev.payload() {
-            Fact::JobSubmitted { deadline_epoch_ms, .. } => {
-                submitted_deadlines.push(*deadline_epoch_ms);
-            }
-            Fact::JobCancelled { .. } => cancelled_jobs += 1,
-            Fact::JobFailed { .. } => failed_jobs += 1,
-            Fact::SessionStarted { .. }
-            | Fact::JobCreated { .. }
-            | Fact::CompositeEntered { .. }
-            | Fact::CompositeEntryRejected { .. }
-            | Fact::CompositeExited { .. }
-            | Fact::JobRunning { .. }
-            | Fact::JobInDoubt { .. }
-            | Fact::RetryEvidenceRecorded { .. }
-            | Fact::JobRetried { .. }
-            | Fact::CancelRequested { .. }
-            | Fact::CancelAcknowledged { .. }
-            | Fact::JobSucceeded { .. }
-            | Fact::LateNotificationRecorded { .. }
-            | Fact::SpliceAdmitted { .. }
-            | Fact::SpliceRejected { .. }
-            | Fact::AdmissionsPaused { .. }
-            | Fact::AdmissionsResumed { .. }
-            | Fact::SteeringGuidanceQueued { .. }
-            | Fact::SessionCompleted { .. }
-            | Fact::SessionCancelled { .. }
-            | Fact::ContextUpdated { .. } => {}
-        }
-    }
-    let final_context_items = exit_tokens
-        .first()
-        .and_then(|tok| coord.contexts().get(*tok.data()))
-        .map_or_default(|c| c.items().to_vec());
-    Ok(ConcurrentAdapterChaosReport {
-        seed,
-        ticks: counters.ticks,
-        peak_in_flight: counters.peak_in_flight,
-        blocked_ticks: counters.blocked_ticks,
-        cancel_retry_faults_injected: counters.cancel_retry_faults_injected,
-        crashes_recovered: counters.crashes_recovered,
-        store_faults_recovered: counters.store_faults_recovered,
-        cancelled_jobs,
-        failed_jobs,
-        threaded_spawner_verified,
-        confluence_trials_passed: conf.trials_passed,
-        submitted_deadlines,
-        final_context_items,
+    load_snapshot_for_sim(store).and_then(|snapshot| {
+        verify_producer_provenance(&view, artifacts)
+            .map_err(SimError::Oracle)
+            .and_then(|resolved_provenance| {
+                ensure_oracle(
+                    resolved_provenance > 0,
+                    "concurrent_adapter_producer_provenance_empty",
+                )
+            })
+            .and_then(|()| {
+                verify_replay_confluence_with_contexts(
+                    &snapshot,
+                    contexts,
+                    seed.as_u64() ^ 0x369d_ea0f_31a5_3f85,
+                    8,
+                )
+                .map_err(SimError::Oracle)
+            })
+            .map(|conf| {
+                let mut cancelled_jobs = 0usize;
+                let mut failed_jobs = 0usize;
+                let mut submitted_deadlines = Vec::new();
+                for ev in &snapshot.accepted {
+                    match ev.payload() {
+                        Fact::JobSubmitted { deadline_epoch_ms, .. } => {
+                            submitted_deadlines.push(*deadline_epoch_ms);
+                        }
+                        Fact::JobCancelled { .. } => cancelled_jobs += 1,
+                        Fact::JobFailed { .. } => failed_jobs += 1,
+                        Fact::SessionStarted { .. }
+                        | Fact::JobCreated { .. }
+                        | Fact::CompositeEntered { .. }
+                        | Fact::CompositeEntryRejected { .. }
+                        | Fact::CompositeExited { .. }
+                        | Fact::JobRunning { .. }
+                        | Fact::JobInDoubt { .. }
+                        | Fact::RetryEvidenceRecorded { .. }
+                        | Fact::JobRetried { .. }
+                        | Fact::CancelRequested { .. }
+                        | Fact::CancelAcknowledged { .. }
+                        | Fact::JobSucceeded { .. }
+                        | Fact::LateNotificationRecorded { .. }
+                        | Fact::SpliceAdmitted { .. }
+                        | Fact::SpliceRejected { .. }
+                        | Fact::AdmissionsPaused { .. }
+                        | Fact::AdmissionsResumed { .. }
+                        | Fact::SteeringGuidanceQueued { .. }
+                        | Fact::SessionCompleted { .. }
+                        | Fact::SessionCancelled { .. }
+                        | Fact::ContextUpdated { .. } => {}
+                    }
+                }
+                let final_context_items = exit_tokens
+                    .first()
+                    .and_then(|tok| contexts.get(*tok.data()))
+                    .map_or_default(|c| c.items().to_vec());
+                ConcurrentAdapterChaosReport {
+                    seed,
+                    ticks: counters.ticks,
+                    peak_in_flight: counters.peak_in_flight,
+                    blocked_ticks: counters.blocked_ticks,
+                    cancel_retry_faults_injected: counters.cancel_retry_faults_injected,
+                    crashes_recovered: counters.crashes_recovered,
+                    store_faults_recovered: counters.store_faults_recovered,
+                    cancelled_jobs,
+                    failed_jobs,
+                    threaded_spawner_verified,
+                    confluence_trials_passed: conf.trials_passed,
+                    submitted_deadlines,
+                    final_context_items,
+                }
+            })
     })
 }
 
 fn recover_concurrent_coord<W: WorkerPort<String>>(
-    coord: ConcCoordinator<W>,
+    coord: &mut ConcCoordinator<W>,
     shared: &SharedPort<W>,
     capacity: Capacity,
-) -> Result<ConcCoordinator<W>, SimError> {
+) -> Result<(), SimError> {
     let durable_store = coord.store().clone();
     let durable_contexts = coord.contexts().clone();
     let durable_artifacts = coord.artifacts().clone();
-    drop(coord);
-    let recovered = Coordinator::recover(
+    Coordinator::recover(
         durable_store,
         InMemoryPatternCatalog::new(),
         shared.clone(),
@@ -1126,11 +1179,15 @@ fn recover_concurrent_coord<W: WorkerPort<String>>(
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         durable_contexts,
     )
-    .map_err(SimError::Runtime)?
-    .with_artifact_store(durable_artifacts);
-    verify_coord_step_with_contexts_and_parity(&recovered, capacity)
-        .map_err(SimError::Oracle)
-        .map(|()| recovered)
+    .map_err(SimError::Runtime)
+    .and_then(|recovered| {
+        let recovered = recovered.with_artifact_store(durable_artifacts);
+        verify_coord_step_with_contexts_and_parity(&recovered, capacity)
+            .map_err(SimError::Oracle)
+            .map(|()| {
+                *coord = recovered;
+            })
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1141,19 +1198,18 @@ struct ConcLoopConfig {
     threaded_spawner_verified: bool,
 }
 
-fn handle_concurrent_progressed_fact<W, Stage>(
+type ConcStageFn<'a> =
+    &'a mut dyn FnMut(JobId, CapabilityId, &mut SimRng, &mut BTreeSet<JobId>, &mut usize);
+
+fn handle_concurrent_progressed_fact<W: WorkerPort<String>>(
     coord: &mut ConcCoordinator<W>,
     fact: &Fact,
     capacity: Capacity,
-    stage_for_created: &mut Stage,
+    stage_for_created: ConcStageFn<'_>,
     rng: &mut SimRng,
     cancel_on_running: &mut BTreeSet<JobId>,
     counters: &mut ConcLoopCounters,
-) -> Result<(), SimError>
-where
-    W: WorkerPort<String>,
-    Stage: FnMut(JobId, CapabilityId, &mut SimRng, &mut BTreeSet<JobId>, &mut usize),
-{
+) -> Result<(), SimError> {
     match fact {
         Fact::JobCreated { job, .. } => {
             let _ = coord.view().job(*job).map(|r| {
@@ -1165,14 +1221,16 @@ where
                     &mut counters.cancel_retry_faults_injected,
                 );
             });
+            Ok(())
         }
         Fact::JobRunning { job, .. } if cancel_on_running.remove(job) => {
-            drop(retry_coord_write_with_contexts(
+            retry_coord_write_with_contexts(
                 coord,
                 capacity,
                 |c| c.request_cancel(*job),
                 &mut counters.store_faults_recovered,
-            )?);
+            )
+            .map(|_| ())
         }
         Fact::SessionStarted { .. }
         | Fact::CompositeEntered { .. }
@@ -1196,23 +1254,17 @@ where
         | Fact::SteeringGuidanceQueued { .. }
         | Fact::SessionCompleted { .. }
         | Fact::SessionCancelled { .. }
-        | Fact::ContextUpdated { .. } => {}
+        | Fact::ContextUpdated { .. } => Ok(()),
     }
-    Ok(())
 }
 
-fn drive_concurrent_loop<W, Stage, InFlight>(
+fn drive_concurrent_loop<W: WorkerPort<String>>(
     cfg: ConcLoopConfig,
     workflow: WorkflowNet<CapabilityId, GuardTag>,
     shared: &SharedPort<W>,
-    mut stage_for_created: Stage,
-    in_flight_count: InFlight,
-) -> Result<ConcurrentAdapterChaosReport, SimError>
-where
-    W: WorkerPort<String>,
-    Stage: FnMut(JobId, CapabilityId, &mut SimRng, &mut BTreeSet<JobId>, &mut usize),
-    InFlight: Fn() -> usize,
-{
+    stage_for_created: ConcStageFn<'_>,
+    in_flight_count: &dyn Fn() -> usize,
+) -> Result<ConcurrentAdapterChaosReport, SimError> {
     let ConcLoopConfig { seed, profile, max_ticks, threaded_spawner_verified } = cfg;
     let capacity = Capacity::const_new::<4>();
     let store = FaultyEventLogStore::new(
@@ -1237,62 +1289,72 @@ where
         GuardTag::const_new::<1>(),
         capacity,
         &mut counters.store_faults_recovered,
-    )?;
+    )
+    .and_then(|()| {
+        let mut rng = SimRng::from_u64(seed.as_u64() ^ 0x94d0_49bb_1331_11eb);
+        let mut cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
+        let mut ticks = 0usize;
+        let mut completed_tokens = Vec::new();
 
-    let mut rng = SimRng::from_u64(seed.as_u64() ^ 0x94d0_49bb_1331_11eb);
-    let mut cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
-
-    while counters.ticks < max_ticks {
-        let Some(outcome) = step_tick_with_store_parity(
-            &mut coord,
-            capacity,
-            &mut counters.ticks,
-            &mut counters.store_faults_recovered,
-        )?
-        else {
-            continue;
-        };
-        counters.peak_in_flight = counters.peak_in_flight.max(in_flight_count());
-
-        match outcome {
-            TickOutcome::Completed(exit_tokens) => {
-                return finalize_concurrent_run(
-                    seed,
-                    &coord,
-                    &exit_tokens,
-                    &counters,
-                    threaded_spawner_verified,
-                );
-            }
-            TickOutcome::Progressed(accepted) => {
-                handle_concurrent_progressed_fact(
-                    &mut coord,
-                    accepted.payload(),
-                    capacity,
-                    &mut stage_for_created,
-                    &mut rng,
-                    &mut cancel_on_running,
-                    &mut counters,
-                )?;
-            }
-            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-            TickOutcome::Blocked { .. } => {
-                counters.blocked_ticks += 1;
-            }
-            TickOutcome::Stuck(_) | TickOutcome::Idle => {
-                return Err(SimError::SessionDidNotComplete(outcome.kind()));
-            }
-        }
-
-        if counters.crashes_recovered < MAX_CONC_CRASHES
-            && rng.chance_percent(profile.crash_recover_pct.as_u8())
-        {
-            coord = recover_concurrent_coord(coord, shared, capacity)?;
-            counters.crashes_recovered += 1;
-        }
-    }
-
-    Err(SimError::TickBudgetExceeded { limit: max_ticks })
+        drive_ticks_until_done_dyn(&mut ticks, max_ticks, &mut |tick_count| {
+            step_sim_tick_with_store_parity(
+                &mut coord,
+                capacity,
+                tick_count,
+                &mut counters.store_faults_recovered,
+                false,
+                None,
+            )
+            .and_then(|step| {
+                counters.peak_in_flight = counters.peak_in_flight.max(in_flight_count());
+                let action = match step {
+                    SimTickStep::Completed(exit_tokens) => {
+                        completed_tokens = exit_tokens;
+                        return Ok(true);
+                    }
+                    SimTickStep::Continue => Ok(()),
+                    SimTickStep::Progressed(accepted) => handle_concurrent_progressed_fact(
+                        &mut coord,
+                        accepted.payload(),
+                        capacity,
+                        stage_for_created,
+                        &mut rng,
+                        &mut cancel_on_running,
+                        &mut counters,
+                    ),
+                    SimTickStep::Blocked(_, _) => {
+                        counters.blocked_ticks += 1;
+                        Ok(())
+                    }
+                };
+                action.and_then(|()| {
+                    if counters.crashes_recovered < MAX_CONC_CRASHES
+                        && rng.chance_percent(profile.crash_recover_pct.as_u8())
+                    {
+                        recover_concurrent_coord(&mut coord, shared, capacity).map(|()| {
+                            counters.crashes_recovered += 1;
+                            false
+                        })
+                    } else {
+                        Ok(false)
+                    }
+                })
+            })
+        })
+        .and_then(|()| {
+            counters.ticks = ticks;
+            finalize_concurrent_run_dyn(
+                seed,
+                coord.store(),
+                coord.view(),
+                coord.artifacts(),
+                coord.contexts(),
+                &completed_tokens,
+                &counters,
+                threaded_spawner_verified,
+            )
+        })
+    })
 }
 
 fn seeded_concurrent_sim_clock(seed: u64) -> symbiote_runtime::ManualClock {
@@ -1316,56 +1378,66 @@ pub fn run_concurrent_cli_adapter_chaos(
     provider: CliProviderKind,
     profile: FaultProfile,
 ) -> Result<ConcurrentAdapterChaosReport, SimError> {
-    let workflow = build_concurrent_adapter_workflow()
-        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let catalog_ids: Vec<PatternId> =
-        PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
-    let exec_mode = if seed.is_multiple_of(2) {
-        CliExecutionMode::WorkspaceWrite
-    } else {
-        CliExecutionMode::ReadOnly
-    };
-    let port = ConcurrentCliWorkerPort::with_clock(
-        CliProviderConfig::new(provider).with_execution_mode(exec_mode),
-        ChaosProcessSpawner::default(),
-        seeded_concurrent_sim_clock(seed),
-        catalog_ids,
-    )
-    .with_task_router(build_cli_task_router());
-    let shared = SharedPort::new(port);
-    let shared_stage = shared.clone();
-    let shared_count = shared.clone();
-    let threaded_ok = verify_threaded_cli_spawner(provider);
-    ensure_oracle(threaded_ok, "threaded_cli_spawner")?;
-    if seed % 10 == 1 {
-        ensure_oracle(verify_std_process_runner_lifecycle(), "std_process_runner")?;
-    }
-    let report = drive_concurrent_loop(
-        ConcLoopConfig {
-            seed: SimSeed(seed),
-            profile,
-            max_ticks: MAX_CONC_TICKS,
-            threaded_spawner_verified: threaded_ok,
-        },
-        workflow,
-        &shared,
-        move |job, cap, rng, cancel_set, retry_faults| {
-            stage_concurrent_cli_job(
-                &mut shared_stage.0.borrow_mut(),
-                job,
-                cap,
-                provider,
-                rng,
-                cancel_set,
-                retry_faults,
-            );
-        },
-        move || shared_count.0.borrow().in_flight_count(),
-    )?;
-    let expected: Vec<String> =
-        EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
-    ensure_oracle(report.final_context_items == expected, "concurrent_cli_context")?;
-    Ok(report)
+    build_concurrent_adapter_workflow()
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+        .and_then(|workflow| {
+            let catalog_ids: Vec<PatternId> =
+                PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
+            let exec_mode = if seed.is_multiple_of(2) {
+                CliExecutionMode::WorkspaceWrite
+            } else {
+                CliExecutionMode::ReadOnly
+            };
+            let port = ConcurrentCliWorkerPort::with_clock(
+                CliProviderConfig::new(provider).with_execution_mode(exec_mode),
+                ChaosProcessSpawner::default(),
+                seeded_concurrent_sim_clock(seed),
+                catalog_ids,
+            )
+            .with_task_router(build_cli_task_router());
+            let shared = SharedPort::new(port);
+            let shared_stage = shared.clone();
+            let shared_count = shared.clone();
+            let threaded_ok = verify_threaded_cli_spawner(provider);
+            ensure_oracle(threaded_ok, "threaded_cli_spawner")
+                .and_then(|()| {
+                    if seed % 10 == 1 {
+                        ensure_oracle(verify_std_process_runner_lifecycle(), "std_process_runner")
+                    } else {
+                        Ok(())
+                    }
+                })
+                .and_then(|()| {
+                    drive_concurrent_loop(
+                        ConcLoopConfig {
+                            seed: SimSeed(seed),
+                            profile,
+                            max_ticks: MAX_CONC_TICKS,
+                            threaded_spawner_verified: threaded_ok,
+                        },
+                        workflow,
+                        &shared,
+                        &mut |job, cap, rng, cancel_set, retry_faults| {
+                            stage_concurrent_cli_job(
+                                &mut shared_stage.0.borrow_mut(),
+                                job,
+                                cap,
+                                provider,
+                                rng,
+                                cancel_set,
+                                retry_faults,
+                            );
+                        },
+                        &|| shared_count.0.borrow().in_flight_count(),
+                    )
+                })
+                .and_then(|report| {
+                    let expected: Vec<String> =
+                        EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+                    ensure_oracle(report.final_context_items == expected, "concurrent_cli_context")
+                        .map(|()| report)
+                })
+        })
 }
 
 /// Fuzz [`ConcurrentOpenResponsesWorkerPort`] across multi-job concurrent HTTP
@@ -1381,7 +1453,7 @@ pub fn run_concurrent_llm_adapter_chaos(
     seed: u64,
     profile: FaultProfile,
 ) -> Result<ConcurrentAdapterChaosReport, SimError> {
-    let (workflow, cfg) = build_concurrent_adapter_workflow()
+    build_concurrent_adapter_workflow()
         .zip(EndpointUrl::from_str("https://api.example.com/v1").ok())
         .zip(ModelName::from_str("gpt-5.4").ok())
         .zip(BearerToken::try_new("sk-sim-concurrent").ok())
@@ -1391,46 +1463,54 @@ pub fn run_concurrent_llm_adapter_chaos(
                 .ok()
                 .map(|cfg| (workflow, cfg))
         })
-        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let catalog_ids: Vec<PatternId> =
-        PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
-    let port = ConcurrentOpenResponsesWorkerPort::with_clock(
-        cfg,
-        ChaosHttpSpawner::default(),
-        seeded_concurrent_sim_clock(seed),
-        catalog_ids,
-    );
-    let shared = SharedPort::new(port);
-    let shared_stage = shared.clone();
-    let shared_count = shared.clone();
-    let threaded_ok = verify_threaded_llm_spawner();
-    ensure_oracle(threaded_ok, "threaded_llm_spawner")?;
-    ensure_oracle(verify_curl_http_transport_chaos(), "curl_http_transport")?;
-    let report = drive_concurrent_loop(
-        ConcLoopConfig {
-            seed: SimSeed(seed),
-            profile,
-            max_ticks: MAX_CONC_TICKS,
-            threaded_spawner_verified: threaded_ok,
-        },
-        workflow,
-        &shared,
-        move |job, cap, rng, cancel_set, retry_faults| {
-            stage_concurrent_llm_job(
-                &mut shared_stage.0.borrow_mut(),
-                job,
-                cap,
-                rng,
-                cancel_set,
-                retry_faults,
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+        .and_then(|(workflow, cfg)| {
+            let catalog_ids: Vec<PatternId> =
+                PatternId::try_new("adapter/post-plan".to_owned()).into_iter().collect();
+            let port = ConcurrentOpenResponsesWorkerPort::with_clock(
+                cfg,
+                ChaosHttpSpawner::default(),
+                seeded_concurrent_sim_clock(seed),
+                catalog_ids,
             );
-        },
-        move || shared_count.0.borrow().in_flight_count(),
-    )?;
-    let expected: Vec<String> =
-        EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
-    ensure_oracle(report.final_context_items == expected, "concurrent_llm_context")?;
-    Ok(report)
+            let shared = SharedPort::new(port);
+            let shared_stage = shared.clone();
+            let shared_count = shared.clone();
+            let threaded_ok = verify_threaded_llm_spawner();
+            ensure_oracle(threaded_ok, "threaded_llm_spawner")
+                .and_then(|()| {
+                    ensure_oracle(verify_curl_http_transport_chaos(), "curl_http_transport")
+                })
+                .and_then(|()| {
+                    drive_concurrent_loop(
+                        ConcLoopConfig {
+                            seed: SimSeed(seed),
+                            profile,
+                            max_ticks: MAX_CONC_TICKS,
+                            threaded_spawner_verified: threaded_ok,
+                        },
+                        workflow,
+                        &shared,
+                        &mut |job, cap, rng, cancel_set, retry_faults| {
+                            stage_concurrent_llm_job(
+                                &mut shared_stage.0.borrow_mut(),
+                                job,
+                                cap,
+                                rng,
+                                cancel_set,
+                                retry_faults,
+                            );
+                        },
+                        &|| shared_count.0.borrow().in_flight_count(),
+                    )
+                })
+                .and_then(|report| {
+                    let expected: Vec<String> =
+                        EXPECTED_CONCURRENT_CONTEXT.iter().map(|s| (*s).to_owned()).collect();
+                    ensure_oracle(report.final_context_items == expected, "concurrent_llm_context")
+                        .map(|()| report)
+                })
+        })
 }
 
 #[cfg(test)]

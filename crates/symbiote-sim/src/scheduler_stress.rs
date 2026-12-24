@@ -5,7 +5,7 @@ use symbiote_context::ContextStore;
 use symbiote_event_log::EventId;
 use symbiote_kernel::{CapabilityId, ExecutionView, Fact, JobId, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
-use symbiote_runtime::{Coordinator, DeterministicEnv, EventLogStore, TickKind, TickOutcome};
+use symbiote_runtime::{Coordinator, DeterministicEnv, EventLogStore, TickKind};
 use symbiote_scheduler::{
     CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
 };
@@ -15,8 +15,9 @@ use crate::oracle::verify_replay_confluence;
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 use crate::store::{
-    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
-    step_sim_worker_or_halt, step_tick_with_store_parity, verify_recovered_coord,
+    FaultyEventLogStore, SimTickStep, drain_while_some_dyn, drive_ticks_until_done_dyn,
+    load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
+    step_sim_tick_with_store_parity, step_sim_worker_or_halt, verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
 
@@ -195,75 +196,37 @@ impl SchedulerStressScenario {
                     GuardTag::const_new::<1>(),
                     capacity,
                     &mut stats.store_faults_recovered,
-                )?;
+                )
+                .and_then(|()| {
+                    let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0xe703_7ed1_a0b4_28db);
+                    let mut ticks = 0usize;
+                    let mut completed_tokens = Vec::new();
 
-                let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0xe703_7ed1_a0b4_28db);
-
-                while stats.ticks < self.max_ticks {
-                    let Some(outcome) = step_tick_with_store_parity(
-                        &mut coord,
-                        capacity,
-                        &mut stats.ticks,
-                        &mut stats.store_faults_recovered,
-                    )?
-                    else {
-                        continue;
-                    };
-                    let admitted = coord.view().admission_count();
-                    if admitted > stats.max_admitted_observed {
-                        stats.max_admitted_observed = admitted;
-                    }
-
-                    match outcome {
-                        TickOutcome::Completed(exit_tokens) => {
-                            return self.finalize_policy_run(
-                                seed,
-                                capacity,
-                                ranker_kind,
-                                &stats,
-                                &coord,
-                                &exit_tokens,
-                            );
-                        }
-                        TickOutcome::Progressed(accepted) => {
-                            let fact = accepted.payload().clone();
-                            record_submitted_capability(&fact, coord.view(), &mut stats);
-                            handle_progressed(
-                                &mut coord,
-                                &fact,
-                                capacity,
-                                profile,
-                                &mut driver_rng,
-                                &mut stats.store_faults_recovered,
-                            )?;
-                        }
-                        TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-                        TickOutcome::Blocked(counts) => {
-                            let admitted_count = counts.admitted().as_usize();
-                            let queued_count = counts.queued().as_usize();
-                            stats.blocked_ticks += 1;
-                            if admitted_count == capacity.as_usize() && queued_count > 0 {
-                                stats.saturated_blocked_ticks += 1;
-                            }
-                            if queued_count > stats.max_queued_observed {
-                                stats.max_queued_observed = queued_count;
-                            }
-                            step_sim_worker_or_halt(coord.worker_mut(), TickKind::Blocked)?;
-                        }
-                        TickOutcome::Idle | TickOutcome::Stuck(_) => {
-                            return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                        }
-                    }
-
-                    if stats.crashes_recovered < MAX_CRASHES_PER_RUN
-                        && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-                    {
-                        coord = crash_and_recover(coord, catalog.clone(), capacity, ranker)?;
-                        stats.crashes_recovered += 1;
-                    }
-                }
-
-                Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+                    drive_ticks_until_done_dyn(&mut ticks, self.max_ticks, &mut |tick_count| {
+                        step_policy_tick(
+                            &mut coord,
+                            &catalog,
+                            capacity,
+                            ranker,
+                            profile,
+                            tick_count,
+                            &mut driver_rng,
+                            &mut stats,
+                            &mut completed_tokens,
+                        )
+                    })
+                    .and_then(|()| {
+                        stats.ticks = ticks;
+                        self.finalize_policy_run(
+                            seed,
+                            capacity,
+                            ranker_kind,
+                            &stats,
+                            &coord,
+                            &completed_tokens,
+                        )
+                    })
+                })
             },
         )
     }
@@ -373,6 +336,121 @@ fn record_submitted_capability(fact: &Fact, view: ExecutionView<'_>, stats: &mut
     }
 }
 
+fn maybe_crash_and_recover<R: Ranker + Copy>(
+    coord: &mut PolicyCoordinator<R>,
+    catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    capacity: Capacity,
+    ranker: R,
+    profile: FaultProfile,
+    driver_rng: &mut SimRng,
+    crashes_recovered: &mut usize,
+) -> Result<(), SimError> {
+    if *crashes_recovered < MAX_CRASHES_PER_RUN
+        && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
+    {
+        crash_and_recover(coord, catalog.clone(), capacity, ranker).map(|()| {
+            *crashes_recovered += 1;
+        })
+    } else {
+        Ok(())
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-tick helper keeps scheduler policy runner concise"
+)]
+fn step_policy_tick<R: Ranker + Copy>(
+    coord: &mut PolicyCoordinator<R>,
+    catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    capacity: Capacity,
+    ranker: R,
+    profile: FaultProfile,
+    tick_count: &mut usize,
+    driver_rng: &mut SimRng,
+    stats: &mut PolicyStats,
+    completed_tokens: &mut Vec<symbiote_kernel::KernelToken>,
+) -> Result<bool, SimError> {
+    step_sim_tick_with_store_parity(
+        coord,
+        capacity,
+        tick_count,
+        &mut stats.store_faults_recovered,
+        false,
+        None,
+    )
+    .and_then(|step| {
+        let admitted = coord.view().admission_count();
+        if admitted > stats.max_admitted_observed {
+            stats.max_admitted_observed = admitted;
+        }
+        match step {
+            SimTickStep::Continue => Ok(false),
+            SimTickStep::Completed(exit_tokens) => {
+                *completed_tokens = exit_tokens;
+                Ok(true)
+            }
+            SimTickStep::Progressed(accepted) => {
+                let fact = accepted.payload().clone();
+                record_submitted_capability(&fact, coord.view(), stats);
+                handle_progressed(
+                    coord,
+                    &fact,
+                    capacity,
+                    profile,
+                    driver_rng,
+                    &mut stats.store_faults_recovered,
+                )
+                .and_then(|()| {
+                    maybe_crash_and_recover(
+                        coord,
+                        catalog,
+                        capacity,
+                        ranker,
+                        profile,
+                        driver_rng,
+                        &mut stats.crashes_recovered,
+                    )
+                    .map(|()| false)
+                })
+            }
+            SimTickStep::Blocked(_, counts) => {
+                record_blocked_counts(stats, capacity, counts);
+                step_sim_worker_or_halt(coord.worker_mut(), TickKind::Blocked).and_then(|()| {
+                    maybe_crash_and_recover(
+                        coord,
+                        catalog,
+                        capacity,
+                        ranker,
+                        profile,
+                        driver_rng,
+                        &mut stats.crashes_recovered,
+                    )
+                    .map(|()| false)
+                })
+            }
+        }
+    })
+}
+
+fn record_blocked_counts(
+    stats: &mut PolicyStats,
+    capacity: Capacity,
+    counts: Option<symbiote_runtime::BlockedCounts>,
+) {
+    if let Some(counts) = counts {
+        let admitted_count = counts.admitted().as_usize();
+        let queued_count = counts.queued().as_usize();
+        stats.blocked_ticks += 1;
+        if admitted_count == capacity.as_usize() && queued_count > 0 {
+            stats.saturated_blocked_ticks += 1;
+        }
+        if queued_count > stats.max_queued_observed {
+            stats.max_queued_observed = queued_count;
+        }
+    }
+}
+
 fn handle_progressed<R: Ranker>(
     coord: &mut PolicyCoordinator<R>,
     fact: &Fact,
@@ -381,38 +459,40 @@ fn handle_progressed<R: Ranker>(
     driver_rng: &mut SimRng,
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError> {
-    if let Fact::JobRunning { job, .. } = fact
+    let cancelled = if let Fact::JobRunning { job, .. } = fact
         && driver_rng.chance_percent(profile.cancel_race_pct.as_u8())
     {
-        drop(retry_coord_write(
-            coord,
-            capacity,
-            |c| c.request_cancel(*job),
-            store_faults_recovered,
-        )?);
-    }
-    while let Some((superseded, evid)) = find_pending_retry(coord.view()) {
-        drop(retry_coord_write(
-            coord,
-            capacity,
-            |c| c.retry_job(superseded, evid),
-            store_faults_recovered,
-        )?);
-        coord.worker_mut().notify_job_retried(superseded);
-    }
-    Ok(())
+        retry_coord_write(coord, capacity, |c| c.request_cancel(*job), store_faults_recovered)
+            .map(|_| ())
+    } else {
+        Ok(())
+    };
+    cancelled.and_then(|()| {
+        drain_while_some_dyn(&mut || {
+            find_pending_retry(coord.view()).map(|(superseded, evid)| {
+                retry_coord_write(
+                    coord,
+                    capacity,
+                    |c| c.retry_job(superseded, evid),
+                    store_faults_recovered,
+                )
+                .map(|_| {
+                    coord.worker_mut().notify_job_retried(superseded);
+                })
+            })
+        })
+    })
 }
 
 fn crash_and_recover<R: Ranker + Copy>(
-    coord: PolicyCoordinator<R>,
+    coord: &mut PolicyCoordinator<R>,
     catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
     capacity: Capacity,
     ranker: R,
-) -> Result<PolicyCoordinator<R>, SimError> {
+) -> Result<(), SimError> {
     let durable_store = coord.store().clone();
     let durable_contexts = coord.contexts().clone();
     let surviving_worker = coord.worker().clone();
-    drop(coord);
     verify_recovered_coord(
         Coordinator::recover(
             durable_store,
@@ -424,6 +504,9 @@ fn crash_and_recover<R: Ranker + Copy>(
         ),
         capacity,
     )
+    .map(|next| {
+        *coord = next;
+    })
 }
 
 fn find_pending_retry(view: ExecutionView<'_>) -> Option<(JobId, EventId)> {

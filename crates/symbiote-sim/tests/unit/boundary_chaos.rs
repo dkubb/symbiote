@@ -717,4 +717,161 @@ mod wave3_stress {
             "WAVE4-BND 500x5=2500 sessions: ticks={total_ticks} crashes={total_crashes} store_faults={total_store_faults} retries={total_retries} comp_rejections={total_composite_rejections} post_exit_comp_rejections={total_post_exit_composite_rejections} confluence={total_confluence}"
         );
     }
+
+    #[test]
+    fn assert_cancel_refused_propagates_non_refusal_errors_and_loop_worker_handles_fence_retired() {
+        use symbiote_atlas::InMemoryPatternCatalog;
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::{CapabilityId, Fact, JobId, SessionId};
+        use symbiote_petri::GuardTag;
+        use symbiote_runtime::{
+            CancelSignal, Coordinator, DeterministicEnv, TickOutcome, WorkerPort as _,
+        };
+        use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+        use super::super::{
+            AdversarialLoopWorker, BoundaryLoopAndRetryChaosScenario, assert_cancel_refused,
+        };
+        use crate::fault::{FaultProfile, Percent};
+        use crate::oracle::OracleError;
+        use crate::rng::SimSeed;
+        use crate::scenario::SimError;
+        use crate::store::FaultyEventLogStore;
+
+        let mut worker = AdversarialLoopWorker::new(SimSeed(1), FaultProfile::clean());
+        worker.send_cancel(JobId::const_new::<1>(), CancelSignal::FenceRetired);
+
+        let cap = Capacity::const_new::<2>();
+        let mk_coord = |seed: u64, pct: Percent, w: AdversarialLoopWorker| {
+            Coordinator::new(
+                FaultyEventLogStore::new(SimSeed(seed), pct),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                w,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(cap, CausalFifoRanker),
+                ContextStore::new(),
+            )
+        };
+
+        // 1. Unexpected refusal variant (SessionNotStarted) fails validate_cancel_refusal.
+        let mut coord_no_session = mk_coord(1, Percent::ZERO, worker.clone());
+        let mut refused = 0usize;
+        let mut faults = 0usize;
+        assert!(matches!(
+            assert_cancel_refused(
+                &mut coord_no_session,
+                JobId::const_new::<1>(),
+                cap,
+                &mut refused,
+                &mut faults
+            ),
+            Err(SimError::Oracle(_))
+        ));
+
+        // 2. Valid cancel on a Running job hits Ok(_) => invalid_cancel_unexpectedly_accepted.
+        let wf = BoundaryLoopAndRetryChaosScenario::build_workflow();
+        let ctx = Context::try_new(vec!["g".to_owned()]).ok();
+        if let Some((wf, ctx)) = wf.zip(ctx) {
+            let mut coord_running = mk_coord(3, Percent::ZERO, worker);
+            drop(coord_running.start_session(
+                SessionId::const_new::<1>(),
+                wf,
+                ctx,
+                GuardTag::const_new::<1>(),
+            ));
+            let mut running_job = None;
+            for _ in 0..16 {
+                match coord_running.tick() {
+                    Ok(TickOutcome::Progressed(acc)) => {
+                        if let Fact::JobRunning { job, .. } = acc.payload() {
+                            running_job = Some(*job);
+                            break;
+                        }
+                    }
+                    Ok(TickOutcome::Blocked(_) | TickOutcome::Idle) => {
+                        coord_running.worker_mut().step_delivery();
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(job) = running_job {
+                assert_eq!(
+                    assert_cancel_refused(&mut coord_running, job, cap, &mut refused, &mut faults),
+                    Err(SimError::Oracle(OracleError::StateMismatch {
+                        field: "invalid_cancel_unexpectedly_accepted",
+                    }))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn assert_cancel_refused_propagates_non_refusal_oracle_error_from_store_retry() {
+        use symbiote_atlas::InMemoryPatternCatalog;
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_kernel::{CapabilityId, JobId, SessionId};
+        use symbiote_petri::GuardTag;
+        use symbiote_runtime::{Coordinator, DeterministicEnv, TickOutcome};
+        use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+        use super::super::{AdversarialLoopWorker, assert_cancel_refused};
+        use crate::fault::{FaultProfile, Percent};
+        use crate::oracle::OracleError;
+        use crate::rng::SimSeed;
+        use crate::scenario::SimError;
+        use crate::store::FaultyEventLogStore;
+
+        let fork_wf = symbiote_atlas::fan_out_join(
+            CapabilityId::const_new::<1>(),
+            vec![CapabilityId::const_new::<2>(), CapabilityId::const_new::<3>()],
+            CapabilityId::const_new::<4>(),
+        )
+        .ok();
+        let ctx_fork = Context::try_new(vec!["g".to_owned()]).ok();
+        if let Some((wf, ctx)) = fork_wf.zip(ctx_fork) {
+            let mut coord_cap = Coordinator::new(
+                FaultyEventLogStore::new(SimSeed(2), Percent::const_new::<100>())
+                    .with_max_consecutive_faults(1),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                AdversarialLoopWorker::new(SimSeed(1), FaultProfile::clean()),
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::new(),
+            );
+            while coord_cap
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    wf.clone(),
+                    ctx.clone(),
+                    GuardTag::const_new::<1>(),
+                )
+                .is_err()
+            {}
+            for _ in 0..64 {
+                if coord_cap.view().admission_count() >= 2 {
+                    break;
+                }
+                match coord_cap.tick() {
+                    Ok(TickOutcome::Blocked(_) | TickOutcome::Idle) => {
+                        coord_cap.worker_mut().step_delivery();
+                    }
+                    Ok(TickOutcome::Completed(_) | TickOutcome::Stuck(_)) => break,
+                    Ok(_) | Err(_) => {}
+                }
+            }
+            assert!(coord_cap.view().admission_count() >= 2);
+            let mut refused = 0usize;
+            let mut faults = 0usize;
+            assert!(matches!(
+                assert_cancel_refused(
+                    &mut coord_cap,
+                    JobId::const_new::<999>(),
+                    Capacity::const_new::<1>(),
+                    &mut refused,
+                    &mut faults,
+                ),
+                Err(SimError::Oracle(OracleError::CapacityExceeded { .. }))
+            ));
+        }
+    }
 }

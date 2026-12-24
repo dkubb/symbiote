@@ -8,7 +8,7 @@ use symbiote_event_log::{Accepted, EventId};
 use symbiote_kernel::{CapabilityId, Fact, SessionId};
 use symbiote_petri::{GuardTag, WorkflowNet};
 use symbiote_runtime::{
-    ArtifactStore, ContextStoreSink, Coordinator, EventLogSnapshot, EventLogStore,
+    ArtifactStore, BlockedCounts, ContextStoreSink, Coordinator, EventLogSnapshot, EventLogStore,
     InMemoryEventLogStore, RuntimeEnv, RuntimeError, StoreError, StoreFailureClass,
     StoreIoErrorKind, StoreIoOp, TickKind, TickOutcome, WorkerPort,
 };
@@ -16,8 +16,9 @@ use symbiote_scheduler::{Capacity, Ranker};
 
 use crate::fault::Percent;
 use crate::oracle::{
-    OracleError, check_last_submission_ranked_prefix, check_step_invariants,
-    check_step_invariants_with_contexts, check_store_parity,
+    ConfluenceReport, OracleError, check_last_submission_ranked_prefix, check_step_invariants,
+    check_step_invariants_with_contexts, check_store_parity, verify_replay_confluence,
+    verify_replay_confluence_with_contexts,
 };
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
@@ -187,9 +188,77 @@ pub(crate) fn notify_retried_worker(worker: &mut SimWorker, fact: &Fact) {
 
 /// Load an `EventLogSnapshot`, mapping backend failures into `SimError::Runtime`.
 pub(crate) fn load_snapshot_for_sim(
-    store: &impl EventLogStore,
+    store: &(impl EventLogStore + ?Sized),
 ) -> Result<EventLogSnapshot, SimError> {
     store.load_snapshot().map_err(store_err_to_sim)
+}
+
+/// Load an `EventLogSnapshot` and verify causal replay confluence.
+pub(crate) fn load_and_verify_confluence(
+    store: &impl EventLogStore,
+    seed: u64,
+    trials: usize,
+) -> Result<(EventLogSnapshot, ConfluenceReport), SimError> {
+    load_snapshot_for_sim(store).and_then(|snapshot| {
+        verify_replay_confluence(&snapshot, seed, trials)
+            .map_err(SimError::Oracle)
+            .map(|report| (snapshot, report))
+    })
+}
+
+/// Load an `EventLogSnapshot` and verify context-aware causal replay confluence.
+pub(crate) fn load_and_verify_confluence_with_contexts<
+    Item: Clone + Eq + Hash + ContextItemBytes,
+>(
+    store: &impl EventLogStore,
+    contexts: &symbiote_context::ContextStore<Item>,
+    seed: u64,
+    trials: usize,
+) -> Result<(EventLogSnapshot, ConfluenceReport), SimError> {
+    load_snapshot_for_sim(store).and_then(|snapshot| {
+        verify_replay_confluence_with_contexts(&snapshot, contexts, seed, trials)
+            .map_err(SimError::Oracle)
+            .map(|report| (snapshot, report))
+    })
+}
+
+/// Non-generic tick step classification returned by [`step_sim_tick_with_store_parity`].
+pub(crate) enum SimTickStep {
+    /// Tick hit a transient store fault or refused/dropped report; continue driving.
+    Continue,
+    /// Session reached completion with root exit tokens.
+    Completed(Vec<symbiote_kernel::KernelToken>),
+    /// Session accepted a progress fact.
+    Progressed(Accepted<Fact>),
+    /// Session is blocked awaiting worker delivery (or idle when allowed).
+    Blocked(TickKind, Option<BlockedCounts>),
+}
+
+/// Advance `step` while `*ticks < max_ticks` until it returns `Ok(true)` (done)
+/// or an error, failing closed with [`SimError::TickBudgetExceeded`] if the tick
+/// budget runs out.
+pub(crate) fn drive_ticks_until_done_dyn(
+    ticks: &mut usize,
+    max_ticks: usize,
+    step: &mut dyn FnMut(&mut usize) -> Result<bool, SimError>,
+) -> Result<(), SimError> {
+    while *ticks < max_ticks {
+        if step(ticks)? {
+            return Ok(());
+        }
+    }
+    Err(SimError::TickBudgetExceeded { limit: max_ticks })
+}
+
+/// Repeatedly execute `next_step` while it returns `Some(res)`, short-circuiting
+/// on the first `Err` without introducing per-caller `?` branches.
+pub(crate) fn drain_while_some_dyn(
+    next_step: &mut dyn FnMut() -> Option<Result<(), SimError>>,
+) -> Result<(), SimError> {
+    while let Some(step) = next_step() {
+        step?;
+    }
+    Ok(())
 }
 
 /// Advance `worker` delivery when work is pending, or fail closed with `SessionDidNotComplete`.
@@ -204,21 +273,18 @@ pub(crate) fn step_sim_worker_or_halt(
     Ok(())
 }
 
-/// Retry a `Coordinator` write operation across transient `RuntimeError::Store`
-/// faults, running `verify` on every failed attempt to enforce store parity.
-pub(crate) fn retry_store_write<C, T>(
-    coord: &mut C,
-    mut op: impl FnMut(&mut C) -> Result<T, RuntimeError>,
-    mut verify: impl FnMut(&C) -> Result<(), OracleError>,
+fn retry_store_write_dyn(
+    op: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    verify: &mut dyn FnMut() -> Result<(), OracleError>,
     recovered_counter: &mut usize,
-) -> Result<T, SimError> {
+) -> Result<(), SimError> {
     loop {
-        match op(coord) {
-            Ok(val) => return Ok(val),
+        match op() {
+            Ok(()) => return Ok(()),
             Err(RuntimeError::Store(err)) => match err.failure_class() {
                 StoreFailureClass::Transient => {
                     *recovered_counter += 1;
-                    verify(coord).map_err(SimError::Oracle)?;
+                    verify().map_err(SimError::Oracle)?;
                 }
                 StoreFailureClass::Permanent => {
                     return Err(SimError::Runtime(RuntimeError::Store(err)));
@@ -229,8 +295,48 @@ pub(crate) fn retry_store_write<C, T>(
     }
 }
 
+/// Retry a `Coordinator` write operation across transient `RuntimeError::Store`
+/// faults, running `verify` on every failed attempt to enforce store parity.
+pub(crate) fn retry_store_write<C, T>(
+    coord: &mut C,
+    mut op: impl FnMut(&mut C) -> Result<T, RuntimeError>,
+    mut verify: impl FnMut(&C) -> Result<(), OracleError>,
+    recovered_counter: &mut usize,
+) -> Result<T, SimError> {
+    let coord_cell = core::cell::RefCell::new(coord);
+    let mut output: Result<T, SimError> = Err(SimError::SessionDidNotComplete(TickKind::Idle));
+    let status = retry_store_write_dyn(
+        &mut || {
+            op(&mut coord_cell.borrow_mut()).map(|val| {
+                output = Ok(val);
+            })
+        },
+        &mut || verify(&coord_cell.borrow()),
+        recovered_counter,
+    );
+    status.and(output)
+}
+
+fn start_session_with_retries_dyn(
+    fault_is_zero: bool,
+    start_once: &mut dyn FnMut() -> Result<(), RuntimeError>,
+    verify: &mut dyn FnMut() -> Result<(), OracleError>,
+    store_faults_recovered: &mut usize,
+) -> Result<(), SimError> {
+    let started = if fault_is_zero {
+        start_once().map_err(SimError::Runtime)
+    } else {
+        retry_store_write_dyn(start_once, verify, store_faults_recovered)
+    };
+    started.and_then(|()| verify().map_err(SimError::Oracle))
+}
+
 /// Start a `Session` on `coord`, retrying across transient `RuntimeError::Store`
 /// faults while enforcing step invariants and store parity on every attempt.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "preserves owned session-start API across clean and fault-retrying stores"
+)]
 pub(crate) fn start_session_with_retries<Item, P, W, E, R, C, A>(
     coord: &mut Coordinator<Item, FaultyEventLogStore, P, W, E, R, C, A>,
     session: SessionId,
@@ -247,26 +353,109 @@ where
     C: ContextStoreSink<Item>,
     A: ArtifactStore,
 {
-    if coord.store().fault_pct().is_zero() {
-        drop(
-            coord
-                .start_session(session, workflow, initial_context, entry_outcome)
-                .map_err(SimError::Runtime)?,
-        );
-    } else {
-        drop(retry_store_write(
-            coord,
-            |c| c.start_session(session, workflow.clone(), initial_context.clone(), entry_outcome),
-            |c| {
-                check_step_invariants_with_contexts(&c.view(), c.contexts(), capacity)
-                    .and_then(|()| check_store_parity(&c.view(), c.store()))
-            },
-            store_faults_recovered,
-        )?);
+    let fault_is_zero = coord.store().fault_pct().is_zero();
+    let coord_cell = core::cell::RefCell::new(coord);
+    start_session_with_retries_dyn(
+        fault_is_zero,
+        &mut || {
+            coord_cell
+                .borrow_mut()
+                .start_session(session, workflow.clone(), initial_context.clone(), entry_outcome)
+                .map(|_| ())
+        },
+        &mut || {
+            let guard = coord_cell.borrow();
+            verify_coord_step_with_contexts_and_parity(&guard, capacity)
+        },
+        store_faults_recovered,
+    )
+}
+
+trait SimTickCoordOps {
+    fn tick(&mut self) -> Result<TickOutcome, RuntimeError>;
+    fn verify_step_and_store(&self, capacity: Capacity) -> Result<(), OracleError>;
+    fn verify_ranked_prefix(&self) -> Result<(), OracleError>;
+}
+
+impl<Item, S, P, W, E, R, C, A> SimTickCoordOps for Coordinator<Item, S, P, W, E, R, C, A>
+where
+    Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes,
+    S: EventLogStore,
+    P: PatternCatalog<CapabilityId, GuardTag>,
+    W: WorkerPort<Item>,
+    E: RuntimeEnv,
+    R: Ranker,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
+{
+    fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
+        Coordinator::tick(self)
     }
-    check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-        .and_then(|()| check_store_parity(&coord.view(), coord.store()))
-        .map_err(SimError::Oracle)
+
+    fn verify_step_and_store(&self, capacity: Capacity) -> Result<(), OracleError> {
+        verify_coord_step_with_contexts_and_parity(self, capacity)
+    }
+
+    fn verify_ranked_prefix(&self) -> Result<(), OracleError> {
+        check_last_submission_ranked_prefix(&self.view(), self.policy())
+    }
+}
+
+fn step_tick_with_store_parity_dyn(
+    coord: &mut dyn SimTickCoordOps,
+    capacity: Capacity,
+    ticks: &mut usize,
+    store_faults_recovered: &mut usize,
+) -> Result<Option<TickOutcome>, SimError> {
+    let result = coord.tick();
+    *ticks += 1;
+    match result {
+        Ok(outcome) => {
+            coord.verify_step_and_store(capacity).map_err(SimError::Oracle)?;
+            if let TickOutcome::Progressed(ref accepted) = outcome
+                && matches!(accepted.payload(), Fact::JobSubmitted { .. })
+            {
+                coord.verify_ranked_prefix().map_err(SimError::Oracle)?;
+            }
+            Ok(Some(outcome))
+        }
+        Err(RuntimeError::Store(err)) => match err.failure_class() {
+            StoreFailureClass::Transient => {
+                *store_faults_recovered += 1;
+                coord.verify_step_and_store(capacity).map_err(SimError::Oracle)?;
+                Ok(None)
+            }
+            StoreFailureClass::Permanent => Err(SimError::Runtime(RuntimeError::Store(err))),
+        },
+        Err(err) => Err(SimError::Runtime(err)),
+    }
+}
+
+/// Classify a [`TickOutcome`] into a [`SimTickStep`], failing closed on `Stuck`
+/// (and `Idle` unless `allow_idle_as_blocked` is true) and optionally counting
+/// refused or dropped reports.
+pub(crate) fn classify_sim_tick_outcome(
+    outcome: TickOutcome,
+    allow_idle_as_blocked: bool,
+    reports_refused: Option<&mut usize>,
+) -> Result<SimTickStep, SimError> {
+    match outcome {
+        TickOutcome::Completed(exit_tokens) => Ok(SimTickStep::Completed(exit_tokens)),
+        TickOutcome::Progressed(accepted) => Ok(SimTickStep::Progressed(accepted)),
+        TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {
+            if let Some(counter) = reports_refused {
+                *counter += 1;
+            }
+            Ok(SimTickStep::Continue)
+        }
+        TickOutcome::Blocked(counts) => Ok(SimTickStep::Blocked(TickKind::Blocked, Some(counts))),
+        TickOutcome::Idle if allow_idle_as_blocked => {
+            Ok(SimTickStep::Blocked(TickKind::Idle, None))
+        }
+        TickOutcome::Idle | TickOutcome::Stuck(_) => {
+            Err(SimError::SessionDidNotComplete(outcome.kind()))
+        }
+    }
 }
 
 /// Step `coord.tick()` once, handling transient `RuntimeError::Store` faults by
@@ -288,33 +477,54 @@ where
     C: ContextStoreSink<Item>,
     A: ArtifactStore,
 {
-    let result = coord.tick();
-    *ticks += 1;
-    match result {
-        Ok(outcome) => {
-            check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-                .map_err(SimError::Oracle)?;
-            check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-            if let TickOutcome::Progressed(ref accepted) = outcome
-                && matches!(accepted.payload(), Fact::JobSubmitted { .. })
-            {
-                check_last_submission_ranked_prefix(&coord.view(), coord.policy())
-                    .map_err(SimError::Oracle)?;
-            }
-            Ok(Some(outcome))
-        }
-        Err(RuntimeError::Store(err)) => match err.failure_class() {
-            StoreFailureClass::Transient => {
-                *store_faults_recovered += 1;
-                check_step_invariants_with_contexts(&coord.view(), coord.contexts(), capacity)
-                    .map_err(SimError::Oracle)?;
-                check_store_parity(&coord.view(), coord.store()).map_err(SimError::Oracle)?;
-                Ok(None)
-            }
-            StoreFailureClass::Permanent => Err(SimError::Runtime(RuntimeError::Store(err))),
+    step_tick_with_store_parity_dyn(coord, capacity, ticks, store_faults_recovered)
+}
+
+fn step_sim_tick_with_store_parity_dyn(
+    coord: &mut dyn SimTickCoordOps,
+    capacity: Capacity,
+    ticks: &mut usize,
+    store_faults_recovered: &mut usize,
+    allow_idle_as_blocked: bool,
+    reports_refused: Option<&mut usize>,
+) -> Result<SimTickStep, SimError> {
+    step_tick_with_store_parity_dyn(coord, capacity, ticks, store_faults_recovered).and_then(
+        |opt| {
+            opt.map_or(Ok(SimTickStep::Continue), |outcome| {
+                classify_sim_tick_outcome(outcome, allow_idle_as_blocked, reports_refused)
+            })
         },
-        Err(err) => Err(SimError::Runtime(err)),
-    }
+    )
+}
+
+/// Step `coord.tick()` with store parity and classify the outcome via
+/// [`classify_sim_tick_outcome`].
+pub(crate) fn step_sim_tick_with_store_parity<Item, S, P, W, E, R, C, A>(
+    coord: &mut Coordinator<Item, S, P, W, E, R, C, A>,
+    capacity: Capacity,
+    ticks: &mut usize,
+    store_faults_recovered: &mut usize,
+    allow_idle_as_blocked: bool,
+    reports_refused: Option<&mut usize>,
+) -> Result<SimTickStep, SimError>
+where
+    Item: Clone + Eq + core::hash::Hash + symbiote_context::ContextItemBytes,
+    S: EventLogStore,
+    P: PatternCatalog<CapabilityId, GuardTag>,
+    W: WorkerPort<Item>,
+    E: RuntimeEnv,
+    R: Ranker,
+    C: ContextStoreSink<Item>,
+    A: ArtifactStore,
+{
+    step_sim_tick_with_store_parity_dyn(
+        coord,
+        capacity,
+        ticks,
+        store_faults_recovered,
+        allow_idle_as_blocked,
+        reports_refused,
+    )
 }
 
 /// Deterministic fault-injecting [`EventLogStore`] wrapping [`InMemoryEventLogStore`].

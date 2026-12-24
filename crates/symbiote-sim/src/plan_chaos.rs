@@ -16,18 +16,19 @@ use symbiote_plan::{
     TaskBranch, TaskDescription, TaskGraph, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
     classify_dependency_ports, parse_plan_yaml,
 };
-use symbiote_runtime::{Coordinator, DeterministicEnv, EventLogSnapshot, TickKind, TickOutcome};
+use symbiote_runtime::{Coordinator, DeterministicEnv, EventLogSnapshot, TickKind};
 use symbiote_scheduler::{
     CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
 };
 
 use crate::fault::{FaultProfile, Percent};
-use crate::oracle::{OracleError, verify_replay_confluence_with_contexts};
+use crate::oracle::OracleError;
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::SimError;
 use crate::store::{
-    FaultyEventLogStore, all_true, ensure_oracle, load_snapshot_for_sim, notify_retried_worker,
-    retry_coord_write_with_contexts, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, SimTickStep, all_true, drive_ticks_until_done_dyn, ensure_oracle,
+    load_and_verify_confluence_with_contexts, notify_retried_worker,
+    retry_coord_write_with_contexts, start_session_with_retries, step_sim_tick_with_store_parity,
     verify_coord_step_with_contexts_and_parity,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
@@ -93,49 +94,64 @@ pub fn generate_random_task_graph(seed: u64) -> Option<TaskGraph> {
     };
 
     let mut tasks = Vec::with_capacity(task_count);
-    for i in 0..task_count {
-        let mut deps = Vec::new();
-        for j in 0..i {
-            if deps.len() < 3 && rng.chance_percent(density_pct) {
-                deps.push(TaskId::from_str(&format!("T-{j:02}")).ok()?);
+    (0..task_count)
+        .try_for_each(|i| {
+            let mut deps = Vec::new();
+            (0..i)
+                .try_for_each(|j| {
+                    if deps.len() < 3 && rng.chance_percent(density_pct) {
+                        TaskId::from_str(&format!("T-{j:02}")).ok().map(|dep| {
+                            deps.push(dep);
+                        })
+                    } else {
+                        Some(())
+                    }
+                })
+                .and_then(|()| {
+                    TaskId::from_str(&format!("T-{i:02}"))
+                        .ok()
+                        .zip(TaskTitle::from_str(&format!("Plan task {i}")).ok())
+                        .map(|(id, title)| {
+                            // Guarantee at least one Pending root so PendingOnly and Runnable filters frequently hit.
+                            let status = if i == 0 && rng.chance_percent(70) {
+                                TaskStatus::Pending
+                            } else {
+                                status_pool[rng.next_usize_below(status_pool.len())]
+                            };
+                            let mut task = PlanTask::new(id, title, status).with_depends_on(deps);
+                            if rng.chance_percent(50) {
+                                task = TaskDescription::from_str(&format!(
+                                    "Execute step {i}\nverify output"
+                                ))
+                                .into_iter()
+                                .fold(task, PlanTask::with_description);
+                            }
+                            if rng.chance_percent(45) {
+                                task = TaskBranch::from_str(&format!("dkubb/add/plan-t-{i:02}"))
+                                    .into_iter()
+                                    .fold(task, PlanTask::with_git_branch);
+                            }
+                            if rng.chance_percent(40) {
+                                task =
+                                    TaskWorktreePath::from_str(&format!("worktrees/plan-{i:02}"))
+                                        .into_iter()
+                                        .fold(task, PlanTask::with_git_worktree_path);
+                            }
+                            if rng.chance_percent(40) {
+                                task = TaskAssignee::from_str(&format!("worker-{i}"))
+                                    .into_iter()
+                                    .fold(task, PlanTask::with_assignee);
+                            }
+                            tasks.push(task);
+                        })
+                })
+        })
+        .and_then(|()| {
+            if rng.chance_percent(50) {
+                rng.shuffle(&mut tasks);
             }
-        }
-        let id = TaskId::from_str(&format!("T-{i:02}")).ok()?;
-        let title = TaskTitle::from_str(&format!("Plan task {i}")).ok()?;
-        // Guarantee at least one Pending root so PendingOnly and Runnable filters frequently hit.
-        let status = if i == 0 && rng.chance_percent(70) {
-            TaskStatus::Pending
-        } else {
-            status_pool[rng.next_usize_below(status_pool.len())]
-        };
-        let mut task = PlanTask::new(id, title, status).with_depends_on(deps);
-        if rng.chance_percent(50) {
-            task = TaskDescription::from_str(&format!("Execute step {i}\nverify output"))
-                .into_iter()
-                .fold(task, PlanTask::with_description);
-        }
-        if rng.chance_percent(45) {
-            task = TaskBranch::from_str(&format!("dkubb/add/plan-t-{i:02}"))
-                .into_iter()
-                .fold(task, PlanTask::with_git_branch);
-        }
-        if rng.chance_percent(40) {
-            task = TaskWorktreePath::from_str(&format!("worktrees/plan-{i:02}"))
-                .into_iter()
-                .fold(task, PlanTask::with_git_worktree_path);
-        }
-        if rng.chance_percent(40) {
-            task = TaskAssignee::from_str(&format!("worker-{i}"))
-                .into_iter()
-                .fold(task, PlanTask::with_assignee);
-        }
-        tasks.push(task);
-    }
-
-    if rng.chance_percent(50) {
-        rng.shuffle(&mut tasks);
-    }
-    TaskGraph::try_new(tasks).ok()
+            TaskGraph::try_new(tasks).ok()
+        })
 }
 
 /// Render `task_graph` into valid `dag-chart` YAML exercising plain, single-quoted,
@@ -630,23 +646,24 @@ fn verify_final_context_retention(
             final_unique.contains("plan-root"),
         ]),
         "plan_final_context_exact_retention",
-    )?;
-    for binding in compiled.bindings().values() {
-        if let Some(task_id) = binding.task_id() {
-            let labels = task_output_labels(task_id, task_outputs);
-            ensure_plan_state(
-                labels.iter().all(|label| final_unique.contains(label.as_str())),
-                "plan_final_context_missing_task",
-            )?;
-        } else {
-            let synth_label = format!("synth:{}", binding.kind().as_str());
-            ensure_plan_state(
-                final_unique.contains(synth_label.as_str()),
-                "plan_final_context_missing_synth",
-            )?;
-        }
-    }
-    Ok(())
+    )
+    .and_then(|()| {
+        compiled.bindings().values().try_for_each(|binding| {
+            if let Some(task_id) = binding.task_id() {
+                let labels = task_output_labels(task_id, task_outputs);
+                ensure_plan_state(
+                    labels.iter().all(|label| final_unique.contains(label.as_str())),
+                    "plan_final_context_missing_task",
+                )
+            } else {
+                let synth_label = format!("synth:{}", binding.kind().as_str());
+                ensure_plan_state(
+                    final_unique.contains(synth_label.as_str()),
+                    "plan_final_context_missing_synth",
+                )
+            }
+        })
+    })
 }
 
 fn collect_succeeded_tasks<'a>(
@@ -656,31 +673,37 @@ fn collect_succeeded_tasks<'a>(
     let mut created: BTreeMap<JobId, (usize, TransitionId)> = BTreeMap::new();
     let mut succeeded_tasks: BTreeMap<&'a TaskId, (usize, usize, ContextId)> = BTreeMap::new();
 
-    for (pos, event) in snapshot.accepted.iter().enumerate() {
-        match event.payload() {
+    snapshot
+        .accepted
+        .iter()
+        .enumerate()
+        .try_for_each(|(pos, event)| match event.payload() {
             Fact::JobCreated { job, transition, .. } => {
                 let _ = created.insert(*job, (pos, *transition));
+                Ok(())
             }
-            Fact::JobRetried { superseded, replacement, .. } => {
-                let &entry = created.get(superseded).ok_or(OracleError::StateMismatch {
-                    field: "plan_retried_superseded_missing",
-                })?;
-                let _ = created.insert(*replacement, entry);
-            }
-            Fact::JobSucceeded { job, output_context_id, .. } => {
-                let &(created_pos, transition) = created
-                    .get(job)
-                    .ok_or(OracleError::StateMismatch { field: "plan_job_created_missing" })?;
-                let duplicate = compiled
-                    .binding_for_transition(transition)
-                    .and_then(symbiote_plan::TaskBinding::task_id)
-                    .is_some_and(|task_id| {
-                        succeeded_tasks
-                            .insert(task_id, (created_pos, pos, *output_context_id))
-                            .is_some()
-                    });
-                ensure_plan_state(!duplicate, "plan_task_succeeded_twice")?;
-            }
+            Fact::JobRetried { superseded, replacement, .. } => created
+                .get(superseded)
+                .copied()
+                .ok_or(OracleError::StateMismatch { field: "plan_retried_superseded_missing" })
+                .map(|entry| {
+                    let _ = created.insert(*replacement, entry);
+                }),
+            Fact::JobSucceeded { job, output_context_id, .. } => created
+                .get(job)
+                .copied()
+                .ok_or(OracleError::StateMismatch { field: "plan_job_created_missing" })
+                .and_then(|(created_pos, transition)| {
+                    let duplicate = compiled
+                        .binding_for_transition(transition)
+                        .and_then(symbiote_plan::TaskBinding::task_id)
+                        .is_some_and(|task_id| {
+                            succeeded_tasks
+                                .insert(task_id, (created_pos, pos, *output_context_id))
+                                .is_some()
+                        });
+                    ensure_plan_state(!duplicate, "plan_task_succeeded_twice")
+                }),
             Fact::SessionStarted { .. }
             | Fact::CompositeEntered { .. }
             | Fact::CompositeEntryRejected { .. }
@@ -701,11 +724,87 @@ fn collect_succeeded_tasks<'a>(
             | Fact::SteeringGuidanceQueued { .. }
             | Fact::SessionCompleted { .. }
             | Fact::SessionCancelled { .. }
-            | Fact::ContextUpdated { .. } => {}
-        }
-    }
+            | Fact::ContextUpdated { .. } => Ok(()),
+        })
+        .map(|()| succeeded_tasks)
+}
 
-    Ok(succeeded_tasks)
+fn verify_single_task_causal_and_context(
+    compiled: &CompiledPlan,
+    task_id: &TaskId,
+    succeeded_tasks: &BTreeMap<&TaskId, (usize, usize, symbiote_context::ContextId)>,
+    ancestors_by_task: &BTreeMap<&TaskId, BTreeSet<&TaskId>>,
+    contexts: &ContextStore<String>,
+    task_outputs: usize,
+) -> Result<(), OracleError> {
+    succeeded_tasks
+        .get(task_id)
+        .copied()
+        .ok_or(OracleError::StateMismatch { field: "plan_task_missing_success" })
+        .and_then(|(task_created_pos, _, out_ctx_id)| {
+            contexts
+                .get(out_ctx_id)
+                .ok_or(OracleError::StateMismatch { field: "plan_task_output_context_missing" })
+                .and_then(|out_ctx| {
+                    let items = out_ctx.items();
+                    let own_labels = task_output_labels(task_id, task_outputs);
+                    let suffix_ok = items
+                        .len()
+                        .checked_sub(own_labels.len())
+                        .is_some_and(|start| items[start..] == own_labels);
+                    ensure_plan_state(suffix_ok, "plan_task_output_suffix").and_then(|()| {
+                        let input_items = &items[..items.len() - own_labels.len()];
+                        let input_unique: BTreeSet<&str> =
+                            input_items.iter().map(String::as_str).collect();
+                        ensure_plan_state(
+                            input_unique.len() == input_items.len(),
+                            "plan_task_input_duplicate_items",
+                        )
+                        .and_then(|()| {
+                            compiled
+                                .binding_for_task(task_id)
+                                .ok_or(OracleError::StateMismatch {
+                                    field: "plan_task_binding_missing",
+                                })
+                                .and_then(|binding| {
+                                    binding.depends_on().iter().try_for_each(|dep_id| {
+                                        succeeded_tasks
+                                            .get(dep_id)
+                                            .copied()
+                                            .ok_or(OracleError::StateMismatch {
+                                                field: "plan_dep_missing_success",
+                                            })
+                                            .and_then(|(_, dep_succ_pos, _)| {
+                                                ensure_plan_state(
+                                                    dep_succ_pos < task_created_pos,
+                                                    "plan_dep_causal_order",
+                                                )
+                                            })
+                                    })
+                                })
+                        })
+                        .and_then(|()| {
+                            let mut expected_ancestors = BTreeSet::new();
+                            let _ = expected_ancestors.insert("plan-root".to_owned());
+                            if compiled.has_plan_fork() {
+                                let _ = expected_ancestors.insert("synth:plan_fork".to_owned());
+                            }
+                            for &anc in ancestors_by_task.get(task_id).into_iter().flatten() {
+                                expected_ancestors.extend(task_output_labels(anc, task_outputs));
+                            }
+                            ensure_plan_state(
+                                all_true(&[
+                                    input_unique.len() == expected_ancestors.len(),
+                                    expected_ancestors
+                                        .iter()
+                                        .all(|label| input_unique.contains(label.as_str())),
+                                ]),
+                                "plan_task_input_exact_ancestors",
+                            )
+                        })
+                    })
+                })
+        })
 }
 
 fn verify_causal_and_context_retention(
@@ -715,73 +814,48 @@ fn verify_causal_and_context_retention(
     final_context_items: &[String],
     task_outputs: usize,
 ) -> Result<(), OracleError> {
-    let succeeded_tasks = collect_succeeded_tasks(compiled, snapshot)?;
-
-    ensure_plan_state(
-        succeeded_tasks.len() == compiled.task_order().len(),
-        "plan_task_completion_count",
-    )?;
-
-    let mut ancestors_by_task: BTreeMap<&TaskId, BTreeSet<&TaskId>> = BTreeMap::new();
-    for task_id in compiled.task_order() {
-        let binding = compiled
-            .binding_for_task(task_id)
-            .ok_or(OracleError::StateMismatch { field: "plan_task_binding_missing" })?;
-        let mut ancs = BTreeSet::new();
-        for dep_id in binding.depends_on() {
-            let _ = ancs.insert(dep_id);
-            ancs.extend(ancestors_by_task.get(dep_id).into_iter().flatten().copied());
-        }
-        drop(ancestors_by_task.insert(task_id, ancs));
-    }
-
-    for task_id in compiled.task_order() {
-        let &(task_created_pos, _, out_ctx_id) = succeeded_tasks
-            .get(task_id)
-            .ok_or(OracleError::StateMismatch { field: "plan_task_missing_success" })?;
-        let out_ctx = contexts
-            .get(out_ctx_id)
-            .ok_or(OracleError::StateMismatch { field: "plan_task_output_context_missing" })?;
-        let items = out_ctx.items();
-        let own_labels = task_output_labels(task_id, task_outputs);
-        let suffix_ok = items
-            .len()
-            .checked_sub(own_labels.len())
-            .is_some_and(|start| items[start..] == own_labels);
-        ensure_plan_state(suffix_ok, "plan_task_output_suffix")?;
-        let input_items = &items[..items.len() - own_labels.len()];
-        let input_unique: BTreeSet<&str> = input_items.iter().map(String::as_str).collect();
+    collect_succeeded_tasks(compiled, snapshot).and_then(|succeeded_tasks| {
         ensure_plan_state(
-            input_unique.len() == input_items.len(),
-            "plan_task_input_duplicate_items",
-        )?;
-        let binding = compiled
-            .binding_for_task(task_id)
-            .ok_or(OracleError::StateMismatch { field: "plan_task_binding_missing" })?;
-        for dep_id in binding.depends_on() {
-            let &(_, dep_succ_pos, _) = succeeded_tasks
-                .get(dep_id)
-                .ok_or(OracleError::StateMismatch { field: "plan_dep_missing_success" })?;
-            ensure_plan_state(dep_succ_pos < task_created_pos, "plan_dep_causal_order")?;
-        }
-        let mut expected_ancestors = BTreeSet::new();
-        let _ = expected_ancestors.insert("plan-root".to_owned());
-        if compiled.has_plan_fork() {
-            let _ = expected_ancestors.insert("synth:plan_fork".to_owned());
-        }
-        for &anc in ancestors_by_task.get(task_id).into_iter().flatten() {
-            expected_ancestors.extend(task_output_labels(anc, task_outputs));
-        }
-        ensure_plan_state(
-            all_true(&[
-                input_unique.len() == expected_ancestors.len(),
-                expected_ancestors.iter().all(|label| input_unique.contains(label.as_str())),
-            ]),
-            "plan_task_input_exact_ancestors",
-        )?;
-    }
-
-    verify_final_context_retention(compiled, final_context_items, task_outputs)
+            succeeded_tasks.len() == compiled.task_order().len(),
+            "plan_task_completion_count",
+        )
+        .and_then(|()| {
+            let mut ancestors_by_task: BTreeMap<&TaskId, BTreeSet<&TaskId>> = BTreeMap::new();
+            compiled
+                .task_order()
+                .iter()
+                .try_for_each(|task_id| {
+                    compiled
+                        .binding_for_task(task_id)
+                        .ok_or(OracleError::StateMismatch { field: "plan_task_binding_missing" })
+                        .map(|binding| {
+                            let mut ancs = BTreeSet::new();
+                            for dep_id in binding.depends_on() {
+                                let _ = ancs.insert(dep_id);
+                                ancs.extend(
+                                    ancestors_by_task.get(dep_id).into_iter().flatten().copied(),
+                                );
+                            }
+                            drop(ancestors_by_task.insert(task_id, ancs));
+                        })
+                })
+                .and_then(|()| {
+                    compiled.task_order().iter().try_for_each(|task_id| {
+                        verify_single_task_causal_and_context(
+                            compiled,
+                            task_id,
+                            &succeeded_tasks,
+                            &ancestors_by_task,
+                            contexts,
+                            task_outputs,
+                        )
+                    })
+                })
+                .and_then(|()| {
+                    verify_final_context_retention(compiled, final_context_items, task_outputs)
+                })
+        })
+    })
 }
 
 #[derive(Debug)]
@@ -837,47 +911,46 @@ fn finalize_plan_run<R: Ranker>(
     task_outputs: usize,
     metrics: &PlanRunMetrics,
 ) -> Result<PlanRunMetrics, SimError> {
-    let snapshot = load_snapshot_for_sim(coord.store())?;
     let trials = if clean { 4 } else { 10 };
-    let conf = verify_replay_confluence_with_contexts(
-        &snapshot,
+    load_and_verify_confluence_with_contexts(
+        coord.store(),
         coord.contexts(),
         seed ^ 0x2545_f491_4f6c_dd1d,
         trials,
     )
-    .map_err(SimError::Oracle)?;
-    let final_context_items = exit_tokens
-        .first()
-        .and_then(|tok| coord.contexts().get(*tok.data()))
-        .map_or_default(|c| c.items().to_vec());
-    verify_causal_and_context_retention(
-        compiled,
-        &snapshot,
-        coord.contexts(),
-        &final_context_items,
-        task_outputs,
-    )
-    .map_err(SimError::Oracle)?;
-    Ok(PlanRunMetrics {
-        ticks: metrics.ticks,
-        crashes_recovered: metrics.crashes_recovered,
-        store_faults_recovered: metrics.store_faults_recovered,
-        reports_refused: metrics.reports_refused,
-        confluence_trials_passed: conf.trials_passed,
-        final_context_items,
+    .and_then(|(snapshot, conf)| {
+        let final_context_items = exit_tokens
+            .first()
+            .and_then(|tok| coord.contexts().get(*tok.data()))
+            .map_or_default(|c| c.items().to_vec());
+        verify_causal_and_context_retention(
+            compiled,
+            &snapshot,
+            coord.contexts(),
+            &final_context_items,
+            task_outputs,
+        )
+        .map_err(SimError::Oracle)
+        .map(|()| PlanRunMetrics {
+            ticks: metrics.ticks,
+            crashes_recovered: metrics.crashes_recovered,
+            store_faults_recovered: metrics.store_faults_recovered,
+            reports_refused: metrics.reports_refused,
+            confluence_trials_passed: conf.trials_passed,
+            final_context_items,
+        })
     })
 }
 
 fn recover_plan_coord<R: Ranker + Clone>(
-    coord: PlanCoordinator<R>,
+    coord: &mut PlanCoordinator<R>,
     capacity: Capacity,
     ranker: &R,
-) -> Result<PlanCoordinator<R>, SimError> {
+) -> Result<(), SimError> {
     let durable_store = coord.store().clone();
     let durable_worker = coord.worker().clone();
     let durable_contexts = coord.contexts().clone();
-    drop(coord);
-    let recovered = Coordinator::recover(
+    Coordinator::recover(
         durable_store,
         InMemoryPatternCatalog::new(),
         durable_worker,
@@ -885,10 +958,14 @@ fn recover_plan_coord<R: Ranker + Clone>(
         SchedulerPolicy::new(capacity, ranker.clone()),
         durable_contexts,
     )
-    .map_err(SimError::Runtime)?;
-    verify_coord_step_with_contexts_and_parity(&recovered, capacity)
-        .map_err(SimError::Oracle)
-        .map(|()| recovered)
+    .map_err(SimError::Runtime)
+    .and_then(|recovered| {
+        verify_coord_step_with_contexts_and_parity(&recovered, capacity)
+            .map_err(SimError::Oracle)
+            .map(|()| {
+                *coord = recovered;
+            })
+    })
 }
 
 struct PlanRunOptions {
@@ -908,14 +985,16 @@ fn handle_retry_evidence<R: Ranker>(
     capacity: Capacity,
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError> {
-    let retried = retry_coord_write_with_contexts(
+    retry_coord_write_with_contexts(
         coord,
         capacity,
         |c| c.retry_job(job, evidence_event),
         store_faults_recovered,
-    )?;
-    notify_retried_worker(coord.worker_mut(), retried.payload());
-    verify_coord_step_with_contexts_and_parity(coord, capacity).map_err(SimError::Oracle)
+    )
+    .and_then(|retried| {
+        notify_retried_worker(coord.worker_mut(), retried.payload());
+        verify_coord_step_with_contexts_and_parity(coord, capacity).map_err(SimError::Oracle)
+    })
 }
 
 fn execute_compiled_plan<R: Ranker + Clone>(
@@ -958,64 +1037,109 @@ fn execute_compiled_plan<R: Ranker + Clone>(
         GuardTag::const_new::<1>(),
         opts.capacity,
         &mut metrics.store_faults_recovered,
-    )?;
+    )
+    .and_then(|()| {
+        let mut rng = SimRng::from_u64(opts.seed ^ 0x369d_ea0f_31a5_3f85);
+        let mut ticks = 0usize;
+        let mut completed_tokens = Vec::new();
+        drive_ticks_until_done_dyn(&mut ticks, opts.max_ticks, &mut |tick_count| {
+            step_compiled_plan_tick(
+                &mut coord,
+                ranker,
+                opts,
+                tick_count,
+                &mut rng,
+                &mut metrics,
+                &mut completed_tokens,
+            )
+        })
+        .and_then(|()| {
+            metrics.ticks = ticks;
+            finalize_plan_run(
+                compiled,
+                &coord,
+                &completed_tokens,
+                opts.seed,
+                opts.clean,
+                opts.task_outputs,
+                &metrics,
+            )
+        })
+    })
+}
 
-    let mut rng = SimRng::from_u64(opts.seed ^ 0x369d_ea0f_31a5_3f85);
-    while metrics.ticks < opts.max_ticks {
-        let Some(outcome) = step_tick_with_store_parity(
-            &mut coord,
-            opts.capacity,
-            &mut metrics.ticks,
-            &mut metrics.store_faults_recovered,
-        )?
-        else {
-            continue;
-        };
-
-        match outcome {
-            TickOutcome::Completed(exit_tokens) => {
-                return finalize_plan_run(
-                    compiled,
-                    &coord,
-                    &exit_tokens,
-                    opts.seed,
-                    opts.clean,
-                    opts.task_outputs,
-                    &metrics,
-                );
+fn step_compiled_plan_tick<R: Ranker + Clone>(
+    coord: &mut PlanCoordinator<R>,
+    ranker: &R,
+    opts: &PlanRunOptions,
+    tick_count: &mut usize,
+    rng: &mut SimRng,
+    metrics: &mut PlanRunMetrics,
+    completed_tokens: &mut Vec<symbiote_kernel::KernelToken>,
+) -> Result<bool, SimError> {
+    step_sim_tick_with_store_parity(
+        coord,
+        opts.capacity,
+        tick_count,
+        &mut metrics.store_faults_recovered,
+        false,
+        Some(&mut metrics.reports_refused),
+    )
+    .and_then(|step| {
+        let action = match step {
+            SimTickStep::Completed(exit_tokens) => {
+                *completed_tokens = exit_tokens;
+                return Ok(true);
             }
-            TickOutcome::Progressed(accepted) => {
+            SimTickStep::Continue => Ok(()),
+            SimTickStep::Progressed(accepted) => {
                 if let Fact::RetryEvidenceRecorded { job, .. } = accepted.payload().clone() {
                     handle_retry_evidence(
-                        &mut coord,
+                        coord,
                         job,
                         accepted.id(),
                         opts.capacity,
                         &mut metrics.store_faults_recovered,
-                    )?;
+                    )
+                } else {
+                    Ok(())
                 }
             }
-            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {
-                metrics.reports_refused += 1;
-            }
-            TickOutcome::Blocked { .. } => {
+            SimTickStep::Blocked(_, _) => {
                 let _ = coord.worker_mut().step_delivery();
+                Ok(())
             }
-            TickOutcome::Stuck(_) | TickOutcome::Idle => {
-                return Err(SimError::SessionDidNotComplete(outcome.kind()));
+        };
+        action.and_then(|()| {
+            if !opts.clean
+                && metrics.crashes_recovered < MAX_PLAN_CRASHES
+                && rng.chance_percent(opts.profile.crash_recover_pct.as_u8())
+            {
+                recover_plan_coord(coord, opts.capacity, ranker).map(|()| {
+                    metrics.crashes_recovered += 1;
+                    false
+                })
+            } else {
+                Ok(false)
             }
-        }
+        })
+    })
+}
 
-        if !opts.clean
-            && metrics.crashes_recovered < MAX_PLAN_CRASHES
-            && rng.chance_percent(opts.profile.crash_recover_pct.as_u8())
-        {
-            coord = recover_plan_coord(coord, opts.capacity, ranker)?;
-            metrics.crashes_recovered += 1;
-        }
+fn resolve_plan_compile_result(
+    parsed: &TaskGraph,
+    preferred_filter: PlanFilter,
+    result: Result<CompiledPlan, CompileError>,
+) -> Result<(PlanFilter, CompiledPlan), SimError> {
+    match result {
+        Ok(plan) => Ok((preferred_filter, plan)),
+        Err(CompileError::EmptySubgraph { .. }) => parsed
+            .compile(PlanFilter::All)
+            .ok()
+            .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "plan_compile_all" }))
+            .map(|plan| (PlanFilter::All, plan)),
+        Err(_) => Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_compile" })),
     }
-
-    Err(SimError::TickBudgetExceeded { limit: opts.max_ticks })
 }
 
 fn compile_random_plan_subgraph(
@@ -1027,20 +1151,11 @@ fn compile_random_plan_subgraph(
         1 => PlanFilter::Runnable,
         _ => PlanFilter::PendingOnly,
     };
-    let (filter, compiled) = match parsed.compile(preferred_filter) {
-        Ok(plan) => (preferred_filter, plan),
-        Err(CompileError::EmptySubgraph { .. }) => (
-            PlanFilter::All,
-            parsed.compile(PlanFilter::All).ok().ok_or(SimError::Oracle(
-                OracleError::StateMismatch { field: "plan_compile_all" },
-            ))?,
-        ),
-        Err(_) => {
-            return Err(SimError::Oracle(OracleError::StateMismatch { field: "plan_compile" }));
-        }
-    };
-    ensure_oracle(verify_compiled_plan_metadata(parsed, &compiled), "plan_metadata")?;
-    Ok((filter, compiled))
+    resolve_plan_compile_result(parsed, preferred_filter, parsed.compile(preferred_filter))
+        .and_then(|(filter, compiled)| {
+            ensure_oracle(verify_compiled_plan_metadata(parsed, &compiled), "plan_metadata")
+                .map(|()| (filter, compiled))
+        })
 }
 
 /// Generate a random acyclic `TaskGraph`, round-trip it through `dag-chart` YAML
@@ -1053,32 +1168,73 @@ fn compile_random_plan_subgraph(
 /// Returns [`SimError`] if generation, YAML round-trip, compilation, runtime
 /// invariants, differential capacity parity, or replay confluence fail.
 pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
-    let graph =
-        generate_random_task_graph(seed).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let yaml_text = render_task_graph_yaml(&graph, seed);
-    let plan_yaml = PlanYaml::try_new(yaml_text.clone())
-        .ok()
-        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let parsed = parse_plan_yaml(&plan_yaml)
-        .ok()
-        .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "plan_yaml_parse" }))?;
-    let from_yaml = TaskGraph::from_yaml(&plan_yaml)
-        .ok()
-        .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "plan_from_yaml" }))?;
-    ensure_oracle(
-        all_true(&[parsed == graph, from_yaml == graph]),
-        "plan_yaml_round_trip_equality",
-    )?;
-    ensure_oracle(verify_folded_block_scalar_fixtures(), "plan_folded_block_scalar_fixtures")?;
+    generate_random_task_graph(seed)
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+        .and_then(|graph| {
+            let yaml_text = render_task_graph_yaml(&graph, seed);
+            PlanYaml::try_new(yaml_text.clone())
+                .ok()
+                .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+                .and_then(|plan_yaml| {
+                    parse_plan_yaml(&plan_yaml)
+                        .ok()
+                        .ok_or(SimError::Oracle(OracleError::StateMismatch {
+                            field: "plan_yaml_parse",
+                        }))
+                        .and_then(|parsed| {
+                            TaskGraph::from_yaml(&plan_yaml)
+                                .ok()
+                                .ok_or(SimError::Oracle(OracleError::StateMismatch {
+                                    field: "plan_from_yaml",
+                                }))
+                                .and_then(|from_yaml| {
+                                    ensure_oracle(
+                                        all_true(&[parsed == graph, from_yaml == graph]),
+                                        "plan_yaml_round_trip_equality",
+                                    )
+                                    .and_then(|()| {
+                                        ensure_oracle(
+                                            verify_folded_block_scalar_fixtures(),
+                                            "plan_folded_block_scalar_fixtures",
+                                        )
+                                    })
+                                    .and_then(|()| {
+                                        let (yaml_faults_rejected, graph_faults_rejected) =
+                                            fuzz_hostile_yaml_and_graphs(seed, &yaml_text);
 
-    let (yaml_faults_rejected, graph_faults_rejected) =
-        fuzz_hostile_yaml_and_graphs(seed, &yaml_text);
+                                        let mut rng =
+                                            SimRng::from_u64(seed ^ 0x6a09_e667_f3bc_c908);
+                                        compile_random_plan_subgraph(&parsed, &mut rng).and_then(
+                                            |(filter, compiled)| {
+                                                execute_differential_plan_runs(
+                                                    seed,
+                                                    &parsed,
+                                                    filter,
+                                                    &compiled,
+                                                    yaml_faults_rejected,
+                                                    graph_faults_rejected,
+                                                    &mut rng,
+                                                )
+                                            },
+                                        )
+                                    })
+                                })
+                        })
+                })
+        })
+}
 
-    let mut rng = SimRng::from_u64(seed ^ 0x6a09_e667_f3bc_c908);
-    let (filter, compiled) = compile_random_plan_subgraph(&parsed, &mut rng)?;
-
-    let profile = FaultProfile::sample_bimodal(&mut rng);
-    let hostile_pct = Percent::sample_bimodal(&mut rng);
+fn execute_differential_plan_runs(
+    seed: u64,
+    parsed: &TaskGraph,
+    filter: PlanFilter,
+    compiled: &CompiledPlan,
+    yaml_faults_rejected: usize,
+    graph_faults_rejected: usize,
+    rng: &mut SimRng,
+) -> Result<PlanChaosReport, SimError> {
+    let profile = FaultProfile::sample_bimodal(rng);
+    let hostile_pct = Percent::sample_bimodal(rng);
     let chaos_cap = if rng.chance_percent(50) {
         Capacity::const_new::<1>()
     } else {
@@ -1089,7 +1245,6 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
     } else {
         Capacity::const_new::<1>()
     };
-
     let chaos_opts = PlanRunOptions {
         seed,
         capacity: chaos_cap,
@@ -1108,41 +1263,39 @@ pub fn run_plan_to_petri_chaos(seed: u64) -> Result<PlanChaosReport, SimError> {
         task_outputs: 1,
         max_ticks: MAX_PLAN_TICKS,
     };
-    let (chaos_run, ref_run) = if seed.is_multiple_of(2) {
-        (
-            execute_compiled_plan(&compiled, &CapabilityPriorityRanker, &chaos_opts)?,
-            execute_compiled_plan(&compiled, &CausalFifoRanker, &ref_opts)?,
-        )
+    let runs = if seed.is_multiple_of(2) {
+        execute_compiled_plan(compiled, &CapabilityPriorityRanker, &chaos_opts).and_then(|c| {
+            execute_compiled_plan(compiled, &CausalFifoRanker, &ref_opts).map(|r| (c, r))
+        })
     } else {
-        (
-            execute_compiled_plan(&compiled, &CausalFifoRanker, &chaos_opts)?,
-            execute_compiled_plan(&compiled, &CapabilityPriorityRanker, &ref_opts)?,
-        )
+        execute_compiled_plan(compiled, &CausalFifoRanker, &chaos_opts).and_then(|c| {
+            execute_compiled_plan(compiled, &CapabilityPriorityRanker, &ref_opts).map(|r| (c, r))
+        })
     };
-
-    ensure_oracle(
-        chaos_run.final_context_items == ref_run.final_context_items,
-        "plan_differential_capacity_context",
-    )?;
-
-    Ok(PlanChaosReport {
-        seed: SimSeed(seed),
-        filter,
-        total_tasks: parsed.len(),
-        compiled_tasks: compiled.task_order().len(),
-        has_plan_fork: compiled.has_plan_fork(),
-        has_plan_join: compiled.has_plan_join(),
-        transitive_edges: count_transitive_edges(&compiled),
-        ticks: chaos_run.ticks,
-        crashes_recovered: chaos_run.crashes_recovered,
-        store_faults_recovered: chaos_run.store_faults_recovered,
-        reports_refused: chaos_run.reports_refused,
-        confluence_trials_passed: chaos_run.confluence_trials_passed
-            + ref_run.confluence_trials_passed,
-        yaml_faults_rejected,
-        graph_faults_rejected,
-        differential_capacity_verified: true,
-        final_context_items: chaos_run.final_context_items,
+    runs.and_then(|(chaos_run, ref_run)| {
+        ensure_oracle(
+            chaos_run.final_context_items == ref_run.final_context_items,
+            "plan_differential_capacity_context",
+        )
+        .map(|()| PlanChaosReport {
+            seed: SimSeed(seed),
+            filter,
+            total_tasks: parsed.len(),
+            compiled_tasks: compiled.task_order().len(),
+            has_plan_fork: compiled.has_plan_fork(),
+            has_plan_join: compiled.has_plan_join(),
+            transitive_edges: count_transitive_edges(compiled),
+            ticks: chaos_run.ticks,
+            crashes_recovered: chaos_run.crashes_recovered,
+            store_faults_recovered: chaos_run.store_faults_recovered,
+            reports_refused: chaos_run.reports_refused,
+            confluence_trials_passed: chaos_run.confluence_trials_passed
+                + ref_run.confluence_trials_passed,
+            yaml_faults_rejected,
+            graph_faults_rejected,
+            differential_capacity_verified: true,
+            final_context_items: chaos_run.final_context_items,
+        })
     })
 }
 

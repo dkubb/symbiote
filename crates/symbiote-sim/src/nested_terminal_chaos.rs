@@ -24,7 +24,7 @@ use symbiote_kernel::{
     ScopeOutputState, ScopeRollup, SessionId, SpliceRejectionReason,
 };
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
-use symbiote_runtime::{Coordinator, DeterministicEnv, ExpansionProposal, TickKind, TickOutcome};
+use symbiote_runtime::{Coordinator, DeterministicEnv, ExpansionProposal, TickKind};
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
@@ -32,8 +32,10 @@ use crate::oracle::{OracleError, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
-    step_sim_worker_or_halt, step_tick_with_store_parity, verify_recovered_coord,
+    FaultyEventLogStore, SimTickStep, drain_while_some_dyn, drive_ticks_until_done_dyn,
+    load_and_verify_confluence, load_snapshot_for_sim, retry_coord_write,
+    start_session_with_retries, step_sim_tick_with_store_parity, step_sim_worker_or_halt,
+    verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
 
@@ -371,64 +373,95 @@ impl NestedTerminalChaosScenario {
                     self.capacity,
                     &mut state.store_faults_recovered,
                 )
-                .and_then(|()| check_drain_consistency(coord.view()))?;
+                .and_then(|()| check_drain_consistency(coord.view()))
+                .and_then(|()| {
+                    let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x6a09_e667_f3bc_c908);
+                    let mut ticks = 0usize;
+                    let mut completed_tokens = Vec::new();
 
-                let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x6a09_e667_f3bc_c908);
-
-                while state.ticks < self.max_ticks {
-                    let Some(outcome) = step_tick_with_store_parity(
-                        &mut coord,
-                        self.capacity,
-                        &mut state.ticks,
-                        &mut state.store_faults_recovered,
-                    )
-                    .and_then(|opt| check_drain_consistency(coord.view()).map(|()| opt))?
-                    else {
-                        continue;
-                    };
-
-                    match outcome {
-                        TickOutcome::Completed(exit_tokens) => {
-                            return self.finalize_report(seed, &state, &coord, &exit_tokens);
-                        }
-                        TickOutcome::Progressed(accepted) => {
-                            let fact = accepted.payload().clone();
-                            self.handle_progressed(
-                                &mut coord,
-                                &fact,
-                                profile,
-                                &mut driver_rng,
-                                &mut state,
-                            )?;
-                            // Interleave worker report waves with structural ticks so completions race
-                            // directly with ExitComposite, EnterComposite, AdmitSplice, and RejectSplice.
-                            if coord.worker().has_pending_work()
-                                && driver_rng.chance_percent(profile.reorder_pct.as_u8() / 2)
-                            {
-                                let _ = coord.worker_mut().step_delivery();
+                    drive_ticks_until_done_dyn(&mut ticks, self.max_ticks, &mut |tick_count| {
+                        step_sim_tick_with_store_parity(
+                            &mut coord,
+                            self.capacity,
+                            tick_count,
+                            &mut state.store_faults_recovered,
+                            true,
+                            None,
+                        )
+                        .and_then(|step| check_drain_consistency(coord.view()).map(|()| step))
+                        .and_then(|step| match step {
+                            SimTickStep::Continue => Ok(false),
+                            SimTickStep::Completed(exit_tokens) => {
+                                completed_tokens = exit_tokens;
+                                Ok(true)
                             }
-                        }
-                        TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-                        TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                            step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
-                        }
-                        TickOutcome::Stuck(_) => {
-                            return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                        }
-                    }
-
-                    if state.crashes_recovered < MAX_CRASHES_PER_RUN
-                        && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-                    {
-                        let mid_seed = driver_rng.next_u64();
-                        coord = self.crash_and_recover(coord, catalog.clone(), mid_seed)?;
-                        state.crashes_recovered += 1;
-                    }
-                }
-
-                Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+                            SimTickStep::Progressed(accepted) => {
+                                let fact = accepted.payload().clone();
+                                self.handle_progressed(
+                                    &mut coord,
+                                    &fact,
+                                    profile,
+                                    &mut driver_rng,
+                                    &mut state,
+                                )
+                                .and_then(|()| {
+                                    if coord.worker().has_pending_work()
+                                        && driver_rng
+                                            .chance_percent(profile.reorder_pct.as_u8() / 2)
+                                    {
+                                        let _ = coord.worker_mut().step_delivery();
+                                    }
+                                    self.maybe_crash_and_recover(
+                                        &mut coord,
+                                        &catalog,
+                                        profile,
+                                        &mut driver_rng,
+                                        &mut state.crashes_recovered,
+                                    )
+                                    .map(|()| false)
+                                })
+                            }
+                            SimTickStep::Blocked(kind, _) => {
+                                step_sim_worker_or_halt(coord.worker_mut(), kind).and_then(|()| {
+                                    self.maybe_crash_and_recover(
+                                        &mut coord,
+                                        &catalog,
+                                        profile,
+                                        &mut driver_rng,
+                                        &mut state.crashes_recovered,
+                                    )
+                                    .map(|()| false)
+                                })
+                            }
+                        })
+                    })
+                    .and_then(|()| {
+                        state.ticks = ticks;
+                        self.finalize_report(seed, &state, &coord, &completed_tokens)
+                    })
+                })
             },
         )
+    }
+
+    fn maybe_crash_and_recover(
+        &self,
+        coord: &mut NtCoordinator,
+        catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        profile: FaultProfile,
+        driver_rng: &mut SimRng,
+        crashes_recovered: &mut usize,
+    ) -> Result<(), SimError> {
+        if *crashes_recovered < MAX_CRASHES_PER_RUN
+            && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
+        {
+            let mid_seed = driver_rng.next_u64();
+            self.crash_and_recover(coord, catalog.clone(), mid_seed).map(|()| {
+                *crashes_recovered += 1;
+            })
+        } else {
+            Ok(())
+        }
     }
 
     fn handle_progressed(
@@ -440,7 +473,7 @@ impl NestedTerminalChaosScenario {
         state: &mut NtRunState,
     ) -> Result<(), SimError> {
         let capacity = self.capacity;
-        match fact {
+        let cancelled = match fact {
             Fact::JobSubmitted { job, .. }
                 if driver_rng.chance_percent(profile.cancel_race_pct.as_u8() / 3) =>
             {
@@ -451,8 +484,10 @@ impl NestedTerminalChaosScenario {
                     |c| c.request_cancel(*job),
                     &mut state.store_faults_recovered,
                 )
-                .and_then(|_| check_drain_consistency(coord.view()))?;
-                state.submitted_cancels_tested += 1;
+                .and_then(|_| check_drain_consistency(coord.view()))
+                .map(|()| {
+                    state.submitted_cancels_tested += 1;
+                })
             }
             Fact::JobRunning { job, .. }
                 if !state.cancel_attempted.contains(job)
@@ -465,8 +500,10 @@ impl NestedTerminalChaosScenario {
                     |c| c.request_cancel(*job),
                     &mut state.store_faults_recovered,
                 )
-                .and_then(|_| check_drain_consistency(coord.view()))?;
-                state.running_cancels_tested += 1;
+                .and_then(|_| check_drain_consistency(coord.view()))
+                .map(|()| {
+                    state.running_cancels_tested += 1;
+                })
             }
             Fact::SessionStarted { .. }
             | Fact::JobCreated { .. }
@@ -491,57 +528,63 @@ impl NestedTerminalChaosScenario {
             | Fact::SteeringGuidanceQueued { .. }
             | Fact::SessionCompleted { .. }
             | Fact::SessionCancelled { .. }
-            | Fact::ContextUpdated { .. } => {}
-        }
+            | Fact::ContextUpdated { .. } => Ok(()),
+        };
 
-        while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-            retry_coord_write(
-                coord,
-                capacity,
-                |c| c.retry_job(superseded, evidence_event),
-                &mut state.store_faults_recovered,
-            )
-            .and_then(|_| {
-                coord.worker_mut().notify_job_retried(superseded);
-                check_drain_consistency(coord.view())
-            })?;
-        }
-        Ok(())
+        cancelled.and_then(|()| {
+            drain_while_some_dyn(&mut || {
+                find_pending_retry(coord.view()).map(|(superseded, evidence_event)| {
+                    retry_coord_write(
+                        coord,
+                        capacity,
+                        |c| c.retry_job(superseded, evidence_event),
+                        &mut state.store_faults_recovered,
+                    )
+                    .and_then(|_| {
+                        coord.worker_mut().notify_job_retried(superseded);
+                        check_drain_consistency(coord.view())
+                    })
+                })
+            })
+        })
     }
 
     fn crash_and_recover(
         &self,
-        coord: NtCoordinator,
+        coord: &mut NtCoordinator,
         catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
         confluence_seed: u64,
-    ) -> Result<NtCoordinator, SimError> {
+    ) -> Result<(), SimError> {
         let durable_store = coord.store().clone();
         let durable_contexts = coord.contexts().clone();
         let surviving_worker = coord.worker().clone();
-        drop(coord);
 
         // Verify mid-flight 15-field replay confluence while jobs, ready transitions,
         // pending expansions, and child scopes are actively in flight.
-        if self.confluence_trials > 0 {
-            load_snapshot_for_sim(&durable_store).and_then(|snapshot| {
-                verify_replay_confluence(&snapshot, confluence_seed, 2)
-                    .map_err(SimError::Oracle)
-                    .map(|_| ())
-            })?;
-        }
+        let mid_ok = if self.confluence_trials > 0 {
+            load_and_verify_confluence(&durable_store, confluence_seed, 2).map(|_| ())
+        } else {
+            Ok(())
+        };
 
-        verify_recovered_coord(
-            Coordinator::recover(
-                durable_store,
-                catalog,
-                surviving_worker,
-                DeterministicEnv::new(),
-                SchedulerPolicy::new(self.capacity, CausalFifoRanker),
-                durable_contexts,
-            ),
-            self.capacity,
-        )
-        .and_then(|recovered| check_drain_consistency(recovered.view()).map(|()| recovered))
+        mid_ok.and_then(|()| {
+            verify_recovered_coord(
+                Coordinator::recover(
+                    durable_store,
+                    catalog,
+                    surviving_worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(self.capacity, CausalFifoRanker),
+                    durable_contexts,
+                ),
+                self.capacity,
+            )
+            .and_then(|recovered| {
+                check_drain_consistency(recovered.view()).map(|()| {
+                    *coord = recovered;
+                })
+            })
+        })
     }
 
     fn finalize_report(

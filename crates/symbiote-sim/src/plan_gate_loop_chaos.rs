@@ -571,7 +571,7 @@ fn step_one_gate_loop_tick(
 }
 
 fn drive_gate_loop_coordinator(
-    mut coord: GateLoopCoordinator,
+    coord: GateLoopCoordinator,
     capacity: Capacity,
     profile: FaultProfile,
     max_ticks: usize,
@@ -580,23 +580,31 @@ fn drive_gate_loop_coordinator(
     crashes_recovered: &mut usize,
 ) -> Result<(GateLoopCoordinator, PlanGateLoopOutcome, Option<Vec<String>>), SimError> {
     let mut ticks = 0usize;
-    for _ in 0..max_ticks {
-        match step_one_gate_loop_tick(
-            coord,
-            capacity,
-            profile,
-            &mut ticks,
-            rng,
-            store_faults_recovered,
-            crashes_recovered,
-        )? {
-            GateTickStep::Continue(next) => coord = next,
-            GateTickStep::Done(done_coord, outcome, items) => {
-                return Ok((done_coord, outcome, items));
-            }
-        }
-    }
-    Err(SimError::Oracle(OracleError::StateMismatch { field: "gate_loop_timeout" }))
+    let mut finished = None;
+    (0..max_ticks)
+        .try_fold(Some(coord), |maybe_coord, _| match maybe_coord {
+            None => Ok(None),
+            Some(current) => step_one_gate_loop_tick(
+                current,
+                capacity,
+                profile,
+                &mut ticks,
+                rng,
+                store_faults_recovered,
+                crashes_recovered,
+            )
+            .map(|step| match step {
+                GateTickStep::Continue(next) => Some(next),
+                GateTickStep::Done(done_coord, outcome, items) => {
+                    finished = Some((done_coord, outcome, items));
+                    None
+                }
+            }),
+        })
+        .and_then(|_| {
+            finished
+                .ok_or(SimError::Oracle(OracleError::StateMismatch { field: "gate_loop_timeout" }))
+        })
 }
 
 /// Drive a seeded bounded gate-loop compiled plan through `Coordinator` with fault

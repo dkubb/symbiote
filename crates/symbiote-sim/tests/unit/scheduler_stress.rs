@@ -134,6 +134,10 @@ mod scheduler_stress_scenario {
                 kind: symbiote_runtime::StoreIoErrorKind::Other,
             })))
         );
+
+        let mut stats = PolicyStats::default();
+        super::super::record_blocked_counts(&mut stats, Capacity::const_new::<2>(), None);
+        assert_eq!(stats.blocked_ticks, 0);
     }
 }
 

@@ -1482,4 +1482,141 @@ mod record_check {
             Err(SimError::Oracle(OracleError::StateMismatch { field: "first_fail" }))
         );
     }
+
+    #[test]
+    fn classifies_all_tick_outcomes() {
+        use symbiote_runtime::{
+            BlockedCounts, JobReportSeq, ReportDropCause, TickKind, TickOutcome,
+        };
+        use symbiote_scheduler::{AdmissionCount, CreatedJobCount};
+
+        use super::sample_accepted;
+        use crate::store::{SimTickStep, classify_sim_tick_outcome};
+
+        assert!(matches!(
+            classify_sim_tick_outcome(TickOutcome::Completed(Vec::new()), false, None),
+            Ok(SimTickStep::Completed(_))
+        ));
+        if let Some(acc) = sample_accepted(1) {
+            assert!(matches!(
+                classify_sim_tick_outcome(TickOutcome::Progressed(acc), false, None),
+                Ok(SimTickStep::Progressed(_))
+            ));
+        }
+        let drop_cause = ReportDropCause::NumberUsed {
+            seq: JobReportSeq::const_new::<1>(),
+            other_recorded: false,
+        };
+        let mut refused = 0usize;
+        assert!(matches!(
+            classify_sim_tick_outcome(
+                TickOutcome::ReportDropped {
+                    job: symbiote_kernel::JobId::const_new::<1>(),
+                    cause: drop_cause.clone(),
+                },
+                false,
+                Some(&mut refused),
+            ),
+            Ok(SimTickStep::Continue)
+        ));
+        assert_eq!(refused, 1);
+        assert!(matches!(
+            classify_sim_tick_outcome(
+                TickOutcome::ReportDropped {
+                    job: symbiote_kernel::JobId::const_new::<1>(),
+                    cause: drop_cause,
+                },
+                false,
+                None,
+            ),
+            Ok(SimTickStep::Continue)
+        ));
+        if let Ok(counts) = BlockedCounts::try_new(
+            AdmissionCount::const_new::<1>(),
+            CreatedJobCount::const_new::<0>(),
+        ) {
+            assert!(matches!(
+                classify_sim_tick_outcome(TickOutcome::Blocked(counts), false, None),
+                Ok(SimTickStep::Blocked(TickKind::Blocked, Some(_)))
+            ));
+        }
+        assert!(matches!(
+            classify_sim_tick_outcome(TickOutcome::Idle, true, None),
+            Ok(SimTickStep::Blocked(TickKind::Idle, None))
+        ));
+        assert_eq!(
+            classify_sim_tick_outcome(TickOutcome::Idle, false, None).err(),
+            Some(SimError::SessionDidNotComplete(TickKind::Idle))
+        );
+        assert_eq!(
+            classify_sim_tick_outcome(TickOutcome::Stuck(Vec::new()), true, None).err(),
+            Some(SimError::SessionDidNotComplete(TickKind::Stuck))
+        );
+    }
+
+    #[test]
+    fn drives_ticks_drains_and_verifies_confluence_helpers() {
+        use symbiote_runtime::TickKind;
+
+        use crate::store::{
+            drain_while_some_dyn, drive_ticks_until_done_dyn, load_and_verify_confluence,
+            load_and_verify_confluence_with_contexts,
+        };
+
+        let empty_store = symbiote_runtime::InMemoryEventLogStore::new();
+        assert!(load_and_verify_confluence(&empty_store, 1, 1).is_ok());
+        assert!(
+            load_and_verify_confluence_with_contexts(
+                &empty_store,
+                &symbiote_context::ContextStore::<String>::new(),
+                1,
+                1,
+            )
+            .is_ok()
+        );
+
+        let mut ticks = 0usize;
+        assert_eq!(
+            drive_ticks_until_done_dyn(&mut ticks, 4, &mut |t| {
+                *t += 1;
+                Ok(*t >= 2)
+            }),
+            Ok(())
+        );
+        assert_eq!(ticks, 2);
+        let mut ticks_exceeded = 0usize;
+        assert_eq!(
+            drive_ticks_until_done_dyn(&mut ticks_exceeded, 2, &mut |t| {
+                *t += 1;
+                Ok(false)
+            }),
+            Err(SimError::TickBudgetExceeded { limit: 2 })
+        );
+        let mut ticks_err = 0usize;
+        assert_eq!(
+            drive_ticks_until_done_dyn(&mut ticks_err, 2, &mut |_| {
+                Err(SimError::SessionDidNotComplete(TickKind::Idle))
+            }),
+            Err(SimError::SessionDidNotComplete(TickKind::Idle))
+        );
+
+        let mut remaining = 2usize;
+        assert_eq!(
+            drain_while_some_dyn(&mut || {
+                if remaining > 0 {
+                    remaining -= 1;
+                    Some(Ok(()))
+                } else {
+                    None
+                }
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            drain_while_some_dyn(&mut || {
+                Some(Err(SimError::SessionDidNotComplete(TickKind::Idle)))
+            }),
+            Err(SimError::SessionDidNotComplete(TickKind::Idle))
+        );
+    }
 }

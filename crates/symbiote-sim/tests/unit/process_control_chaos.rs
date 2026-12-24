@@ -306,4 +306,17 @@ mod run_port_lifecycle_and_orphan_drain_track {
             }
         }
     }
+
+    #[test]
+    fn extract_unconfirmed_stop_handle_returns_none_for_ok_and_terminal_failures() {
+        use symbiote_adapter_cli::{ProcessError, ProcessFailure};
+
+        assert!(super::super::extract_unconfirmed_stop_handle(Ok(None)).is_none());
+        assert!(
+            super::super::extract_unconfirmed_stop_handle(Err(ProcessFailure::Terminal(
+                ProcessError::IoFailed("boom".to_owned()),
+            )))
+            .is_none()
+        );
+    }
 }

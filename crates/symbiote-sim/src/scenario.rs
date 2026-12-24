@@ -12,7 +12,7 @@ use symbiote_petri::{
 };
 use symbiote_runtime::{
     ArtifactStore, Coordinator, DeterministicEnv, EventLogStore, ExpansionProposal,
-    NoopContextSink, RuntimeError, TickKind, TickOutcome,
+    NoopContextSink, RuntimeError, TickKind,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
@@ -24,8 +24,10 @@ use crate::oracle::{
 use crate::ports::SimArtifactStore;
 use crate::rng::{SimRng, SimSeed, SimulationSeedTriple};
 use crate::store::{
-    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
-    step_sim_worker_or_halt, step_tick_with_store_parity, verify_recovered_coord,
+    FaultyEventLogStore, SimTickStep, classify_sim_tick_outcome, drain_while_some_dyn,
+    drive_ticks_until_done_dyn, load_snapshot_for_sim, retry_coord_write,
+    start_session_with_retries, step_sim_worker_or_halt, step_tick_with_store_parity,
+    verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
 
@@ -417,62 +419,126 @@ impl DemoScenario {
             GuardTag::const_new::<1>(),
             self.capacity,
             &mut store_faults_recovered,
-        )?;
+        )
+        .and_then(|()| {
+            let mut driver_rng = SimRng::from_u64(fault_raw ^ 0x9e37_79b9_7f4a_7c15);
+            let mut ticks = 0usize;
+            let mut crashes_recovered = 0usize;
+            let mut completed_tokens = Vec::new();
 
-        let mut driver_rng = SimRng::from_u64(fault_raw ^ 0x9e37_79b9_7f4a_7c15);
-        let mut ticks = 0usize;
-        let mut crashes_recovered = 0usize;
+            drive_ticks_until_done_dyn(&mut ticks, self.max_ticks, &mut |tick_count| {
+                self.step_demo_tick(
+                    &mut coord,
+                    catalog,
+                    profile,
+                    tick_count,
+                    &mut driver_rng,
+                    &mut store_faults_recovered,
+                    &mut crashes_recovered,
+                    &mut completed_tokens,
+                )
+            })
+            .and_then(|()| {
+                self.finalize_report(
+                    seed,
+                    seeds,
+                    ticks,
+                    crashes_recovered,
+                    store_faults_recovered,
+                    &coord,
+                    &completed_tokens,
+                )
+            })
+        })
+    }
 
-        while ticks < self.max_ticks {
-            let Some(outcome) = step_tick_with_store_parity(
-                &mut coord,
-                self.capacity,
-                &mut ticks,
-                &mut store_faults_recovered,
-            )?
-            else {
-                continue;
-            };
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-tick helper keeps DemoScenario runner concise"
+    )]
+    fn step_demo_tick(
+        &self,
+        coord: &mut SimCoordinator,
+        catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        profile: FaultProfile,
+        tick_count: &mut usize,
+        driver_rng: &mut SimRng,
+        store_faults_recovered: &mut usize,
+        crashes_recovered: &mut usize,
+        completed_tokens: &mut Vec<symbiote_kernel::KernelToken>,
+    ) -> Result<bool, SimError> {
+        step_tick_with_store_parity(coord, self.capacity, tick_count, store_faults_recovered)
+            .and_then(|maybe_outcome| match maybe_outcome {
+                None => Ok(false),
+                Some(outcome) => {
+                    classify_sim_tick_outcome(outcome, true, None).and_then(|classified| {
+                        match classified {
+                            SimTickStep::Completed(exit_tokens) => {
+                                *completed_tokens = exit_tokens;
+                                Ok(true)
+                            }
+                            SimTickStep::Continue => self
+                                .maybe_crash_and_recover(
+                                    coord,
+                                    catalog,
+                                    profile,
+                                    driver_rng,
+                                    crashes_recovered,
+                                )
+                                .map(|()| false),
+                            SimTickStep::Progressed(accepted) => self
+                                .handle_progressed(
+                                    coord,
+                                    &accepted.payload().clone(),
+                                    profile,
+                                    driver_rng,
+                                    store_faults_recovered,
+                                )
+                                .and_then(|()| {
+                                    self.maybe_crash_and_recover(
+                                        coord,
+                                        catalog,
+                                        profile,
+                                        driver_rng,
+                                        crashes_recovered,
+                                    )
+                                    .map(|()| false)
+                                }),
+                            SimTickStep::Blocked(kind, _) => {
+                                step_sim_worker_or_halt(coord.worker_mut(), kind).and_then(|()| {
+                                    self.maybe_crash_and_recover(
+                                        coord,
+                                        catalog,
+                                        profile,
+                                        driver_rng,
+                                        crashes_recovered,
+                                    )
+                                    .map(|()| false)
+                                })
+                            }
+                        }
+                    })
+                }
+            })
+    }
 
-            match outcome {
-                TickOutcome::Completed(exit_tokens) => {
-                    return self.finalize_report(
-                        seed,
-                        seeds,
-                        ticks,
-                        crashes_recovered,
-                        store_faults_recovered,
-                        &coord,
-                        &exit_tokens,
-                    );
-                }
-                TickOutcome::Progressed(accepted) => {
-                    self.handle_progressed(
-                        &mut coord,
-                        &accepted.payload().clone(),
-                        profile,
-                        &mut driver_rng,
-                        &mut store_faults_recovered,
-                    )?;
-                }
-                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-                TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
-                }
-                TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                }
-            }
-
-            if crashes_recovered < MAX_CRASHES_PER_RUN
-                && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-            {
-                coord = self.crash_and_recover(coord, catalog.clone())?;
-                crashes_recovered += 1;
-            }
+    fn maybe_crash_and_recover(
+        &self,
+        coord: &mut SimCoordinator,
+        catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        profile: FaultProfile,
+        driver_rng: &mut SimRng,
+        crashes_recovered: &mut usize,
+    ) -> Result<(), SimError> {
+        if *crashes_recovered < MAX_CRASHES_PER_RUN
+            && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
+        {
+            self.crash_and_recover(coord, catalog.clone()).map(|()| {
+                *crashes_recovered += 1;
+            })
+        } else {
+            Ok(())
         }
-
-        Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
     }
 
     fn handle_progressed(
@@ -483,39 +549,46 @@ impl DemoScenario {
         driver_rng: &mut SimRng,
         store_faults_recovered: &mut usize,
     ) -> Result<(), SimError> {
-        if let Fact::JobRunning { job, .. } = fact
+        let cancelled = if let Fact::JobRunning { job, .. } = fact
             && driver_rng.chance_percent(profile.cancel_race_pct.as_u8())
         {
-            drop(retry_coord_write(
+            retry_coord_write(
                 coord,
                 self.capacity,
                 |c| c.request_cancel(*job),
                 store_faults_recovered,
-            )?);
-        }
+            )
+            .map(|_| ())
+        } else {
+            Ok(())
+        };
 
-        while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-            drop(retry_coord_write(
-                coord,
-                self.capacity,
-                |c| c.retry_job(superseded, evidence_event),
-                store_faults_recovered,
-            )?);
-            coord.worker_mut().notify_job_retried(superseded);
-        }
-        Ok(())
+        cancelled.and_then(|()| {
+            drain_while_some_dyn(&mut || {
+                find_pending_retry(coord.view()).map(|(superseded, evidence_event)| {
+                    retry_coord_write(
+                        coord,
+                        self.capacity,
+                        |c| c.retry_job(superseded, evidence_event),
+                        store_faults_recovered,
+                    )
+                    .map(|_| {
+                        coord.worker_mut().notify_job_retried(superseded);
+                    })
+                })
+            })
+        })
     }
 
     fn crash_and_recover(
         &self,
-        coord: SimCoordinator,
+        coord: &mut SimCoordinator,
         catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
-    ) -> Result<SimCoordinator, SimError> {
+    ) -> Result<(), SimError> {
         let durable_store = coord.store().clone();
         let durable_contexts = coord.contexts().clone();
         let durable_artifacts = coord.artifacts().clone();
         let surviving_worker = coord.worker().clone();
-        drop(coord);
 
         let recovered = Coordinator::recover(
             durable_store,
@@ -526,7 +599,9 @@ impl DemoScenario {
             durable_contexts,
         )
         .map(|c| c.with_artifact_store(durable_artifacts));
-        verify_recovered_coord(recovered, self.capacity)
+        verify_recovered_coord(recovered, self.capacity).map(|next| {
+            *coord = next;
+        })
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal report assembly carries seed triple")]

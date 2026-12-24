@@ -18,23 +18,23 @@ use symbiote_atlas::{
     InMemoryPatternCatalog, Pattern, PatternCatalog, PatternId, PatternVersion, sequence,
 };
 use symbiote_context::{ContextStore, MAX_CONTEXT_ITEMS};
-use symbiote_kernel::{CapabilityId, Fact, FailureKind, JobId, SessionId};
+use symbiote_kernel::{CapabilityId, ExecutionView, Fact, FailureKind, JobId, SessionId};
 use symbiote_petri::{GuardTag, InputPort, PlaceId, Transition, TransitionId, WorkflowNet};
 use symbiote_runtime::{
     ArtifactDigest, ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, Coordinator,
     DeterministicEnv, DispatchedJob, EventLogStore, InMemoryArtifactStore, SteeringGuidance,
-    TickKind, TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    TickKind, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{verify_producer_provenance, verify_replay_confluence};
+use crate::oracle::{verify_producer_provenance_dyn, verify_replay_confluence};
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, all_true, ensure_completed, ensure_oracle, load_snapshot_for_sim,
-    retry_coord_write, start_session_with_retries, step_tick_with_store_parity,
-    verify_coord_step_and_parity,
+    FaultyEventLogStore, SimTickStep, all_true, drive_ticks_until_done_dyn, ensure_completed,
+    ensure_oracle, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
+    step_sim_tick_with_store_parity, verify_coord_step_and_parity,
 };
 
 /// Capability identifier for the adapter chaos main-path `Plan` `Transition`.
@@ -302,6 +302,55 @@ impl<W> DelayedSharedWorker<W> {
     }
 }
 
+fn poll_delayed_durable_report(
+    delay: &RefCell<DelayState>,
+    poll_inner: &mut dyn FnMut() -> Option<WorkerReport<String>>,
+) -> Option<WorkerReport<String>> {
+    let gate = delay.borrow().gate;
+    match gate {
+        DelayGate::Exposed(_) => {
+            let report = poll_inner();
+            delay.borrow_mut().gate =
+                report.as_ref().map_or(DelayGate::Idle, |rep| DelayGate::Exposed(rep.job_id()));
+            report
+        }
+        DelayGate::Delaying { remaining } if remaining > 0 => {
+            delay.borrow_mut().gate = DelayGate::Delaying { remaining: remaining - 1 };
+            None
+        }
+        DelayGate::Delaying { .. } => {
+            let report = poll_inner();
+            delay.borrow_mut().gate =
+                report.as_ref().map_or(DelayGate::Idle, |rep| DelayGate::Exposed(rep.job_id()));
+            report
+        }
+        DelayGate::Idle => {
+            let report = poll_inner()?;
+            let mut state = delay.borrow_mut();
+            if state.inject_delays {
+                let delay_ticks = state.rng.next_usize_below(3);
+                if delay_ticks > 0 {
+                    state.gate = DelayGate::Delaying { remaining: delay_ticks - 1 };
+                    return None;
+                }
+            }
+            state.gate = DelayGate::Exposed(report.job_id());
+            Some(report)
+        }
+    }
+}
+
+fn is_delay_exposed(delay: &RefCell<DelayState>) -> bool {
+    matches!(delay.borrow().gate, DelayGate::Exposed(_))
+}
+
+fn acknowledge_delayed_report(delay: &RefCell<DelayState>, job: JobId) {
+    let mut state = delay.borrow_mut();
+    if matches!(state.gate, DelayGate::Exposed(exposed) if exposed == job) {
+        state.gate = DelayGate::Idle;
+    }
+}
+
 impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
     fn dispatch(&mut self, job: DispatchedJob<String>) -> Result<(), WorkerError> {
         self.inner.dispatch(job)
@@ -320,44 +369,13 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
     }
 
     fn poll_report(&mut self) -> Option<WorkerReport<String>> {
-        let report = self.poll_durable_report()?;
-        self.acknowledge_report(report.job_id());
-        Some(report)
+        self.poll_durable_report().inspect(|report| {
+            self.acknowledge_report(report.job_id());
+        })
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
-        let gate = self.delay.borrow().gate;
-        match gate {
-            DelayGate::Exposed(_) => {
-                let report = self.inner.poll_durable_report();
-                self.delay.borrow_mut().gate =
-                    report.as_ref().map_or(DelayGate::Idle, |rep| DelayGate::Exposed(rep.job_id()));
-                report
-            }
-            DelayGate::Delaying { remaining } if remaining > 0 => {
-                self.delay.borrow_mut().gate = DelayGate::Delaying { remaining: remaining - 1 };
-                None
-            }
-            DelayGate::Delaying { .. } => {
-                let report = self.inner.poll_durable_report();
-                self.delay.borrow_mut().gate =
-                    report.as_ref().map_or(DelayGate::Idle, |rep| DelayGate::Exposed(rep.job_id()));
-                report
-            }
-            DelayGate::Idle => {
-                let report = self.inner.poll_durable_report()?;
-                let mut state = self.delay.borrow_mut();
-                if state.inject_delays {
-                    let delay = state.rng.next_usize_below(3);
-                    if delay > 0 {
-                        state.gate = DelayGate::Delaying { remaining: delay - 1 };
-                        return None;
-                    }
-                }
-                state.gate = DelayGate::Exposed(report.job_id());
-                Some(report)
-            }
-        }
+        poll_delayed_durable_report(&self.delay, &mut || self.inner.poll_durable_report())
     }
 
     fn poll_sequenced_report(&mut self) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
@@ -366,10 +384,7 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
 
     fn acknowledge_report(&mut self, job: JobId) {
         self.inner.acknowledge_report(job);
-        let mut state = self.delay.borrow_mut();
-        if matches!(state.gate, DelayGate::Exposed(exposed) if exposed == job) {
-            state.gate = DelayGate::Idle;
-        }
+        acknowledge_delayed_report(&self.delay, job);
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {
@@ -388,19 +403,11 @@ impl<W: WorkerPort<String>> WorkerPort<String> for DelayedSharedWorker<W> {
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
-        if matches!(self.delay.borrow().gate, DelayGate::Exposed(_)) {
-            self.inner.unacknowledged_report()
-        } else {
-            None
-        }
+        is_delay_exposed(&self.delay).then(|| self.inner.unacknowledged_report()).flatten()
     }
 
     fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
-        if matches!(self.delay.borrow().gate, DelayGate::Exposed(_)) {
-            self.inner.unacknowledged_report_seq()
-        } else {
-            None
-        }
+        is_delay_exposed(&self.delay).then(|| self.inner.unacknowledged_report_seq()).flatten()
     }
 
     fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
@@ -567,9 +574,9 @@ fn record_artifact_fault_lookup(
 ) -> Result<(), SimError> {
     match (status, lookup) {
         (ArtifactStatus::Available, ArtifactLookup::Available(got)) => {
-            ensure_completed(got == expected_bytes)?;
-            report.available_hits += 1;
-            Ok(())
+            ensure_completed(got == expected_bytes).map(|()| {
+                report.available_hits += 1;
+            })
         }
         (
             ArtifactStatus::TransientlyUnavailable,
@@ -642,40 +649,62 @@ pub fn run_artifact_store_chaos(seed: u64) -> Result<ArtifactChaosReport, SimErr
         oversized_rejections: 0,
     };
 
-    for idx in 0u8..8 {
-        let len = 8 + rng.next_usize_below(64);
-        let mut bytes = Vec::with_capacity(len);
-        bytes.push(idx);
-        for _ in 1..len {
-            let b = u8::try_from(rng.next_u64() & 0xff).unwrap_or(0);
-            bytes.push(b);
-        }
-        let (d1, d2) = store
-            .put(&bytes)
-            .ok()
-            .zip(store.put(&bytes).ok())
-            .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-        ensure_completed(d1 == d2)?;
-        stored.push((d1, bytes));
-    }
-    report.stored_count = store.len();
+    (0u8..8)
+        .try_for_each(|idx| {
+            let len = 8 + rng.next_usize_below(64);
+            let mut bytes = Vec::with_capacity(len);
+            bytes.push(idx);
+            for _ in 1..len {
+                let b = u8::try_from(rng.next_u64() & 0xff).unwrap_or(0);
+                bytes.push(b);
+            }
+            store
+                .put(&bytes)
+                .ok()
+                .zip(store.put(&bytes).ok())
+                .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+                .and_then(|(d1, d2)| {
+                    ensure_completed(d1 == d2).map(|()| {
+                        stored.push((d1, bytes));
+                    })
+                })
+        })
+        .and_then(|()| {
+            report.stored_count = store.len();
 
-    // Unstored digest must return DurablyMissing.
-    let absent = ArtifactDigest::from_bytes(b"never-stored-artifact-sentinel")
-        .ok()
-        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    report.missing_faults += usize::from(
-        store.get(&absent) == ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
-    );
+            // Unstored digest must return DurablyMissing.
+            ArtifactDigest::from_bytes(b"never-stored-artifact-sentinel")
+                .ok()
+                .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+                .and_then(|absent| {
+                    report.missing_faults += usize::from(
+                        store.get(&absent)
+                            == ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
+                    );
 
-    // Oversized payload must fail closed with PayloadTooLarge without mutating len().
-    let oversized = vec![0xABu8; max_bytes + 1];
-    report.oversized_rejections += usize::from(all_true(&[
-        store.put(&oversized)
-            == Err(ArtifactStoreError::PayloadTooLarge { size: max_bytes + 1, max_bytes }),
-        store.len() == report.stored_count,
-    ]));
+                    // Oversized payload must fail closed with PayloadTooLarge without mutating len().
+                    let oversized = vec![0xABu8; max_bytes + 1];
+                    report.oversized_rejections += usize::from(all_true(&[
+                        store.put(&oversized)
+                            == Err(ArtifactStoreError::PayloadTooLarge {
+                                size: max_bytes + 1,
+                                max_bytes,
+                            }),
+                        store.len() == report.stored_count,
+                    ]));
 
+                    verify_artifact_fault_modes(&mut store, &stored, &mut rng, &mut report)
+                        .map(|()| report)
+                })
+        })
+}
+
+fn verify_artifact_fault_modes(
+    store: &mut InMemoryArtifactStore,
+    stored: &[(ArtifactDigest, Vec<u8>)],
+    rng: &mut SimRng,
+    report: &mut ArtifactChaosReport,
+) -> Result<(), SimError> {
     let fault_modes = [
         ArtifactStatus::Available,
         ArtifactStatus::TransientlyUnavailable,
@@ -685,23 +714,33 @@ pub fn run_artifact_store_chaos(seed: u64) -> Result<ArtifactChaosReport, SimErr
     ];
 
     // Exercise every mode deterministically across every stored artifact plus random transitions.
-    for (idx, (digest, expected_bytes)) in stored.iter().enumerate() {
-        for &status in &fault_modes {
-            store.set_status_override(digest.clone(), status);
-            let lookup = store.get(digest);
-            ensure_completed(lookup.status() == status)?;
-            record_artifact_fault_lookup(status, lookup, expected_bytes, &mut report)?;
-        }
-        // Seeded fault followed by clear_status_override must restore exact bytes.
-        let picked = fault_modes[1 + ((idx + rng.next_usize_below(4)) % 4)];
-        store.set_status_override(digest.clone(), picked);
-        ensure_completed(store.get(digest) == ArtifactLookup::Unavailable(picked))?;
-        store.clear_status_override(digest);
-        ensure_completed(store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()))?;
-        report.available_hits += 1;
-    }
-
-    Ok(report)
+    stored.iter().enumerate().try_for_each(|(idx, (digest, expected_bytes))| {
+        fault_modes
+            .iter()
+            .try_for_each(|&status| {
+                store.set_status_override(digest.clone(), status);
+                let lookup = store.get(digest);
+                ensure_completed(lookup.status() == status).and_then(|()| {
+                    record_artifact_fault_lookup(status, lookup, expected_bytes, report)
+                })
+            })
+            .and_then(|()| {
+                // Seeded fault followed by clear_status_override must restore exact bytes.
+                let picked = fault_modes[1 + ((idx + rng.next_usize_below(4)) % 4)];
+                store.set_status_override(digest.clone(), picked);
+                ensure_completed(store.get(digest) == ArtifactLookup::Unavailable(picked)).and_then(
+                    |()| {
+                        store.clear_status_override(digest);
+                        ensure_completed(
+                            store.get(digest) == ArtifactLookup::Available(expected_bytes.clone()),
+                        )
+                        .map(|()| {
+                            report.available_hits += 1;
+                        })
+                    },
+                )
+            })
+    })
 }
 
 fn seeded_sim_clock(seed: u64) -> symbiote_runtime::ManualClock {
@@ -781,40 +820,47 @@ pub fn run_llm_adapter_chaos(
         |(((workflow, base_url), model), bearer)| {
             let catalog_ids: Vec<PatternId> =
                 PatternId::try_new(ADAPTER_SPLICE_PATTERN.to_owned()).into_iter().collect();
-            let mut cfg = OpenResponsesConfig::new(base_url, model);
-            if !seed.is_multiple_of(3) {
-                cfg = cfg
+            let base_cfg = OpenResponsesConfig::new(base_url, model);
+            let cfg_res = if seed.is_multiple_of(3) {
+                Ok(base_cfg)
+            } else {
+                base_cfg
                     .with_bearer_token(bearer)
                     .ok()
-                    .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-            }
-            if seed.is_multiple_of(2) {
-                cfg = SystemInstructions::try_new("Return strict Symbiote JSON only.".to_owned())
-                    .ok()
-                    .map_or(cfg.clone(), |instructions| cfg.with_instructions(instructions));
-            }
-            let shared = SharedWorker::new(OpenResponsesWorkerPort::with_clock(
-                cfg,
-                FakeHttpTransport::new(),
-                seeded_sim_clock(seed),
-                catalog_ids,
-            ));
-            let shared_stage = shared.clone();
-            let shared_count = shared.clone();
-            drive_adapter_loop(
-                AdapterLoopConfig {
-                    seed: SimSeed(seed),
-                    rng_seed: seed ^ 0xbf58_476d_1ce4_e5b9,
-                    profile,
-                    max_ticks: 1024,
-                },
-                workflow,
-                &shared,
-                move |job, cap, rng, pre_cancel| {
-                    stage_llm_response(&shared_stage, job, cap, rng, pre_cancel);
-                },
-                move || shared_count.0.borrow().transport().recorded().len(),
-            )
+                    .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+            };
+            cfg_res.and_then(|mut cfg| {
+                if seed.is_multiple_of(2) {
+                    cfg =
+                        SystemInstructions::try_new("Return strict Symbiote JSON only.".to_owned())
+                            .ok()
+                            .map_or(cfg.clone(), |instructions| {
+                                cfg.with_instructions(instructions)
+                            });
+                }
+                let shared = SharedWorker::new(OpenResponsesWorkerPort::with_clock(
+                    cfg,
+                    FakeHttpTransport::new(),
+                    seeded_sim_clock(seed),
+                    catalog_ids,
+                ));
+                let shared_stage = shared.clone();
+                let shared_count = shared.clone();
+                drive_adapter_loop(
+                    AdapterLoopConfig {
+                        seed: SimSeed(seed),
+                        rng_seed: seed ^ 0xbf58_476d_1ce4_e5b9,
+                        profile,
+                        max_ticks: 1024,
+                    },
+                    workflow,
+                    &shared,
+                    move |job, cap, rng, pre_cancel| {
+                        stage_llm_response(&shared_stage, job, cap, rng, pre_cancel);
+                    },
+                    move || shared_count.0.borrow().transport().recorded().len(),
+                )
+            })
         },
     )
 }
@@ -898,64 +944,88 @@ where
         GuardTag::const_new::<1>(),
         capacity,
         &mut stats.store_faults_recovered,
-    )?;
+    )
+    .and_then(|()| {
+        let mut rng = SimRng::from_u64(rng_seed);
+        let mut pre_cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
+        let recovery =
+            AdapterRecoveryCtx { catalog: &catalog, worker: &delayed_worker, capacity, profile };
+        let mut ticks = 0usize;
+        let mut completed_tokens = Vec::new();
 
-    let mut rng = SimRng::from_u64(rng_seed);
-    let mut pre_cancel_on_running: BTreeSet<JobId> = BTreeSet::new();
-    let recovery =
-        AdapterRecoveryCtx { catalog: &catalog, worker: &delayed_worker, capacity, profile };
-
-    while stats.ticks < max_ticks {
-        let Some(outcome) = step_tick_with_store_parity(
-            &mut coord,
-            capacity,
-            &mut stats.ticks,
-            &mut stats.store_faults_recovered,
-        )?
-        else {
-            coord = recovery.maybe_recover(coord, &mut rng, &mut stats)?;
-            continue;
-        };
-
-        match outcome {
-            TickOutcome::Completed(exit_tokens) => {
-                return finalize_adapter_report(
-                    seed,
-                    &stats,
-                    count_invocations(),
-                    &coord,
-                    &exit_tokens,
-                );
-            }
-            TickOutcome::Progressed(accepted) => match adapter_loop_fact_job(accepted.payload()) {
-                Some((job, true)) => {
-                    let _ = coord.view().job(job).map(|r| {
-                        stage_response(job, r.capability, &mut rng, &mut pre_cancel_on_running);
-                    });
+        drive_ticks_until_done_dyn(&mut ticks, max_ticks, &mut |tick_count| {
+            step_sim_tick_with_store_parity(
+                &mut coord,
+                capacity,
+                tick_count,
+                &mut stats.store_faults_recovered,
+                false,
+                None,
+            )
+            .and_then(|step| match step {
+                SimTickStep::Completed(exit_tokens) => {
+                    completed_tokens = exit_tokens;
+                    Ok(true)
                 }
-                Some((job, false)) if pre_cancel_on_running.remove(&job) => {
-                    drop(retry_coord_write(
-                        &mut coord,
-                        capacity,
-                        |c| c.request_cancel(job),
-                        &mut stats.store_faults_recovered,
-                    )?);
+                SimTickStep::Continue => {
+                    recovery.maybe_recover(&mut coord, &mut rng, &mut stats).map(|()| false)
                 }
-                Some(_) | None => {}
-            },
-            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-            TickOutcome::Blocked(_) => {
-                stats.blocked_ticks += 1;
-            }
-            TickOutcome::Stuck(_) | TickOutcome::Idle => {
-                return Err(SimError::SessionDidNotComplete(outcome.kind()));
-            }
+                SimTickStep::Progressed(accepted) => handle_adapter_loop_progressed(
+                    &mut coord,
+                    accepted.payload(),
+                    capacity,
+                    &mut stage_response,
+                    &mut rng,
+                    &mut pre_cancel_on_running,
+                    &mut stats.store_faults_recovered,
+                )
+                .and_then(|()| {
+                    recovery.maybe_recover(&mut coord, &mut rng, &mut stats).map(|()| false)
+                }),
+                SimTickStep::Blocked(_, _) => {
+                    stats.blocked_ticks += 1;
+                    recovery.maybe_recover(&mut coord, &mut rng, &mut stats).map(|()| false)
+                }
+            })
+        })
+        .and_then(|()| {
+            stats.ticks = ticks;
+            finalize_adapter_report_dyn(
+                seed,
+                &stats,
+                count_invocations(),
+                coord.store(),
+                coord.view(),
+                coord.artifacts(),
+                coord.contexts(),
+                &completed_tokens,
+            )
+        })
+    })
+}
+
+fn handle_adapter_loop_progressed<W: WorkerPort<String>>(
+    coord: &mut AdapterCoordinator<W>,
+    fact: &Fact,
+    capacity: Capacity,
+    stage_response: &mut impl FnMut(JobId, CapabilityId, &mut SimRng, &mut BTreeSet<JobId>),
+    rng: &mut SimRng,
+    pre_cancel_on_running: &mut BTreeSet<JobId>,
+    store_faults_recovered: &mut usize,
+) -> Result<(), SimError> {
+    match adapter_loop_fact_job(fact) {
+        Some((job, true)) => {
+            let _ = coord.view().job(job).map(|r| {
+                stage_response(job, r.capability, rng, pre_cancel_on_running);
+            });
+            Ok(())
         }
-
-        coord = recovery.maybe_recover(coord, &mut rng, &mut stats)?;
+        Some((job, false)) if pre_cancel_on_running.remove(&job) => {
+            retry_coord_write(coord, capacity, |c| c.request_cancel(job), store_faults_recovered)
+                .map(|_| ())
+        }
+        Some(_) | None => Ok(()),
     }
-
-    Err(SimError::TickBudgetExceeded { limit: max_ticks })
 }
 
 struct AdapterRecoveryCtx<'a, W> {
@@ -968,23 +1038,20 @@ struct AdapterRecoveryCtx<'a, W> {
 impl<W: WorkerPort<String>> AdapterRecoveryCtx<'_, W> {
     fn maybe_recover(
         &self,
-        coord: AdapterCoordinator<W>,
+        coord: &mut AdapterCoordinator<W>,
         rng: &mut SimRng,
         stats: &mut AdapterLoopStats,
-    ) -> Result<AdapterCoordinator<W>, SimError> {
+    ) -> Result<(), SimError> {
         if stats.crashes_recovered < MAX_CRASHES_PER_RUN
             && rng.chance_percent(self.profile.crash_recover_pct.as_u8())
         {
-            let recovered = recover_adapter_coord(
-                coord,
-                self.catalog.clone(),
-                self.worker.clone(),
-                self.capacity,
-            )?;
-            stats.crashes_recovered += 1;
-            return Ok(recovered);
+            recover_adapter_coord(coord, self.catalog.clone(), self.worker.clone(), self.capacity)
+                .map(|()| {
+                    stats.crashes_recovered += 1;
+                })
+        } else {
+            Ok(())
         }
-        Ok(coord)
     }
 }
 
@@ -1006,16 +1073,15 @@ type AdapterCoordinator<W> = Coordinator<
 >;
 
 fn recover_adapter_coord<W: WorkerPort<String>>(
-    coord: AdapterCoordinator<W>,
+    coord: &mut AdapterCoordinator<W>,
     catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
     worker: DelayedSharedWorker<W>,
     capacity: Capacity,
-) -> Result<AdapterCoordinator<W>, SimError> {
+) -> Result<(), SimError> {
     let durable_store = coord.store().clone();
     let durable_contexts = coord.contexts().clone();
     let durable_artifacts = coord.artifacts().clone();
-    drop(coord);
-    let recovered = Coordinator::recover(
+    Coordinator::recover(
         durable_store,
         catalog,
         worker,
@@ -1023,99 +1089,108 @@ fn recover_adapter_coord<W: WorkerPort<String>>(
         SchedulerPolicy::new(capacity, CausalFifoRanker),
         durable_contexts,
     )
-    .map_err(SimError::Runtime)?
-    .with_artifact_store(durable_artifacts);
-    verify_coord_step_and_parity(&recovered, capacity).map_err(SimError::Oracle).map(|()| recovered)
+    .map_err(SimError::Runtime)
+    .and_then(|recovered| {
+        let recovered = recovered.with_artifact_store(durable_artifacts);
+        verify_coord_step_and_parity(&recovered, capacity).map_err(SimError::Oracle).map(|()| {
+            *coord = recovered;
+        })
+    })
 }
 
-fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "non-generic report finalizer avoids per-worker monomorphization splits"
+)]
+fn finalize_adapter_report_dyn(
     seed: SimSeed,
     stats: &AdapterLoopStats,
     transport_invocations: usize,
-    coord: &Coordinator<
-        String,
-        S,
-        InMemoryPatternCatalog<CapabilityId, GuardTag>,
-        W,
-        DeterministicEnv,
-        CausalFifoRanker,
-    >,
+    store: &dyn EventLogStore,
+    view: ExecutionView<'_>,
+    artifacts: &dyn ArtifactStore,
+    contexts: &ContextStore<String>,
     exit_tokens: &[symbiote_kernel::KernelToken],
 ) -> Result<AdapterChaosReport, SimError> {
-    let snapshot = load_snapshot_for_sim(coord.store())?;
-    let resolved_provenance =
-        verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
-    ensure_oracle(resolved_provenance > 0, "adapter_producer_provenance_empty")?;
-    verify_replay_confluence(&snapshot, seed.as_u64() ^ 0x369d_ea0f_31a5_3f85, 8)
-        .map_err(SimError::Oracle)
-        .map(|conf| {
-            let mut splices_admitted = 0usize;
-            let mut validation_failures = 0usize;
-            let mut capability_failures = 0usize;
-            let mut timeout_failures = 0usize;
-            let mut cancelled_jobs = 0usize;
-            let mut submitted_deadlines = Vec::new();
-            for accepted in &snapshot.accepted {
-                match accepted.payload() {
-                    Fact::JobSubmitted { deadline_epoch_ms, .. } => {
-                        submitted_deadlines.push(*deadline_epoch_ms);
+    load_snapshot_for_sim(store).and_then(|snapshot| {
+        verify_producer_provenance_dyn(view, artifacts)
+            .map_err(SimError::Oracle)
+            .and_then(|resolved_provenance| {
+                ensure_oracle(resolved_provenance > 0, "adapter_producer_provenance_empty")
+            })
+            .and_then(|()| {
+                verify_replay_confluence(&snapshot, seed.as_u64() ^ 0x369d_ea0f_31a5_3f85, 8)
+                    .map_err(SimError::Oracle)
+            })
+            .map(|conf| {
+                let mut splices_admitted = 0usize;
+                let mut validation_failures = 0usize;
+                let mut capability_failures = 0usize;
+                let mut timeout_failures = 0usize;
+                let mut cancelled_jobs = 0usize;
+                let mut submitted_deadlines = Vec::new();
+                for accepted in &snapshot.accepted {
+                    match accepted.payload() {
+                        Fact::JobSubmitted { deadline_epoch_ms, .. } => {
+                            submitted_deadlines.push(*deadline_epoch_ms);
+                        }
+                        Fact::SpliceAdmitted { .. } => splices_admitted += 1,
+                        Fact::JobCancelled { .. } => cancelled_jobs += 1,
+                        Fact::JobFailed { reason: FailureKind::ValidationRejected, .. } => {
+                            validation_failures += 1;
+                        }
+                        Fact::JobFailed { reason: FailureKind::CapabilityError, .. } => {
+                            capability_failures += 1;
+                        }
+                        Fact::JobFailed { reason: FailureKind::TimedOut, .. } => {
+                            timeout_failures += 1;
+                        }
+                        Fact::JobFailed { reason: FailureKind::Cancelled, .. }
+                        | Fact::SessionStarted { .. }
+                        | Fact::JobCreated { .. }
+                        | Fact::CompositeEntered { .. }
+                        | Fact::CompositeEntryRejected { .. }
+                        | Fact::CompositeExited { .. }
+                        | Fact::JobRunning { .. }
+                        | Fact::JobInDoubt { .. }
+                        | Fact::RetryEvidenceRecorded { .. }
+                        | Fact::JobRetried { .. }
+                        | Fact::CancelRequested { .. }
+                        | Fact::CancelAcknowledged { .. }
+                        | Fact::JobSucceeded { .. }
+                        | Fact::LateNotificationRecorded { .. }
+                        | Fact::SpliceRejected { .. }
+                        | Fact::AdmissionsPaused { .. }
+                        | Fact::AdmissionsResumed { .. }
+                        | Fact::SteeringGuidanceQueued { .. }
+                        | Fact::SessionCompleted { .. }
+                        | Fact::SessionCancelled { .. }
+                        | Fact::ContextUpdated { .. } => {}
                     }
-                    Fact::SpliceAdmitted { .. } => splices_admitted += 1,
-                    Fact::JobCancelled { .. } => cancelled_jobs += 1,
-                    Fact::JobFailed { reason: FailureKind::ValidationRejected, .. } => {
-                        validation_failures += 1;
-                    }
-                    Fact::JobFailed { reason: FailureKind::CapabilityError, .. } => {
-                        capability_failures += 1;
-                    }
-                    Fact::JobFailed { reason: FailureKind::TimedOut, .. } => {
-                        timeout_failures += 1;
-                    }
-                    Fact::JobFailed { reason: FailureKind::Cancelled, .. }
-                    | Fact::SessionStarted { .. }
-                    | Fact::JobCreated { .. }
-                    | Fact::CompositeEntered { .. }
-                    | Fact::CompositeEntryRejected { .. }
-                    | Fact::CompositeExited { .. }
-                    | Fact::JobRunning { .. }
-                    | Fact::JobInDoubt { .. }
-                    | Fact::RetryEvidenceRecorded { .. }
-                    | Fact::JobRetried { .. }
-                    | Fact::CancelRequested { .. }
-                    | Fact::CancelAcknowledged { .. }
-                    | Fact::JobSucceeded { .. }
-                    | Fact::LateNotificationRecorded { .. }
-                    | Fact::SpliceRejected { .. }
-                    | Fact::AdmissionsPaused { .. }
-                    | Fact::AdmissionsResumed { .. }
-                    | Fact::SteeringGuidanceQueued { .. }
-                    | Fact::SessionCompleted { .. }
-                    | Fact::SessionCancelled { .. }
-                    | Fact::ContextUpdated { .. } => {}
                 }
-            }
-            let final_context_items = exit_tokens
-                .first()
-                .and_then(|tok| coord.contexts().get(*tok.data()))
-                .map_or_default(|ctx| ctx.items().to_vec());
+                let final_context_items = exit_tokens
+                    .first()
+                    .and_then(|tok| contexts.get(*tok.data()))
+                    .map_or_default(|ctx| ctx.items().to_vec());
 
-            AdapterChaosReport {
-                seed,
-                ticks: stats.ticks,
-                blocked_ticks: stats.blocked_ticks,
-                crashes_recovered: stats.crashes_recovered,
-                store_faults_recovered: stats.store_faults_recovered,
-                splices_admitted,
-                validation_failures,
-                capability_failures,
-                timeout_failures,
-                cancelled_jobs,
-                transport_invocations,
-                confluence_trials_passed: conf.trials_passed,
-                submitted_deadlines,
-                final_context_items,
-            }
-        })
+                AdapterChaosReport {
+                    seed,
+                    ticks: stats.ticks,
+                    blocked_ticks: stats.blocked_ticks,
+                    crashes_recovered: stats.crashes_recovered,
+                    store_faults_recovered: stats.store_faults_recovered,
+                    splices_admitted,
+                    validation_failures,
+                    capability_failures,
+                    timeout_failures,
+                    cancelled_jobs,
+                    transport_invocations,
+                    confluence_trials_passed: conf.trials_passed,
+                    submitted_deadlines,
+                    final_context_items,
+                }
+            })
+    })
 }
 
 fn build_main_provider_json(cap: CapabilityId, splice_mode: usize) -> serde_json::Value {

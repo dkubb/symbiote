@@ -18,17 +18,18 @@ use symbiote_petri::{
 };
 use symbiote_runtime::{
     Coordinator, DeterministicEnv, DispatchedJob, ExpansionProposal, RuntimeError, TickKind,
-    TickOutcome, WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
+    WorkerError, WorkerJobOwnership, WorkerPort, WorkerReport,
 };
 use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
 use crate::fault::FaultProfile;
-use crate::oracle::{OracleError, verify_replay_confluence};
+use crate::oracle::OracleError;
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
-    step_sim_worker_or_halt, step_tick_with_store_parity, verify_coord_step_and_parity,
+    FaultyEventLogStore, SimTickStep, drain_while_some_dyn, drive_ticks_until_done_dyn,
+    load_and_verify_confluence, retry_coord_write, start_session_with_retries,
+    step_sim_tick_with_store_parity, step_sim_worker_or_halt, verify_coord_step_and_parity,
     verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
@@ -208,87 +209,27 @@ impl BoundarySpliceRaceScenario {
         seed: SimSeed,
         profile: FaultProfile,
     ) -> Result<SpliceRaceReport, SimError> {
-        let workflow =
-            Self::build_workflow(ceiling).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-        let catalog = InMemoryPatternCatalog::new();
-        let worker = build_splice_race_worker(ceiling, seed, profile)?;
-        let initial_context = sim_context!("goal");
-
-        let mut coord = Coordinator::new(
-            FaultyEventLogStore::new(
-                SimSeed(seed.as_u64() ^ 0x61c8_8646_80b5_83eb),
-                profile.store_fault_pct,
-            ),
-            catalog.clone(),
-            worker,
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(self.capacity, CausalFifoRanker),
-            ContextStore::new(),
-        );
-        let mut counters = RunCounters::default();
-        start_session_with_retries(
-            &mut coord,
-            SessionId::const_new::<1>(),
-            workflow,
-            initial_context,
-            GuardTag::const_new::<1>(),
-            self.capacity,
-            &mut counters.store_faults,
-        )?;
-
-        let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x3c6e_f372_fe94_f82b);
-
-        while counters.ticks < self.max_ticks {
-            let Some(outcome) = step_tick_with_store_parity(
-                &mut coord,
-                self.capacity,
-                &mut counters.ticks,
-                &mut counters.store_faults,
-            )?
-            else {
-                continue;
-            };
-
-            match outcome {
-                TickOutcome::Completed(exit_tokens) => {
-                    return self.finalize_report(ceiling, seed, counters, &coord, &exit_tokens);
-                }
-                TickOutcome::Progressed(_) => {
-                    drain_pending_sim_retries(
-                        &mut coord,
-                        self.capacity,
-                        &mut counters.store_faults,
-                    )?;
-                    if coord.worker().has_pending_work()
-                        && driver_rng.chance_percent(profile.reorder_pct.as_u8() / 2)
-                    {
-                        let _ = coord.worker_mut().step_delivery();
-                    }
-                }
-                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-                TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
-                }
-                TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                }
-            }
-
-            if counters.crashes < MAX_CRASHES_PER_RUN
-                && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-            {
-                coord = crash_and_recover_coord(
-                    coord,
-                    catalog.clone(),
-                    self.capacity,
-                    self.confluence_trials > 0,
-                    driver_rng.next_u64(),
-                )?;
-                counters.crashes += 1;
-            }
-        }
-
-        Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+        Self::build_workflow(ceiling)
+            .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+            .and_then(|workflow| {
+                build_splice_race_worker(ceiling, seed, profile).and_then(|worker| {
+                    run_sim_boundary_session(
+                        workflow,
+                        worker,
+                        SimBoundaryRunSpec {
+                            capacity: self.capacity,
+                            max_ticks: self.max_ticks,
+                            confluence_trials: self.confluence_trials,
+                            store_seed: seed.as_u64() ^ 0x61c8_8646_80b5_83eb,
+                            driver_seed: seed.as_u64() ^ 0x3c6e_f372_fe94_f82b,
+                            profile,
+                        },
+                    )
+                    .and_then(|(coord, counters, exit_tokens)| {
+                        self.finalize_report(ceiling, seed, counters, &coord, &exit_tokens)
+                    })
+                })
+            })
     }
 
     fn finalize_report(
@@ -299,68 +240,69 @@ impl BoundarySpliceRaceScenario {
         coord: &SimBoundaryCoord,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<SpliceRaceReport, SimError> {
-        let snapshot = load_snapshot_for_sim(coord.store())?;
-        let confluence = verify_replay_confluence(
-            &snapshot,
+        load_and_verify_confluence(
+            coord.store(),
             seed.as_u64() ^ 0xa54f_f53a_5f1d_36f1,
             self.confluence_trials,
         )
-        .map_err(SimError::Oracle)?;
-        let mut splices_admitted = 0usize;
-        let mut splices_rejected = 0usize;
-        let mut rejection_reasons = Vec::new();
-        for accepted in &snapshot.accepted {
-            match accepted.payload() {
-                Fact::SpliceAdmitted { .. } => splices_admitted += 1,
-                Fact::SpliceRejected { reason, .. } => {
-                    splices_rejected += 1;
-                    rejection_reasons.push(*reason);
+        .and_then(|(snapshot, confluence)| {
+            let mut splices_admitted = 0usize;
+            let mut splices_rejected = 0usize;
+            let mut rejection_reasons = Vec::new();
+            for accepted in &snapshot.accepted {
+                match accepted.payload() {
+                    Fact::SpliceAdmitted { .. } => splices_admitted += 1,
+                    Fact::SpliceRejected { reason, .. } => {
+                        splices_rejected += 1;
+                        rejection_reasons.push(*reason);
+                    }
+                    Fact::SessionStarted { .. }
+                    | Fact::JobCreated { .. }
+                    | Fact::CompositeEntered { .. }
+                    | Fact::CompositeEntryRejected { .. }
+                    | Fact::CompositeExited { .. }
+                    | Fact::JobSubmitted { .. }
+                    | Fact::JobRunning { .. }
+                    | Fact::JobInDoubt { .. }
+                    | Fact::RetryEvidenceRecorded { .. }
+                    | Fact::JobRetried { .. }
+                    | Fact::CancelRequested { .. }
+                    | Fact::CancelAcknowledged { .. }
+                    | Fact::JobSucceeded { .. }
+                    | Fact::JobFailed { .. }
+                    | Fact::JobCancelled { .. }
+                    | Fact::LateNotificationRecorded { .. }
+                    | Fact::AdmissionsPaused { .. }
+                    | Fact::AdmissionsResumed { .. }
+                    | Fact::SteeringGuidanceQueued { .. }
+                    | Fact::SessionCompleted { .. }
+                    | Fact::SessionCancelled { .. }
+                    | Fact::ContextUpdated { .. } => {}
                 }
-                Fact::SessionStarted { .. }
-                | Fact::JobCreated { .. }
-                | Fact::CompositeEntered { .. }
-                | Fact::CompositeEntryRejected { .. }
-                | Fact::CompositeExited { .. }
-                | Fact::JobSubmitted { .. }
-                | Fact::JobRunning { .. }
-                | Fact::JobInDoubt { .. }
-                | Fact::RetryEvidenceRecorded { .. }
-                | Fact::JobRetried { .. }
-                | Fact::CancelRequested { .. }
-                | Fact::CancelAcknowledged { .. }
-                | Fact::JobSucceeded { .. }
-                | Fact::JobFailed { .. }
-                | Fact::JobCancelled { .. }
-                | Fact::LateNotificationRecorded { .. }
-                | Fact::AdmissionsPaused { .. }
-                | Fact::AdmissionsResumed { .. }
-                | Fact::SteeringGuidanceQueued { .. }
-                | Fact::SessionCompleted { .. }
-                | Fact::SessionCancelled { .. }
-                | Fact::ContextUpdated { .. } => {}
             }
-        }
-        let final_wf = coord.view().scope_workflow(ROOT_SCOPE_ID);
-        let final_place_count = final_wf.map_or(0, |wf| wf.net().places().len());
-        let final_transition_count = final_wf.map_or(0, |wf| wf.net().transitions().len());
-        validate_splice_ceiling_bounds(final_place_count, final_transition_count)?;
-        let final_context_items = exit_tokens
-            .first()
-            .and_then(|tok| coord.contexts().get(*tok.data()))
-            .map_or_default(|ctx| ctx.items().to_vec());
-        Ok(SpliceRaceReport {
-            seed,
-            ceiling,
-            ticks: counters.ticks,
-            crashes_recovered: counters.crashes,
-            store_faults_recovered: counters.store_faults,
-            splices_admitted,
-            splices_rejected,
-            rejection_reasons,
-            final_place_count,
-            final_transition_count,
-            confluence_trials_passed: confluence.trials_passed,
-            final_context_items,
+            let final_wf = coord.view().scope_workflow(ROOT_SCOPE_ID);
+            let final_place_count = final_wf.map_or(0, |wf| wf.net().places().len());
+            let final_transition_count = final_wf.map_or(0, |wf| wf.net().transitions().len());
+            validate_splice_ceiling_bounds(final_place_count, final_transition_count).map(|()| {
+                let final_context_items = exit_tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|ctx| ctx.items().to_vec());
+                SpliceRaceReport {
+                    seed,
+                    ceiling,
+                    ticks: counters.ticks,
+                    crashes_recovered: counters.crashes,
+                    store_faults_recovered: counters.store_faults,
+                    splices_admitted,
+                    splices_rejected,
+                    rejection_reasons,
+                    final_place_count,
+                    final_transition_count,
+                    confluence_trials_passed: confluence.trials_passed,
+                    final_context_items,
+                }
+            })
         })
     }
 }
@@ -441,73 +383,71 @@ impl BoundaryLoopAndRetryChaosScenario {
     /// Build the cyclic `WorkflowNet` with a guarded feedback arc, looped composite, deep tail chain, and cancel side-branch.
     #[must_use]
     pub fn build_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        let loop_child = build_loop_child_workflow()?;
+        build_loop_child_workflow()
+            .zip((1u16..=21).map(PlaceId::try_from_u16).collect::<Option<Vec<PlaceId>>>())
+            .and_then(|(loop_child, places)| {
+                let p_entry = PlaceId::const_new::<1>();
+                let p_loop = PlaceId::const_new::<2>();
+                let p_decide = PlaceId::const_new::<3>();
+                let p_side_cancel = PlaceId::const_new::<4>();
+                let p_term_cancel = PlaceId::const_new::<5>();
+                let p_chain_start = PlaceId::const_new::<6>();
+                let p_exit = PlaceId::const_new::<21>();
 
-        // Places:
-        // 1: entry, 2: loop_head, 3: decide, 4: side_cancel, 5: term_cancel,
-        // 6..=21: deep causal chain (16 sequential steps to exit=21).
-        let places: Vec<PlaceId> = (1u16..=21).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
-        let p_entry = PlaceId::const_new::<1>();
-        let p_loop = PlaceId::const_new::<2>();
-        let p_decide = PlaceId::const_new::<3>();
-        let p_side_cancel = PlaceId::const_new::<4>();
-        let p_term_cancel = PlaceId::const_new::<5>();
-        let p_chain_start = PlaceId::const_new::<6>();
-        let p_exit = PlaceId::const_new::<21>();
-
-        let mut transitions = vec![
-            Transition::try_atomic(
-                TransitionId::const_new::<1>(),
-                vec![InputPort::dependency(p_entry, None)],
-                vec![p_loop, p_side_cancel],
-                CAP_BND_LOOP_INIT,
-            )
-            .ok(),
-            Transition::try_composite(
-                TransitionId::const_new::<2>(),
-                vec![InputPort::dependency(p_loop, None)],
-                vec![p_decide],
-                loop_child,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<3>(),
-                vec![InputPort::dependency(p_decide, Some(TAG_BND_LOOP_AGAIN))],
-                vec![p_loop],
-                CAP_BND_LOOP_AGAIN,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<4>(),
-                vec![InputPort::dependency(p_decide, Some(TAG_BND_LOOP_DONE))],
-                vec![p_chain_start],
-                CAP_BND_LOOP_DONE,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<5>(),
-                vec![InputPort::dependency(p_side_cancel, None)],
-                vec![p_term_cancel],
-                CAP_BND_LOOP_CANCEL_VICTIM,
-            )
-            .ok(),
-        ];
-        transitions.extend((0u16..15).map(|step| {
-            PlaceId::try_from_u16(6 + step)
-                .zip(PlaceId::try_from_u16(7 + step))
-                .zip(TransitionId::try_from_u16(6 + step))
-                .and_then(|((pin, pout), tid)| {
+                let mut transitions = vec![
                     Transition::try_atomic(
-                        tid,
-                        vec![InputPort::dependency(pin, None)],
-                        vec![pout],
-                        CAP_BND_LOOP_CHAIN,
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p_entry, None)],
+                        vec![p_loop, p_side_cancel],
+                        CAP_BND_LOOP_INIT,
                     )
-                    .ok()
-                })
-        }));
+                    .ok(),
+                    Transition::try_composite(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p_loop, None)],
+                        vec![p_decide],
+                        loop_child,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p_decide, Some(TAG_BND_LOOP_AGAIN))],
+                        vec![p_loop],
+                        CAP_BND_LOOP_AGAIN,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p_decide, Some(TAG_BND_LOOP_DONE))],
+                        vec![p_chain_start],
+                        CAP_BND_LOOP_DONE,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<5>(),
+                        vec![InputPort::dependency(p_side_cancel, None)],
+                        vec![p_term_cancel],
+                        CAP_BND_LOOP_CANCEL_VICTIM,
+                    )
+                    .ok(),
+                ];
+                transitions.extend((0u16..15).map(|step| {
+                    PlaceId::try_from_u16(6 + step)
+                        .zip(PlaceId::try_from_u16(7 + step))
+                        .zip(TransitionId::try_from_u16(6 + step))
+                        .and_then(|((pin, pout), tid)| {
+                            Transition::try_atomic(
+                                tid,
+                                vec![InputPort::dependency(pin, None)],
+                                vec![pout],
+                                CAP_BND_LOOP_CHAIN,
+                            )
+                            .ok()
+                        })
+                }));
 
-        build_workflow_net(places, transitions, p_entry, p_exit, vec![p_term_cancel])
+                build_workflow_net(places, transitions, p_entry, p_exit, vec![p_term_cancel])
+            })
     }
 
     /// Execute [`BoundaryLoopAndRetryChaosScenario`] under `seed` and `profile`.
@@ -520,93 +460,67 @@ impl BoundaryLoopAndRetryChaosScenario {
         seed: SimSeed,
         profile: FaultProfile,
     ) -> Result<LoopRetryChaosReport, SimError> {
-        let workflow =
-            Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-        let catalog = InMemoryPatternCatalog::new();
-        let worker = AdversarialLoopWorker::new(seed, profile);
-        let initial_context = sim_context!("goal");
+        Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
+            |workflow| {
+                let catalog = InMemoryPatternCatalog::new();
+                let worker = AdversarialLoopWorker::new(seed, profile);
+                let initial_context = sim_context!("goal");
 
-        let mut coord = Coordinator::new(
-            FaultyEventLogStore::new(
-                SimSeed(seed.as_u64() ^ 0x7a4d_2c1f_e983_b601),
-                profile.store_fault_pct,
-            ),
-            catalog.clone(),
-            worker,
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(self.capacity, CausalFifoRanker),
-            ContextStore::new(),
-        );
-        let mut counters = RunCounters::default();
-        start_session_with_retries(
-            &mut coord,
-            SessionId::const_new::<1>(),
-            workflow,
-            initial_context,
-            GuardTag::const_new::<1>(),
-            self.capacity,
-            &mut counters.store_faults,
-        )?;
-
-        let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x510e_527f_ade6_82d1);
-        let mut probes = LoopCancelProbes::default();
-        let capacity = self.capacity;
-
-        while counters.ticks < self.max_ticks {
-            let Some(outcome) = step_tick_with_store_parity(
-                &mut coord,
-                capacity,
-                &mut counters.ticks,
-                &mut counters.store_faults,
-            )?
-            else {
-                continue;
-            };
-
-            match outcome {
-                TickOutcome::Completed(exit_tokens) => {
-                    return self.finalize_loop_report(
-                        seed,
-                        counters,
-                        probes.invalid_cancels_refused,
-                        &coord,
-                        &exit_tokens,
-                    );
-                }
-                TickOutcome::Progressed(accepted) => {
-                    let fact = accepted.payload().clone();
-                    probes.handle_fact(&mut coord, &fact, capacity, &mut counters.store_faults)?;
-                    drain_pending_loop_retries(&mut coord, capacity, &mut counters.store_faults)?;
-                    if coord.worker().has_pending_work()
-                        && driver_rng.chance_percent(profile.reorder_pct.as_u8() / 2)
-                    {
-                        coord.worker_mut().step_delivery();
-                    }
-                }
-                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-                TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    step_loop_worker_or_halt(&mut coord, outcome.kind())?;
-                }
-                TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                }
-            }
-
-            if counters.crashes < MAX_CRASHES_PER_RUN
-                && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-            {
-                coord = crash_and_recover_coord(
-                    coord,
+                let mut coord = Coordinator::new(
+                    FaultyEventLogStore::new(
+                        SimSeed(seed.as_u64() ^ 0x7a4d_2c1f_e983_b601),
+                        profile.store_fault_pct,
+                    ),
                     catalog.clone(),
+                    worker,
+                    DeterministicEnv::new(),
+                    SchedulerPolicy::new(self.capacity, CausalFifoRanker),
+                    ContextStore::new(),
+                );
+                let mut counters = RunCounters::default();
+                let capacity = self.capacity;
+                start_session_with_retries(
+                    &mut coord,
+                    SessionId::const_new::<1>(),
+                    workflow,
+                    initial_context,
+                    GuardTag::const_new::<1>(),
                     capacity,
-                    self.confluence_trials > 0,
-                    driver_rng.next_u64(),
-                )?;
-                counters.crashes += 1;
-            }
-        }
+                    &mut counters.store_faults,
+                )
+                .and_then(|()| {
+                    let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x510e_527f_ade6_82d1);
+                    let mut probes = LoopCancelProbes::default();
+                    let mut ticks = 0usize;
+                    let mut completed_tokens = Vec::new();
 
-        Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+                    drive_ticks_until_done_dyn(&mut ticks, self.max_ticks, &mut |tick_count| {
+                        step_loop_retry_tick(
+                            &mut coord,
+                            &catalog,
+                            capacity,
+                            self.confluence_trials > 0,
+                            profile,
+                            tick_count,
+                            &mut probes,
+                            &mut driver_rng,
+                            &mut counters,
+                            &mut completed_tokens,
+                        )
+                    })
+                    .and_then(|()| {
+                        counters.ticks = ticks;
+                        self.finalize_loop_report(
+                            seed,
+                            counters,
+                            probes.invalid_cancels_refused,
+                            &coord,
+                            &completed_tokens,
+                        )
+                    })
+                })
+            },
+        )
     }
 
     fn finalize_loop_report(
@@ -617,44 +531,41 @@ impl BoundaryLoopAndRetryChaosScenario {
         coord: &LoopCoordinator,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<LoopRetryChaosReport, SimError> {
-        let snapshot = load_snapshot_for_sim(coord.store())?;
-        let confluence = verify_replay_confluence(
-            &snapshot,
+        load_and_verify_confluence(
+            coord.store(),
             seed.as_u64() ^ 0x9b05_688c_2b3e_6c1f,
             self.confluence_trials,
         )
-        .map_err(SimError::Oracle)?;
+        .and_then(|(snapshot, confluence)| {
+            let facts: Vec<(u32, &Fact)> = snapshot
+                .accepted
+                .iter()
+                .map(|accepted| (accepted.depth().as_u32(), accepted.payload()))
+                .collect();
+            let summary = summarize_loop_facts(&facts);
 
-        let facts: Vec<(u32, &Fact)> = snapshot
-            .accepted
-            .iter()
-            .map(|accepted| (accepted.depth().as_u32(), accepted.payload()))
-            .collect();
-        let summary = summarize_loop_facts(&facts);
+            let final_context_items = exit_tokens
+                .first()
+                .and_then(|tok| coord.contexts().get(*tok.data()))
+                .map_or_default(|ctx| ctx.items().to_vec());
 
-        let final_context_items = exit_tokens
-            .first()
-            .and_then(|tok| coord.contexts().get(*tok.data()))
-            .map_or_default(|ctx| ctx.items().to_vec());
-
-        let scope_rollup = coord.view().scope_rollup();
-        validate_loop_retry_rollup(&scope_rollup)?;
-
-        Ok(LoopRetryChaosReport {
-            seed,
-            ticks: counters.ticks,
-            crashes_recovered: counters.crashes,
-            store_faults_recovered: counters.store_faults,
-            loop_iterations: summary.loop_iterations,
-            retries_executed: summary.retries_executed,
-            max_retry_chain_len: summary.max_retry_chain_len,
-            invalid_cancels_refused,
-            cancel_observed_timeout_verified: summary.cancel_observed_timeout_verified,
-            max_causal_depth: summary.max_causal_depth,
-            splices_admitted: summary.splices_admitted,
-            confluence_trials_passed: confluence.trials_passed,
-            final_context_items,
-            scope_rollup,
+            let scope_rollup = coord.view().scope_rollup();
+            validate_loop_retry_rollup(&scope_rollup).map(|()| LoopRetryChaosReport {
+                seed,
+                ticks: counters.ticks,
+                crashes_recovered: counters.crashes,
+                store_faults_recovered: counters.store_faults,
+                loop_iterations: summary.loop_iterations,
+                retries_executed: summary.retries_executed,
+                max_retry_chain_len: summary.max_retry_chain_len,
+                invalid_cancels_refused,
+                cancel_observed_timeout_verified: summary.cancel_observed_timeout_verified,
+                max_causal_depth: summary.max_causal_depth,
+                splices_admitted: summary.splices_admitted,
+                confluence_trials_passed: confluence.trials_passed,
+                final_context_items,
+                scope_rollup,
+            })
         })
     }
 }
@@ -724,7 +635,7 @@ impl BoundaryContextJoinScenario {
         let c_p2 = PlaceId::const_new::<2>();
         let c_p3 = PlaceId::const_new::<3>();
         let c_p4 = PlaceId::const_new::<4>();
-        let child_wf = build_workflow_net(
+        build_workflow_net(
             vec![c_p1, c_p2, c_p3, c_p4],
             vec![
                 Transition::try_atomic(
@@ -745,77 +656,78 @@ impl BoundaryContextJoinScenario {
             c_p1,
             c_p2,
             vec![c_p4],
-        )?;
-
-        let p1 = PlaceId::const_new::<1>();
-        let p2 = PlaceId::const_new::<2>();
-        let p3 = PlaceId::const_new::<3>();
-        let p4 = PlaceId::const_new::<4>();
-        let p5 = PlaceId::const_new::<5>();
-        let p6 = PlaceId::const_new::<6>();
-        let p7 = PlaceId::const_new::<7>();
-        let p8 = PlaceId::const_new::<8>();
-        let p9 = PlaceId::const_new::<9>();
-        let p10 = PlaceId::const_new::<10>();
-        let p11 = PlaceId::const_new::<11>();
-
-        build_workflow_net(
-            vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11],
-            vec![
-                Transition::try_atomic(
-                    TransitionId::const_new::<1>(),
-                    vec![InputPort::dependency(p1, None)],
-                    vec![p2, p3, p6, p7],
-                    CAP_BND_CTX_SPLIT,
-                )
-                .ok(),
-                Transition::try_atomic(
-                    TransitionId::const_new::<2>(),
-                    vec![InputPort::dependency(p2, None)],
-                    vec![p4],
-                    CAP_BND_CTX_FILL_A,
-                )
-                .ok(),
-                Transition::try_atomic(
-                    TransitionId::const_new::<3>(),
-                    vec![InputPort::dependency(p3, None)],
-                    vec![p5],
-                    CAP_BND_CTX_FILL_B,
-                )
-                .ok(),
-                Transition::try_composite(
-                    TransitionId::const_new::<4>(),
-                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
-                    vec![p10],
-                    child_wf,
-                )
-                .ok(),
-                Transition::try_atomic(
-                    TransitionId::const_new::<5>(),
-                    vec![InputPort::dependency(p6, None)],
-                    vec![p8],
-                    CAP_BND_CTX_FILL_C,
-                )
-                .ok(),
-                Transition::try_atomic(
-                    TransitionId::const_new::<6>(),
-                    vec![InputPort::dependency(p7, None)],
-                    vec![p9],
-                    CAP_BND_CTX_FILL_D,
-                )
-                .ok(),
-                Transition::try_atomic(
-                    TransitionId::const_new::<7>(),
-                    vec![InputPort::dependency(p8, None), InputPort::dependency(p9, None)],
-                    vec![p11],
-                    CAP_BND_CTX_ATOM_JOIN,
-                )
-                .ok(),
-            ],
-            p1,
-            p10,
-            vec![p11],
         )
+        .and_then(|child_wf| {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let p6 = PlaceId::const_new::<6>();
+            let p7 = PlaceId::const_new::<7>();
+            let p8 = PlaceId::const_new::<8>();
+            let p9 = PlaceId::const_new::<9>();
+            let p10 = PlaceId::const_new::<10>();
+            let p11 = PlaceId::const_new::<11>();
+
+            build_workflow_net(
+                vec![p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11],
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2, p3, p6, p7],
+                        CAP_BND_CTX_SPLIT,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p2, None)],
+                        vec![p4],
+                        CAP_BND_CTX_FILL_A,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p5],
+                        CAP_BND_CTX_FILL_B,
+                    )
+                    .ok(),
+                    Transition::try_composite(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                        vec![p10],
+                        child_wf,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<5>(),
+                        vec![InputPort::dependency(p6, None)],
+                        vec![p8],
+                        CAP_BND_CTX_FILL_C,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<6>(),
+                        vec![InputPort::dependency(p7, None)],
+                        vec![p9],
+                        CAP_BND_CTX_FILL_D,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<7>(),
+                        vec![InputPort::dependency(p8, None), InputPort::dependency(p9, None)],
+                        vec![p11],
+                        CAP_BND_CTX_ATOM_JOIN,
+                    )
+                    .ok(),
+                ],
+                p1,
+                p10,
+                vec![p11],
+            )
+        })
     }
 
     /// Execute [`BoundaryContextJoinScenario`] under `seed` and `profile`.
@@ -828,96 +740,33 @@ impl BoundaryContextJoinScenario {
         seed: SimSeed,
         profile: FaultProfile,
     ) -> Result<ContextJoinBoundaryReport, SimError> {
-        let workflow =
-            Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-        let catalog = InMemoryPatternCatalog::new();
-        let worker = build_context_join_worker(seed, profile);
-
-        let initial_context = sim_context!("goal");
-        let mut coord = Coordinator::new(
-            FaultyEventLogStore::new(
-                SimSeed(seed.as_u64() ^ 0x5c4b_91a2_37de_f041),
-                profile.store_fault_pct,
-            ),
-            catalog.clone(),
-            worker,
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(self.capacity, CausalFifoRanker),
-            ContextStore::new(),
-        );
-        let mut ticks = 0usize;
-        let mut crashes_recovered = 0usize;
-        let mut store_faults_recovered = 0usize;
-        start_session_with_retries(
-            &mut coord,
-            SessionId::const_new::<1>(),
-            workflow,
-            initial_context,
-            GuardTag::const_new::<1>(),
-            self.capacity,
-            &mut store_faults_recovered,
-        )?;
-
-        let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x1f83_d9ab_fb41_bd6b);
-
-        while ticks < self.max_ticks {
-            let Some(outcome) = step_tick_with_store_parity(
-                &mut coord,
-                self.capacity,
-                &mut ticks,
-                &mut store_faults_recovered,
-            )?
-            else {
-                continue;
-            };
-
-            match outcome {
-                TickOutcome::Completed(exit_tokens) => {
-                    return self.finalize_report(
+        Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
+            |workflow| {
+                let worker = build_context_join_worker(seed, profile);
+                run_sim_boundary_session(
+                    workflow,
+                    worker,
+                    SimBoundaryRunSpec {
+                        capacity: self.capacity,
+                        max_ticks: self.max_ticks,
+                        confluence_trials: self.confluence_trials,
+                        store_seed: seed.as_u64() ^ 0x5c4b_91a2_37de_f041,
+                        driver_seed: seed.as_u64() ^ 0x1f83_d9ab_fb41_bd6b,
+                        profile,
+                    },
+                )
+                .and_then(|(coord, counters, exit_tokens)| {
+                    self.finalize_report(
                         seed,
-                        ticks,
-                        crashes_recovered,
-                        store_faults_recovered,
+                        counters.ticks,
+                        counters.crashes,
+                        counters.store_faults,
                         &coord,
                         &exit_tokens,
-                    );
-                }
-                TickOutcome::Progressed(_) => {
-                    drain_pending_sim_retries(
-                        &mut coord,
-                        self.capacity,
-                        &mut store_faults_recovered,
-                    )?;
-                    if coord.worker().has_pending_work()
-                        && driver_rng.chance_percent(profile.reorder_pct.as_u8() / 2)
-                    {
-                        let _ = coord.worker_mut().step_delivery();
-                    }
-                }
-                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-                TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
-                }
-                TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                }
-            }
-
-            if crashes_recovered < MAX_CRASHES_PER_RUN
-                && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-            {
-                coord = crash_and_recover_coord(
-                    coord,
-                    catalog.clone(),
-                    self.capacity,
-                    self.confluence_trials > 0,
-                    driver_rng.next_u64(),
-                )?;
-                crashes_recovered += 1;
-            }
-        }
-
-        Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+                    )
+                })
+            },
+        )
     }
 
     fn finalize_report(
@@ -929,36 +778,37 @@ impl BoundaryContextJoinScenario {
         coord: &SimBoundaryCoord,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<ContextJoinBoundaryReport, SimError> {
-        let snapshot = load_snapshot_for_sim(coord.store())?;
-        let confluence = verify_replay_confluence(
-            &snapshot,
+        load_and_verify_confluence(
+            coord.store(),
             seed.as_u64() ^ 0x5be0_cd19_137e_2179,
             self.confluence_trials,
         )
-        .map_err(SimError::Oracle)?;
-        let overflow_validation_rejections = snapshot
-            .accepted
-            .iter()
-            .filter(|acc| {
-                matches!(
-                    acc.payload(),
-                    Fact::JobFailed { reason: FailureKind::ValidationRejected, .. }
-                )
+        .and_then(|(snapshot, confluence)| {
+            let overflow_validation_rejections = snapshot
+                .accepted
+                .iter()
+                .filter(|acc| {
+                    matches!(
+                        acc.payload(),
+                        Fact::JobFailed { reason: FailureKind::ValidationRejected, .. }
+                    )
+                })
+                .count();
+            let final_context_len = exit_tokens
+                .first()
+                .and_then(|tok| coord.contexts().get(*tok.data()))
+                .map_or(0, Context::len);
+            validate_exact_max_context_items(final_context_len).map(|()| {
+                ContextJoinBoundaryReport {
+                    seed,
+                    ticks,
+                    crashes_recovered,
+                    store_faults_recovered,
+                    final_context_len,
+                    overflow_validation_rejections,
+                    confluence_trials_passed: confluence.trials_passed,
+                }
             })
-            .count();
-        let final_context_len = exit_tokens
-            .first()
-            .and_then(|tok| coord.contexts().get(*tok.data()))
-            .map_or(0, Context::len);
-        validate_exact_max_context_items(final_context_len)?;
-        Ok(ContextJoinBoundaryReport {
-            seed,
-            ticks,
-            crashes_recovered,
-            store_faults_recovered,
-            final_context_len,
-            overflow_validation_rejections,
-            confluence_trials_passed: confluence.trials_passed,
         })
     }
 }
@@ -1032,68 +882,69 @@ impl BoundaryCompositeOverflowScenario {
     /// Build the 2-level workflow with overflowing composite joins at both root and child depths.
     #[must_use]
     pub fn build_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-        let (l1_wf, rejected_child) =
-            build_overflow_l1_workflow().zip(sequence(vec![CAP_BND_OVF_REJECTED_CHILD]).ok())?;
+        build_overflow_l1_workflow().zip(sequence(vec![CAP_BND_OVF_REJECTED_CHILD]).ok()).and_then(
+            |(l1_wf, rejected_child)| {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let p3 = PlaceId::const_new::<3>();
+                let p4 = PlaceId::const_new::<4>();
+                let p5 = PlaceId::const_new::<5>();
+                let p6 = PlaceId::const_new::<6>();
+                let p7 = PlaceId::const_new::<7>();
+                let p8 = PlaceId::const_new::<8>();
+                let p9 = PlaceId::const_new::<9>();
 
-        let p1 = PlaceId::const_new::<1>();
-        let p2 = PlaceId::const_new::<2>();
-        let p3 = PlaceId::const_new::<3>();
-        let p4 = PlaceId::const_new::<4>();
-        let p5 = PlaceId::const_new::<5>();
-        let p6 = PlaceId::const_new::<6>();
-        let p7 = PlaceId::const_new::<7>();
-        let p8 = PlaceId::const_new::<8>();
-        let p9 = PlaceId::const_new::<9>();
-
-        build_workflow_net(
-            vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
-            vec![
-                Transition::try_atomic(
-                    TransitionId::const_new::<1>(),
-                    vec![InputPort::dependency(p1, None)],
-                    vec![p2, p3, p6],
-                    CAP_BND_CTX_SPLIT,
-                )
-                .ok(),
-                Transition::try_atomic(
-                    TransitionId::const_new::<2>(),
-                    vec![InputPort::dependency(p2, None)],
-                    vec![p4],
-                    CAP_BND_CTX_FILL_A,
-                )
-                .ok(),
-                Transition::try_atomic(
-                    TransitionId::const_new::<3>(),
-                    vec![InputPort::dependency(p3, None)],
-                    vec![p5],
-                    CAP_BND_CTX_FILL_B,
-                )
-                .ok(),
-                Transition::try_composite(
-                    TransitionId::const_new::<4>(),
-                    vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                build_workflow_net(
+                    vec![p1, p2, p3, p4, p5, p6, p7, p8, p9],
+                    vec![
+                        Transition::try_atomic(
+                            TransitionId::const_new::<1>(),
+                            vec![InputPort::dependency(p1, None)],
+                            vec![p2, p3, p6],
+                            CAP_BND_CTX_SPLIT,
+                        )
+                        .ok(),
+                        Transition::try_atomic(
+                            TransitionId::const_new::<2>(),
+                            vec![InputPort::dependency(p2, None)],
+                            vec![p4],
+                            CAP_BND_CTX_FILL_A,
+                        )
+                        .ok(),
+                        Transition::try_atomic(
+                            TransitionId::const_new::<3>(),
+                            vec![InputPort::dependency(p3, None)],
+                            vec![p5],
+                            CAP_BND_CTX_FILL_B,
+                        )
+                        .ok(),
+                        Transition::try_composite(
+                            TransitionId::const_new::<4>(),
+                            vec![InputPort::dependency(p4, None), InputPort::dependency(p5, None)],
+                            vec![p9],
+                            rejected_child,
+                        )
+                        .ok(),
+                        Transition::try_composite(
+                            TransitionId::const_new::<5>(),
+                            vec![InputPort::dependency(p6, None)],
+                            vec![p7],
+                            l1_wf,
+                        )
+                        .ok(),
+                        Transition::try_atomic(
+                            TransitionId::const_new::<6>(),
+                            vec![InputPort::dependency(p7, None)],
+                            vec![p8],
+                            CAP_BND_OVF_ROOT_FINISH,
+                        )
+                        .ok(),
+                    ],
+                    p1,
+                    p8,
                     vec![p9],
-                    rejected_child,
                 )
-                .ok(),
-                Transition::try_composite(
-                    TransitionId::const_new::<5>(),
-                    vec![InputPort::dependency(p6, None)],
-                    vec![p7],
-                    l1_wf,
-                )
-                .ok(),
-                Transition::try_atomic(
-                    TransitionId::const_new::<6>(),
-                    vec![InputPort::dependency(p7, None)],
-                    vec![p8],
-                    CAP_BND_OVF_ROOT_FINISH,
-                )
-                .ok(),
-            ],
-            p1,
-            p8,
-            vec![p9],
+            },
         )
     }
 
@@ -1107,96 +958,34 @@ impl BoundaryCompositeOverflowScenario {
         seed: SimSeed,
         profile: FaultProfile,
     ) -> Result<CompositeOverflowReport, SimError> {
-        let workflow =
-            Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-        let catalog = InMemoryPatternCatalog::new();
-        let worker = build_composite_overflow_worker(seed, profile)?;
-        let initial_context = sim_context!("goal");
-
-        let mut coord = Coordinator::new(
-            FaultyEventLogStore::new(
-                SimSeed(seed.as_u64() ^ 0x3b8c_51e4_a90d_7f25),
-                profile.store_fault_pct,
-            ),
-            catalog.clone(),
-            worker,
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(self.capacity, CausalFifoRanker),
-            ContextStore::new(),
-        );
-        let mut ticks = 0usize;
-        let mut crashes_recovered = 0usize;
-        let mut store_faults_recovered = 0usize;
-        start_session_with_retries(
-            &mut coord,
-            SessionId::const_new::<1>(),
-            workflow,
-            initial_context,
-            GuardTag::const_new::<1>(),
-            self.capacity,
-            &mut store_faults_recovered,
-        )?;
-
-        let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0x243f_6a88_85a3_08d3);
-
-        while ticks < self.max_ticks {
-            let Some(outcome) = step_tick_with_store_parity(
-                &mut coord,
-                self.capacity,
-                &mut ticks,
-                &mut store_faults_recovered,
-            )?
-            else {
-                continue;
-            };
-
-            match outcome {
-                TickOutcome::Completed(exit_tokens) => {
-                    return self.finalize_report(
-                        seed,
-                        ticks,
-                        crashes_recovered,
-                        store_faults_recovered,
-                        &coord,
-                        &exit_tokens,
-                    );
-                }
-                TickOutcome::Progressed(_) => {
-                    drain_pending_sim_retries(
-                        &mut coord,
-                        self.capacity,
-                        &mut store_faults_recovered,
-                    )?;
-                    if coord.worker().has_pending_work()
-                        && driver_rng.chance_percent(profile.reorder_pct.as_u8() / 2)
-                    {
-                        let _ = coord.worker_mut().step_delivery();
-                    }
-                }
-                TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-                TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                    step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
-                }
-                TickOutcome::Stuck(_) => {
-                    return Err(SimError::SessionDidNotComplete(outcome.kind()));
-                }
-            }
-
-            if crashes_recovered < MAX_CRASHES_PER_RUN
-                && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-            {
-                coord = crash_and_recover_coord(
-                    coord,
-                    catalog.clone(),
-                    self.capacity,
-                    self.confluence_trials > 0,
-                    driver_rng.next_u64(),
-                )?;
-                crashes_recovered += 1;
-            }
-        }
-
-        Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+        Self::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
+            |workflow| {
+                build_composite_overflow_worker(seed, profile).and_then(|worker| {
+                    run_sim_boundary_session(
+                        workflow,
+                        worker,
+                        SimBoundaryRunSpec {
+                            capacity: self.capacity,
+                            max_ticks: self.max_ticks,
+                            confluence_trials: self.confluence_trials,
+                            store_seed: seed.as_u64() ^ 0x3b8c_51e4_a90d_7f25,
+                            driver_seed: seed.as_u64() ^ 0x243f_6a88_85a3_08d3,
+                            profile,
+                        },
+                    )
+                    .and_then(|(coord, counters, exit_tokens)| {
+                        self.finalize_report(
+                            seed,
+                            counters.ticks,
+                            counters.crashes,
+                            counters.store_faults,
+                            &coord,
+                            &exit_tokens,
+                        )
+                    })
+                })
+            },
+        )
     }
 
     fn finalize_report(
@@ -1208,93 +997,94 @@ impl BoundaryCompositeOverflowScenario {
         coord: &SimBoundaryCoord,
         exit_tokens: &[symbiote_kernel::KernelToken],
     ) -> Result<CompositeOverflowReport, SimError> {
-        let snapshot = load_snapshot_for_sim(coord.store())?;
-        let confluence = verify_replay_confluence(
-            &snapshot,
+        load_and_verify_confluence(
+            coord.store(),
             seed.as_u64() ^ 0x1319_8a2e_0370_7344,
             self.confluence_trials,
         )
-        .map_err(SimError::Oracle)?;
+        .and_then(|(snapshot, confluence)| {
+            let mut exited_scopes: BTreeSet<ScopeInstanceId> = BTreeSet::new();
+            let mut composite_entry_rejections = 0usize;
+            let mut post_exit_composite_entry_rejections = 0usize;
+            let mut atomic_join_overflow_rejections = 0usize;
+            let mut splices_admitted = 0usize;
 
-        let mut exited_scopes: BTreeSet<ScopeInstanceId> = BTreeSet::new();
-        let mut composite_entry_rejections = 0usize;
-        let mut post_exit_composite_entry_rejections = 0usize;
-        let mut atomic_join_overflow_rejections = 0usize;
-        let mut splices_admitted = 0usize;
-
-        for accepted in &snapshot.accepted {
-            match accepted.payload() {
-                Fact::CompositeExited { child_scope, .. } => {
-                    let _ = exited_scopes.insert(*child_scope);
-                }
-                Fact::CompositeEntryRejected {
-                    parent_scope,
-                    reason: CompositeEntryRejectionReason::ContextLimitExceeded,
-                    ..
-                } => {
-                    composite_entry_rejections += 1;
-                    if exited_scopes.contains(parent_scope) {
-                        post_exit_composite_entry_rejections += 1;
+            for accepted in &snapshot.accepted {
+                match accepted.payload() {
+                    Fact::CompositeExited { child_scope, .. } => {
+                        let _ = exited_scopes.insert(*child_scope);
                     }
+                    Fact::CompositeEntryRejected {
+                        parent_scope,
+                        reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                        ..
+                    } => {
+                        composite_entry_rejections += 1;
+                        if exited_scopes.contains(parent_scope) {
+                            post_exit_composite_entry_rejections += 1;
+                        }
+                    }
+                    Fact::JobFailed { reason: FailureKind::ValidationRejected, .. } => {
+                        atomic_join_overflow_rejections += 1;
+                    }
+                    Fact::SpliceAdmitted { .. } => splices_admitted += 1,
+                    Fact::CompositeEntryRejected {
+                        reason:
+                            CompositeEntryRejectionReason::RecordTooLarge
+                            | CompositeEntryRejectionReason::InvalidRecord,
+                        ..
+                    }
+                    | Fact::JobFailed {
+                        reason:
+                            FailureKind::CapabilityError
+                            | FailureKind::TimedOut
+                            | FailureKind::Cancelled,
+                        ..
+                    }
+                    | Fact::SessionStarted { .. }
+                    | Fact::JobCreated { .. }
+                    | Fact::CompositeEntered { .. }
+                    | Fact::JobSubmitted { .. }
+                    | Fact::JobRunning { .. }
+                    | Fact::JobInDoubt { .. }
+                    | Fact::RetryEvidenceRecorded { .. }
+                    | Fact::JobRetried { .. }
+                    | Fact::CancelRequested { .. }
+                    | Fact::CancelAcknowledged { .. }
+                    | Fact::JobSucceeded { .. }
+                    | Fact::JobCancelled { .. }
+                    | Fact::LateNotificationRecorded { .. }
+                    | Fact::SpliceRejected { .. }
+                    | Fact::AdmissionsPaused { .. }
+                    | Fact::AdmissionsResumed { .. }
+                    | Fact::SteeringGuidanceQueued { .. }
+                    | Fact::SessionCompleted { .. }
+                    | Fact::SessionCancelled { .. }
+                    | Fact::ContextUpdated { .. } => {}
                 }
-                Fact::JobFailed { reason: FailureKind::ValidationRejected, .. } => {
-                    atomic_join_overflow_rejections += 1;
-                }
-                Fact::SpliceAdmitted { .. } => splices_admitted += 1,
-                Fact::CompositeEntryRejected {
-                    reason:
-                        CompositeEntryRejectionReason::RecordTooLarge
-                        | CompositeEntryRejectionReason::InvalidRecord,
-                    ..
-                }
-                | Fact::JobFailed {
-                    reason:
-                        FailureKind::CapabilityError | FailureKind::TimedOut | FailureKind::Cancelled,
-                    ..
-                }
-                | Fact::SessionStarted { .. }
-                | Fact::JobCreated { .. }
-                | Fact::CompositeEntered { .. }
-                | Fact::JobSubmitted { .. }
-                | Fact::JobRunning { .. }
-                | Fact::JobInDoubt { .. }
-                | Fact::RetryEvidenceRecorded { .. }
-                | Fact::JobRetried { .. }
-                | Fact::CancelRequested { .. }
-                | Fact::CancelAcknowledged { .. }
-                | Fact::JobSucceeded { .. }
-                | Fact::JobCancelled { .. }
-                | Fact::LateNotificationRecorded { .. }
-                | Fact::SpliceRejected { .. }
-                | Fact::AdmissionsPaused { .. }
-                | Fact::AdmissionsResumed { .. }
-                | Fact::SteeringGuidanceQueued { .. }
-                | Fact::SessionCompleted { .. }
-                | Fact::SessionCancelled { .. }
-                | Fact::ContextUpdated { .. } => {}
             }
-        }
 
-        let scope_rollup = coord.view().scope_rollup();
-        validate_composite_overflow_rollup(&scope_rollup)?;
+            let scope_rollup = coord.view().scope_rollup();
+            validate_composite_overflow_rollup(&scope_rollup).map(|()| {
+                let final_context_items = exit_tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|ctx| ctx.items().to_vec());
 
-        let final_context_items = exit_tokens
-            .first()
-            .and_then(|tok| coord.contexts().get(*tok.data()))
-            .map_or_default(|ctx| ctx.items().to_vec());
-
-        Ok(CompositeOverflowReport {
-            seed,
-            ticks,
-            crashes_recovered,
-            store_faults_recovered,
-            composite_entry_rejections,
-            post_exit_composite_entry_rejections,
-            atomic_join_overflow_rejections,
-            splices_admitted,
-            confluence_trials_passed: confluence.trials_passed,
-            final_context_items,
-            scope_rollup,
+                CompositeOverflowReport {
+                    seed,
+                    ticks,
+                    crashes_recovered,
+                    store_faults_recovered,
+                    composite_entry_rejections,
+                    post_exit_composite_entry_rejections,
+                    atomic_join_overflow_rejections,
+                    splices_admitted,
+                    confluence_trials_passed: confluence.trials_passed,
+                    final_context_items,
+                    scope_rollup,
+                }
+            })
         })
     }
 }
@@ -1390,7 +1180,7 @@ impl LoopCancelProbes {
                     capacity,
                     &mut self.invalid_cancels_refused,
                     store_faults_recovered,
-                )?;
+                )
             }
             Fact::JobInDoubt { job, .. } if self.probed.insert(CancelProbeKind::InDoubt) => {
                 assert_cancel_refused(
@@ -1399,20 +1189,13 @@ impl LoopCancelProbes {
                     capacity,
                     &mut self.invalid_cancels_refused,
                     store_faults_recovered,
-                )?;
-                // Owned InDoubt jobs must refuse direct retry evidence with WorkerStillOwnsJob.
-                let is_owned = coord.worker().job_ownership(*job).is_owned();
-                let probe = coord.record_retry_evidence(
-                    *job,
-                    RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<7001>()),
-                );
-                validate_owned_in_doubt_retry_probe(is_owned, *job, &probe)?;
-                verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)?;
+                )
+                .and_then(|()| probe_owned_in_doubt_retry(coord, *job, capacity))
             }
             Fact::RetryEvidenceRecorded { job, .. } if !self.direct_evidence_probed => {
                 self.direct_evidence_probed = true;
                 // Exercise Coordinator::record_retry_evidence directly under store faults once unowned.
-                drop(retry_coord_write(
+                retry_coord_write(
                     coord,
                     capacity,
                     |c| {
@@ -1424,7 +1207,8 @@ impl LoopCancelProbes {
                         )
                     },
                     store_faults_recovered,
-                )?);
+                )
+                .map(|_| ())
             }
             Fact::JobRunning { job, .. } => {
                 let is_victim = coord
@@ -1432,30 +1216,32 @@ impl LoopCancelProbes {
                     .job(*job)
                     .is_some_and(|rec| rec.capability == CAP_BND_LOOP_CANCEL_VICTIM);
                 if is_victim {
-                    drop(retry_coord_write(
+                    retry_coord_write(
                         coord,
                         capacity,
                         |c| c.request_cancel(*job),
                         store_faults_recovered,
-                    )?);
-                    assert_cancel_refused(
-                        coord,
-                        *job,
-                        capacity,
-                        &mut self.invalid_cancels_refused,
-                        store_faults_recovered,
-                    )?;
+                    )
+                    .and_then(|_| {
+                        assert_cancel_refused(
+                            coord,
+                            *job,
+                            capacity,
+                            &mut self.invalid_cancels_refused,
+                            store_faults_recovered,
+                        )
+                    })
+                } else {
+                    Ok(())
                 }
             }
-            Fact::CancelAcknowledged { job, .. } => {
-                assert_cancel_refused(
-                    coord,
-                    *job,
-                    capacity,
-                    &mut self.invalid_cancels_refused,
-                    store_faults_recovered,
-                )?;
-            }
+            Fact::CancelAcknowledged { job, .. } => assert_cancel_refused(
+                coord,
+                *job,
+                capacity,
+                &mut self.invalid_cancels_refused,
+                store_faults_recovered,
+            ),
             Fact::SessionStarted { .. }
             | Fact::JobCreated { .. }
             | Fact::CompositeEntered { .. }
@@ -1477,9 +1263,8 @@ impl LoopCancelProbes {
             | Fact::SteeringGuidanceQueued { .. }
             | Fact::SessionCompleted { .. }
             | Fact::SessionCancelled { .. }
-            | Fact::ContextUpdated { .. } => {}
+            | Fact::ContextUpdated { .. } => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -1674,22 +1459,233 @@ fn step_loop_worker_or_halt(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct SimBoundaryRunSpec {
+    capacity: Capacity,
+    max_ticks: usize,
+    confluence_trials: usize,
+    store_seed: u64,
+    driver_seed: u64,
+    profile: FaultProfile,
+}
+
+fn probe_owned_in_doubt_retry(
+    coord: &mut LoopCoordinator,
+    job: JobId,
+    capacity: Capacity,
+) -> Result<(), SimError> {
+    // Owned InDoubt jobs must refuse direct retry evidence with WorkerStillOwnsJob.
+    let is_owned = coord.worker().job_ownership(job).is_owned();
+    let probe = coord.record_retry_evidence(
+        job,
+        RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<7001>()),
+    );
+    validate_owned_in_doubt_retry_probe(is_owned, job, &probe)
+        .and_then(|()| verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-tick helper keeps loop-retry scenario concise"
+)]
+fn step_loop_retry_tick(
+    coord: &mut LoopCoordinator,
+    catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    capacity: Capacity,
+    verify_mid_flight: bool,
+    profile: FaultProfile,
+    tick_count: &mut usize,
+    probes: &mut LoopCancelProbes,
+    driver_rng: &mut SimRng,
+    counters: &mut RunCounters,
+    completed_tokens: &mut Vec<symbiote_kernel::KernelToken>,
+) -> Result<bool, SimError> {
+    step_sim_tick_with_store_parity(
+        coord,
+        capacity,
+        tick_count,
+        &mut counters.store_faults,
+        true,
+        None,
+    )
+    .and_then(|step| match step {
+        SimTickStep::Continue => Ok(false),
+        SimTickStep::Completed(exit_tokens) => {
+            *completed_tokens = exit_tokens;
+            Ok(true)
+        }
+        SimTickStep::Progressed(accepted) => {
+            let fact = accepted.payload().clone();
+            probes
+                .handle_fact(coord, &fact, capacity, &mut counters.store_faults)
+                .and_then(|()| {
+                    drain_pending_loop_retries(coord, capacity, &mut counters.store_faults)
+                })
+                .and_then(|()| {
+                    if coord.worker().has_pending_work()
+                        && driver_rng.chance_percent(profile.reorder_pct.as_u8() / 2)
+                    {
+                        coord.worker_mut().step_delivery();
+                    }
+                    maybe_crash_and_recover_boundary(
+                        coord,
+                        catalog,
+                        capacity,
+                        verify_mid_flight,
+                        profile,
+                        driver_rng,
+                        &mut counters.crashes,
+                    )
+                    .map(|()| false)
+                })
+        }
+        SimTickStep::Blocked(kind, _) => step_loop_worker_or_halt(coord, kind).and_then(|()| {
+            maybe_crash_and_recover_boundary(
+                coord,
+                catalog,
+                capacity,
+                verify_mid_flight,
+                profile,
+                driver_rng,
+                &mut counters.crashes,
+            )
+            .map(|()| false)
+        }),
+    })
+}
+
+fn run_sim_boundary_session(
+    workflow: WorkflowNet<CapabilityId, GuardTag>,
+    worker: SimWorker,
+    spec: SimBoundaryRunSpec,
+) -> Result<(SimBoundaryCoord, RunCounters, Vec<symbiote_kernel::KernelToken>), SimError> {
+    let catalog = InMemoryPatternCatalog::new();
+    let initial_context = sim_context!("goal");
+    let mut coord = Coordinator::new(
+        FaultyEventLogStore::new(SimSeed(spec.store_seed), spec.profile.store_fault_pct),
+        catalog.clone(),
+        worker,
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(spec.capacity, CausalFifoRanker),
+        ContextStore::new(),
+    );
+    let mut counters = RunCounters::default();
+    start_session_with_retries(
+        &mut coord,
+        SessionId::const_new::<1>(),
+        workflow,
+        initial_context,
+        GuardTag::const_new::<1>(),
+        spec.capacity,
+        &mut counters.store_faults,
+    )
+    .and_then(|()| {
+        let mut driver_rng = SimRng::from_u64(spec.driver_seed);
+        let mut ticks = 0usize;
+        let mut completed_tokens = Vec::new();
+        drive_ticks_until_done_dyn(&mut ticks, spec.max_ticks, &mut |tick_count| {
+            step_sim_tick_with_store_parity(
+                &mut coord,
+                spec.capacity,
+                tick_count,
+                &mut counters.store_faults,
+                true,
+                None,
+            )
+            .and_then(|step| match step {
+                SimTickStep::Continue => Ok(false),
+                SimTickStep::Completed(exit_tokens) => {
+                    completed_tokens = exit_tokens;
+                    Ok(true)
+                }
+                SimTickStep::Progressed(_) => {
+                    drain_pending_sim_retries(&mut coord, spec.capacity, &mut counters.store_faults)
+                        .and_then(|()| {
+                            if coord.worker().has_pending_work()
+                                && driver_rng.chance_percent(spec.profile.reorder_pct.as_u8() / 2)
+                            {
+                                let _ = coord.worker_mut().step_delivery();
+                            }
+                            maybe_crash_and_recover_boundary(
+                                &mut coord,
+                                &catalog,
+                                spec.capacity,
+                                spec.confluence_trials > 0,
+                                spec.profile,
+                                &mut driver_rng,
+                                &mut counters.crashes,
+                            )
+                            .map(|()| false)
+                        })
+                }
+                SimTickStep::Blocked(kind, _) => step_sim_worker_or_halt(coord.worker_mut(), kind)
+                    .and_then(|()| {
+                        maybe_crash_and_recover_boundary(
+                            &mut coord,
+                            &catalog,
+                            spec.capacity,
+                            spec.confluence_trials > 0,
+                            spec.profile,
+                            &mut driver_rng,
+                            &mut counters.crashes,
+                        )
+                        .map(|()| false)
+                    }),
+            })
+        })
+        .map(|()| {
+            counters.ticks = ticks;
+            (coord, counters, completed_tokens)
+        })
+    })
+}
+
+fn maybe_crash_and_recover_boundary<W: WorkerPort<String> + Clone>(
+    coord: &mut GenericBoundaryCoord<W>,
+    catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    capacity: Capacity,
+    check_confluence: bool,
+    profile: FaultProfile,
+    driver_rng: &mut SimRng,
+    crashes: &mut usize,
+) -> Result<(), SimError> {
+    if *crashes < MAX_CRASHES_PER_RUN
+        && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
+    {
+        crash_and_recover_coord(
+            coord,
+            catalog.clone(),
+            capacity,
+            check_confluence,
+            driver_rng.next_u64(),
+        )
+        .map(|()| {
+            *crashes += 1;
+        })
+    } else {
+        Ok(())
+    }
+}
+
 fn drain_pending_loop_retries(
     coord: &mut LoopCoordinator,
     capacity: Capacity,
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError> {
-    while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-        drop(retry_coord_write(
-            coord,
-            capacity,
-            |c| c.retry_job(superseded, evidence_event),
-            store_faults_recovered,
-        )?);
-        coord.worker_mut().notify_job_retried(superseded);
-        verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)?;
-    }
-    Ok(())
+    drain_while_some_dyn(&mut || {
+        find_pending_retry(coord.view()).map(|(superseded, evidence_event)| {
+            retry_coord_write(
+                coord,
+                capacity,
+                |c| c.retry_job(superseded, evidence_event),
+                store_faults_recovered,
+            )
+            .and_then(|_| {
+                coord.worker_mut().notify_job_retried(superseded);
+                verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)
+            })
+        })
+    })
 }
 
 fn drain_pending_sim_retries(
@@ -1697,183 +1693,201 @@ fn drain_pending_sim_retries(
     capacity: Capacity,
     store_faults_recovered: &mut usize,
 ) -> Result<(), SimError> {
-    while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
-        drop(retry_coord_write(
-            coord,
-            capacity,
-            |c| c.retry_job(superseded, evidence_event),
-            store_faults_recovered,
-        )?);
-        coord.worker_mut().notify_job_retried(superseded);
-        verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)?;
-    }
-    Ok(())
+    drain_while_some_dyn(&mut || {
+        find_pending_retry(coord.view()).map(|(superseded, evidence_event)| {
+            retry_coord_write(
+                coord,
+                capacity,
+                |c| c.retry_job(superseded, evidence_event),
+                store_faults_recovered,
+            )
+            .and_then(|_| {
+                coord.worker_mut().notify_job_retried(superseded);
+                verify_coord_step_and_parity(coord, capacity).map_err(SimError::Oracle)
+            })
+        })
+    })
 }
 
 fn crash_and_recover_coord<W: WorkerPort<String> + Clone>(
-    coord: GenericBoundaryCoord<W>,
+    coord: &mut GenericBoundaryCoord<W>,
     catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
     capacity: Capacity,
     check_confluence: bool,
     confluence_seed: u64,
-) -> Result<GenericBoundaryCoord<W>, SimError> {
+) -> Result<(), SimError> {
     let durable_store = coord.store().clone();
     let durable_contexts = coord.contexts().clone();
     let surviving_worker = coord.worker().clone();
-    drop(coord);
-    if check_confluence {
-        let snapshot = load_snapshot_for_sim(&durable_store)?;
-        drop(verify_replay_confluence(&snapshot, confluence_seed, 2).map_err(SimError::Oracle)?);
-    }
-    verify_recovered_coord(
-        Coordinator::recover(
-            durable_store,
-            catalog,
-            surviving_worker,
-            DeterministicEnv::new(),
-            SchedulerPolicy::new(capacity, CausalFifoRanker),
-            durable_contexts,
-        ),
-        capacity,
-    )
+    let mid_ok = if check_confluence {
+        load_and_verify_confluence(&durable_store, confluence_seed, 2).map(|_| ())
+    } else {
+        Ok(())
+    };
+    mid_ok.and_then(|()| {
+        verify_recovered_coord(
+            Coordinator::recover(
+                durable_store,
+                catalog,
+                surviving_worker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(capacity, CausalFifoRanker),
+                durable_contexts,
+            ),
+            capacity,
+        )
+        .map(|recovered| {
+            *coord = recovered;
+        })
+    })
 }
 
 fn build_overflow_l1_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
-    let rejected_child = sequence(vec![CAP_BND_OVF_REJECTED_CHILD]).ok()?;
-    let places: Vec<PlaceId> = (1u16..=14).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
-    let p1 = PlaceId::const_new::<1>();
-    let p2 = PlaceId::const_new::<2>();
-    let p3 = PlaceId::const_new::<3>();
-    let p4 = PlaceId::const_new::<4>();
-    let p5 = PlaceId::const_new::<5>();
-    let p6 = PlaceId::const_new::<6>();
-    let p7 = PlaceId::const_new::<7>();
-    let p8 = PlaceId::const_new::<8>();
-    let p9 = PlaceId::const_new::<9>();
-    let p10 = PlaceId::const_new::<10>();
-    let p11 = PlaceId::const_new::<11>();
-    let p12 = PlaceId::const_new::<12>();
-    let p13 = PlaceId::const_new::<13>();
-    let p14 = PlaceId::const_new::<14>();
+    sequence(vec![CAP_BND_OVF_REJECTED_CHILD])
+        .ok()
+        .zip((1u16..=14).map(PlaceId::try_from_u16).collect::<Option<Vec<PlaceId>>>())
+        .and_then(|(rejected_child, places)| {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let p3 = PlaceId::const_new::<3>();
+            let p4 = PlaceId::const_new::<4>();
+            let p5 = PlaceId::const_new::<5>();
+            let p6 = PlaceId::const_new::<6>();
+            let p7 = PlaceId::const_new::<7>();
+            let p8 = PlaceId::const_new::<8>();
+            let p9 = PlaceId::const_new::<9>();
+            let p10 = PlaceId::const_new::<10>();
+            let p11 = PlaceId::const_new::<11>();
+            let p12 = PlaceId::const_new::<12>();
+            let p13 = PlaceId::const_new::<13>();
+            let p14 = PlaceId::const_new::<14>();
 
-    // L1 fork writes directly to exit (p2) alongside:
-    // - overflowing multi-input Composite join (p3/p4 -> p5/p6 -> T4 -> p7 Terminal),
-    // - same-scope dynamic Splice branch (p8 -> T5 -> p9 Terminal),
-    // - overflowing multi-input Atomic join (p10/p11 -> p12/p13 -> T8 -> p14 Terminal).
-    build_workflow_net(
-        places,
-        vec![
-            Transition::try_atomic(
-                TransitionId::const_new::<1>(),
-                vec![InputPort::dependency(p1, None)],
-                vec![p2, p3, p4, p8, p10, p11],
-                CAP_BND_OVF_L1_FORK,
+            // L1 fork writes directly to exit (p2) alongside:
+            // - overflowing multi-input Composite join (p3/p4 -> p5/p6 -> T4 -> p7 Terminal),
+            // - same-scope dynamic Splice branch (p8 -> T5 -> p9 Terminal),
+            // - overflowing multi-input Atomic join (p10/p11 -> p12/p13 -> T8 -> p14 Terminal).
+            build_workflow_net(
+                places,
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2, p3, p4, p8, p10, p11],
+                        CAP_BND_OVF_L1_FORK,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<2>(),
+                        vec![InputPort::dependency(p3, None)],
+                        vec![p5],
+                        CAP_BND_CTX_FILL_A,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<3>(),
+                        vec![InputPort::dependency(p4, None)],
+                        vec![p6],
+                        CAP_BND_CTX_FILL_B,
+                    )
+                    .ok(),
+                    Transition::try_composite(
+                        TransitionId::const_new::<4>(),
+                        vec![InputPort::dependency(p5, None), InputPort::dependency(p6, None)],
+                        vec![p7],
+                        rejected_child,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<5>(),
+                        vec![InputPort::dependency(p8, None)],
+                        vec![p9],
+                        CAP_BND_OVF_L1_SPLICER,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<6>(),
+                        vec![InputPort::dependency(p10, None)],
+                        vec![p12],
+                        CAP_BND_CTX_FILL_C,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<7>(),
+                        vec![InputPort::dependency(p11, None)],
+                        vec![p13],
+                        CAP_BND_CTX_FILL_D,
+                    )
+                    .ok(),
+                    Transition::try_atomic(
+                        TransitionId::const_new::<8>(),
+                        vec![InputPort::dependency(p12, None), InputPort::dependency(p13, None)],
+                        vec![p14],
+                        CAP_BND_CTX_ATOM_JOIN,
+                    )
+                    .ok(),
+                ],
+                p1,
+                p2,
+                vec![p7, p9, p14],
             )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<2>(),
-                vec![InputPort::dependency(p3, None)],
-                vec![p5],
-                CAP_BND_CTX_FILL_A,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<3>(),
-                vec![InputPort::dependency(p4, None)],
-                vec![p6],
-                CAP_BND_CTX_FILL_B,
-            )
-            .ok(),
-            Transition::try_composite(
-                TransitionId::const_new::<4>(),
-                vec![InputPort::dependency(p5, None), InputPort::dependency(p6, None)],
-                vec![p7],
-                rejected_child,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<5>(),
-                vec![InputPort::dependency(p8, None)],
-                vec![p9],
-                CAP_BND_OVF_L1_SPLICER,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<6>(),
-                vec![InputPort::dependency(p10, None)],
-                vec![p12],
-                CAP_BND_CTX_FILL_C,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<7>(),
-                vec![InputPort::dependency(p11, None)],
-                vec![p13],
-                CAP_BND_CTX_FILL_D,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<8>(),
-                vec![InputPort::dependency(p12, None), InputPort::dependency(p13, None)],
-                vec![p14],
-                CAP_BND_CTX_ATOM_JOIN,
-            )
-            .ok(),
-        ],
-        p1,
-        p2,
-        vec![p7, p9, p14],
-    )
+        })
 }
 
 fn build_composite_overflow_worker(
     seed: SimSeed,
     profile: FaultProfile,
 ) -> Result<SimWorker, SimError> {
-    let (root_splice, l1_splice) = sequence(vec![CAP_BND_OVF_ROOT_SPLICE])
+    sequence(vec![CAP_BND_OVF_ROOT_SPLICE])
         .ok()
         .zip(sequence(vec![CAP_BND_OVF_L1_SPLICE_CHECK]).ok())
-        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+        .map(|(root_splice, l1_splice)| {
+            let items_a: Vec<String> = (0..130).map(|i| format!("oa{i}")).collect();
+            let items_b: Vec<String> = (0..130).map(|i| format!("ob{i}")).collect();
+            let items_c: Vec<String> = (0..130).map(|i| format!("oc{i}")).collect();
+            let items_d: Vec<String> = (0..130).map(|i| format!("od{i}")).collect();
 
-    let items_a: Vec<String> = (0..130).map(|i| format!("oa{i}")).collect();
-    let items_b: Vec<String> = (0..130).map(|i| format!("ob{i}")).collect();
-    let items_c: Vec<String> = (0..130).map(|i| format!("oc{i}")).collect();
-    let items_d: Vec<String> = (0..130).map(|i| format!("od{i}")).collect();
-
-    let mut worker = SimWorker::new(seed, profile);
-    let _ = worker
-        .register_capability(CAP_BND_CTX_SPLIT, CapabilityBehavior::ok("root-split"))
-        .register_capability(
-            CAP_BND_CTX_FILL_A,
-            CapabilityBehavior { context_delta: items_a, ..CapabilityBehavior::ok("") },
-        )
-        .register_capability(
-            CAP_BND_CTX_FILL_B,
-            CapabilityBehavior { context_delta: items_b, ..CapabilityBehavior::ok("") },
-        )
-        .register_capability(
-            CAP_BND_CTX_FILL_C,
-            CapabilityBehavior { context_delta: items_c, ..CapabilityBehavior::ok("") },
-        )
-        .register_capability(
-            CAP_BND_CTX_FILL_D,
-            CapabilityBehavior { context_delta: items_d, ..CapabilityBehavior::ok("") },
-        )
-        .register_capability(CAP_BND_CTX_ATOM_JOIN, CapabilityBehavior::ok("atom-join"))
-        .register_capability(CAP_BND_OVF_L1_FORK, CapabilityBehavior::ok("l1-fork"))
-        .register_capability(
-            CAP_BND_OVF_L1_SPLICER,
-            CapabilityBehavior::ok("l1-splicer")
-                .with_expansion(ExpansionProposal::Inline(l1_splice), true),
-        )
-        .register_capability(CAP_BND_OVF_L1_SPLICE_CHECK, CapabilityBehavior::ok("l1-splice"))
-        .register_capability(
-            CAP_BND_OVF_ROOT_FINISH,
-            CapabilityBehavior::ok("root-finish")
-                .with_expansion(ExpansionProposal::Inline(root_splice), true),
-        )
-        .register_capability(CAP_BND_OVF_ROOT_SPLICE, CapabilityBehavior::ok("root-splice"));
-    Ok(worker)
+            let mut worker = SimWorker::new(seed, profile);
+            let _ = worker
+                .register_capability(CAP_BND_CTX_SPLIT, CapabilityBehavior::ok("root-split"))
+                .register_capability(
+                    CAP_BND_CTX_FILL_A,
+                    CapabilityBehavior { context_delta: items_a, ..CapabilityBehavior::ok("") },
+                )
+                .register_capability(
+                    CAP_BND_CTX_FILL_B,
+                    CapabilityBehavior { context_delta: items_b, ..CapabilityBehavior::ok("") },
+                )
+                .register_capability(
+                    CAP_BND_CTX_FILL_C,
+                    CapabilityBehavior { context_delta: items_c, ..CapabilityBehavior::ok("") },
+                )
+                .register_capability(
+                    CAP_BND_CTX_FILL_D,
+                    CapabilityBehavior { context_delta: items_d, ..CapabilityBehavior::ok("") },
+                )
+                .register_capability(CAP_BND_CTX_ATOM_JOIN, CapabilityBehavior::ok("atom-join"))
+                .register_capability(CAP_BND_OVF_L1_FORK, CapabilityBehavior::ok("l1-fork"))
+                .register_capability(
+                    CAP_BND_OVF_L1_SPLICER,
+                    CapabilityBehavior::ok("l1-splicer")
+                        .with_expansion(ExpansionProposal::Inline(l1_splice), true),
+                )
+                .register_capability(
+                    CAP_BND_OVF_L1_SPLICE_CHECK,
+                    CapabilityBehavior::ok("l1-splice"),
+                )
+                .register_capability(
+                    CAP_BND_OVF_ROOT_FINISH,
+                    CapabilityBehavior::ok("root-finish")
+                        .with_expansion(ExpansionProposal::Inline(root_splice), true),
+                )
+                .register_capability(
+                    CAP_BND_OVF_ROOT_SPLICE,
+                    CapabilityBehavior::ok("root-splice"),
+                );
+            worker
+        })
 }
 
 fn build_context_join_worker(seed: SimSeed, profile: FaultProfile) -> SimWorker {
@@ -2045,57 +2059,74 @@ fn build_place_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>>
     let hub_count = pad_places.div_ceil(PLACE_PAD_FANOUT + 1);
     let term_pad_count = pad_places - hub_count;
 
-    let ((total_places, hub_start), hub_count_u16) = u16::try_from(total_places_usize)
+    u16::try_from(total_places_usize)
         .ok()
         .zip(u16::try_from(LIVE_SPLICE_PLACES + 1).ok())
-        .zip(u16::try_from(hub_count).ok())?;
-    let places: Vec<PlaceId> =
-        (1u16..=total_places).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
-    let hub_places: Vec<PlaceId> = (0u16..hub_count_u16)
-        .map(|offset| PlaceId::try_from_u16(hub_start + offset))
-        .collect::<Option<_>>()?;
-
-    let mut transitions = build_live_splice_transitions();
-    transitions.push(
-        Transition::try_atomic(
-            TransitionId::const_new::<7>(),
-            vec![InputPort::dependency(p_a, Some(GuardTag::const_new::<99>()))],
-            hub_places.clone(),
-            CAP_BND_SPLICE_PAD,
-        )
-        .ok(),
-    );
-
-    let mut terminals = Vec::with_capacity(2 + term_pad_count);
-    terminals.push(p_term_a);
-    terminals.push(p_term_b);
-
-    let mut next_term_raw = hub_start + hub_count_u16;
-    let base_per_hub = term_pad_count / hub_count;
-    let extra_hubs = term_pad_count % hub_count;
-    for (idx, &hub) in hub_places.iter().enumerate() {
-        let count = base_per_hub + usize::from(idx < extra_hubs);
-        let term_range_end = next_term_raw + u16::try_from(count).ok()?;
-        let outs: Vec<PlaceId> =
-            (next_term_raw..term_range_end).map(PlaceId::try_from_u16).collect::<Option<_>>()?;
-        next_term_raw = term_range_end;
-        terminals.extend_from_slice(&outs);
-        let transition = u16::try_from(idx)
-            .ok()
-            .and_then(|offset| TransitionId::try_from_u16(8 + offset))
-            .and_then(|tid| {
-                Transition::try_atomic(
-                    tid,
-                    vec![InputPort::dependency(hub, None)],
-                    outs,
-                    CAP_BND_SPLICE_PAD,
+        .zip(u16::try_from(hub_count).ok())
+        .and_then(|((total_places, hub_start), hub_count_u16)| {
+            (1u16..=total_places)
+                .map(PlaceId::try_from_u16)
+                .collect::<Option<Vec<PlaceId>>>()
+                .zip(
+                    (0u16..hub_count_u16)
+                        .map(|offset| PlaceId::try_from_u16(hub_start + offset))
+                        .collect::<Option<Vec<PlaceId>>>(),
                 )
-                .ok()
-            });
-        transitions.push(transition);
-    }
+                .and_then(|(places, hub_places)| {
+                    let mut transitions = build_live_splice_transitions();
+                    transitions.push(
+                        Transition::try_atomic(
+                            TransitionId::const_new::<7>(),
+                            vec![InputPort::dependency(p_a, Some(GuardTag::const_new::<99>()))],
+                            hub_places.clone(),
+                            CAP_BND_SPLICE_PAD,
+                        )
+                        .ok(),
+                    );
 
-    build_workflow_net(places, transitions, p_entry, p_exit, terminals)
+                    let mut terminals = Vec::with_capacity(2 + term_pad_count);
+                    terminals.push(p_term_a);
+                    terminals.push(p_term_b);
+
+                    let mut next_term_raw = hub_start + hub_count_u16;
+                    let base_per_hub = term_pad_count / hub_count;
+                    let extra_hubs = term_pad_count % hub_count;
+                    hub_places
+                        .iter()
+                        .enumerate()
+                        .try_for_each(|(idx, &hub)| {
+                            let count = base_per_hub + usize::from(idx < extra_hubs);
+                            u16::try_from(count).ok().and_then(|count_u16| {
+                                let term_range_end = next_term_raw + count_u16;
+                                (next_term_raw..term_range_end)
+                                    .map(PlaceId::try_from_u16)
+                                    .collect::<Option<Vec<PlaceId>>>()
+                                    .map(|outs| {
+                                        next_term_raw = term_range_end;
+                                        terminals.extend_from_slice(&outs);
+                                        let transition = u16::try_from(idx)
+                                            .ok()
+                                            .and_then(|offset| {
+                                                TransitionId::try_from_u16(8 + offset)
+                                            })
+                                            .and_then(|tid| {
+                                                Transition::try_atomic(
+                                                    tid,
+                                                    vec![InputPort::dependency(hub, None)],
+                                                    outs,
+                                                    CAP_BND_SPLICE_PAD,
+                                                )
+                                                .ok()
+                                            });
+                                        transitions.push(transition);
+                                    })
+                            })
+                        })
+                        .and_then(|()| {
+                            build_workflow_net(places, transitions, p_entry, p_exit, terminals)
+                        })
+                })
+        })
 }
 
 fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -2111,25 +2142,25 @@ fn build_transition_ceiling_workflow() -> Option<WorkflowNet<CapabilityId, Guard
     let p_term_b = PlaceId::const_new::<9>();
 
     let total_transitions = MAX_TRANSITIONS - TRANSITION_CEILING_HEADROOM;
-    let padding_count = u16::try_from(total_transitions - LIVE_SPLICE_TRANSITIONS).ok()?;
+    u16::try_from(total_transitions - LIVE_SPLICE_TRANSITIONS).ok().and_then(|padding_count| {
+        let places = vec![p_entry, p_a, p_b, p_c0, p_c1, p_c2, p_exit, p_term_a, p_term_b];
+        let mut transitions = build_live_splice_transitions();
+        transitions.extend((0u16..padding_count).map(|idx| {
+            TransitionId::try_from_u16(7 + idx).zip(GuardTag::try_from_u16(2 + idx)).and_then(
+                |(tid, guard)| {
+                    Transition::try_atomic(
+                        tid,
+                        vec![InputPort::dependency(p_a, Some(guard))],
+                        vec![p_exit],
+                        CAP_BND_SPLICE_PAD,
+                    )
+                    .ok()
+                },
+            )
+        }));
 
-    let places = vec![p_entry, p_a, p_b, p_c0, p_c1, p_c2, p_exit, p_term_a, p_term_b];
-    let mut transitions = build_live_splice_transitions();
-    transitions.extend((0u16..padding_count).map(|idx| {
-        TransitionId::try_from_u16(7 + idx).zip(GuardTag::try_from_u16(2 + idx)).and_then(
-            |(tid, guard)| {
-                Transition::try_atomic(
-                    tid,
-                    vec![InputPort::dependency(p_a, Some(guard))],
-                    vec![p_exit],
-                    CAP_BND_SPLICE_PAD,
-                )
-                .ok()
-            },
-        )
-    }));
-
-    build_workflow_net(places, transitions, p_entry, p_exit, vec![p_term_a, p_term_b])
+        build_workflow_net(places, transitions, p_entry, p_exit, vec![p_term_a, p_term_b])
+    })
 }
 
 fn build_splice_race_worker(
@@ -2144,32 +2175,36 @@ fn build_splice_race_worker(
         // Base `MAX_TRANSITIONS - 14`: +12 = MAX_TRANSITIONS - 2 <= MAX_TRANSITIONS; +12 would be MAX_TRANSITIONS + 10 (TransitionLimitExceeded); +2 == MAX_TRANSITIONS.
         SpliceCeilingKind::MaxTransitions => (12usize, 12usize, 2usize),
     };
-    let ((wf_a, wf_b), wf_c) = sequence(vec![CAP_BND_SPLICE_BIG_STEP; a_len])
+    sequence(vec![CAP_BND_SPLICE_BIG_STEP; a_len])
         .ok()
         .zip(sequence(vec![CAP_BND_SPLICE_BIG_STEP; b_len]).ok())
         .zip(sequence(vec![CAP_BND_SPLICE_SMALL_STEP; c_len]).ok())
-        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-
-    let mut worker = SimWorker::new(seed, profile);
-    let _ = worker
-        .register_capability(CAP_BND_SPLICE_START, CapabilityBehavior::ok("start"))
-        .register_capability(
-            CAP_BND_SPLICE_RACE_A,
-            CapabilityBehavior::ok("race-a").with_expansion(ExpansionProposal::Inline(wf_a), true),
-        )
-        .register_capability(
-            CAP_BND_SPLICE_RACE_B,
-            CapabilityBehavior::ok("race-b").with_expansion(ExpansionProposal::Inline(wf_b), true),
-        )
-        .register_capability(CAP_BND_SPLICE_WAIT_1, CapabilityBehavior::ok("wait-1"))
-        .register_capability(CAP_BND_SPLICE_WAIT_2, CapabilityBehavior::ok("wait-2"))
-        .register_capability(
-            CAP_BND_SPLICE_SMALL_C,
-            CapabilityBehavior::ok("small-c").with_expansion(ExpansionProposal::Inline(wf_c), true),
-        )
-        .register_capability(CAP_BND_SPLICE_BIG_STEP, CapabilityBehavior::ok("big"))
-        .register_capability(CAP_BND_SPLICE_SMALL_STEP, CapabilityBehavior::ok("small"));
-    Ok(worker)
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+        .map(|((wf_a, wf_b), wf_c)| {
+            let mut worker = SimWorker::new(seed, profile);
+            let _ = worker
+                .register_capability(CAP_BND_SPLICE_START, CapabilityBehavior::ok("start"))
+                .register_capability(
+                    CAP_BND_SPLICE_RACE_A,
+                    CapabilityBehavior::ok("race-a")
+                        .with_expansion(ExpansionProposal::Inline(wf_a), true),
+                )
+                .register_capability(
+                    CAP_BND_SPLICE_RACE_B,
+                    CapabilityBehavior::ok("race-b")
+                        .with_expansion(ExpansionProposal::Inline(wf_b), true),
+                )
+                .register_capability(CAP_BND_SPLICE_WAIT_1, CapabilityBehavior::ok("wait-1"))
+                .register_capability(CAP_BND_SPLICE_WAIT_2, CapabilityBehavior::ok("wait-2"))
+                .register_capability(
+                    CAP_BND_SPLICE_SMALL_C,
+                    CapabilityBehavior::ok("small-c")
+                        .with_expansion(ExpansionProposal::Inline(wf_c), true),
+                )
+                .register_capability(CAP_BND_SPLICE_BIG_STEP, CapabilityBehavior::ok("big"))
+                .register_capability(CAP_BND_SPLICE_SMALL_STEP, CapabilityBehavior::ok("small"));
+            worker
+        })
 }
 
 fn build_loop_child_workflow() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -2410,13 +2445,17 @@ impl WorkerPort<String> for AdversarialLoopWorker {
     }
 
     fn send_cancel(&mut self, job: JobId, signal: symbiote_runtime::CancelSignal) {
-        if let symbiote_runtime::CancelSignal::Requested(cancel_event) = signal {
+        let requested_event = match signal {
+            symbiote_runtime::CancelSignal::Requested(cancel_event) => Some(cancel_event),
+            symbiote_runtime::CancelSignal::FenceRetired => None,
+        };
+        if let Some(cancel_event) = requested_event {
             let _ = self.cancel_requested_jobs.insert(job, cancel_event);
         }
         for entry in &mut self.in_flight {
             if entry.job.job_id == job {
-                if entry.phase == LoopJobPhase::Running
-                    && let symbiote_runtime::CancelSignal::Requested(cancel_event) = signal
+                if let Some(cancel_event) =
+                    requested_event.filter(|_| entry.phase == LoopJobPhase::Running)
                 {
                     entry.phase = LoopJobPhase::CancelTimedOut(cancel_event);
                 } else if entry.phase == (LoopJobPhase::InDoubt { will_retry: true }) {

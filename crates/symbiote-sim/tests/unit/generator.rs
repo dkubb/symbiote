@@ -192,7 +192,13 @@ mod generate_world {
             assert!(coord.view().is_root_exited());
             let mut counters = super::super::GenLoopCounters { ticks: 12, ..Default::default() };
             assert_eq!(
-                super::super::maybe_check_mid_flight_confluence(&coord, 1, false, &mut counters),
+                super::super::maybe_check_mid_flight_confluence(
+                    &coord,
+                    1,
+                    false,
+                    counters.ticks,
+                    &mut counters,
+                ),
                 Ok(())
             );
             assert!(!counters.mid_flight_checked);

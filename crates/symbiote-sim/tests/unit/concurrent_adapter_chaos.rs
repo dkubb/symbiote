@@ -114,8 +114,8 @@ mod run_concurrent_cli_adapter_chaos {
                 },
                 wf.clone(),
                 &fresh_port,
-                |_, _, _, _, _| {},
-                || 0,
+                &mut |_, _, _, _, _| {},
+                &|| 0,
             );
             assert_eq!(res, Err(crate::scenario::SimError::TickBudgetExceeded { limit: 1 }));
 
@@ -304,4 +304,106 @@ mod run_concurrent_llm_adapter_chaos {
 #[test]
 fn shared_port_passes_guidance_on() {
     crate::guidance::assert_passes_guidance_on(super::SharedPort::new);
+}
+
+#[test]
+fn simple_coord_driver_and_wait_spawned_handle_idle_and_timeout_edges() {
+    use symbiote_adapter_cli::{ProcessError, ProcessOutput, SpawnedProcess};
+    use symbiote_kernel::{CapabilityId, KernelToken};
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{RuntimeError, StoreError, StoreIoErrorKind, StoreIoOp, TickOutcome};
+
+    use super::SimpleCoordOps as _;
+    use crate::fault::FaultProfile;
+    use crate::rng::SimSeed;
+    use crate::worker::{CapabilityBehavior, SimWorker};
+
+    struct NeverDoneChild;
+    impl SpawnedProcess for NeverDoneChild {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    struct ErrChild;
+    impl SpawnedProcess for ErrChild {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Err(ProcessError::IoFailed("try_wait failed".to_owned()))
+        }
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    enum FakeOutcome {
+        Err,
+        Idle,
+        Blocked(symbiote_runtime::BlockedCounts),
+    }
+    struct FakeSimpleOps {
+        mode: FakeOutcome,
+    }
+    impl super::SimpleCoordOps for FakeSimpleOps {
+        fn tick(&mut self) -> Result<TickOutcome, RuntimeError> {
+            match self.mode {
+                FakeOutcome::Err => Err(RuntimeError::Store(StoreError::Io {
+                    op: StoreIoOp::ReadFile,
+                    kind: StoreIoErrorKind::Other,
+                })),
+                FakeOutcome::Idle => Ok(TickOutcome::Idle),
+                FakeOutcome::Blocked(counts) => Ok(TickOutcome::Blocked(counts)),
+            }
+        }
+        fn first_token_items(&self, _tokens: &[KernelToken]) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    // Exercise tick error, Idle early exit, and yield->sleep backoff in drive_simple_coord_loop_dyn.
+    let mut err_ops = FakeSimpleOps { mode: FakeOutcome::Err };
+    assert_eq!(super::drive_simple_coord_loop_dyn(&mut err_ops, 4, false), None);
+    let mut idle_ops = FakeSimpleOps { mode: FakeOutcome::Idle };
+    assert_eq!(super::drive_simple_coord_loop_dyn(&mut idle_ops, 4, false), None);
+    if let Ok(counts) = symbiote_runtime::BlockedCounts::try_new(
+        symbiote_scheduler::AdmissionCount::const_new::<1>(),
+        symbiote_scheduler::CreatedJobCount::const_new::<0>(),
+    ) {
+        let mut blocked_ops = FakeSimpleOps { mode: FakeOutcome::Blocked(counts) };
+        assert_eq!(super::drive_simple_coord_loop_dyn(&mut blocked_ops, 34, true), None);
+    }
+    assert_eq!(idle_ops.first_token_items(&[]), Vec::<String>::new());
+
+    // Guarded workflow whose single branch requires GuardTag(99) stays blocked past max_steps -> None.
+    let stuck_wf = symbiote_atlas::guarded_branch(
+        CapabilityId::const_new::<1>(),
+        vec![(GuardTag::const_new::<99>(), CapabilityId::const_new::<2>())],
+        None,
+    )
+    .ok();
+    let init = symbiote_context::Context::try_new(vec!["a".to_owned()]).ok();
+    if let Some((wf, init)) = stuck_wf.zip(init) {
+        let mut worker = SimWorker::new(SimSeed(1), FaultProfile::clean());
+        let _ = worker.register_capability(
+            CapabilityId::const_new::<1>(),
+            CapabilityBehavior::ok("unmatched").with_outcome(GuardTag::const_new::<77>()),
+        );
+        assert_eq!(super::drive_simple_coord_to_context(worker, wf, init, 16, false), None);
+    }
+
+    let mut never = NeverDoneChild;
+    assert!(matches!(
+        super::wait_spawned_process_with_limit(&mut never, 34),
+        Err(ProcessError::IoFailed(_))
+    ));
+    drop(never.kill());
+
+    let mut err_child = ErrChild;
+    assert!(matches!(
+        super::wait_spawned_process_with_limit(&mut err_child, 2),
+        Err(ProcessError::IoFailed(_))
+    ));
+    drop(err_child.kill());
 }

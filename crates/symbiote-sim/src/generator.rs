@@ -16,22 +16,20 @@ use symbiote_petri::{
     FireError, GuardTag, InputPort, MAX_OUTPUT_PLACES, Marking, PlaceId, Transition, TransitionId,
     WorkflowNet,
 };
-use symbiote_runtime::{Coordinator, DeterministicEnv, ExpansionProposal, TickKind, TickOutcome};
+use symbiote_runtime::{Coordinator, DeterministicEnv, ExpansionProposal, TickKind};
 use symbiote_scheduler::{
     CapabilityPriorityRanker, Capacity, CausalFifoRanker, Ranker, SchedulerPolicy,
 };
 
 use crate::fault::{FaultProfile, Percent};
-use crate::oracle::{
-    check_no_stranded_jobs, check_worker_ownership_on_completion,
-    verify_replay_confluence_with_contexts,
-};
+use crate::oracle::{check_no_stranded_jobs, check_worker_ownership_on_completion};
 use crate::rng::{SimRng, SimSeed, SimulationSeedTriple};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::scheduler_stress::RankerKind;
 use crate::store::{
-    FaultyEventLogStore, all_true, ensure_oracle, load_snapshot_for_sim, notify_retried_worker,
-    retry_coord_write_with_contexts, start_session_with_retries, step_tick_with_store_parity,
+    FaultyEventLogStore, SimTickStep, all_true, drive_ticks_until_done_dyn, ensure_oracle,
+    load_and_verify_confluence_with_contexts, notify_retried_worker,
+    retry_coord_write_with_contexts, start_session_with_retries, step_sim_tick_with_store_parity,
     verify_coord_step_with_contexts_and_parity,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
@@ -204,9 +202,13 @@ impl WorldGenState {
         }
         if stages.is_empty() {
             let fallback = self.alloc_cap("seq");
-            stages.push(sequence(vec![fallback]).ok()?);
+            sequence(vec![fallback]).ok().and_then(|wf| {
+                stages.push(wf);
+                compose_serial(&stages)
+            })
+        } else {
+            compose_serial(&stages)
         }
-        compose_serial(&stages)
     }
 
     fn gen_stage(
@@ -288,12 +290,13 @@ impl WorldGenState {
         if child_depth > self.deepest_composite {
             self.deepest_composite = child_depth;
         }
-        let inner = self.gen_workflow(child_depth, max_depth)?;
-        if self.rng.chance_percent(40) {
-            build_control_only_composite(inner)
-        } else {
-            composite_step(inner).ok()
-        }
+        self.gen_workflow(child_depth, max_depth).and_then(|inner| {
+            if self.rng.chance_percent(40) {
+                build_control_only_composite(inner)
+            } else {
+                composite_step(inner).ok()
+            }
+        })
     }
 
     fn gen_terminal_branch_stage(&mut self) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -502,54 +505,89 @@ pub fn compose_serial(
     let mut transitions = Vec::new();
     let mut terminals = Vec::new();
 
-    for stage in stages {
-        let stage_exit = place_id(next_place)?;
-        next_place += 1;
-        places.push(stage_exit);
-
-        let mut pmap: BTreeMap<PlaceId, PlaceId> = BTreeMap::new();
-        let _ = pmap.insert(stage.entry(), current);
-        let _ = pmap.insert(stage.exit(), stage_exit);
-        for &p in stage.net().places() {
-            if p != stage.entry() && p != stage.exit() {
-                let fresh = place_id(next_place)?;
+    stages
+        .iter()
+        .try_for_each(|stage| {
+            place_id(next_place).and_then(|stage_exit| {
                 next_place += 1;
-                places.push(fresh);
-                let _ = pmap.insert(p, fresh);
-            }
-        }
-        for tr in stage.net().transitions() {
-            let tid = transition_id(next_trans)?;
-            next_trans += 1;
-            let mapped_inputs: Vec<InputPort<GuardTag>> = tr
-                .inputs()
-                .iter()
-                .map(|port| {
-                    let mapped_place = pmap.get(&port.place()).copied().unwrap_or(port.place());
-                    InputPort::new(mapped_place, port.kind(), port.guard().copied())
-                })
-                .collect();
-            let mapped_outputs: Vec<PlaceId> =
-                tr.outputs().iter().map(|out| pmap.get(out).copied().unwrap_or(*out)).collect();
-            let built = match tr.body() {
-                symbiote_petri::TransitionBody::Atomic(cap) => {
-                    Transition::try_atomic(tid, mapped_inputs, mapped_outputs, *cap).ok()
-                }
-                symbiote_petri::TransitionBody::Composite(child) => {
-                    Transition::try_composite(tid, mapped_inputs, mapped_outputs, (**child).clone())
-                        .ok()
-                }
-            };
-            transitions.push(built);
-        }
-        for &term in stage.terminals() {
-            let mapped = pmap.get(&term).copied().unwrap_or(term);
-            terminals.push(mapped);
-        }
-        current = stage_exit;
-    }
+                places.push(stage_exit);
 
-    build_workflow_net(places, transitions, entry, current, terminals)
+                let mut pmap: BTreeMap<PlaceId, PlaceId> = BTreeMap::new();
+                let _ = pmap.insert(stage.entry(), current);
+                let _ = pmap.insert(stage.exit(), stage_exit);
+                stage
+                    .net()
+                    .places()
+                    .iter()
+                    .try_for_each(|&p| {
+                        if p != stage.entry() && p != stage.exit() {
+                            place_id(next_place).map(|fresh| {
+                                next_place += 1;
+                                places.push(fresh);
+                                let _ = pmap.insert(p, fresh);
+                            })
+                        } else {
+                            Some(())
+                        }
+                    })
+                    .and_then(|()| {
+                        stage.net().transitions().iter().try_for_each(|tr| {
+                            transition_id(next_trans).map(|tid| {
+                                next_trans += 1;
+                                let mapped_inputs: Vec<InputPort<GuardTag>> = tr
+                                    .inputs()
+                                    .iter()
+                                    .map(|port| {
+                                        let mapped_place = pmap
+                                            .get(&port.place())
+                                            .copied()
+                                            .unwrap_or(port.place());
+                                        InputPort::new(
+                                            mapped_place,
+                                            port.kind(),
+                                            port.guard().copied(),
+                                        )
+                                    })
+                                    .collect();
+                                let mapped_outputs: Vec<PlaceId> = tr
+                                    .outputs()
+                                    .iter()
+                                    .map(|out| pmap.get(out).copied().unwrap_or(*out))
+                                    .collect();
+                                let built = match tr.body() {
+                                    symbiote_petri::TransitionBody::Atomic(cap) => {
+                                        Transition::try_atomic(
+                                            tid,
+                                            mapped_inputs,
+                                            mapped_outputs,
+                                            *cap,
+                                        )
+                                        .ok()
+                                    }
+                                    symbiote_petri::TransitionBody::Composite(child) => {
+                                        Transition::try_composite(
+                                            tid,
+                                            mapped_inputs,
+                                            mapped_outputs,
+                                            (**child).clone(),
+                                        )
+                                        .ok()
+                                    }
+                                };
+                                transitions.push(built);
+                            })
+                        })
+                    })
+                    .map(|()| {
+                        for &term in stage.terminals() {
+                            let mapped = pmap.get(&term).copied().unwrap_or(term);
+                            terminals.push(mapped);
+                        }
+                        current = stage_exit;
+                    })
+            })
+        })
+        .and_then(|()| build_workflow_net(places, transitions, entry, current, terminals))
 }
 
 fn build_control_only_atomic(cap: CapabilityId) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
@@ -738,43 +776,47 @@ fn build_divergent_composite_overflow(
     let right_out = PlaceId::const_new::<6>();
     let p_term = PlaceId::const_new::<7>();
 
-    let inner = sequence(vec![inner_cap]).ok()?;
-    build_workflow_net(
-        vec![p_entry, p_exit, left_in, right_in, left_out, right_out, p_term],
-        vec![
-            Transition::try_atomic(
-                TransitionId::const_new::<1>(),
-                vec![InputPort::dependency(p_entry, None)],
-                vec![p_exit, left_in, right_in],
-                main_cap,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<2>(),
-                vec![InputPort::control(left_in, None)],
-                vec![left_out],
-                fill_a,
-            )
-            .ok(),
-            Transition::try_atomic(
-                TransitionId::const_new::<3>(),
-                vec![InputPort::control(right_in, None)],
-                vec![right_out],
-                fill_b,
-            )
-            .ok(),
-            Transition::try_composite(
-                TransitionId::const_new::<4>(),
-                vec![InputPort::dependency(left_out, None), InputPort::dependency(right_out, None)],
-                vec![p_term],
-                inner,
-            )
-            .ok(),
-        ],
-        p_entry,
-        p_exit,
-        vec![p_term],
-    )
+    sequence(vec![inner_cap]).ok().and_then(|inner| {
+        build_workflow_net(
+            vec![p_entry, p_exit, left_in, right_in, left_out, right_out, p_term],
+            vec![
+                Transition::try_atomic(
+                    TransitionId::const_new::<1>(),
+                    vec![InputPort::dependency(p_entry, None)],
+                    vec![p_exit, left_in, right_in],
+                    main_cap,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<2>(),
+                    vec![InputPort::control(left_in, None)],
+                    vec![left_out],
+                    fill_a,
+                )
+                .ok(),
+                Transition::try_atomic(
+                    TransitionId::const_new::<3>(),
+                    vec![InputPort::control(right_in, None)],
+                    vec![right_out],
+                    fill_b,
+                )
+                .ok(),
+                Transition::try_composite(
+                    TransitionId::const_new::<4>(),
+                    vec![
+                        InputPort::dependency(left_out, None),
+                        InputPort::dependency(right_out, None),
+                    ],
+                    vec![p_term],
+                    inner,
+                )
+                .ok(),
+            ],
+            p_entry,
+            p_exit,
+            vec![p_term],
+        )
+    })
 }
 
 /// Build a valid single-transition `WorkflowNet` with `MAX_OUTPUT_PLACES` (64)
@@ -787,29 +829,31 @@ fn build_high_fanout_splice_child(
     let entry = PlaceId::const_new::<1>();
     let exit = PlaceId::const_new::<2>();
     let terminal_count = MAX_OUTPUT_PLACES - 1;
-    let terminals: Vec<PlaceId> =
-        (0..terminal_count).map(|idx| place_id(3 + idx)).collect::<Option<_>>()?;
-    let mut places = Vec::with_capacity(terminal_count + 2);
-    places.push(entry);
-    places.push(exit);
-    places.extend_from_slice(&terminals);
-    let mut outputs = Vec::with_capacity(MAX_OUTPUT_PLACES);
-    outputs.push(exit);
-    outputs.extend_from_slice(&terminals);
-    build_workflow_net(
-        places,
-        vec![
-            Transition::try_atomic(
-                TransitionId::const_new::<1>(),
-                vec![InputPort::dependency(entry, None)],
-                outputs,
-                cap,
+    (0..terminal_count).map(|idx| place_id(3 + idx)).collect::<Option<Vec<PlaceId>>>().and_then(
+        |terminals| {
+            let mut places = Vec::with_capacity(terminal_count + 2);
+            places.push(entry);
+            places.push(exit);
+            places.extend_from_slice(&terminals);
+            let mut outputs = Vec::with_capacity(MAX_OUTPUT_PLACES);
+            outputs.push(exit);
+            outputs.extend_from_slice(&terminals);
+            build_workflow_net(
+                places,
+                vec![
+                    Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(entry, None)],
+                        outputs,
+                        cap,
+                    )
+                    .ok(),
+                ],
+                entry,
+                exit,
+                terminals,
             )
-            .ok(),
-        ],
-        entry,
-        exit,
-        terminals,
+        },
     )
 }
 
@@ -834,38 +878,39 @@ fn generate_world_with_seed_and_triple(
 ) -> Option<GeneratedWorld> {
     let mut st = WorldGenState::new(seeds.workflow_sim_seed());
     let max_depth = st.rng.next_usize_below(4);
-    let workflow = st.gen_workflow(0, max_depth)?;
-    let catalog = st.build_catalog_and_wire_splices();
+    st.gen_workflow(0, max_depth).map(|workflow| {
+        let catalog = st.build_catalog_and_wire_splices();
 
-    let mut sched_rng = seeds.schedule_rng();
-    let capacity = GEN_CAPACITIES[sched_rng.next_usize_below(GEN_CAPACITIES.len())];
-    let ranker = if sched_rng.chance_percent(50) {
-        RankerKind::CausalFifo
-    } else {
-        RankerKind::CapabilityPriority
-    };
-    let variable_latency = sched_rng.chance_percent(65);
+        let mut sched_rng = seeds.schedule_rng();
+        let capacity = GEN_CAPACITIES[sched_rng.next_usize_below(GEN_CAPACITIES.len())];
+        let ranker = if sched_rng.chance_percent(50) {
+            RankerKind::CausalFifo
+        } else {
+            RankerKind::CapabilityPriority
+        };
+        let variable_latency = sched_rng.chance_percent(65);
 
-    let mut fault_rng = seeds.fault_rng();
-    let profile = FaultProfile::sample_bimodal(&mut fault_rng);
-    let hostile_report_pct = Percent::sample_bimodal(&mut fault_rng);
-    let stage_count = workflow.net().transitions().len();
+        let mut fault_rng = seeds.fault_rng();
+        let profile = FaultProfile::sample_bimodal(&mut fault_rng);
+        let hostile_report_pct = Percent::sample_bimodal(&mut fault_rng);
+        let stage_count = workflow.net().transitions().len();
 
-    Some(GeneratedWorld {
-        seed: sim_seed,
-        seed_triple: seeds,
-        workflow,
-        catalog,
-        behaviors: st.behaviors,
-        context_outcomes: st.context_outcomes,
-        scope_expansions: st.scope_expansions,
-        profile,
-        capacity,
-        ranker,
-        variable_latency,
-        hostile_report_pct,
-        stage_count,
-        max_composite_depth: st.deepest_composite,
+        GeneratedWorld {
+            seed: sim_seed,
+            seed_triple: seeds,
+            workflow,
+            catalog,
+            behaviors: st.behaviors,
+            context_outcomes: st.context_outcomes,
+            scope_expansions: st.scope_expansions,
+            profile,
+            capacity,
+            ranker,
+            variable_latency,
+            hostile_report_pct,
+            stage_count,
+            max_composite_depth: st.deepest_composite,
+        }
     })
 }
 
@@ -927,76 +972,81 @@ fn finalize_generated_run<R: Ranker>(
     clean: bool,
     counters: &GenLoopCounters,
 ) -> Result<GenRunMetrics, SimError> {
-    check_no_stranded_jobs(coord.view()).map_err(SimError::Oracle)?;
-    check_worker_ownership_on_completion(coord.worker(), coord.view()).map_err(SimError::Oracle)?;
-    let snapshot = load_snapshot_for_sim(coord.store())?;
-    let trials = if clean { 4 } else { 12 };
-    let conf = verify_replay_confluence_with_contexts(
-        &snapshot,
-        coord.contexts(),
-        seed ^ 0x369d_ea0f_31a5_3f85,
-        trials,
-    )
-    .map_err(SimError::Oracle)?;
-    let mut splices_admitted = 0usize;
-    let mut splices_rejected = 0usize;
-    let mut composite_entry_rejections = 0usize;
-    for ev in &snapshot.accepted {
-        match ev.payload() {
-            Fact::SpliceAdmitted { .. } => splices_admitted += 1,
-            Fact::SpliceRejected { .. } => splices_rejected += 1,
-            Fact::CompositeEntryRejected { .. } => composite_entry_rejections += 1,
-            Fact::SessionStarted { .. }
-            | Fact::JobCreated { .. }
-            | Fact::CompositeEntered { .. }
-            | Fact::CompositeExited { .. }
-            | Fact::JobSubmitted { .. }
-            | Fact::JobRunning { .. }
-            | Fact::JobInDoubt { .. }
-            | Fact::RetryEvidenceRecorded { .. }
-            | Fact::JobRetried { .. }
-            | Fact::CancelRequested { .. }
-            | Fact::CancelAcknowledged { .. }
-            | Fact::JobSucceeded { .. }
-            | Fact::JobFailed { .. }
-            | Fact::JobCancelled { .. }
-            | Fact::LateNotificationRecorded { .. }
-            | Fact::AdmissionsPaused { .. }
-            | Fact::AdmissionsResumed { .. }
-            | Fact::SteeringGuidanceQueued { .. }
-            | Fact::SessionCompleted { .. }
-            | Fact::SessionCancelled { .. }
-            | Fact::ContextUpdated { .. } => {}
-        }
-    }
-    let final_context_items = exit_tokens
-        .first()
-        .and_then(|tok| coord.contexts().get(*tok.data()))
-        .map_or_default(|c| c.items().to_vec());
-    Ok(GenRunMetrics {
-        ticks: counters.ticks,
-        crashes_recovered: counters.crashes_recovered,
-        store_faults_recovered: counters.store_faults_recovered,
-        splices_admitted,
-        splices_rejected,
-        composite_entry_rejections,
-        reports_refused: counters.reports_refused,
-        confluence_trials_passed: counters.confluence_trials_passed + conf.trials_passed,
-        final_context_items,
-    })
+    check_no_stranded_jobs(coord.view())
+        .map_err(SimError::Oracle)
+        .and_then(|()| {
+            check_worker_ownership_on_completion(coord.worker(), coord.view())
+                .map_err(SimError::Oracle)
+        })
+        .and_then(|()| {
+            let trials = if clean { 4 } else { 12 };
+            load_and_verify_confluence_with_contexts(
+                coord.store(),
+                coord.contexts(),
+                seed ^ 0x369d_ea0f_31a5_3f85,
+                trials,
+            )
+        })
+        .map(|(snapshot, conf)| {
+            let mut splices_admitted = 0usize;
+            let mut splices_rejected = 0usize;
+            let mut composite_entry_rejections = 0usize;
+            for ev in &snapshot.accepted {
+                match ev.payload() {
+                    Fact::SpliceAdmitted { .. } => splices_admitted += 1,
+                    Fact::SpliceRejected { .. } => splices_rejected += 1,
+                    Fact::CompositeEntryRejected { .. } => composite_entry_rejections += 1,
+                    Fact::SessionStarted { .. }
+                    | Fact::JobCreated { .. }
+                    | Fact::CompositeEntered { .. }
+                    | Fact::CompositeExited { .. }
+                    | Fact::JobSubmitted { .. }
+                    | Fact::JobRunning { .. }
+                    | Fact::JobInDoubt { .. }
+                    | Fact::RetryEvidenceRecorded { .. }
+                    | Fact::JobRetried { .. }
+                    | Fact::CancelRequested { .. }
+                    | Fact::CancelAcknowledged { .. }
+                    | Fact::JobSucceeded { .. }
+                    | Fact::JobFailed { .. }
+                    | Fact::JobCancelled { .. }
+                    | Fact::LateNotificationRecorded { .. }
+                    | Fact::AdmissionsPaused { .. }
+                    | Fact::AdmissionsResumed { .. }
+                    | Fact::SteeringGuidanceQueued { .. }
+                    | Fact::SessionCompleted { .. }
+                    | Fact::SessionCancelled { .. }
+                    | Fact::ContextUpdated { .. } => {}
+                }
+            }
+            let final_context_items = exit_tokens
+                .first()
+                .and_then(|tok| coord.contexts().get(*tok.data()))
+                .map_or_default(|c| c.items().to_vec());
+            GenRunMetrics {
+                ticks: counters.ticks,
+                crashes_recovered: counters.crashes_recovered,
+                store_faults_recovered: counters.store_faults_recovered,
+                splices_admitted,
+                splices_rejected,
+                composite_entry_rejections,
+                reports_refused: counters.reports_refused,
+                confluence_trials_passed: counters.confluence_trials_passed + conf.trials_passed,
+                final_context_items,
+            }
+        })
 }
 
 fn recover_generated_coord<R: Ranker + Clone>(
-    coord: GenCoordinator<R>,
+    coord: &mut GenCoordinator<R>,
     world: &GeneratedWorld,
     capacity: Capacity,
     ranker: &R,
-) -> Result<GenCoordinator<R>, SimError> {
+) -> Result<(), SimError> {
     let durable_store = coord.store().clone();
     let durable_worker = coord.worker().clone();
     let durable_contexts = coord.contexts().clone();
-    drop(coord);
-    let recovered = Coordinator::recover(
+    Coordinator::recover(
         durable_store,
         world.catalog.clone(),
         durable_worker,
@@ -1004,55 +1054,58 @@ fn recover_generated_coord<R: Ranker + Clone>(
         SchedulerPolicy::new(capacity, ranker.clone()),
         durable_contexts,
     )
-    .map_err(SimError::Runtime)?;
-    verify_coord_step_with_contexts_and_parity(&recovered, capacity)
-        .map_err(SimError::Oracle)
-        .map(|()| recovered)
+    .map_err(SimError::Runtime)
+    .and_then(|recovered| {
+        verify_coord_step_with_contexts_and_parity(&recovered, capacity)
+            .map_err(SimError::Oracle)
+            .map(|()| {
+                *coord = recovered;
+            })
+    })
 }
 
 fn maybe_recover_generated_coord<R: Ranker + Clone>(
-    coord: GenCoordinator<R>,
+    coord: &mut GenCoordinator<R>,
     world: &GeneratedWorld,
     capacity: Capacity,
     ranker: &R,
     clean: bool,
     counters: &mut GenLoopCounters,
     rng: &mut SimRng,
-) -> Result<GenCoordinator<R>, SimError> {
+) -> Result<(), SimError> {
     if !clean
         && counters.crashes_recovered < MAX_GEN_CRASHES
         && rng.chance_percent(world.profile.crash_recover_pct.as_u8())
     {
-        let recovered = recover_generated_coord(coord, world, capacity, ranker)?;
-        counters.crashes_recovered += 1;
-        return Ok(recovered);
+        recover_generated_coord(coord, world, capacity, ranker).map(|()| {
+            counters.crashes_recovered += 1;
+        })
+    } else {
+        Ok(())
     }
-    Ok(coord)
 }
 
 fn maybe_check_mid_flight_confluence<R: Ranker>(
     coord: &GenCoordinator<R>,
     seed: u64,
     clean: bool,
+    ticks: usize,
     counters: &mut GenLoopCounters,
 ) -> Result<(), SimError> {
-    if !clean
-        && !counters.mid_flight_checked
-        && counters.ticks >= 12
-        && !coord.view().is_root_exited()
-    {
+    if !clean && !counters.mid_flight_checked && ticks >= 12 && !coord.view().is_root_exited() {
         counters.mid_flight_checked = true;
-        let mid_snap = load_snapshot_for_sim(coord.store())?;
-        let mid_conf = verify_replay_confluence_with_contexts(
-            &mid_snap,
+        load_and_verify_confluence_with_contexts(
+            coord.store(),
             coord.contexts(),
             seed ^ 0x94d0_49bb_1331_11eb,
             6,
         )
-        .map_err(SimError::Oracle)?;
-        counters.confluence_trials_passed += mid_conf.trials_passed;
+        .map(|(_, mid_conf)| {
+            counters.confluence_trials_passed += mid_conf.trials_passed;
+        })
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 fn execute_generated_with_ranker<R: Ranker + Clone>(
@@ -1085,68 +1138,94 @@ fn execute_generated_with_ranker<R: Ranker + Clone>(
         TAG_DEFAULT,
         capacity,
         &mut counters.store_faults_recovered,
-    )?;
-
-    let mut rng = SimRng::from_u64(fault_seed ^ 0xbf58_476d_1ce4_e5b9);
-    while counters.ticks < max_ticks {
-        let Some(outcome) = step_tick_with_store_parity(
-            &mut coord,
-            capacity,
-            &mut counters.ticks,
-            &mut counters.store_faults_recovered,
-        )?
-        else {
-            coord = maybe_recover_generated_coord(
-                coord,
+    )
+    .and_then(|()| {
+        let mut rng = SimRng::from_u64(fault_seed ^ 0xbf58_476d_1ce4_e5b9);
+        let mut ticks = 0usize;
+        let mut completed_tokens = Vec::new();
+        drive_ticks_until_done_dyn(&mut ticks, max_ticks, &mut |tick_count| {
+            step_generated_tick(
+                &mut coord,
                 world,
                 capacity,
                 ranker,
                 clean,
+                fault_seed,
+                tick_count,
                 &mut counters,
                 &mut rng,
-            )?;
-            continue;
-        };
+                &mut completed_tokens,
+            )
+        })
+        .and_then(|()| {
+            counters.ticks = ticks;
+            finalize_generated_run(&coord, &completed_tokens, fault_seed, clean, &counters)
+        })
+    })
+}
 
-        match outcome {
-            TickOutcome::Completed(exit_tokens) => {
-                return finalize_generated_run(&coord, &exit_tokens, fault_seed, clean, &counters);
-            }
-            TickOutcome::Progressed(accepted) => {
-                handle_progressed_fact(
-                    &mut coord,
-                    world,
-                    &accepted,
-                    capacity,
-                    clean,
-                    &mut rng,
-                    &mut counters.store_faults_recovered,
-                )?;
-                maybe_check_mid_flight_confluence(&coord, fault_seed, clean, &mut counters)?;
-            }
-            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {
-                counters.reports_refused += 1;
-            }
-            TickOutcome::Blocked { .. } => {
-                let _ = coord.worker_mut().step_delivery();
-            }
-            TickOutcome::Stuck(_) | TickOutcome::Idle => {
-                return Err(SimError::SessionDidNotComplete(outcome.kind()));
-            }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-tick helper keeps generated-world execution concise"
+)]
+fn step_generated_tick<R: Ranker + Clone>(
+    coord: &mut Coordinator<
+        String,
+        FaultyEventLogStore,
+        InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        SimWorker,
+        DeterministicEnv,
+        R,
+    >,
+    world: &GeneratedWorld,
+    capacity: Capacity,
+    ranker: &R,
+    clean: bool,
+    fault_seed: u64,
+    tick_count: &mut usize,
+    counters: &mut GenLoopCounters,
+    rng: &mut SimRng,
+    completed_tokens: &mut Vec<symbiote_kernel::KernelToken>,
+) -> Result<bool, SimError> {
+    step_sim_tick_with_store_parity(
+        coord,
+        capacity,
+        tick_count,
+        &mut counters.store_faults_recovered,
+        false,
+        Some(&mut counters.reports_refused),
+    )
+    .and_then(|step| match step {
+        SimTickStep::Completed(exit_tokens) => {
+            *completed_tokens = exit_tokens;
+            Ok(true)
         }
-
-        coord = maybe_recover_generated_coord(
+        SimTickStep::Continue => {
+            maybe_recover_generated_coord(coord, world, capacity, ranker, clean, counters, rng)
+                .map(|()| false)
+        }
+        SimTickStep::Progressed(accepted) => handle_progressed_fact(
             coord,
             world,
+            &accepted,
             capacity,
-            ranker,
             clean,
-            &mut counters,
-            &mut rng,
-        )?;
-    }
-
-    Err(SimError::TickBudgetExceeded { limit: max_ticks })
+            rng,
+            &mut counters.store_faults_recovered,
+        )
+        .and_then(|()| {
+            maybe_check_mid_flight_confluence(coord, fault_seed, clean, *tick_count, counters)
+        })
+        .and_then(|()| {
+            maybe_recover_generated_coord(coord, world, capacity, ranker, clean, counters, rng)
+                .map(|()| false)
+        }),
+        SimTickStep::Blocked(_, _) => {
+            let _ = coord.worker_mut().step_delivery();
+            maybe_recover_generated_coord(coord, world, capacity, ranker, clean, counters, rng)
+                .map(|()| false)
+        }
+    })
 }
 
 fn handle_progressed_fact<R: Ranker>(
@@ -1175,25 +1254,27 @@ fn handle_progressed_fact<R: Ranker>(
                 .and_then(|rec| world.behaviors.get(&rec.capability))
                 .is_some_and(|b| b.isolated_branch);
             if is_isolated {
-                drop(retry_coord_write_with_contexts(
+                retry_coord_write_with_contexts(
                     coord,
                     capacity,
                     |c| c.request_cancel(job),
                     store_faults_recovered,
-                )?);
+                )
+                .map(|_| ())
+            } else {
+                Ok(())
             }
         }
-        Fact::RetryEvidenceRecorded { job, .. } => {
-            let retried = retry_coord_write_with_contexts(
-                coord,
-                capacity,
-                |c| c.retry_job(job, accepted.id()),
-                store_faults_recovered,
-            )?;
+        Fact::RetryEvidenceRecorded { job, .. } => retry_coord_write_with_contexts(
+            coord,
+            capacity,
+            |c| c.retry_job(job, accepted.id()),
+            store_faults_recovered,
+        )
+        .and_then(|retried| {
             notify_retried_worker(coord.worker_mut(), retried.payload());
-            verify_coord_step_with_contexts_and_parity(coord, capacity)
-                .map_err(SimError::Oracle)?;
-        }
+            verify_coord_step_with_contexts_and_parity(coord, capacity).map_err(SimError::Oracle)
+        }),
         Fact::SessionStarted { .. }
         | Fact::JobCreated { .. }
         | Fact::CompositeEntered { .. }
@@ -1216,9 +1297,8 @@ fn handle_progressed_fact<R: Ranker>(
         | Fact::SteeringGuidanceQueued { .. }
         | Fact::SessionCompleted { .. }
         | Fact::SessionCancelled { .. }
-        | Fact::ContextUpdated { .. } => {}
+        | Fact::ContextUpdated { .. } => Ok(()),
     }
-    Ok(())
 }
 
 fn sim_kernel_token(seq: u64, ctx: ContextId, tag: GuardTag) -> Option<KernelToken> {
@@ -1348,8 +1428,9 @@ fn verify_petri_fire_semantics(wf: &WorkflowNet<CapabilityId, GuardTag>) -> bool
 /// Returns [`SimError`] if world generation, runtime execution, invariant
 /// checking, replay confluence, or differential policy equivalence fails.
 pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, SimError> {
-    let world = generate_world(seed).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    run_generated_world(&world)
+    generate_world(seed)
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+        .and_then(|world| run_generated_world(&world))
 }
 
 /// Generate and execute a randomized [`GeneratedWorld`] driven by an explicit
@@ -1363,76 +1444,80 @@ pub fn run_generated_workflow_chaos(seed: u64) -> Result<GeneratedChaosReport, S
 pub fn run_generated_workflow_chaos_with_seeds(
     seeds: SimulationSeedTriple,
 ) -> Result<GeneratedChaosReport, SimError> {
-    let world =
-        generate_world_with_seeds(seeds).ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    run_generated_world(&world)
+    generate_world_with_seeds(seeds)
+        .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+        .and_then(|world| run_generated_world(&world))
 }
 
 fn run_generated_world(world: &GeneratedWorld) -> Result<GeneratedChaosReport, SimError> {
-    ensure_oracle(verify_petri_fire_semantics(&world.workflow), "petri_fire_semantics")?;
-    let chaos_metrics = match world.ranker {
-        RankerKind::CausalFifo => execute_generated_with_ranker(
-            world,
-            world.capacity,
-            &CausalFifoRanker,
-            false,
-            MAX_GEN_TICKS,
-        )?,
-        RankerKind::CapabilityPriority => execute_generated_with_ranker(
-            world,
-            world.capacity,
-            &CapabilityPriorityRanker,
-            false,
-            MAX_GEN_TICKS,
-        )?,
-    };
-
-    // Differential reference under flipped Ranker + shifted Capacity with clean profile.
-    let alt_cap_idx = GEN_CAPACITIES
-        .iter()
-        .position(|&c| c == world.capacity)
-        .map_or(0, |idx| (idx + 1) % GEN_CAPACITIES.len());
-    let alt_capacity = GEN_CAPACITIES[alt_cap_idx];
-    let ref_metrics = match world.ranker {
-        RankerKind::CausalFifo => execute_generated_with_ranker(
-            world,
-            alt_capacity,
-            &CapabilityPriorityRanker,
-            true,
-            MAX_GEN_TICKS,
-        )?,
-        RankerKind::CapabilityPriority => execute_generated_with_ranker(
-            world,
-            alt_capacity,
-            &CausalFifoRanker,
-            true,
-            MAX_GEN_TICKS,
-        )?,
-    };
-
-    ensure_oracle(
-        chaos_metrics.final_context_items == ref_metrics.final_context_items,
-        "differential_root_exit_context",
-    )?;
-
-    Ok(GeneratedChaosReport {
-        seed: world.seed,
-        seed_triple: world.seed_triple,
-        capacity: world.capacity,
-        ranker: world.ranker,
-        profile: world.profile,
-        ticks: chaos_metrics.ticks,
-        crashes_recovered: chaos_metrics.crashes_recovered,
-        store_faults_recovered: chaos_metrics.store_faults_recovered,
-        splices_admitted: chaos_metrics.splices_admitted,
-        splices_rejected: chaos_metrics.splices_rejected,
-        composite_entry_rejections: chaos_metrics.composite_entry_rejections,
-        reports_refused: chaos_metrics.reports_refused,
-        confluence_trials_passed: chaos_metrics.confluence_trials_passed
-            + ref_metrics.confluence_trials_passed,
-        differential_policy_verified: true,
-        final_context_items: chaos_metrics.final_context_items,
-    })
+    ensure_oracle(verify_petri_fire_semantics(&world.workflow), "petri_fire_semantics").and_then(
+        |()| {
+            let chaos_res = match world.ranker {
+                RankerKind::CausalFifo => execute_generated_with_ranker(
+                    world,
+                    world.capacity,
+                    &CausalFifoRanker,
+                    false,
+                    MAX_GEN_TICKS,
+                ),
+                RankerKind::CapabilityPriority => execute_generated_with_ranker(
+                    world,
+                    world.capacity,
+                    &CapabilityPriorityRanker,
+                    false,
+                    MAX_GEN_TICKS,
+                ),
+            };
+            chaos_res.and_then(|chaos_metrics| {
+                // Differential reference under flipped Ranker + shifted Capacity with clean profile.
+                let alt_cap_idx = GEN_CAPACITIES
+                    .iter()
+                    .position(|&c| c == world.capacity)
+                    .map_or(0, |idx| (idx + 1) % GEN_CAPACITIES.len());
+                let alt_capacity = GEN_CAPACITIES[alt_cap_idx];
+                let ref_res = match world.ranker {
+                    RankerKind::CausalFifo => execute_generated_with_ranker(
+                        world,
+                        alt_capacity,
+                        &CapabilityPriorityRanker,
+                        true,
+                        MAX_GEN_TICKS,
+                    ),
+                    RankerKind::CapabilityPriority => execute_generated_with_ranker(
+                        world,
+                        alt_capacity,
+                        &CausalFifoRanker,
+                        true,
+                        MAX_GEN_TICKS,
+                    ),
+                };
+                ref_res.and_then(|ref_metrics| {
+                    ensure_oracle(
+                        chaos_metrics.final_context_items == ref_metrics.final_context_items,
+                        "differential_root_exit_context",
+                    )
+                    .map(|()| GeneratedChaosReport {
+                        seed: world.seed,
+                        seed_triple: world.seed_triple,
+                        capacity: world.capacity,
+                        ranker: world.ranker,
+                        profile: world.profile,
+                        ticks: chaos_metrics.ticks,
+                        crashes_recovered: chaos_metrics.crashes_recovered,
+                        store_faults_recovered: chaos_metrics.store_faults_recovered,
+                        splices_admitted: chaos_metrics.splices_admitted,
+                        splices_rejected: chaos_metrics.splices_rejected,
+                        composite_entry_rejections: chaos_metrics.composite_entry_rejections,
+                        reports_refused: chaos_metrics.reports_refused,
+                        confluence_trials_passed: chaos_metrics.confluence_trials_passed
+                            + ref_metrics.confluence_trials_passed,
+                        differential_policy_verified: true,
+                        final_context_items: chaos_metrics.final_context_items,
+                    })
+                })
+            })
+        },
+    )
 }
 
 /// Reusable `proptest` strategy sampling scheduler [`Capacity`] values across

@@ -635,6 +635,12 @@ pub fn check_fingerprint_match(
 fn check_cancel_lineage_facts<'a>(
     facts: impl IntoIterator<Item = &'a Fact>,
 ) -> Result<(), OracleError> {
+    check_cancel_lineage_facts_iter(&mut facts.into_iter())
+}
+
+fn check_cancel_lineage_facts_iter(
+    facts: &mut dyn Iterator<Item = &Fact>,
+) -> Result<(), OracleError> {
     let mut cancel_requested = BTreeSet::new();
     let mut cancel_acknowledged = BTreeSet::new();
     for fact in facts {
@@ -694,6 +700,12 @@ pub fn check_cancel_lineage(view: ExecutionView<'_>) -> Result<(), OracleError> 
 
 fn check_splice_isolation_facts<'a>(
     facts: impl IntoIterator<Item = &'a Fact>,
+) -> Result<(), OracleError> {
+    check_splice_isolation_facts_iter(&mut facts.into_iter())
+}
+
+fn check_splice_isolation_facts_iter(
+    facts: &mut dyn Iterator<Item = &Fact>,
 ) -> Result<(), OracleError> {
     let mut assigned_revisions = BTreeSet::new();
     let _ = assigned_revisions.insert(INITIAL_REVISION_ID);
@@ -2210,7 +2222,7 @@ pub fn verify_producer_provenance<A: ArtifactStore>(
     verify_producer_provenance_dyn(*view, artifacts)
 }
 
-fn verify_producer_provenance_dyn(
+pub(crate) fn verify_producer_provenance_dyn(
     view: ExecutionView<'_>,
     artifacts: &dyn ArtifactStore,
 ) -> Result<usize, OracleError> {

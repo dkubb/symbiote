@@ -186,7 +186,7 @@ mod run_llm_adapter_chaos {
         };
         use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
 
-        use super::super::{AdapterLoopStats, SharedWorker, finalize_adapter_report};
+        use super::super::{AdapterLoopStats, SharedWorker, finalize_adapter_report_dyn};
         use crate::rng::SimSeed;
         use crate::scenario::SimError;
 
@@ -213,17 +213,21 @@ mod run_llm_adapter_chaos {
             CliWorkerPort::new(CliProviderConfig::agy(), FakeProcessRunner::new(), Vec::new());
         let coord = Coordinator::new(
             FailingSnapshotStore,
-            InMemoryPatternCatalog::new(),
+            InMemoryPatternCatalog::<symbiote_kernel::CapabilityId, symbiote_petri::GuardTag>::new(
+            ),
             SharedWorker::new(port),
             DeterministicEnv::new(),
             SchedulerPolicy::new(Capacity::const_new::<4>(), CausalFifoRanker),
             ContextStore::new(),
         );
-        let res = finalize_adapter_report(
+        let res = finalize_adapter_report_dyn(
             SimSeed(1),
             &AdapterLoopStats { ticks: 1, ..AdapterLoopStats::default() },
             0,
-            &coord,
+            coord.store(),
+            coord.view(),
+            coord.artifacts(),
+            coord.contexts(),
             &[],
         );
         assert_eq!(
@@ -761,4 +765,42 @@ fn shared_and_delayed_wrappers_pass_guidance_on() {
 
     assert_passes_guidance_on(SharedWorker::new);
     assert_passes_guidance_on(|probe| DelayedSharedWorker::new(SharedWorker::new(probe), 1, true));
+}
+
+#[test]
+fn record_artifact_fault_lookup_rejects_mismatched_status_and_lookup() {
+    use symbiote_runtime::{ArtifactLookup, ArtifactStatus, TickKind};
+
+    use super::{ArtifactChaosReport, record_artifact_fault_lookup};
+    use crate::rng::SimSeed;
+    use crate::scenario::SimError;
+
+    let mut report = ArtifactChaosReport {
+        seed: SimSeed(1),
+        stored_count: 0,
+        available_hits: 0,
+        transient_faults: 0,
+        missing_faults: 0,
+        invalid_faults: 0,
+        redacted_faults: 0,
+        oversized_rejections: 0,
+    };
+    assert_eq!(
+        record_artifact_fault_lookup(
+            ArtifactStatus::Available,
+            ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing),
+            b"abc",
+            &mut report,
+        ),
+        Err(SimError::SessionDidNotComplete(TickKind::Idle))
+    );
+    assert_eq!(
+        record_artifact_fault_lookup(
+            ArtifactStatus::Redacted,
+            ArtifactLookup::Available(b"abc".to_vec()),
+            b"abc",
+            &mut report,
+        ),
+        Err(SimError::SessionDidNotComplete(TickKind::Idle))
+    );
 }

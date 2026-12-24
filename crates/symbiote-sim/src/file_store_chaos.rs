@@ -3,6 +3,7 @@
 //! exact parity against `InMemoryEventLogStore`, `replay_with_contexts`
 //! confluence, and fail-closed corruption probing.
 
+use core::ops::ControlFlow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -30,9 +31,9 @@ use crate::oracle::{
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{DemoScenario, EXPECTED_DEMO_CONTEXT, SimError};
 use crate::store::{
-    all_true, ensure_oracle, ensure_snapshot_parity, finish_oracle, load_snapshot_for_sim,
-    notify_retried_worker, record_check, store_err_to_sim,
-    verify_coord_step_with_contexts_and_parity,
+    SimTickStep, all_true, classify_sim_tick_outcome, drive_ticks_until_done_dyn, ensure_oracle,
+    ensure_snapshot_parity, finish_oracle, load_snapshot_for_sim, notify_retried_worker,
+    record_check, store_err_to_sim, verify_coord_step_with_contexts_and_parity,
 };
 use crate::worker::SimWorker;
 
@@ -131,24 +132,30 @@ fn recover_from_disk(
     worker: SimWorker,
     capacity: Capacity,
 ) -> Result<DiskCoordinator, SimError> {
-    let event_store = persistence.open_event_log().map_err(store_err_to_sim)?;
-    let (context_log, contexts) =
-        persistence.open_context_log::<String>().map_err(store_err_to_sim)?;
-    let artifacts = persistence.open_artifact_store().map_err(store_err_to_sim)?;
-    let coord = Coordinator::recover_with_context_sink(
-        event_store,
-        DemoScenario::build_catalog(),
-        worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
-        contexts,
-        context_log,
-    )
-    .map_err(SimError::Runtime)?
-    .with_artifact_store(artifacts);
-    verify_coord_step_with_contexts_and_parity(&coord, capacity)
-        .map_err(SimError::Oracle)
-        .map(|()| coord)
+    persistence.open_event_log().map_err(store_err_to_sim).and_then(|event_store| {
+        persistence.open_context_log::<String>().map_err(store_err_to_sim).and_then(
+            |(context_log, contexts)| {
+                persistence.open_artifact_store().map_err(store_err_to_sim).and_then(|artifacts| {
+                    Coordinator::recover_with_context_sink(
+                        event_store,
+                        DemoScenario::build_catalog(),
+                        worker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(capacity, CausalFifoRanker),
+                        contexts,
+                        context_log,
+                    )
+                    .map_err(SimError::Runtime)
+                    .and_then(|coord| {
+                        let coord = coord.with_artifact_store(artifacts);
+                        verify_coord_step_with_contexts_and_parity(&coord, capacity)
+                            .map_err(SimError::Oracle)
+                            .map(|()| coord)
+                    })
+                })
+            },
+        )
+    })
 }
 
 struct DiskRunResult {
@@ -165,22 +172,29 @@ fn verify_readonly_live_observability(
     persistence: &SessionPersistence,
     expected_accepted_len: usize,
 ) -> Result<(), SimError> {
-    let ro = SessionPersistence::open_readonly(persistence.dir()).map_err(store_err_to_sim)?;
-    let ro_snap = ro.load_readonly_event_log_snapshot().map_err(store_err_to_sim)?;
-    let ro_ctx = ro.load_readonly_contexts::<String>().map_err(store_err_to_sim)?;
-    ensure_snapshot_parity(
-        ro_snap.accepted.len() == expected_accepted_len,
-        "readonly_live_observability",
-    )?;
-    let replayed = ExecutionState::replay_with_contexts(&ro_snap.accepted, &ro_ctx).ok().ok_or(
-        SimError::Oracle(OracleError::StoreSnapshotMismatch {
-            detail: "readonly_live_observability",
-        }),
-    )?;
-    let ro_artifacts = ro.open_readonly_artifact_store();
-    let _resolved =
-        verify_producer_provenance(&replayed.view(), &ro_artifacts).map_err(SimError::Oracle)?;
-    Ok(())
+    SessionPersistence::open_readonly(persistence.dir()).map_err(store_err_to_sim).and_then(|ro| {
+        ro.load_readonly_event_log_snapshot().map_err(store_err_to_sim).and_then(|ro_snap| {
+            ro.load_readonly_contexts::<String>().map_err(store_err_to_sim).and_then(|ro_ctx| {
+                ensure_snapshot_parity(
+                    ro_snap.accepted.len() == expected_accepted_len,
+                    "readonly_live_observability",
+                )
+                .and_then(|()| {
+                    ExecutionState::replay_with_contexts(&ro_snap.accepted, &ro_ctx)
+                        .ok()
+                        .ok_or(SimError::Oracle(OracleError::StoreSnapshotMismatch {
+                            detail: "readonly_live_observability",
+                        }))
+                        .and_then(|replayed| {
+                            let ro_artifacts = ro.open_readonly_artifact_store();
+                            verify_producer_provenance(&replayed.view(), &ro_artifacts)
+                                .map_err(SimError::Oracle)
+                                .map(|_| ())
+                        })
+                })
+            })
+        })
+    })
 }
 
 fn finalize_disk_run_result(
@@ -190,31 +204,140 @@ fn finalize_disk_run_result(
     disk_reopens: usize,
     reports_refused: usize,
 ) -> Result<DiskRunResult, SimError> {
-    check_no_stranded_jobs(coord.view()).map_err(SimError::Oracle)?;
-    check_worker_ownership_on_completion(coord.worker(), coord.view()).map_err(SimError::Oracle)?;
-    let resolved_provenance =
-        verify_producer_provenance(&coord.view(), coord.artifacts()).map_err(SimError::Oracle)?;
-    ensure_oracle(resolved_provenance > 0, "disk_producer_provenance_empty")?;
-    let snapshot = load_snapshot_for_sim(coord.store())?;
-    let splices_admitted = snapshot
-        .accepted
-        .iter()
-        .filter(|ev| matches!(ev.payload(), Fact::SpliceAdmitted { .. }))
-        .count();
-    let final_context_items = exit_tokens
-        .first()
-        .and_then(|tok| coord.contexts().get(*tok.data()))
-        .map_or_default(|c| c.items().to_vec());
-    let final_contexts = coord.contexts().clone();
-    drop(coord);
-    Ok(DiskRunResult {
-        ticks,
-        disk_reopens,
-        splices_admitted,
-        reports_refused,
-        snapshot,
-        contexts: final_contexts,
-        final_context_items,
+    check_no_stranded_jobs(coord.view())
+        .map_err(SimError::Oracle)
+        .and_then(|()| {
+            check_worker_ownership_on_completion(coord.worker(), coord.view())
+                .map_err(SimError::Oracle)
+        })
+        .and_then(|()| {
+            verify_producer_provenance(&coord.view(), coord.artifacts())
+                .map_err(SimError::Oracle)
+                .and_then(|resolved_provenance| {
+                    ensure_oracle(resolved_provenance > 0, "disk_producer_provenance_empty")
+                })
+        })
+        .and_then(|()| {
+            load_snapshot_for_sim(coord.store()).map(|snapshot| {
+                let splices_admitted = snapshot
+                    .accepted
+                    .iter()
+                    .filter(|ev| matches!(ev.payload(), Fact::SpliceAdmitted { .. }))
+                    .count();
+                let final_context_items = exit_tokens
+                    .first()
+                    .and_then(|tok| coord.contexts().get(*tok.data()))
+                    .map_or_default(|c| c.items().to_vec());
+                let final_contexts = coord.contexts().clone();
+                drop(coord);
+                DiskRunResult {
+                    ticks,
+                    disk_reopens,
+                    splices_admitted,
+                    reports_refused,
+                    snapshot,
+                    contexts: final_contexts,
+                    final_context_items,
+                }
+            })
+        })
+}
+
+enum DiskStepState {
+    Continue(Box<DiskCoordinator>),
+    Done(DiskRunResult),
+}
+
+fn disk_step_to_flow(
+    step: Result<DiskStepState, SimError>,
+) -> ControlFlow<Result<DiskRunResult, SimError>, DiskCoordinator> {
+    match step {
+        Ok(DiskStepState::Continue(next)) => ControlFlow::Continue(*next),
+        Ok(DiskStepState::Done(done)) => ControlFlow::Break(Ok(done)),
+        Err(err) => ControlFlow::Break(Err(err)),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-tick helper keeps file-store reopen loop concise and branch-clean"
+)]
+fn step_disk_backed_tick(
+    mut coord: DiskCoordinator,
+    persistence: &SessionPersistence,
+    profile: FaultProfile,
+    capacity: Capacity,
+    rng: &mut SimRng,
+    ticks: &mut usize,
+    disk_reopens: &mut usize,
+    reports_refused: &mut usize,
+) -> Result<DiskStepState, SimError> {
+    coord.tick().map_err(SimError::Runtime).and_then(|outcome| {
+        *ticks += 1;
+        verify_coord_step_with_contexts_and_parity(&coord, capacity)
+            .map_err(SimError::Oracle)
+            .and_then(|()| {
+                if *ticks % 16 == 1 {
+                    verify_readonly_live_observability(
+                        persistence,
+                        coord.view().event_log().accepted().len(),
+                    )
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| classify_sim_tick_outcome(outcome, false, Some(reports_refused)))
+            .and_then(|step| match step {
+                SimTickStep::Completed(exit_tokens) => finalize_disk_run_result(
+                    coord,
+                    &exit_tokens,
+                    *ticks,
+                    *disk_reopens,
+                    *reports_refused,
+                )
+                .map(DiskStepState::Done),
+                SimTickStep::Continue | SimTickStep::Progressed(_) | SimTickStep::Blocked(_, _) => {
+                    let action = match step {
+                        SimTickStep::Progressed(accepted) => {
+                            let prefix_ok =
+                                if matches!(accepted.payload(), Fact::JobSubmitted { .. }) {
+                                    check_last_submission_ranked_prefix(
+                                        &coord.view(),
+                                        coord.policy(),
+                                    )
+                                    .map_err(SimError::Oracle)
+                                } else {
+                                    Ok(())
+                                };
+                            prefix_ok.and_then(|()| {
+                                handle_disk_progressed(
+                                    &mut coord, &accepted, profile, capacity, rng,
+                                )
+                            })
+                        }
+                        SimTickStep::Blocked(_, _) => {
+                            let _ = coord.worker_mut().step_delivery();
+                            Ok(())
+                        }
+                        SimTickStep::Continue | SimTickStep::Completed(_) => Ok(()),
+                    };
+                    action.and_then(|()| {
+                        if *disk_reopens < MAX_FS_REOPENS
+                            && rng.chance_percent(profile.crash_recover_pct.as_u8())
+                        {
+                            let worker_state = coord.worker().clone();
+                            // Drop releases OS locks on event_log.jsonl and contexts.jsonl before reopen.
+                            drop(coord);
+                            recover_from_disk(persistence, worker_state, capacity).map(|reopened| {
+                                *disk_reopens += 1;
+                                DiskStepState::Continue(Box::new(reopened))
+                            })
+                        } else {
+                            Ok(DiskStepState::Continue(Box::new(coord)))
+                        }
+                    })
+                }
+            })
     })
 }
 
@@ -224,90 +347,75 @@ fn run_disk_backed_demo(
     profile: FaultProfile,
     max_ticks: usize,
 ) -> Result<DiskRunResult, SimError> {
-    let workflow =
-        DemoScenario::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let capacity = Capacity::const_new::<4>();
-    let event_store = persistence.open_event_log().map_err(store_err_to_sim)?;
-    let (context_log, contexts) =
-        persistence.open_context_log::<String>().map_err(store_err_to_sim)?;
-    let artifacts = persistence.open_artifact_store().map_err(store_err_to_sim)?;
-    let worker = DemoScenario::build_worker(SimSeed(seed), profile)
-        .with_variable_latency(true)
-        .with_hostile_report_pct(Percent::const_new::<25>());
+    DemoScenario::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
+        |workflow| {
+            let capacity = Capacity::const_new::<4>();
+            persistence.open_event_log().map_err(store_err_to_sim).and_then(|event_store| {
+                persistence.open_context_log::<String>().map_err(store_err_to_sim).and_then(
+                    |(context_log, contexts)| {
+                        persistence.open_artifact_store().map_err(store_err_to_sim).and_then(
+                            |artifacts| {
+                                let worker = DemoScenario::build_worker(SimSeed(seed), profile)
+                                    .with_variable_latency(true)
+                                    .with_hostile_report_pct(Percent::const_new::<25>());
 
-    let mut coord = Coordinator::with_context_sink_and_artifact_store(
-        event_store,
-        DemoScenario::build_catalog(),
-        worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
-        contexts,
-        context_log,
-        artifacts,
-    );
-    let init = sim_context!("goal");
-    drop(
-        coord
-            .start_session(SessionId::const_new::<1>(), workflow, init, GuardTag::const_new::<1>())
-            .map_err(SimError::Runtime)?,
-    );
-    verify_coord_step_with_contexts_and_parity(&coord, capacity).map_err(SimError::Oracle)?;
+                                let mut coord = Coordinator::with_context_sink_and_artifact_store(
+                                    event_store,
+                                    DemoScenario::build_catalog(),
+                                    worker,
+                                    DeterministicEnv::new(),
+                                    SchedulerPolicy::new(capacity, CausalFifoRanker),
+                                    contexts,
+                                    context_log,
+                                    artifacts,
+                                );
+                                let init = sim_context!("goal");
+                                coord
+                                    .start_session(
+                                        SessionId::const_new::<1>(),
+                                        workflow,
+                                        init,
+                                        GuardTag::const_new::<1>(),
+                                    )
+                                    .map_err(SimError::Runtime)
+                                    .and_then(|_| {
+                                        verify_coord_step_with_contexts_and_parity(&coord, capacity)
+                                            .map_err(SimError::Oracle)
+                                    })
+                                    .and_then(|()| {
+                                        let mut rng =
+                                            SimRng::from_u64(seed ^ 0x517c_c1b7_2722_0a95);
+                                        let mut ticks = 0usize;
+                                        let mut disk_reopens = 0usize;
+                                        let mut reports_refused = 0usize;
 
-    let mut rng = SimRng::from_u64(seed ^ 0x517c_c1b7_2722_0a95);
-    let mut ticks = 0usize;
-    let mut disk_reopens = 0usize;
-    let mut reports_refused = 0usize;
-
-    while ticks < max_ticks {
-        let outcome = coord.tick().map_err(SimError::Runtime)?;
-        ticks += 1;
-        verify_coord_step_with_contexts_and_parity(&coord, capacity).map_err(SimError::Oracle)?;
-
-        if ticks % 16 == 1 {
-            verify_readonly_live_observability(
-                persistence,
-                coord.view().event_log().accepted().len(),
-            )?;
-        }
-
-        match outcome {
-            TickOutcome::Completed(exit_tokens) => {
-                return finalize_disk_run_result(
-                    coord,
-                    &exit_tokens,
-                    ticks,
-                    disk_reopens,
-                    reports_refused,
-                );
-            }
-            TickOutcome::Progressed(accepted) => {
-                if matches!(accepted.payload(), Fact::JobSubmitted { .. }) {
-                    check_last_submission_ranked_prefix(&coord.view(), coord.policy())
-                        .map_err(SimError::Oracle)?;
-                }
-                handle_disk_progressed(&mut coord, &accepted, profile, capacity, &mut rng)?;
-            }
-            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {
-                reports_refused += 1;
-            }
-            TickOutcome::Blocked { .. } => {
-                let _ = coord.worker_mut().step_delivery();
-            }
-            TickOutcome::Stuck(_) | TickOutcome::Idle => {
-                return Err(SimError::SessionDidNotComplete(outcome.kind()));
-            }
-        }
-
-        if disk_reopens < MAX_FS_REOPENS && rng.chance_percent(profile.crash_recover_pct.as_u8()) {
-            let worker_state = coord.worker().clone();
-            // Drop releases OS locks on event_log.jsonl and contexts.jsonl before reopen.
-            drop(coord);
-            coord = recover_from_disk(persistence, worker_state, capacity)?;
-            disk_reopens += 1;
-        }
-    }
-
-    Err(SimError::TickBudgetExceeded { limit: max_ticks })
+                                        match (0..max_ticks).try_fold(coord, |active, _| {
+                                            disk_step_to_flow(step_disk_backed_tick(
+                                                active,
+                                                persistence,
+                                                profile,
+                                                capacity,
+                                                &mut rng,
+                                                &mut ticks,
+                                                &mut disk_reopens,
+                                                &mut reports_refused,
+                                            ))
+                                        }) {
+                                            ControlFlow::Break(res) => res,
+                                            ControlFlow::Continue(_) => {
+                                                Err(SimError::TickBudgetExceeded {
+                                                    limit: max_ticks,
+                                                })
+                                            }
+                                        }
+                                    })
+                            },
+                        )
+                    },
+                )
+            })
+        },
+    )
 }
 
 fn handle_disk_progressed(
@@ -319,15 +427,17 @@ fn handle_disk_progressed(
 ) -> Result<(), SimError> {
     match accepted.payload().clone() {
         Fact::JobRunning { job, .. } if rng.chance_percent(profile.cancel_race_pct.as_u8()) => {
-            drop(coord.request_cancel(job).map_err(SimError::Runtime)?);
-            verify_coord_step_with_contexts_and_parity(coord, capacity)
-                .map_err(SimError::Oracle)?;
+            coord.request_cancel(job).map_err(SimError::Runtime).and_then(|_| {
+                verify_coord_step_with_contexts_and_parity(coord, capacity)
+                    .map_err(SimError::Oracle)
+            })
         }
         Fact::RetryEvidenceRecorded { job, .. } => {
-            let retried = coord.retry_job(job, accepted.id()).map_err(SimError::Runtime)?;
-            notify_retried_worker(coord.worker_mut(), retried.payload());
-            verify_coord_step_with_contexts_and_parity(coord, capacity)
-                .map_err(SimError::Oracle)?;
+            coord.retry_job(job, accepted.id()).map_err(SimError::Runtime).and_then(|retried| {
+                notify_retried_worker(coord.worker_mut(), retried.payload());
+                verify_coord_step_with_contexts_and_parity(coord, capacity)
+                    .map_err(SimError::Oracle)
+            })
         }
         Fact::SessionStarted { .. }
         | Fact::JobCreated { .. }
@@ -351,105 +461,153 @@ fn handle_disk_progressed(
         | Fact::SteeringGuidanceQueued { .. }
         | Fact::SessionCompleted { .. }
         | Fact::SessionCancelled { .. }
-        | Fact::ContextUpdated { .. } => {}
+        | Fact::ContextUpdated { .. } => Ok(()),
     }
-    Ok(())
+}
+
+type TwinCoordinator = Coordinator<
+    String,
+    InMemoryEventLogStore,
+    InMemoryPatternCatalog<CapabilityId, GuardTag>,
+    SimWorker,
+    DeterministicEnv,
+    CausalFifoRanker,
+>;
+
+fn handle_in_memory_twin_progressed(
+    coord: &mut TwinCoordinator,
+    accepted: &symbiote_event_log::Accepted<Fact>,
+    profile: FaultProfile,
+    rng: &mut SimRng,
+) -> Result<(), SimError> {
+    match accepted.payload().clone() {
+        Fact::JobRunning { job, .. } if rng.chance_percent(profile.cancel_race_pct.as_u8()) => {
+            coord.request_cancel(job).map_err(SimError::Runtime).map(|_| ())
+        }
+        Fact::RetryEvidenceRecorded { job, .. } => {
+            coord.retry_job(job, accepted.id()).map_err(SimError::Runtime).map(|retried| {
+                notify_retried_worker(coord.worker_mut(), retried.payload());
+            })
+        }
+        Fact::SessionStarted { .. }
+        | Fact::JobCreated { .. }
+        | Fact::CompositeEntered { .. }
+        | Fact::CompositeEntryRejected { .. }
+        | Fact::CompositeExited { .. }
+        | Fact::JobSubmitted { .. }
+        | Fact::JobRunning { .. }
+        | Fact::JobInDoubt { .. }
+        | Fact::JobRetried { .. }
+        | Fact::CancelRequested { .. }
+        | Fact::CancelAcknowledged { .. }
+        | Fact::JobSucceeded { .. }
+        | Fact::JobFailed { .. }
+        | Fact::JobCancelled { .. }
+        | Fact::LateNotificationRecorded { .. }
+        | Fact::SpliceAdmitted { .. }
+        | Fact::SpliceRejected { .. }
+        | Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. }
+        | Fact::SessionCompleted { .. }
+        | Fact::SessionCancelled { .. }
+        | Fact::ContextUpdated { .. } => Ok(()),
+    }
 }
 
 fn run_in_memory_twin(
     seed: u64,
     profile: FaultProfile,
 ) -> Result<(EventLogSnapshot, ContextStore<String>), SimError> {
-    let workflow =
-        DemoScenario::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle))?;
-    let capacity = Capacity::const_new::<4>();
-    let worker = DemoScenario::build_worker(SimSeed(seed), profile)
-        .with_variable_latency(true)
-        .with_hostile_report_pct(Percent::const_new::<25>());
-    let mut coord = Coordinator::new(
-        InMemoryEventLogStore::new(),
-        DemoScenario::build_catalog(),
-        worker,
-        DeterministicEnv::new(),
-        SchedulerPolicy::new(capacity, CausalFifoRanker),
-        ContextStore::new(),
-    );
-    let init = sim_context!("goal");
-    drop(
-        coord
-            .start_session(SessionId::const_new::<1>(), workflow, init, GuardTag::const_new::<1>())
-            .map_err(SimError::Runtime)?,
-    );
-    let mut rng = SimRng::from_u64(seed ^ 0x517c_c1b7_2722_0a95);
-    let mut reopens = 0usize;
-    for _ in 0..MAX_FS_TICKS {
-        match coord.tick().map_err(SimError::Runtime)? {
-            TickOutcome::Completed(_) => {
-                let snap = load_snapshot_for_sim(coord.store())?;
-                return Ok((snap, coord.contexts().clone()));
-            }
-            TickOutcome::Progressed(accepted) => match accepted.payload().clone() {
-                Fact::JobRunning { job, .. }
-                    if rng.chance_percent(profile.cancel_race_pct.as_u8()) =>
-                {
-                    drop(coord.request_cancel(job).map_err(SimError::Runtime)?);
-                }
-                Fact::RetryEvidenceRecorded { job, .. } => {
-                    let retried = coord.retry_job(job, accepted.id()).map_err(SimError::Runtime)?;
-                    notify_retried_worker(coord.worker_mut(), retried.payload());
-                }
-                Fact::SessionStarted { .. }
-                | Fact::JobCreated { .. }
-                | Fact::CompositeEntered { .. }
-                | Fact::CompositeEntryRejected { .. }
-                | Fact::CompositeExited { .. }
-                | Fact::JobSubmitted { .. }
-                | Fact::JobRunning { .. }
-                | Fact::JobInDoubt { .. }
-                | Fact::JobRetried { .. }
-                | Fact::CancelRequested { .. }
-                | Fact::CancelAcknowledged { .. }
-                | Fact::JobSucceeded { .. }
-                | Fact::JobFailed { .. }
-                | Fact::JobCancelled { .. }
-                | Fact::LateNotificationRecorded { .. }
-                | Fact::SpliceAdmitted { .. }
-                | Fact::SpliceRejected { .. }
-                | Fact::AdmissionsPaused { .. }
-                | Fact::AdmissionsResumed { .. }
-                | Fact::SteeringGuidanceQueued { .. }
-                | Fact::SessionCompleted { .. }
-                | Fact::SessionCancelled { .. }
-                | Fact::ContextUpdated { .. } => {}
-            },
-            TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-            TickOutcome::Blocked { .. } => {
-                let _ = coord.worker_mut().step_delivery();
-            }
-            other @ (TickOutcome::Stuck(_) | TickOutcome::Idle) => {
-                return Err(SimError::SessionDidNotComplete(other.kind()));
-            }
-        }
-        if reopens < MAX_FS_REOPENS && rng.chance_percent(profile.crash_recover_pct.as_u8()) {
-            let store = coord.store().clone();
-            let worker_state = coord.worker().clone();
-            let contexts = coord.contexts().clone();
-            let artifacts = coord.artifacts().clone();
-            drop(coord);
-            coord = Coordinator::recover(
-                store,
+    DemoScenario::build_workflow().ok_or(SimError::SessionDidNotComplete(TickKind::Idle)).and_then(
+        |workflow| {
+            let capacity = Capacity::const_new::<4>();
+            let worker = DemoScenario::build_worker(SimSeed(seed), profile)
+                .with_variable_latency(true)
+                .with_hostile_report_pct(Percent::const_new::<25>());
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
                 DemoScenario::build_catalog(),
-                worker_state,
+                worker,
                 DeterministicEnv::new(),
                 SchedulerPolicy::new(capacity, CausalFifoRanker),
-                contexts,
-            )
-            .map_err(SimError::Runtime)?
-            .with_artifact_store(artifacts);
-            reopens += 1;
-        }
-    }
-    Err(SimError::TickBudgetExceeded { limit: MAX_FS_TICKS })
+                ContextStore::new(),
+            );
+            let init = sim_context!("goal");
+            coord
+                .start_session(
+                    SessionId::const_new::<1>(),
+                    workflow,
+                    init,
+                    GuardTag::const_new::<1>(),
+                )
+                .map_err(SimError::Runtime)
+                .and_then(|_| {
+                    let mut rng = SimRng::from_u64(seed ^ 0x517c_c1b7_2722_0a95);
+                    let mut reopens = 0usize;
+                    let mut ticks = 0usize;
+                    drive_ticks_until_done_dyn(&mut ticks, MAX_FS_TICKS, &mut |tick_count| {
+                        *tick_count += 1;
+                        coord
+                            .tick()
+                            .map_err(SimError::Runtime)
+                            .and_then(|outcome| classify_sim_tick_outcome(outcome, false, None))
+                            .and_then(|step| match step {
+                                SimTickStep::Completed(_) => Ok(true),
+                                SimTickStep::Continue
+                                | SimTickStep::Progressed(_)
+                                | SimTickStep::Blocked(_, _) => {
+                                    let action = match step {
+                                        SimTickStep::Progressed(accepted) => {
+                                            handle_in_memory_twin_progressed(
+                                                &mut coord, &accepted, profile, &mut rng,
+                                            )
+                                        }
+                                        SimTickStep::Blocked(_, _) => {
+                                            let _ = coord.worker_mut().step_delivery();
+                                            Ok(())
+                                        }
+                                        SimTickStep::Continue | SimTickStep::Completed(_) => Ok(()),
+                                    };
+                                    action.and_then(|()| {
+                                        if reopens < MAX_FS_REOPENS
+                                            && rng.chance_percent(profile.crash_recover_pct.as_u8())
+                                        {
+                                            let store = coord.store().clone();
+                                            let worker_state = coord.worker().clone();
+                                            let contexts = coord.contexts().clone();
+                                            let artifacts = coord.artifacts().clone();
+                                            Coordinator::recover(
+                                                store,
+                                                DemoScenario::build_catalog(),
+                                                worker_state,
+                                                DeterministicEnv::new(),
+                                                SchedulerPolicy::new(capacity, CausalFifoRanker),
+                                                contexts,
+                                            )
+                                            .map_err(SimError::Runtime)
+                                            .map(
+                                                |recovered| {
+                                                    coord =
+                                                        recovered.with_artifact_store(artifacts);
+                                                    reopens += 1;
+                                                    false
+                                                },
+                                            )
+                                        } else {
+                                            Ok(false)
+                                        }
+                                    })
+                                }
+                            })
+                    })
+                    .and_then(|()| {
+                        load_snapshot_for_sim(coord.store())
+                            .map(|snap| (snap, coord.contexts().clone()))
+                    })
+                })
+        },
+    )
 }
 
 fn append_raw_bytes(path: &Path, bytes: &[u8]) -> bool {

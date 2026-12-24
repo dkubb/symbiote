@@ -15,8 +15,9 @@ use crate::oracle::verify_replay_confluence;
 use crate::rng::{SimRng, SimSeed};
 use crate::scenario::{SimError, build_workflow_net};
 use crate::store::{
-    FaultyEventLogStore, load_snapshot_for_sim, retry_coord_write, start_session_with_retries,
-    step_sim_worker_or_halt, step_tick_with_store_parity, verify_recovered_coord,
+    FaultyEventLogStore, drain_while_some_dyn, drive_ticks_until_done_dyn, load_snapshot_for_sim,
+    retry_coord_write, start_session_with_retries, step_sim_worker_or_halt,
+    step_tick_with_store_parity, verify_recovered_coord,
 };
 use crate::worker::{CapabilityBehavior, SimWorker};
 
@@ -336,74 +337,125 @@ impl GuardedBranchingScenario {
                     GuardTag::const_new::<1>(),
                     self.capacity,
                     &mut stats.store_faults_recovered,
-                )?;
+                )
+                .and_then(|()| {
+                    let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0xa076_1d64_78bd_642f);
+                    let mut finished_outcome = None;
 
-                let mut driver_rng = SimRng::from_u64(seed.as_u64() ^ 0xa076_1d64_78bd_642f);
-
-                while stats.ticks < self.max_ticks {
-                    let Some(outcome) = step_tick_with_store_parity(
-                        &mut coord,
-                        self.capacity,
+                    drive_ticks_until_done_dyn(
                         &mut stats.ticks,
-                        &mut stats.store_faults_recovered,
-                    )?
-                    else {
-                        continue;
-                    };
-
-                    match outcome {
-                        TickOutcome::Completed(exit_tokens) => {
-                            let final_context_items = exit_tokens
-                                .first()
-                                .and_then(|tok| coord.contexts().get(*tok.data()))
-                                .map_or_default(|ctx| ctx.items().to_vec());
-                            let executed_branches = collect_executed_branches(coord.view());
-                            return self.finalize(
-                                seed,
-                                selection,
-                                stats,
-                                &coord,
-                                GuardedOutcome::Completed {
-                                    executed_branches,
-                                    final_context_items,
-                                },
-                            );
-                        }
-                        TickOutcome::Stuck(unmatched) => {
-                            return self.finalize(
-                                seed,
-                                selection,
-                                stats,
-                                &coord,
-                                GuardedOutcome::Stuck { unmatched },
-                            );
-                        }
-                        TickOutcome::Progressed(accepted) => {
-                            self.handle_progressed(
+                        self.max_ticks,
+                        &mut |tick_count| {
+                            self.step_selection_tick(
                                 &mut coord,
-                                &accepted.payload().clone(),
+                                &catalog,
                                 profile,
+                                tick_count,
                                 &mut driver_rng,
                                 &mut stats.store_faults_recovered,
-                            )?;
-                        }
-                        TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
-                        TickOutcome::Blocked(_) | TickOutcome::Idle => {
-                            step_sim_worker_or_halt(coord.worker_mut(), outcome.kind())?;
-                        }
-                    }
-
-                    if stats.crashes_recovered < MAX_CRASHES_PER_RUN
-                        && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
-                    {
-                        coord = self.crash_and_recover(coord, catalog.clone())?;
-                        stats.crashes_recovered += 1;
-                    }
-                }
-
-                Err(SimError::TickBudgetExceeded { limit: self.max_ticks })
+                                &mut stats.crashes_recovered,
+                                &mut finished_outcome,
+                            )
+                        },
+                    )
+                    .and_then(|()| {
+                        finished_outcome
+                            .ok_or(SimError::SessionDidNotComplete(TickKind::Idle))
+                            .and_then(|outcome| {
+                                self.finalize(seed, selection, stats, &coord, outcome)
+                            })
+                    })
+                })
             },
         )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-tick helper keeps guarded-branching driver concise"
+    )]
+    fn step_selection_tick(
+        &self,
+        coord: &mut GuardedCoordinator,
+        catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        profile: FaultProfile,
+        tick_count: &mut usize,
+        driver_rng: &mut SimRng,
+        store_faults_recovered: &mut usize,
+        crashes_recovered: &mut usize,
+        finished_outcome: &mut Option<GuardedOutcome>,
+    ) -> Result<bool, SimError> {
+        step_tick_with_store_parity(coord, self.capacity, tick_count, store_faults_recovered)
+            .and_then(|maybe_outcome| match maybe_outcome {
+                None
+                | Some(TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. }) => {
+                    Ok(false)
+                }
+                Some(TickOutcome::Completed(exit_tokens)) => {
+                    let final_context_items = exit_tokens
+                        .first()
+                        .and_then(|tok| coord.contexts().get(*tok.data()))
+                        .map_or_default(|ctx| ctx.items().to_vec());
+                    let executed_branches = collect_executed_branches(coord.view());
+                    *finished_outcome =
+                        Some(GuardedOutcome::Completed { executed_branches, final_context_items });
+                    Ok(true)
+                }
+                Some(TickOutcome::Stuck(unmatched)) => {
+                    *finished_outcome = Some(GuardedOutcome::Stuck { unmatched });
+                    Ok(true)
+                }
+                Some(TickOutcome::Progressed(accepted)) => self
+                    .handle_progressed(
+                        coord,
+                        &accepted.payload().clone(),
+                        profile,
+                        driver_rng,
+                        store_faults_recovered,
+                    )
+                    .and_then(|()| {
+                        self.maybe_crash_and_recover(
+                            coord,
+                            catalog,
+                            profile,
+                            driver_rng,
+                            crashes_recovered,
+                        )
+                        .map(|()| false)
+                    }),
+                Some(TickOutcome::Blocked(_) | TickOutcome::Idle) => {
+                    let kind = maybe_outcome.as_ref().map_or(TickKind::Idle, TickOutcome::kind);
+                    step_sim_worker_or_halt(coord.worker_mut(), kind).and_then(|()| {
+                        self.maybe_crash_and_recover(
+                            coord,
+                            catalog,
+                            profile,
+                            driver_rng,
+                            crashes_recovered,
+                        )
+                        .map(|()| false)
+                    })
+                }
+            })
+    }
+
+    fn maybe_crash_and_recover(
+        &self,
+        coord: &mut GuardedCoordinator,
+        catalog: &InMemoryPatternCatalog<CapabilityId, GuardTag>,
+        profile: FaultProfile,
+        driver_rng: &mut SimRng,
+        crashes_recovered: &mut usize,
+    ) -> Result<(), SimError> {
+        if *crashes_recovered < MAX_CRASHES_PER_RUN
+            && driver_rng.chance_percent(profile.crash_recover_pct.as_u8())
+        {
+            self.crash_and_recover(coord, catalog.clone()).map(|()| {
+                *crashes_recovered += 1;
+            })
+        } else {
+            Ok(())
+        }
     }
 
     /// Execute the guarded-branching scenario with the seeded [`BranchSelection::for_seed`].
@@ -427,37 +479,44 @@ impl GuardedBranchingScenario {
         driver_rng: &mut SimRng,
         store_faults_recovered: &mut usize,
     ) -> Result<(), SimError> {
-        if let Fact::JobRunning { job, .. } = fact
+        let cancelled = if let Fact::JobRunning { job, .. } = fact
             && driver_rng.chance_percent(profile.cancel_race_pct.as_u8())
         {
-            drop(retry_coord_write(
+            retry_coord_write(
                 coord,
                 self.capacity,
                 |c| c.request_cancel(*job),
                 store_faults_recovered,
-            )?);
-        }
-        while let Some((superseded, evid)) = find_pending_retry(coord.view()) {
-            drop(retry_coord_write(
-                coord,
-                self.capacity,
-                |c| c.retry_job(superseded, evid),
-                store_faults_recovered,
-            )?);
-            coord.worker_mut().notify_job_retried(superseded);
-        }
-        Ok(())
+            )
+            .map(|_| ())
+        } else {
+            Ok(())
+        };
+        cancelled.and_then(|()| {
+            drain_while_some_dyn(&mut || {
+                find_pending_retry(coord.view()).map(|(superseded, evid)| {
+                    retry_coord_write(
+                        coord,
+                        self.capacity,
+                        |c| c.retry_job(superseded, evid),
+                        store_faults_recovered,
+                    )
+                    .map(|_| {
+                        coord.worker_mut().notify_job_retried(superseded);
+                    })
+                })
+            })
+        })
     }
 
     fn crash_and_recover(
         &self,
-        coord: GuardedCoordinator,
+        coord: &mut GuardedCoordinator,
         catalog: InMemoryPatternCatalog<CapabilityId, GuardTag>,
-    ) -> Result<GuardedCoordinator, SimError> {
+    ) -> Result<(), SimError> {
         let durable_store = coord.store().clone();
         let durable_contexts = coord.contexts().clone();
         let surviving_worker = coord.worker().clone();
-        drop(coord);
         verify_recovered_coord(
             Coordinator::recover(
                 durable_store,
@@ -469,6 +528,9 @@ impl GuardedBranchingScenario {
             ),
             self.capacity,
         )
+        .map(|next| {
+            *coord = next;
+        })
     }
 
     fn finalize<S: EventLogStore>(
