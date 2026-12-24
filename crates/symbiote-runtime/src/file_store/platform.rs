@@ -57,7 +57,7 @@ pub(super) const fn locked_file_path_identity(
 }
 
 pub(super) fn locked_file_matches_path(file: &File, path: &Path) -> Result<bool, StoreError> {
-    Ok(locked_file_path_identity(file, path)? == PathIdentityCheck::Matches)
+    locked_file_path_identity(file, path).map(|identity| identity == PathIdentityCheck::Matches)
 }
 
 pub(super) enum FileIdentityOutcome {
@@ -455,11 +455,9 @@ pub(super) fn open_readonly_nonblocking_verified(
         }
         Err(err) => return Err(OpenReadOnlyRegularError::Io(err)),
     };
-    let fmeta = file.metadata().map_err(OpenReadOnlyRegularError::Io)?;
-    if !fmeta.is_file() {
-        return Err(OpenReadOnlyRegularError::NonRegular);
-    }
-    Ok(file)
+    file.metadata().map_err(OpenReadOnlyRegularError::Io).and_then(|fmeta| {
+        if fmeta.is_file() { Ok(file) } else { Err(OpenReadOnlyRegularError::NonRegular) }
+    })
 }
 
 pub(super) fn open_readonly_regular_file(path: &Path) -> Result<File, OpenReadOnlyRegularError> {

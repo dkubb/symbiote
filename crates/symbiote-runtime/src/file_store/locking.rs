@@ -480,12 +480,20 @@ impl CreateLockedError {
     }
 }
 
+pub(super) fn map_try_lock_error(err: TryLockError) -> StoreError {
+    match err {
+        TryLockError::WouldBlock => StoreError::LockHeld,
+        TryLockError::Error(io_err) => io_store_error(StoreIoOp::LockFile, &io_err),
+    }
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "passed directly to Result::map_err")]
+pub(super) fn map_sync_file_error(err: io::Error) -> StoreError {
+    io_store_error(StoreIoOp::SyncFile, &err)
+}
 impl LockedFile {
     pub(super) fn lock_ref(file: &File, _path: &Path) -> Result<(), StoreError> {
-        file.try_lock().map_err(|err| match err {
-            TryLockError::WouldBlock => StoreError::LockHeld,
-            TryLockError::Error(io_err) => io_store_error(StoreIoOp::LockFile, &io_err),
-        })
+        file.try_lock().map_err(map_try_lock_error)
     }
 
     pub(super) fn try_open_existing_locked_in_dir_with_hook(
@@ -506,9 +514,7 @@ impl LockedFile {
             let lock = FileLock::held(file);
             dir_anchor.ensure_matches(parent_dir)?;
             if locked_file_matches_path(lock.as_file(), path)? {
-                return Self::reopened(lock)
-                    .map(Some)
-                    .map_err(|err| io_store_error(StoreIoOp::SyncFile, &err));
+                return Self::reopened(lock).map(Some).map_err(map_sync_file_error);
             }
             drop(lock);
         }
@@ -524,13 +530,14 @@ impl LockedFile {
         F: FnMut(),
     {
         let parent_dir = parent_dir_or_dot(path);
-        let dir_anchor = DirAnchor::open(parent_dir)?;
-        Self::try_open_existing_locked_in_dir_with_hook(
-            &dir_anchor,
-            parent_dir,
-            path,
-            &mut before_lock,
-        )
+        DirAnchor::open(parent_dir).and_then(|dir_anchor| {
+            Self::try_open_existing_locked_in_dir_with_hook(
+                &dir_anchor,
+                parent_dir,
+                path,
+                &mut before_lock,
+            )
+        })
     }
 
     #[expect(
@@ -688,17 +695,18 @@ impl LockedFile {
         R: FnMut(&Path) -> io::Result<()>,
     {
         let parent_dir = parent_dir_or_dot(path);
-        let dir_anchor = DirAnchor::open(parent_dir).map_err(CreateLockedError::Fatal)?;
-        Self::create_new_locked_in_dir_result_with_ops(
-            &dir_anchor,
-            parent_dir,
-            path,
-            &OsTempIdPort::new(),
-            &mut before_publish,
-            &mut lock_fn,
-            &mut link_fn,
-            &mut remove_fn,
-        )
+        DirAnchor::open(parent_dir).map_err(CreateLockedError::Fatal).and_then(|dir_anchor| {
+            Self::create_new_locked_in_dir_result_with_ops(
+                &dir_anchor,
+                parent_dir,
+                path,
+                &OsTempIdPort::new(),
+                &mut before_publish,
+                &mut lock_fn,
+                &mut link_fn,
+                &mut remove_fn,
+            )
+        })
     }
 
     #[cfg(test)]

@@ -241,13 +241,10 @@ impl FileEventLogStore {
         )?;
         before_finish(&canonical_dir);
         if replayed.tail_health.is_torn() {
-            verify_standalone_log_identity(
-                &dir_anchor,
-                &canonical_dir,
-                file.as_file(),
-                &lock_path,
-            )?;
-            truncate_torn_log_tail(file.as_file_mut(), replayed.committed_len)?;
+            verify_standalone_log_identity(&dir_anchor, &canonical_dir, file.as_file(), &lock_path)
+                .and_then(|()| {
+                    truncate_torn_log_tail(file.as_file_mut(), replayed.committed_len)
+                })?;
         }
         verify_standalone_log_identity(&dir_anchor, &canonical_dir, file.as_file(), &lock_path)?;
 
@@ -607,13 +604,10 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned>
         )?;
         before_finish(&canonical_dir);
         if replayed.tail_health.is_torn() {
-            verify_standalone_log_identity(
-                &dir_anchor,
-                &canonical_dir,
-                file.as_file(),
-                &lock_path,
-            )?;
-            truncate_torn_log_tail(file.as_file_mut(), replayed.committed_len)?;
+            verify_standalone_log_identity(&dir_anchor, &canonical_dir, file.as_file(), &lock_path)
+                .and_then(|()| {
+                    truncate_torn_log_tail(file.as_file_mut(), replayed.committed_len)
+                })?;
         }
         verify_standalone_log_identity(&dir_anchor, &canonical_dir, file.as_file(), &lock_path)?;
         Ok(Self::from_locked_replayed(dir, path, file, replayed))
@@ -820,23 +814,12 @@ impl<Item: Clone + Eq + Hash + ContextItemBytes + serde::Serialize + serde::de::
             self.max_line_bytes,
         )?;
         let raw_body = &line[..line.len().saturating_sub(1)];
-        match serde_json::from_slice::<ContextLogLine<Item>>(raw_body) {
-            Ok(ContextLogLine::Entry {
-                format_version: decoded_version,
-                id: decoded_id,
-                context: decoded_ctx,
-            }) => ensure_round_trip_matches(
-                (decoded_version, decoded_id, &decoded_ctx)
-                    == (FormatVersion::CURRENT, id, context),
-            )?,
-            Ok(_) => {
-                return Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch));
-            }
-            Err(_) => {
-                return Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripDecodeFailed));
-            }
-        }
-        self.append(&line)?;
+        verify_context_entry_round_trip(
+            serde_json::from_slice::<ContextLogLine<Item>>(raw_body),
+            id,
+            context,
+        )
+        .and_then(|()| self.append(&line))?;
         drop(self.persisted_entries.insert(id, context.clone()));
         self.persisted_index.entry(hash).or_default().push(id);
         Ok(())
@@ -1199,18 +1182,55 @@ where
     E: From<StoreError>,
     F: FnOnce(&Path, &EventLogSnapshot, &ContextStore<Item>) -> Result<(), E>,
 {
-    let replayed = open_and_replay_existing_session_logs_for_dir::<Item>(dir).map_err(E::from)?;
-    let snapshot = replayed.replayed_events.events.snapshot();
-    guard(&replayed.canonical_dir, &snapshot, &replayed.replayed_contexts.store)?;
-    materialize_prepared_session_logs_for_dir(
-        replayed,
-        temp_id,
-        before_context_create,
-        sync_dir,
-        truncate,
-        remove,
-    )
-    .map_err(E::from)
+    open_and_replay_existing_session_logs_for_dir::<Item>(dir)
+        .map_err(E::from)
+        .and_then(|replayed| {
+            let snapshot = replayed.replayed_events.events.snapshot();
+            guard(&replayed.canonical_dir, &snapshot, &replayed.replayed_contexts.store)
+                .map(|()| replayed)
+        })
+        .and_then(|replayed| {
+            materialize_prepared_session_logs_for_dir(
+                replayed,
+                temp_id,
+                before_context_create,
+                sync_dir,
+                truncate,
+                remove,
+            )
+            .map_err(E::from)
+        })
+}
+
+fn finish_session_logs_commit_for_dir<Item, E>(
+    prepared: PreparedSessionLogs<Item>,
+    commit_res: Result<(), E>,
+    primary_store_kind: Option<crate::StoreErrorKind>,
+    commit_remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+    sync_dir: &mut dyn FnMut(&DirAnchor, &Path) -> Result<(), StoreError>,
+) -> Result<(FileEventLogStore, FileContextLog<Item>, ContextStore<Item>), E>
+where
+    Item: Clone + Eq + Hash + ContextItemBytes + serde::de::DeserializeOwned,
+    E: From<StoreError>,
+{
+    if let Err(err) = commit_res {
+        return Err(
+            match prepared.pair.rollback_created_with(
+                &prepared.dir_anchor,
+                &prepared.canonical_dir,
+                &prepared.event_path,
+                &prepared.context_path,
+                commit_remove,
+                sync_dir,
+            ) {
+                Ok(()) => err,
+                Err(phase) => {
+                    E::from(StoreError::RollbackFailed { primary: primary_store_kind, phase })
+                }
+            },
+        );
+    }
+    Ok(prepared.into_stores())
 }
 
 #[expect(
@@ -1235,7 +1255,7 @@ where
     C: FnOnce(&Path, &dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
     RB: FnOnce(T) -> Result<(), E>,
 {
-    let prepared = prepare_session_logs_with_hook_and_ops_for_dir(
+    prepare_session_logs_with_hook_and_ops_for_dir(
         dir,
         temp_id,
         guard,
@@ -1243,46 +1263,37 @@ where
         sync_dir,
         truncate,
         remove,
-    )?;
-    let verify_logs = || prepared.verify_identities();
-    let (commit_res, primary_store_kind) = match commit(&prepared.canonical_dir, &verify_logs) {
-        Ok(committed) => match prepared.verify_identities() {
-            Ok(()) => {
-                drop(committed);
-                (Ok(()), None)
-            }
-            Err(verify_err) => {
-                let kind = verify_err.kind();
-                let err = match rollback_commit(committed) {
-                    Ok(()) => E::from(verify_err),
-                    Err(_) => E::from(StoreError::RollbackFailed {
-                        primary: Some(kind),
-                        phase: StoreRollbackPhase::CommitRollback,
-                    }),
-                };
-                (Err(err), Some(kind))
-            }
-        },
-        Err(err) => (Err(err), None),
-    };
-    if let Err(err) = commit_res {
-        return Err(
-            match prepared.pair.rollback_created_with(
-                &prepared.dir_anchor,
-                &prepared.canonical_dir,
-                &prepared.event_path,
-                &prepared.context_path,
-                commit_remove,
-                sync_dir,
-            ) {
-                Ok(()) => err,
-                Err(phase) => {
-                    E::from(StoreError::RollbackFailed { primary: primary_store_kind, phase })
+    )
+    .and_then(|prepared| {
+        let verify_logs = || prepared.verify_identities();
+        let (commit_res, primary_store_kind) = match commit(&prepared.canonical_dir, &verify_logs) {
+            Ok(committed) => match prepared.verify_identities() {
+                Ok(()) => {
+                    drop(committed);
+                    (Ok(()), None)
+                }
+                Err(verify_err) => {
+                    let kind = verify_err.kind();
+                    let err = match rollback_commit(committed) {
+                        Ok(()) => E::from(verify_err),
+                        Err(_) => E::from(StoreError::RollbackFailed {
+                            primary: Some(kind),
+                            phase: StoreRollbackPhase::CommitRollback,
+                        }),
+                    };
+                    (Err(err), Some(kind))
                 }
             },
-        );
-    }
-    Ok(prepared.into_stores())
+            Err(err) => (Err(err), None),
+        };
+        finish_session_logs_commit_for_dir(
+            prepared,
+            commit_res,
+            primary_store_kind,
+            commit_remove,
+            sync_dir,
+        )
+    })
 }
 
 impl SessionPersistence<OsTempIdPort> {
@@ -1714,6 +1725,27 @@ fn ensure_round_trip_matches(matches: bool) -> Result<(), StoreError> {
         Ok(())
     } else {
         Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch))
+    }
+}
+
+fn verify_context_entry_round_trip<Item: Eq>(
+    decoded: Result<ContextLogLine<Item>, serde_json::Error>,
+    expected_id: ContextId,
+    expected_context: &Context<Item>,
+) -> Result<(), StoreError> {
+    match decoded {
+        Ok(ContextLogLine::Entry {
+            format_version: decoded_version,
+            id: decoded_id,
+            context: decoded_ctx,
+        }) => ensure_round_trip_matches(
+            (decoded_version, decoded_id, &decoded_ctx)
+                == (FormatVersion::CURRENT, expected_id, expected_context),
+        ),
+        Ok(ContextLogLine::Watermark { .. }) => {
+            Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripMismatch))
+        }
+        Err(_) => Err(StoreError::InvalidRecord(InvalidRecordReason::RoundTripDecodeFailed)),
     }
 }
 

@@ -313,19 +313,13 @@ impl ManualClock {
     /// and return the new [`MonotonicInstant`].
     #[must_use]
     pub fn advance_millis(&self, delta_ms: u64) -> MonotonicInstant {
-        let mut current = self.now_ms.load(Ordering::Acquire);
-        loop {
+        let mut updated = 0u64;
+        let _ = self.now_ms.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             let next = current.saturating_add(delta_ms);
-            match self.now_ms.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return MonotonicInstant::from_millis(next),
-                Err(observed) => current = observed,
-            }
-        }
+            updated = next;
+            Some(next)
+        });
+        MonotonicInstant::from_millis(updated)
     }
 
     /// Advance the virtual clock by `duration` (rounding non-zero sub-millisecond

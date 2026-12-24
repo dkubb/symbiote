@@ -184,6 +184,36 @@ pub(super) enum BoundedLine {
     IncompleteTrailing,
 }
 
+#[cfg(not(test))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches cfg(test) sibling that returns Err for TrailingLinePolicy::FailClosed"
+)]
+const fn handle_incomplete_trailing(
+    policy: TrailingLinePolicy,
+    _artifact: PersistedArtifactKind,
+    _line_num: usize,
+) -> Result<BoundedLine, StoreError> {
+    let TrailingLinePolicy::IgnoreIncomplete = policy;
+    Ok(BoundedLine::IncompleteTrailing)
+}
+
+#[cfg(test)]
+const fn handle_incomplete_trailing(
+    policy: TrailingLinePolicy,
+    artifact: PersistedArtifactKind,
+    line_num: usize,
+) -> Result<BoundedLine, StoreError> {
+    match policy {
+        TrailingLinePolicy::IgnoreIncomplete => Ok(BoundedLine::IncompleteTrailing),
+        TrailingLinePolicy::FailClosed => Err(StoreError::CorruptLog {
+            artifact,
+            reason: CorruptLogReason::TruncatedLine,
+            line: Some(line_num),
+        }),
+    }
+}
+
 pub(super) fn read_bounded_line(
     reader: &mut dyn BufRead,
     artifact: PersistedArtifactKind,
@@ -208,15 +238,7 @@ pub(super) fn read_bounded_line(
         });
     }
     if !buf.ends_with(b"\n") {
-        return match trailing_policy {
-            TrailingLinePolicy::IgnoreIncomplete => Ok(BoundedLine::IncompleteTrailing),
-            #[cfg(test)]
-            TrailingLinePolicy::FailClosed => Err(StoreError::CorruptLog {
-                artifact,
-                reason: CorruptLogReason::TruncatedLine,
-                line: Some(line_num),
-            }),
-        };
+        return handle_incomplete_trailing(trailing_policy, artifact, line_num);
     }
     let _ = buf.pop();
     Ok(BoundedLine::Complete(buf))
@@ -460,26 +482,27 @@ pub(super) fn encode_rejected_line_bounded(
     job_report_cursor: Option<(JobId, JobReportCursor)>,
     max_line_bytes: usize,
 ) -> Result<(String, Vec<u8>), StoreError> {
-    match encode_jsonl_line(
-        &EventLogLineRef::Rejected {
-            format_version: FormatVersion::CURRENT,
-            id,
-            reason,
-            job_report_cursor,
-        },
-        max_line_bytes,
-    ) {
+    encode_rejected_line_bounded_with(reason, &mut |slice| {
+        encode_jsonl_line(
+            &EventLogLineRef::Rejected {
+                format_version: FormatVersion::CURRENT,
+                id,
+                reason: slice,
+                job_report_cursor,
+            },
+            max_line_bytes,
+        )
+    })
+}
+
+pub(super) fn encode_rejected_line_bounded_with(
+    reason: &str,
+    encode: &mut dyn FnMut(&str) -> Result<Vec<u8>, StoreError>,
+) -> Result<(String, Vec<u8>), StoreError> {
+    match encode(reason) {
         Ok(line) => Ok((reason.to_owned(), line)),
         Err(StoreError::RecordTooLarge { .. }) if !reason.is_empty() => {
-            let empty_line = encode_jsonl_line(
-                &EventLogLineRef::Rejected {
-                    format_version: FormatVersion::CURRENT,
-                    id,
-                    reason: "",
-                    job_report_cursor,
-                },
-                max_line_bytes,
-            )?;
+            let empty_line = encode("")?;
             let mut low = 0usize;
             let mut high = reason.len();
             let mut best_end = 0usize;
@@ -490,15 +513,7 @@ pub(super) fn encode_rejected_line_bounded(
                 if cut == low {
                     break;
                 }
-                match encode_jsonl_line(
-                    &EventLogLineRef::Rejected {
-                        format_version: FormatVersion::CURRENT,
-                        id,
-                        reason: &reason[..cut],
-                        job_report_cursor,
-                    },
-                    max_line_bytes,
-                ) {
+                match encode(&reason[..cut]) {
                     Ok(line) => {
                         best_end = cut;
                         best_line = line;

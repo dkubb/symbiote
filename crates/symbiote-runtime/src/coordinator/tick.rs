@@ -345,25 +345,8 @@ where
     }
 
     fn drain_cancelled_session_job(&mut self) -> Result<Option<TickOutcome>, RuntimeError> {
-        let next_action = {
-            let view = self.persisted.view();
-            view.sessions().into_iter().filter(|s| s.status == SessionStatus::Cancelled).find_map(
-                |s| {
-                    view.session_open_jobs(s.session_id).into_iter().find_map(|job_id| {
-                        view.job(job_id).and_then(|rec| match rec.phase() {
-                            JobPhase::Created => Some((job_id, false)),
-                            JobPhase::Submitted | JobPhase::Running
-                                if !rec.is_cancel_requested() =>
-                            {
-                                Some((job_id, true))
-                            }
-                            _ => None,
-                        })
-                    })
-                },
-            )
-        };
-        let Some((job, request_cancel)) = next_action else {
+        let Some((job, request_cancel)) = next_cancelled_session_job_action(self.persisted.view())
+        else {
             return Ok(None);
         };
         if request_cancel {
@@ -831,4 +814,20 @@ where
             }
         }
     }
+}
+
+fn next_cancelled_session_job_action(
+    view: symbiote_kernel::ExecutionView<'_>,
+) -> Option<(JobId, bool)> {
+    view.sessions().into_iter().filter(|s| s.status == SessionStatus::Cancelled).find_map(|s| {
+        view.session_open_jobs(s.session_id).into_iter().find_map(|job_id| {
+            view.job(job_id).and_then(|rec| match rec.phase() {
+                JobPhase::Created => Some((job_id, false)),
+                JobPhase::Submitted | JobPhase::Running if !rec.is_cancel_requested() => {
+                    Some((job_id, true))
+                }
+                _ => None,
+            })
+        })
+    })
 }

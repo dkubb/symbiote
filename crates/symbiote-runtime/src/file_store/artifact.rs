@@ -278,11 +278,11 @@ impl FileArtifactStore<OsTempIdPort> {
 }
 
 fn initialize_writable_artifact_dir(dir: &Path, owner_id: u32) -> Result<(usize, u64), StoreError> {
-    ensure_session_dir(dir)?;
-    check_artifact_directory_health_path(dir)?;
-    let _swept = sweep_stale_temp_files(dir, owner_id)?;
-    sync_dir(dir)?;
-    scan_directory_usage(dir)
+    ensure_session_dir(dir)
+        .and_then(|()| check_artifact_directory_health_path(dir))
+        .and_then(|()| sweep_stale_temp_files(dir, owner_id))
+        .and_then(|_swept| sync_dir(dir))
+        .and_then(|()| scan_directory_usage(dir))
 }
 
 fn check_artifact_directory_health_path(dir: &Path) -> Result<(), StoreError> {
