@@ -46,7 +46,7 @@ or specialized mirror, bridged to runtime code via tests and DST).
 ## 3. TCB Boundaries
 
 - **`verin` kernel (`https://github.com/dkubb/verin.git`, rev
-    `125026ed390ff25d6d20344377719a699ed61cb8`):** Refinement constructors and
+    `6a709cfaeda9e2b112aa8e8ffa59f2bd6740c41d`):** Refinement constructors and
     Verus `#[verifier::type_invariant]` bindings come from `verin`, audited in
     `dkubb/verin` (`docs/verification.md`).
 - **Rust standard library and `vstd`:** Standard Verus runtime and `alloc`
