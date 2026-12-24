@@ -9,6 +9,9 @@ mod cli_stop_contract;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/gemini_chaos.rs"]
 mod gemini_chaos;
+#[cfg(all(feature = "adapters", unix))]
+#[path = "sim_scenarios/runner_contract.rs"]
+mod runner_contract;
 #[cfg(feature = "adapters")]
 #[path = "sim_scenarios/transport_contract.rs"]
 mod transport_contract;
