@@ -19,30 +19,15 @@ pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 /// Environment variable overriding the coverage toolchain for `cargo xtask coverage`.
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
 
-/// Checked-in 4-axis workspace coverage regression floor calibrated to the
-/// Linux CI baseline after upgrading `verin` to `6a709cfae` (-10 regions,
-/// -10 functions, -10 lines, -1 branch from the prior 616-620 / 18 / 198-204 /
-/// 48-51 baseline; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
-///
-/// Ratchet these missed-count limits downward whenever coverage improves.
-#[cfg(target_os = "linux")]
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(620, 10, 202, 53);
-
-/// Checked-in 4-axis workspace coverage regression floor on non-Linux hosts
-/// (ratcheted after upgrading `verin` to `6a709cfae`: 578 regions, 5 functions,
-/// 162 lines, 32 branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
-///
-/// Ratchet these missed-count limits downward whenever coverage improves.
-#[cfg(not(target_os = "linux"))]
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(584, 8, 168, 33);
+/// Checked-in 4-axis workspace coverage regression floor ratcheted to zero
+/// missed regions, functions, lines, and branches across both Linux and
+/// non-Linux hosts (`T-TEST-COVERAGE-100-BURNDOWN`).
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0, 0, 0, 0);
 
 /// Checked-in 4-axis standalone `xtask` coverage regression floor ratcheted to
-/// the Wave 8c baseline (3,197 regions, 295 functions, 2,272 lines, 1,200
-/// branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
-///
-/// Ratchet these missed-count limits downward whenever `xtask` coverage improves.
-pub const XTASK_COVERAGE_FLOOR: CoverageFloor =
-    CoverageFloor::from_limits(3_210, 300, 2_285, 1_210);
+/// zero missed regions, functions, lines, and branches
+/// (`T-TEST-COVERAGE-100-BURNDOWN`).
+pub const XTASK_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0, 0, 0, 0);
 
 /// Maximum allowed slack below [`WORKSPACE_COVERAGE_FLOOR`] before
 /// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
