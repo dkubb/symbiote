@@ -295,7 +295,7 @@ fn is_executable_proptest_macro(mac: &syn::Macro) -> bool {
     is_proptest_path && token_stream_has_proptest_test_fn(mac.tokens.clone())
 }
 
-fn extend_upward_preceding_comments(lines: &[&str], first_line: usize) -> usize {
+pub(super) fn extend_upward_preceding_comments(lines: &[&str], first_line: usize) -> usize {
     let mut cur = first_line;
     while cur > 1 {
         let prev = lines[cur - 2].trim();
@@ -396,11 +396,8 @@ fn extract_scenario_tags_typed(line: &str) -> Vec<ScenarioTag> {
             start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
         let next_ok = end == bytes.len()
             || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-');
-        if prev_ok
-            && next_ok
-            && let Ok(tag) = ScenarioTag::parse_tag(m.as_str())
-        {
-            tags.push(tag);
+        if prev_ok && next_ok {
+            tags.extend(ScenarioTag::parse_tag(m.as_str()).ok());
         }
     }
     tags
@@ -469,9 +466,7 @@ pub(super) fn find_gherkin_implementation_leakage_in_step(step_text: &str) -> Op
 
     for m in ASCII_IDENT_RE.find_iter(step_text) {
         let token = m.as_str();
-        if let Some(caps) = FORBIDDEN_TEST_DOUBLE_PREFIX_RE.captures(token)
-            && let Some(prefix) = caps.get(1)
-        {
+        if let Some(prefix) = FORBIDDEN_TEST_DOUBLE_PREFIX_RE.find(token) {
             return Some(format!(
                 "test-double identifier `{token}` with forbidden prefix `{}`",
                 prefix.as_str()

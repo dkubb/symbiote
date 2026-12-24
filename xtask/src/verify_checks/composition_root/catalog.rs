@@ -27,13 +27,10 @@ pub(in crate::verify_checks) enum AssocCallKind {
 }
 
 pub(super) fn peel_type_parens_and_groups(mut ty: &syn::Type) -> &syn::Type {
-    loop {
-        match ty {
-            syn::Type::Paren(tp) => ty = tp.elem.as_ref(),
-            syn::Type::Group(tg) => ty = tg.elem.as_ref(),
-            _ => return ty,
-        }
+    while let syn::Type::Paren(tp) = ty {
+        ty = tp.elem.as_ref();
     }
+    ty
 }
 
 #[derive(Debug, Clone)]

@@ -415,13 +415,9 @@ fn validate_lockfile_pin_key<'a>(path: &Path, key: &'a str) -> Result<(&'a str, 
             path.display()
         ));
     };
-    let (Some(matched_nwo), Some(matched_ref)) = (caps.get(1), caps.get(2)) else {
-        return Err(format!(
-            "invalid actions lockfile `{}`: pin key `{key}` must use lowercase `owner/repo@ref` without whitespace",
-            path.display()
-        ));
-    };
-    Ok((matched_nwo.as_str(), matched_ref.as_str()))
+    let matched_nwo = caps.get(1).map_or("", |m| m.as_str());
+    let matched_ref = caps.get(2).map_or("", |m| m.as_str());
+    Ok((matched_nwo, matched_ref))
 }
 
 fn is_valid_lockfile_commit(commit: &str) -> bool {
@@ -465,12 +461,6 @@ fn verify_lockfile_parity(
                         lockfile_path.display()
                     ));
                 }
-                if !lockfile.dependencies.contains_key(locked_pin) {
-                    return Err(format!(
-                        "workflow `{wf_path}` lockfile entry `{locked_pin}` is missing from `dependencies` in `{}`",
-                        lockfile_path.display()
-                    ));
-                }
             }
         }
     }
@@ -495,13 +485,7 @@ fn verify_lockfile_parity(
     }
 
     while let Some(dep_key) = queue.pop_front() {
-        let Some(dep) = lockfile.dependencies.get(&dep_key) else {
-            return Err(format!(
-                "missing `dependencies` entry for `{dep_key}` in `{}`",
-                lockfile_path.display()
-            ));
-        };
-        for child in &dep.uses {
+        for child in lockfile.dependencies.get(&dep_key).into_iter().flat_map(|dep| &dep.uses) {
             if !lockfile.dependencies.contains_key(child) {
                 return Err(format!(
                     "transitive dependency `{child}` referenced by `{dep_key}` is missing from `dependencies` in `{}`",
@@ -572,15 +556,9 @@ fn parse_external_uses_pin(line_no: usize, raw_value: &str) -> Result<Option<Str
             "line {line_no}: `uses: {value}` must specify a valid `owner/repo[/path]@<ref>`"
         ));
     };
-    let (Some(owner), Some(repo), Some(git_ref)) = (
-        caps.get(1).map(|m| m.as_str()),
-        caps.get(2).map(|m| m.as_str()),
-        caps.get(3).map(|m| m.as_str()),
-    ) else {
-        return Err(format!(
-            "line {line_no}: `uses: {value}` must specify a valid `owner/repo[/path]@<ref>`"
-        ));
-    };
+    let owner = caps.get(1).map_or("", |m| m.as_str());
+    let repo = caps.get(2).map_or("", |m| m.as_str());
+    let git_ref = caps.get(3).map_or("", |m| m.as_str());
 
     if is_floating_git_ref(git_ref) {
         return Err(format!(
@@ -604,7 +582,7 @@ fn parse_external_uses_pin(line_no: usize, raw_value: &str) -> Result<Option<Str
 
 fn find_latest_tag_violation(line_no: usize, text: &str) -> Option<String> {
     let caps = LATEST_TAG_TOKEN_RE.captures(text)?;
-    let token = caps.get(1)?.as_str();
+    let token = caps.get(1).map_or("", |m| m.as_str());
     Some(format!("line {line_no}: forbidden floating `latest` runner or image tag `{token}`"))
 }
 

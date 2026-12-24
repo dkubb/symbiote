@@ -91,7 +91,7 @@ impl CfgExpr {
         }
     }
 
-    fn substitute(&self, atom: &str, value: bool) -> Self {
+    pub(super) fn substitute(&self, atom: &str, value: bool) -> Self {
         match self {
             Self::True => Self::True,
             Self::False => Self::False,
@@ -132,7 +132,7 @@ impl CfgExpr {
         }
     }
 
-    fn first_atom(&self) -> Option<String> {
+    pub(super) fn first_atom(&self) -> Option<String> {
         match self {
             Self::True | Self::False => None,
             Self::Atom(name) => Some(name.clone()),
@@ -209,8 +209,7 @@ fn path_unraw_single_ident(path: &syn::Path) -> Option<String> {
 }
 
 fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
-    if input.peek(syn::LitBool) {
-        let lit: syn::LitBool = input.parse()?;
+    if let Ok(lit) = input.parse::<syn::LitBool>() {
         return Ok(if lit.value { CfgExpr::True } else { CfgExpr::False });
     }
     let path: syn::Path = input.parse()?;
@@ -230,9 +229,7 @@ fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
         }
         if single_ident.as_deref() == Some("not") {
             let inner = parse_cfg_expr(&content)?;
-            if content.peek(syn::Token![,]) {
-                let _comma: syn::Token![,] = content.parse()?;
-            }
+            let _comma = content.parse::<syn::Token![,]>();
             if !content.is_empty() {
                 return Err(content.error("expected single predicate inside `not(...)`"));
             }
@@ -241,10 +238,8 @@ fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
         let raw: TokenStream = content.parse()?;
         return Ok(CfgExpr::Atom(format!("{key}({raw})")));
     }
-    if input.peek(syn::Token![=]) {
-        let _eq: syn::Token![=] = input.parse()?;
-        if input.peek(syn::LitStr) {
-            let lit: syn::LitStr = input.parse()?;
+    if input.parse::<syn::Token![=]>().is_ok() {
+        if let Ok(lit) = input.parse::<syn::LitStr>() {
             return Ok(CfgExpr::Atom(format!("{key}={:?}", lit.value())));
         }
         let mut raw = Vec::new();
@@ -264,9 +259,7 @@ fn parse_cfg_expr(input: syn::parse::ParseStream<'_>) -> syn::Result<CfgExpr> {
 pub(super) fn parse_cfg_expr_tokens(tokens: TokenStream) -> Option<CfgExpr> {
     let parser = |input: syn::parse::ParseStream<'_>| -> syn::Result<CfgExpr> {
         let expr = parse_cfg_expr(input)?;
-        if input.peek(syn::Token![,]) {
-            let _comma: syn::Token![,] = input.parse()?;
-        }
+        let _comma = input.parse::<syn::Token![,]>();
         if !input.is_empty() {
             return Err(input.error("unexpected trailing tokens in `cfg` predicate"));
         }
@@ -279,8 +272,7 @@ pub(super) fn parse_cfg_attr_args(tokens: TokenStream) -> Option<(CfgExpr, Vec<s
     let parser = |input: syn::parse::ParseStream<'_>| -> syn::Result<(CfgExpr, Vec<syn::Meta>)> {
         let pred = parse_cfg_expr(input)?;
         let mut metas = Vec::new();
-        while input.peek(syn::Token![,]) {
-            let _comma: syn::Token![,] = input.parse()?;
+        while input.parse::<syn::Token![,]>().is_ok() {
             if input.is_empty() {
                 break;
             }
@@ -355,14 +347,12 @@ fn eval_concat_literal_tokens(tokens: &[TokenTree], allow_concat_literals: bool)
         }
         if allow_concat_literals && let Ok(lit) = syn::parse2::<syn::Lit>(single) {
             return match lit {
-                syn::Lit::Str(s) => Some(s.value()),
                 syn::Lit::Char(c) => Some(c.value().to_string()),
                 syn::Lit::Int(i) => Some(
                     i.base10_parse::<u128>()
                         .map_or_else(|_| i.base10_digits().to_owned(), |v| v.to_string()),
                 ),
                 syn::Lit::Float(f) => Some(f.base10_digits().to_owned()),
-                syn::Lit::Bool(b) => Some(b.value.to_string()),
                 _ => None,
             };
         }

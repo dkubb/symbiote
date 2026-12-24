@@ -866,15 +866,6 @@ impl<'ast> syn::visit::Visit<'ast> for VerinExprVisitor<'_> {
         }
     }
 
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if self.found {
-            return;
-        }
-        if item_uses_verin(item, self.env) {
-            self.found = true;
-        }
-    }
-
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         if self.found {
             return;

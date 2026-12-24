@@ -194,10 +194,8 @@ pub(super) fn extract_inline_backtick_spans(line: &str) -> Vec<(usize, usize, &s
 
 fn extract_cargo_xtask_subcommands(text: &str) -> Vec<&str> {
     let mut cmds = Vec::new();
-    for caps in CARGO_XTASK_SUBCOMMAND_RE.captures_iter(text) {
-        let Some(token_match) = caps.get(1) else {
-            continue;
-        };
+    for token_match in CARGO_XTASK_SUBCOMMAND_RE.captures_iter(text).filter_map(|caps| caps.get(1))
+    {
         let raw_token = token_match.as_str().trim_end_matches([';', ',', ')', ']', '.']);
         if raw_token.is_empty()
             || raw_token.starts_with('-')
@@ -259,8 +257,7 @@ fn has_planned_annotation_in_sentence(
 
     let mut parts: Vec<&str> = Vec::new();
 
-    if prefix_start == 0 && !line.trim_start().starts_with('|') && !starts_markdown_list_item(line)
-    {
+    if prefix_start == 0 && !starts_markdown_list_item(line) {
         let mut back_parts: Vec<&str> = Vec::new();
         let mut cur = line_idx;
         while cur > 0 {

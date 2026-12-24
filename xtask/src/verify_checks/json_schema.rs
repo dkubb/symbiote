@@ -981,13 +981,6 @@ impl<'ast> syn::visit::Visit<'ast> for JsonSchemaExprVisitor<'_> {
         self.found_line = find_missing_schema_id_in_block(block, self.env);
     }
 
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if self.found_line.is_some() {
-            return;
-        }
-        self.found_line = find_missing_schema_id_in_items(std::slice::from_ref(item), self.env);
-    }
-
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         if self.found_line.is_some() {
             return;

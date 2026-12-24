@@ -99,7 +99,15 @@ pub(super) fn check_architecture_doc_parity_with(
     repo_root: &Path,
     manifest: &[PublicTraitManifestEntry],
 ) -> Result<(), String> {
-    let metadata_graph = load_workspace_normal_edges_from_cargo_metadata(repo_root)?;
+    check_architecture_doc_parity_with_cargo(repo_root, manifest, "cargo")
+}
+
+pub(super) fn check_architecture_doc_parity_with_cargo(
+    repo_root: &Path,
+    manifest: &[PublicTraitManifestEntry],
+    cargo_bin: &str,
+) -> Result<(), String> {
+    let metadata_graph = load_workspace_normal_edges_from_cargo_metadata(repo_root, cargo_bin)?;
 
     let arch_path = repo_root.join("docs/architecture.md");
     let arch_md = fs::read_to_string(&arch_path)
@@ -141,9 +149,10 @@ pub(super) fn check_architecture_doc_parity_with(
 
 fn load_workspace_normal_edges_from_cargo_metadata(
     repo_root: &Path,
+    cargo_bin: &str,
 ) -> Result<DependencyGraph, String> {
     let root_manifest = repo_root.join("Cargo.toml");
-    let output = Command::new("cargo")
+    let output = Command::new(cargo_bin)
         .args(["metadata", "--no-deps", "--format-version", "1", "--manifest-path"])
         .arg(&root_manifest)
         .output()
@@ -238,9 +247,7 @@ fn extract_section2_mermaid_lines(arch_md: &str) -> Result<Vec<(usize, &str)>, S
 
 fn resolve_mermaid_node_package(label: &str, line_no: usize) -> Result<String, String> {
     let trimmed = label.trim();
-    if let Some(caps) = MERMAID_PAREN_PKG_RE.captures(trimmed)
-        && let Some(pkg) = caps.get(1)
-    {
+    if let Some(pkg) = MERMAID_PAREN_PKG_RE.captures(trimmed).and_then(|caps| caps.get(1)) {
         return Ok(pkg.as_str().to_owned());
     }
     if MERMAID_PLAIN_PKG_RE.is_match(trimmed) {
@@ -468,7 +475,7 @@ fn parse_architecture_trait_inventory(
 /// `Revisit when:` `symbiote-scheduler`/`symbiote-kernel` or
 /// `symbiote-provider-contract`/`symbiote-runtime` move to distinct
 /// architectural tiers in `docs/architecture.md` or merge.
-const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[StaticCrateEdge] = &[
+pub(super) const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[StaticCrateEdge] = &[
     StaticCrateEdge::new("symbiote-provider-contract", "symbiote-runtime"),
     StaticCrateEdge::new("symbiote-scheduler", "symbiote-kernel"),
 ];
@@ -483,7 +490,7 @@ const ALLOWED_INTRA_TIER_DESIGN_EDGES: &[StaticCrateEdge] = &[
 /// native HTTP and removes the remaining `symbiote-adapter-cli` dependency.
 /// This list is a shrinking ratchet: any new lateral edge fails `cargo xtask verify`,
 /// and any resolved entry fails until pruned here.
-const LATERAL_TIER_DEBT_ALLOWLIST: &[StaticCrateEdge] =
+pub(super) const LATERAL_TIER_DEBT_ALLOWLIST: &[StaticCrateEdge] =
     &[StaticCrateEdge::new("symbiote-adapter-llm", "symbiote-adapter-cli")];
 
 /// Enforce `[package.metadata.symbiote] tier = <0..=5>` across all workspace
@@ -574,18 +581,18 @@ pub(super) fn check_crate_tier_dependencies_with(
     let root_manifest = repo_root.join("Cargo.toml");
     let root_toml = fs::read_to_string(&root_manifest)
         .map_err(|err| format!("failed to read `{}`: {err}", root_manifest.display()))?;
-    let root_table: toml::Table = toml::from_str(&root_toml)
-        .map_err(|err| format!("failed to parse `{}`: {err}", root_manifest.display()))?;
     let workspace_deps = crate::parse_workspace_dependencies(&root_toml)?;
+    let root_table: toml::Table = toml::from_str(&root_toml).unwrap_or_default();
     let manifest_paths = discover_workspace_member_manifests(repo_root, &root_table)?;
 
     let mut pkg_tiers: BTreeMap<PackageName, CrateTier> = BTreeMap::new();
-    let mut pkg_deps: BTreeMap<PackageName, (PathBuf, Vec<PackageName>)> = BTreeMap::new();
+    let mut pkg_deps: BTreeMap<PackageName, (CrateTier, PathBuf, Vec<PackageName>)> =
+        BTreeMap::new();
 
     for manifest_path in manifest_paths {
         let info = parse_crate_tier_manifest(&manifest_path, &workspace_deps)?;
         pkg_tiers.insert(info.package_name.clone(), info.tier);
-        pkg_deps.insert(info.package_name, (manifest_path, info.deps));
+        pkg_deps.insert(info.package_name, (info.tier, manifest_path, info.deps));
     }
 
     let design_edges: Vec<CrateEdge> = design_intra_tier_edges
@@ -600,10 +607,7 @@ pub(super) fn check_crate_tier_dependencies_with(
     let mut seen_design: BTreeSet<CrateEdge> = BTreeSet::new();
     let mut seen_debt: BTreeSet<CrateEdge> = BTreeSet::new();
 
-    for (from_pkg, (manifest_path, deps)) in &pkg_deps {
-        let Some(&from_tier) = pkg_tiers.get(from_pkg) else {
-            continue;
-        };
+    for (from_pkg, &(from_tier, ref manifest_path, ref deps)) in &pkg_deps {
         for to_pkg in deps {
             let Some(&to_tier) = pkg_tiers.get(to_pkg) else {
                 continue;

@@ -71,14 +71,11 @@ pub(crate) fn check_no_load_snapshot_unwrap_or_default(repo_root: &Path) -> Resu
     Ok(())
 }
 
-fn peel_parens_and_groups(mut expr: &syn::Expr) -> &syn::Expr {
-    loop {
-        match expr {
-            syn::Expr::Paren(paren) => expr = &paren.expr,
-            syn::Expr::Group(group) => expr = &group.expr,
-            _ => return expr,
-        }
+fn peel_parens(mut expr: &syn::Expr) -> &syn::Expr {
+    while let syn::Expr::Paren(paren) = expr {
+        expr = &paren.expr;
     }
+    expr
 }
 
 pub(super) fn find_load_snapshot_unwrap_or_default(source: &str) -> Result<Option<usize>, String> {
@@ -94,12 +91,12 @@ pub(super) fn find_load_snapshot_unwrap_or_default(source: &str) -> Result<Optio
             let outer_method = unraw_ident(&node.method);
             if matches!(outer_method.as_str(), "unwrap_or_default" | "unwrap_or" | "unwrap_or_else")
             {
-                let mut receiver = peel_parens_and_groups(&node.receiver);
+                let mut receiver = peel_parens(&node.receiver);
                 if let syn::Expr::MethodCall(ok_call) = receiver
                     && unraw_ident(&ok_call.method) == "ok"
                     && ok_call.args.is_empty()
                 {
-                    receiver = peel_parens_and_groups(&ok_call.receiver);
+                    receiver = peel_parens(&ok_call.receiver);
                 }
                 if let syn::Expr::MethodCall(load_call) = receiver
                     && unraw_ident(&load_call.method) == "load_snapshot"
@@ -137,7 +134,6 @@ fn is_state_fingerprint_self_ty(ty: &syn::Type) -> bool {
             .segments
             .last()
             .is_some_and(|seg| unraw_ident(&seg.ident) == "StateFingerprint"),
-        syn::Type::Group(group) => is_state_fingerprint_self_ty(&group.elem),
         syn::Type::Paren(paren) => is_state_fingerprint_self_ty(&paren.elem),
         _ => false,
     }
@@ -256,10 +252,10 @@ pub(crate) fn check_no_unbounded_process_helpers(repo_root: &Path) -> Result<(),
 }
 
 fn is_command_new_call(expr: &syn::Expr) -> Option<&syn::ExprCall> {
-    let syn::Expr::Call(call) = peel_parens_and_groups(expr) else {
+    let syn::Expr::Call(call) = peel_parens(expr) else {
         return None;
     };
-    let syn::Expr::Path(expr_path) = peel_parens_and_groups(&call.func) else {
+    let syn::Expr::Path(expr_path) = peel_parens(&call.func) else {
         return None;
     };
     let segments: Vec<String> =
@@ -276,7 +272,7 @@ fn is_command_new_call(expr: &syn::Expr) -> Option<&syn::ExprCall> {
 
 fn is_rooted_at_command_new(mut expr: &syn::Expr) -> bool {
     loop {
-        expr = peel_parens_and_groups(expr);
+        expr = peel_parens(expr);
         if is_command_new_call(expr).is_some() {
             return true;
         }
@@ -290,7 +286,7 @@ fn is_rooted_at_command_new(mut expr: &syn::Expr) -> bool {
 
 fn first_string_arg(call: &syn::ExprCall) -> Option<String> {
     let arg = call.args.first()?;
-    if let syn::Expr::Lit(expr_lit) = peel_parens_and_groups(arg)
+    if let syn::Expr::Lit(expr_lit) = peel_parens(arg)
         && let syn::Lit::Str(lit_str) = &expr_lit.lit
     {
         return Some(lit_str.value());

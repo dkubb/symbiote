@@ -336,31 +336,36 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
 
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
-    check_glossary_forbidden_synonyms(repo_root)?;
-    check_no_personal_paths(repo_root)?;
-    check_tests_before_proptests(repo_root)?;
-    check_external_test_layout(repo_root)?;
-    check_verus_feature_forwarding(repo_root)?;
-    check_verin_crates_enable_verus(repo_root)?;
-    check_no_load_snapshot_unwrap_or_default(repo_root)?;
-    check_no_oracle_fingerprint_sort(repo_root)?;
-    check_skills_artifacts(repo_root)?;
-    check_gherkin_scenario_tag_parity(repo_root)?;
-    check_gherkin_no_implementation_leakage(repo_root)?;
-    check_generic_json_schema_id(repo_root)?;
-    check_github_workflows_pinned(repo_root)?;
-    check_verin_pin_parity(repo_root)?;
-    check_port_parity(repo_root)?;
-    check_architecture_doc_parity(repo_root)?;
-    check_crate_tier_dependencies(repo_root)?;
-    check_composition_root_isolation(repo_root)?;
-    check_xtask_command_doc_parity(repo_root)?;
-    check_plan_yaml_provenance(repo_root)?;
-    check_constraint_provenance(repo_root)?;
-    check_doc_repo_path_references(repo_root)?;
-    check_no_direct_os_clock_or_sleep(repo_root)?;
-    check_verin_domain_backing(repo_root)?;
-    check_no_unbounded_process_helpers(repo_root)?;
+    let checks: [&dyn Fn() -> Result<(), String>; 25] = [
+        &|| check_glossary_forbidden_synonyms(repo_root),
+        &|| check_no_personal_paths(repo_root),
+        &|| check_tests_before_proptests(repo_root),
+        &|| check_external_test_layout(repo_root),
+        &|| check_verus_feature_forwarding(repo_root),
+        &|| check_verin_crates_enable_verus(repo_root),
+        &|| check_no_load_snapshot_unwrap_or_default(repo_root),
+        &|| check_no_oracle_fingerprint_sort(repo_root),
+        &|| check_skills_artifacts(repo_root),
+        &|| check_gherkin_scenario_tag_parity(repo_root),
+        &|| check_gherkin_no_implementation_leakage(repo_root),
+        &|| check_generic_json_schema_id(repo_root),
+        &|| check_github_workflows_pinned(repo_root),
+        &|| check_verin_pin_parity(repo_root),
+        &|| check_port_parity(repo_root),
+        &|| check_architecture_doc_parity(repo_root),
+        &|| check_crate_tier_dependencies(repo_root),
+        &|| check_composition_root_isolation(repo_root),
+        &|| check_xtask_command_doc_parity(repo_root),
+        &|| check_plan_yaml_provenance(repo_root),
+        &|| check_constraint_provenance(repo_root),
+        &|| check_doc_repo_path_references(repo_root),
+        &|| check_no_direct_os_clock_or_sleep(repo_root),
+        &|| check_verin_domain_backing(repo_root),
+        &|| check_no_unbounded_process_helpers(repo_root),
+    ];
+    for check in checks {
+        check()?;
+    }
     Ok(())
 }
 

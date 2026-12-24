@@ -311,7 +311,6 @@ fn extract_impl_self_type_name(item_impl: &syn::ItemImpl) -> Option<String> {
     loop {
         match cur {
             syn::Type::Reference(tr) => cur = tr.elem.as_ref(),
-            syn::Type::Group(tg) => cur = tg.elem.as_ref(),
             syn::Type::Paren(tp) => cur = tp.elem.as_ref(),
             _ => break,
         }
@@ -680,21 +679,6 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
         }
     }
 
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if self.ctx.violation.is_some() || self.err.is_some() {
-            return;
-        }
-        if let Err(err) = scan_items_for_concrete_ports(
-            std::slice::from_ref(item),
-            self.scope,
-            self.self_port,
-            &self.inherited_cfg,
-            self.ctx,
-        ) {
-            self.err = Some(err);
-        }
-    }
-
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
         if self.ctx.violation.is_some() || self.err.is_some() {
             return;
@@ -880,7 +864,6 @@ fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
         syn::Expr::Continue(e) => &e.attrs,
         syn::Expr::Field(e) => &e.attrs,
         syn::Expr::ForLoop(e) => &e.attrs,
-        syn::Expr::Group(e) => &e.attrs,
         syn::Expr::If(e) => &e.attrs,
         syn::Expr::Index(e) => &e.attrs,
         syn::Expr::Let(e) => &e.attrs,

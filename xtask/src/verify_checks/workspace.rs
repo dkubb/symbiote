@@ -84,6 +84,26 @@ fn is_workspace_excluded(rel_dir: &str, excludes: &[String]) -> bool {
     })
 }
 
+fn read_child_workspace_dirs(cur_dir: &Path) -> Result<Vec<String>, String> {
+    let entries = fs::read_dir(cur_dir)
+        .map_err(|err| format!("failed to read `{}`: {err}", cur_dir.display()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read workspace entry: {err}"))?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if matches!(name.as_str(), ".git" | "target" | ".tools" | "mutants.out") {
+            continue;
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
 fn expand_member_glob_segments(
     repo_root: &Path,
     cur_rel: &str,
@@ -101,38 +121,14 @@ fn expand_member_glob_segments(
     }
     if first == "**" {
         expand_member_glob_segments(repo_root, cur_rel, rest, out_dirs)?;
-        let entries = fs::read_dir(&cur_dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", cur_dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("failed to read workspace entry: {err}"))?;
-            if !entry.path().is_dir() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if matches!(name.as_str(), ".git" | "target" | ".tools" | "mutants.out") {
-                continue;
-            }
+        for name in read_child_workspace_dirs(&cur_dir)? {
             let next_rel = if cur_rel.is_empty() { name } else { format!("{cur_rel}/{name}") };
             expand_member_glob_segments(repo_root, &next_rel, segments, out_dirs)?;
         }
         return Ok(());
     }
     if first.contains('*') || first.contains('?') {
-        let entries = fs::read_dir(&cur_dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", cur_dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("failed to read workspace entry: {err}"))?;
-            if !entry.path().is_dir() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if matches!(name.as_str(), ".git" | "target" | ".tools" | "mutants.out") {
-                continue;
-            }
+        for name in read_child_workspace_dirs(&cur_dir)? {
             if glob_segment_matches(first, &name) {
                 let next_rel = if cur_rel.is_empty() { name } else { format!("{cur_rel}/{name}") };
                 expand_member_glob_segments(repo_root, &next_rel, rest, out_dirs)?;

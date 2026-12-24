@@ -43,7 +43,13 @@ pub(crate) fn check_verus_feature_forwarding(repo_root: &Path) -> Result<(), Str
         .map_err(|err| format!("failed to read `{}`: {err}", root_manifest.display()))?;
     let root_table: toml::Table = toml::from_str(&root_toml)
         .map_err(|err| format!("failed to parse `{}`: {err}", root_manifest.display()))?;
-    let workspace_deps = crate::parse_workspace_dependencies(&root_toml)?;
+    let workspace_deps = root_table
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|ws| ws.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
     let mut manifest_paths = discover_workspace_member_manifests(repo_root, &root_table)?;
     let xtask_manifest = repo_root.join("xtask/Cargo.toml");
     if xtask_manifest.is_file() && !manifest_paths.contains(&xtask_manifest) {

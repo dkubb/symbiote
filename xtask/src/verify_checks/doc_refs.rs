@@ -183,13 +183,12 @@ fn extract_cited_repo_paths_from_line(line: &str) -> Vec<&str> {
 }
 
 fn collect_markdown_link_repo_paths<'a>(segment: &'a str, out: &mut Vec<&'a str>) {
-    for caps in MARKDOWN_LINK_TARGET_RE.captures_iter(segment) {
-        if let Some(raw_target) = caps.get(1).map(|m| m.as_str())
-            && let Some(target) = normalize_markdown_link_repo_path(raw_target)
-        {
-            out.push(target);
-        }
-    }
+    out.extend(
+        MARKDOWN_LINK_TARGET_RE
+            .captures_iter(segment)
+            .filter_map(|caps| caps.get(1))
+            .filter_map(|m| normalize_markdown_link_repo_path(m.as_str())),
+    );
 }
 
 fn normalize_markdown_link_repo_path(raw: &str) -> Option<&str> {

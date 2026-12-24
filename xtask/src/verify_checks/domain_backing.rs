@@ -178,7 +178,10 @@ fn normalize_integer_backing_type(ty: &syn::Type) -> Option<&'static str> {
     if type_path.qself.is_some() {
         return None;
     }
-    let last = type_path.path.segments.last()?;
+    type_path.path.segments.last().and_then(normalize_type_path_segment)
+}
+
+fn normalize_type_path_segment(last: &syn::PathSegment) -> Option<&'static str> {
     let ident = unraw_ident(&last.ident);
     if ident == "NonZero" {
         let syn::PathArguments::AngleBracketed(args) = &last.arguments else {

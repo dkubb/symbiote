@@ -76,10 +76,7 @@ pub(crate) fn check_skills_artifacts(repo_root: &Path) -> Result<(), String> {
     subdirs.sort();
 
     for subdir in subdirs {
-        let dir_name = subdir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("non-UTF-8 skill directory `{}`", subdir.display()))?;
+        let dir_name = skill_dir_name(&subdir)?;
         if !SKILL_DIR_NAME_RE.is_match(dir_name) {
             return Err(format!(
                 "skill directory `{dir_name}` must start with `symbiote-` and use lowercase hyphenated names"
@@ -124,9 +121,7 @@ pub(crate) fn check_skills_artifacts(repo_root: &Path) -> Result<(), String> {
         }
         let content = fs::read_to_string(&md_file)
             .map_err(|err| format!("failed to read `{}`: {err}", md_file.display()))?;
-        let base_dir = md_file.parent().ok_or_else(|| {
-            format!("markdown file `{}` has no parent directory", md_file.display())
-        })?;
+        let base_dir = md_file.parent().unwrap_or(&skills_dir);
         for (line_num, target) in extract_relative_markdown_links(&content) {
             let resolved = base_dir.join(&target);
             if !resolved.exists() {
@@ -146,6 +141,13 @@ pub(crate) fn check_skills_artifacts(repo_root: &Path) -> Result<(), String> {
 pub(super) struct SkillFrontmatter {
     pub(super) name: String,
     pub(super) description: String,
+}
+
+pub(super) fn skill_dir_name(subdir: &Path) -> Result<&str, String> {
+    subdir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("non-UTF-8 skill directory `{}`", subdir.display()))
 }
 
 pub(super) fn parse_skill_frontmatter(markdown: &str) -> Result<SkillFrontmatter, String> {

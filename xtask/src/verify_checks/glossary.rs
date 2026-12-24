@@ -205,8 +205,8 @@ fn extract_const_u16_from_expr(expr: &syn::Expr) -> Result<u16, String> {
         return Err("expected call expression for `FormatVersion::CURRENT`".to_owned());
     };
     if let syn::Expr::Path(func_path) = call_expr.func.as_ref()
-        && let Some(last_seg) = func_path.path.segments.last()
-        && let syn::PathArguments::AngleBracketed(angle_args) = &last_seg.arguments
+        && let Some(syn::PathArguments::AngleBracketed(angle_args)) =
+            func_path.path.segments.last().map(|seg| &seg.arguments)
     {
         for arg in &angle_args.args {
             if let syn::GenericArgument::Const(syn::Expr::Lit(expr_lit)) = arg
@@ -367,9 +367,6 @@ pub(super) fn parse_glossary_forbidden_synonyms(
         let scope_map = map.entry(scope).or_default();
         for synonym in extract_backtick_tokens(cells[4]) {
             let lowered = synonym.to_ascii_lowercase();
-            if lowered.is_empty() {
-                continue;
-            }
             let entry = scope_map.entry(lowered).or_default();
             if !entry.iter().any(|existing| existing == canonical) {
                 entry.push(canonical.to_owned());

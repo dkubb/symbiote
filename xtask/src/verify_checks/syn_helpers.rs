@@ -251,25 +251,24 @@ pub(super) fn rewrite_dollar_crate_tokens(stream: TokenStream) -> TokenStream {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
-    while i < tokens.len() {
-        match &tokens[i..] {
-            [TokenTree::Punct(dollar), TokenTree::Ident(kw), ..]
-                if dollar.as_char() == '$' && unraw_ident(kw) == "crate" =>
-            {
-                out.push(TokenTree::Ident(kw.clone()));
-                i += 2;
-                continue;
-            }
-            [TokenTree::Group(group), ..] => {
-                let mut rebuilt = proc_macro2::Group::new(
-                    group.delimiter(),
-                    rewrite_dollar_crate_tokens(group.stream()),
-                );
-                rebuilt.set_span(group.span());
-                out.push(TokenTree::Group(rebuilt));
-            }
-            [tok, ..] => out.push(tok.clone()),
-            [] => break,
+    while let Some(tok) = tokens.get(i) {
+        if let (TokenTree::Punct(dollar), Some(TokenTree::Ident(kw))) = (tok, tokens.get(i + 1))
+            && dollar.as_char() == '$'
+            && unraw_ident(kw) == "crate"
+        {
+            out.push(TokenTree::Ident(kw.clone()));
+            i += 2;
+            continue;
+        }
+        if let TokenTree::Group(group) = tok {
+            let mut rebuilt = proc_macro2::Group::new(
+                group.delimiter(),
+                rewrite_dollar_crate_tokens(group.stream()),
+            );
+            rebuilt.set_span(group.span());
+            out.push(TokenTree::Group(rebuilt));
+        } else {
+            out.push(tok.clone());
         }
         i += 1;
     }
@@ -310,9 +309,7 @@ pub(crate) fn module_search_dirs(file: &Path, is_root_or_path_attr: bool) -> (Pa
     {
         return (parent.clone(), parent);
     }
-    if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str())
-        && !stem.is_empty()
-    {
+    if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) {
         return (parent.clone(), parent.join(stem));
     }
     (parent.clone(), parent)
@@ -327,9 +324,7 @@ pub(super) fn module_search_dirs_for_known_root(
     if is_root_or_path_attr || file_name == "mod.rs" {
         return (parent.clone(), parent);
     }
-    if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str())
-        && !stem.is_empty()
-    {
+    if let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) {
         return (parent.clone(), parent.join(stem));
     }
     (parent.clone(), parent)

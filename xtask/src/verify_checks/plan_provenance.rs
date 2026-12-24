@@ -46,6 +46,13 @@ struct ActivePlanDependent {
 /// globally unique across both files, and that archived tasks are `completed`
 /// with no non-completed dependents remaining in `plan.yaml`.
 pub(crate) fn check_plan_yaml_provenance(repo_root: &Path) -> Result<(), String> {
+    check_plan_yaml_provenance_with_git(repo_root, "git")
+}
+
+pub(super) fn check_plan_yaml_provenance_with_git(
+    repo_root: &Path,
+    git_bin: &str,
+) -> Result<(), String> {
     let plan_path = repo_root.join("plan.yaml");
     if !plan_path.is_file() {
         return Err(format!("missing plan manifest `{}`", plan_path.display()));
@@ -113,11 +120,11 @@ pub(crate) fn check_plan_yaml_provenance(repo_root: &Path) -> Result<(), String>
             _ => None,
         })
         .collect();
-    let is_shallow = is_git_shallow_repository(repo_root)?;
+    let is_shallow = is_git_shallow_repository(git_bin, repo_root)?;
     let ancestor_commits: BTreeSet<GitOid> = if is_shallow {
         BTreeSet::new()
     } else {
-        resolve_head_ancestor_oids_batch(repo_root, &syntax_valid_oids)?
+        resolve_head_ancestor_oids_batch(git_bin, repo_root, &syntax_valid_oids)?
     };
 
     for task in &completed {
@@ -239,13 +246,27 @@ fn parse_manifest_tasks(
     Ok(())
 }
 
-fn is_git_shallow_repository(repo_root: &Path) -> Result<bool, String> {
-    let output = Command::new("git")
+fn run_git_output(
+    git_bin: &str,
+    repo_root: &Path,
+    args: &[&str],
+    label: &str,
+) -> Result<std::process::Output, String> {
+    Command::new(git_bin)
         .arg("-C")
         .arg(repo_root)
-        .args(["rev-parse", "--is-shallow-repository"])
+        .args(args)
         .output()
-        .map_err(|err| format!("failed to run `git rev-parse --is-shallow-repository`: {err}"))?;
+        .map_err(|err| format!("failed to run `{label}`: {err}"))
+}
+
+fn is_git_shallow_repository(git_bin: &str, repo_root: &Path) -> Result<bool, String> {
+    let output = run_git_output(
+        git_bin,
+        repo_root,
+        &["rev-parse", "--is-shallow-repository"],
+        "git rev-parse --is-shallow-repository",
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -257,17 +278,22 @@ fn is_git_shallow_repository(repo_root: &Path) -> Result<bool, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
 }
 
-fn is_commit_ancestor_of_head(repo_root: &Path, oid: &GitOid) -> Result<bool, String> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["merge-base", "--is-ancestor", oid.as_str(), "HEAD"])
-        .status()
-        .map_err(|err| format!("failed to run `git merge-base --is-ancestor`: {err}"))?;
-    Ok(status.success())
+fn is_commit_ancestor_of_head(
+    git_bin: &str,
+    repo_root: &Path,
+    oid: &GitOid,
+) -> Result<bool, String> {
+    let output = run_git_output(
+        git_bin,
+        repo_root,
+        &["merge-base", "--is-ancestor", oid.as_str(), "HEAD"],
+        "git merge-base --is-ancestor",
+    )?;
+    Ok(output.status.success())
 }
 
 fn resolve_head_ancestor_oids_batch(
+    git_bin: &str,
     repo_root: &Path,
     oids: &[&GitOid],
 ) -> Result<BTreeSet<GitOid>, String> {
@@ -282,12 +308,7 @@ fn resolve_head_ancestor_oids_batch(
         return Ok(BTreeSet::new());
     }
 
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-list", "HEAD"])
-        .output()
-        .map_err(|err| format!("failed to run `git rev-list HEAD`: {err}"))?;
+    let output = run_git_output(git_bin, repo_root, &["rev-list", "HEAD"], "git rev-list HEAD")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("`git rev-list HEAD` failed: {}", stderr.trim()));
@@ -303,7 +324,7 @@ fn resolve_head_ancestor_oids_batch(
         let is_ancestor = if oid.as_str().len() == 40 {
             head_ancestors.contains(&oid.as_str().to_ascii_lowercase())
         } else {
-            is_commit_ancestor_of_head(repo_root, oid)?
+            is_commit_ancestor_of_head(git_bin, repo_root, oid)?
         };
         if is_ancestor {
             resolved.insert(oid.clone());

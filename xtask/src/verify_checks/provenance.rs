@@ -331,9 +331,7 @@ fn parse_preference_entry(
     let mut active_key: Option<(ProvenanceKey, usize)> = None;
     let mut active_fence: Option<(u8, usize)> = None;
     let mut unfenced_prose: Vec<&str> = Vec::new();
-    if let Some(&first_line) = entry_lines.first() {
-        unfenced_prose.push(first_line.trim());
-    }
+    unfenced_prose.extend(entry_lines.first().map(|line| line.trim()));
 
     for &line in entry_lines.iter().skip(1) {
         if let Some((fence_byte, fence_len)) = active_fence {
@@ -393,12 +391,11 @@ fn parse_preference_entry(
                 ProvenanceKey::EnforcementOwner => &mut enforcement_owner,
                 ProvenanceKey::RevisitWhen => &mut revisit_when,
             };
-            if let Some(existing) = slot.as_mut() {
-                if !existing.is_empty() {
-                    existing.push(' ');
-                }
-                existing.push_str(trimmed);
+            let existing = slot.get_or_insert_with(String::new);
+            if !existing.is_empty() {
+                existing.push(' ');
             }
+            existing.push_str(trimmed);
         } else {
             active_key = None;
             unfenced_prose.push(trimmed);
@@ -464,9 +461,7 @@ fn validate_single_preference_entry(
 }
 
 fn extract_preference_title(first_line: &str) -> String {
-    if let Some(caps) = PREFERENCE_BOLD_TITLE_RE.captures(first_line)
-        && let Some(title) = caps.get(1)
-    {
+    if let Some(title) = PREFERENCE_BOLD_TITLE_RE.captures(first_line).and_then(|c| c.get(1)) {
         return title.as_str().trim_end_matches(':').trim().to_owned();
     }
     first_line.trim_start_matches(['-', '*', ' ']).trim().chars().take(60).collect()
@@ -477,10 +472,10 @@ fn parse_preference_metadata_bullet(body: &str) -> Option<(ProvenanceKey, &str)>
     let normalized_key = caps
         .get(1)
         .or_else(|| caps.get(2))
-        .or_else(|| caps.get(3))?
-        .as_str()
+        .or_else(|| caps.get(3))
+        .map_or("", |m| m.as_str())
         .trim_matches(['`', '*', ' ']);
-    let raw_val = caps.get(4)?.as_str();
+    let raw_val = caps.get(4).map_or("", |m| m.as_str());
 
     let key = if normalized_key == "origin_task" {
         ProvenanceKey::OriginTask
@@ -546,6 +541,12 @@ fn validate_planned_task_id_pending(
     }
 }
 
+fn has_word_boundaries(bytes: &[u8], start: usize, end: usize) -> bool {
+    let prev_ok = start == 0 || !is_word_or_hyphen_char(bytes[start - 1]);
+    let next_ok = end == bytes.len() || !is_word_or_hyphen_char(bytes[end]);
+    prev_ok && next_ok
+}
+
 fn validate_planned_task_ids_in_text(
     path: &Path,
     start_line: usize,
@@ -555,15 +556,11 @@ fn validate_planned_task_ids_in_text(
 ) -> Result<(), String> {
     let bytes = text.as_bytes();
     for m in PLANNED_WORD_RE.find_iter(text) {
-        let start = m.start();
-        let end = m.end();
-        let prev_ok = start == 0 || !is_word_or_hyphen_char(bytes[start - 1]);
-        let next_ok = end == bytes.len() || !is_word_or_hyphen_char(bytes[end]);
-        if !prev_ok || !next_ok {
+        if !has_word_boundaries(bytes, m.start(), m.end()) {
             continue;
         }
         if let Some(task_id) = PLANNED_TASK_PAREN_RE
-            .captures(&text[end..])
+            .captures(&text[m.end()..])
             .and_then(|caps| caps.get(1))
             .map(|cap| cap.as_str().trim().trim_matches('`').trim())
             .filter(|id| !id.is_empty())
@@ -587,15 +584,11 @@ fn validate_enforcement_owner_status(
     let mut has_planned = false;
 
     for m in PLANNED_WORD_RE.find_iter(owner_val) {
-        let start = m.start();
-        let end = m.end();
-        let prev_ok = start == 0 || !is_word_or_hyphen_char(bytes[start - 1]);
-        let next_ok = end == bytes.len() || !is_word_or_hyphen_char(bytes[end]);
-        if !prev_ok || !next_ok {
+        if !has_word_boundaries(bytes, m.start(), m.end()) {
             continue;
         }
         let Some(task_id) = PLANNED_TASK_PAREN_RE
-            .captures(&owner_val[end..])
+            .captures(&owner_val[m.end()..])
             .and_then(|caps| caps.get(1))
             .map(|cap| cap.as_str().trim().trim_matches('`').trim())
             .filter(|id| !id.is_empty())
@@ -617,11 +610,7 @@ fn validate_enforcement_owner_status(
     }
 
     for m in CHECK_FN_NAME_RE.find_iter(owner_val) {
-        let start = m.start();
-        let end = m.end();
-        let prev_ok = start == 0 || !is_word_or_hyphen_char(bytes[start - 1]);
-        let next_ok = end == bytes.len() || !is_word_or_hyphen_char(bytes[end]);
-        if !prev_ok || !next_ok {
+        if !has_word_boundaries(bytes, m.start(), m.end()) {
             continue;
         }
         let check_name = m.as_str();
@@ -701,13 +690,15 @@ fn collect_check_calls_in_fn(
     }
     impl<'ast> Visit<'ast> for CheckCallVisitor {
         fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-            if let syn::Expr::Path(expr_path) = node.func.as_ref()
-                && let Some(last) = expr_path.path.segments.last()
-            {
-                let ident = unraw_ident(&last.ident);
-                if ident.starts_with("check_") {
-                    self.calls.insert(ident);
-                }
+            if let syn::Expr::Path(expr_path) = node.func.as_ref() {
+                self.calls.extend(
+                    expr_path
+                        .path
+                        .segments
+                        .last()
+                        .map(|last| unraw_ident(&last.ident))
+                        .filter(|ident| ident.starts_with("check_")),
+                );
             }
             visit::visit_expr_call(self, node);
         }
