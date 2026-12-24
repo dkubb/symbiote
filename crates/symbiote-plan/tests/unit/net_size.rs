@@ -60,3 +60,62 @@ mod task_capabilities {
         }
     }
 }
+
+mod gate_loop_net_size {
+    use crate::domain::MaxTaskTries;
+    use crate::net_size::GateLoopNetSize;
+
+    use super::*;
+
+    #[test]
+    fn sizes_gate_loop_nets_and_rejects_limit_overflows() {
+        let tries3 = MaxTaskTries::DEFAULT;
+        assert_eq!(
+            GateLoopNetSize::try_new(1, 0, 1, 1, tries3).map(|s| (
+                s.places(),
+                s.transitions(),
+                s.has_fork(),
+                s.has_join()
+            )),
+            Ok((8, 9, false, false))
+        );
+        assert_eq!(
+            GateLoopNetSize::try_new(2, 0, 2, 2, MaxTaskTries::ONE).map(|s| (
+                s.places(),
+                s.transitions(),
+                s.has_fork(),
+                s.has_join()
+            )),
+            Ok((10, 8, true, true))
+        );
+        assert_eq!(
+            GateLoopNetSize::try_new(10, 0, 65, 1, MaxTaskTries::ONE),
+            Err(NetSizeError::ForkOutputs(65))
+        );
+        assert_eq!(
+            GateLoopNetSize::try_new(10, 0, 1, 65, MaxTaskTries::ONE),
+            Err(NetSizeError::JoinInputs(65))
+        );
+        assert_eq!(
+            GateLoopNetSize::try_new(200, 0, 1, 1, tries3),
+            Err(NetSizeError::Transitions(1800))
+        );
+        assert_eq!(
+            GateLoopNetSize::try_new(100, 900, 1, 1, MaxTaskTries::ONE),
+            Err(NetSizeError::Places(1102))
+        );
+    }
+
+    #[test]
+    fn allocates_disjoint_work_gate_and_gate_pass_capabilities() {
+        if let Ok(size) = GateLoopNetSize::try_new(2, 1, 1, 1, MaxTaskTries::DEFAULT) {
+            let caps = size.attempt_capabilities();
+            assert_eq!(caps.len(), 6);
+            for (idx, (work, gate, pass)) in caps.into_iter().enumerate() {
+                assert_eq!(usize::from(work.as_u16()), 1001 + idx);
+                assert_eq!(usize::from(gate.as_u16()), 2025 + idx);
+                assert_eq!(usize::from(pass.as_u16()), 3049 + idx);
+            }
+        }
+    }
+}

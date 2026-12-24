@@ -442,6 +442,12 @@ pub(super) fn build_plan_router_with_base(
                     working_dir,
                 }
             }
+            TaskBindingBody::Gate(_) | TaskBindingBody::GatePass(_) => {
+                return Err(AppError::InvalidConfig {
+                    field: "gate_loop",
+                    detail: "gate-loop routing requires configured external gate policy".to_owned(),
+                });
+            }
         };
         steps.push(step);
     }

@@ -820,3 +820,91 @@ fn plan_11_task_binding_constrains_task_capabilities_to_1001_through_2024() -> T
 
     Ok(())
 }
+
+#[test]
+fn plan_12_gate_loop_compiles_acyclic_bounded_work_gates_feedback_net() -> TestResult {
+    use symbiote_petri::FireError;
+    use symbiote_plan::{
+        GATE_FAIL_GUARD, GATE_PASS_GUARD, GateRouteDecision, MaxTaskTries, TaskAttempt,
+        TaskTryNumber, WORK_DONE_GUARD, WorkOutcomeDecision, classify_gate_transition_outcome,
+        classify_work_transition_outcome, gate_capability_raw, gate_pass_capability_raw,
+    };
+
+    let graph = TaskGraph::try_new(vec![
+        PlanTask::new(TaskId::from_str("T-A")?, TaskTitle::from_str("Build")?, TaskStatus::Pending),
+        PlanTask::new(
+            TaskId::from_str("T-B")?,
+            TaskTitle::from_str("Deploy")?,
+            TaskStatus::Pending,
+        )
+        .with_depends_on(vec![TaskId::from_str("T-A")?]),
+    ])?;
+
+    let max_tries = MaxTaskTries::DEFAULT;
+    let compiled = graph.compile_with_gate_loop(PlanFilter::All, max_tries)?;
+    assert_eq!(compiled.gate_loop_max_tries(), Some(max_tries));
+    assert_eq!(compiled.workflow().net().transitions().len(), 18);
+    assert_eq!(compiled.workflow().net().places().len(), 15);
+    assert_eq!(gate_capability_raw(0), Some(2025));
+    assert_eq!(gate_pass_capability_raw(0), Some(3049));
+
+    let a_id = TaskId::from_str("T-A")?;
+    let b_id = TaskId::from_str("T-B")?;
+    let t1 = TaskTryNumber::FIRST;
+    let t2 = TaskTryNumber::try_from_u8(2).ok_or("t2")?;
+    let t3 = TaskTryNumber::try_from_u8(3).ok_or("t3")?;
+    assert_eq!(classify_work_transition_outcome(WORK_DONE_GUARD), WorkOutcomeDecision::RouteToGate);
+    assert_eq!(
+        classify_work_transition_outcome(GuardTag::const_new::<2>()),
+        WorkOutcomeDecision::HaltWithoutGate
+    );
+    assert_eq!(
+        classify_gate_transition_outcome(TaskAttempt::try_new(t1, max_tries)?, GATE_FAIL_GUARD),
+        GateRouteDecision::RetryNextAttempt(t2)
+    );
+    assert_eq!(
+        classify_gate_transition_outcome(TaskAttempt::try_new(t3, max_tries)?, GATE_FAIL_GUARD),
+        GateRouteDecision::HaltExhausted
+    );
+
+    let wf = compiled.workflow();
+    let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, WORK_DONE_GUARD));
+    let mut next_ev = 2u64;
+    let mut fire_one =
+        |marking: &mut symbiote_petri::Marking<ColoredToken<u64, u64>>, tr, tag| -> TestResult {
+            let ev = next_ev;
+            next_ev += 1;
+            *marking =
+                wf.fire(marking, tr, &[0], &ColoredToken::new(ev, ev, tag))?.marking().clone();
+            Ok(())
+        };
+
+    let w1 = compiled.work_binding_for_task(&a_id, t1).ok_or("a w1")?;
+    let g1 = compiled.gate_binding_for_task(&a_id, t1).ok_or("a g1")?;
+    let w2 = compiled.work_binding_for_task(&a_id, t2).ok_or("a w2")?;
+    let g2 = compiled.gate_binding_for_task(&a_id, t2).ok_or("a g2")?;
+    let p2 = compiled.gate_pass_binding_for_task(&a_id, t2).ok_or("a p2")?;
+    let deploy_work = compiled.work_binding_for_task(&b_id, t1).ok_or("b w1")?;
+    let deploy_gate = compiled.gate_binding_for_task(&b_id, t1).ok_or("b g1")?;
+    let deploy_pass = compiled.gate_pass_binding_for_task(&b_id, t1).ok_or("b p1")?;
+
+    // Try 1 fails gate -> routes to try 2 without enabling T-B.
+    fire_one(&mut marking, w1.transition_id(), WORK_DONE_GUARD)?;
+    fire_one(&mut marking, g1.transition_id(), GATE_FAIL_GUARD)?;
+    assert!(!wf.is_enabled(&marking, deploy_work.transition_id(), &[0]));
+
+    // Try 2 passes gate -> GatePass enables T-B -> T-B passes on try 1 -> root exit.
+    fire_one(&mut marking, w2.transition_id(), WORK_DONE_GUARD)?;
+    fire_one(&mut marking, g2.transition_id(), GATE_PASS_GUARD)?;
+    let w3_tr = compiled.work_binding_for_task(&a_id, t3).ok_or("a w3")?.transition_id();
+    assert!(matches!(
+        wf.fire(&marking, w3_tr, &[0], &ColoredToken::new(99, 99, WORK_DONE_GUARD)),
+        Err(FireError::GuardMismatch { .. })
+    ));
+    fire_one(&mut marking, p2.transition_id(), GATE_PASS_GUARD)?;
+    fire_one(&mut marking, deploy_work.transition_id(), WORK_DONE_GUARD)?;
+    fire_one(&mut marking, deploy_gate.transition_id(), GATE_PASS_GUARD)?;
+    fire_one(&mut marking, deploy_pass.transition_id(), GATE_PASS_GUARD)?;
+    assert_eq!(marking.count_at(wf.exit()), 1);
+    Ok(())
+}

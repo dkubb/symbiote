@@ -449,6 +449,12 @@ fn execute_compiled_plan_exact(
             PlanStepKind::Task => {
                 binding.task().map_or_default(|t| format!("task:{}", t.task_id().as_str()))
             }
+            PlanStepKind::Gate => {
+                binding.gate().map_or_default(|g| format!("gate:{}", g.task_id().as_str()))
+            }
+            PlanStepKind::GatePass => binding
+                .gate_pass()
+                .map_or_default(|p| format!("gate-pass:{}", p.task_id().as_str())),
         };
         let _ = worker.register_capability(cap_id, CapabilityBehavior::ok(delta));
     }

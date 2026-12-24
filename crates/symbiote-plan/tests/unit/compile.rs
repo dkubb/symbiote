@@ -600,7 +600,15 @@ mod compile_plan {
             let mut wired = connect_wires(list_wires(&chain, &links, size), size.transitions());
             damage(&mut wired);
             let bodies = list_bodies(&chain, &links, size);
-            assemble_compiled_plan(PlanFilter::All, &chain, size, wired, bodies)
+            assemble_compiled_plan(
+                PlanFilter::All,
+                &chain,
+                size.has_fork(),
+                size.has_join(),
+                None,
+                wired,
+                bodies,
+            )
         };
 
         assert!(assemble_with(|_| {}).is_ok());
@@ -697,5 +705,221 @@ mod bound_task {
                 }
             }
         }
+    }
+}
+
+mod gate_loop_compilation {
+    use symbiote_petri::FireError;
+
+    use crate::compile::{
+        BoundGate, BoundGatePass, TaskBinding, TaskBindingBody, TaskBindingError,
+    };
+    use crate::domain::{
+        FIRST_GATE_CAPABILITY_ID, FIRST_GATE_PASS_CAPABILITY_ID, GATE_FAIL_GUARD, GATE_PASS_GUARD,
+        LAST_GATE_CAPABILITY_ID, LAST_GATE_PASS_CAPABILITY_ID, MaxTaskTries, TaskAttempt,
+        TaskTryNumber, WORK_DONE_GUARD,
+    };
+
+    use super::*;
+
+    #[test]
+    fn compiles_diamond_gate_loop_routes_retries_and_blocks_dependents_on_failure() -> TestResult {
+        let graph = TaskGraph::try_new(vec![
+            make_task("T-A", TaskStatus::Pending, &[])?,
+            make_task("T-B", TaskStatus::Pending, &["T-A"])?,
+            make_task("T-C", TaskStatus::Pending, &["T-A"])?,
+            make_task("T-D", TaskStatus::Pending, &["T-C", "T-B"])?,
+        ])?;
+        let max_tries = MaxTaskTries::try_from_u8(2).ok_or("tries")?;
+        let compiled = graph.compile_with_gate_loop(PlanFilter::All, max_tries)?;
+        assert_eq!(compiled.gate_loop_max_tries(), Some(max_tries));
+        assert!(!compiled.has_plan_fork());
+        assert!(!compiled.has_plan_join());
+        // 4 tasks * 2 tries * 3 transitions = 24 transitions
+        assert_eq!(compiled.workflow().net().transitions().len(), 24);
+        assert_eq!(compiled.bindings().len(), 24);
+        // 2 endpoints + 4 dep edges + 4 * 2 * 2 internal places = 22 places
+        assert_eq!(compiled.workflow().net().places().len(), 22);
+
+        let a_id = id("T-A")?;
+        let t1 = TaskTryNumber::FIRST;
+        let t2 = TaskTryNumber::try_from_u8(2).ok_or("t2")?;
+        assert_eq!(compiled.bindings_for_task(&a_id).len(), 6);
+        let w1 = compiled.work_binding_for_task(&a_id, t1).ok_or("w1")?;
+        let g1 = compiled.gate_binding_for_task(&a_id, t1).ok_or("g1")?;
+        let p1 = compiled.gate_pass_binding_for_task(&a_id, t1).ok_or("p1")?;
+        let w2 = compiled.work_binding_for_task(&a_id, t2).ok_or("w2")?;
+        let g2 = compiled.gate_binding_for_task(&a_id, t2).ok_or("g2")?;
+        let p2 = compiled.gate_pass_binding_for_task(&a_id, t2).ok_or("p2")?;
+        assert_eq!(w1.kind(), PlanStepKind::Task);
+        assert_eq!(g1.kind(), PlanStepKind::Gate);
+        assert_eq!(p1.kind(), PlanStepKind::GatePass);
+        assert!(g1.gate().is_some());
+        assert!(p1.gate_pass().is_some());
+        assert_eq!(g1.task(), None);
+        assert_eq!(g1.title(), None);
+        assert_eq!(g1.description(), None);
+        assert_eq!(g1.status(), None);
+        assert_eq!(g1.depends_on(), []);
+        assert_eq!(g1.git_branch(), None);
+        assert_eq!(g1.git_worktree_path(), None);
+        assert_eq!(g1.assignee(), None);
+        assert_eq!(g1.gate_pass(), None);
+        assert_eq!(p1.gate(), None);
+        assert_eq!(w1.gate(), None);
+        assert_eq!(w1.gate_pass(), None);
+        assert_eq!(w1.attempt().map(|a| *a.try_number()), Some(t1));
+        assert_eq!(g2.attempt().map(|a| *a.try_number()), Some(t2));
+        assert_eq!(p2.attempt().map(|a| *a.try_number()), Some(t2));
+
+        // Drive T-A: W1(done=1) -> G1(fail=2) -> W2(done=1) -> G2(pass=1) -> Pass2(1)
+        let wf = compiled.workflow();
+        let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, WORK_DONE_GUARD));
+        marking = wf
+            .fire(&marking, w1.transition_id(), &[0], &ColoredToken::new(2, 2, WORK_DONE_GUARD))?
+            .marking()
+            .clone();
+        marking = wf
+            .fire(&marking, g1.transition_id(), &[0], &ColoredToken::new(3, 3, GATE_FAIL_GUARD))?
+            .marking()
+            .clone();
+        // Pass1 must be blocked on GATE_FAIL_GUARD while W2 is enabled!
+        assert!(matches!(
+            wf.fire(&marking, p1.transition_id(), &[0], &ColoredToken::new(4, 4, GATE_PASS_GUARD)),
+            Err(FireError::GuardMismatch { .. })
+        ));
+        marking = wf
+            .fire(&marking, w2.transition_id(), &[0], &ColoredToken::new(5, 5, WORK_DONE_GUARD))?
+            .marking()
+            .clone();
+        // Exhausting try 2 with GATE_FAIL_GUARD leaves token unmatched: Pass2 fails guard and T-B stays blocked.
+        let exhausted = wf
+            .fire(&marking, g2.transition_id(), &[0], &ColoredToken::new(6, 6, GATE_FAIL_GUARD))?
+            .marking()
+            .clone();
+        assert!(matches!(
+            wf.fire(
+                &exhausted,
+                p2.transition_id(),
+                &[0],
+                &ColoredToken::new(7, 7, GATE_PASS_GUARD)
+            ),
+            Err(FireError::GuardMismatch { .. })
+        ));
+        let b_w1 = compiled.work_binding_for_task(&id("T-B")?, t1).ok_or("b_w1")?;
+        assert!(!wf.is_enabled(&exhausted, b_w1.transition_id(), &[0]));
+
+        // Passing G2 unblocks Pass2 -> both T-B and T-C!
+        let passed = wf
+            .fire(&marking, g2.transition_id(), &[0], &ColoredToken::new(8, 8, GATE_PASS_GUARD))?
+            .marking()
+            .clone();
+        let after_a = wf
+            .fire(&passed, p2.transition_id(), &[0], &ColoredToken::new(9, 9, GATE_PASS_GUARD))?
+            .marking()
+            .clone();
+        assert!(wf.is_enabled(&after_a, b_w1.transition_id(), &[0]));
+        let c_w1 = compiled.work_binding_for_task(&id("T-C")?, t1).ok_or("c_w1")?;
+        assert!(wf.is_enabled(&after_a, c_w1.transition_id(), &[0]));
+        Ok(())
+    }
+
+    #[test]
+    fn compiles_wide_gate_loop_enforces_limits_and_validates_gate_bindings() -> TestResult {
+        let a_id = id("T-A")?;
+        let max_tries = MaxTaskTries::try_from_u8(2).ok_or("tries")?;
+        let t1 = TaskTryNumber::FIRST;
+
+        // Multi-root + multi-leaf with fork and join also compiles cleanly.
+        let wide = TaskGraph::try_new(vec![
+            make_task("T-1", TaskStatus::Pending, &[])?,
+            make_task("T-2", TaskStatus::Pending, &[])?,
+        ])?;
+        let wide_compiled = wide.compile_with_gate_loop(PlanFilter::All, MaxTaskTries::ONE)?;
+        assert!(wide_compiled.has_plan_fork());
+        assert!(wide_compiled.has_plan_join());
+        assert_eq!(wide_compiled.workflow().net().transitions().len(), 8);
+        assert_eq!(wide_compiled.workflow().net().places().len(), 10);
+
+        // Rejects empty subgraph and output-port overflow in gate-loop mode.
+        let done_only = TaskGraph::try_new(vec![make_task("T-DONE", TaskStatus::Completed, &[])?])?;
+        assert_eq!(
+            done_only.compile_with_gate_loop(PlanFilter::Runnable, MaxTaskTries::ONE),
+            Err(CompileError::EmptySubgraph { filter: PlanFilter::Runnable })
+        );
+        let mut fanout_tasks = vec![make_task("T-ROOT", TaskStatus::Pending, &[])?];
+        for idx in 0..=MAX_OUTPUT_PLACES {
+            fanout_tasks.push(make_task(
+                &format!("T-C-{idx:03}"),
+                TaskStatus::Pending,
+                &["T-ROOT"],
+            )?);
+        }
+        let fanout_graph = TaskGraph::try_new(fanout_tasks)?;
+        assert!(matches!(
+            fanout_graph.compile_with_gate_loop(PlanFilter::All, MaxTaskTries::ONE),
+            Err(CompileError::OutputPortLimitExceeded { task_id: Some(_), .. })
+        ));
+
+        // BoundGate / BoundGatePass range validation and serde round-trips.
+        let attempt = TaskAttempt::try_new(t1, max_tries)?;
+        let low_gate = CapabilityId::const_new::<2024>();
+        let ok_gate = CapabilityId::const_new::<FIRST_GATE_CAPABILITY_ID>();
+        let high_gate = CapabilityId::const_new::<3049>();
+        assert_eq!(
+            BoundGate::try_new(low_gate, a_id.clone(), attempt),
+            Err(TaskBindingError::GateCapabilityOutOfRange(low_gate))
+        );
+        assert_eq!(
+            BoundGate::try_new(high_gate, a_id.clone(), attempt),
+            Err(TaskBindingError::GateCapabilityOutOfRange(high_gate))
+        );
+        let bound_gate = BoundGate::try_new(ok_gate, a_id.clone(), attempt)?;
+        assert_eq!(bound_gate.capability_id(), ok_gate);
+        assert_eq!(bound_gate.task_id(), &a_id);
+        assert_eq!(bound_gate.attempt(), attempt);
+        let gate_binding = TaskBinding::for_gate(TransitionId::const_new::<2>(), bound_gate);
+        assert!(matches!(gate_binding.body(), TaskBindingBody::Gate(_)));
+
+        let low_pass = CapabilityId::const_new::<LAST_GATE_CAPABILITY_ID>();
+        let ok_pass = CapabilityId::const_new::<FIRST_GATE_PASS_CAPABILITY_ID>();
+        let high_pass = CapabilityId::const_new::<4073>();
+        assert_eq!(
+            BoundGatePass::try_new(low_pass, a_id.clone(), attempt),
+            Err(TaskBindingError::GatePassCapabilityOutOfRange(low_pass))
+        );
+        assert_eq!(
+            BoundGatePass::try_new(high_pass, a_id.clone(), attempt),
+            Err(TaskBindingError::GatePassCapabilityOutOfRange(high_pass))
+        );
+        let bound_pass = BoundGatePass::try_new(ok_pass, a_id.clone(), attempt)?;
+        assert_eq!(bound_pass.capability_id(), ok_pass);
+        assert_eq!(bound_pass.task_id(), &a_id);
+        assert_eq!(bound_pass.attempt(), attempt);
+        let plan_task =
+            PlanTask::new(a_id.clone(), TaskTitle::from_str("Work")?, TaskStatus::Pending);
+        let attached =
+            crate::BoundTask::try_from_plan_task(CapabilityId::const_new::<1001>(), &plan_task)?
+                .with_attempt(attempt);
+        assert_eq!(attached.attempt(), Some(attempt));
+        let pass_binding = TaskBinding::for_gate_pass(TransitionId::const_new::<3>(), bound_pass);
+        assert!(matches!(pass_binding.body(), TaskBindingBody::GatePass(_)));
+        assert_ne!(TaskBindingError::GateCapabilityOutOfRange(low_gate).to_string(), "");
+        assert_ne!(TaskBindingError::GatePassCapabilityOutOfRange(low_pass).to_string(), "");
+        assert_eq!(LAST_GATE_PASS_CAPABILITY_ID, 4072);
+
+        #[cfg(feature = "serde")]
+        {
+            for binding in wide_compiled.bindings().values() {
+                let encoded = serde_json::to_string(binding)?;
+                let decoded: TaskBinding = serde_json::from_str(&encoded)?;
+                assert_eq!(&decoded, binding);
+            }
+            let bad_gate = serde_json::to_string(&gate_binding)?.replace("2025", "2024");
+            assert!(serde_json::from_str::<TaskBinding>(&bad_gate).is_err());
+            let bad_pass = serde_json::to_string(&pass_binding)?.replace("3049", "3048");
+            assert!(serde_json::from_str::<TaskBinding>(&bad_pass).is_err());
+        }
+        Ok(())
     }
 }

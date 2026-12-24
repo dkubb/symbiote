@@ -5,10 +5,15 @@ use alloc::vec::Vec;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::{Seq, int};
 
-use symbiote_petri::{MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PortKind};
+use symbiote_petri::{
+    GuardTag, MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, MAX_PLACES, MAX_TRANSITIONS, PortKind,
+};
 
 use crate::domain::{
-    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_GATE_CAPABILITY_ID, FIRST_GATE_PASS_CAPABILITY_ID,
+    FIRST_TASK_CAPABILITY_ID, GATE_FAIL_GUARD, GATE_PASS_GUARD, LAST_GATE_CAPABILITY_ID,
+    LAST_GATE_PASS_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID, MAX_TASK_TRIES, TaskAttempt,
+    TaskTryNumber, WORK_DONE_GUARD,
 };
 use crate::net_size::NetSize;
 
@@ -19,11 +24,26 @@ const _: () = assert!(PETRI_MAX_INPUT_PORTS == MAX_INPUT_PORTS);
 const _: () = assert!(PETRI_MAX_OUTPUT_PLACES == MAX_OUTPUT_PLACES);
 const _: () = assert!(PLAN_FIRST_TASK_CAP == FIRST_TASK_CAPABILITY_ID);
 const _: () = assert!(PLAN_LAST_TASK_CAP == LAST_TASK_CAPABILITY_ID);
+const _: () = assert!(PLAN_FIRST_GATE_CAP == FIRST_GATE_CAPABILITY_ID);
+const _: () = assert!(PLAN_LAST_GATE_CAP == LAST_GATE_CAPABILITY_ID);
+const _: () = assert!(PLAN_FIRST_GATE_PASS_CAP == FIRST_GATE_PASS_CAPABILITY_ID);
+const _: () = assert!(PLAN_LAST_GATE_PASS_CAP == LAST_GATE_PASS_CAPABILITY_ID);
 const _: () = assert!(
     PLAN_LAST_TASK_CAP as usize == PLAN_FIRST_TASK_CAP as usize + PETRI_MAX_TRANSITIONS - 1
 );
+const _: () = assert!(
+    PLAN_LAST_GATE_CAP as usize == PLAN_FIRST_GATE_CAP as usize + PETRI_MAX_TRANSITIONS - 1
+);
+const _: () = assert!(
+    PLAN_LAST_GATE_PASS_CAP as usize
+        == PLAN_FIRST_GATE_PASS_CAP as usize + PETRI_MAX_TRANSITIONS - 1
+);
 const _: () = assert!(PLAN_FORK_CAP_RAW == CAP_PLAN_FORK.as_u16());
 const _: () = assert!(PLAN_JOIN_CAP_RAW == CAP_PLAN_JOIN.as_u16());
+const _: () = assert!(PLAN_MAX_TASK_TRIES == MAX_TASK_TRIES);
+const _: () = assert!(PLAN_WORK_DONE_GUARD_RAW == WORK_DONE_GUARD.as_u16());
+const _: () = assert!(PLAN_GATE_PASS_GUARD_RAW == GATE_PASS_GUARD.as_u16());
+const _: () = assert!(PLAN_GATE_FAIL_GUARD_RAW == GATE_FAIL_GUARD.as_u16());
 
 /// Topological counts summarizing a filtered `TaskGraph` prior to `WorkflowNet` compilation.
 #[verin::model]
@@ -109,6 +129,30 @@ verin::verus! {
 
     /// Local mirror of `LAST_TASK_CAPABILITY_ID` (`2024`).
     pub const PLAN_LAST_TASK_CAP: u16 = 2024;
+
+    /// Local mirror of `FIRST_GATE_CAPABILITY_ID` (`2025`).
+    pub const PLAN_FIRST_GATE_CAP: u16 = 2025;
+
+    /// Local mirror of `LAST_GATE_CAPABILITY_ID` (`3048`).
+    pub const PLAN_LAST_GATE_CAP: u16 = 3048;
+
+    /// Local mirror of `FIRST_GATE_PASS_CAPABILITY_ID` (`3049`).
+    pub const PLAN_FIRST_GATE_PASS_CAP: u16 = 3049;
+
+    /// Local mirror of `LAST_GATE_PASS_CAPABILITY_ID` (`4072`).
+    pub const PLAN_LAST_GATE_PASS_CAP: u16 = 4072;
+
+    /// Local mirror of `MAX_TASK_TRIES` (`8`).
+    pub const PLAN_MAX_TASK_TRIES: u8 = 8;
+
+    /// Local mirror of `WORK_DONE_GUARD` raw `u16` value (`1`).
+    pub const PLAN_WORK_DONE_GUARD_RAW: u16 = 1;
+
+    /// Local mirror of `GATE_PASS_GUARD` raw `u16` value (`1`).
+    pub const PLAN_GATE_PASS_GUARD_RAW: u16 = 1;
+
+    /// Local mirror of `GATE_FAIL_GUARD` raw `u16` value (`2`).
+    pub const PLAN_GATE_FAIL_GUARD_RAW: u16 = 2;
 
     /// Kernel-transition ticks consumed per compiled `Transition` in a clean
     /// single-attempt execution (`CreateJob`, `SubmitJob`, `MarkRunning`,
@@ -1410,6 +1454,201 @@ verin::verus! {
             budget.spec_transitions() <= PETRI_MAX_TRANSITIONS + 2,
     {
         vstd::prelude::use_type_invariant(budget);
+    }
+
+    /// Map a canonical unrolled attempt slot (`0..PETRI_MAX_TRANSITIONS`) to its
+    /// raw gate `CapabilityId` value (`2025..=3048`), guaranteed disjoint from
+    /// synthetic fork/join, task, and gate-pass capabilities.
+    #[inline]
+    #[must_use]
+    pub const fn gate_capability_raw(slot: usize) -> (out: Option<u16>)
+        ensures
+            out matches Some(cap) ==> (
+                slot < PETRI_MAX_TRANSITIONS
+                && cap as usize == PLAN_FIRST_GATE_CAP as usize + slot
+                && cap >= PLAN_FIRST_GATE_CAP
+                && cap <= PLAN_LAST_GATE_CAP
+                && cap != PLAN_FORK_CAP_RAW
+                && cap != PLAN_JOIN_CAP_RAW
+                && cap > PLAN_LAST_TASK_CAP
+                && cap < PLAN_FIRST_GATE_PASS_CAP
+            ),
+            out.is_none() ==> slot >= PETRI_MAX_TRANSITIONS,
+    {
+        if slot >= PETRI_MAX_TRANSITIONS {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "slot < PETRI_MAX_TRANSITIONS guarantees PLAN_FIRST_GATE_CAP + slot fits in u16"
+        )]
+        Some((PLAN_FIRST_GATE_CAP as usize + slot) as u16)
+    }
+
+    /// Map a canonical unrolled attempt slot (`0..PETRI_MAX_TRANSITIONS`) to its
+    /// raw synthetic gate-pass `CapabilityId` value (`3049..=4072`), guaranteed
+    /// disjoint from synthetic fork/join, task, and gate capabilities.
+    #[inline]
+    #[must_use]
+    pub const fn gate_pass_capability_raw(slot: usize) -> (out: Option<u16>)
+        ensures
+            out matches Some(cap) ==> (
+                slot < PETRI_MAX_TRANSITIONS
+                && cap as usize == PLAN_FIRST_GATE_PASS_CAP as usize + slot
+                && cap >= PLAN_FIRST_GATE_PASS_CAP
+                && cap <= PLAN_LAST_GATE_PASS_CAP
+                && cap != PLAN_FORK_CAP_RAW
+                && cap != PLAN_JOIN_CAP_RAW
+                && cap > PLAN_LAST_GATE_CAP
+            ),
+            out.is_none() ==> slot >= PETRI_MAX_TRANSITIONS,
+    {
+        if slot >= PETRI_MAX_TRANSITIONS {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "slot < PETRI_MAX_TRANSITIONS guarantees PLAN_FIRST_GATE_PASS_CAP + slot fits in u16"
+        )]
+        Some((PLAN_FIRST_GATE_PASS_CAP as usize + slot) as u16)
+    }
+
+    /// Proof that task, gate, gate-pass, fork, and join capabilities are pairwise disjoint
+    /// across all valid attempt slots.
+    pub proof fn lemma_gate_loop_capability_disjoint(i: usize, j: usize)
+        requires
+            i < PETRI_MAX_TRANSITIONS,
+            j < PETRI_MAX_TRANSITIONS,
+        ensures
+            PLAN_FIRST_TASK_CAP as usize + i != PLAN_FIRST_GATE_CAP as usize + j,
+            PLAN_FIRST_TASK_CAP as usize + i != PLAN_FIRST_GATE_PASS_CAP as usize + j,
+            PLAN_FIRST_GATE_CAP as usize + i != PLAN_FIRST_GATE_PASS_CAP as usize + j,
+            PLAN_FIRST_GATE_CAP as usize + i != PLAN_FORK_CAP_RAW as usize,
+            PLAN_FIRST_GATE_CAP as usize + i != PLAN_JOIN_CAP_RAW as usize,
+            PLAN_FIRST_GATE_PASS_CAP as usize + i != PLAN_FORK_CAP_RAW as usize,
+            PLAN_FIRST_GATE_PASS_CAP as usize + i != PLAN_JOIN_CAP_RAW as usize,
+    {
+    }
+
+    /// Proof that gate pass and gate fail decision guards are distinct, satisfying
+    /// `ConflictsResolved` at every unrolled gate-decision `Place`.
+    pub proof fn lemma_gate_loop_guards_disjoint()
+        ensures
+            PLAN_GATE_PASS_GUARD_RAW != PLAN_GATE_FAIL_GUARD_RAW,
+    {
+    }
+
+    /// Proof that every directed edge in the unrolled gate-loop net strictly increases
+    /// transition index (`work(t, k) < gate(t, k) < pass(t, k)`,
+    /// `gate(t, k) < work(t, k + 1)`, and `pass(u, k) < work(v, 0)` for `u < v`),
+    /// proving acyclicity by construction.
+    pub proof fn lemma_gate_loop_strictly_acyclic(
+        first_task: int,
+        u: int,
+        v: int,
+        k: int,
+        max_tries: int,
+    )
+        requires
+            0 <= first_task <= 1,
+            1 <= max_tries <= PLAN_MAX_TASK_TRIES,
+            0 <= u < v,
+            0 <= k < max_tries,
+        ensures
+            // Intra-attempt ordering: work -> gate -> pass
+            first_task + 3 * (u * max_tries + k) < first_task + 3 * (u * max_tries + k) + 1,
+            first_task + 3 * (u * max_tries + k) + 1 < first_task + 3 * (u * max_tries + k) + 2,
+            // Retry feedback ordering: gate(u, k) -> work(u, k + 1) when k + 1 < max_tries
+            k + 1 < max_tries ==> (
+                first_task + 3 * (u * max_tries + k) + 1
+                    < first_task + 3 * (u * max_tries + (k + 1))
+            ),
+            // Cross-task dependency ordering: pass(u, k) -> work(v, 0) for every topological edge u < v
+            first_task + 3 * (u * max_tries + k) + 2 < first_task + 3 * (v * max_tries),
+    {
+        assert(u * max_tries + k + 1 <= (u + 1) * max_tries) by (nonlinear_arith)
+            requires
+                0 <= u,
+                0 <= k < max_tries;
+        assert((u + 1) * max_tries <= v * max_tries) by (nonlinear_arith)
+            requires
+                u + 1 <= v,
+                1 <= max_tries;
+    }
+
+    /// Closed routing decision for a provider work `Transition` outcome in a gate loop.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum WorkOutcomeDecision {
+        /// Provider claimed `done` (`WORK_DONE_GUARD`), routing the `Token` to the external gate.
+        RouteToGate,
+        /// Provider did not claim `done`; halt without running external gates or unblocking dependents.
+        HaltWithoutGate,
+    }
+
+    /// Classify a work `Transition` `GuardTag` outcome inside a gate-loop `WorkflowNet`.
+    #[inline]
+    #[must_use]
+    pub const fn classify_work_transition_outcome(outcome: GuardTag) -> (out: WorkOutcomeDecision)
+        ensures
+            (outcome@ == PLAN_WORK_DONE_GUARD_RAW) <==> (out == WorkOutcomeDecision::RouteToGate),
+            (outcome@ != PLAN_WORK_DONE_GUARD_RAW) <==> (out == WorkOutcomeDecision::HaltWithoutGate),
+    {
+        if outcome.as_u16() == PLAN_WORK_DONE_GUARD_RAW {
+            WorkOutcomeDecision::RouteToGate
+        } else {
+            WorkOutcomeDecision::HaltWithoutGate
+        }
+    }
+
+    /// Closed routing decision for a product-executed gate `Transition` outcome in a gate loop.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum GateRouteDecision {
+        /// External gates passed (`GATE_PASS_GUARD`); advance through `GatePass` to task exit.
+        AdvanceToTaskExit,
+        /// External gates failed (`GATE_FAIL_GUARD`) before the final attempt; retry with feedback `Context`.
+        RetryNextAttempt(TaskTryNumber),
+        /// External gates failed (`GATE_FAIL_GUARD`) on the final bounded attempt; halt without unblocking dependents.
+        HaltExhausted,
+        /// Gate emitted an unrecognized `GuardTag`; halt without unblocking dependents.
+        HaltUnmatched,
+    }
+
+    /// Classify a product-executed gate `Transition` outcome for `attempt` against the
+    /// compiled unrolled gate-loop guards.
+    #[inline]
+    #[must_use]
+    pub fn classify_gate_transition_outcome(
+        attempt: TaskAttempt,
+        outcome: GuardTag,
+    ) -> (out: GateRouteDecision)
+        ensures
+            (outcome@ == PLAN_GATE_PASS_GUARD_RAW)
+                <==> (out == GateRouteDecision::AdvanceToTaskExit),
+            (outcome@ == PLAN_GATE_FAIL_GUARD_RAW
+                && attempt.spec_try_number()@ < attempt.spec_max_tries()@)
+                ==> match out {
+                    GateRouteDecision::RetryNextAttempt(next) => {
+                        next@ == attempt.spec_try_number()@ + 1
+                    }
+                    _ => false,
+                },
+            (outcome@ == PLAN_GATE_FAIL_GUARD_RAW
+                && attempt.spec_try_number()@ == attempt.spec_max_tries()@)
+                <==> (out == GateRouteDecision::HaltExhausted),
+            (outcome@ != PLAN_GATE_PASS_GUARD_RAW && outcome@ != PLAN_GATE_FAIL_GUARD_RAW)
+                <==> (out == GateRouteDecision::HaltUnmatched),
+    {
+        let raw = outcome.as_u16();
+        if raw == PLAN_GATE_PASS_GUARD_RAW {
+            GateRouteDecision::AdvanceToTaskExit
+        } else if raw == PLAN_GATE_FAIL_GUARD_RAW {
+            match attempt.next_try() {
+                Some(next) => GateRouteDecision::RetryNextAttempt(*next.try_number()),
+                None => GateRouteDecision::HaltExhausted,
+            }
+        } else {
+            GateRouteDecision::HaltUnmatched
+        }
     }
 }
 

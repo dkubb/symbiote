@@ -6,10 +6,13 @@ use core::str::FromStr;
 use verin::ClosedSet;
 
 use super::{
-    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
-    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, PlanFilter, PlanStepKind, PlanTask,
-    PlanYaml, TaskAssignee, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle,
-    TaskWorktreePath,
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileMode, DEFAULT_MAX_TASK_TRIES, FIRST_GATE_CAPABILITY_ID,
+    FIRST_GATE_PASS_CAPABILITY_ID, FIRST_TASK_CAPABILITY_ID, GATE_FAIL_GUARD, GATE_PASS_GUARD,
+    LAST_GATE_CAPABILITY_ID, LAST_GATE_PASS_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
+    MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS, MAX_PLAN_YAML_BYTES, MAX_TASK_TRIES, MaxTaskTries,
+    PlanFilter, PlanStepKind, PlanTask, PlanYaml, TaskAssignee, TaskAttempt, TaskAttemptError,
+    TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskTryNumber, TaskWorktreePath,
+    WORK_DONE_GUARD,
 };
 
 mod constants {
@@ -21,9 +24,108 @@ mod constants {
         assert_eq!(CAP_PLAN_JOIN.as_u16(), 2);
         assert_eq!(FIRST_TASK_CAPABILITY_ID, 1001);
         assert_eq!(LAST_TASK_CAPABILITY_ID, 2024);
+        assert_eq!(FIRST_GATE_CAPABILITY_ID, 2025);
+        assert_eq!(LAST_GATE_CAPABILITY_ID, 3048);
+        assert_eq!(FIRST_GATE_PASS_CAPABILITY_ID, 3049);
+        assert_eq!(LAST_GATE_PASS_CAPABILITY_ID, 4072);
         assert_eq!(MAX_PLAN_YAML_BYTES, 1_048_576);
         assert_eq!(MAX_PLAN_TASKS, 1024);
         assert_eq!(MAX_DEPENDS_PER_TASK, 64);
+        assert_eq!(MAX_TASK_TRIES, 8);
+        assert_eq!(DEFAULT_MAX_TASK_TRIES, 3);
+        assert_eq!(WORK_DONE_GUARD.as_u16(), 1);
+        assert_eq!(GATE_PASS_GUARD.as_u16(), 1);
+        assert_eq!(GATE_FAIL_GUARD.as_u16(), 2);
+        assert_eq!(CompileMode::default(), CompileMode::Direct);
+    }
+}
+
+mod gate_loop_domains {
+    use super::*;
+
+    #[test]
+    fn validates_max_task_tries_try_number_and_task_attempt() {
+        assert_eq!(MaxTaskTries::ONE.as_u8(), 1);
+        assert_eq!(MaxTaskTries::ONE.as_usize(), 1);
+        assert_eq!(MaxTaskTries::DEFAULT.as_u8(), DEFAULT_MAX_TASK_TRIES);
+        assert_eq!(MaxTaskTries::try_from_u8(0), None);
+        assert_eq!(MaxTaskTries::try_from_u8(9), None);
+        assert_eq!(MaxTaskTries::try_from_u8(8).map(MaxTaskTries::as_u8), Some(8));
+
+        assert_eq!(TaskTryNumber::FIRST.as_u8(), 1);
+        assert_eq!(TaskTryNumber::FIRST.as_usize(), 1);
+        assert_eq!(TaskTryNumber::try_from_u8(0), None);
+        assert_eq!(TaskTryNumber::try_from_u8(9), None);
+        assert_eq!(TaskTryNumber::try_from_u8(3).map(TaskTryNumber::as_u8), Some(3));
+
+        let max3 = MaxTaskTries::DEFAULT;
+        let t1 = TaskTryNumber::FIRST;
+        let t2 = TaskTryNumber::try_from_u8(2);
+        let t3 = TaskTryNumber::try_from_u8(3);
+        let t4 = TaskTryNumber::try_from_u8(4);
+
+        assert!(t2.is_some() && t3.is_some() && t4.is_some());
+        if let (Some(t2), Some(t3), Some(t4)) = (t2, t3, t4) {
+            let a1 = TaskAttempt::try_new(t1, max3);
+            assert!(a1.is_ok());
+            if let Ok(a1) = a1 {
+                assert!(a1.is_first_try());
+                assert!(!a1.is_final_try());
+                let a2 = a1.next_try();
+                assert_eq!(a2.map(|a| *a.try_number()), Some(t2));
+                if let Some(a2) = a2 {
+                    assert!(!a2.is_first_try());
+                    assert!(!a2.is_final_try());
+                    let a3 = a2.next_try();
+                    assert_eq!(a3.map(|a| *a.try_number()), Some(t3));
+                    if let Some(a3) = a3 {
+                        assert!(a3.is_final_try());
+                        assert_eq!(a3.next_try(), None);
+                    }
+                }
+            }
+            assert_eq!(TaskAttempt::try_new(t4, max3), Err(TaskAttemptError::TryExceedsMax));
+        }
+
+        #[cfg(feature = "serde")]
+        {
+            assert_eq!(serde_json::to_string(&MaxTaskTries::DEFAULT).ok().as_deref(), Some("3"));
+            assert_eq!(serde_json::from_str::<MaxTaskTries>("3").ok(), Some(MaxTaskTries::DEFAULT));
+            assert!(serde_json::from_str::<MaxTaskTries>("0").is_err());
+            assert!(serde_json::from_str::<MaxTaskTries>("9").is_err());
+            assert!(serde_json::from_str::<TaskTryNumber>("0").is_err());
+            if let Ok(att) = TaskAttempt::try_new(TaskTryNumber::FIRST, MaxTaskTries::DEFAULT) {
+                let wire = serde_json::to_string(&att);
+                assert!(wire.is_ok());
+                if let Ok(json) = wire {
+                    assert_eq!(serde_json::from_str::<TaskAttempt>(&json).ok(), Some(att));
+                }
+            }
+            assert!(
+                serde_json::from_str::<TaskAttempt>(r#"{"try_number":4,"max_tries":3}"#).is_err()
+            );
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn rejects_sequence_deserialization_of_task_attempt() {
+        struct TupleStructDe([u8; 2]);
+        impl<'de> serde::Deserializer<'de> for TupleStructDe {
+            type Error = serde::de::value::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_seq(serde::de::value::SeqDeserializer::new(self.0.into_iter()))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+                option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+                enum identifier ignored_any
+            }
+        }
+        assert!(<TaskAttempt as serde::Deserialize>::deserialize(TupleStructDe([1, 2])).is_err());
     }
 }
 
@@ -265,7 +367,13 @@ mod plan_step_kind {
     fn enforces_closed_set_and_synthetic_predicates() {
         assert_eq!(
             PlanStepKind::members(),
-            &[PlanStepKind::PlanFork, PlanStepKind::Task, PlanStepKind::PlanJoin]
+            &[
+                PlanStepKind::PlanFork,
+                PlanStepKind::Task,
+                PlanStepKind::Gate,
+                PlanStepKind::GatePass,
+                PlanStepKind::PlanJoin,
+            ]
         );
         for (idx, &kind) in PlanStepKind::members().iter().enumerate() {
             assert_eq!(kind.index(), idx);
@@ -275,12 +383,17 @@ mod plan_step_kind {
             assert_eq!(PlanStepKind::from_str(kind.as_str()), Ok(kind));
             assert_eq!(PlanStepKind::verus_parse_bytes(kind.as_str().as_bytes()), Some(kind));
             assert_eq!(kind.to_string(), kind.as_str());
-            assert_eq!(kind.is_task(), !kind.is_synthetic());
+            let classes = usize::from(kind.is_synthetic())
+                + usize::from(kind.is_task())
+                + usize::from(kind.is_gate());
+            assert_eq!(classes, 1);
         }
         assert!(PlanStepKind::PlanFork.is_synthetic());
         assert!(PlanStepKind::Task.is_task());
+        assert!(PlanStepKind::Gate.is_gate());
+        assert!(PlanStepKind::GatePass.is_synthetic());
         assert!(PlanStepKind::PlanJoin.is_synthetic());
-        assert_eq!(PlanStepKind::verus_from_index(3), None);
+        assert_eq!(PlanStepKind::verus_from_index(5), None);
         assert_eq!(PlanStepKind::verus_parse_bytes(b"other"), None);
         assert!(PlanStepKind::parse("other").is_err());
         assert!(PlanStepKind::from_str("other").is_err());
@@ -440,6 +553,53 @@ mod task_assignee {
             fn rejects_non_string_wire_values() {
                 assert!(serde_json::from_str::<TaskAssignee>("123").is_err());
             }
+        }
+    }
+}
+
+mod gate_loop_domain {
+    use super::*;
+
+    #[test]
+    fn parses_orders_and_validates_gate_loop_domain_types() {
+        let tries = MaxTaskTries::const_new::<3>();
+        let tnum = TaskTryNumber::const_new::<2>();
+        let attempt = TaskAttempt::try_new(tnum, tries).expect("valid attempt");
+        assert!(tries > MaxTaskTries::ONE);
+        assert!(tnum > TaskTryNumber::FIRST);
+        let first_of_one =
+            TaskAttempt::try_new(TaskTryNumber::FIRST, MaxTaskTries::ONE).expect("1/1");
+        assert!(attempt > first_of_one);
+        assert_eq!(CompileMode::default(), CompileMode::Direct);
+        assert!(CompileMode::GateLoop(tries) > CompileMode::Direct);
+        assert_eq!(MaxTaskTries::from_str("3").ok(), Some(tries));
+        assert!(MaxTaskTries::from_str("0").is_err());
+        assert_eq!(TaskTryNumber::from_str("2").ok(), Some(tnum));
+        assert!(TaskTryNumber::from_str("0").is_err());
+
+        #[cfg(feature = "serde")]
+        {
+            assert_eq!(serde_json::to_string(&tries).ok(), Some("3".to_owned()));
+            assert_eq!(serde_json::from_str::<MaxTaskTries>("3").ok(), Some(tries));
+            assert!(serde_json::from_str::<MaxTaskTries>("0").is_err());
+            assert!(serde_json::from_str::<MaxTaskTries>("9").is_err());
+            assert_eq!(serde_json::to_string(&tnum).ok(), Some("2".to_owned()));
+            assert_eq!(serde_json::from_str::<TaskTryNumber>("2").ok(), Some(tnum));
+            assert!(serde_json::from_str::<TaskTryNumber>("0").is_err());
+            assert!(serde_json::from_str::<TaskTryNumber>("9").is_err());
+            let encoded = serde_json::to_string(&attempt).expect("serialize");
+            assert_eq!(serde_json::from_str::<TaskAttempt>(&encoded).ok(), Some(attempt));
+            assert!(serde_json::from_str::<TaskAttempt>("[2, 3]").is_err());
+            assert!(serde_json::from_str::<TaskAttempt>("[4, 2]").is_err());
+            assert!(
+                serde_json::from_str::<TaskAttempt>(r#"{"try_number":4,"max_tries":2}"#).is_err()
+            );
+            assert!(
+                serde_json::from_str::<TaskAttempt>(r#"{"try_number":0,"max_tries":2}"#).is_err()
+            );
+            assert!(
+                serde_json::from_str::<TaskAttempt>(r#"{"try_number":1,"max_tries":9}"#).is_err()
+            );
         }
     }
 }

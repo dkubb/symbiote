@@ -7,9 +7,10 @@ use vstd::prelude::int;
 
 use symbiote_kernel::CapabilityId;
 
+use crate::domain::MaxTaskTries;
 use crate::proofs::{
     PETRI_MAX_INPUT_PORTS, PETRI_MAX_OUTPUT_PLACES, PETRI_MAX_PLACES, PETRI_MAX_TRANSITIONS,
-    PLAN_FIRST_TASK_CAP,
+    PLAN_FIRST_GATE_CAP, PLAN_FIRST_GATE_PASS_CAP, PLAN_FIRST_TASK_CAP,
 };
 
 verin::verus! {
@@ -224,6 +225,243 @@ verin::verus! {
                 return Err(NetSizeError::Places(places));
             }
             Ok(Self { tasks, places, transitions, has_fork, has_join })
+        }
+    }
+
+    /// Specification: total unrolled attempts across `tasks` tasks with `max_tries` each.
+    pub(crate) open spec fn spec_total_tries(tasks: usize, max_tries: MaxTaskTries) -> int {
+        (tasks as int) * (max_tries@ as int)
+    }
+
+    /// Specification: `Transition` count for a gate-loop compiled net (`3 * tasks * max_tries + fork + join`).
+    pub(crate) open spec fn spec_gate_loop_transitions(
+        tasks: usize,
+        roots: usize,
+        leaves: usize,
+        max_tries: MaxTaskTries,
+    ) -> int {
+        3 * spec_total_tries(tasks, max_tries)
+            + (if roots > 1 { 1int } else { 0int })
+            + (if leaves > 1 { 1int } else { 0int })
+    }
+
+    /// Specification: `Place` count for a gate-loop compiled net (`2 + edges + fork + join + 2 * tasks * max_tries`).
+    pub(crate) open spec fn spec_gate_loop_places(
+        edges: usize,
+        roots: usize,
+        leaves: usize,
+        tasks: usize,
+        max_tries: MaxTaskTries,
+    ) -> int {
+        2 + edges
+            + spec_synthetic_places(roots)
+            + spec_synthetic_places(leaves)
+            + 2 * spec_total_tries(tasks, max_tries)
+    }
+
+    /// `Place` and `Transition` counts of an unrolled gate-loop net that fits `symbiote-petri` bounds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct GateLoopNetSize {
+        /// Total unrolled task attempts (`tasks * max_tries`), strictly bounded so `3 * total_tries <= PETRI_MAX_TRANSITIONS`.
+        total_tries: usize,
+        /// Exact `Place` count.
+        places: usize,
+        /// Exact `Transition` count.
+        transitions: usize,
+        /// Whether a synthetic `PlanFork` precedes the roots.
+        has_fork: bool,
+        /// Whether a synthetic `PlanJoin` follows the leaves.
+        has_join: bool,
+    }
+
+    impl GateLoopNetSize {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            self.total_tries <= PETRI_MAX_TRANSITIONS
+        }
+
+        /// Total unrolled task attempts (`tasks * max_tries`).
+        pub(crate) closed spec fn spec_total_tries_field(self) -> usize {
+            self.total_tries
+        }
+
+        /// Exact `Place` count.
+        pub(crate) closed spec fn spec_places(self) -> usize {
+            self.places
+        }
+
+        /// Exact `Place` count.
+        pub(crate) const fn places(self) -> (out: usize)
+            ensures
+                out == self.spec_places(),
+        {
+            self.places
+        }
+
+        /// Exact `Transition` count.
+        pub(crate) closed spec fn spec_transitions(self) -> usize {
+            self.transitions
+        }
+
+        /// Exact `Transition` count.
+        pub(crate) const fn transitions(self) -> (out: usize)
+            ensures
+                out == self.spec_transitions(),
+        {
+            self.transitions
+        }
+
+        /// Whether a synthetic `PlanFork` precedes the roots.
+        pub(crate) closed spec fn spec_has_fork(self) -> bool {
+            self.has_fork
+        }
+
+        /// Whether a synthetic `PlanFork` precedes the roots.
+        pub(crate) const fn has_fork(self) -> (out: bool)
+            ensures
+                out == self.spec_has_fork(),
+        {
+            self.has_fork
+        }
+
+        /// Whether a synthetic `PlanJoin` follows the leaves.
+        pub(crate) closed spec fn spec_has_join(self) -> bool {
+            self.has_join
+        }
+
+        /// Whether a synthetic `PlanJoin` follows the leaves.
+        pub(crate) const fn has_join(self) -> (out: bool)
+            ensures
+                out == self.spec_has_join(),
+        {
+            self.has_join
+        }
+
+        /// Return `(work_cap, gate_cap, gate_pass_cap)` for every unrolled attempt slot `0..total_tries`.
+        ///
+        /// Total: the type invariant bounds every slot strictly inside all three disjoint
+        /// capability ranges (`1001..=2024`, `2025..=3048`, `3049..=4072`).
+        pub(crate) fn attempt_capabilities(
+            self,
+        ) -> (out: Vec<(CapabilityId, CapabilityId, CapabilityId)>)
+            ensures
+                out@.len() == self.spec_total_tries_field(),
+                forall|k: int|
+                    0 <= k < out@.len() ==> (
+                        (#[trigger] out@[k]).0@ == PLAN_FIRST_TASK_CAP + k
+                        && out@[k].1@ == PLAN_FIRST_GATE_CAP + k
+                        && out@[k].2@ == PLAN_FIRST_GATE_PASS_CAP + k
+                    ),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(&self);
+            }
+            let mut out = Vec::with_capacity(self.total_tries);
+            while out.len() < self.total_tries
+                invariant
+                    self.total_tries <= PETRI_MAX_TRANSITIONS,
+                    out@.len() <= self.total_tries,
+                    forall|k: int|
+                        0 <= k < out@.len() ==> (
+                            (#[trigger] out@[k]).0@ == PLAN_FIRST_TASK_CAP + k
+                            && out@[k].1@ == PLAN_FIRST_GATE_CAP + k
+                            && out@[k].2@ == PLAN_FIRST_GATE_PASS_CAP + k
+                        ),
+                decreases self.total_tries - out@.len(),
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Verus proves out.len() < PETRI_MAX_TRANSITIONS (1024 <= u16::MAX)"
+                )]
+                let index = out.len() as u16;
+                out.push((
+                    CapabilityId::saturating_from_u16(PLAN_FIRST_TASK_CAP + index),
+                    CapabilityId::saturating_from_u16(PLAN_FIRST_GATE_CAP + index),
+                    CapabilityId::saturating_from_u16(PLAN_FIRST_GATE_PASS_CAP + index),
+                ));
+            }
+            out
+        }
+
+        /// Size the unrolled gate-loop net for `tasks` tasks with `max_tries` attempts each,
+        /// or report the first `symbiote-petri` limit exceeded. Total: any counts are accepted.
+        pub(crate) fn try_new(
+            tasks: usize,
+            edges: usize,
+            roots: usize,
+            leaves: usize,
+            max_tries: MaxTaskTries,
+        ) -> (out: Result<Self, NetSizeError>)
+            ensures
+                out is Ok <==> (
+                    spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
+                    && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
+                    && spec_gate_loop_transitions(tasks, roots, leaves, max_tries)
+                        <= PETRI_MAX_TRANSITIONS
+                    && spec_gate_loop_places(edges, roots, leaves, tasks, max_tries)
+                        <= PETRI_MAX_PLACES
+                ),
+                out matches Ok(size) ==> (
+                    size.spec_places()
+                        == spec_gate_loop_places(edges, roots, leaves, tasks, max_tries)
+                    && size.spec_total_tries_field() == spec_total_tries(tasks, max_tries)
+                    && size.spec_transitions()
+                        == spec_gate_loop_transitions(tasks, roots, leaves, max_tries)
+                    && size.spec_has_fork() == (roots > 1)
+                    && size.spec_has_join() == (leaves > 1)
+                ),
+                out matches Err(NetSizeError::ForkOutputs(count)) ==> (
+                    count == roots && count > PETRI_MAX_OUTPUT_PLACES
+                ),
+                out matches Err(NetSizeError::JoinInputs(count)) ==> (
+                    count == leaves && count > PETRI_MAX_INPUT_PORTS
+                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
+                ),
+                out matches Err(NetSizeError::Transitions(count)) ==> (
+                    count == spec_reported(spec_gate_loop_transitions(tasks, roots, leaves, max_tries))
+                    && count > PETRI_MAX_TRANSITIONS
+                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
+                    && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
+                ),
+                out matches Err(NetSizeError::Places(count)) ==> (
+                    count == spec_reported(spec_gate_loop_places(edges, roots, leaves, tasks, max_tries))
+                    && count > PETRI_MAX_PLACES
+                    && spec_synthetic_places(roots) <= PETRI_MAX_OUTPUT_PLACES
+                    && spec_synthetic_places(leaves) <= PETRI_MAX_INPUT_PORTS
+                    && spec_gate_loop_transitions(tasks, roots, leaves, max_tries)
+                        <= PETRI_MAX_TRANSITIONS
+                ),
+        {
+            let has_fork = roots > 1;
+            let has_join = leaves > 1;
+            if has_fork && roots > PETRI_MAX_OUTPUT_PLACES {
+                return Err(NetSizeError::ForkOutputs(roots));
+            }
+            if has_join && leaves > PETRI_MAX_INPUT_PORTS {
+                return Err(NetSizeError::JoinInputs(leaves));
+            }
+
+            let (fork_transitions, fork_places): (usize, usize) =
+                if has_fork { (1, roots) } else { (0, 0) };
+            let (join_transitions, join_places): (usize, usize) =
+                if has_join { (1, leaves) } else { (0, 0) };
+
+            let tries = max_tries.as_usize();
+            let total_tries = tasks.saturating_mul(tries);
+            let task_transitions = total_tries.saturating_mul(3);
+            let transitions = task_transitions.saturating_add(fork_transitions + join_transitions);
+            if transitions > PETRI_MAX_TRANSITIONS {
+                return Err(NetSizeError::Transitions(transitions));
+            }
+
+            let internal_places = total_tries.saturating_mul(2);
+            let places = edges
+                .saturating_add(2 + fork_places + join_places)
+                .saturating_add(internal_places);
+            if places > PETRI_MAX_PLACES {
+                return Err(NetSizeError::Places(places));
+            }
+            Ok(Self { total_tries, places, transitions, has_fork, has_join })
         }
     }
 }

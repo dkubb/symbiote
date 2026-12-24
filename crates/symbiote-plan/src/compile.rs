@@ -14,12 +14,15 @@ use symbiote_petri::{
 };
 
 use crate::domain::{
-    CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_TASK_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
-    MAX_DEPENDS_PER_TASK, PlanFilter, PlanStepKind, PlanTask, TaskAssignee, TaskBranch,
-    TaskDescription, TaskId, TaskStatus, TaskTitle, TaskWorktreePath,
+    CAP_PLAN_FORK, CAP_PLAN_JOIN, CompileMode, FIRST_GATE_CAPABILITY_ID,
+    FIRST_GATE_PASS_CAPABILITY_ID, FIRST_TASK_CAPABILITY_ID, GATE_FAIL_GUARD, GATE_PASS_GUARD,
+    LAST_GATE_CAPABILITY_ID, LAST_GATE_PASS_CAPABILITY_ID, LAST_TASK_CAPABILITY_ID,
+    MAX_DEPENDS_PER_TASK, MaxTaskTries, PlanFilter, PlanStepKind, PlanTask, TaskAssignee,
+    TaskAttempt, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskTryNumber,
+    TaskWorktreePath, WORK_DONE_GUARD,
 };
 use crate::graph::{Connections, TaskGraph};
-use crate::net_size::{NetSize, NetSizeError};
+use crate::net_size::{GateLoopNetSize, NetSize, NetSizeError};
 
 struct OutputPortOwnerDisplay<'a>(Option<&'a TaskId>);
 
@@ -119,6 +122,18 @@ pub enum TaskBindingError {
         .0.as_u16()
     )]
     TaskCapabilityOutOfRange(CapabilityId),
+    /// A `PlanStepKind::Gate` binding carried a capability outside `FIRST_GATE_CAPABILITY_ID..=LAST_GATE_CAPABILITY_ID`.
+    #[error(
+        "gate binding capability {} is outside gate capability range {FIRST_GATE_CAPABILITY_ID}..={LAST_GATE_CAPABILITY_ID}",
+        .0.as_u16()
+    )]
+    GateCapabilityOutOfRange(CapabilityId),
+    /// A `PlanStepKind::GatePass` binding carried a capability outside `FIRST_GATE_PASS_CAPABILITY_ID..=LAST_GATE_PASS_CAPABILITY_ID`.
+    #[error(
+        "gate pass binding capability {} is outside gate pass capability range {FIRST_GATE_PASS_CAPABILITY_ID}..={LAST_GATE_PASS_CAPABILITY_ID}",
+        .0.as_u16()
+    )]
+    GatePassCapabilityOutOfRange(CapabilityId),
     /// A `PlanStepKind::Task` binding declared more than [`MAX_DEPENDS_PER_TASK`] prerequisites.
     #[error(
         "task `{}` declares {count} dependencies, exceeding maximum {max}",
@@ -220,6 +235,7 @@ pub struct BoundTask {
     git_branch: Option<TaskBranch>,
     git_worktree_path: Option<TaskWorktreePath>,
     assignee: Option<TaskAssignee>,
+    attempt: Option<TaskAttempt>,
 }
 
 impl BoundTask {
@@ -267,10 +283,15 @@ impl BoundTask {
             git_branch: task.git_branch().cloned(),
             git_worktree_path: task.git_worktree_path().cloned(),
             assignee: task.assignee().cloned(),
+            attempt: None,
         })
     }
 
-    fn from_compiled_task(capability_id: CapabilityId, task: &PlanTask) -> Self {
+    fn from_compiled_task(
+        capability_id: CapabilityId,
+        task: &PlanTask,
+        attempt: Option<TaskAttempt>,
+    ) -> Self {
         Self {
             capability_id,
             task_id: task.id().clone(),
@@ -281,7 +302,23 @@ impl BoundTask {
             git_branch: task.git_branch().cloned(),
             git_worktree_path: task.git_worktree_path().cloned(),
             assignee: task.assignee().cloned(),
+            attempt,
         }
+    }
+
+    /// Attach a validated gate-loop [`TaskAttempt`] to this [`BoundTask`].
+    #[inline]
+    #[must_use]
+    pub const fn with_attempt(mut self, attempt: TaskAttempt) -> Self {
+        self.attempt = Some(attempt);
+        self
+    }
+
+    /// Return the optional gate-loop [`TaskAttempt`] (`None` for direct single-transition plans).
+    #[inline]
+    #[must_use]
+    pub const fn attempt(&self) -> Option<TaskAttempt> {
+        self.attempt
     }
 
     /// Return the deterministic task [`CapabilityId`] (`FIRST_TASK_CAPABILITY_ID..=LAST_TASK_CAPABILITY_ID`).
@@ -348,18 +385,138 @@ impl BoundTask {
     }
 }
 
+/// Validated payload carried by a product-executed `PlanStepKind::Gate` binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundGate {
+    capability_id: CapabilityId,
+    task_id: TaskId,
+    attempt: TaskAttempt,
+}
+
+impl BoundGate {
+    /// Validate and construct a [`BoundGate`] for `task_id` and `attempt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskBindingError::GateCapabilityOutOfRange`] when `capability_id` falls
+    /// outside `FIRST_GATE_CAPABILITY_ID..=LAST_GATE_CAPABILITY_ID` (`2025..=3048`).
+    pub fn try_new(
+        capability_id: CapabilityId,
+        task_id: TaskId,
+        attempt: TaskAttempt,
+    ) -> Result<Self, TaskBindingError> {
+        let raw = capability_id.as_u16();
+        if !(FIRST_GATE_CAPABILITY_ID..=LAST_GATE_CAPABILITY_ID).contains(&raw) {
+            return Err(TaskBindingError::GateCapabilityOutOfRange(capability_id));
+        }
+        Ok(Self { capability_id, task_id, attempt })
+    }
+
+    const fn from_compiled(
+        capability_id: CapabilityId,
+        task_id: TaskId,
+        attempt: TaskAttempt,
+    ) -> Self {
+        Self { capability_id, task_id, attempt }
+    }
+
+    /// Return the deterministic gate [`CapabilityId`] (`FIRST_GATE_CAPABILITY_ID..=LAST_GATE_CAPABILITY_ID`).
+    #[inline]
+    #[must_use]
+    pub const fn capability_id(&self) -> CapabilityId {
+        self.capability_id
+    }
+
+    /// Return the bound [`TaskId`] verified by this gate `Transition`.
+    #[inline]
+    #[must_use]
+    pub const fn task_id(&self) -> &TaskId {
+        &self.task_id
+    }
+
+    /// Return the bounded [`TaskAttempt`] verified by this gate `Transition`.
+    #[inline]
+    #[must_use]
+    pub const fn attempt(&self) -> TaskAttempt {
+        self.attempt
+    }
+}
+
+/// Validated payload carried by a synthetic `PlanStepKind::GatePass` binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundGatePass {
+    capability_id: CapabilityId,
+    task_id: TaskId,
+    attempt: TaskAttempt,
+}
+
+impl BoundGatePass {
+    /// Validate and construct a [`BoundGatePass`] for `task_id` and `attempt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskBindingError::GatePassCapabilityOutOfRange`] when `capability_id` falls
+    /// outside `FIRST_GATE_PASS_CAPABILITY_ID..=LAST_GATE_PASS_CAPABILITY_ID` (`3049..=4072`).
+    pub fn try_new(
+        capability_id: CapabilityId,
+        task_id: TaskId,
+        attempt: TaskAttempt,
+    ) -> Result<Self, TaskBindingError> {
+        let raw = capability_id.as_u16();
+        if !(FIRST_GATE_PASS_CAPABILITY_ID..=LAST_GATE_PASS_CAPABILITY_ID).contains(&raw) {
+            return Err(TaskBindingError::GatePassCapabilityOutOfRange(capability_id));
+        }
+        Ok(Self { capability_id, task_id, attempt })
+    }
+
+    const fn from_compiled(
+        capability_id: CapabilityId,
+        task_id: TaskId,
+        attempt: TaskAttempt,
+    ) -> Self {
+        Self { capability_id, task_id, attempt }
+    }
+
+    /// Return the deterministic gate-pass [`CapabilityId`] (`FIRST_GATE_PASS_CAPABILITY_ID..=LAST_GATE_PASS_CAPABILITY_ID`).
+    #[inline]
+    #[must_use]
+    pub const fn capability_id(&self) -> CapabilityId {
+        self.capability_id
+    }
+
+    /// Return the bound [`TaskId`] advanced by this gate-pass `Transition`.
+    #[inline]
+    #[must_use]
+    pub const fn task_id(&self) -> &TaskId {
+        &self.task_id
+    }
+
+    /// Return the bounded [`TaskAttempt`] advanced by this gate-pass `Transition`.
+    #[inline]
+    #[must_use]
+    pub const fn attempt(&self) -> TaskAttempt {
+        self.attempt
+    }
+}
+
 /// Closed role payload inside [`TaskBinding`] where role determines field presence by construction.
 ///
 /// - `PlanFork`: carries zero task metadata and zero prerequisites (`CAP_PLAN_FORK`).
-/// - `Task`: carries required `TaskId`, `TaskTitle`, and `TaskStatus` plus optional metadata.
+/// - `Task`: carries required `TaskId`, `TaskTitle`, and `TaskStatus` plus optional metadata and attempt.
+/// - `Gate`: carries `TaskId` and `TaskAttempt` (`FIRST_GATE_CAPABILITY_ID..=LAST_GATE_CAPABILITY_ID`).
+/// - `GatePass`: carries `TaskId` and `TaskAttempt` (`FIRST_GATE_PASS_CAPABILITY_ID..=LAST_GATE_PASS_CAPABILITY_ID`).
 /// - `PlanJoin`: carries only `2..=MAX_INPUT_PORTS` distinct joined leaves (`CAP_PLAN_JOIN`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskBindingBody {
-    /// Synthetic multi-root `PlanFork` step (`CAP_PLAN_FORK`).
+    /// Synthetic multi-root `PlanFork` `Transition` (`CAP_PLAN_FORK`).
     PlanFork,
-    /// Real compiled `PlanTask` step (`capability_id >= FIRST_TASK_CAPABILITY_ID`).
+    /// Real compiled `PlanTask` work `Transition` (`1001..=2024`).
     Task(BoundTask),
-    /// Synthetic multi-leaf `PlanJoin` step (`CAP_PLAN_JOIN`).
+    /// Product-executed external verification gate `Transition` (`2025..=3048`).
+    Gate(BoundGate),
+    /// Synthetic pass-through `Transition` advancing a passed gate `Token` (`3049..=4072`).
+    GatePass(BoundGatePass),
+    /// Synthetic multi-leaf `PlanJoin` `Transition` (`CAP_PLAN_JOIN`).
     PlanJoin(JoinedLeaves),
 }
 
@@ -385,6 +542,20 @@ impl TaskBinding {
         Self { transition_id, body: TaskBindingBody::Task(task) }
     }
 
+    /// Construct a validated `PlanStepKind::Gate` binding for `transition_id`.
+    #[inline]
+    #[must_use]
+    pub const fn for_gate(transition_id: TransitionId, gate: BoundGate) -> Self {
+        Self { transition_id, body: TaskBindingBody::Gate(gate) }
+    }
+
+    /// Construct a validated `PlanStepKind::GatePass` binding for `transition_id`.
+    #[inline]
+    #[must_use]
+    pub const fn for_gate_pass(transition_id: TransitionId, gate_pass: BoundGatePass) -> Self {
+        Self { transition_id, body: TaskBindingBody::GatePass(gate_pass) }
+    }
+
     /// Construct a synthetic `PlanJoin` binding for `transition_id` and validated `leaves`.
     #[inline]
     #[must_use]
@@ -399,12 +570,53 @@ impl TaskBinding {
         &self.body
     }
 
-    /// Borrow the [`BoundTask`] payload for `PlanStepKind::Task`, or `None` for synthetic steps.
+    /// Borrow the [`BoundTask`] payload for `PlanStepKind::Task`, or `None` for other roles.
     #[inline]
     #[must_use]
     pub const fn task(&self) -> Option<&BoundTask> {
         match &self.body {
             TaskBindingBody::Task(task) => Some(task),
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Gate(_)
+            | TaskBindingBody::GatePass(_)
+            | TaskBindingBody::PlanJoin(_) => None,
+        }
+    }
+
+    /// Borrow the [`BoundGate`] payload for `PlanStepKind::Gate`, or `None` for other roles.
+    #[inline]
+    #[must_use]
+    pub const fn gate(&self) -> Option<&BoundGate> {
+        match &self.body {
+            TaskBindingBody::Gate(gate) => Some(gate),
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Task(_)
+            | TaskBindingBody::GatePass(_)
+            | TaskBindingBody::PlanJoin(_) => None,
+        }
+    }
+
+    /// Borrow the [`BoundGatePass`] payload for `PlanStepKind::GatePass`, or `None` for other roles.
+    #[inline]
+    #[must_use]
+    pub const fn gate_pass(&self) -> Option<&BoundGatePass> {
+        match &self.body {
+            TaskBindingBody::GatePass(gate_pass) => Some(gate_pass),
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Task(_)
+            | TaskBindingBody::Gate(_)
+            | TaskBindingBody::PlanJoin(_) => None,
+        }
+    }
+
+    /// Return the bounded [`TaskAttempt`] for gate-loop work, gate, or gate-pass bindings.
+    #[inline]
+    #[must_use]
+    pub const fn attempt(&self) -> Option<TaskAttempt> {
+        match &self.body {
+            TaskBindingBody::Task(task) => task.attempt(),
+            TaskBindingBody::Gate(gate) => Some(gate.attempt()),
+            TaskBindingBody::GatePass(pass) => Some(pass.attempt()),
             TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
         }
     }
@@ -416,6 +628,8 @@ impl TaskBinding {
         match &self.body {
             TaskBindingBody::PlanFork => CAP_PLAN_FORK,
             TaskBindingBody::Task(task) => task.capability_id(),
+            TaskBindingBody::Gate(gate) => gate.capability_id(),
+            TaskBindingBody::GatePass(pass) => pass.capability_id(),
             TaskBindingBody::PlanJoin(_) => CAP_PLAN_JOIN,
         }
     }
@@ -427,34 +641,41 @@ impl TaskBinding {
         self.transition_id
     }
 
-    /// Return the [`PlanStepKind`] distinguishing synthetic fork/join transitions from real tasks.
+    /// Return the [`PlanStepKind`] classifying this compiled `Transition`.
     #[inline]
     #[must_use]
     pub const fn kind(&self) -> PlanStepKind {
         match &self.body {
             TaskBindingBody::PlanFork => PlanStepKind::PlanFork,
             TaskBindingBody::Task(_) => PlanStepKind::Task,
+            TaskBindingBody::Gate(_) => PlanStepKind::Gate,
+            TaskBindingBody::GatePass(_) => PlanStepKind::GatePass,
             TaskBindingBody::PlanJoin(_) => PlanStepKind::PlanJoin,
         }
     }
 
-    /// Return the bound [`TaskId`] for `PlanStepKind::Task`, or `None` for synthetic steps.
+    /// Return the bound [`TaskId`] for `Task`, `Gate`, or `GatePass`, or `None` for `PlanFork` / `PlanJoin`.
     #[inline]
     #[must_use]
     pub const fn task_id(&self) -> Option<&TaskId> {
         match &self.body {
             TaskBindingBody::Task(task) => Some(task.task_id()),
+            TaskBindingBody::Gate(gate) => Some(gate.task_id()),
+            TaskBindingBody::GatePass(pass) => Some(pass.task_id()),
             TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
         }
     }
 
-    /// Return the [`TaskTitle`] for `PlanStepKind::Task`, or `None` for synthetic steps.
+    /// Return the [`TaskTitle`] for `PlanStepKind::Task`, or `None` for non-work bindings.
     #[inline]
     #[must_use]
     pub const fn title(&self) -> Option<&TaskTitle> {
         match &self.body {
             TaskBindingBody::Task(task) => Some(task.title()),
-            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Gate(_)
+            | TaskBindingBody::GatePass(_)
+            | TaskBindingBody::PlanJoin(_) => None,
         }
     }
 
@@ -464,17 +685,23 @@ impl TaskBinding {
     pub const fn description(&self) -> Option<&TaskDescription> {
         match &self.body {
             TaskBindingBody::Task(task) => task.description(),
-            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Gate(_)
+            | TaskBindingBody::GatePass(_)
+            | TaskBindingBody::PlanJoin(_) => None,
         }
     }
 
-    /// Return the [`TaskStatus`] of the bound `PlanTask`, or `None` for synthetic steps.
+    /// Return the [`TaskStatus`] of the bound `PlanTask`, or `None` for non-work bindings.
     #[inline]
     #[must_use]
     pub const fn status(&self) -> Option<TaskStatus> {
         match &self.body {
             TaskBindingBody::Task(task) => Some(task.status()),
-            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Gate(_)
+            | TaskBindingBody::GatePass(_)
+            | TaskBindingBody::PlanJoin(_) => None,
         }
     }
 
@@ -483,7 +710,9 @@ impl TaskBinding {
     #[must_use]
     pub fn depends_on(&self) -> &[TaskId] {
         match &self.body {
-            TaskBindingBody::PlanFork => &[],
+            TaskBindingBody::PlanFork | TaskBindingBody::Gate(_) | TaskBindingBody::GatePass(_) => {
+                &[]
+            }
             TaskBindingBody::Task(task) => task.depends_on(),
             TaskBindingBody::PlanJoin(leaves) => leaves.as_slice(),
         }
@@ -495,7 +724,10 @@ impl TaskBinding {
     pub const fn git_branch(&self) -> Option<&TaskBranch> {
         match &self.body {
             TaskBindingBody::Task(task) => task.git_branch(),
-            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Gate(_)
+            | TaskBindingBody::GatePass(_)
+            | TaskBindingBody::PlanJoin(_) => None,
         }
     }
 
@@ -505,7 +737,10 @@ impl TaskBinding {
     pub const fn git_worktree_path(&self) -> Option<&TaskWorktreePath> {
         match &self.body {
             TaskBindingBody::Task(task) => task.git_worktree_path(),
-            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Gate(_)
+            | TaskBindingBody::GatePass(_)
+            | TaskBindingBody::PlanJoin(_) => None,
         }
     }
 
@@ -515,7 +750,10 @@ impl TaskBinding {
     pub const fn assignee(&self) -> Option<&TaskAssignee> {
         match &self.body {
             TaskBindingBody::Task(task) => task.assignee(),
-            TaskBindingBody::PlanFork | TaskBindingBody::PlanJoin(_) => None,
+            TaskBindingBody::PlanFork
+            | TaskBindingBody::Gate(_)
+            | TaskBindingBody::GatePass(_)
+            | TaskBindingBody::PlanJoin(_) => None,
         }
     }
 }
@@ -543,6 +781,22 @@ enum RawTaskBinding {
         git_worktree_path: Option<TaskWorktreePath>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assignee: Option<TaskAssignee>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<TaskAttempt>,
+    },
+    #[serde(rename = "gate")]
+    Gate {
+        capability_id: CapabilityId,
+        transition_id: TransitionId,
+        task_id: TaskId,
+        attempt: TaskAttempt,
+    },
+    #[serde(rename = "gate_pass")]
+    GatePass {
+        capability_id: CapabilityId,
+        transition_id: TransitionId,
+        task_id: TaskId,
+        attempt: TaskAttempt,
     },
     #[serde(rename = "plan_join")]
     PlanJoin { capability_id: CapabilityId, transition_id: TransitionId, depends_on: Vec<TaskId> },
@@ -570,6 +824,19 @@ impl serde::Serialize for TaskBinding {
                 git_branch: task.git_branch().cloned(),
                 git_worktree_path: task.git_worktree_path().cloned(),
                 assignee: task.assignee().cloned(),
+                attempt: task.attempt(),
+            },
+            TaskBindingBody::Gate(gate) => RawTaskBinding::Gate {
+                capability_id: gate.capability_id(),
+                transition_id: self.transition_id,
+                task_id: gate.task_id().clone(),
+                attempt: gate.attempt(),
+            },
+            TaskBindingBody::GatePass(pass) => RawTaskBinding::GatePass {
+                capability_id: pass.capability_id(),
+                transition_id: self.transition_id,
+                task_id: pass.task_id().clone(),
+                attempt: pass.attempt(),
             },
             TaskBindingBody::PlanJoin(leaves) => RawTaskBinding::PlanJoin {
                 capability_id: CAP_PLAN_JOIN,
@@ -611,6 +878,7 @@ impl<'de> serde::Deserialize<'de> for TaskBinding {
                 git_branch,
                 git_worktree_path,
                 assignee,
+                attempt,
             } => {
                 let mut plan_task =
                     PlanTask::new(task_id, title, status).with_depends_on(depends_on);
@@ -626,9 +894,22 @@ impl<'de> serde::Deserialize<'de> for TaskBinding {
                 if let Some(who) = assignee {
                     plan_task = plan_task.with_assignee(who);
                 }
-                let bound = BoundTask::try_from_plan_task(capability_id, &plan_task)
+                let mut bound = BoundTask::try_from_plan_task(capability_id, &plan_task)
                     .map_err(serde::de::Error::custom)?;
+                if let Some(att) = attempt {
+                    bound = bound.with_attempt(att);
+                }
                 Ok(Self::for_task(transition_id, bound))
+            }
+            RawTaskBinding::Gate { capability_id, transition_id, task_id, attempt } => {
+                let bound = BoundGate::try_new(capability_id, task_id, attempt)
+                    .map_err(serde::de::Error::custom)?;
+                Ok(Self::for_gate(transition_id, bound))
+            }
+            RawTaskBinding::GatePass { capability_id, transition_id, task_id, attempt } => {
+                let bound = BoundGatePass::try_new(capability_id, task_id, attempt)
+                    .map_err(serde::de::Error::custom)?;
+                Ok(Self::for_gate_pass(transition_id, bound))
             }
             RawTaskBinding::PlanJoin { capability_id, transition_id, depends_on } => {
                 if capability_id != CAP_PLAN_JOIN {
@@ -657,6 +938,8 @@ pub struct CompiledPlan {
     task_order: Vec<TaskId>,
     has_plan_fork: bool,
     has_plan_join: bool,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    gate_loop_max_tries: Option<MaxTaskTries>,
 }
 
 impl CompiledPlan {
@@ -688,10 +971,65 @@ impl CompiledPlan {
         self.bindings.get(&capability_id)
     }
 
-    /// Look up the [`TaskBinding`] associated with `task_id`.
+    /// Look up the primary `PlanStepKind::Task` [`TaskBinding`] associated with `task_id`
+    /// (the unique binding in direct mode, or try 1's work binding in gate-loop mode).
     #[must_use]
     pub fn binding_for_task(&self, task_id: &TaskId) -> Option<&TaskBinding> {
-        self.bindings.values().find(|binding| binding.task_id() == Some(task_id))
+        self.bindings
+            .values()
+            .find(|binding| binding.kind().is_task() && binding.task_id() == Some(task_id))
+    }
+
+    /// Return every [`TaskBinding`] (`Task`, `Gate`, and `GatePass`) belonging to `task_id`
+    /// sorted by `TransitionId`.
+    #[must_use]
+    pub fn bindings_for_task(&self, task_id: &TaskId) -> Vec<&TaskBinding> {
+        let mut found: Vec<&TaskBinding> =
+            self.bindings.values().filter(|binding| binding.task_id() == Some(task_id)).collect();
+        found.sort_by_key(|binding| binding.transition_id());
+        found
+    }
+
+    /// Look up the `PlanStepKind::Task` work [`TaskBinding`] for `task_id` at `try_number`.
+    #[must_use]
+    pub fn work_binding_for_task(
+        &self,
+        task_id: &TaskId,
+        try_number: TaskTryNumber,
+    ) -> Option<&TaskBinding> {
+        self.bindings.values().find(|binding| {
+            binding.kind().is_task()
+                && binding.task_id() == Some(task_id)
+                && binding.attempt().is_some_and(|a| *a.try_number() == try_number)
+        })
+    }
+
+    /// Look up the `PlanStepKind::Gate` [`TaskBinding`] for `task_id` at `try_number`.
+    #[must_use]
+    pub fn gate_binding_for_task(
+        &self,
+        task_id: &TaskId,
+        try_number: TaskTryNumber,
+    ) -> Option<&TaskBinding> {
+        self.bindings.values().find(|binding| {
+            binding.kind().is_gate()
+                && binding.task_id() == Some(task_id)
+                && binding.attempt().is_some_and(|a| *a.try_number() == try_number)
+        })
+    }
+
+    /// Look up the `PlanStepKind::GatePass` [`TaskBinding`] for `task_id` at `try_number`.
+    #[must_use]
+    pub fn gate_pass_binding_for_task(
+        &self,
+        task_id: &TaskId,
+        try_number: TaskTryNumber,
+    ) -> Option<&TaskBinding> {
+        self.bindings.values().find(|binding| {
+            binding.kind() == PlanStepKind::GatePass
+                && binding.task_id() == Some(task_id)
+                && binding.attempt().is_some_and(|a| *a.try_number() == try_number)
+        })
     }
 
     /// Look up the [`TaskBinding`] associated with `transition_id`.
@@ -719,6 +1057,13 @@ impl CompiledPlan {
     #[must_use]
     pub const fn has_plan_join(&self) -> bool {
         self.has_plan_join
+    }
+
+    /// Return the bounded [`MaxTaskTries`] when compiled as an unrolled gate loop, or `None` in direct mode.
+    #[inline]
+    #[must_use]
+    pub const fn gate_loop_max_tries(&self) -> Option<MaxTaskTries> {
+        self.gate_loop_max_tries
     }
 
     /// Consume this `CompiledPlan` and return `(workflow, bindings)`.
@@ -845,17 +1190,16 @@ fn connect_wires(wires: Vec<Wire>, steps: usize) -> WiredSteps {
     WiredSteps { places, inputs, outputs }
 }
 
-/// List what each step runs, in the step order used by [`Wire`].
+/// List what each transition runs, in the transition order used by [`Wire`].
 fn list_bodies(sub: &TaskGraph, links: &Connections, size: NetSize) -> Vec<TaskBindingBody> {
     let mut bodies = Vec::with_capacity(size.transitions());
     if size.has_fork() {
         bodies.push(TaskBindingBody::PlanFork);
     }
     bodies.extend(
-        size.task_capabilities()
-            .into_iter()
-            .zip(sub.tasks())
-            .map(|(cap, task)| TaskBindingBody::Task(BoundTask::from_compiled_task(cap, task))),
+        size.task_capabilities().into_iter().zip(sub.tasks()).map(|(cap, task)| {
+            TaskBindingBody::Task(BoundTask::from_compiled_task(cap, task, None))
+        }),
     );
     if size.has_join() {
         let leaves = links.leaves.iter().map(|&leaf| sub.tasks()[leaf].id().clone()).collect();
@@ -867,7 +1211,9 @@ fn list_bodies(sub: &TaskGraph, links: &Connections, size: NetSize) -> Vec<TaskB
 fn assemble_compiled_plan(
     filter: PlanFilter,
     sub: &TaskGraph,
-    size: NetSize,
+    has_plan_fork: bool,
+    has_plan_join: bool,
+    gate_loop_max_tries: Option<MaxTaskTries>,
     wired: WiredSteps,
     bodies: Vec<TaskBindingBody>,
 ) -> Result<CompiledPlan, CompileError> {
@@ -897,9 +1243,172 @@ fn assemble_compiled_plan(
         workflow,
         bindings,
         task_order: sub.tasks().iter().map(|task| task.id().clone()).collect(),
-        has_plan_fork: size.has_fork(),
-        has_plan_join: size.has_join(),
+        has_plan_fork,
+        has_plan_join,
+        gate_loop_max_tries,
     })
+}
+
+fn size_gate_loop_subgraph(
+    sub: &TaskGraph,
+    links: &Connections,
+    filter: PlanFilter,
+    max_tries: MaxTaskTries,
+) -> Result<GateLoopNetSize, CompileError> {
+    if sub.is_empty() {
+        return Err(CompileError::EmptySubgraph { filter });
+    }
+    for (task, &count) in sub.tasks().iter().zip(&links.dependents) {
+        if count > MAX_OUTPUT_PLACES {
+            return Err(CompileError::OutputPortLimitExceeded {
+                task_id: Some(task.id().clone()),
+                count,
+                max: MAX_OUTPUT_PLACES,
+            });
+        }
+    }
+    GateLoopNetSize::try_new(
+        sub.len(),
+        links.edges,
+        links.roots.len(),
+        links.leaves.len(),
+        max_tries,
+    )
+    .map_err(size_error)
+}
+
+fn connect_gate_loop(
+    sub: &TaskGraph,
+    links: &Connections,
+    size: GateLoopNetSize,
+    max_tries: MaxTaskTries,
+) -> WiredSteps {
+    let k = max_tries.as_usize();
+    let first_task = usize::from(size.has_fork());
+    let steps = size.transitions();
+    let places = DensePlaces::with_interior(size.places() - 2);
+    let mut interior = places.interior().iter().copied();
+
+    let work_idx = |task: usize, try_idx: usize| first_task + 3 * (task * k + try_idx);
+    let gate_idx = |task: usize, try_idx: usize| first_task + 3 * (task * k + try_idx) + 1;
+    let pass_idx = |task: usize, try_idx: usize| first_task + 3 * (task * k + try_idx) + 2;
+
+    let mut inputs: Vec<Vec<InputPort<GuardTag>>> = vec![Vec::new(); steps];
+    let mut outputs: Vec<Vec<PlaceId>> = vec![Vec::new(); steps];
+
+    // 1. Fork-to-root or direct entry wiring into each root task's first attempt.
+    if size.has_fork() {
+        inputs[0].push(InputPort::dependency(places.entry(), None));
+        for (&root, p) in links.roots.iter().zip(interior.by_ref()) {
+            outputs[0].push(p);
+            inputs[work_idx(root, 0)].push(InputPort::dependency(p, None));
+        }
+    } else {
+        inputs[work_idx(links.roots[0], 0)].push(InputPort::dependency(places.entry(), None));
+    }
+
+    // 2. Inter-task dependency places in canonical (prereq, task) order, preserving
+    //    each task's declared `depends_on` input-port order.
+    let mut dep_wires: Vec<(usize, usize, usize)> = Vec::with_capacity(links.edges);
+    for (task, prerequisites) in sub.prerequisites().iter().enumerate() {
+        for (port, &prereq) in prerequisites.iter().enumerate() {
+            dep_wires.push((prereq, task, port));
+        }
+    }
+    dep_wires.sort_unstable_by_key(|&(prereq, task, _)| (prereq, task));
+    let mut assigned_deps: Vec<(usize, usize, usize, PlaceId)> =
+        Vec::with_capacity(dep_wires.len());
+    for ((prereq, task, port), p) in dep_wires.into_iter().zip(interior.by_ref()) {
+        for try_idx in 0..k {
+            outputs[pass_idx(prereq, try_idx)].push(p);
+        }
+        assigned_deps.push((prereq, task, port, p));
+    }
+    assigned_deps.sort_unstable_by_key(|&(_, task, port, _)| (task, port));
+    for (_, task, _, p) in assigned_deps {
+        inputs[work_idx(task, 0)].push(InputPort::dependency(p, None));
+    }
+
+    // 3. Leaf-to-join or direct exit wiring from every attempt's GatePass transition.
+    if size.has_join() {
+        let join_step = steps - 1;
+        outputs[join_step].push(places.exit());
+        for (&leaf, p) in links.leaves.iter().zip(interior.by_ref()) {
+            for try_idx in 0..k {
+                outputs[pass_idx(leaf, try_idx)].push(p);
+            }
+            inputs[join_step].push(InputPort::dependency(p, None));
+        }
+    } else {
+        let leaf = links.leaves[0];
+        for try_idx in 0..k {
+            outputs[pass_idx(leaf, try_idx)].push(places.exit());
+        }
+    }
+
+    // 4. Intra-task unrolled work -> gate -> (gate_pass | next work) guarded chain.
+    let intra: Vec<PlaceId> = interior.collect();
+    let mut intra_pairs = intra.as_chunks::<2>().0.iter();
+    for task in 0..sub.len() {
+        for (try_idx, &[p_wg, p_gd]) in (0..k).zip(intra_pairs.by_ref()) {
+            outputs[work_idx(task, try_idx)].push(p_wg);
+            inputs[gate_idx(task, try_idx)]
+                .push(InputPort::dependency(p_wg, Some(WORK_DONE_GUARD)));
+            outputs[gate_idx(task, try_idx)].push(p_gd);
+            inputs[pass_idx(task, try_idx)]
+                .push(InputPort::dependency(p_gd, Some(GATE_PASS_GUARD)));
+            if try_idx + 1 < k {
+                inputs[work_idx(task, try_idx + 1)]
+                    .push(InputPort::dependency(p_gd, Some(GATE_FAIL_GUARD)));
+            }
+        }
+    }
+
+    WiredSteps { places, inputs, outputs }
+}
+
+fn list_gate_loop_bodies(
+    sub: &TaskGraph,
+    links: &Connections,
+    size: GateLoopNetSize,
+    max_tries: MaxTaskTries,
+) -> Vec<TaskBindingBody> {
+    let k = max_tries.as_usize();
+    let mut bodies = Vec::with_capacity(size.transitions());
+    if size.has_fork() {
+        bodies.push(TaskBindingBody::PlanFork);
+    }
+    let caps = size.attempt_capabilities();
+    for (task_idx, task) in sub.tasks().iter().enumerate() {
+        let mut maybe_attempt = TaskAttempt::try_new(TaskTryNumber::FIRST, max_tries).ok();
+        let mut try_idx = 0usize;
+        while let Some(attempt) = maybe_attempt {
+            let slot = task_idx * k + try_idx;
+            let (work_cap, gate_cap, pass_cap) = caps[slot];
+            bodies.push(TaskBindingBody::Task(BoundTask::from_compiled_task(
+                work_cap,
+                task,
+                Some(attempt),
+            )));
+            bodies.push(TaskBindingBody::Gate(BoundGate::from_compiled(
+                gate_cap,
+                task.id().clone(),
+                attempt,
+            )));
+            bodies.push(TaskBindingBody::GatePass(BoundGatePass::from_compiled(
+                pass_cap,
+                task.id().clone(),
+                attempt,
+            )));
+            try_idx += 1;
+            maybe_attempt = attempt.next_try();
+        }
+    }
+    if size.has_join() {
+        let leaves = links.leaves.iter().map(|&leaf| sub.tasks()[leaf].id().clone()).collect();
+        bodies.push(TaskBindingBody::PlanJoin(JoinedLeaves::from_verified_leaves(leaves)));
+    }
+    bodies
 }
 
 impl TaskGraph {
@@ -921,11 +1430,82 @@ impl TaskGraph {
     /// Returns [`CompileError`] when the filtered subgraph is empty or exceeds
     /// `symbiote-petri` place, transition, or port limits.
     pub fn compile(&self, filter: PlanFilter) -> Result<CompiledPlan, CompileError> {
+        self.compile_with_mode(filter, CompileMode::Direct)
+    }
+
+    /// Filter this `TaskGraph` with `filter` and compile each `PlanTask` as a
+    /// bounded, acyclic, statically unrolled work-gates-feedback loop up to
+    /// `max_tries` attempts.
+    ///
+    /// Each attempt `k` in `1..=max_tries` compiles into three transitions:
+    /// 1. `PlanStepKind::Task` (`W_k`): provider work attempt whose outcome `1`
+    ///    (`WORK_DONE_GUARD`) routes into the product-executed gate.
+    /// 2. `PlanStepKind::Gate` (`G_k`): product-executed external verification gate
+    ///    emitting `GATE_PASS_GUARD` (`1`) on pass or `GATE_FAIL_GUARD` (`2`) with
+    ///    structured failure feedback appended to `Context` on failure.
+    /// 3. `PlanStepKind::GatePass` (`Pass_k`): synthetic zero-subprocess pass-through
+    ///    guarded by `GATE_PASS_GUARD` advancing the `Token` to dependent tasks or `exit`.
+    ///
+    /// For `k < max_tries`, `W_{k+1}` reads `G_k`'s decision `Place` with
+    /// `GATE_FAIL_GUARD` (`2`), disjoint from `Pass_k`'s `GATE_PASS_GUARD` (`1`),
+    /// preserving `ConflictsResolved` and feeding gate failure output into `W_{k+1}`'s
+    /// `Context`. Failing `G_{max_tries}` leaves an unmatched `Token` without
+    /// unblocking dependent tasks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompileError`] when the filtered subgraph is empty or the
+    /// unrolled net exceeds `symbiote-petri` place, transition, or port limits.
+    pub fn compile_with_gate_loop(
+        &self,
+        filter: PlanFilter,
+        max_tries: MaxTaskTries,
+    ) -> Result<CompiledPlan, CompileError> {
+        self.compile_with_mode(filter, CompileMode::GateLoop(max_tries))
+    }
+
+    /// Filter this `TaskGraph` with `filter` and compile it under `mode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompileError`] when the filtered subgraph is empty or exceeds
+    /// `symbiote-petri` place, transition, or port limits.
+    pub fn compile_with_mode(
+        &self,
+        filter: PlanFilter,
+        mode: CompileMode,
+    ) -> Result<CompiledPlan, CompileError> {
         let sub = self.filter(filter);
         let links = sub.connections();
-        let size = size_subgraph(&sub, &links, filter)?;
-        let wired = connect_wires(list_wires(&sub, &links, size), size.transitions());
-        assemble_compiled_plan(filter, &sub, size, wired, list_bodies(&sub, &links, size))
+        match mode {
+            CompileMode::Direct => {
+                let size = size_subgraph(&sub, &links, filter)?;
+                let wired = connect_wires(list_wires(&sub, &links, size), size.transitions());
+                assemble_compiled_plan(
+                    filter,
+                    &sub,
+                    size.has_fork(),
+                    size.has_join(),
+                    None,
+                    wired,
+                    list_bodies(&sub, &links, size),
+                )
+            }
+            CompileMode::GateLoop(max_tries) => {
+                let size = size_gate_loop_subgraph(&sub, &links, filter, max_tries)?;
+                let wired = connect_gate_loop(&sub, &links, size, max_tries);
+                let bodies = list_gate_loop_bodies(&sub, &links, size, max_tries);
+                assemble_compiled_plan(
+                    filter,
+                    &sub,
+                    size.has_fork(),
+                    size.has_join(),
+                    Some(max_tries),
+                    wired,
+                    bodies,
+                )
+            }
+        }
     }
 }
 

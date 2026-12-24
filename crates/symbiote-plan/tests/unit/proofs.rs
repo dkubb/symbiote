@@ -450,6 +450,77 @@ mod task_capability_raw_tests {
     }
 }
 
+mod gate_loop_proofs {
+    use symbiote_petri::GuardTag;
+
+    use crate::domain::{
+        GATE_FAIL_GUARD, GATE_PASS_GUARD, MaxTaskTries, TaskAttempt, TaskTryNumber, WORK_DONE_GUARD,
+    };
+    use crate::proofs::{
+        GateRouteDecision, PLAN_FIRST_GATE_CAP, PLAN_FIRST_GATE_PASS_CAP, PLAN_LAST_GATE_CAP,
+        PLAN_LAST_GATE_PASS_CAP, WorkOutcomeDecision, classify_gate_transition_outcome,
+        classify_work_transition_outcome, gate_capability_raw, gate_pass_capability_raw,
+    };
+
+    use super::*;
+
+    #[test]
+    fn maps_gate_and_gate_pass_capabilities_and_rejects_overflow() {
+        assert_eq!(gate_capability_raw(0), Some(PLAN_FIRST_GATE_CAP));
+        assert_eq!(gate_capability_raw(PETRI_MAX_TRANSITIONS - 1), Some(PLAN_LAST_GATE_CAP));
+        assert_eq!(gate_capability_raw(PETRI_MAX_TRANSITIONS), None);
+
+        assert_eq!(gate_pass_capability_raw(0), Some(PLAN_FIRST_GATE_PASS_CAP));
+        assert_eq!(
+            gate_pass_capability_raw(PETRI_MAX_TRANSITIONS - 1),
+            Some(PLAN_LAST_GATE_PASS_CAP)
+        );
+        assert_eq!(gate_pass_capability_raw(PETRI_MAX_TRANSITIONS), None);
+    }
+
+    #[test]
+    fn classifies_work_and_gate_outcomes_across_attempts() {
+        assert_eq!(
+            classify_work_transition_outcome(WORK_DONE_GUARD),
+            WorkOutcomeDecision::RouteToGate
+        );
+        assert_eq!(
+            classify_work_transition_outcome(GuardTag::const_new::<2>()),
+            WorkOutcomeDecision::HaltWithoutGate
+        );
+
+        let max2 = MaxTaskTries::try_from_u8(2);
+        let t1 = TaskTryNumber::FIRST;
+        let t2 = TaskTryNumber::try_from_u8(2);
+        if let (Some(max2), Some(t2)) = (max2, t2) {
+            if let Ok(a1) = TaskAttempt::try_new(t1, max2) {
+                assert_eq!(
+                    classify_gate_transition_outcome(a1, GATE_PASS_GUARD),
+                    GateRouteDecision::AdvanceToTaskExit
+                );
+                assert_eq!(
+                    classify_gate_transition_outcome(a1, GATE_FAIL_GUARD),
+                    GateRouteDecision::RetryNextAttempt(t2)
+                );
+                assert_eq!(
+                    classify_gate_transition_outcome(a1, GuardTag::const_new::<9>()),
+                    GateRouteDecision::HaltUnmatched
+                );
+            }
+            if let Ok(a2) = TaskAttempt::try_new(t2, max2) {
+                assert_eq!(
+                    classify_gate_transition_outcome(a2, GATE_PASS_GUARD),
+                    GateRouteDecision::AdvanceToTaskExit
+                );
+                assert_eq!(
+                    classify_gate_transition_outcome(a2, GATE_FAIL_GUARD),
+                    GateRouteDecision::HaltExhausted
+                );
+            }
+        }
+    }
+}
+
 mod is_topologically_ordered_tests {
     use super::*;
 

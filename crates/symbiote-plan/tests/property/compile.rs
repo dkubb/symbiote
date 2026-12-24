@@ -166,3 +166,131 @@ mod bound_task {
         }
     }
 }
+
+mod gate_loop {
+    use proptest::prelude::*;
+    use symbiote_petri::ColoredToken;
+
+    use crate::domain::{
+        GATE_FAIL_GUARD, GATE_PASS_GUARD, MaxTaskTries, PlanFilter, TaskTryNumber, WORK_DONE_GUARD,
+    };
+    use crate::graph::arb_task_graph;
+
+    proptest! {
+        #[test]
+        fn any_small_acyclic_dag_compiles_as_bounded_gate_loop_and_reaches_exit(
+            graph in arb_task_graph(6),
+            max_tries_raw in 1u8..=4u8,
+            pass_on_raw in 1u8..=4u8,
+        ) {
+            if let Some(max_tries) = MaxTaskTries::try_from_u8(max_tries_raw) {
+                let compiled = graph.compile_with_gate_loop(PlanFilter::All, max_tries);
+                prop_assert!(compiled.is_ok());
+                if let Ok(compiled) = compiled {
+                    let k = max_tries.as_usize();
+                    let expected_transitions = 3 * graph.len() * k
+                        + usize::from(compiled.has_plan_fork())
+                        + usize::from(compiled.has_plan_join());
+                    prop_assert_eq!(compiled.workflow().net().transitions().len(), expected_transitions);
+                    prop_assert_eq!(compiled.bindings().len(), expected_transitions);
+
+                    let pass_try = pass_on_raw.min(max_tries_raw);
+                    let wf = compiled.workflow();
+                    let mut marking = wf.initial_marking(ColoredToken::new(1u64, 1u64, WORK_DONE_GUARD));
+                    let mut next_ev = 2u64;
+
+                    if compiled.has_plan_fork()
+                        && let Some(fork) = compiled.binding(crate::domain::CAP_PLAN_FORK)
+                    {
+                        let out = wf.fire(
+                            &marking,
+                            fork.transition_id(),
+                            &[0],
+                            &ColoredToken::new(next_ev, next_ev, WORK_DONE_GUARD),
+                        );
+                        prop_assert!(out.is_ok());
+                        if let Ok(o) = out {
+                            marking = o.marking().clone();
+                        }
+                        next_ev += 1;
+                    }
+
+                    for task_id in compiled.task_order() {
+                        for try_num in 1u8..=pass_try {
+                            if let Some(tn) = TaskTryNumber::try_from_u8(try_num) {
+                                let w = compiled.work_binding_for_task(task_id, tn);
+                                let g = compiled.gate_binding_for_task(task_id, tn);
+                                prop_assert!(w.is_some() && g.is_some());
+                                if let (Some(w), Some(g)) = (w, g) {
+                                    let w_tr = wf.net().transition(w.transition_id());
+                                    let in_len = w_tr.map_or(1, |t| t.inputs().len());
+                                    let out = wf.fire(
+                                        &marking,
+                                        w.transition_id(),
+                                        &alloc::vec![0; in_len],
+                                        &ColoredToken::new(next_ev, next_ev, WORK_DONE_GUARD),
+                                    );
+                                    prop_assert!(out.is_ok());
+                                    if let Ok(o) = out {
+                                        marking = o.marking().clone();
+                                    }
+                                    next_ev += 1;
+
+                                    let gate_tag = if try_num == pass_try {
+                                        GATE_PASS_GUARD
+                                    } else {
+                                        GATE_FAIL_GUARD
+                                    };
+                                    let out = wf.fire(
+                                        &marking,
+                                        g.transition_id(),
+                                        &[0],
+                                        &ColoredToken::new(next_ev, next_ev, gate_tag),
+                                    );
+                                    prop_assert!(out.is_ok());
+                                    if let Ok(o) = out {
+                                        marking = o.marking().clone();
+                                    }
+                                    next_ev += 1;
+                                }
+                            }
+                        }
+                        if let Some(tn) = TaskTryNumber::try_from_u8(pass_try)
+                            && let Some(p) = compiled.gate_pass_binding_for_task(task_id, tn)
+                        {
+                            let out = wf.fire(
+                                &marking,
+                                p.transition_id(),
+                                &[0],
+                                &ColoredToken::new(next_ev, next_ev, GATE_PASS_GUARD),
+                            );
+                            prop_assert!(out.is_ok());
+                            if let Ok(o) = out {
+                                marking = o.marking().clone();
+                            }
+                            next_ev += 1;
+                        }
+                    }
+
+                    if compiled.has_plan_join()
+                        && let Some(join) = compiled.binding(crate::domain::CAP_PLAN_JOIN)
+                    {
+                        let in_len = join.depends_on().len();
+                        let out = wf.fire(
+                            &marking,
+                            join.transition_id(),
+                            &alloc::vec![0; in_len],
+                            &ColoredToken::new(next_ev, next_ev, GATE_PASS_GUARD),
+                        );
+                        prop_assert!(out.is_ok());
+                        if let Ok(o) = out {
+                            marking = o.marking().clone();
+                        }
+                    }
+
+                    prop_assert_eq!(marking.count_at(wf.exit()), 1);
+                }
+            }
+        }
+    }
+}

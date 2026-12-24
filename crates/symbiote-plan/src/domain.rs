@@ -2,8 +2,10 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::num::NonZeroU8;
 
 use symbiote_kernel::CapabilityId;
+use symbiote_petri::GuardTag;
 
 /// Maximum UTF-8 byte length permitted in a raw [`PlanYaml`] document (`1 MiB`).
 pub const MAX_PLAN_YAML_BYTES: usize = 1_048_576;
@@ -25,6 +27,91 @@ pub const FIRST_TASK_CAPABILITY_ID: u16 = 1001;
 
 /// Last `CapabilityId` value assignable to compiled `PlanTask` transitions (`2024`).
 pub const LAST_TASK_CAPABILITY_ID: u16 = 2024;
+
+/// First `CapabilityId` value assigned to compiled `PlanStepKind::Gate` transitions (`2025`).
+pub const FIRST_GATE_CAPABILITY_ID: u16 = 2025;
+
+/// Last `CapabilityId` value assignable to compiled `PlanStepKind::Gate` transitions (`3048`).
+pub const LAST_GATE_CAPABILITY_ID: u16 = 3048;
+
+/// First `CapabilityId` value assigned to synthetic `PlanStepKind::GatePass` transitions (`3049`).
+pub const FIRST_GATE_PASS_CAPABILITY_ID: u16 = 3049;
+
+/// Last `CapabilityId` value assignable to synthetic `PlanStepKind::GatePass` transitions (`4072`).
+pub const LAST_GATE_PASS_CAPABILITY_ID: u16 = 4072;
+
+/// `GuardTag` emitted by a work `Transition` when the provider claims completion (`1`).
+pub const WORK_DONE_GUARD: GuardTag = GuardTag::const_new::<1>();
+
+/// `GuardTag` emitted by a gate `Transition` when every external verification gate passes (`1`).
+pub const GATE_PASS_GUARD: GuardTag = GuardTag::const_new::<1>();
+
+/// `GuardTag` emitted by a gate `Transition` when any external verification gate fails (`2`).
+pub const GATE_FAIL_GUARD: GuardTag = GuardTag::const_new::<2>();
+
+/// Bounded positive number of statically unrolled work-gate tries per `PlanTask` (`1..=8`).
+///
+/// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
+/// `Option<MaxTaskTries>` carries zero size overhead.
+#[verin::domain(1..=8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MaxTaskTries(NonZeroU8);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<MaxTaskTries>>() == core::mem::size_of::<MaxTaskTries>());
+const _: () = assert!(core::mem::size_of::<MaxTaskTries>() == core::mem::size_of::<u8>());
+
+impl MaxTaskTries {
+    /// Single-try gate loop with zero retries (`1`).
+    pub const ONE: Self = Self::const_new::<1>();
+    /// Default bounded retry limit when external gates are enabled (`3`).
+    pub const DEFAULT: Self = Self::const_new::<3>();
+}
+
+/// Bounded 1-based attempt number within an unrolled `PlanTask` gate loop (`1..=8`).
+///
+/// Backed by [`NonZeroU8`] so `0` is unrepresentable in layout and
+/// `Option<TaskTryNumber>` carries zero size overhead.
+#[verin::domain(1..=8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskTryNumber(NonZeroU8);
+
+const _: () =
+    assert!(core::mem::size_of::<Option<TaskTryNumber>>() == core::mem::size_of::<TaskTryNumber>());
+const _: () = assert!(core::mem::size_of::<TaskTryNumber>() == core::mem::size_of::<u8>());
+
+impl TaskTryNumber {
+    /// First attempt index (`1`).
+    pub const FIRST: Self = Self::const_new::<1>();
+}
+
+/// Validated `(try_number, max_tries)` pair enforcing `1 <= try_number <= max_tries <= 8`.
+#[verin::model]
+#[verin::check(
+    TryExceedsMax,
+    "task attempt try_number must not exceed max_tries",
+    exec = Self::check_within_max,
+    spec = Self::spec_within_max
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskAttempt {
+    /// 1-based attempt number (`1..=max_tries`).
+    try_number: TaskTryNumber,
+    /// Total statically unrolled attempts configured for this `PlanTask` (`1..=8`).
+    max_tries: MaxTaskTries,
+}
+
+/// Closed compilation mode choosing between direct single-transition tasks and
+/// bounded acyclic work-gates-feedback loops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CompileMode {
+    /// Compile each `PlanTask` as one direct atomic `Transition` (no external gate loop).
+    #[default]
+    Direct,
+    /// Compile each `PlanTask` as an acyclic statically unrolled work-gates-feedback
+    /// chain bounded to `max_tries` attempts.
+    GateLoop(MaxTaskTries),
+}
 
 /// Bounded UTF-8 YAML document representing a `dag-chart` task plan (`1..=1_048_576` bytes).
 ///
@@ -110,9 +197,15 @@ pub enum PlanStepKind {
     /// Synthetic structural fan-out `Transition` splitting `entry` to multiple root tasks.
     #[verin(wire = "plan_fork")]
     PlanFork,
-    /// Real `PlanTask` `Transition` dispatched to an external worker.
+    /// Real `PlanTask` work `Transition` dispatched to an external provider worker.
     #[verin(wire = "task")]
     Task,
+    /// Product-executed external verification gate `Transition` following a work `done` claim.
+    #[verin(wire = "gate")]
+    Gate,
+    /// Synthetic zero-subprocess pass-through `Transition` advancing a passed gate `Token` to task exit.
+    #[verin(wire = "gate_pass")]
+    GatePass,
     /// Synthetic structural fan-in `Transition` joining multiple leaf tasks into `exit`.
     #[verin(wire = "plan_join")]
     PlanJoin,
@@ -254,6 +347,12 @@ impl PlanTask {
 }
 
 verin::verus! {
+    /// Maximum bounded tries permitted per `PlanTask` in an unrolled gate loop (`8`).
+    pub const MAX_TASK_TRIES: u8 = 8;
+
+    /// Default bounded tries per `PlanTask` when external verification gates are enabled (`3`).
+    pub const DEFAULT_MAX_TASK_TRIES: u8 = 3;
+
     impl TaskId {
         /// Return the first ASCII byte of this validated [`TaskId`].
         ///
@@ -396,31 +495,196 @@ verin::verus! {
         }
     }
 
-    impl PlanStepKind {
-        /// Specification predicate: `true` when this transition is synthetic (`PlanFork` or `PlanJoin`).
-        pub open spec fn spec_is_synthetic(self) -> bool {
-            matches!(self, PlanStepKind::PlanFork | PlanStepKind::PlanJoin)
+    impl MaxTaskTries {
+        /// Return the underlying bounded maximum try count as `u8` (`1..=8`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_TASK_TRIES,
+        {
+            self.as_inner().get()
         }
 
-        /// Return `true` when this transition is synthetic (`PlanFork` or `PlanJoin`).
+        /// Return the underlying bounded maximum try count widened to `usize` (`1..=8`).
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_TASK_TRIES,
+        {
+            self.as_u8() as usize
+        }
+
+        /// Validate `raw` in `1..=8` and construct a [`MaxTaskTries`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u8(raw: u8) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= MAX_TASK_TRIES) <==> out is Some,
+                out matches Some(tries) ==> tries@ == raw,
+        {
+            let nz = NonZeroU8::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    impl TaskTryNumber {
+        /// Return the underlying 1-based attempt number as `u8` (`1..=8`).
+        #[inline]
+        #[must_use]
+        pub const fn as_u8(self) -> (out: u8)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_TASK_TRIES,
+        {
+            self.as_inner().get()
+        }
+
+        /// Return the underlying 1-based attempt number widened to `usize` (`1..=8`).
+        #[inline]
+        #[must_use]
+        pub const fn as_usize(self) -> (out: usize)
+            ensures
+                out == self@,
+                1 <= out && out <= MAX_TASK_TRIES,
+        {
+            self.as_u8() as usize
+        }
+
+        /// Validate `raw` in `1..=8` and construct a [`TaskTryNumber`].
+        #[inline]
+        #[must_use]
+        pub fn try_from_u8(raw: u8) -> (out: Option<Self>)
+            ensures
+                (1 <= raw && raw <= MAX_TASK_TRIES) <==> out is Some,
+                out matches Some(try_num) ==> try_num@ == raw,
+        {
+            let nz = NonZeroU8::new(raw)?;
+            Self::try_new(nz).ok()
+        }
+    }
+
+    impl TaskAttempt {
+        /// Specification predicate: `try_number <= max_tries`.
+        pub open spec fn spec_within_max(
+            try_number: TaskTryNumber,
+            max_tries: MaxTaskTries,
+        ) -> bool {
+            try_number@ <= max_tries@
+        }
+
+        /// Executable predicate matching [`Self::spec_within_max`].
+        #[inline]
+        const fn check_within_max(
+            try_number: &TaskTryNumber,
+            max_tries: &MaxTaskTries,
+        ) -> (ok: bool)
+            ensures
+                ok == Self::spec_within_max(*try_number, *max_tries),
+        {
+            try_number.as_u8() <= max_tries.as_u8()
+        }
+
+        /// Return `true` when this attempt is the first try (`try_number == 1`).
+        #[inline]
+        #[must_use]
+        pub const fn is_first_try(self) -> (out: bool)
+            ensures
+                out <==> self.spec_try_number()@ == 1,
+        {
+            self.try_number().as_u8() == 1
+        }
+
+        /// Return `true` when this attempt is the final bounded try (`try_number == max_tries`).
+        #[inline]
+        #[must_use]
+        pub const fn is_final_try(self) -> (out: bool)
+            ensures
+                out <==> self.spec_try_number()@ == self.spec_max_tries()@,
+        {
+            self.try_number().as_u8() == self.max_tries().as_u8()
+        }
+
+        /// Advance to the next attempt when `try_number < max_tries`, or return `None` on the final try.
+        #[inline]
+        #[must_use]
+        pub fn next_try(self) -> (out: Option<Self>)
+            ensures
+                self.spec_try_number()@ <= self.spec_max_tries()@,
+                (self.spec_try_number()@ < self.spec_max_tries()@) <==> out is Some,
+                out matches Some(next) ==> (
+                    next.spec_try_number()@ == self.spec_try_number()@ + 1
+                    && next.spec_max_tries()@ == self.spec_max_tries()@
+                ),
+        {
+            let cur = self.try_number().as_u8();
+            let max = self.max_tries().as_u8();
+            if cur >= max {
+                return None;
+            }
+            let next_num = TaskTryNumber::try_from_u8(cur + 1)?;
+            Self::try_new(next_num, *self.max_tries()).ok()
+        }
+    }
+
+    impl PlanStepKind {
+        /// Specification predicate: `true` when this transition is synthetic (`PlanFork`, `GatePass`, or `PlanJoin`).
+        pub open spec fn spec_is_synthetic(self) -> bool {
+            matches!(self, PlanStepKind::PlanFork | PlanStepKind::GatePass | PlanStepKind::PlanJoin)
+        }
+
+        /// Specification predicate: `true` when this transition represents a real `PlanTask` work invocation.
+        pub open spec fn spec_is_task(self) -> bool {
+            matches!(self, PlanStepKind::Task)
+        }
+
+        /// Specification predicate: `true` when this transition represents a product-executed verification gate.
+        pub open spec fn spec_is_gate(self) -> bool {
+            matches!(self, PlanStepKind::Gate)
+        }
+
+        /// Return `true` when this transition is synthetic (`PlanFork`, `GatePass`, or `PlanJoin`).
         #[inline]
         #[must_use]
         pub const fn is_synthetic(self) -> (out: bool)
             ensures
                 out == self.spec_is_synthetic(),
         {
-            matches!(self, Self::PlanFork | Self::PlanJoin)
+            matches!(self, Self::PlanFork | Self::GatePass | Self::PlanJoin)
         }
 
-        /// Return `true` when this transition represents a real `PlanTask`.
+        /// Return `true` when this transition represents a real `PlanTask` work invocation.
         #[inline]
         #[must_use]
         pub const fn is_task(self) -> (out: bool)
             ensures
-                out == !self.spec_is_synthetic(),
+                out == self.spec_is_task(),
         {
-            !self.is_synthetic()
+            matches!(self, Self::Task)
         }
+
+        /// Return `true` when this transition represents a product-executed external verification gate.
+        #[inline]
+        #[must_use]
+        pub const fn is_gate(self) -> (out: bool)
+            ensures
+                out == self.spec_is_gate(),
+        {
+            matches!(self, Self::Gate)
+        }
+    }
+
+    /// Proof that `PlanStepKind` partitions cleanly into synthetic, work task, and external gate classes.
+    pub proof fn lemma_plan_step_kind_partition(kind: PlanStepKind)
+        ensures
+            kind.spec_is_synthetic() || kind.spec_is_task() || kind.spec_is_gate(),
+            !(kind.spec_is_synthetic() && kind.spec_is_task()),
+            !(kind.spec_is_synthetic() && kind.spec_is_gate()),
+            !(kind.spec_is_task() && kind.spec_is_gate()),
+    {
     }
 
     /// Proof that `PlanFilter` admission is monotonic: `PendingOnly` subseteq `Runnable` subseteq `All`,
