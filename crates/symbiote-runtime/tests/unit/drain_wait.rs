@@ -133,35 +133,55 @@ mod drain_until_tests {
 
     #[test]
     fn waits_between_pending_polls_until_ready_or_exhausted_or_error() {
+        fn run_case(
+            wait: &ManualDrainWait,
+            kind: DrainWaitKind,
+            interval: Duration,
+            max_polls: usize,
+            mut steps: std::collections::VecDeque<Result<Option<usize>, &'static str>>,
+        ) -> Result<Option<usize>, &'static str> {
+            drain_until(wait, kind, interval, max_polls, || steps.pop_front().unwrap_or(Ok(None)))
+        }
+
         let wait = ManualDrainWait::standalone();
-        let mut attempts = 0usize;
-        let ready: Result<Option<usize>, &str> =
-            drain_until(&wait, DrainWaitKind::WorkerDrain, Duration::from_millis(25), 5, || {
-                attempts += 1;
-                Ok((attempts == 3).then_some(attempts))
-            });
+        let ready = run_case(
+            &wait,
+            DrainWaitKind::WorkerDrain,
+            Duration::from_millis(25),
+            5,
+            std::collections::VecDeque::from([Ok(None), Ok(None), Ok(Some(3))]),
+        );
         assert_eq!(ready, Ok(Some(3)));
         assert_eq!(wait.wait_count(DrainWaitKind::WorkerDrain), 2);
         assert_eq!(wait.total_waited_millis(), 50);
 
-        let exhausted: Result<Option<usize>, &str> =
-            drain_until(&wait, DrainWaitKind::BlockedPoll, Duration::from_millis(10), 3, || {
-                Ok(None)
-            });
+        let exhausted = run_case(
+            &wait,
+            DrainWaitKind::BlockedPoll,
+            Duration::from_millis(10),
+            3,
+            std::collections::VecDeque::new(),
+        );
         assert_eq!(exhausted, Ok(None));
         assert_eq!(wait.wait_count(DrainWaitKind::BlockedPoll), 2);
 
-        let zero_polls: Result<Option<usize>, &str> =
-            drain_until(&wait, DrainWaitKind::OrphanCleanup, Duration::from_millis(10), 0, || {
-                Err("unreachable")
-            });
+        let zero_polls = run_case(
+            &wait,
+            DrainWaitKind::OrphanCleanup,
+            Duration::from_millis(10),
+            0,
+            std::collections::VecDeque::from([Err("unreachable")]),
+        );
         assert_eq!(zero_polls, Ok(None));
         assert_eq!(wait.wait_count(DrainWaitKind::OrphanCleanup), 0);
 
-        let errored: Result<Option<usize>, &str> =
-            drain_until(&wait, DrainWaitKind::OrphanCleanup, Duration::from_millis(10), 4, || {
-                Err("boom")
-            });
+        let errored = run_case(
+            &wait,
+            DrainWaitKind::OrphanCleanup,
+            Duration::from_millis(10),
+            4,
+            std::collections::VecDeque::from([Err("boom")]),
+        );
         assert_eq!(errored, Err("boom"));
         assert_eq!(wait.wait_count(DrainWaitKind::OrphanCleanup), 0);
     }

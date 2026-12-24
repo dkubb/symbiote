@@ -2482,6 +2482,8 @@ mod ordered_worker_port {
                 })
             );
             assert!(port.inner().queued.is_empty());
+            port.acknowledge_report(job);
+            assert_eq!(port.poll_durable_report(), None);
 
             // Forwarded restore_job_report_cursor reaches inner worker too.
             let cursor = JobReportCursor::Next(JobReportSeq::const_new::<5>());
@@ -2499,6 +2501,8 @@ mod ordered_worker_port {
             });
             assert_eq!(port.poll_report(), Some(WorkerReport::Reconciled { job }));
             assert!(port.inner().queued.is_empty());
+            port.acknowledge_report(job);
+            assert_eq!(port.poll_durable_report(), None);
         }
     }
 }

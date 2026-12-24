@@ -815,17 +815,39 @@ mod recorded_producer {
                     assert_eq!(recorded.to_descriptor(), Ok(expected));
                 }
                 let full = sample_recorded(FLAGS_FULL)?;
+                let minimal = sample_recorded(FLAGS_MINIMAL)?;
+                let compute = |bytes: &[u8]| -> Result<
+                    symbiote_kernel::ArtifactDigest,
+                    symbiote_kernel::ArtifactDigestError,
+                > {
+                    if bytes == b"bad-instr" {
+                        return Err(symbiote_kernel::ArtifactDigestError::InvalidHex);
+                    }
+                    if bytes == b"bad-prompt" {
+                        return Err(symbiote_kernel::ArtifactDigestError::InvalidLength);
+                    }
+                    symbiote_kernel::ArtifactDigest::sha256_from_bytes(bytes)
+                };
+                assert!(full.to_descriptor_with(compute).is_ok());
+                assert!(minimal.to_descriptor_with(compute).is_ok());
+                let bad_instr = super::RecordedProducer::new(
+                    full.provider().clone(),
+                    full.model().cloned(),
+                    Some(b"bad-instr".to_vec()),
+                    b"ok-prompt".to_vec(),
+                );
                 assert_eq!(
-                    full.to_descriptor_with(|_| Err(
-                        symbiote_kernel::ArtifactDigestError::InvalidHex
-                    )),
+                    bad_instr.to_descriptor_with(compute),
                     Err(symbiote_kernel::ArtifactDigestError::InvalidHex)
                 );
-                let minimal = sample_recorded(FLAGS_MINIMAL)?;
+                let bad_prompt = super::RecordedProducer::new(
+                    minimal.provider().clone(),
+                    None,
+                    None,
+                    b"bad-prompt".to_vec(),
+                );
                 assert_eq!(
-                    minimal.to_descriptor_with(|_| Err(
-                        symbiote_kernel::ArtifactDigestError::InvalidLength
-                    )),
+                    bad_prompt.to_descriptor_with(compute),
                     Err(symbiote_kernel::ArtifactDigestError::InvalidLength)
                 );
                 Some(())
