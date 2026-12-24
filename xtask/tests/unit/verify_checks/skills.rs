@@ -153,6 +153,14 @@ fn skills_artifact_check_covers_missing_dir_optional_readme_non_md_and_link_edge
         // Non-UTF-8 skill directory name fails closed.
         let non_utf8_path = Path::new(OsStr::from_bytes(b"skills/\xff"));
         assert!(super::super::skills::skill_dir_name(non_utf8_path).is_err());
+        assert!(
+            super::super::skills::validate_skill_subdir(
+                non_utf8_path,
+                Path::new("skills/README.md"),
+                None,
+            )
+            .is_err()
+        );
 
         // Unreadable skills/ directory hits fs::read_dir error branch.
         let locked_skills = TempDir::new("skills-locked")?;

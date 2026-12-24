@@ -7,6 +7,10 @@ publish      = false
 autotests    = false
 license      = "MIT OR Apache-2.0"
 
+[[test]]
+name = "cli_bin"
+path = "tests/integration/cli_bin.rs"
+
 [package.metadata.verus]
 verify = true
 

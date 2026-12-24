@@ -583,3 +583,95 @@ fn verin_verus_covers_multifile_parse_and_permission_errors() -> Result<(), Stri
 
     Ok(())
 }
+
+#[test]
+fn verin_verus_covers_globs_nested_load_errors_and_token_edge_cases() -> Result<(), String> {
+    // xtask/ directory without Cargo.toml is ignored cleanly.
+    let xtask_no_manifest = TempDir::new("verin-verus-xtask-no-manifest")?;
+    fs::create_dir_all(xtask_no_manifest.path.join("xtask")).map_err(|e| e.to_string())?;
+    assert_eq!(check_verin_crates_enable_verus(&xtask_no_manifest.path), Ok(()));
+
+    // Recursive module load errors from inline mod and nested out-of-line mod.
+    let nested_err = TempDir::new("verin-verus-nested-err")?;
+    nested_err.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+    nested_err.write("crates/demo/src/lib.rs", "mod inline_bad { mod bad_leaf; }\n")?;
+    nested_err.write("crates/demo/src/inline_bad/bad_leaf.rs", "struct Broken(")?;
+    assert!(check_verin_crates_enable_verus(&nested_err.path).is_err());
+
+    let deep_err = TempDir::new("verin-verus-deep-err")?;
+    deep_err.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+    deep_err.write("crates/demo/src/lib.rs", "mod outer;\n")?;
+    deep_err.write("crates/demo/src/outer.rs", "mod inner;\n")?;
+    deep_err.write("crates/demo/src/outer/inner.rs", "struct Broken(")?;
+    assert!(check_verin_crates_enable_verus(&deep_err.path).is_err());
+
+    // Branch coverage for glob imports, non-verin macro names, leading-colon attrs,
+    // malformed `#`/`#!` token groups, scoped non-forwarding macros, and token-level `use`.
+    for (label, src) in [
+        (
+            "token_stream_with_local_use_binding",
+            "wrap!(use verin::domain; #[domain(1..=2)] let x = 1; ???);\n",
+        ),
+        (
+            "macro_inline_mod_verin_attr",
+            "wrap!(mod m { #[verin::domain(1..=2)] struct S(u8); });\n",
+        ),
+        ("leading_colon_prelude_domain", "#[::verin::prelude::domain(1..=2)] struct S(u8);\n"),
+        (
+            "scoped_non_forwarding_macro_not_skipped",
+            "macro_rules! eat { ($x:ident) => { struct $x; }; }\nwrap!(foo::eat!(#[verin::domain(1..=2)] struct S(u8);) ???);\n",
+        ),
+    ] {
+        assert_eq!(
+            super::source_uses_verin_macros(src),
+            Ok(true),
+            "expected `{label}` to detect verin usage"
+        );
+    }
+
+    let extra_clean = concat!(
+        "mod sub {\n",
+        "    pub use verin;\n",
+        "    pub use verin::prelude as pre;\n",
+        "    pub use verin::domain;\n",
+        "}\n",
+        "use sub::domain::*;\n",
+        "use sub::verin::other;\n",
+        "use sub::verin::domain::*;\n",
+        "use sub::verin::prelude::other as pother;\n",
+        "use sub::verin::prelude::domain::*;\n",
+        "use sub::pre::other as pre_other;\n",
+        "use sub::pre::domain::*;\n",
+        "use super::verin::other as so;\n",
+        "use super::verin::domain::*;\n",
+        "use verin::other as vo;\n",
+        "use verin::domain::*;\n",
+        "use verin::prelude::other as vpo;\n",
+        "use verin::prelude::domain::*;\n",
+        "use verin::prelude as p;\n",
+        "use p::other as po;\n",
+        "use p::domain::*;\n",
+        "use verin::domain as d;\n",
+        "use d::*;\n",
+        "#[::verin::other]\n",
+        "#[::verin::prelude::other]\n",
+        "#[::other_crate::domain]\n",
+        "#[crate::verin::other]\n",
+        "#[cfg_attr]\n",
+        "#[cfg_attr(all(a = \"1\", b), allow(dead_code))]\n",
+        "struct Clean;\n",
+        "macro_rules! eat { ($x:ident) => { #(x) #+(x) #!(x) #+[x] +![x] struct $x; }; }\n",
+        "wrap!(\n",
+        "    let a = 1; eat!(#[verin::domain(1..=2)] struct Ignored;)\n",
+        "    ::eat!(struct A;)\n",
+        "    foo:+eat!(struct B;)\n",
+        "    foo+:eat!(struct C;)\n",
+        "    macro_rules + not_a_macro {}\n",
+        "    #(not_bracket) #+(not_bang) #!(not_bracket) #+[x] +![x]\n",
+        "    ???\n",
+        ");\n",
+    );
+    assert_eq!(super::source_uses_verin_macros(extra_clean), Ok(false));
+
+    Ok(())
+}

@@ -59,10 +59,17 @@ fn workspace_member_discovery_covers_explicit_tools_member_and_path_deps() -> Re
         .ok_or_else(|| "expected tools/example to fail verin pin parity".to_owned())?;
     assert!(pin_err.contains("tools/example"), "unexpected error: {pin_err}");
 
-    // Implicit in-tree non-excluded path dependency from `tools/example` is also discovered.
+    // Implicit in-tree non-excluded path dependency from `tools/example` is also discovered,
+    // while an escaping `[workspace.dependencies]` path is ignored without failing.
+    dir.write(
+            "Cargo.toml",
+            &format!(
+                "[workspace]\nmembers = [\"crates/*\", \"tools/example\"]\nexclude = [\"xtask\", \"tools/excluded\"]\n\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\nescaping-dep = {{ path = \"../outside-workspace\" }}\n"
+            ),
+        )?;
     dir.write(
             "tools/example/Cargo.toml",
-            "[package]\nname = \"symbiote-example\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\", \"symbiote-implicit/verus\"]\n[dependencies]\nverin = { workspace = true }\nsymbiote-implicit = { path = \"../implicit-helper\" }\n",
+            "[package]\nname = \"symbiote-example\"\n[package.metadata.verus]\nverify = true\n[features]\nverus = [\"verin/verus\", \"symbiote-implicit/verus\"]\n[dependencies]\nverin = { workspace = true }\nescaping-dep = { workspace = true }\nsymbiote-implicit = { path = \"../implicit-helper\" }\n",
         )?;
     dir.write(
             "tools/implicit-helper/Cargo.toml",

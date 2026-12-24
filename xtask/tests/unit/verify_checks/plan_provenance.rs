@@ -497,7 +497,8 @@ fn plan_yaml_provenance_covers_shallow_clone_and_git_spawn_errors() -> Result<()
         .ok_or("expected zero-padded placeholder OID to fail in shallow clone")?;
     assert!(zero_err.contains("zero-padded placeholder OID"), "{zero_err}");
 
-    // Unspawnable git binary exercises `run_git_output` spawn error mapping.
+    // Unspawnable git binary exercises `run_git_output` spawn error mapping in both
+    // `is_git_shallow_repository` and `resolve_head_ancestor_oids_batch` (full + short OID).
     let spawn_err = super::super::plan_provenance::check_plan_yaml_provenance_with_git(
         &shallow_repo,
         "symbiote-nonexistent-git-binary-for-test",
@@ -505,6 +506,49 @@ fn plan_yaml_provenance_covers_shallow_clone_and_git_spawn_errors() -> Result<()
     .err()
     .ok_or("expected nonexistent git binary to fail")?;
     assert!(spawn_err.contains("failed to run"), "{spawn_err}");
+
+    let oid40 = crate::domain::GitOid::try_new(first_oid.clone())
+        .map_err(|err| format!("valid 40-hex oid: {err:?}"))?;
+    let batch_spawn_err = super::super::plan_provenance::resolve_head_ancestor_oids_batch(
+        "symbiote-nonexistent-git-binary-for-test",
+        &origin.path,
+        &[&oid40],
+    )
+    .err()
+    .ok_or("expected nonexistent git binary to fail in resolve_head_ancestor_oids_batch")?;
+    assert!(batch_spawn_err.contains("failed to run"), "{batch_spawn_err}");
+
+    // Fake git script that succeeds for `rev-list HEAD` but fails to exec on `merge-base`?
+    // Even simpler: pass a script that succeeds on `rev-list` and then removes itself before
+    // `merge-base`, covering the `?` propagation on `is_commit_ancestor_of_head`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let helper_dir = TempDir::new("plan-prov-self-deleting-git")?;
+        let fake_git = helper_dir.path.join("fake-git.sh");
+        fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\nif [ \"$3\" = \"rev-list\" ]; then\n  rm -f \"{}\"\n  echo \"{}\"\n  exit 0\nfi\nexit 1\n",
+                fake_git.display(),
+                first_oid
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755))
+            .map_err(|err| err.to_string())?;
+        let short_oid = crate::domain::GitOid::try_new(first_oid[..8].to_owned())
+            .map_err(|err| format!("valid short oid: {err:?}"))?;
+        let short_err = super::super::plan_provenance::resolve_head_ancestor_oids_batch(
+            &fake_git.to_string_lossy(),
+            &origin.path,
+            &[&short_oid],
+        )
+        .err()
+        .ok_or("expected missing git after rev-list to fail on short OID merge-base")?;
+        assert!(short_err.contains("failed to run"), "{short_err}");
+    }
 
     Ok(())
 }

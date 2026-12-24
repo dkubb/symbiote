@@ -839,3 +839,125 @@ fn generic_json_schema_id_covers_clean_tokens_and_multifile_io_edges() -> Result
 
     Ok(())
 }
+
+#[test]
+fn generic_json_schema_id_covers_glob_nested_items_and_token_prefixes() -> Result<(), String> {
+    // Branch & region coverage for glob imports, nested violations in impl/trait/static/stmt,
+    // token-level generic/prefix/body edge cases, and nested module load errors.
+    for (label, src) in [
+        (
+            "impl_const_nested_violation",
+            "struct S; impl S { const C: () = { impl<T> schemars::JsonSchema for X<T> {} }; }\n",
+        ),
+        (
+            "impl_macro_violation",
+            "struct S; impl S { wrap!(impl<T> schemars::JsonSchema for X<T> {}); }\n",
+        ),
+        (
+            "trait_fn_default_violation",
+            "trait Tr { fn f() { impl<T> schemars::JsonSchema for X<T> {} } }\n",
+        ),
+        (
+            "trait_const_default_violation",
+            "trait Tr { const C: () = { impl<T> schemars::JsonSchema for X<T> {} }; }\n",
+        ),
+        (
+            "trait_macro_violation",
+            "trait Tr { wrap!(impl<T> schemars::JsonSchema for X<T> {}); }\n",
+        ),
+        ("static_expr_violation", "static S: () = { impl<T> schemars::JsonSchema for X<T> {} };\n"),
+        (
+            "let_else_diverge_violation",
+            "fn f(x: Option<()>) { let Some(()) = x else { impl<T> schemars::JsonSchema for X<T> {} return; }; }\n",
+        ),
+        ("stmt_macro_violation", "fn f() { wrap!(impl<T> schemars::JsonSchema for X<T> {}); }\n"),
+        (
+            "macro_inline_mod_violation",
+            "wrap!(mod m { impl<T> schemars::JsonSchema for X<T> {} });\n",
+        ),
+        (
+            "scoped_non_forwarding_macro_not_skipped",
+            "macro_rules! eat { ($x:ident) => { struct $x; }; }\nwrap!(foo::eat!(impl<T> schemars::JsonSchema for X<T> {}));\n",
+        ),
+    ] {
+        assert!(
+            super::find_generic_json_schema_impl_missing_schema_id(src)?.is_some(),
+            "expected `{label}` to report missing schema_id"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn generic_json_schema_id_covers_glob_imports_token_prefixes_and_nested_load_errors()
+-> Result<(), String> {
+    let extra_clean = concat!(
+        "use crate::JsonSchema::*;\n",
+        "use schemars::*;\n",
+        "use ::SingleLeading;\n",
+        "use SingleOther;\n",
+        "mod sub { pub use schemars; pub use schemars::JsonSchema; }\n",
+        "use sub::schemars::JsonSchema::*;\n",
+        "use sub::JsonSchema::*;\n",
+        "use super::super::Alias as _;\n",
+        "mod a { pub mod b {} }\n",
+        "impl<T> super::super::Alias for X<T> {}\n",
+        "impl<T> a::b::Missing for X<T> {}\n",
+        "impl<T> X<T> {}\n",
+        "struct CleanImpl; impl CleanImpl { wrap!(struct Clean;); }\n",
+        "trait CleanTr { fn f() { let _ = 1; } const C: u8 = 1; wrap!(struct Clean;); }\n",
+        "static CLEAN_STATIC: u8 = 1;\n",
+        "fn clean_fn(x: Option<()>) { let Some(()) = x else { return; }; wrap!(struct Clean;); }\n",
+        "impl<T> schemars::JsonSchema for X<T> {\n",
+        "    #[cfg_attr]\n",
+        "    #[cfg_attr(feature = \"x\", allow(dead_code))]\n",
+        "    fn schema_id() {}\n",
+        "}\n",
+        "macro_rules! eat { ($x:ident) => { struct $x; }; }\n",
+        "wrap!(impl<T> schemars::JsonSchema);\n",
+        "wrap!(\n",
+        "    let x = 1; eat!(impl<T> schemars::JsonSchema for X<T> {})\n",
+        "    other_mac!(struct Z;)\n",
+        "    ::eat!(struct A;)\n",
+        "    foo:+eat!(struct B;)\n",
+        "    foo+:eat!(struct C;)\n",
+        "    macro_rules + not_a_macro {}\n",
+        "    impl + Foo {}\n",
+        "    impl<Foo<A, B>, 'a> schemars::JsonSchema for X<'a> { fn schema_id() {} }\n",
+        "    impl<, 'a> schemars::JsonSchema for X<'a> {}\n",
+        "    impl<+ T, 'a> schemars::JsonSchema for X<'a> { fn schema_id() {} }\n",
+        "    impl<'a, + T> schemars::JsonSchema for X<'a> { fn schema_id() {} }\n",
+        "    impl<T> +crate::JsonSchema for X<T> {}\n",
+        "    impl<T> $other::JsonSchema for X<T> {}\n",
+        "    impl<T> $crate+::JsonSchema for X<T> {}\n",
+        "    impl<T> $crate:+JsonSchema for X<T> {}\n",
+        "    impl<T> +:JsonSchema for X<T> {}\n",
+        "    impl<T> :+JsonSchema for X<T> {}\n",
+        "    impl<T> Foo<T for X<T> {}\n",
+        "    impl<T> Foo:+Bar for X<T> {}\n",
+        "    impl<T> Foo+:Bar for X<T> {}\n",
+        "    impl<T> schemars::JsonSchema ()\n",
+        "    impl<T> for X<T> {}\n",
+        "    impl<T> schemars::JsonSchema for Foo<;> { fn schema_id() {} }\n",
+        "    impl<T> schemars::JsonSchema for Foo<{ 1 }> { fn schema_id() {} }\n",
+        "    impl<T> schemars::JsonSchema for X<T> { #(not_bracket) #+[x] +![x] #![allow(all)] fn schema_id() {} }\n",
+        "    ???\n",
+        ");\n",
+    );
+    assert_eq!(super::find_generic_json_schema_impl_missing_schema_id(extra_clean), Ok(None));
+
+    // Recursive module load errors from inside an inline mod and a nested out-of-line mod.
+    let nested_err = TempDir::new("json-schema-nested-err")?;
+    nested_err.write("crates/demo/src/lib.rs", "mod inline_bad { mod bad_leaf; }\n")?;
+    nested_err.write("crates/demo/src/inline_bad/bad_leaf.rs", "struct Broken(")?;
+    assert!(check_generic_json_schema_id(&nested_err.path).is_err());
+
+    let deep_err = TempDir::new("json-schema-deep-err")?;
+    deep_err.write("crates/demo/src/lib.rs", "mod outer;\n")?;
+    deep_err.write("crates/demo/src/outer.rs", "mod inner;\n")?;
+    deep_err.write("crates/demo/src/outer/inner.rs", "struct Broken(")?;
+    assert!(check_generic_json_schema_id(&deep_err.path).is_err());
+
+    Ok(())
+}

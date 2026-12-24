@@ -61,10 +61,12 @@ fn use_binding_collectors_cover_self_renames_extern_crates_and_tokens() -> Resul
         "use $crate::alpha::Beta; ",
         "use 123; ",
         "extern crate alpha as beta; ",
+        "extern crate alpha, beta; ",
         "extern crate gamma as _; ",
         "extern crate plain; ",
         "extern crate 123; ",
         "extern \"C\" fn f() {} ",
+        "extern fn g() {} ",
         "extern crate unterminated ",
         "use trailing_no_semi",
     )
@@ -105,17 +107,23 @@ fn use_binding_collectors_cover_self_renames_extern_crates_and_tokens() -> Resul
 
 #[test]
 fn macro_rules_extractors_and_item_attrs_cover_edge_variants() -> Result<(), String> {
-    let arms_stream: TokenStream =
-        "($x:expr) => { $x }; ($y:ident) => { $y } ($z:tt) == { $z } ($w:tt) = + { $w } extra"
-            .parse()
-            .map_err(|err| format!("lex error: {err}"))?;
+    let arms_stream: TokenStream = concat!(
+        "($x:expr) => { $x }; ",
+        "($v:tt) => { $v }, ",
+        "($y:ident) => { $y } ",
+        "($u:tt) !> { $u } ",
+        "($z:tt) == { $z } ",
+        "($w:tt) = + { $w } extra",
+    )
+    .parse()
+    .map_err(|err| format!("lex error: {err}"))?;
     let arms = extract_macro_rules_arms(arms_stream.clone());
-    assert_eq!(arms.len(), 2);
-    assert_eq!(extract_macro_rules_expansion_bodies(arms_stream).len(), 2);
+    assert_eq!(arms.len(), 3);
+    assert_eq!(extract_macro_rules_expansion_bodies(arms_stream).len(), 3);
 
     let mut metavars: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let matcher_stream: TokenStream =
-        "($a:expr, ($b:ident), $c; $d)".parse().map_err(|err| format!("lex error: {err}"))?;
+        "($a:expr, ($b:ident), +x:y, $c; $d)".parse().map_err(|err| format!("lex error: {err}"))?;
     collect_matcher_metavars(matcher_stream, &mut metavars);
     assert!(metavars.get("a").is_some_and(|k| k.contains("expr")));
     assert!(metavars.get("b").is_some_and(|k| k.contains("ident")));

@@ -186,6 +186,7 @@ fn f(program: &str, task: &Task, cb: fn(), fns: &[fn()]) {
     let _ = task.status(1);
     let _ = task.output(1);
     let _ = task.wait_with_output(1);
+    let _ = Command::new(\"/bin/echo\").spawn();
     let _ = Command::new(program).env_clear().spawn();
 }
 ";
@@ -240,6 +241,7 @@ fn source_hygiene_covers_ast_edge_cases_and_io_errors() -> Result<(), String> {
     file_crates.write("crates", "not a dir")?;
     assert!(check_no_personal_paths(&file_crates.path).is_err());
     assert!(check_no_load_snapshot_unwrap_or_default(&file_crates.path).is_err());
+    assert!(check_no_unbounded_process_helpers(&file_crates.path).is_err());
 
     let bad_utf8 = TempDir::new("hygiene-utf8")?;
     bad_utf8.write_bytes("crates/demo/src/bad.rs", &[0xff])?;

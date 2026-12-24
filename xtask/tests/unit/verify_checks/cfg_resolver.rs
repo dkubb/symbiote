@@ -1161,5 +1161,16 @@ fn cfg_out_of_line_and_inline_mod_path_resolution_merges_and_rejects_invalid() -
     )?;
     assert_eq!(uncond_dirs, vec![(dir.path.join("src/custom"), CfgExpr::True)]);
 
+    // Cover non-string cfg values (`key = bare`, `all(key = bare, other)`), non-string
+    // top-level literals (`123`), trailing non-comma punct, and malformed `::`/`core::` prefixes.
+    for raw_cfg in ["foo = bar", "all(foo = bar, baz)"] {
+        let ts: proc_macro2::TokenStream = raw_cfg.parse().map_err(|err| format!("lex: {err}"))?;
+        assert!(parse_cfg_expr_tokens(ts).is_some(), "expected `{raw_cfg}` to parse");
+    }
+    for non_str in ["123", "a +", "+= x", ":+ x", "core + + x", "core : + x"] {
+        let ts: proc_macro2::TokenStream = non_str.parse().map_err(|err| format!("lex: {err}"))?;
+        assert_eq!(eval_static_str_tokens(ts, None), None, "expected `{non_str}` to yield None");
+    }
+
     Ok(())
 }
