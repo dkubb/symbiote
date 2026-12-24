@@ -62,6 +62,10 @@ fn extracts_ci_verus_pin_and_rejects_missing_or_mismatched_pins() {
     let valid = sample_ci_yml("0.2026.12.06.d8ac11a");
     assert_eq!(extract_ci_verus_pin(&valid), Ok("0.2026.12.06.d8ac11a".to_owned()));
 
+    // Two identical pinned URLs (e.g. Linux + macOS jobs) agree cleanly.
+    let duplicate_same = format!("{valid}\n{valid}");
+    assert_eq!(extract_ci_verus_pin(&duplicate_same), Ok("0.2026.12.06.d8ac11a".to_owned()));
+
     let missing = "jobs:\n  ci:\n    steps:\n      - run: echo ok\n";
     let missing_err = extract_ci_verus_pin(missing).err().unwrap_or_default();
     assert!(missing_err.contains("missing pinned Verus release"), "got: {missing_err}");
@@ -227,9 +231,22 @@ fn read_local_verus_version_falls_back_to_verus_cli_and_fails_closed_when_absent
                 .as_ref()
                 .is_err_and(|m| m.contains("--version` exited with"))
         );
+
+        // Non-executable `verus` binary triggers spawn error.
+        let mut non_exec = fs::metadata(&verus_script)
+            .map_err(|err| format!("metadata failed: {err}"))?
+            .permissions();
+        non_exec.set_mode(0o644);
+        fs::set_permissions(&verus_script, non_exec)
+            .map_err(|err| format!("chmod failed: {err}"))?;
+        assert!(
+            read_local_verus_version(&dir.path)
+                .as_ref()
+                .is_err_and(|m| m.contains("failed to run"))
+        );
     }
 
-    dir.write("version.json", "{}")?;
+    let version_json = dir.write("version.json", "{}")?;
     assert!(
         read_local_verus_version(&dir.path)
             .as_ref()
@@ -239,6 +256,16 @@ fn read_local_verus_version_falls_back_to_verus_cli_and_fails_closed_when_absent
     assert!(
         read_local_verus_version(&dir.path).as_ref().is_err_and(|m| m.contains("failed to parse"))
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&version_json, fs::Permissions::from_mode(0o000))
+            .map_err(|err| format!("chmod failed: {err}"))?;
+        let read_err = read_local_verus_version(&dir.path);
+        fs::set_permissions(&version_json, fs::Permissions::from_mode(0o644))
+            .map_err(|err| format!("chmod restore failed: {err}"))?;
+        assert!(read_err.as_ref().is_err_and(|m| m.contains("failed to read")));
+    }
 
     Ok(())
 }
@@ -260,6 +287,16 @@ fn plans_verus_feature_matrix_including_schemars_and_routing_combinations() {
     assert_eq!(
         plan_verus_feature_sets(&serde_and_schemars),
         vec!["verus", "verus,serde", "verus,schemars", "verus,serde,schemars"]
+    );
+
+    let routing_only = VerusPackage { has_routing: true, ..base.clone() };
+    assert_eq!(plan_verus_feature_sets(&routing_only), vec!["verus", "verus,routing"]);
+
+    let schemars_and_routing =
+        VerusPackage { has_schemars: true, has_routing: true, ..base.clone() };
+    assert_eq!(
+        plan_verus_feature_sets(&schemars_and_routing),
+        vec!["verus", "verus,schemars", "verus,routing", "verus,schemars,routing"]
     );
 
     let full = VerusPackage { has_serde: true, has_schemars: true, has_routing: true, ..base };
@@ -426,6 +463,8 @@ fn core_helper_ensures_manifest_matches_repo_and_detects_deletion_or_weakening()
             "other!();\n",
             "verin::verus! {\n",
             "    pub struct Ignored;\n",
+            "    pub {} \n",
+            "    pub(crate) const IGNORED_CONST: u8 = 1;\n",
             "    pub fn ();\n",
             "    pub open spec fn ignored_spec(x: int) -> bool { x >= 0 }\n",
             "    pub fn no_ident_guard() -> (out: bool)\n",
@@ -445,6 +484,7 @@ fn core_helper_ensures_manifest_matches_repo_and_detects_deletion_or_weakening()
             "        x\n",
             "    }\n",
             "    pub fn extra_helper() -> bool { true }\n",
+            "    pub fn trailing_bodiless_decl() -> bool;\n",
             "}\n",
         ),
     )?;
@@ -554,5 +594,364 @@ fn cleans_verus_partial_package_skips_absent_and_cleans_existing_dir() -> Result
             .as_ref()
             .is_err_and(|m| m.contains("missing package name"))
     );
+    // `validate_verus_dir_version` handles nonexistent dir (canonicalize fallback + missing version).
+    assert!(
+        super::validate_verus_dir_version(
+            std::path::Path::new("/nonexistent/symbiote-verus-dir"),
+            "0.2026.12.06.d8ac11a"
+        )
+        .is_err()
+    );
+
+    // `parse_verus_bin_dir_override`, `verus_partial_target_dir_with`, `discover_xtask_verus_enabled`,
+    // and cargo clean spawn error.
+    assert_eq!(super::parse_verus_bin_dir_override(None), None);
+    assert_eq!(super::parse_verus_bin_dir_override(Some("   ".to_owned())), None);
+    assert_eq!(
+        super::parse_verus_bin_dir_override(Some("/opt/verus".to_owned())),
+        Some(PathBuf::from("/opt/verus"))
+    );
+
+    assert_eq!(
+        super::verus_partial_target_dir_with(
+            &dir.path,
+            None,
+            Some(std::ffi::OsStr::new("/tmp/custom-target"))
+        ),
+        PathBuf::from("/tmp/custom-target/verus-partial")
+    );
+    assert_eq!(super::discover_xtask_verus_enabled(&dir.path), Ok(false));
+    let xtask_manifest = dir.write("xtask/Cargo.toml", "[bad")?;
+    assert!(super::discover_xtask_verus_enabled(&dir.path).is_err());
+
+    let spawn_clean_err = super::clean_verus_partial_package_with(
+        &dir.path,
+        None,
+        "demo",
+        std::ffi::OsStr::new("/nonexistent/symbiote-missing-cargo"),
+        None,
+    );
+    assert!(spawn_clean_err.as_ref().is_err_and(|m| m.contains("failed to run `cargo clean")));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(&xtask_manifest, fs::Permissions::from_mode(0o000))
+            .map_err(|e| e.to_string())?;
+        let xtask_read_err = super::discover_xtask_verus_enabled(&dir.path);
+        fs::set_permissions(&xtask_manifest, fs::Permissions::from_mode(0o644))
+            .map_err(|e| e.to_string())?;
+        assert!(xtask_read_err.as_ref().is_err_and(|m| m.contains("failed to read")));
+
+        let perm_dir = VerusTempDir::new("verus-perm-err")?;
+        let bad_toml = perm_dir.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n")?;
+        fs::set_permissions(&bad_toml, fs::Permissions::from_mode(0o000))
+            .map_err(|e| e.to_string())?;
+        let manifest_read_err = super::discover_verus_packages(&perm_dir.path);
+        fs::set_permissions(&bad_toml, fs::Permissions::from_mode(0o644))
+            .map_err(|e| e.to_string())?;
+        assert!(manifest_read_err.as_ref().is_err_and(|m| m.contains("failed to read")));
+
+        let crates_dir = perm_dir.path.join("crates");
+        fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o000))
+            .map_err(|e| e.to_string())?;
+        let dir_read_err = super::discover_verus_packages(&perm_dir.path);
+        fs::set_permissions(&crates_dir, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        assert!(dir_read_err.as_ref().is_err_and(|m| m.contains("failed to read")));
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_verus_script(path: &std::path::Path, body: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "_"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn script writer: {err}"))?;
+    {
+        let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+        stdin.write_all(body.as_bytes()).map_err(|err| err.to_string())?;
+    }
+    let status = child.wait().map_err(|err| err.to_string())?;
+    if !status.success() {
+        return Err(format!("script writer exited with {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_verus_with_executes_packages_xtask_and_handles_all_failure_modes() -> Result<(), String> {
+    use std::ffi::OsStr;
+
+    let empty = VerusTempDir::new("run-verus-empty")?;
+    // Public `run_verus` fails immediately on missing core helper files without spawning Verus.
+    assert!(super::run_verus(&empty.path).is_err());
+
+    // Empty workspace with no Verus packages prints notice and returns Ok.
+    assert_eq!(
+        super::run_verus_with(&empty.path, &[], None, "cargo-verus", OsStr::new("cargo"), None),
+        Ok(())
+    );
+
+    // Populated workspace with `symbiote-petri` + `xtask`, verified via fake `cargo-verus` in override dir.
+    let dir = VerusTempDir::new("run-verus-ok")?;
+    dir.write(".github/workflows/ci.yml", &sample_ci_yml("0.2026.12.06.d8ac11a"))?;
+    dir.write(
+        "crates/symbiote-petri/Cargo.toml",
+        "[package]\nname = \"symbiote-petri\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    dir.write(
+        "xtask/Cargo.toml",
+        "[package]\nname = \"xtask\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+
+    let verus_dir = dir.path.join("fake-verus");
+    fs::create_dir_all(&verus_dir).map_err(|e| e.to_string())?;
+    dir.write("fake-verus/version.json", r#"{"verus":{"version":"0.2026.12.06.d8ac11a"}}"#)?;
+    let fake_cargo_verus = verus_dir.join("cargo-verus");
+    write_verus_script(
+        &fake_cargo_verus,
+        "#!/bin/sh\nprintf 'verification results:: 600 verified, 0 errors\\n'\nexit 0\n",
+    )?;
+
+    // Override dir path (sets PATH and VERUS_Z3_PATH).
+    assert_eq!(
+        super::run_verus_with(
+            &dir.path,
+            &[],
+            Some(&verus_dir),
+            "cargo-verus",
+            OsStr::new("cargo"),
+            None,
+        ),
+        Ok(())
+    );
+
+    // Fallback PATH program branch (no override, no .tools).
+    let fallback_str = fake_cargo_verus.to_str().ok_or("utf8")?;
+    assert_eq!(
+        super::run_verus_with(&dir.path, &[], None, fallback_str, OsStr::new("cargo"), None),
+        Ok(())
+    );
+
+    // Non-xtask-only path (xtask disabled).
+    dir.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+    assert_eq!(
+        super::run_verus_with(&dir.path, &[], None, fallback_str, OsStr::new("cargo"), None),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_verus_with_propagates_command_trigger_floor_clean_and_discovery_errors() -> Result<(), String>
+{
+    use std::ffi::OsStr;
+
+    let dir = VerusTempDir::new("run-verus-errs")?;
+    dir.write(".github/workflows/ci.yml", &sample_ci_yml("0.2026.12.06.d8ac11a"))?;
+    dir.write(
+        "crates/symbiote-petri/Cargo.toml",
+        "[package]\nname = \"symbiote-petri\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    dir.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+
+    // Error paths inside `run_verus_command`: spawn failure, non-zero exit, auto-chosen triggers
+    // (stdout & stderr), and floor regression.
+    let spawn_err = super::run_verus_with(
+        &dir.path,
+        &[],
+        None,
+        "/nonexistent/symbiote-missing-cargo-verus",
+        OsStr::new("cargo"),
+        None,
+    );
+    assert!(spawn_err.as_ref().is_err_and(|m| m.contains("failed to run")));
+
+    let fail_exit = dir.path.join("cv-exit");
+    write_verus_script(&fail_exit, "#!/bin/sh\nexit 1\n")?;
+    assert!(
+        super::run_verus_with(
+            &dir.path,
+            &[],
+            None,
+            fail_exit.to_str().ok_or("utf8")?,
+            OsStr::new("cargo"),
+            None,
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("cargo-verus failed"))
+    );
+
+    let trigger_stdout = dir.path.join("cv-trig-out");
+    write_verus_script(
+        &trigger_stdout,
+        "#!/bin/sh\nprintf 'note: automatically chose triggers\\nverification results:: 600 verified, 0 errors\\n'\n",
+    )?;
+    assert!(
+        super::run_verus_with(
+            &dir.path,
+            &[],
+            None,
+            trigger_stdout.to_str().ok_or("utf8")?,
+            OsStr::new("cargo"),
+            None,
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("auto-chosen trigger"))
+    );
+
+    let trigger_stderr = dir.path.join("cv-trig-err");
+    write_verus_script(
+        &trigger_stderr,
+        "#!/bin/sh\nprintf 'automatically chose triggers\\n' >&2\nprintf 'verification results:: 600 verified, 0 errors\\n'\n",
+    )?;
+    assert!(
+        super::run_verus_with(
+            &dir.path,
+            &[],
+            None,
+            trigger_stderr.to_str().ok_or("utf8")?,
+            OsStr::new("cargo"),
+            None,
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("auto-chosen trigger"))
+    );
+
+    let low_floor = dir.path.join("cv-low");
+    write_verus_script(
+        &low_floor,
+        "#!/bin/sh\nprintf 'verification results:: 1 verified, 0 errors\\n'\n",
+    )?;
+    assert!(
+        super::run_verus_with(
+            &dir.path,
+            &[],
+            None,
+            low_floor.to_str().ok_or("utf8")?,
+            OsStr::new("cargo"),
+            None,
+        )
+        .as_ref()
+        .is_err_and(|m| m.contains("verified-obligation regression"))
+    );
+
+    // Discovery, find_verus_dir, and clean_verus_partial error propagations inside `run_verus_with`.
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn run_verus_with_propagates_clean_find_and_discovery_errors() -> Result<(), String> {
+    use std::ffi::OsStr;
+
+    let empty = VerusTempDir::new("run-verus-err2-empty")?;
+    let dir = VerusTempDir::new("run-verus-err2")?;
+    dir.write(".github/workflows/ci.yml", &sample_ci_yml("0.2026.12.06.d8ac11a"))?;
+    dir.write(
+        "crates/symbiote-petri/Cargo.toml",
+        "[package]\nname = \"symbiote-petri\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    dir.write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n")?;
+
+    let ok_bin = dir.path.join("cv-ok");
+    write_verus_script(
+        &ok_bin,
+        "#!/bin/sh\nprintf 'verification results:: 600 verified, 0 errors\\n'\nexit 0\n",
+    )?;
+    let fallback_str = ok_bin.to_str().ok_or("utf8")?;
+    let fail_exit = dir.path.join("cv-exit");
+    write_verus_script(&fail_exit, "#!/bin/sh\nexit 1\n")?;
+
+    dir.write("target/verus-partial/marker", "x")?;
+    assert!(
+        super::run_verus_with(
+            &dir.path,
+            &[],
+            None,
+            fallback_str,
+            OsStr::new("/nonexistent/symbiote-missing-cargo"),
+            None,
+        )
+        .is_err()
+    );
+    fs::remove_dir_all(dir.path.join("target")).map_err(|e| e.to_string())?;
+
+    // Xtask clean failure and xtask verus failure.
+    dir.write(
+        "xtask/Cargo.toml",
+        "[package]\nname = \"xtask\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    dir.write("xtask/target/verus-partial/marker", "x")?;
+    assert!(
+        super::run_verus_with(
+            &dir.path,
+            &[],
+            None,
+            fallback_str,
+            OsStr::new("/nonexistent/symbiote-missing-cargo"),
+            None,
+        )
+        .is_err()
+    );
+    fs::remove_dir_all(dir.path.join("xtask/target")).map_err(|e| e.to_string())?;
+
+    // Missing cargo-verus in override dir propagates find_verus_dir_with error.
+    assert!(
+        super::run_verus_with(
+            &dir.path,
+            &[],
+            Some(&empty.path),
+            fallback_str,
+            OsStr::new("cargo"),
+            None,
+        )
+        .is_err()
+    );
+
+    // Bad xtask manifest propagates discover_xtask_verus_enabled error.
+    dir.write("xtask/Cargo.toml", "[bad")?;
+    assert!(
+        super::run_verus_with(&dir.path, &[], None, fallback_str, OsStr::new("cargo"), None)
+            .is_err()
+    );
+
+    // Bad crate manifest propagates discover_verus_packages error.
+    dir.write("crates/symbiote-petri/Cargo.toml", "[bad")?;
+    assert!(
+        super::run_verus_with(&dir.path, &[], None, fallback_str, OsStr::new("cargo"), None)
+            .is_err()
+    );
+
+    // Xtask-only (no workspace verus packages) triggers xtask run failure propagation.
+    let xtask_only = VerusTempDir::new("run-verus-xtask-only")?;
+    xtask_only.write(".github/workflows/ci.yml", &sample_ci_yml("0.2026.12.06.d8ac11a"))?;
+    xtask_only.write(
+        "xtask/Cargo.toml",
+        "[package]\nname = \"xtask\"\n[package.metadata.verus]\nverify = true\n",
+    )?;
+    assert!(
+        super::run_verus_with(
+            &xtask_only.path,
+            &[],
+            None,
+            fail_exit.to_str().ok_or("utf8")?,
+            OsStr::new("cargo"),
+            None,
+        )
+        .is_err()
+    );
+
     Ok(())
 }

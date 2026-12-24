@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,7 +14,8 @@ use regex_lite::Regex;
 use yaml_rust2::YamlLoader;
 
 use crate::runner::{
-    parse_manifest_table, table_has_feature, table_has_verus_verify, table_package_name,
+    discover_package_dirs, parse_manifest_table, table_has_feature, table_has_verus_verify,
+    table_package_name,
 };
 
 // Intentionally unanchored extractor for the pinned Verus release download URL
@@ -365,14 +367,8 @@ pub(crate) fn verify_exported_helper_ensures(
 fn extract_ci_verus_pin(ci_yml: &str) -> Result<String, String> {
     let mut pinned: Option<String> = None;
     for caps in CI_VERUS_PIN_RE.captures_iter(ci_yml) {
-        let Some(tag_match) = caps.get(1) else {
-            continue;
-        };
-        let Some(archive_match) = caps.get(2) else {
-            continue;
-        };
-        let tag = tag_match.as_str();
-        let archive = archive_match.as_str();
+        let tag = &caps[1];
+        let archive = &caps[2];
         if tag != archive {
             return Err(format!(
                 "inconsistent Verus pin in `.github/workflows/ci.yml`: release tag `{tag}` does not match archive version `{archive}`"
@@ -497,12 +493,6 @@ fn find_verus_dir_with(
     Ok(None)
 }
 
-fn find_verus_dir(repo_root: &Path) -> Result<Option<PathBuf>, String> {
-    let override_dir =
-        env::var("VERUS_BIN_DIR").ok().filter(|v| !v.trim().is_empty()).map(PathBuf::from);
-    find_verus_dir_with(repo_root, override_dir.as_deref())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct VerusPackage {
     pub(crate) name: String,
@@ -539,32 +529,22 @@ pub(crate) fn plan_verus_feature_sets(pkg: &VerusPackage) -> Vec<&'static str> {
 
 pub(crate) fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String> {
     let mut packages = Vec::new();
-    for root in ["crates", "apps"] {
-        let dir = repo_root.join(root);
-        if !dir.is_dir() {
+    for pkg_dir in discover_package_dirs(repo_root)? {
+        let manifest_path = pkg_dir.join("Cargo.toml");
+        if !manifest_path.is_file() {
             continue;
         }
-        let entries = fs::read_dir(&dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
-            let manifest_path = entry.path().join("Cargo.toml");
-            if !manifest_path.is_file() {
-                continue;
-            }
-            let content = fs::read_to_string(&manifest_path)
-                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-            let table = parse_manifest_table(&content)
-                .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
-            if table_has_verus_verify(&table) {
-                let name = table_package_name(&table).ok_or_else(|| {
-                    format!("missing package name in `{}`", manifest_path.display())
-                })?;
-                let has_serde = table_has_feature(&table, "serde");
-                let has_schemars = table_has_feature(&table, "schemars");
-                let has_routing = table_has_feature(&table, "routing");
-                packages.push(VerusPackage { name, has_serde, has_schemars, has_routing });
-            }
+        let content = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        let table = parse_manifest_table(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        if table_has_verus_verify(&table) {
+            let name = table_package_name(&table)
+                .ok_or_else(|| format!("missing package name in `{}`", manifest_path.display()))?;
+            let has_serde = table_has_feature(&table, "serde");
+            let has_schemars = table_has_feature(&table, "schemars");
+            let has_routing = table_has_feature(&table, "routing");
+            packages.push(VerusPackage { name, has_serde, has_schemars, has_routing });
         }
     }
     packages.sort();
@@ -583,8 +563,16 @@ pub(crate) fn discover_xtask_verus_enabled(repo_root: &Path) -> Result<bool, Str
     Ok(table_has_verus_verify(&table))
 }
 
-fn verus_partial_target_dir(repo_root: &Path, manifest_path: Option<&str>) -> PathBuf {
-    let base = match (env::var_os("CARGO_TARGET_DIR"), manifest_path) {
+fn parse_verus_bin_dir_override(raw: Option<String>) -> Option<PathBuf> {
+    raw.filter(|v| !v.trim().is_empty()).map(PathBuf::from)
+}
+
+fn verus_partial_target_dir_with(
+    repo_root: &Path,
+    manifest_path: Option<&str>,
+    cargo_target_dir: Option<&OsStr>,
+) -> PathBuf {
+    let base = match (cargo_target_dir, manifest_path) {
         (Some(dir), _) => PathBuf::from(dir),
         (None, Some(mp)) => repo_root.join(mp).parent().unwrap_or(repo_root).join("target"),
         (None, None) => repo_root.join("target"),
@@ -592,16 +580,34 @@ fn verus_partial_target_dir(repo_root: &Path, manifest_path: Option<&str>) -> Pa
     base.join("verus-partial")
 }
 
+#[cfg(test)]
 fn clean_verus_partial_package(
     repo_root: &Path,
     manifest_path: Option<&str>,
     pkg: &str,
 ) -> Result<(), String> {
-    let target_dir = verus_partial_target_dir(repo_root, manifest_path);
+    let target_dir_env = env::var_os("CARGO_TARGET_DIR");
+    clean_verus_partial_package_with(
+        repo_root,
+        manifest_path,
+        pkg,
+        OsStr::new("cargo"),
+        target_dir_env.as_deref(),
+    )
+}
+
+fn clean_verus_partial_package_with(
+    repo_root: &Path,
+    manifest_path: Option<&str>,
+    pkg: &str,
+    cargo_program: &OsStr,
+    cargo_target_dir: Option<&OsStr>,
+) -> Result<(), String> {
+    let target_dir = verus_partial_target_dir_with(repo_root, manifest_path, cargo_target_dir);
     if !target_dir.is_dir() {
         return Ok(());
     }
-    let mut cmd = Command::new("cargo");
+    let mut cmd = Command::new(cargo_program);
     cmd.current_dir(repo_root).arg("clean");
     if let Some(mp) = manifest_path {
         cmd.args(["--manifest-path", mp]);
@@ -780,12 +786,33 @@ pub(crate) const CORE_HELPER_ENSURES_MANIFEST: &[ExportedHelperEnsures] = &[
     },
 ];
 
+#[cfg(test)]
 pub(crate) fn verify_core_helper_ensures_manifest(repo_root: &Path) -> Result<(), String> {
     verify_exported_helper_ensures(repo_root, CORE_HELPER_ENSURES_MANIFEST)
 }
 
 pub(crate) fn run_verus(repo_root: &Path) -> Result<(), String> {
-    verify_core_helper_ensures_manifest(repo_root)?;
+    let verus_override = parse_verus_bin_dir_override(env::var("VERUS_BIN_DIR").ok());
+    let cargo_target_dir = env::var_os("CARGO_TARGET_DIR");
+    run_verus_with(
+        repo_root,
+        CORE_HELPER_ENSURES_MANIFEST,
+        verus_override.as_deref(),
+        "cargo-verus",
+        OsStr::new("cargo"),
+        cargo_target_dir.as_deref(),
+    )
+}
+
+fn run_verus_with(
+    repo_root: &Path,
+    expected_helpers: &[ExportedHelperEnsures],
+    verus_bin_dir_override: Option<&Path>,
+    fallback_program: &str,
+    cargo_program: &OsStr,
+    cargo_target_dir: Option<&OsStr>,
+) -> Result<(), String> {
+    verify_exported_helper_ensures(repo_root, expected_helpers)?;
     let packages = discover_verus_packages(repo_root)?;
     let xtask_verus_enabled = discover_xtask_verus_enabled(repo_root)?;
     if packages.is_empty() && !xtask_verus_enabled {
@@ -794,23 +821,35 @@ pub(crate) fn run_verus(repo_root: &Path) -> Result<(), String> {
     }
 
     let mut envs = Vec::new();
-    let program = if let Some(dir) = find_verus_dir(repo_root)? {
+    let program = if let Some(dir) = find_verus_dir_with(repo_root, verus_bin_dir_override)? {
         let existing_path = env::var("PATH").unwrap_or_default();
         envs.push(("PATH", format!("{}:{existing_path}", dir.display())));
         envs.push(("VERUS_Z3_PATH", dir.join("z3").display().to_string()));
         dir.join("cargo-verus").display().to_string()
     } else {
-        "cargo-verus".to_owned()
+        fallback_program.to_owned()
     };
 
     for pkg in packages {
-        clean_verus_partial_package(repo_root, None, &pkg.name)?;
+        clean_verus_partial_package_with(
+            repo_root,
+            None,
+            &pkg.name,
+            cargo_program,
+            cargo_target_dir,
+        )?;
         for features in plan_verus_feature_sets(&pkg) {
             run_verus_for_features(repo_root, &program, &envs, &pkg.name, features)?;
         }
     }
     if xtask_verus_enabled {
-        clean_verus_partial_package(repo_root, Some("xtask/Cargo.toml"), "xtask")?;
+        clean_verus_partial_package_with(
+            repo_root,
+            Some("xtask/Cargo.toml"),
+            "xtask",
+            cargo_program,
+            cargo_target_dir,
+        )?;
         run_verus_for_manifest(repo_root, &program, &envs, "xtask/Cargo.toml", "xtask", "verus")?;
     }
     Ok(())
