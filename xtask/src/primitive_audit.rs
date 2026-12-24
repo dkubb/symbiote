@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -120,6 +122,19 @@ pub(crate) const PRIMITIVE_AUDIT_EXEMPTION_DESCRIPTORS:
 /// Returns an error if arguments are invalid, `ast-grep` cannot be located or
 /// executed, config files are missing, or `--strict` is active with findings.
 pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    let env_bin = env::var("AST_GREP_BIN").ok();
+    let path_env = env::var_os("PATH");
+    let mut stdout = io::stdout();
+    run_with(repo_root, extra_args, env_bin.as_deref(), path_env.as_deref(), &mut stdout)
+}
+
+fn run_with(
+    repo_root: &Path,
+    extra_args: &[String],
+    env_override: Option<&str>,
+    path_env: Option<&OsStr>,
+    out: &mut dyn io::Write,
+) -> Result<(), String> {
     let mode = parse_mode(extra_args)?;
     let config_path = repo_root.join("sgconfig.yml");
     if !config_path.is_file() {
@@ -130,10 +145,7 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
         return Err(format!("missing ast-grep rules `{}`", rules_path.display()));
     }
 
-    let binary = resolve_ast_grep_bin(
-        env::var("AST_GREP_BIN").ok().as_deref(),
-        env::var_os("PATH").as_deref(),
-    )?;
+    let binary = resolve_ast_grep_bin(env_override, path_env)?;
 
     let scan_targets = discover_scan_targets(repo_root)?;
 
@@ -170,7 +182,8 @@ pub fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     }
 
     let summary = summarize(&findings);
-    print!("{}", format_report(&summary, &findings, mode));
+    out.write_all(format_report(&summary, &findings, mode).as_bytes())
+        .map_err(|err| format!("failed to write primitive-audit report: {err}"))?;
 
     evaluate_gate(&summary, mode)
 }
@@ -260,24 +273,12 @@ fn parse_short_line(line: &str) -> Result<Finding, String> {
     let Some(caps) = SHORT_DIAGNOSTIC_LINE_RE.captures(line) else {
         return Err(format!("unrecognized ast-grep diagnostic line: `{line}`"));
     };
-    let (
-        Some(file_raw),
-        Some(line_raw),
-        Some(col_raw),
-        Some(sev_raw),
-        Some(rule_id_raw),
-        Some(message),
-    ) = (
-        caps.get(1).map(|m| m.as_str()),
-        caps.get(2).map(|m| m.as_str()),
-        caps.get(3).map(|m| m.as_str()),
-        caps.get(4).map(|m| m.as_str()),
-        caps.get(5).map(|m| m.as_str()),
-        caps.get(6).map(|m| m.as_str()),
-    )
-    else {
-        return Err(format!("unrecognized ast-grep diagnostic line: `{line}`"));
-    };
+    let file_raw = &caps[1];
+    let line_raw = &caps[2];
+    let col_raw = &caps[3];
+    let sev_raw = &caps[4];
+    let rule_id_raw = &caps[5];
+    let message = &caps[6];
 
     let raw_line_num = line_raw
         .parse::<NonZeroU32>()
