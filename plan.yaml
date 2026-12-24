@@ -344,10 +344,14 @@ tasks:
 - id: T-HARDEN-HTTP-RUN-LIMITS-AND-LOCKED-FILE
   title: Add verified HttpRunLimits parity in symbiote-adapter-llm and private LockedFile reopen-sync encapsulation
   description: 'Maturity: publishable. Replace duplicated unverified deadline-budget math in symbiote-adapter-llm/src/worker.rs with Verus-verified http_budget_ms and shared HttpRunLimits::starting_now (using NonZeroU64 so 0 ms budgets are unrepresentable, matching CliRunLimits), and move LockedFile in symbiote-runtime/src/file_store into a private locked.rs module wrapping RAII FileLock with only created(FileLock) and reopened(FileLock) constructors so unsynced reopened handles cannot be constructed. Keep uncovered 4-axis counts from growing. Pass cargo xtask ci, cargo xtask coverage --floor, cargo xtask deny, and cargo xtask verify.'
-  status: pending
+  status: completed
   assignee: antigravity:coordinator
   depends_on:
   - T-AUDIT-PROOF-AND-TYPE-HARDENING-PARITY
+  git_branch: dkubb/change/http-run-limits-and-locked-file
+  git_base_revision: b229424e046c31bb0d2bcc7effd16fbde2f7b699
+  git_head_revision: eb88ea688669acd8063cf77217891bdb5da140f6
+  evidence: Added Verus-proved http_budget_ms and NonZeroU64-backed HttpRunLimits::starting_now shared across sync and concurrent HTTP workers in symbiote-adapter-llm/src/worker.rs; encapsulated FileLock and LockedFile in private symbiote-runtime/src/file_store/locked.rs exposing only created(FileLock) and reopened(FileLock) (syncing on reopen and releasing locks on early-return drop) plus a failed-sync lock-release test. Verified with tests (default and sync-probe), clippy, cargo-verus (adapter-llm 290/0, runtime 635/0), 4-axis coverage (0 uncovered growth), cargo xtask verify, and cargo xtask commit-msg.
 - id: T-HARDEN-KERNEL-SPLICES-LINEAGE-REVISIONS-REFUSALS
   title: Harden symbiote-kernel splice exits, dependency lineage, cached contributions, revisions, and refusal precedence
   description: 'Maturity: publishable. Unify nested splice ancestor exit, terminal-target, and exit-fanout walks into one Verus-verified ContinuationArena exit-places/reservation derivation; add Verus-verified dependency-only filtering and dependency_source classification across context joins and apply paths; encapsulate CachedContributions behind a store-validated capability accessor; separate SessionRevision (proved monotonic advance) from ScopeRevision (with structural event, reader set, and proved cite); and add Verus-verified typed refusal-precedence admission rules adapted to JobLifecycle and per-session late notification limits. Keep uncovered 4-axis counts from growing. Pass cargo xtask ci, cargo xtask coverage --floor, cargo xtask deny, and cargo xtask verify.'
