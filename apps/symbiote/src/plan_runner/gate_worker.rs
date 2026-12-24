@@ -110,12 +110,6 @@ struct ActiveGateJob<H> {
     handle: H,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActivePollSource {
-    Cli,
-    Gate,
-}
-
 /// Composite [`WorkerPort`] routing `PlanStepKind::Gate` jobs to product-executed
 /// immutable external gate commands and all other jobs to [`OrderedConcurrentCliWorkerPort`].
 pub(crate) struct PlanGateWorkerPort<S: ProcessSpawner, Clk: ClockPort, T: TempIdPort> {
@@ -127,7 +121,6 @@ pub(crate) struct PlanGateWorkerPort<S: ProcessSpawner, Clk: ClockPort, T: TempI
     gate_jobs: BTreeMap<JobId, ActiveGateJob<S::Handle>>,
     gate_orderer: PerJobReportOrderer<String>,
     gate_next_seq: BTreeMap<JobId, JobReportSeq>,
-    active_poll_source: Option<ActivePollSource>,
 }
 
 impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPort<S, Clk, T> {
@@ -149,7 +142,6 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> PlanGateWorkerPor
             gate_jobs: BTreeMap::new(),
             gate_orderer: PerJobReportOrderer::new(),
             gate_next_seq: BTreeMap::new(),
-            active_poll_source: None,
         }
     }
 
@@ -389,21 +381,17 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
     }
 
     fn poll_durable_report(&mut self) -> Option<WorkerReport<String>> {
-        match self.active_poll_source {
-            Some(ActivePollSource::Gate) => return self.gate_orderer.poll_durable(),
-            Some(ActivePollSource::Cli) => return self.cli_worker.poll_durable_report(),
-            None => {}
+        if self.gate_orderer.unacknowledged_report().is_some() {
+            return self.gate_orderer.poll_durable();
+        }
+        if self.cli_worker.unacknowledged_report().is_some() {
+            return self.cli_worker.poll_durable_report();
         }
         self.advance_gate_jobs();
         if let Some(rep) = self.gate_orderer.poll_durable() {
-            self.active_poll_source = Some(ActivePollSource::Gate);
             return Some(rep);
         }
-        if let Some(rep) = self.cli_worker.poll_durable_report() {
-            self.active_poll_source = Some(ActivePollSource::Cli);
-            return Some(rep);
-        }
-        None
+        self.cli_worker.poll_durable_report()
     }
 
     fn poll_sequenced_report(&mut self) -> Option<SequencedWorkerReport<String>> {
@@ -415,46 +403,23 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
     }
 
     fn acknowledge_report(&mut self, job: JobId) {
-        match self.active_poll_source {
-            Some(ActivePollSource::Gate) => {
-                self.gate_orderer.acknowledge(job);
-                if self.gate_orderer.unacknowledged_report().is_none() {
-                    self.active_poll_source = None;
-                }
-            }
-            Some(ActivePollSource::Cli) => {
-                self.cli_worker.acknowledge_report(job);
-                if self.cli_worker.unacknowledged_report().is_none() {
-                    self.active_poll_source = None;
-                }
-            }
-            None => {
-                self.gate_orderer.acknowledge(job);
-                self.cli_worker.acknowledge_report(job);
-            }
+        if self.gate_orderer.unacknowledged_report().is_some() {
+            self.gate_orderer.acknowledge(job);
+        } else {
+            self.cli_worker.acknowledge_report(job);
         }
     }
 
     fn unacknowledged_report(&self) -> Option<WorkerReport<String>> {
-        match self.active_poll_source {
-            Some(ActivePollSource::Gate) => self.gate_orderer.unacknowledged_report(),
-            Some(ActivePollSource::Cli) => self.cli_worker.unacknowledged_report(),
-            None => self
-                .gate_orderer
-                .unacknowledged_report()
-                .or_else(|| self.cli_worker.unacknowledged_report()),
-        }
+        self.gate_orderer
+            .unacknowledged_report()
+            .or_else(|| self.cli_worker.unacknowledged_report())
     }
 
     fn unacknowledged_report_seq(&self) -> Option<JobReportSeq> {
-        match self.active_poll_source {
-            Some(ActivePollSource::Gate) => self.gate_orderer.unacknowledged_seq(),
-            Some(ActivePollSource::Cli) => self.cli_worker.unacknowledged_report_seq(),
-            None => self
-                .gate_orderer
-                .unacknowledged_seq()
-                .or_else(|| self.cli_worker.unacknowledged_report_seq()),
-        }
+        self.gate_orderer
+            .unacknowledged_seq()
+            .or_else(|| self.cli_worker.unacknowledged_report_seq())
     }
 
     fn job_ownership(&self, job: JobId) -> WorkerJobOwnership {

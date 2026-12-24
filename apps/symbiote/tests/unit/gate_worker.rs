@@ -557,3 +557,36 @@ fn gate_worker_covers_multi_command_pass_non_zero_fail_pending_and_delegation_pa
         Err(WorkerSessionError::AlreadyBound { .. })
     ));
 }
+
+#[test]
+fn gate_worker_poll_durable_does_not_wedge_after_cursor_restore_clears_unacked() {
+    let (key, route_one) = gate_route(vec![gate_cmd("true", None)]);
+    let mut routes = BTreeMap::new();
+    drop(routes.insert(key, route_one));
+    let mut port = make_port(vec![SpawnOutcome::Pending], routes);
+
+    // Dispatching a pending gate job enqueues Started (seq 1).
+    let gate_job = make_job(77, 2, 2025);
+    port.dispatch(gate_job).expect("dispatch gate job");
+
+    // Latch Started from gate_orderer as the active durable report.
+    assert!(matches!(port.poll_durable_report(), Some(WorkerReport::Started { .. })));
+    assert_eq!(port.unacknowledged_report_seq(), Some(JobReportSeq::INITIAL));
+
+    // Restoring the cursor past seq 1 clears gate_orderer's unacknowledged report without
+    // calling acknowledge_report.
+    let next_seq = JobReportSeq::INITIAL.next().expect("seq 2");
+    port.restore_job_report_cursor(JobId::const_new::<77>(), JobReportCursor::Next(next_seq));
+    assert!(port.unacknowledged_report().is_none());
+
+    // Now dispatch an unrouted CLI job (which fails closed on cli_worker); durable polling
+    // must deliver cli_worker's report instead of wedging on a stale active_poll_source latch.
+    let cli_job = make_job(78, 99, 99);
+    port.dispatch(cli_job).expect("dispatch cli job");
+    assert!(matches!(
+        port.poll_durable_report(),
+        Some(WorkerReport::Failed { job, .. }) if job == JobId::const_new::<78>()
+    ));
+    port.acknowledge_report(JobId::const_new::<78>());
+    assert!(port.poll_durable_report().is_none());
+}
