@@ -1082,6 +1082,221 @@ verin::verus! {
         parts
     }
 
+    /// Total item count and total payload bytes of `slices`, when one [`Context`] can hold
+    /// them all.
+    pub(crate) fn checked_slices_limits<Item, F: Fn(&Item) -> usize>(
+        slices: &[&[Item]],
+        size_of: F,
+    ) -> (out: Result<(usize, usize), ContextError>)
+        requires
+            forall|x: &Item| #[trigger] size_of.requires((x,)),
+        ensures
+            out matches Ok((items, bytes)) ==> (
+                items as nat == spec_concat_slices(spec_slice_views(slices@)).len()
+                && items <= MAX_CONTEXT_ITEMS
+                && bytes <= MAX_CONTEXT_TOTAL_BYTES
+            ),
+            forall|size: spec_fn(Item) -> nat| #[trigger] spec_has_sizes(size_of, size) ==> {
+                let bytes = spec_item_bytes(spec_concat_slices(spec_slice_views(slices@)), size);
+                match out {
+                    Ok((_, total)) => total == bytes,
+                    Err(ContextError::ByteLimitExceeded) => bytes > MAX_CONTEXT_TOTAL_BYTES,
+                    Err(_) => true,
+                }
+            },
+            out matches Err(ContextError::LimitExceeded) ==> (
+                spec_concat_slices(spec_slice_views(slices@)).len() > MAX_CONTEXT_ITEMS
+            ),
+            out matches Err(ContextError::ByteLimitExceeded) ==> (
+                spec_concat_slices(spec_slice_views(slices@)).len() <= MAX_CONTEXT_ITEMS
+            ),
+            out matches Err(err) ==> (
+                err == ContextError::LimitExceeded || err == ContextError::ByteLimitExceeded
+            ),
+    {
+        let mut total_len: usize = 0;
+        let mut s_idx: usize = 0;
+        while s_idx < slices.len()
+            invariant
+                s_idx <= slices@.len(),
+                total_len <= MAX_CONTEXT_ITEMS,
+                total_len as nat
+                    == spec_concat_slices_upto(spec_slice_views(slices@), s_idx as int).len(),
+            decreases slices@.len() - s_idx,
+        {
+            let slice = slices[s_idx];
+            if slice.len() > MAX_CONTEXT_ITEMS - total_len {
+                proof {
+                    let views = spec_slice_views(slices@);
+                    lemma_concat_slices_upto_step(views, (s_idx + 1) as int);
+                    lemma_concat_slices_upto_prefix(views, (s_idx + 1) as int, views.len() as int);
+                }
+                return Err(ContextError::LimitExceeded);
+            }
+            total_len += slice.len();
+            s_idx += 1;
+            proof {
+                lemma_concat_slices_upto_step(spec_slice_views(slices@), s_idx as int);
+            }
+        }
+        #[expect(
+            clippy::question_mark,
+            reason = "Verus requires explicit match instead of ? inside verin::verus!"
+        )]
+        let total_bytes = match checked_slices_byte_limit_streaming(slices, size_of) {
+            Ok(bytes) => bytes,
+            Err(err) => return Err(err),
+        };
+        Ok((total_len, total_bytes))
+    }
+
+    /// Clone the items of `slices` in order into one vector.
+    ///
+    /// `capacity` is the number of items, and only saves reallocations.
+    fn clone_slices<Item: Clone>(slices: &[&[Item]], capacity: usize) -> (joined: Vec<Item>)
+        ensures
+            joined@.len() == spec_concat_slices(spec_slice_views(slices@)).len(),
+            obeys_clone_eq::<Item>() ==> joined@ =~= spec_concat_slices(spec_slice_views(slices@)),
+    {
+        let mut joined: Vec<Item> = Vec::with_capacity(capacity);
+        let mut p_idx: usize = 0;
+        while p_idx < slices.len()
+            invariant
+                p_idx <= slices@.len(),
+                joined@.len()
+                    == spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int).len(),
+                obeys_clone_eq::<Item>()
+                    ==> joined@
+                        =~= spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int),
+            decreases slices@.len() - p_idx,
+        {
+            let slice = slices[p_idx];
+            let mut i_idx: usize = 0;
+            while i_idx < slice.len()
+                invariant
+                    p_idx < slices@.len(),
+                    slice@ == slices@[p_idx as int]@,
+                    i_idx <= slice@.len(),
+                    joined@.len()
+                        == spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int)
+                            .len() + i_idx,
+                    obeys_clone_eq::<Item>() ==> (
+                        joined@
+                            =~= spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int)
+                                + slice@.subrange(0, i_idx as int)
+                    ),
+                decreases slice@.len() - i_idx,
+            {
+                let cloned_item = slice[i_idx].clone();
+                proof {
+                    assert(cloned(slice@[i_idx as int], cloned_item));
+                }
+                joined.push(cloned_item);
+                i_idx += 1;
+                proof {
+                    if obeys_clone_eq::<Item>() {
+                        assert(cloned_item == slice@[(i_idx - 1) as int]);
+                        assert(
+                            joined@
+                                =~= spec_concat_slices_upto(
+                                    spec_slice_views(slices@),
+                                    p_idx as int,
+                                ) + slice@.subrange(0, i_idx as int)
+                        );
+                    }
+                }
+            }
+            p_idx += 1;
+            proof {
+                let views = spec_slice_views(slices@);
+                lemma_concat_slices_upto_step(views, p_idx as int);
+                if obeys_clone_eq::<Item>() {
+                    assert(slice@.subrange(0, slice@.len() as int) =~= slice@);
+                    assert(joined@ =~= spec_concat_slices_upto(views, p_idx as int));
+                }
+            }
+        }
+        joined
+    }
+
+    /// Borrowed item slices that fit in one [`Context`] when they are joined in order.
+    ///
+    /// The only constructor checks [`MAX_CONTEXT_ITEMS`] and [`MAX_CONTEXT_TOTAL_BYTES`], so
+    /// code that holds a [`BoundedSlices`] cannot have left a limit out. The byte size of an
+    /// item must not change while it is borrowed here, and a clone must have the same size.
+    #[derive(Debug)]
+    pub struct BoundedSlices<'a, Item> {
+        slices: Vec<&'a [Item]>,
+        total_len: usize,
+        total_bytes: usize,
+    }
+
+    impl<'a, Item> BoundedSlices<'a, Item> {
+        #[verifier::type_invariant]
+        closed spec fn inv(self) -> bool {
+            spec_concat_slices(spec_slice_views(self.slices@)).len() <= MAX_CONTEXT_ITEMS
+                && self.total_bytes <= MAX_CONTEXT_TOTAL_BYTES
+        }
+
+        /// Specification of the joined items.
+        pub closed spec fn spec_items(self) -> Seq<Item> {
+            spec_concat_slices(spec_slice_views(self.slices@))
+        }
+
+        /// Specification of the payload bytes of all items.
+        pub closed spec fn spec_total_bytes(self) -> nat {
+            self.total_bytes as nat
+        }
+
+        /// Check both limits before any item is cloned.
+        pub(crate) fn try_new_with_size_fn<F: Fn(&Item) -> usize>(
+            slices: Vec<&'a [Item]>,
+            size_of: F,
+        ) -> (out: Result<Self, ContextError>)
+            requires
+                forall|x: &Item| #[trigger] size_of.requires((x,)),
+            ensures
+                ({
+                    let items = spec_concat_slices(spec_slice_views(slices@));
+                    match out {
+                        Ok(bounded) => bounded.spec_items() == items
+                            && items.len() <= MAX_CONTEXT_ITEMS
+                            && bounded.spec_total_bytes() <= MAX_CONTEXT_TOTAL_BYTES
+                            && forall|size: spec_fn(Item) -> nat|
+                                #[trigger] spec_has_sizes(size_of, size)
+                                    ==> bounded.spec_total_bytes() == spec_item_bytes(items, size),
+                        Err(ContextError::LimitExceeded) => items.len() > MAX_CONTEXT_ITEMS,
+                        Err(err) => err == ContextError::ByteLimitExceeded
+                            && items.len() <= MAX_CONTEXT_ITEMS
+                            && forall|size: spec_fn(Item) -> nat|
+                                #[trigger] spec_has_sizes(size_of, size)
+                                    ==> spec_item_bytes(items, size) > MAX_CONTEXT_TOTAL_BYTES,
+                    }
+                }),
+        {
+            match checked_slices_limits(slices.as_slice(), size_of) {
+                Ok((total_len, total_bytes)) => Ok(Self { slices, total_len, total_bytes }),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    impl<Item: Clone> BoundedSlices<'_, Item> {
+        /// Clone the items in order into a [`Context`].
+        #[must_use]
+        pub fn to_context(&self) -> (out: Context<Item>)
+            ensures
+                out@.len() == self.spec_items().len(),
+                obeys_clone_eq::<Item>() ==> out@ =~= self.spec_items(),
+                out.spec_total_bytes() == self.spec_total_bytes(),
+        {
+            proof {
+                vstd::prelude::use_type_invariant(self);
+            }
+            Context { items: clone_slices(self.slices.as_slice(), self.total_len), total_bytes: self.total_bytes }
+        }
+    }
+
     impl<Item: Clone> Context<Item> {
         /// Verified generic concatenation of borrowed `slices`, enforcing both
         /// [`MAX_CONTEXT_ITEMS`] and [`MAX_CONTEXT_TOTAL_BYTES`] before cloning
@@ -1119,99 +1334,15 @@ verin::verus! {
                     err == ContextError::LimitExceeded || err == ContextError::ByteLimitExceeded
                 ),
         {
-            let mut total_len: usize = 0;
-            let mut s_idx: usize = 0;
-            while s_idx < slices.len()
-                invariant
-                    s_idx <= slices@.len(),
-                    total_len <= MAX_CONTEXT_ITEMS,
-                    total_len as nat
-                        == spec_concat_slices_upto(spec_slice_views(slices@), s_idx as int).len(),
-                decreases slices@.len() - s_idx,
-            {
-                let slice = slices[s_idx];
-                if slice.len() > MAX_CONTEXT_ITEMS - total_len {
-                    proof {
-                        let views = spec_slice_views(slices@);
-                        lemma_concat_slices_upto_step(views, (s_idx + 1) as int);
-                        lemma_concat_slices_upto_prefix(views, (s_idx + 1) as int, views.len() as int);
-                    }
-                    return Err(ContextError::LimitExceeded);
-                }
-                total_len += slice.len();
-                s_idx += 1;
-                proof {
-                    lemma_concat_slices_upto_step(spec_slice_views(slices@), s_idx as int);
-                }
-            }
             #[expect(
                 clippy::question_mark,
                 reason = "Verus requires explicit match instead of ? inside verin::verus!"
             )]
-            let total_bytes = match checked_slices_byte_limit_streaming(slices, size_of) {
-                Ok(bytes) => bytes,
+            let (total_len, total_bytes) = match checked_slices_limits(slices, size_of) {
+                Ok(totals) => totals,
                 Err(err) => return Err(err),
             };
-            let mut joined: Vec<Item> = Vec::with_capacity(total_len);
-            let mut p_idx: usize = 0;
-            while p_idx < slices.len()
-                invariant
-                    p_idx <= slices@.len(),
-                    total_len <= MAX_CONTEXT_ITEMS,
-                    total_len as nat == spec_concat_slices(spec_slice_views(slices@)).len(),
-                    joined@.len()
-                        == spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int).len(),
-                    obeys_clone_eq::<Item>()
-                        ==> joined@
-                            =~= spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int),
-                decreases slices@.len() - p_idx,
-            {
-                let slice = slices[p_idx];
-                let mut i_idx: usize = 0;
-                while i_idx < slice.len()
-                    invariant
-                        p_idx < slices@.len(),
-                        slice@ == slices@[p_idx as int]@,
-                        i_idx <= slice@.len(),
-                        joined@.len()
-                            == spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int)
-                                .len() + i_idx,
-                        obeys_clone_eq::<Item>() ==> (
-                            joined@
-                                =~= spec_concat_slices_upto(spec_slice_views(slices@), p_idx as int)
-                                    + slice@.subrange(0, i_idx as int)
-                        ),
-                    decreases slice@.len() - i_idx,
-                {
-                    let cloned_item = slice[i_idx].clone();
-                    proof {
-                        assert(cloned(slice@[i_idx as int], cloned_item));
-                    }
-                    joined.push(cloned_item);
-                    i_idx += 1;
-                    proof {
-                        if obeys_clone_eq::<Item>() {
-                            assert(cloned_item == slice@[(i_idx - 1) as int]);
-                            assert(
-                                joined@
-                                    =~= spec_concat_slices_upto(
-                                        spec_slice_views(slices@),
-                                        p_idx as int,
-                                    ) + slice@.subrange(0, i_idx as int)
-                            );
-                        }
-                    }
-                }
-                p_idx += 1;
-                proof {
-                    let views = spec_slice_views(slices@);
-                    lemma_concat_slices_upto_step(views, p_idx as int);
-                    if obeys_clone_eq::<Item>() {
-                        assert(slice@.subrange(0, slice@.len() as int) =~= slice@);
-                        assert(joined@ =~= spec_concat_slices_upto(views, p_idx as int));
-                    }
-                }
-            }
+            let joined = clone_slices(slices, total_len);
             Ok(Self { items: joined, total_bytes })
         }
 
@@ -1677,6 +1808,19 @@ impl<Item: ContextItemBytes> Context<Item> {
     pub fn try_singleton(item: Item) -> Result<Self, ContextError> {
         let total_bytes = check_singleton_bytes(item.context_item_bytes())?;
         Ok(Self::from_bounded_singleton(item, total_bytes))
+    }
+}
+
+impl<'a, Item: ContextItemBytes> BoundedSlices<'a, Item> {
+    /// Checks that one [`Context`] can hold all items of `slices`, without cloning any item.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextError::LimitExceeded`] when total items exceed
+    /// [`MAX_CONTEXT_ITEMS`], or [`ContextError::ByteLimitExceeded`] when
+    /// combined payload bytes exceed [`MAX_CONTEXT_TOTAL_BYTES`].
+    pub fn try_new(slices: Vec<&'a [Item]>) -> Result<Self, ContextError> {
+        Self::try_new_with_size_fn(slices, ContextItemBytes::context_item_bytes)
     }
 }
 

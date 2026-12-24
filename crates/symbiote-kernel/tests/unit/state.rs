@@ -2207,8 +2207,17 @@ pub(super) mod execution_state {
                 );
                 drop(lin.insert(e3, node(c_big_l, Vec::new(), false)));
                 drop(lin.insert(e4, node(c_big_r, Vec::new(), false)));
+                let mut state = ExecutionState::new();
+                state.token_lineage.clone_from(&lin);
+                let tokens = [(e3, c_big_l), (e4, c_big_r)].map(|(origin, context_id)| {
+                    let tag = GuardTag::const_new::<1>();
+                    (PortKind::Dependency, KernelToken::new(origin, context_id, tag))
+                });
+                assert!(
+                    try_provenance_join_slices(&[e3, e4], &lin, &store).ok().flatten().is_some()
+                );
                 assert_eq!(
-                    try_provenance_join_slices(&[e3, e4], &lin, &store),
+                    state.check_dependency_join_bounds(&tokens, &store),
                     Err(KernelError::Context(ContextError::ByteLimitExceeded))
                 );
                 drop(lin.insert(e5, node(c_short, vec![e1], false)));

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use symbiote_context::{
-    Context, ContextError, ContextId, ContextItemBytes, ContextStore, MAX_CONTEXT_ITEMS,
-    check_slices_byte_limit, common_prefix_len,
+    BoundedSlices, Context, ContextError, ContextId, ContextItemBytes, ContextStore,
+    common_prefix_len,
 };
 use symbiote_event_log::EventId;
 use symbiote_petri::{GuardTag, PortKind};
@@ -54,7 +54,8 @@ pub(super) fn has_distinct_dependency_contexts(consumed_pairs: &[(PortKind, Kern
 
 pub(super) type BorrowedSliceJoin<'a, Item> = (Vec<&'a [Item]>, usize);
 type VerifiedSliceJoin<'a, Item> = (Vec<&'a [Item]>, usize, VerifiedContributions);
-type BorrowedJoinPlan<'a, Item> = (Vec<&'a [Item]>, usize, Option<VerifiedContributions>);
+type CollectedSlices<'a, Item> = (Vec<&'a [Item]>, Option<VerifiedContributions>);
+type BoundedJoin<'a, Item> = (BoundedSlices<'a, Item>, Option<VerifiedContributions>);
 
 impl ExecutionState {
     pub(super) fn check_dependency_join_bounds<Item: Eq + ContextItemBytes>(
@@ -62,7 +63,7 @@ impl ExecutionState {
         tokens: &[(PortKind, KernelToken)],
         store: &ContextStore<Item>,
     ) -> Result<(), KernelError> {
-        self.collect_dependency_join_slices(tokens, store).map(|_| ())
+        self.join_dependency_slices(tokens, store).map(|_| ())
     }
 
     pub(super) fn join_dependency_contexts<Item: Clone + Eq + ContextItemBytes>(
@@ -73,11 +74,22 @@ impl ExecutionState {
         self.join_dependency_contexts_with_contributions(tokens, store).map(|(ctx, _)| ctx)
     }
 
-    fn collect_dependency_join_slices<'a, Item: Eq + ContextItemBytes>(
+    /// Return the borrowed dependency slices validated against both item and byte limits.
+    fn join_dependency_slices<'a, Item: Eq + ContextItemBytes>(
         &self,
         tokens: &[(PortKind, KernelToken)],
         store: &'a ContextStore<Item>,
-    ) -> Result<BorrowedJoinPlan<'a, Item>, KernelError> {
+    ) -> Result<BoundedJoin<'a, Item>, KernelError> {
+        let (slices, contribs) = self.collect_dependency_slices(tokens, store)?;
+        let bounded = BoundedSlices::try_new(slices).map_err(KernelError::Context)?;
+        Ok((bounded, contribs))
+    }
+
+    fn collect_dependency_slices<'a, Item: Eq + ContextItemBytes>(
+        &self,
+        tokens: &[(PortKind, KernelToken)],
+        store: &'a ContextStore<Item>,
+    ) -> Result<CollectedSlices<'a, Item>, KernelError> {
         let mut dep_origins = Vec::new();
         let mut dep_contexts = Vec::new();
         for (kind, token) in tokens {
@@ -93,7 +105,6 @@ impl ExecutionState {
         if dep_contexts.is_empty() {
             return Ok((
                 Vec::new(),
-                0,
                 Some(VerifiedContributionSet {
                     witness: store.provenance_witness(),
                     entries: Arc::from([]),
@@ -112,33 +123,24 @@ impl ExecutionState {
             {
                 drop(collect_lineage_contexts(&nodes, store)?);
             }
-            return Ok((vec![dep_contexts[0].items()], dep_contexts[0].len(), contribs));
+            return Ok((vec![dep_contexts[0].items()], contribs));
         }
-        if let Some((slices, total_len, contribs)) =
+        if let Some((slices, _total_len, contribs)) =
             join_slices_with_verified_contributions(&dep_origins, &self.token_lineage, store)?
         {
-            return Ok((slices, total_len, Some(contribs)));
+            return Ok((slices, Some(contribs)));
         }
-        if let Some((slices, total_len)) =
+        if let Some((slices, _total_len)) =
             try_provenance_join_slices(&dep_origins, &self.token_lineage, store)?
         {
-            return Ok((slices, total_len, None));
+            return Ok((slices, None));
         }
         let slices: Vec<&'a [Item]> = dep_contexts.iter().map(|ctx| ctx.items()).collect();
         let prefix_len = common_prefix_len(&slices);
-        let mut total_len = prefix_len;
         let mut parts: Vec<&'a [Item]> = Vec::with_capacity(slices.len() + 1);
         parts.push(&slices[0][..prefix_len]);
-        for slice in &slices {
-            let suffix = &slice[prefix_len..];
-            if suffix.len() > MAX_CONTEXT_ITEMS - total_len {
-                return Err(KernelError::Context(ContextError::LimitExceeded));
-            }
-            total_len += suffix.len();
-            parts.push(suffix);
-        }
-        let _ = check_slices_byte_limit(&parts).map_err(KernelError::Context)?;
-        Ok((parts, total_len, None))
+        parts.extend(slices.iter().map(|slice| &slice[prefix_len..]));
+        Ok((parts, None))
     }
 
     pub(super) fn join_dependency_contexts_with_contributions<
@@ -148,10 +150,8 @@ impl ExecutionState {
         tokens: &[(PortKind, KernelToken)],
         store: &ContextStore<Item>,
     ) -> Result<(Context<Item>, Option<VerifiedContributions>), KernelError> {
-        let (slices, _total_len, contribs) = self.collect_dependency_join_slices(tokens, store)?;
-        Context::try_from_slices(&slices)
-            .map(|context| (context, contribs))
-            .map_err(KernelError::Context)
+        let (slices, contribs) = self.join_dependency_slices(tokens, store)?;
+        Ok((slices.to_context(), contribs))
     }
 }
 
@@ -192,7 +192,6 @@ pub(super) fn join_slices_with_verified_contributions<'a, Item: Eq + ContextItem
                 .and_then(|ctx| ctx.items().get(contrib.delta_start..contrib.delta_end))
         })
         .collect();
-    let _ = check_slices_byte_limit(&slices).map_err(KernelError::Context)?;
     Ok(Some((
         slices,
         total_len,
@@ -319,6 +318,5 @@ pub(super) fn try_provenance_join_slices<'a, Item: Eq + ContextItemBytes>(
     let Some(total_len) = checked_provenance_join_len(&delta_lens) else {
         return Err(KernelError::Context(ContextError::LimitExceeded));
     };
-    let _ = check_slices_byte_limit(&deltas).map_err(KernelError::Context)?;
     Ok(Some((deltas, total_len)))
 }

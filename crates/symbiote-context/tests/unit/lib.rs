@@ -8,10 +8,10 @@ use proptest::prelude::*;
 #[cfg(any(feature = "serde", feature = "proptest"))]
 use super::EffectiveInput;
 use super::{
-    BoundedStaticStr, Context, ContextError, ContextId, ContextItemBytes, ContextStore,
-    ContextStoreError, EXPECTED_MAX_CONTEXT_ITEMS, EXPECTED_MAX_CONTEXT_STORE_ENTRIES,
-    EXPECTED_MAX_CONTEXT_TOTAL_BYTES, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES,
-    MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit,
+    BoundedSlices, BoundedStaticStr, Context, ContextError, ContextId, ContextItemBytes,
+    ContextStore, ContextStoreError, EXPECTED_MAX_CONTEXT_ITEMS,
+    EXPECTED_MAX_CONTEXT_STORE_ENTRIES, EXPECTED_MAX_CONTEXT_TOTAL_BYTES, MAX_CONTEXT_ITEMS,
+    MAX_CONTEXT_STORE_ENTRIES, MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit,
 };
 
 #[test]
@@ -428,6 +428,37 @@ fn context_id_and_context_proptest_strategies() {
         .new_tree(&mut runner)
         .map(|tree| tree.current().context().len() <= MAX_CONTEXT_ITEMS);
     assert_eq!(sampled_key, Ok(true));
+}
+
+mod bounded_slices {
+    use super::*;
+
+    #[test]
+    fn exist_only_within_both_limits_and_join_in_order() {
+        let items: Vec<u64> = (0..=256).collect();
+        let (half, more) = items.split_at(MAX_CONTEXT_ITEMS / 2);
+        let bytes = [vec![0u8; MAX_CONTEXT_TOTAL_BYTES / 2]];
+        let one = [vec![0u8]];
+
+        let full = BoundedSlices::try_new(vec![half, &more[1..]]);
+        assert_eq!(
+            full.map(|slices| slices.to_context()),
+            Context::try_new([half, &more[1..]].concat())
+        );
+        assert_eq!(
+            BoundedSlices::try_new(vec![half, more]).map(|_| ()),
+            Err(ContextError::LimitExceeded)
+        );
+        let full = BoundedSlices::try_new(vec![&bytes[..], &bytes[..]]);
+        assert_eq!(
+            full.map(|slices| slices.to_context().total_payload_bytes()),
+            Ok(MAX_CONTEXT_TOTAL_BYTES)
+        );
+        assert_eq!(
+            BoundedSlices::try_new(vec![&bytes[..], &bytes[..], &one[..]]).map(|_| ()),
+            Err(ContextError::ByteLimitExceeded)
+        );
+    }
 }
 
 mod check_slices_byte_limit {
