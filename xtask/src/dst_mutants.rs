@@ -100,7 +100,7 @@ fn run_with_programs(
     git_program: &OsStr,
     cargo_program: &OsStr,
     extra_envs: &[(OsString, OsString)],
-    out: &mut impl io::Write,
+    out: &mut dyn io::Write,
 ) -> Result<(), String> {
     let config = parse_args(extra_args)?;
     let base_ref = resolve_diff_base(repo_root, git_program, &config.base, extra_envs)?;
@@ -306,7 +306,7 @@ fn capture_git_diff(
 }
 
 fn write_diff_bytes(
-    writer: &mut impl io::Write,
+    writer: &mut dyn io::Write,
     diff_bytes: &[u8],
     path: &Path,
 ) -> Result<(), String> {
@@ -316,7 +316,13 @@ fn write_diff_bytes(
 }
 
 fn write_temp_diff_file(isolated_dir: &Path, diff_bytes: &[u8]) -> Result<TempDiffFile, String> {
-    write_temp_diff_file_with(isolated_dir, diff_bytes, &TEMP_DIFF_COUNTER, MAX_TEMP_DIFF_ATTEMPTS)
+    write_temp_diff_file_with(
+        isolated_dir,
+        diff_bytes,
+        &TEMP_DIFF_COUNTER,
+        MAX_TEMP_DIFF_ATTEMPTS,
+        write_diff_bytes,
+    )
 }
 
 fn write_temp_diff_file_with(
@@ -324,6 +330,7 @@ fn write_temp_diff_file_with(
     diff_bytes: &[u8],
     counter: &AtomicU64,
     max_attempts: usize,
+    write_fn: fn(&mut dyn io::Write, &[u8], &Path) -> Result<(), String>,
 ) -> Result<TempDiffFile, String> {
     fs::create_dir_all(isolated_dir).map_err(|err| {
         format!("failed to create isolated dst-mutants dir `{}`: {err}", isolated_dir.display())
@@ -335,7 +342,7 @@ fn write_temp_diff_file_with(
         match OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(mut file) => {
                 let temp = TempDiffFile { path: candidate };
-                write_diff_bytes(&mut file, diff_bytes, temp.path())?;
+                write_fn(&mut file, diff_bytes, temp.path())?;
                 return Ok(temp);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}

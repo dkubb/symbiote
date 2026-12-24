@@ -207,14 +207,28 @@ fn write_temp_diff_file_cleans_up_on_drop_and_reports_dir_creation_errors() -> R
     std::fs::write(collision_dir.join(format!("in-diff-{pid}-0.patch")), b"taken")
         .map_err(|e| e.to_string())?;
     let retry_counter = AtomicU64::new(0);
-    let retried = write_temp_diff_file_with(&collision_dir, b"retry-ok", &retry_counter, 2)?;
+    let retried = write_temp_diff_file_with(
+        &collision_dir,
+        b"retry-ok",
+        &retry_counter,
+        2,
+        write_diff_bytes,
+    )?;
     assert_eq!(retried.path().file_name(), Some(OsStr::new(&format!("in-diff-{pid}-1.patch"))));
     drop(retried);
+
+    let fail_write_counter = AtomicU64::new(100);
+    let fail_write_err =
+        write_temp_diff_file_with(&collision_dir, b"diff", &fail_write_counter, 1, |_, _, path| {
+            Err(format!("injected write failure for `{}`", path.display()))
+        });
+    assert!(fail_write_err.as_ref().is_err_and(|msg| msg.contains("injected write failure")));
 
     std::fs::write(collision_dir.join(format!("in-diff-{pid}-1.patch")), b"taken")
         .map_err(|e| e.to_string())?;
     let exhaust_counter = AtomicU64::new(0);
-    let exhaust_err = write_temp_diff_file_with(&collision_dir, b"diff", &exhaust_counter, 2);
+    let exhaust_err =
+        write_temp_diff_file_with(&collision_dir, b"diff", &exhaust_counter, 2, write_diff_bytes);
     assert!(exhaust_err.as_ref().is_err_and(|msg| msg.contains("exhausted temporary diff")));
 
     #[cfg(unix)]
@@ -225,7 +239,8 @@ fn write_temp_diff_file_cleans_up_on_drop_and_reports_dir_creation_errors() -> R
         std::fs::set_permissions(&readonly_dir, std::fs::Permissions::from_mode(0o555))
             .map_err(|e| e.to_string())?;
         let perm_counter = AtomicU64::new(0);
-        let perm_err = write_temp_diff_file_with(&readonly_dir, b"diff", &perm_counter, 1);
+        let perm_err =
+            write_temp_diff_file_with(&readonly_dir, b"diff", &perm_counter, 1, write_diff_bytes);
         std::fs::set_permissions(&readonly_dir, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
         assert!(
@@ -644,6 +659,49 @@ exit 0
             &mut FailingWriter,
         );
         assert!(header_err.as_ref().is_err_and(|msg| msg.contains("failed to write dst-mutants")));
+
+        // Propagate resolve_diff_base, capture_git_diff, and write_temp_diff_file errors.
+        let no_base_envs = vec![
+            (OsString::from("FAKE_LOG"), log_path.as_os_str().to_os_string()),
+            (OsString::from("FAKE_GIT_RESOLVE"), OsString::from("none")),
+        ];
+        let mut out = Vec::new();
+        let resolve_err = run_with_programs(
+            &repo_dir,
+            &[],
+            fake_git.as_os_str(),
+            fake_cargo.as_os_str(),
+            &no_base_envs,
+            &mut out,
+        );
+        assert!(resolve_err.as_ref().is_err_and(|msg| msg.contains("could not resolve a default")));
+
+        let diff_fail_envs = vec![
+            (OsString::from("FAKE_LOG"), log_path.as_os_str().to_os_string()),
+            (OsString::from("FAKE_GIT_DIFF_MODE"), OsString::from("fail-stderr")),
+        ];
+        let diff_err = run_with_programs(
+            &repo_dir,
+            &[s("--base=HEAD~1")],
+            fake_git.as_os_str(),
+            fake_cargo.as_os_str(),
+            &diff_fail_envs,
+            &mut out,
+        );
+        assert!(diff_err.as_ref().is_err_and(|msg| msg.contains("bad revision")));
+
+        let blocker_repo = dir.path.join("blocker-repo");
+        fs::create_dir_all(blocker_repo.join("target")).map_err(|e| e.to_string())?;
+        fs::write(blocker_repo.join("target/dst-mutants"), b"file").map_err(|e| e.to_string())?;
+        let temp_err = run_with_programs(
+            &blocker_repo,
+            &[s("--base=HEAD~1")],
+            fake_git.as_os_str(),
+            fake_cargo.as_os_str(),
+            &envs,
+            &mut out,
+        );
+        assert!(temp_err.as_ref().is_err_and(|msg| msg.contains("failed to create isolated")));
         Ok(())
     }
 }
