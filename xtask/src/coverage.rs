@@ -20,22 +20,21 @@ pub const DEFAULT_COVERAGE_TOOLCHAIN: &str = "nightly-2026-12-09";
 pub const COVERAGE_TOOLCHAIN_ENV: &str = "LLVM_COV_TOOLCHAIN";
 
 /// Checked-in 4-axis workspace coverage regression floor calibrated to the
-/// authoritative Linux CI measurements on `main` (`51403327833`, `51408758153`,
-/// `51423551755`: 616-620 regions, 18 functions, 198-204 lines, 48-51 branches
-/// missed across run-to-run proptest/timing variance; tracked in
-/// `T-TEST-COVERAGE-100-BURNDOWN`).
+/// Linux CI baseline after upgrading `verin` to `6a709cfae` (-10 regions,
+/// -10 functions, -10 lines, -1 branch from the prior 616-620 / 18 / 198-204 /
+/// 48-51 baseline; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever coverage improves.
 #[cfg(target_os = "linux")]
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(630, 20, 212, 54);
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(620, 10, 202, 53);
 
 /// Checked-in 4-axis workspace coverage regression floor on non-Linux hosts
-/// (ratcheted to 586 regions, 16 functions, 163 lines, 29 branches missed;
-/// tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
+/// (ratcheted after upgrading `verin` to `6a709cfae`: 578 regions, 5 functions,
+/// 162 lines, 32 branches missed; tracked in `T-TEST-COVERAGE-100-BURNDOWN`).
 ///
 /// Ratchet these missed-count limits downward whenever coverage improves.
 #[cfg(not(target_os = "linux"))]
-pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(592, 18, 173, 33);
+pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(584, 8, 168, 33);
 
 /// Checked-in 4-axis standalone `xtask` coverage regression floor ratcheted to
 /// the Wave 8c baseline (3,197 regions, 295 functions, 2,272 lines, 1,200

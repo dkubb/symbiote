@@ -59,9 +59,9 @@ fn parses_strict_floor_and_report_only_modes_and_rejects_unknown_flags() {
 #[test]
 fn workspace_and_xtask_coverage_floors_pin_ratcheted_limits() {
     #[cfg(target_os = "linux")]
-    let expected_workspace = (630, 20, 212, 54);
+    let expected_workspace = (620, 10, 202, 53);
     #[cfg(not(target_os = "linux"))]
-    let expected_workspace = (592, 18, 173, 33);
+    let expected_workspace = (584, 8, 168, 33);
 
     assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Regions), expected_workspace.0);
     assert_eq!(WORKSPACE_COVERAGE_FLOOR.axis_limit(CoverageAxis::Functions), expected_workspace.1);
