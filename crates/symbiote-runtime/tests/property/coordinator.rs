@@ -3827,7 +3827,7 @@ mod coordinator_steering_props {
     };
 
     #[derive(Default)]
-    struct PropNoopWorker;
+    pub(super) struct PropNoopWorker;
 
     impl WorkerPort<String> for PropNoopWorker {
         fn dispatch(&mut self, _job: DispatchedJob<String>) -> Result<(), WorkerError> {
@@ -3909,6 +3909,82 @@ mod coordinator_steering_props {
                 prop_assert_eq!(rec.pending_guidance().len(), expected_len);
                 prop_assert!(rec.resume_admissions().is_ok());
                 prop_assert_eq!(rec.steering_state(), CoordinatorSteeringState::Running);
+            }
+        }
+    }
+}
+
+mod multi_session_coordinator_props {
+    use proptest::prelude::*;
+    use symbiote_atlas::{InMemoryPatternCatalog, sequence};
+    use symbiote_context::{Context, ContextStore};
+    use symbiote_kernel::{
+        CapabilityId, CoordinatorSteeringState, SessionId, SessionStatus, SteeringGuidance,
+    };
+    use symbiote_petri::GuardTag;
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    use super::coordinator_steering_props::PropNoopWorker;
+    use crate::coordinator::Coordinator;
+    use crate::env::DeterministicEnv;
+    use crate::event_store::InMemoryEventLogStore;
+
+    proptest! {
+        #[test]
+        fn per_session_pause_guidance_and_cancel_survive_recovery(
+            guidance_count in 0usize..=4,
+            cancel_second in any::<bool>(),
+        ) {
+            let Ok(wf) = sequence(vec![CapabilityId::const_new::<1>()]) else {
+                return Err(TestCaseError::fail("valid workflow"));
+            };
+            let tag = GuardTag::const_new::<1>();
+            let s1 = SessionId::const_new::<1>();
+            let s2 = SessionId::const_new::<2>();
+            let mut coord = Coordinator::new(
+                InMemoryEventLogStore::new(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                PropNoopWorker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ContextStore::<String>::new(),
+            );
+            let Ok(c1) = Context::try_new(vec!["s1".to_owned()]) else {
+                return Err(TestCaseError::fail("valid c1"));
+            };
+            let Ok(c2) = Context::try_new(vec!["s2".to_owned()]) else {
+                return Err(TestCaseError::fail("valid c2"));
+            };
+            prop_assert!(coord.start_session(s1, wf.clone(), c1, tag).is_ok());
+            prop_assert!(coord.start_session(s2, wf, c2, tag).is_ok());
+            prop_assert!(coord.pause_session_admissions(s1).is_ok());
+            for idx in 0..guidance_count {
+                let Ok(g) = SteeringGuidance::try_new(format!("ms-g-{idx}")) else {
+                    return Err(TestCaseError::fail("valid guidance"));
+                };
+                prop_assert!(coord.inject_session_guidance(s1, g).is_ok());
+            }
+            if cancel_second {
+                prop_assert!(coord.cancel_session(s2).is_ok());
+            }
+            let recovered = Coordinator::recover(
+                coord.store().clone(),
+                InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                PropNoopWorker,
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                coord.contexts().clone(),
+            );
+            prop_assert!(recovered.is_ok());
+            if let Ok(rec) = recovered {
+                prop_assert_eq!(rec.session_steering_state(s1), Some(CoordinatorSteeringState::Paused));
+                prop_assert_eq!(rec.session_steering_state(s2), Some(CoordinatorSteeringState::Running));
+                prop_assert_eq!(rec.session_pending_guidance(s1).len(), guidance_count);
+                prop_assert_eq!(rec.session_pending_guidance(s2).len(), 0);
+                prop_assert_eq!(
+                    rec.view().session(s2).map(|r| r.status),
+                    Some(if cancel_second { SessionStatus::Cancelled } else { SessionStatus::Active })
+                );
             }
         }
     }

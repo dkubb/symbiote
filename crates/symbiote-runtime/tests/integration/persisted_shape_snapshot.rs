@@ -127,11 +127,43 @@ fn expected_fact_shape(fact: &Fact) -> (&'static str, Vec<&'static str>) {
         Fact::SpliceRejected { .. } => {
             ("SpliceRejected", vec!["causes", "reason", "scope", "source_result_event"])
         }
-        Fact::AdmissionsPaused { .. } => ("AdmissionsPaused", vec!["causes"]),
-        Fact::AdmissionsResumed { .. } => ("AdmissionsResumed", vec!["causes"]),
-        Fact::SteeringGuidanceQueued { .. } => {
-            ("SteeringGuidanceQueued", vec!["causes", "guidance"])
+        Fact::AdmissionsPaused { .. }
+        | Fact::AdmissionsResumed { .. }
+        | Fact::SteeringGuidanceQueued { .. }
+        | Fact::SessionCompleted { .. }
+        | Fact::SessionCancelled { .. }
+        | Fact::ContextUpdated { .. } => expected_session_or_steering_fact_shape(fact),
+    }
+}
+
+fn expected_session_or_steering_fact_shape(fact: &Fact) -> (&'static str, Vec<&'static str>) {
+    let optional_session_keys = |base: &[&'static str], has_session: bool| {
+        let mut keys = base.to_vec();
+        if has_session {
+            keys.push("session");
         }
+        keys.sort_unstable();
+        keys
+    };
+    match fact {
+        Fact::AdmissionsPaused { session, .. } => {
+            ("AdmissionsPaused", optional_session_keys(&["causes"], session.is_some()))
+        }
+        Fact::AdmissionsResumed { session, .. } => {
+            ("AdmissionsResumed", optional_session_keys(&["causes"], session.is_some()))
+        }
+        Fact::SteeringGuidanceQueued { session, .. } => (
+            "SteeringGuidanceQueued",
+            optional_session_keys(&["causes", "guidance"], session.is_some()),
+        ),
+        Fact::SessionCompleted { .. } => {
+            ("SessionCompleted", vec!["causes", "head_context_id", "session"])
+        }
+        Fact::SessionCancelled { .. } => ("SessionCancelled", vec!["causes", "session"]),
+        Fact::ContextUpdated { .. } => {
+            ("ContextUpdated", vec!["causes", "context_id", "previous_head", "session"])
+        }
+        _ => ("", Vec::new()),
     }
 }
 
@@ -262,10 +294,30 @@ fn build_all_fact_samples() -> Option<Vec<Fact>> {
             reason: SpliceRejectionReason::PlaceLimitExceeded,
             causes: vec![ev2],
         },
-        Fact::AdmissionsPaused { causes: vec![ev1] },
-        Fact::AdmissionsResumed { causes: vec![ev2] },
+        Fact::AdmissionsPaused { session: None, causes: vec![ev1] },
+        Fact::AdmissionsPaused { session: Some(SessionId::const_new::<1>()), causes: vec![ev1] },
+        Fact::AdmissionsResumed { session: None, causes: vec![ev2] },
+        Fact::AdmissionsResumed { session: Some(SessionId::const_new::<1>()), causes: vec![ev2] },
         Fact::SteeringGuidanceQueued {
+            session: None,
             guidance: SteeringGuidance::try_new("focus".to_owned()).ok()?,
+            causes: vec![ev1],
+        },
+        Fact::SteeringGuidanceQueued {
+            session: Some(SessionId::const_new::<1>()),
+            guidance: SteeringGuidance::try_new("focus".to_owned()).ok()?,
+            causes: vec![ev1],
+        },
+        Fact::SessionCompleted {
+            session: SessionId::const_new::<1>(),
+            head_context_id: ContextId::const_new::<2>(),
+            causes: vec![ev2],
+        },
+        Fact::SessionCancelled { session: SessionId::const_new::<2>(), causes: vec![ev2] },
+        Fact::ContextUpdated {
+            session: SessionId::const_new::<1>(),
+            previous_head: ContextId::const_new::<1>(),
+            context_id: ContextId::const_new::<2>(),
             causes: vec![ev1],
         },
     ]);
@@ -302,7 +354,7 @@ fn fact_persisted_shape_snapshot_covers_every_variant_exhaustively() {
                 }
             }
         }
-        assert_eq!(seen_variants.len(), 21);
+        assert_eq!(seen_variants.len(), 24);
     });
     assert_eq!(checked, Some(()));
 }
@@ -839,11 +891,43 @@ fn append_lifecycle_and_splice_manifest_samples(
             causes: vec![ev2],
         });
     }
-    samples.push(Fact::AdmissionsPaused { causes: vec![ev1] });
-    samples.push(Fact::AdmissionsResumed { causes: vec![ev2] });
+    append_session_and_steering_manifest_samples(samples, ev1, ev2);
+}
+
+fn append_session_and_steering_manifest_samples(
+    samples: &mut Vec<Fact>,
+    ev1: EventId,
+    ev2: EventId,
+) {
+    let s42 = SessionId::const_new::<42>();
+    samples.push(Fact::AdmissionsPaused { session: None, causes: vec![ev1] });
+    samples.push(Fact::AdmissionsPaused { session: Some(s42), causes: vec![ev1] });
+    samples.push(Fact::AdmissionsResumed { session: None, causes: vec![ev2] });
+    samples.push(Fact::AdmissionsResumed { session: Some(s42), causes: vec![ev2] });
     if let Ok(guidance) = SteeringGuidance::try_new("focus".to_owned()) {
-        samples.push(Fact::SteeringGuidanceQueued { guidance, causes: vec![ev1] });
+        samples.push(Fact::SteeringGuidanceQueued {
+            session: None,
+            guidance: guidance.clone(),
+            causes: vec![ev1],
+        });
+        samples.push(Fact::SteeringGuidanceQueued {
+            session: Some(s42),
+            guidance,
+            causes: vec![ev1],
+        });
     }
+    samples.push(Fact::SessionCompleted {
+        session: s42,
+        head_context_id: ContextId::const_new::<2>(),
+        causes: vec![ev2],
+    });
+    samples.push(Fact::SessionCancelled { session: s42, causes: vec![ev2] });
+    samples.push(Fact::ContextUpdated {
+        session: s42,
+        previous_head: ContextId::const_new::<1>(),
+        context_id: ContextId::const_new::<2>(),
+        causes: vec![ev1],
+    });
 }
 
 fn attach_nested_closed_sets_for_fact_variant(
@@ -886,7 +970,7 @@ fn build_fact_variant_shapes() -> Option<Map<String, Value>> {
         let key = serde_json::to_string(&shape).ok()?;
         drop(per_variant.entry(variant_name.to_owned()).or_default().insert(key, shape));
     }
-    assert_eq!(per_variant.len(), 21);
+    assert_eq!(per_variant.len(), 24);
 
     let mut out = Map::new();
     for (variant, shapes) in per_variant {
@@ -1219,7 +1303,7 @@ fn build_all_facts_v2_jsonl() -> Option<String> {
 }
 
 #[test]
-fn v2_all_facts_event_log_fixture_covers_all_21_variants_and_round_trips() {
+fn v2_all_facts_event_log_fixture_covers_all_24_variants_and_round_trips() {
     let checked = (|| -> Option<()> {
         let expected_jsonl = build_all_facts_v2_jsonl()?;
         assert_eq!(
@@ -1273,7 +1357,7 @@ fn v2_all_facts_event_log_fixture_covers_all_21_variants_and_round_trips() {
             }
         }
 
-        assert_eq!(seen_variants.len(), 21);
+        assert_eq!(seen_variants.len(), 24);
         assert_eq!(seen_ports.len(), PortKind::members().len());
         assert_eq!(seen_comp_rejects.len(), CompositeEntryRejectionReason::members().len());
         assert_eq!(seen_retry_kinds.len(), RetrySafetyKind::members().len());

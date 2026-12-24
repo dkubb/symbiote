@@ -468,6 +468,7 @@ fn core_cli_v1_golden_fixtures_match_canonical_formatter_outputs() {
         let single_scope = ScopeRollupList::try_new(vec![symbiote_kernel::ScopeRollup {
             scope_id: symbiote_kernel::ROOT_SCOPE_ID,
             parent: None,
+            session_id: None,
             revision: symbiote_kernel::RevisionId::const_new::<1>(),
             open_jobs: 0,
             completed_jobs: 2,
@@ -563,6 +564,7 @@ fn plan_v1_golden_fixtures_match_canonical_formatter_outputs() {
         let plan_scope = ScopeRollupList::try_new(vec![symbiote_kernel::ScopeRollup {
             scope_id: symbiote_kernel::ROOT_SCOPE_ID,
             parent: None,
+            session_id: None,
             revision: symbiote_kernel::RevisionId::const_new::<1>(),
             open_jobs: 0,
             completed_jobs: 1,

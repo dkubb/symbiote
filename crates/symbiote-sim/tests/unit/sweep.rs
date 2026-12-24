@@ -86,6 +86,7 @@ mod run_continuous_sweep {
         ScopeRollup {
             scope_id: ROOT_SCOPE_ID,
             parent: None,
+            session_id: None,
             revision: INITIAL_REVISION_ID,
             open_jobs: 0,
             completed_jobs: 0,
@@ -252,12 +253,14 @@ mod run_continuous_sweep {
         );
         if let Ok(eid) = EventId::try_new(1, 1) {
             let wrong_router_tok = UnmatchedDataToken {
+                session_id: symbiote_kernel::SessionId::const_new::<1>(),
                 scope: ROOT_SCOPE_ID,
                 place: PlaceId::const_new::<1>(),
                 token_index: 0,
                 token: KernelToken::new(eid, ContextId::const_new::<1>(), TAG_CONTROL_DENY),
             };
             let wrong_ctrl_tok = UnmatchedDataToken {
+                session_id: symbiote_kernel::SessionId::const_new::<1>(),
                 scope: ROOT_SCOPE_ID,
                 place: PlaceId::const_new::<1>(),
                 token_index: 0,

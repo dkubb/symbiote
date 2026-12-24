@@ -193,6 +193,7 @@ mod boundary_loop_and_retry_chaos_scenario {
         let good_rollup = ScopeRollup {
             scope_id: ROOT_SCOPE_ID,
             parent: None,
+            session_id: None,
             revision: INITIAL_REVISION_ID,
             open_jobs: 0,
             completed_jobs: 0,
@@ -568,6 +569,7 @@ mod boundary_composite_overflow_scenario {
         let root_rollup = ScopeRollup {
             scope_id: ROOT_SCOPE_ID,
             parent: None,
+            session_id: None,
             revision: INITIAL_REVISION_ID,
             open_jobs: 0,
             completed_jobs: 0,
@@ -577,6 +579,7 @@ mod boundary_composite_overflow_scenario {
         let child_rollup = ScopeRollup {
             scope_id: ScopeInstanceId::const_new::<2>(),
             parent: Some(ROOT_SCOPE_ID),
+            session_id: None,
             revision: INITIAL_REVISION_ID,
             open_jobs: 0,
             completed_jobs: 0,

@@ -21,6 +21,21 @@ pub struct SessionId(NonZeroU64);
 const _: () =
     assert!(core::mem::size_of::<Option<SessionId>>() == core::mem::size_of::<SessionId>());
 
+/// Closed lifecycle state of one `Session` threaded through the shared `WorkflowNet`.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SessionStatus {
+    /// Active `Session` permitted to materialize `Transition`s, submit `Job`s, and advance its head `ContextId`.
+    #[verin(wire = "active")]
+    Active,
+    /// Terminal `Session` that reached root `exit` with all work drained and completed cleanly.
+    #[verin(wire = "completed")]
+    Completed,
+    /// Terminal `Session` cancelled without disturbing sibling `Session`s in the shared `WorkflowNet`.
+    #[verin(wire = "cancelled")]
+    Cancelled,
+}
+
 /// Closed set of supported content-addressed artifact digest algorithms.
 ///
 /// - [`DigestAlgorithm::Fnv1a128`]: legacy non-cryptographic 128-bit FNV-1a
@@ -2241,6 +2256,42 @@ verin::verus! {
 
     /// Maximum number of queued [`SteeringGuidance`] values buffered in one `Session` (`64`).
     pub const MAX_PENDING_STEERING_GUIDANCE: usize = 64;
+
+    impl SessionStatus {
+        /// Spec predicate: `true` iff this `Session` is `Active`.
+        pub open spec fn spec_is_active(self) -> bool {
+            self == SessionStatus::Active
+        }
+
+        /// Return `true` when this `Session` is `Active` and may start new work.
+        #[inline]
+        #[must_use]
+        pub const fn is_active(self) -> (out: bool)
+            ensures
+                out == self.spec_is_active(),
+        {
+            matches!(self, Self::Active)
+        }
+
+        /// Return `true` when this `Session` is terminal (`Completed` or `Cancelled`).
+        #[inline]
+        #[must_use]
+        pub const fn is_terminal(self) -> (out: bool)
+            ensures
+                out == !self.spec_is_active(),
+        {
+            !self.is_active()
+        }
+    }
+
+    /// Formal proof that [`SessionStatus`] cleanly partitions active and terminal `Session` states.
+    pub proof fn lemma_session_status_partition(status: SessionStatus)
+        ensures
+            status.spec_is_active() <==> (status == SessionStatus::Active),
+            !status.spec_is_active()
+                <==> (status == SessionStatus::Completed || status == SessionStatus::Cancelled),
+    {
+    }
 
     impl CoordinatorSteeringState {
         /// Spec predicate returning `true` when this steering mode permits submitting new `Job`s.

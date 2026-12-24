@@ -24,20 +24,22 @@ use crate::domain::{
     MAX_LATE_NOTIFICATIONS_PER_SESSION, MAX_PENDING_STEERING_GUIDANCE, MAX_RETRY_EVIDENCE_PER_JOB,
     PendingSteeringGuidance, ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence, RevisionId,
     ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount,
-    SessionRunSalt, SpliceAdmissibility, SpliceRejectionReason, SteeringGuidance,
+    SessionRunSalt, SessionStatus, SpliceAdmissibility, SpliceRejectionReason, SteeringGuidance,
 };
 use crate::proofs::{
     ContinuationArena, ContinuationSlot, DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction,
-    JobDoubt, LifecycleAction, ScopeAction, ScopeRole, SteeringAction, assign_place_ports_greedy,
-    check_composite_entry_outcome, check_expansion_resolution, check_phase_transition,
-    check_retry_evidence_allowed, check_revision_strictly_increasing, check_scope_action,
-    check_session_late_notification_allowed, check_splice_admissibility,
-    check_steering_guidance_queue_allowed, check_steering_transition, checked_provenance_join_len,
-    dedup_contributions_in_port_order,
+    JobDoubt, LifecycleAction, ScopeAction, ScopeRole, SessionAction, SteeringAction,
+    assign_place_ports_greedy, check_composite_entry_outcome, check_context_ownership,
+    check_expansion_resolution, check_phase_transition, check_retry_evidence_allowed,
+    check_revision_strictly_increasing, check_same_session_tokens, check_scope_action,
+    check_session_admission_allowed, check_session_late_notification_allowed,
+    check_session_transition, check_splice_admissibility, check_steering_guidance_queue_allowed,
+    check_steering_transition, checked_provenance_join_len, dedup_contributions_in_port_order,
+    should_advance_session_head,
 };
 use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
-    ScopeRollup, UnmatchedDataToken,
+    ScopeRollup, SessionRecord, UnmatchedDataToken,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,7 @@ enum ScopeWorkflowOwner {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompositeParent {
+    session_id: SessionId,
     parent_scope: ScopeInstanceId,
     parent_continuation: ScopeWorkflowOwner,
     parent_transition: TransitionId,
@@ -78,6 +81,7 @@ enum SplicePlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScopeState {
+    session_id: Option<SessionId>,
     parent: Option<CompositeParent>,
     active_revision: RevisionId,
     active_workflow: WorkflowNet<CapabilityId, GuardTag>,
@@ -93,6 +97,7 @@ struct ScopeState {
 
 impl ScopeState {
     fn new(
+        session_id: Option<SessionId>,
         parent: Option<CompositeParent>,
         workflow: WorkflowNet<CapabilityId, GuardTag>,
         marking: Marking<KernelToken>,
@@ -103,6 +108,7 @@ impl ScopeState {
             drop(declared_outputs.insert(tr.id(), tr.outputs().to_vec()));
         }
         Self {
+            session_id,
             parent,
             active_revision: INITIAL_REVISION_ID,
             active_workflow: workflow,
@@ -299,7 +305,75 @@ impl JobState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionState {
+    record: SessionRecord,
+    head_depth: CausalDepth,
+    head_event: EventId,
+    active_gated_events: BTreeSet<EventId>,
+    all_session_events: BTreeSet<EventId>,
+    latest_context_update_event: Option<EventId>,
+    context_events_since_update: BTreeSet<EventId>,
+    latest_steering_event: Option<EventId>,
+    submissions_since_steering_event: BTreeSet<EventId>,
+    pending_guidance: PendingSteeringGuidance,
+    latest_guidance_event: Option<EventId>,
+    empty_guidance_submissions: BTreeSet<EventId>,
+}
+
+impl SessionState {
+    fn new(
+        session_id: SessionId,
+        initial_context_id: ContextId,
+        run_salt: Option<SessionRunSalt>,
+        start_event: EventId,
+        start_depth: CausalDepth,
+    ) -> Self {
+        let mut active_gated_events = BTreeSet::new();
+        let _ = active_gated_events.insert(start_event);
+        let mut all_session_events = BTreeSet::new();
+        let _ = all_session_events.insert(start_event);
+        Self {
+            record: SessionRecord {
+                session_id,
+                status: SessionStatus::Active,
+                initial_context_id,
+                head: initial_context_id,
+                run_salt,
+                start_event,
+                steering_state: CoordinatorSteeringState::Running,
+                late_notification_count: SessionLateNotificationCount::ZERO,
+            },
+            head_depth: start_depth,
+            head_event: start_event,
+            active_gated_events,
+            all_session_events,
+            latest_context_update_event: None,
+            context_events_since_update: BTreeSet::new(),
+            latest_steering_event: None,
+            submissions_since_steering_event: BTreeSet::new(),
+            pending_guidance: PendingSteeringGuidance::new(),
+            latest_guidance_event: None,
+            empty_guidance_submissions: BTreeSet::new(),
+        }
+    }
+
+    fn advance_head_if_newer(
+        &mut self,
+        event_id: EventId,
+        causal_depth: CausalDepth,
+        context_id: ContextId,
+    ) {
+        if should_advance_session_head(self.head_depth, self.head_event, causal_depth, event_id) {
+            self.head_depth = causal_depth;
+            self.head_event = event_id;
+            self.record.head = context_id;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingExpansion {
+    session_id: SessionId,
     scope: ScopeInstanceId,
     transition: TransitionId,
     outcome: GuardTag,
@@ -350,6 +424,7 @@ impl Eq for TokenLineage {}
 
 #[derive(Debug)]
 struct CreateJobEffect {
+    session_id: SessionId,
     scope: ScopeInstanceId,
     owner: ScopeWorkflowOwner,
     revision: RevisionId,
@@ -362,6 +437,7 @@ struct CreateJobEffect {
 
 #[derive(Debug)]
 struct EnterCompositeEffect {
+    session_id: SessionId,
     parent_scope: ScopeInstanceId,
     parent_continuation: ScopeWorkflowOwner,
     child_scope: ScopeInstanceId,
@@ -374,6 +450,7 @@ struct EnterCompositeEffect {
 
 #[derive(Debug)]
 struct ExitCompositeEffect {
+    session_id: SessionId,
     parent_scope: ScopeInstanceId,
     parent_continuation: ScopeWorkflowOwner,
     child_scope: ScopeInstanceId,
@@ -387,6 +464,7 @@ struct ExitCompositeEffect {
 
 #[derive(Debug)]
 struct SucceedJobEffect {
+    session_id: SessionId,
     job: JobId,
     next_lifecycle: JobLifecycle,
     scope: ScopeInstanceId,
@@ -400,6 +478,7 @@ struct SucceedJobEffect {
 
 #[derive(Debug)]
 struct AdmitSpliceEffect {
+    session_id: SessionId,
     scope: ScopeInstanceId,
     source_result_event: EventId,
     new_revision: RevisionId,
@@ -407,13 +486,21 @@ struct AdmitSpliceEffect {
     forwarded_token: KernelToken,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuidanceConsumptionSource {
+    None,
+    Session(SessionId),
+    Global,
+}
+
 #[derive(Debug)]
 struct UpdatePhaseEffect {
+    session_id: SessionId,
     job: JobId,
     next_lifecycle: JobLifecycle,
     deadline_epoch_ms: Option<EpochMillis>,
     producer_descriptor_id: Option<ArtifactDigest>,
-    consumes_pending_guidance: bool,
+    guidance_source: GuidanceConsumptionSource,
 }
 
 #[derive(Debug)]
@@ -424,9 +511,21 @@ enum TransitionEffect {
         entry_token: KernelToken,
         run_salt: Option<SessionRunSalt>,
     },
+    CompleteSession {
+        session: SessionId,
+    },
+    CancelSession {
+        session: SessionId,
+    },
+    UpdateSessionContext {
+        session: SessionId,
+        previous_head: ContextId,
+        context_id: ContextId,
+    },
     CreateJob(CreateJobEffect),
     EnterComposite(EnterCompositeEffect),
     RejectCompositeEntry {
+        session_id: SessionId,
         parent_scope: ScopeInstanceId,
         parent_continuation: ScopeWorkflowOwner,
         transition: TransitionId,
@@ -437,27 +536,33 @@ enum TransitionEffect {
     ExitComposite(ExitCompositeEffect),
     UpdatePhase(UpdatePhaseEffect),
     RecordRetryEvidence {
+        session_id: SessionId,
         job: JobId,
     },
     RetryJob {
+        session_id: SessionId,
         superseded: JobId,
         replacement_record: JobRecord,
     },
     SucceedJob(SucceedJobEffect),
     RecordLateNotification {
+        session_id: SessionId,
         job: JobId,
         next_count: LateNotificationCount,
         next_session_count: SessionLateNotificationCount,
     },
     AdmitSplice(AdmitSpliceEffect),
     RejectSplice {
+        session_id: SessionId,
         scope: ScopeInstanceId,
         source_result_event: EventId,
     },
     SetSteeringState {
+        session: Option<SessionId>,
         next_state: CoordinatorSteeringState,
     },
     QueueSteeringGuidance {
+        session: Option<SessionId>,
         guidance: SteeringGuidance,
     },
 }
@@ -496,18 +601,20 @@ impl WitnessedTransition {
     }
 }
 
-/// Pure, replay-derived execution authority for one Symbiote `Session`.
+/// Pure, replay-derived execution authority for one or more concurrent Symbiote `Session`s
+/// threaded through a shared colored `WorkflowNet`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionState {
     log: EventLog<Fact>,
-    session: Option<SessionId>,
-    session_start_event: Option<EventId>,
-    run_salt: Option<SessionRunSalt>,
+    first_session: Option<SessionId>,
+    root_start_event: Option<EventId>,
+    root_initial_workflow: Option<WorkflowNet<CapabilityId, GuardTag>>,
+    sessions: BTreeMap<SessionId, SessionState>,
+    context_to_session: BTreeMap<ContextId, SessionId>,
     highest_revision: RevisionId,
     latest_revision_event: Option<EventId>,
     scopes: BTreeMap<ScopeInstanceId, ScopeState>,
     jobs: BTreeMap<JobId, JobState>,
-    session_late_notification_count: SessionLateNotificationCount,
     pending_expansions: BTreeMap<EventId, PendingExpansion>,
     token_lineage: BTreeMap<EventId, TokenLineage>,
     steering_state: CoordinatorSteeringState,
@@ -530,14 +637,15 @@ impl ExecutionState {
     pub const fn new() -> Self {
         Self {
             log: EventLog::new(),
-            session: None,
-            session_start_event: None,
-            run_salt: None,
+            first_session: None,
+            root_start_event: None,
+            root_initial_workflow: None,
+            sessions: BTreeMap::new(),
+            context_to_session: BTreeMap::new(),
             highest_revision: INITIAL_REVISION_ID,
             latest_revision_event: None,
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
-            session_late_notification_count: SessionLateNotificationCount::ZERO,
             pending_expansions: BTreeMap::new(),
             token_lineage: BTreeMap::new(),
             steering_state: CoordinatorSteeringState::Running,
@@ -554,14 +662,15 @@ impl ExecutionState {
     pub const fn with_max_events(max_events: EventCapacity) -> Self {
         Self {
             log: EventLog::with_max_events(max_events),
-            session: None,
-            session_start_event: None,
-            run_salt: None,
+            first_session: None,
+            root_start_event: None,
+            root_initial_workflow: None,
+            sessions: BTreeMap::new(),
+            context_to_session: BTreeMap::new(),
             highest_revision: INITIAL_REVISION_ID,
             latest_revision_event: None,
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
-            session_late_notification_count: SessionLateNotificationCount::ZERO,
             pending_expansions: BTreeMap::new(),
             token_lineage: BTreeMap::new(),
             steering_state: CoordinatorSteeringState::Running,
@@ -925,54 +1034,34 @@ impl ExecutionState {
     ) -> Result<WitnessedTransition, KernelError> {
         match command {
             Command::StartSession {
-                session,
-                workflow,
-                initial_context_id,
-                entry_outcome,
-                run_salt,
-            } => self.validate_start_session(
-                event_id,
-                session,
-                workflow,
-                initial_context_id,
-                entry_outcome,
-                run_salt,
-            ),
-            _ if self.session.is_none() => Err(KernelError::SessionNotStarted),
+                session: sid,
+                workflow: wf,
+                initial_context_id: ctx,
+                entry_outcome: out,
+                run_salt: salt,
+            } => self.validate_start_session(event_id, sid, wf, ctx, out, salt),
+            _ if self.sessions.is_empty() => Err(KernelError::SessionNotStarted),
             Command::CreateJob { scope, job, transition, selected_indices } => {
                 self.validate_create_job(event_id, scope, job, transition, &selected_indices)
             }
             Command::EnterComposite {
-                parent_scope,
-                child_scope,
-                transition,
-                selected_indices,
-                entry_context_id,
-            } => self.validate_enter_composite(
-                event_id,
-                parent_scope,
-                child_scope,
-                transition,
-                &selected_indices,
-                entry_context_id,
-            ),
+                parent_scope: ps,
+                child_scope: cs,
+                transition: tr,
+                selected_indices: sel,
+                entry_context_id: ctx,
+            } => self.validate_enter_composite(event_id, ps, cs, tr, &sel, ctx),
             Command::RejectCompositeEntry {
-                parent_scope,
-                transition,
-                selected_indices,
-                reason,
-            } => self.validate_reject_composite_entry(
-                event_id,
-                parent_scope,
-                transition,
-                &selected_indices,
-                reason,
-            ),
+                parent_scope: p,
+                transition: t,
+                selected_indices: i,
+                reason: r,
+            } => self.validate_reject_composite_entry(event_id, p, t, &i, r),
             Command::ExitComposite { child_scope, exit_token_index } => {
                 self.validate_exit_composite(event_id, child_scope, exit_token_index)
             }
-            Command::SubmitJob { job, deadline_epoch_ms, producer_descriptor_id } => {
-                self.validate_submit_job(event_id, job, deadline_epoch_ms, producer_descriptor_id)
+            Command::SubmitJob { job: j, deadline_epoch_ms: d, producer_descriptor_id: p } => {
+                self.validate_submit_job(event_id, j, d, p)
             }
             Command::MarkRunning { job } => {
                 self.validate_simple_phase(event_id, job, LifecycleAction::MarkRunning)
@@ -993,14 +1082,12 @@ impl ExecutionState {
             Command::AcknowledgeCancel { job, cancel_event } => {
                 self.validate_acknowledge_cancel(event_id, job, cancel_event)
             }
-            Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion } => self
-                .validate_report_success(
-                    event_id,
-                    job,
-                    outcome,
-                    output_context_id,
-                    proposed_expansion,
-                ),
+            Command::ReportSuccess {
+                job: j,
+                outcome: o,
+                output_context_id: c,
+                proposed_expansion: e,
+            } => self.validate_report_success(event_id, j, o, c, e),
             Command::ReportFailure { job, reason } => {
                 self.validate_report_failure(event_id, job, reason)
             }
@@ -1014,15 +1101,77 @@ impl ExecutionState {
                 self.validate_reject_splice(event_id, scope, source_result_event)
             }
             Command::PauseAdmissions => {
-                self.validate_steering_transition(event_id, SteeringAction::Pause)
+                self.validate_steering_transition(event_id, None, SteeringAction::Pause)
             }
             Command::ResumeAdmissions => {
-                self.validate_steering_transition(event_id, SteeringAction::Resume)
+                self.validate_steering_transition(event_id, None, SteeringAction::Resume)
             }
             Command::QueueSteeringGuidance { guidance } => {
-                self.validate_queue_steering_guidance(event_id, guidance)
+                self.validate_queue_steering_guidance(event_id, None, guidance)
+            }
+            Command::CompleteSession { session } => {
+                self.validate_complete_session(event_id, session)
+            }
+            Command::CancelSession { session } => self.validate_cancel_session(event_id, session),
+            Command::UpdateSessionContext { session, context_id } => {
+                self.validate_update_session_context(event_id, session, context_id)
+            }
+            Command::PauseSessionAdmissions { session } => {
+                self.validate_steering_transition(event_id, Some(session), SteeringAction::Pause)
+            }
+            Command::ResumeSessionAdmissions { session } => {
+                self.validate_steering_transition(event_id, Some(session), SteeringAction::Resume)
+            }
+            Command::QueueSessionSteeringGuidance { session, guidance } => {
+                self.validate_queue_steering_guidance(event_id, Some(session), guidance)
             }
         }
+    }
+
+    fn session(&self, session: SessionId) -> Result<&SessionState, KernelError> {
+        self.sessions.get(&session).ok_or(KernelError::UnknownSession(session))
+    }
+
+    fn ensure_session_active(&self, session: SessionId) -> Result<&SessionState, KernelError> {
+        let state = self.session(session)?;
+        if !state.record.status.is_active() {
+            return Err(KernelError::SessionNotActive { session, status: state.record.status });
+        }
+        Ok(state)
+    }
+
+    fn ensure_context_ownership(
+        &self,
+        context_id: ContextId,
+        requester: SessionId,
+    ) -> Result<(), KernelError> {
+        if let Some(&owner) = self.context_to_session.get(&context_id)
+            && !check_context_ownership(Some(owner), requester)
+        {
+            return Err(KernelError::ContextOwnedByAnotherSession { context_id, owner, requester });
+        }
+        Ok(())
+    }
+
+    fn resolve_tokens_session(
+        &self,
+        tokens: &[(PortKind, KernelToken)],
+    ) -> Result<SessionId, KernelError> {
+        let mut resolved: Option<SessionId> = None;
+        for owner in tokens
+            .iter()
+            .filter_map(|&(_, token)| self.context_to_session.get(token.data()).copied())
+        {
+            match resolved {
+                None => resolved = Some(owner),
+                Some(expected) => {
+                    if !check_same_session_tokens(expected, owner) {
+                        return Err(KernelError::CrossSessionTokenMix { expected, actual: owner });
+                    }
+                }
+            }
+        }
+        resolved.ok_or(KernelError::SessionNotStarted)
     }
 
     fn validate_start_session(
@@ -1034,9 +1183,18 @@ impl ExecutionState {
         entry_outcome: GuardTag,
         run_salt: Option<SessionRunSalt>,
     ) -> Result<WitnessedTransition, KernelError> {
-        if self.session.is_some() {
+        if self.sessions.contains_key(&session) {
             return Err(KernelError::SessionAlreadyStarted);
         }
+        self.ensure_context_ownership(initial_context_id, session)?;
+        let causes = if let Some(root_wf) = &self.root_initial_workflow {
+            if workflow != *root_wf {
+                return Err(KernelError::SessionWorkflowMismatch { session });
+            }
+            self.root_start_event.into_iter().collect()
+        } else {
+            Vec::new()
+        };
         let entry_token = KernelToken::new(event_id, initial_context_id, entry_outcome);
         let fact = Fact::SessionStarted {
             session,
@@ -1044,12 +1202,90 @@ impl ExecutionState {
             initial_context_id,
             entry_outcome,
             run_salt,
-            causes: Vec::new(),
+            causes,
         };
         Ok(WitnessedTransition {
             event_id,
             fact,
             effect: TransitionEffect::StartSession { session, workflow, entry_token, run_salt },
+        })
+    }
+
+    fn validate_complete_session(
+        &self,
+        event_id: EventId,
+        session: SessionId,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let session_state = self.session(session)?;
+        let ready = self.view().is_session_ready_to_complete(session);
+        if check_session_transition(session_state.record.status, ready, SessionAction::Complete)
+            .is_none()
+        {
+            if !session_state.record.status.is_active() {
+                return Err(KernelError::InvalidSessionTransition {
+                    session,
+                    current: session_state.record.status,
+                    target: SessionStatus::Completed,
+                });
+            }
+            return Err(KernelError::SessionNotReadyToComplete(session));
+        }
+        let raw_causes: Vec<EventId> = session_state.all_session_events.iter().copied().collect();
+        let causes = dedup_causes(&raw_causes);
+        let fact =
+            Fact::SessionCompleted { session, head_context_id: session_state.record.head, causes };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::CompleteSession { session },
+        })
+    }
+
+    fn validate_cancel_session(
+        &self,
+        event_id: EventId,
+        session: SessionId,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let session_state = self.session(session)?;
+        if check_session_transition(session_state.record.status, false, SessionAction::Cancel)
+            .is_none()
+        {
+            return Err(KernelError::InvalidSessionTransition {
+                session,
+                current: session_state.record.status,
+                target: SessionStatus::Cancelled,
+            });
+        }
+        let raw_causes: Vec<EventId> = session_state.active_gated_events.iter().copied().collect();
+        let causes = dedup_causes(&raw_causes);
+        let fact = Fact::SessionCancelled { session, causes };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::CancelSession { session },
+        })
+    }
+
+    fn validate_update_session_context(
+        &self,
+        event_id: EventId,
+        session: SessionId,
+        context_id: ContextId,
+    ) -> Result<WitnessedTransition, KernelError> {
+        let session_state = self.ensure_session_active(session)?;
+        self.ensure_context_ownership(context_id, session)?;
+        let previous_head = session_state.record.head;
+        let mut raw_causes = Vec::new();
+        raw_causes.push(
+            session_state.latest_context_update_event.unwrap_or(session_state.record.start_event),
+        );
+        raw_causes.extend(session_state.context_events_since_update.iter().copied());
+        let causes = dedup_causes(&raw_causes);
+        let fact = Fact::ContextUpdated { session, previous_head, context_id, causes };
+        Ok(WitnessedTransition {
+            event_id,
+            fact,
+            effect: TransitionEffect::UpdateSessionContext { session, previous_head, context_id },
         })
     }
 
@@ -1075,6 +1311,8 @@ impl ExecutionState {
         let TransitionBody::Atomic(capability) = *transition.body() else {
             return Err(KernelError::ExpectedAtomicTransition(transition_id));
         };
+        let session_id = self.resolve_tokens_session(&input_tokens)?;
+        let _ = self.ensure_session_active(session_id)?;
         let mut raw_causes: Vec<EventId> =
             input_tokens.iter().map(|(_, token)| *token.origin()).collect();
         raw_causes.push(scope_state.latest_structural_event);
@@ -1091,6 +1329,7 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::CreateJob(CreateJobEffect {
+                session_id,
                 scope,
                 owner,
                 revision: scope_state.active_revision,
@@ -1126,6 +1365,9 @@ impl ExecutionState {
         let TransitionBody::Composite(child_wf) = transition.body() else {
             return Err(KernelError::ExpectedCompositeTransition(transition_id));
         };
+        let session_id = self.resolve_tokens_session(&consumed_pairs)?;
+        let session_state = self.ensure_session_active(session_id)?;
+        self.ensure_context_ownership(entry_context_id, session_id)?;
         if let Some(expected) = single_dependency_context_id(&consumed_pairs)
             && entry_context_id != expected
         {
@@ -1140,6 +1382,7 @@ impl ExecutionState {
         let mut raw_causes: Vec<EventId> =
             consumed_tokens.iter().map(|token| *token.origin()).collect();
         raw_causes.push(parent_state.latest_structural_event);
+        raw_causes.extend(session_state.latest_context_update_event);
         let causes = dedup_causes(&raw_causes);
         let entry_token = KernelToken::new(event_id, entry_context_id, entry_outcome);
         let fact = Fact::CompositeEntered {
@@ -1156,6 +1399,7 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::EnterComposite(EnterCompositeEffect {
+                session_id,
                 parent_scope,
                 parent_continuation,
                 child_scope,
@@ -1190,6 +1434,8 @@ impl ExecutionState {
         let TransitionBody::Composite(_) = transition.body() else {
             return Err(KernelError::ExpectedCompositeTransition(transition_id));
         };
+        let session_id = self.resolve_tokens_session(&consumed_pairs)?;
+        let _ = self.ensure_session_active(session_id)?;
         if reason == CompositeEntryRejectionReason::ContextLimitExceeded
             && !has_distinct_dependency_contexts(&consumed_pairs)
         {
@@ -1216,6 +1462,7 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::RejectCompositeEntry {
+                session_id,
                 parent_scope,
                 parent_continuation,
                 transition: transition_id,
@@ -1258,6 +1505,7 @@ impl ExecutionState {
                 available: exit_tokens.len(),
             });
         };
+        let session_id = parent.session_id;
         let parent_outputs = self
             .scopes
             .get(&parent.parent_scope)
@@ -1276,6 +1524,7 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::ExitComposite(ExitCompositeEffect {
+                session_id,
                 parent_scope: parent.parent_scope,
                 parent_continuation: parent.parent_continuation,
                 child_scope,
@@ -1302,6 +1551,15 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
+        let session_id = job_state.record.session_id;
+        let session_state = self.ensure_session_active(session_id)?;
+        if !check_session_admission_allowed(
+            self.steering_state,
+            session_state.record.steering_state,
+            session_state.record.status,
+        ) {
+            return Err(KernelError::AdmissionsPaused);
+        }
         let Some(outcome) =
             check_phase_transition(job_state.record.lifecycle, false, LifecycleAction::Submit)
         else {
@@ -1310,10 +1568,21 @@ impl ExecutionState {
                 phase: job_state.record.phase(),
             });
         };
-        let consumed_guidance_count = self.pending_guidance.consumed_count();
+        let (consumed_guidance_count, guidance_source) =
+            if let Some(count) = session_state.pending_guidance.consumed_count() {
+                (Some(count), GuidanceConsumptionSource::Session(session_id))
+            } else if let Some(count) = self.pending_guidance.consumed_count() {
+                (Some(count), GuidanceConsumptionSource::Global)
+            } else {
+                (None, GuidanceConsumptionSource::None)
+            };
         let mut raw_causes = vec![job_state.latest_event];
         raw_causes.extend(self.latest_steering_event);
-        raw_causes.extend(self.latest_guidance_event);
+        raw_causes.extend(session_state.latest_steering_event);
+        raw_causes.extend(session_state.latest_guidance_event);
+        if guidance_source != GuidanceConsumptionSource::Session(session_id) {
+            raw_causes.extend(self.latest_guidance_event);
+        }
         let causes = dedup_causes(&raw_causes);
         Ok(WitnessedTransition {
             event_id,
@@ -1325,11 +1594,12 @@ impl ExecutionState {
                 causes,
             },
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
+                session_id,
                 job,
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms,
                 producer_descriptor_id,
-                consumes_pending_guidance: consumed_guidance_count.is_some(),
+                guidance_source,
             }),
         })
     }
@@ -1359,11 +1629,12 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
+                session_id: job_state.record.session_id,
                 job,
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
-                consumes_pending_guidance: false,
+                guidance_source: GuidanceConsumptionSource::None,
             }),
         })
     }
@@ -1405,7 +1676,10 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RecordRetryEvidence { job },
+            effect: TransitionEffect::RecordRetryEvidence {
+                session_id: job_state.record.session_id,
+                job,
+            },
         })
     }
 
@@ -1420,6 +1694,8 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&superseded) else {
             return Err(KernelError::UnknownJob(superseded));
         };
+        let session_id = job_state.record.session_id;
+        let _ = self.ensure_session_active(session_id)?;
         if self.jobs.contains_key(&replacement) {
             return Err(KernelError::DuplicateJob(replacement));
         }
@@ -1450,6 +1726,7 @@ impl ExecutionState {
         let fact = Fact::JobRetried { superseded, replacement, evidence_event, causes };
         let replacement_record = JobRecord {
             job_id: replacement,
+            session_id,
             scope: job_state.record.scope,
             revision: job_state.record.revision,
             transition: job_state.record.transition,
@@ -1463,7 +1740,7 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RetryJob { superseded, replacement_record },
+            effect: TransitionEffect::RetryJob { session_id, superseded, replacement_record },
         })
     }
 
@@ -1493,11 +1770,12 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
+                session_id: job_state.record.session_id,
                 job,
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
-                consumes_pending_guidance: false,
+                guidance_source: GuidanceConsumptionSource::None,
             }),
         })
     }
@@ -1541,11 +1819,12 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
+                session_id: job_state.record.session_id,
                 job,
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
-                consumes_pending_guidance: false,
+                guidance_source: GuidanceConsumptionSource::None,
             }),
         })
     }
@@ -1572,6 +1851,8 @@ impl ExecutionState {
                 phase: job_state.record.phase(),
             });
         };
+        let session_id = job_state.record.session_id;
+        self.ensure_context_ownership(output_context_id, session_id)?;
         let (owner, output_places) = self.scopes.get(&job_state.record.scope).map_or(
             (ScopeWorkflowOwner::Active, Vec::new()),
             |s| {
@@ -1584,17 +1865,22 @@ impl ExecutionState {
                 )
             },
         );
+        let mut raw_causes = vec![job_state.latest_event];
+        raw_causes
+            .extend(self.sessions.get(&session_id).and_then(|s| s.latest_context_update_event));
+        let causes = dedup_causes(&raw_causes);
         let fact = Fact::JobSucceeded {
             job,
             outcome,
             output_context_id,
             proposed_expansion: proposed_expansion.clone(),
-            causes: vec![job_state.latest_event],
+            causes,
         };
         Ok(WitnessedTransition {
             event_id,
             fact,
             effect: TransitionEffect::SucceedJob(SucceedJobEffect {
+                session_id,
                 job,
                 next_lifecycle: transition_outcome.next_lifecycle,
                 scope: job_state.record.scope,
@@ -1648,11 +1934,12 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::UpdatePhase(UpdatePhaseEffect {
+                session_id: job_state.record.session_id,
                 job,
                 next_lifecycle: outcome.next_lifecycle,
                 deadline_epoch_ms: None,
                 producer_descriptor_id: None,
-                consumes_pending_guidance: false,
+                guidance_source: GuidanceConsumptionSource::None,
             }),
         })
     }
@@ -1667,13 +1954,18 @@ impl ExecutionState {
         let Some(job_state) = self.jobs.get(&job) else {
             return Err(KernelError::UnknownJob(job));
         };
+        let session_id = job_state.record.session_id;
+        let session_late_count = self
+            .sessions
+            .get(&session_id)
+            .map_or(SessionLateNotificationCount::ZERO, |s| s.record.late_notification_count);
         let phase = job_state.record.phase();
         let (next_count, next_session_count) = match mode {
             ValidationMode::Live => {
                 let Some(pair) = check_session_late_notification_allowed(
                     phase,
                     job_state.late_notification_count,
-                    self.session_late_notification_count,
+                    session_late_count,
                 ) else {
                     if !matches!(phase, JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
                     {
@@ -1707,10 +1999,8 @@ impl ExecutionState {
                         max: MAX_LATE_NOTIFICATIONS_PER_JOB,
                     });
                 };
-                let next_session_count = self
-                    .session_late_notification_count
-                    .increment()
-                    .unwrap_or(SessionLateNotificationCount::MAX);
+                let next_session_count =
+                    session_late_count.increment().unwrap_or(SessionLateNotificationCount::MAX);
                 (next_count, next_session_count)
             }
         };
@@ -1720,6 +2010,7 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::RecordLateNotification {
+                session_id,
                 job,
                 next_count,
                 next_session_count,
@@ -1770,6 +2061,7 @@ impl ExecutionState {
             event_id,
             fact,
             effect: TransitionEffect::AdmitSplice(AdmitSpliceEffect {
+                session_id: pending.session_id,
                 scope,
                 source_result_event,
                 new_revision,
@@ -1822,61 +2114,94 @@ impl ExecutionState {
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::RejectSplice { scope, source_result_event },
+            effect: TransitionEffect::RejectSplice {
+                session_id: pending.session_id,
+                scope,
+                source_result_event,
+            },
         })
     }
 
     fn validate_steering_transition(
         &self,
         event_id: EventId,
+        session: Option<SessionId>,
         action: SteeringAction,
     ) -> Result<WitnessedTransition, KernelError> {
-        let Some(next_state) = check_steering_transition(self.steering_state, action) else {
+        let (current_state, anchor_event, submissions) = match session {
+            None => (
+                self.steering_state,
+                self.latest_steering_event.or(self.root_start_event),
+                &self.submissions_since_steering_event,
+            ),
+            Some(sid) => {
+                let s = self.ensure_session_active(sid)?;
+                (
+                    s.record.steering_state,
+                    s.latest_steering_event.or(Some(s.record.start_event)),
+                    &s.submissions_since_steering_event,
+                )
+            }
+        };
+        let Some(next_state) = check_steering_transition(current_state, action) else {
             let target = match action {
                 SteeringAction::Pause => CoordinatorSteeringState::Paused,
                 SteeringAction::Resume => CoordinatorSteeringState::Running,
             };
-            return Err(KernelError::InvalidSteeringTransition {
-                current: self.steering_state,
-                target,
-            });
+            return Err(KernelError::InvalidSteeringTransition { current: current_state, target });
         };
         let mut raw_causes = Vec::new();
-        raw_causes.extend(self.latest_steering_event.or(self.session_start_event));
+        raw_causes.extend(anchor_event);
         if action == SteeringAction::Pause {
-            raw_causes.extend(self.submissions_since_steering_event.iter().copied());
+            raw_causes.extend(submissions.iter().copied());
         }
         let causes = dedup_causes(&raw_causes);
         let fact = match action {
-            SteeringAction::Pause => Fact::AdmissionsPaused { causes },
-            SteeringAction::Resume => Fact::AdmissionsResumed { causes },
+            SteeringAction::Pause => Fact::AdmissionsPaused { session, causes },
+            SteeringAction::Resume => Fact::AdmissionsResumed { session, causes },
         };
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::SetSteeringState { next_state },
+            effect: TransitionEffect::SetSteeringState { session, next_state },
         })
     }
 
     fn validate_queue_steering_guidance(
         &self,
         event_id: EventId,
+        session: Option<SessionId>,
         guidance: SteeringGuidance,
     ) -> Result<WitnessedTransition, KernelError> {
-        if !check_steering_guidance_queue_allowed(self.pending_guidance.len()) {
+        let (queue_len, anchor_event, empty_submissions) = match session {
+            None => (
+                self.pending_guidance.len(),
+                self.latest_guidance_event.or(self.root_start_event),
+                &self.empty_guidance_submissions,
+            ),
+            Some(sid) => {
+                let s = self.ensure_session_active(sid)?;
+                (
+                    s.pending_guidance.len(),
+                    s.latest_guidance_event.or(Some(s.record.start_event)),
+                    &s.empty_guidance_submissions,
+                )
+            }
+        };
+        if !check_steering_guidance_queue_allowed(queue_len) {
             return Err(KernelError::SteeringGuidanceQueueFull {
                 max: MAX_PENDING_STEERING_GUIDANCE,
             });
         }
         let mut raw_causes = Vec::new();
-        raw_causes.extend(self.latest_guidance_event.or(self.session_start_event));
-        raw_causes.extend(self.empty_guidance_submissions.iter().copied());
+        raw_causes.extend(anchor_event);
+        raw_causes.extend(empty_submissions.iter().copied());
         let causes = dedup_causes(&raw_causes);
-        let fact = Fact::SteeringGuidanceQueued { guidance: guidance.clone(), causes };
+        let fact = Fact::SteeringGuidanceQueued { session, guidance: guidance.clone(), causes };
         Ok(WitnessedTransition {
             event_id,
             fact,
-            effect: TransitionEffect::QueueSteeringGuidance { guidance },
+            effect: TransitionEffect::QueueSteeringGuidance { session, guidance },
         })
     }
 
@@ -1964,80 +2289,56 @@ impl ExecutionState {
     fn command_from_fact(&self, event_id: EventId, fact: &Fact) -> Result<Command, KernelError> {
         match fact {
             Fact::SessionStarted {
-                session,
-                workflow,
-                initial_context_id,
-                entry_outcome,
-                run_salt,
+                session: sid,
+                workflow: wf,
+                initial_context_id: ctx,
+                entry_outcome: out,
+                run_salt: salt,
                 ..
-            } => Ok(Self::start_session_command(
-                *session,
-                workflow,
-                *initial_context_id,
-                *entry_outcome,
-                *run_salt,
-            )),
-            Fact::JobCreated { scope, job, transition, input_tokens, .. } => {
-                self.job_created_command(event_id, *scope, *job, *transition, input_tokens)
+            } => Ok(Self::start_session_command(*sid, wf, *ctx, *out, *salt)),
+            Fact::JobCreated { scope: sc, job, transition: tr, input_tokens: inp, .. } => {
+                self.job_created_command(event_id, *sc, *job, *tr, inp)
             }
             Fact::CompositeEntered {
-                parent_scope,
-                child_scope,
-                transition,
-                consumed_tokens,
-                entry_context_id,
+                parent_scope: ps,
+                child_scope: cs,
+                transition: tr,
+                consumed_tokens: toks,
+                entry_context_id: ctx,
                 ..
-            } => self.composite_entered_command(
-                event_id,
-                *parent_scope,
-                *child_scope,
-                *transition,
-                consumed_tokens,
-                *entry_context_id,
-            ),
+            } => self.composite_entered_command(event_id, *ps, *cs, *tr, toks, *ctx),
             Fact::CompositeEntryRejected {
-                parent_scope,
-                transition,
-                consumed_tokens,
-                reason,
+                parent_scope: p,
+                transition: t,
+                consumed_tokens: k,
+                reason: r,
                 ..
-            } => self.composite_entry_rejected_command(
-                event_id,
-                *parent_scope,
-                *transition,
-                consumed_tokens,
-                *reason,
-            ),
+            } => self.composite_entry_rejected_command(event_id, *p, *t, k, *r),
             Fact::CompositeExited { child_scope, exit_token, .. } => {
                 self.composite_exited_command(event_id, *child_scope, *exit_token)
             }
-            Fact::JobSubmitted { job, deadline_epoch_ms, producer_descriptor_id, .. } => {
-                Ok(Self::job_submitted_command(
-                    *job,
-                    *deadline_epoch_ms,
-                    producer_descriptor_id.as_ref(),
-                ))
-            }
+            Fact::JobSubmitted {
+                job: j, deadline_epoch_ms: d, producer_descriptor_id: p, ..
+            } => Ok(Self::job_submitted_command(*j, *d, p.as_ref())),
             Fact::JobRunning { job, .. } => self.job_running_command(*job),
             Fact::JobInDoubt { job, .. } => Ok(Command::MarkInDoubt { job: *job }),
             Fact::RetryEvidenceRecorded { job, evidence, .. } => {
                 Ok(Command::RecordRetryEvidence { job: *job, evidence: *evidence })
             }
-            Fact::JobRetried { superseded, replacement, evidence_event, .. } => {
-                Ok(Self::job_retried_command(*superseded, *replacement, *evidence_event))
+            Fact::JobRetried { superseded: s, replacement: r, evidence_event: e, .. } => {
+                Ok(Self::job_retried_command(*s, *r, *e))
             }
             Fact::CancelRequested { job, .. } => Ok(Command::RequestCancel { job: *job }),
             Fact::CancelAcknowledged { job, causes } => {
                 Self::cancel_acknowledged_command(event_id, *job, causes)
             }
-            Fact::JobSucceeded { job, outcome, output_context_id, proposed_expansion, .. } => {
-                Ok(Self::job_succeeded_command(
-                    *job,
-                    *outcome,
-                    *output_context_id,
-                    proposed_expansion.as_ref(),
-                ))
-            }
+            Fact::JobSucceeded {
+                job: j,
+                outcome: o,
+                output_context_id: c,
+                proposed_expansion: e,
+                ..
+            } => Ok(Self::job_succeeded_command(*j, *o, *c, e.as_ref())),
             Fact::JobFailed { job, reason, .. } => {
                 Ok(Command::ReportFailure { job: *job, reason: *reason })
             }
@@ -2047,17 +2348,36 @@ impl ExecutionState {
             Fact::LateNotificationRecorded { job, detail, .. } => {
                 Ok(Command::RecordLateNotification { job: *job, detail: detail.clone() })
             }
-            Fact::SpliceAdmitted { scope, source_result_event, new_revision, .. } => {
-                Ok(Self::splice_admitted_command(*scope, *source_result_event, *new_revision))
+            Fact::SpliceAdmitted { scope: s, source_result_event: e, new_revision: r, .. } => {
+                Ok(Self::splice_admitted_command(*s, *e, *r))
             }
             Fact::SpliceRejected { scope, source_result_event, .. } => Ok(Command::RejectSplice {
                 scope: *scope,
                 source_result_event: *source_result_event,
             }),
-            Fact::AdmissionsPaused { .. } => Ok(Command::PauseAdmissions),
-            Fact::AdmissionsResumed { .. } => Ok(Command::ResumeAdmissions),
-            Fact::SteeringGuidanceQueued { guidance, .. } => {
-                Ok(Command::QueueSteeringGuidance { guidance: guidance.clone() })
+            Fact::AdmissionsPaused { session, .. } => Ok(session
+                .map_or(Command::PauseAdmissions, |session| Command::PauseSessionAdmissions {
+                    session,
+                })),
+            Fact::AdmissionsResumed { session, .. } => Ok(session
+                .map_or(Command::ResumeAdmissions, |session| Command::ResumeSessionAdmissions {
+                    session,
+                })),
+            Fact::SteeringGuidanceQueued { session, guidance, .. } => Ok(session.map_or_else(
+                || Command::QueueSteeringGuidance { guidance: guidance.clone() },
+                |session| Command::QueueSessionSteeringGuidance {
+                    session,
+                    guidance: guidance.clone(),
+                },
+            )),
+            Fact::SessionCompleted { session, .. } => {
+                Ok(Command::CompleteSession { session: *session })
+            }
+            Fact::SessionCancelled { session, .. } => {
+                Ok(Command::CancelSession { session: *session })
+            }
+            Fact::ContextUpdated { session, context_id, .. } => {
+                Ok(Command::UpdateSessionContext { session: *session, context_id: *context_id })
             }
         }
     }
@@ -2184,6 +2504,7 @@ impl ExecutionState {
             TransitionEffect::StartSession { session, workflow, entry_token, run_salt } => {
                 self.apply_start_session(
                     event_id,
+                    causal_depth,
                     session,
                     workflow,
                     entry_token,
@@ -2191,13 +2512,23 @@ impl ExecutionState {
                     verified_contributions,
                 );
             }
+            TransitionEffect::CompleteSession { session } => {
+                self.apply_session_terminal_status(event_id, session, SessionStatus::Completed);
+            }
+            TransitionEffect::CancelSession { session } => {
+                self.apply_session_terminal_status(event_id, session, SessionStatus::Cancelled);
+            }
+            TransitionEffect::UpdateSessionContext { session, context_id, .. } => {
+                self.apply_update_session_context(event_id, causal_depth, session, context_id);
+            }
             TransitionEffect::CreateJob(eff) => {
                 self.apply_create_job(event_id, eff, causal_depth);
             }
             TransitionEffect::EnterComposite(eff) => {
-                self.apply_enter_composite(event_id, eff, verified_contributions);
+                self.apply_enter_composite(event_id, causal_depth, eff, verified_contributions);
             }
             TransitionEffect::RejectCompositeEntry {
+                session_id,
                 parent_scope,
                 parent_continuation,
                 next_parent_marking,
@@ -2205,6 +2536,7 @@ impl ExecutionState {
             } => {
                 self.apply_reject_composite_entry(
                     event_id,
+                    session_id,
                     parent_scope,
                     parent_continuation,
                     next_parent_marking,
@@ -2216,43 +2548,124 @@ impl ExecutionState {
             TransitionEffect::UpdatePhase(eff) => {
                 self.apply_update_phase(event_id, eff);
             }
-            TransitionEffect::RecordRetryEvidence { job } => {
+            TransitionEffect::RecordRetryEvidence { session_id, job } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     job_state.doubt.record_evidence(event_id);
                     job_state.latest_event = event_id;
                 });
+                let _ = self.sessions.entry(session_id).and_modify(|s| {
+                    let _ = s.all_session_events.insert(event_id);
+                });
             }
-            TransitionEffect::RetryJob { superseded, mut replacement_record } => {
+            TransitionEffect::RetryJob { session_id, superseded, mut replacement_record } => {
                 let _ = self.jobs.entry(superseded).and_modify(|job_state| {
                     job_state.enter_lifecycle(JobLifecycle::Retried, event_id);
                 });
                 replacement_record.causal_depth = causal_depth;
                 self.insert_fresh_job(event_id, replacement_record);
+                let _ = self.sessions.entry(session_id).and_modify(|s| {
+                    let _ = s.active_gated_events.insert(event_id);
+                    let _ = s.all_session_events.insert(event_id);
+                });
             }
             TransitionEffect::SucceedJob(eff) => {
-                self.apply_succeed_job(event_id, eff, verified_contributions);
+                self.apply_succeed_job(event_id, causal_depth, eff, verified_contributions);
             }
-            TransitionEffect::RecordLateNotification { job, next_count, next_session_count } => {
+            TransitionEffect::RecordLateNotification {
+                session_id,
+                job,
+                next_count,
+                next_session_count,
+            } => {
                 let _ = self.jobs.entry(job).and_modify(|job_state| {
                     job_state.late_notifications.insert(event_id);
                     job_state.late_notification_count = next_count;
                 });
-                self.session_late_notification_count = next_session_count;
+                let _ = self.sessions.entry(session_id).and_modify(|s| {
+                    s.record.late_notification_count = next_session_count;
+                });
             }
             TransitionEffect::AdmitSplice(eff) => self.apply_admit_splice(event_id, eff),
-            TransitionEffect::RejectSplice { scope, source_result_event } => {
-                self.apply_reject_splice(event_id, scope, source_result_event);
+            TransitionEffect::RejectSplice { session_id, scope, source_result_event } => {
+                self.apply_reject_splice(event_id, session_id, scope, source_result_event);
             }
-            TransitionEffect::SetSteeringState { next_state } => {
-                self.steering_state = next_state;
-                self.latest_steering_event = Some(event_id);
-                self.submissions_since_steering_event.clear();
+            TransitionEffect::SetSteeringState { session, next_state } => {
+                self.apply_set_steering_state(event_id, session, next_state);
             }
-            TransitionEffect::QueueSteeringGuidance { guidance } => {
-                let _ = self.pending_guidance.try_push(guidance);
-                self.latest_guidance_event = Some(event_id);
-                self.empty_guidance_submissions.clear();
+            TransitionEffect::QueueSteeringGuidance { session, guidance } => {
+                self.apply_queue_steering_guidance(event_id, session, guidance);
             }
+        }
+    }
+
+    fn apply_session_terminal_status(
+        &mut self,
+        event_id: EventId,
+        session: SessionId,
+        status: SessionStatus,
+    ) {
+        let _ = self.sessions.entry(session).and_modify(|s| {
+            s.record.status = status;
+            let _ = s.all_session_events.insert(event_id);
+        });
+    }
+
+    fn apply_update_session_context(
+        &mut self,
+        event_id: EventId,
+        causal_depth: CausalDepth,
+        session: SessionId,
+        context_id: ContextId,
+    ) {
+        let _ = self.context_to_session.insert(context_id, session);
+        let _ = self.sessions.entry(session).and_modify(|s| {
+            s.advance_head_if_newer(event_id, causal_depth, context_id);
+            s.latest_context_update_event = Some(event_id);
+            s.context_events_since_update.clear();
+            let _ = s.active_gated_events.insert(event_id);
+            let _ = s.all_session_events.insert(event_id);
+        });
+    }
+
+    fn apply_set_steering_state(
+        &mut self,
+        event_id: EventId,
+        session: Option<SessionId>,
+        next_state: CoordinatorSteeringState,
+    ) {
+        if let Some(sid) = session {
+            let _ = self.sessions.entry(sid).and_modify(|s| {
+                s.record.steering_state = next_state;
+                s.latest_steering_event = Some(event_id);
+                s.submissions_since_steering_event.clear();
+                let _ = s.active_gated_events.insert(event_id);
+                let _ = s.all_session_events.insert(event_id);
+            });
+        } else {
+            self.steering_state = next_state;
+            self.latest_steering_event = Some(event_id);
+            self.submissions_since_steering_event.clear();
+        }
+    }
+
+    fn apply_queue_steering_guidance(
+        &mut self,
+        event_id: EventId,
+        session: Option<SessionId>,
+        guidance: SteeringGuidance,
+    ) {
+        if let Some(sid) = session {
+            let _ = self.sessions.entry(sid).and_modify(|s| {
+                let _ = s.pending_guidance.try_push(guidance);
+                s.latest_guidance_event = Some(event_id);
+                s.empty_guidance_submissions.clear();
+                let _ = s.active_gated_events.insert(event_id);
+                let _ = s.all_session_events.insert(event_id);
+            });
+        } else {
+            let _ = self.pending_guidance.try_push(guidance);
+            self.latest_guidance_event = Some(event_id);
+            self.empty_guidance_submissions.clear();
         }
     }
 
@@ -2273,6 +2686,9 @@ impl ExecutionState {
                 eff.parent_output_token,
             );
         });
+        let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
+            let _ = s.all_session_events.insert(event_id);
+        });
         drop(self.token_lineage.insert(
             event_id,
             TokenLineage {
@@ -2286,10 +2702,12 @@ impl ExecutionState {
 
     fn apply_update_phase(&mut self, event_id: EventId, eff: UpdatePhaseEffect) {
         let mut submitted = false;
-        let consumed = if eff.consumes_pending_guidance {
-            self.pending_guidance.take_all()
-        } else {
-            Vec::new()
+        let consumed = match eff.guidance_source {
+            GuidanceConsumptionSource::None => Vec::new(),
+            GuidanceConsumptionSource::Global => self.pending_guidance.take_all(),
+            GuidanceConsumptionSource::Session(sid) => {
+                self.sessions.get_mut(&sid).map_or_else(Vec::new, |s| s.pending_guidance.take_all())
+            }
         };
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
             let was_created = job_state.record.phase() == JobPhase::Created;
@@ -2301,41 +2719,80 @@ impl ExecutionState {
                 job_state.consumed_guidance = consumed;
             }
         });
+        let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
+            let _ = s.all_session_events.insert(event_id);
+            if submitted {
+                let _ = s.active_gated_events.insert(event_id);
+                let _ = s.submissions_since_steering_event.insert(event_id);
+                if eff.guidance_source == GuidanceConsumptionSource::Session(eff.session_id) {
+                    s.latest_guidance_event = Some(event_id);
+                } else {
+                    let _ = s.empty_guidance_submissions.insert(event_id);
+                }
+            }
+        });
         if submitted {
             let _ = self.submissions_since_steering_event.insert(event_id);
-            if eff.consumes_pending_guidance {
-                self.latest_guidance_event = Some(event_id);
-            } else {
-                let _ = self.empty_guidance_submissions.insert(event_id);
+            match eff.guidance_source {
+                GuidanceConsumptionSource::Global => {
+                    self.latest_guidance_event = Some(event_id);
+                }
+                GuidanceConsumptionSource::None => {
+                    let _ = self.empty_guidance_submissions.insert(event_id);
+                }
+                GuidanceConsumptionSource::Session(_) => {}
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal effect applier passes verified StartSession fields directly"
+    )]
     fn apply_start_session(
         &mut self,
         event_id: EventId,
+        causal_depth: CausalDepth,
         session: SessionId,
         workflow: WorkflowNet<CapabilityId, GuardTag>,
         entry_token: KernelToken,
         run_salt: Option<SessionRunSalt>,
         verified_contributions: Option<VerifiedContributions>,
     ) {
-        let marking = workflow.initial_marking(entry_token);
-        self.session = Some(session);
-        self.session_start_event = Some(event_id);
-        self.run_salt = run_salt;
-        self.highest_revision = INITIAL_REVISION_ID;
-        self.latest_revision_event = None;
+        let initial_context_id = *entry_token.data();
+        if self.root_initial_workflow.is_none() {
+            let marking = workflow.initial_marking(entry_token);
+            self.first_session = Some(session);
+            self.root_start_event = Some(event_id);
+            self.root_initial_workflow = Some(workflow.clone());
+            self.highest_revision = INITIAL_REVISION_ID;
+            self.latest_revision_event = None;
+            drop(
+                self.scopes.insert(
+                    ROOT_SCOPE_ID,
+                    ScopeState::new(None, None, workflow, marking, event_id),
+                ),
+            );
+        } else {
+            let _ = self.scopes.entry(ROOT_SCOPE_ID).and_modify(|root| {
+                let entry_place = root.active_workflow.entry();
+                root.marking.push(entry_place, entry_token);
+            });
+        }
+        drop(self.sessions.insert(
+            session,
+            SessionState::new(session, initial_context_id, run_salt, event_id, causal_depth),
+        ));
+        let _ = self.context_to_session.insert(initial_context_id, session);
         drop(self.token_lineage.insert(
             event_id,
             TokenLineage {
-                context_id: *entry_token.data(),
+                context_id: initial_context_id,
                 dep_origins: Vec::new(),
                 is_passthrough: false,
                 verified_contributions,
             },
         ));
-        drop(self.scopes.insert(ROOT_SCOPE_ID, ScopeState::new(None, workflow, marking, event_id)));
     }
 
     fn apply_create_job(
@@ -2348,10 +2805,15 @@ impl ExecutionState {
             s.set_marking_for(eff.owner, eff.next_marking);
             let _ = s.structural_readers_at_current_revision.insert(event_id);
         });
+        let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
+            let _ = s.active_gated_events.insert(event_id);
+            let _ = s.all_session_events.insert(event_id);
+        });
         self.insert_fresh_job(
             event_id,
             JobRecord {
                 job_id: eff.job,
+                session_id: eff.session_id,
                 scope: eff.scope,
                 revision: eff.revision,
                 transition: eff.transition,
@@ -2368,19 +2830,28 @@ impl ExecutionState {
     fn apply_enter_composite(
         &mut self,
         event_id: EventId,
+        causal_depth: CausalDepth,
         eff: EnterCompositeEffect,
         verified_contributions: Option<VerifiedContributions>,
     ) {
+        let entry_context_id = *eff.entry_token.data();
         let dep_origins: Vec<EventId> = eff
             .consumed_pairs
             .iter()
             .filter(|(kind, _)| *kind == PortKind::Dependency)
             .map(|(_, token)| *token.origin())
             .collect();
+        let _ = self.context_to_session.insert(entry_context_id, eff.session_id);
+        let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
+            s.advance_head_if_newer(event_id, causal_depth, entry_context_id);
+            let _ = s.context_events_since_update.insert(event_id);
+            let _ = s.active_gated_events.insert(event_id);
+            let _ = s.all_session_events.insert(event_id);
+        });
         drop(self.token_lineage.insert(
             event_id,
             TokenLineage {
-                context_id: *eff.entry_token.data(),
+                context_id: entry_context_id,
                 dep_origins,
                 is_passthrough: true,
                 verified_contributions,
@@ -2394,7 +2865,9 @@ impl ExecutionState {
         drop(self.scopes.insert(
             eff.child_scope,
             ScopeState::new(
+                Some(eff.session_id),
                 Some(CompositeParent {
+                    session_id: eff.session_id,
                     parent_scope: eff.parent_scope,
                     parent_continuation: eff.parent_continuation,
                     parent_transition: eff.transition,
@@ -2410,6 +2883,7 @@ impl ExecutionState {
     fn apply_reject_composite_entry(
         &mut self,
         event_id: EventId,
+        session_id: SessionId,
         parent_scope: ScopeInstanceId,
         parent_continuation: ScopeWorkflowOwner,
         next_parent_marking: Marking<KernelToken>,
@@ -2417,6 +2891,10 @@ impl ExecutionState {
         let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
             parent_state.set_marking_for(parent_continuation, next_parent_marking);
             let _ = parent_state.structural_readers_at_current_revision.insert(event_id);
+        });
+        let _ = self.sessions.entry(session_id).and_modify(|s| {
+            let _ = s.active_gated_events.insert(event_id);
+            let _ = s.all_session_events.insert(event_id);
         });
     }
 
@@ -2438,6 +2916,7 @@ impl ExecutionState {
     fn apply_succeed_job(
         &mut self,
         event_id: EventId,
+        causal_depth: CausalDepth,
         eff: SucceedJobEffect,
         verified_contributions: Option<VerifiedContributions>,
     ) {
@@ -2452,6 +2931,12 @@ impl ExecutionState {
                 .map(|(_, token)| *token.origin())
                 .collect();
         });
+        let _ = self.context_to_session.insert(eff.output_context_id, eff.session_id);
+        let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
+            s.advance_head_if_newer(event_id, causal_depth, eff.output_context_id);
+            let _ = s.context_events_since_update.insert(event_id);
+            let _ = s.all_session_events.insert(event_id);
+        });
         drop(self.token_lineage.insert(
             event_id,
             TokenLineage {
@@ -2465,6 +2950,7 @@ impl ExecutionState {
             drop(self.pending_expansions.insert(
                 event_id,
                 PendingExpansion {
+                    session_id: eff.session_id,
                     scope: eff.scope,
                     transition: eff.transition,
                     outcome: eff.outcome,
@@ -2484,6 +2970,9 @@ impl ExecutionState {
         drop(self.pending_expansions.remove(&eff.source_result_event));
         self.highest_revision = eff.new_revision;
         self.latest_revision_event = Some(event_id);
+        let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
+            let _ = s.all_session_events.insert(event_id);
+        });
         let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
             match eff.plan {
                 SplicePlan::Structural { owner: ScopeWorkflowOwner::Active, target, spliced } => {
@@ -2550,12 +3039,16 @@ impl ExecutionState {
     fn apply_reject_splice(
         &mut self,
         event_id: EventId,
+        session_id: SessionId,
         scope: ScopeInstanceId,
         source_result_event: EventId,
     ) {
         drop(self.pending_expansions.remove(&source_result_event));
         let _ = self.scopes.entry(scope).and_modify(|scope_state| {
             let _ = scope_state.structural_readers_at_current_revision.insert(event_id);
+        });
+        let _ = self.sessions.entry(session_id).and_modify(|s| {
+            let _ = s.all_session_events.insert(event_id);
         });
     }
 
@@ -2584,6 +3077,9 @@ impl ExecutionState {
                     witness: contexts.provenance_witness(),
                     entries,
                 }))
+            }
+            TransitionEffect::UpdateSessionContext { session, previous_head, context_id } => {
+                Self::verify_session_context_update(*session, *previous_head, *context_id, contexts)
             }
             TransitionEffect::EnterComposite(eff) => {
                 let supplied_id = *eff.entry_token.data();
@@ -2638,7 +3134,9 @@ impl ExecutionState {
             TransitionEffect::SucceedJob(eff) => {
                 self.verify_succeed_job_contexts(witnessed.event_id, eff, contexts)
             }
-            TransitionEffect::CreateJob(_)
+            TransitionEffect::CompleteSession { .. }
+            | TransitionEffect::CancelSession { .. }
+            | TransitionEffect::CreateJob(_)
             | TransitionEffect::UpdatePhase { .. }
             | TransitionEffect::RecordRetryEvidence { .. }
             | TransitionEffect::RetryJob { .. }
@@ -2648,6 +3146,28 @@ impl ExecutionState {
             | TransitionEffect::SetSteeringState { .. }
             | TransitionEffect::QueueSteeringGuidance { .. } => Ok(None),
         }
+    }
+
+    fn verify_session_context_update<Item: Clone + Eq + Hash + ContextItemBytes>(
+        session: SessionId,
+        previous_head: ContextId,
+        context_id: ContextId,
+        contexts: &ContextStore<Item>,
+    ) -> Result<Option<VerifiedContributions>, KernelError> {
+        let Some(prev_ctx) = contexts.get(previous_head) else {
+            return Err(KernelError::MissingContext(previous_head));
+        };
+        let Some(next_ctx) = contexts.get(context_id) else {
+            return Err(KernelError::MissingContext(context_id));
+        };
+        if !next_ctx.items().starts_with(prev_ctx.items()) {
+            return Err(KernelError::SessionContextNotMonotonic {
+                session,
+                head: previous_head,
+                supplied: context_id,
+            });
+        }
+        Ok(None)
     }
 
     fn verify_succeed_job_contexts<Item: Clone + Eq + ContextItemBytes>(
@@ -2697,33 +3217,107 @@ pub struct ExecutionView<'a> {
 }
 
 impl<'a> ExecutionView<'a> {
-    /// Return the active `SessionId`, or `None` before `StartSession`.
+    /// Return the first started `SessionId`, or `None` before `StartSession`.
     #[inline]
     #[must_use]
     pub const fn session_id(&self) -> Option<SessionId> {
-        self.state.session
+        self.state.first_session
     }
 
-    /// Return the persisted [`SessionRunSalt`] from `StartSession`, if any.
+    /// Return all started [`SessionRecord`]s in ascending `SessionId` order.
+    #[must_use]
+    pub fn sessions(&self) -> Vec<&'a SessionRecord> {
+        self.state.sessions.values().map(|s| &s.record).collect()
+    }
+
+    /// Borrow the derived [`SessionRecord`] for `session`, if it exists.
     #[inline]
     #[must_use]
-    pub const fn run_salt(&self) -> Option<SessionRunSalt> {
-        self.state.run_salt
+    pub fn session(&self, session: SessionId) -> Option<&'a SessionRecord> {
+        self.state.sessions.get(&session).map(|s| &s.record)
     }
 
-    /// Return the active durable [`CoordinatorSteeringState`] controlling `Job` admissions.
+    /// Return all `SessionId`s currently in [`SessionStatus::Active`] in ascending order.
+    #[must_use]
+    pub fn active_sessions(&self) -> Vec<SessionId> {
+        self.state
+            .sessions
+            .values()
+            .filter(|s| s.record.status.is_active())
+            .map(|s| s.record.session_id)
+            .collect()
+    }
+
+    /// Return the current mutable head `ContextId` of `session`, if it exists.
+    #[inline]
+    #[must_use]
+    pub fn session_head(&self, session: SessionId) -> Option<ContextId> {
+        self.state.sessions.get(&session).map(|s| s.record.head)
+    }
+
+    /// Resolve a registered `ContextId` back to its owning `SessionId` in `O(log S)`.
+    #[inline]
+    #[must_use]
+    pub fn session_for_context(&self, context_id: ContextId) -> Option<SessionId> {
+        self.state.context_to_session.get(&context_id).copied()
+    }
+
+    /// Resolve any colored `Token`'s `ContextId` to `(owning SessionId, current session head ContextId)`.
+    #[inline]
+    #[must_use]
+    pub fn session_head_for_context(
+        &self,
+        context_id: ContextId,
+    ) -> Option<(SessionId, ContextId)> {
+        self.session_for_context(context_id)
+            .and_then(|session_id| self.session_head(session_id).map(|head| (session_id, head)))
+    }
+
+    /// Borrow the total reverse mapping from every registered `ContextId` to its owning `SessionId`.
+    #[inline]
+    #[must_use]
+    pub const fn context_owners(&self) -> &'a BTreeMap<ContextId, SessionId> {
+        &self.state.context_to_session
+    }
+
+    /// Return the persisted [`SessionRunSalt`] from the first `StartSession`, if any.
+    #[inline]
+    #[must_use]
+    pub fn run_salt(&self) -> Option<SessionRunSalt> {
+        self.state
+            .first_session
+            .and_then(|sid| self.state.sessions.get(&sid))
+            .and_then(|s| s.record.run_salt)
+    }
+
+    /// Return the active global durable [`CoordinatorSteeringState`] controlling `Job` admissions.
     #[inline]
     #[must_use]
     pub const fn steering_state(&self) -> CoordinatorSteeringState {
         self.state.steering_state
     }
 
-    /// Borrow the FIFO slice of unconsumed [`SteeringGuidance`] entries queued for the next
+    /// Return the per-`Session` durable [`CoordinatorSteeringState`] for `session`, if it exists.
+    #[inline]
+    #[must_use]
+    pub fn session_steering_state(&self, session: SessionId) -> Option<CoordinatorSteeringState> {
+        self.state.sessions.get(&session).map(|s| s.record.steering_state)
+    }
+
+    /// Borrow the FIFO slice of unconsumed global [`SteeringGuidance`] entries queued for the next
     /// submitted `Job`.
     #[inline]
     #[must_use]
     pub fn pending_guidance(&self) -> &'a [SteeringGuidance] {
         self.state.pending_guidance.as_slice()
+    }
+
+    /// Borrow the FIFO slice of unconsumed per-`Session` [`SteeringGuidance`] entries queued for
+    /// `session`, or an empty slice when unknown or empty.
+    #[inline]
+    #[must_use]
+    pub fn session_pending_guidance(&self, session: SessionId) -> &'a [SteeringGuidance] {
+        self.state.sessions.get(&session).map_or(&[], |s| s.pending_guidance.as_slice())
     }
 
     /// Borrow the FIFO slice of [`SteeringGuidance`] entries durably consumed when `job`
@@ -2751,12 +3345,44 @@ impl<'a> ExecutionView<'a> {
             .filter(|j| j.record.phase() == JobPhase::Created)
             .map(|j| CreatedJobSummary {
                 job_id: j.record.job_id,
+                session_id: j.record.session_id,
                 scope: j.record.scope,
                 revision: j.record.revision,
                 transition: j.record.transition,
                 capability: j.record.capability,
                 causal_depth: j.record.causal_depth,
             })
+            .collect()
+    }
+
+    /// Return all `Job`s in `JobPhase::Created` whose owning `Session` is `Active` and
+    /// unpaused (`CoordinatorSteeringState::Running`), in ascending `JobId` order.
+    #[must_use]
+    pub fn submittable_created_jobs(&self) -> Vec<CreatedJobSummary> {
+        self.created_jobs()
+            .into_iter()
+            .filter(|job| {
+                self.state.sessions.get(&job.session_id).is_some_and(|s| {
+                    s.record.status.is_active() && s.record.steering_state.allows_admissions()
+                })
+            })
+            .collect()
+    }
+
+    /// Return all `Job`s currently in `JobPhase::Created` belonging to `session` in ascending `JobId` order.
+    #[must_use]
+    pub fn session_created_jobs(&self, session: SessionId) -> Vec<CreatedJobSummary> {
+        self.created_jobs().into_iter().filter(|j| j.session_id == session).collect()
+    }
+
+    /// Return all open (`Created` through `CancelObserved`) `JobId`s belonging to `session` in ascending order.
+    #[must_use]
+    pub fn session_open_jobs(&self, session: SessionId) -> Vec<JobId> {
+        self.state
+            .jobs
+            .values()
+            .filter(|j| j.record.session_id == session && j.record.phase().is_open())
+            .map(|j| j.record.job_id)
             .collect()
     }
 
@@ -2819,8 +3445,8 @@ impl<'a> ExecutionView<'a> {
         Some(check_splice_admissibility(structural, self.state.highest_revision))
     }
 
-    /// Return all data tokens sitting on places where every outgoing arc is guarded
-    /// and no outgoing guard matches the token's `GuardTag`.
+    /// Return all data tokens belonging to `Active` `Session`s sitting on places where
+    /// every outgoing arc is guarded and no outgoing guard matches the token's `GuardTag`.
     #[must_use]
     pub fn unmatched_guarded_tokens(&self) -> Vec<UnmatchedDataToken> {
         let mut unmatched = Vec::new();
@@ -2829,6 +3455,8 @@ impl<'a> ExecutionView<'a> {
                 scope_id,
                 &scope_state.active_workflow,
                 &scope_state.marking,
+                &self.state.sessions,
+                &self.state.context_to_session,
                 &mut unmatched,
             );
             for cont in scope_state.continuations.values() {
@@ -2836,6 +3464,8 @@ impl<'a> ExecutionView<'a> {
                     scope_id,
                     &cont.workflow,
                     &cont.marking,
+                    &self.state.sessions,
+                    &self.state.context_to_session,
                     &mut unmatched,
                 );
             }
@@ -2876,6 +3506,7 @@ impl<'a> ExecutionView<'a> {
                 };
                 ScopeRollup {
                     scope_id,
+                    session_id: scope_state.session_id,
                     parent,
                     revision: scope_state.active_revision,
                     open_jobs,
@@ -2906,6 +3537,74 @@ impl<'a> ExecutionView<'a> {
     #[must_use]
     pub fn is_root_exited(&self) -> bool {
         !self.root_exit_tokens().is_empty()
+    }
+
+    /// Return all `Token`s currently residing on the root `WorkflowNet`'s `exit` place
+    /// that belong to `session`.
+    #[must_use]
+    pub fn session_exit_tokens(&self, session: SessionId) -> Vec<KernelToken> {
+        self.root_exit_tokens()
+            .into_iter()
+            .filter(|tok| self.session_for_context(*tok.data()) == Some(session))
+            .collect()
+    }
+
+    /// Return `true` when at least one `Token` owned by `session` has reached the root `exit` place.
+    #[must_use]
+    pub fn is_session_exited(&self, session: SessionId) -> bool {
+        !self.session_exit_tokens(session).is_empty()
+    }
+
+    /// Return the exact, replay-order-independent count of admitted `Job`s belonging to `session`.
+    #[must_use]
+    pub fn session_admission_count(&self, session: SessionId) -> usize {
+        self.state
+            .jobs
+            .values()
+            .filter(|j| j.record.session_id == session && j.record.phase().is_admitted())
+            .count()
+    }
+
+    /// Return `true` when `session` has any ready atomic `Transition`, ready composite entry,
+    /// ready child composite exit, or pending `Splice` expansion.
+    #[must_use]
+    pub fn session_has_ready_work(&self, session: SessionId) -> bool {
+        if self.ready_atomic_transitions().iter().any(|r| r.session_id == session) {
+            return true;
+        }
+        if self.ready_composite_entries().iter().any(|r| r.session_id == session) {
+            return true;
+        }
+        if self.ready_composite_exits().iter().any(|&(scope_id, _)| {
+            self.state.scopes.get(&scope_id).and_then(|s| s.session_id) == Some(session)
+        }) {
+            return true;
+        }
+        self.state.pending_expansions.values().any(|p| p.session_id == session)
+    }
+
+    /// Return `true` when `session` has zero open `Job`s, ready transitions, ready composite
+    /// exits, pending `Splice`s, or unmatched guarded `Token`s.
+    #[must_use]
+    pub fn is_session_drained(&self, session: SessionId) -> bool {
+        let has_open_job = self
+            .state
+            .jobs
+            .values()
+            .any(|j| j.record.session_id == session && j.record.phase().is_open());
+        if has_open_job || self.session_has_ready_work(session) {
+            return false;
+        }
+        !self.unmatched_guarded_tokens().iter().any(|t| t.session_id == session)
+    }
+
+    /// Return `true` when `session` is `Active`, holds at least one root `exit` `Token`,
+    /// and has drained all its work.
+    #[must_use]
+    pub fn is_session_ready_to_complete(&self, session: SessionId) -> bool {
+        self.state.sessions.get(&session).is_some_and(|s| s.record.status.is_active())
+            && self.is_session_exited(session)
+            && self.is_session_drained(session)
     }
 
     /// Return `true` when every `ScopeInstance` has zero open `Job`s, ready
@@ -2945,7 +3644,7 @@ impl<'a> ExecutionView<'a> {
         self.state.scopes.get(&scope).map(|s| s.active_revision)
     }
 
-    /// Return the highest `RevisionId` assigned across all scopes in this `Session`.
+    /// Return the highest `RevisionId` assigned across all scopes in this `ExecutionState`.
     #[inline]
     #[must_use]
     pub const fn highest_revision(&self) -> RevisionId {
@@ -3011,11 +3710,25 @@ impl<'a> ExecutionView<'a> {
         self.state.jobs.get(&job).map(|j| j.late_notification_count)
     }
 
-    /// Return the bounded [`SessionLateNotificationCount`] recorded across the entire `Session`.
+    /// Return the bounded [`SessionLateNotificationCount`] recorded for the first started `Session`,
+    /// or [`SessionLateNotificationCount::ZERO`] before `StartSession`.
     #[inline]
     #[must_use]
-    pub const fn session_late_notification_count(&self) -> SessionLateNotificationCount {
-        self.state.session_late_notification_count
+    pub fn session_late_notification_count(&self) -> SessionLateNotificationCount {
+        self.state
+            .first_session
+            .and_then(|sid| self.session_late_notification_count_for(sid))
+            .unwrap_or(SessionLateNotificationCount::ZERO)
+    }
+
+    /// Return the bounded [`SessionLateNotificationCount`] recorded for `session`, or `None` if unknown.
+    #[inline]
+    #[must_use]
+    pub fn session_late_notification_count_for(
+        &self,
+        session: SessionId,
+    ) -> Option<SessionLateNotificationCount> {
+        self.state.sessions.get(&session).map(|s| s.record.late_notification_count)
     }
 
     /// Return the bounded [`RetryEvidenceCount`] recorded in the current doubt of `job`,
@@ -3141,6 +3854,8 @@ impl<'a> ExecutionView<'a> {
                 scope_state.active_revision,
                 &scope_state.active_workflow,
                 &scope_state.marking,
+                &self.state.sessions,
+                &self.state.context_to_session,
                 atomic,
                 &mut ready,
             );
@@ -3150,6 +3865,8 @@ impl<'a> ExecutionView<'a> {
                     scope_state.active_revision,
                     &cont.workflow,
                     &cont.marking,
+                    &self.state.sessions,
+                    &self.state.context_to_session,
                     atomic,
                     &mut ready,
                 );
@@ -3159,11 +3876,17 @@ impl<'a> ExecutionView<'a> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper scans one marking with session registry and reverse context map"
+)]
 fn collect_ready_transitions(
     scope: ScopeInstanceId,
     revision: RevisionId,
     wf: &WorkflowNet<CapabilityId, GuardTag>,
     marking: &Marking<KernelToken>,
+    sessions: &BTreeMap<SessionId, SessionState>,
+    context_to_session: &BTreeMap<ContextId, SessionId>,
     atomic: bool,
     out: &mut Vec<ReadyTransition>,
 ) {
@@ -3171,13 +3894,29 @@ fn collect_ready_transitions(
         if transition.is_atomic() != atomic {
             continue;
         }
-        if let Some(selected_indices) = find_matching_indices(transition.inputs(), marking) {
-            out.push(ReadyTransition {
-                scope,
-                revision,
-                transition: transition.id(),
-                selected_indices,
-            });
+        for first_port in transition.inputs().iter().take(1) {
+            let candidate_sessions: BTreeSet<SessionId> = marking
+                .tokens_at(first_port.place())
+                .iter()
+                .filter_map(|token| context_to_session.get(token.data()).copied())
+                .filter(|sid| sessions.get(sid).is_some_and(|s| s.record.status.is_active()))
+                .collect();
+            for session_id in candidate_sessions {
+                if let Some(selected_indices) = find_matching_indices_for_session(
+                    transition.inputs(),
+                    marking,
+                    context_to_session,
+                    session_id,
+                ) {
+                    out.push(ReadyTransition {
+                        session_id,
+                        scope,
+                        revision,
+                        transition: transition.id(),
+                        selected_indices,
+                    });
+                }
+            }
         }
     }
 }
@@ -3186,6 +3925,8 @@ fn collect_unmatched_guarded_tokens(
     scope: ScopeInstanceId,
     wf: &WorkflowNet<CapabilityId, GuardTag>,
     marking: &Marking<KernelToken>,
+    sessions: &BTreeMap<SessionId, SessionState>,
+    context_to_session: &BTreeMap<ContextId, SessionId>,
     out: &mut Vec<UnmatchedDataToken>,
 ) {
     for (place, tokens) in marking.places() {
@@ -3203,12 +3944,19 @@ fn collect_unmatched_guarded_tokens(
         if !outgoing_ports.iter().all(|port| port.guard().is_some()) {
             continue;
         }
-        for (token_index, &token) in tokens.iter().enumerate() {
+        for (token_index, &token, session_id) in
+            tokens.iter().enumerate().filter_map(|(idx, tok)| {
+                context_to_session.get(tok.data()).copied().map(|sid| (idx, tok, sid))
+            })
+        {
+            if !sessions.get(&session_id).is_some_and(|s| s.record.status.is_active()) {
+                continue;
+            }
             let matched = outgoing_ports
                 .iter()
                 .any(|port| port.guard().is_some_and(|g| token.matches_guard(g)));
             if !matched {
-                out.push(UnmatchedDataToken { scope, place, token_index, token });
+                out.push(UnmatchedDataToken { session_id, scope, place, token_index, token });
             }
         }
     }
@@ -3581,6 +4329,7 @@ fn consume_enabled_inputs<'a>(
     Ok((transition, next_marking, consumed))
 }
 
+#[cfg(test)]
 fn find_matching_indices(
     inputs: &[InputPort<GuardTag>],
     marking: &Marking<KernelToken>,
@@ -3601,6 +4350,41 @@ fn find_matching_indices(
         let assigned = assign_place_ports_greedy(&place_guards, &token_tags)?;
         for ((port_idx, _), token_idx) in ports.into_iter().zip(assigned) {
             chosen[port_idx] = token_idx;
+        }
+    }
+
+    Some(chosen)
+}
+
+fn find_matching_indices_for_session(
+    inputs: &[InputPort<GuardTag>],
+    marking: &Marking<KernelToken>,
+    context_to_session: &BTreeMap<ContextId, SessionId>,
+    session_id: SessionId,
+) -> Option<Vec<usize>> {
+    let mut ports_by_place: BTreeMap<PlaceId, Vec<(usize, Option<u16>)>> = BTreeMap::new();
+    for (port_idx, port) in inputs.iter().enumerate() {
+        ports_by_place
+            .entry(port.place())
+            .or_default()
+            .push((port_idx, port.guard().map(|tag| tag.as_u16())));
+    }
+
+    let mut chosen = vec![0; inputs.len()];
+    for (place, ports) in ports_by_place {
+        let tokens = marking.tokens_at(place);
+        let mut original_indices = Vec::new();
+        let mut token_tags = Vec::new();
+        for (idx, token) in tokens.iter().enumerate() {
+            if context_to_session.get(token.data()) == Some(&session_id) {
+                original_indices.push(idx);
+                token_tags.push(token.tag().as_u16());
+            }
+        }
+        let place_guards: Vec<Option<u16>> = ports.iter().map(|&(_, guard)| guard).collect();
+        let assigned = assign_place_ports_greedy(&place_guards, &token_tags)?;
+        for ((port_idx, _), local_idx) in ports.into_iter().zip(assigned) {
+            chosen[port_idx] = original_indices[local_idx];
         }
     }
 

@@ -56,6 +56,7 @@ impl Driver {
 fn summary(job_id: u64, capability: u16, depth: u16) -> TestResult<CreatedJobSummary> {
     Ok(CreatedJobSummary {
         job_id: JobId::try_from_u64(job_id).ok_or("invalid JobId")?,
+        session_id: SessionId::const_new::<1>(),
         scope: ROOT_SCOPE_ID,
         revision: INITIAL_REVISION_ID,
         transition: TransitionId::const_new::<1>(),
@@ -536,5 +537,90 @@ fn sched_08_verify_ranked_prefix_enforces_order_and_capacity() -> TestResult {
     let full_view = drv.state.view();
     assert!(verify_ranked_prefix(&full_view, &policy, &[]));
     assert!(!verify_ranked_prefix(&full_view, &policy, &[j2]));
+    Ok(())
+}
+
+/// Scenario `@SCHED-09`: `SessionPriorityRanker` and `plan_session_submissions` isolate paused or cancelled `Session`s without starving active sibling `Session`s.
+#[test]
+fn sched_09_multi_session_scheduling_isolates_paused_and_cancelled_sessions() -> TestResult {
+    use symbiote_scheduler::{SessionPriorityRanker, plan_session_submissions};
+
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let t1 = TransitionId::const_new::<1>();
+    let wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![Transition::try_atomic(
+                t1,
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                CapabilityId::const_new::<10>(),
+            )?],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+    let s1 = SessionId::const_new::<1>();
+    let s2 = SessionId::const_new::<2>();
+    let s3 = SessionId::const_new::<3>();
+    let j1 = JobId::const_new::<1>();
+    let j2 = JobId::const_new::<2>();
+    let j3 = JobId::const_new::<3>();
+    let g = GuardTag::const_new::<1>();
+
+    let mut state = ExecutionState::new();
+    let mut seq = 0u64;
+    let mut next_ev = || {
+        seq += 1;
+        EventId::try_new(1, seq)
+    };
+
+    for (sid, cid) in [
+        (s1, ContextId::const_new::<1>()),
+        (s2, ContextId::const_new::<2>()),
+        (s3, ContextId::const_new::<3>()),
+    ] {
+        drop(state.apply(Proposal::new(
+            next_ev()?,
+            Command::StartSession {
+                session: sid,
+                workflow: wf.clone(),
+                initial_context_id: cid,
+                entry_outcome: g,
+                run_salt: None,
+            },
+        ))?);
+    }
+    for job in [j1, j2, j3] {
+        drop(state.apply(Proposal::new(
+            next_ev()?,
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job,
+                transition: t1,
+                selected_indices: vec![0],
+            },
+        ))?);
+    }
+    drop(state.apply(Proposal::new(next_ev()?, Command::PauseSessionAdmissions { session: s1 }))?);
+    drop(state.apply(Proposal::new(next_ev()?, Command::CancelSession { session: s3 }))?);
+
+    let policy = SchedulerPolicy::new(Capacity::const_new::<2>(), SessionPriorityRanker);
+    let view = state.view();
+    assert!(matches!(
+        plan_submissions(&view, &policy),
+        SessionDisposition::Selected(batch) if batch.as_slice() == [j2]
+    ));
+    assert!(verify_ranked_prefix(&view, &policy, &[j2]));
+    assert!(!verify_ranked_prefix(&view, &policy, &[j1]));
+    assert!(!verify_ranked_prefix(&view, &policy, &[j3]));
+    assert!(matches!(plan_session_submissions(&view, &policy, s1), SessionDisposition::Blocked(_)));
+    assert!(matches!(
+        plan_session_submissions(&view, &policy, s2),
+        SessionDisposition::Selected(batch) if batch.as_slice() == [j2]
+    ));
+    assert!(matches!(plan_session_submissions(&view, &policy, s3), SessionDisposition::Blocked(_)));
     Ok(())
 }

@@ -588,6 +588,24 @@
                   }
                 ],
                 "type": "array"
+              },
+              "session": "integer"
+            },
+            "type": "object"
+          },
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
               }
             },
             "type": "object"
@@ -596,6 +614,24 @@
       },
       "AdmissionsResumed": {
         "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "session": "integer"
+            },
+            "type": "object"
+          },
           {
             "fields": {
               "causes": {
@@ -788,6 +824,30 @@
                 "type": "object"
               },
               "parent_scope": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "ContextUpdated": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "context_id": "integer",
+              "previous_head": "integer",
+              "session": "integer"
             },
             "type": "object"
           }
@@ -1317,6 +1377,51 @@
           }
         ]
       },
+      "SessionCancelled": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "session": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
+      "SessionCompleted": {
+        "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "head_context_id": "integer",
+              "session": "integer"
+            },
+            "type": "object"
+          }
+        ]
+      },
       "SessionStarted": {
         "nested_closed_sets": {
           "workflow.net.transitions[*].inputs[*].kind": [
@@ -1757,6 +1862,25 @@
       },
       "SteeringGuidanceQueued": {
         "shapes": [
+          {
+            "fields": {
+              "causes": {
+                "items": [
+                  {
+                    "fields": {
+                      "producer": "integer",
+                      "seq": "integer"
+                    },
+                    "type": "object"
+                  }
+                ],
+                "type": "array"
+              },
+              "guidance": "string",
+              "session": "integer"
+            },
+            "type": "object"
+          },
           {
             "fields": {
               "causes": {

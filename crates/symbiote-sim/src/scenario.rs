@@ -588,7 +588,10 @@ impl DemoScenario {
                             | Fact::LateNotificationRecorded { .. }
                             | Fact::AdmissionsPaused { .. }
                             | Fact::AdmissionsResumed { .. }
-                            | Fact::SteeringGuidanceQueued { .. } => {}
+                            | Fact::SteeringGuidanceQueued { .. }
+                            | Fact::SessionCompleted { .. }
+                            | Fact::SessionCancelled { .. }
+                            | Fact::ContextUpdated { .. } => {}
                         }
                     }
 

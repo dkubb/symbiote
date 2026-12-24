@@ -50,6 +50,7 @@ mod causal_fifo_ranker {
                     ) {
                         let first = CreatedJobSummary {
                             job_id: job_a,
+                            session_id: symbiote_kernel::SessionId::const_new::<1>(),
                             scope: ROOT_SCOPE_ID,
                             revision: INITIAL_REVISION_ID,
                             transition: TransitionId::const_new::<1>(),
@@ -58,6 +59,7 @@ mod causal_fifo_ranker {
                         };
                         let second = CreatedJobSummary {
                             job_id: job_b,
+                            session_id: symbiote_kernel::SessionId::const_new::<1>(),
                             scope: ROOT_SCOPE_ID,
                             revision: INITIAL_REVISION_ID,
                             transition: TransitionId::const_new::<1>(),
@@ -98,6 +100,7 @@ mod capability_priority_ranker {
                     ) {
                         let summary = CreatedJobSummary {
                             job_id,
+                            session_id: symbiote_kernel::SessionId::const_new::<1>(),
                             scope: ROOT_SCOPE_ID,
                             revision: INITIAL_REVISION_ID,
                             transition: TransitionId::const_new::<1>(),
@@ -153,6 +156,50 @@ mod scheduler_policy {
                 if let Some(cap) = Capacity::try_from_usize(cap_raw) {
                     let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
                     prop_assert_eq!(policy.ranker(), &CausalFifoRanker);
+                }
+            }
+        }
+    }
+}
+
+mod session_priority_ranker {
+    use symbiote_kernel::SessionId;
+
+    use crate::SessionPriorityRanker;
+
+    use super::*;
+
+    mod ranker {
+        use super::*;
+
+        mod rank {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn returns_exact_owning_session_id(
+                    job_raw in 1u64..=10_000,
+                    sess_raw in 1u64..=10_000,
+                    cap_raw in 1u16..=65_535,
+                    depth_raw in 0u16..=10_000,
+                ) {
+                    if let (Some(job_id), Some(session_id), Some(capability), Ok(causal_depth)) = (
+                        JobId::try_from_u64(job_raw),
+                        SessionId::try_from_u64(sess_raw),
+                        CapabilityId::try_from_u16(cap_raw),
+                        CausalDepth::try_new(depth_raw),
+                    ) {
+                        let summary = CreatedJobSummary {
+                            job_id,
+                            session_id,
+                            scope: ROOT_SCOPE_ID,
+                            revision: INITIAL_REVISION_ID,
+                            transition: TransitionId::const_new::<1>(),
+                            capability,
+                            causal_depth,
+                        };
+                        prop_assert_eq!(SessionPriorityRanker.rank(&summary), session_id);
+                    }
                 }
             }
         }

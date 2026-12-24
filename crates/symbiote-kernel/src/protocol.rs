@@ -12,7 +12,8 @@ use crate::domain::{
     ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, ConsumedGuidanceCount,
     CoordinatorSteeringState, EpochMillis, FailureKind, JobId, JobLifecycle, JobPhase, KernelToken,
     RetrySafetyEvidence, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState, SessionId,
-    SessionRunSalt, SpliceRejectionReason, SteeringGuidance,
+    SessionLateNotificationCount, SessionRunSalt, SessionStatus, SpliceRejectionReason,
+    SteeringGuidance,
 };
 
 /// Untrusted runtime or executor `Command` submitted to the kernel for validation.
@@ -175,13 +176,47 @@ pub enum Command {
         /// Accepted `EventId` of the `JobSucceeded` fact carrying the proposed expansion.
         source_result_event: EventId,
     },
-    /// Pause new `Job` admissions while allowing in-flight reports and structural transitions to drain.
+    /// Pause new `Job` admissions globally across all `Session`s while allowing in-flight reports and structural transitions to drain.
     PauseAdmissions,
-    /// Resume new `Job` admissions after a prior [`Command::PauseAdmissions`].
+    /// Resume global `Job` admissions after a prior [`Command::PauseAdmissions`].
     ResumeAdmissions,
-    /// Append one bounded [`SteeringGuidance`] value to the session's FIFO pending guidance queue.
+    /// Append one bounded [`SteeringGuidance`] value to the global FIFO pending guidance queue.
     QueueSteeringGuidance {
         /// Bounded operator [`SteeringGuidance`] delivered to the next submitted `Job`.
+        guidance: SteeringGuidance,
+    },
+    /// Complete an `Active` `Session` after its root `exit` `Token` arrives and all its work drains.
+    CompleteSession {
+        /// Target `SessionId` to complete.
+        session: SessionId,
+    },
+    /// Cancel an `Active` `Session` without halting sibling `Session`s in the shared `WorkflowNet`.
+    CancelSession {
+        /// Target `SessionId` to cancel.
+        session: SessionId,
+    },
+    /// Advance an `Active` `Session`'s mutable head `ContextId` monotonically.
+    UpdateSessionContext {
+        /// Target `SessionId` whose head `ContextId` advances.
+        session: SessionId,
+        /// New head `ContextId` owned by `session`.
+        context_id: ContextId,
+    },
+    /// Pause new `Job` admissions for one specific `Session` without blocking sibling `Session`s.
+    PauseSessionAdmissions {
+        /// Target `SessionId` to pause.
+        session: SessionId,
+    },
+    /// Resume new `Job` admissions for one specific `Session` after [`Command::PauseSessionAdmissions`].
+    ResumeSessionAdmissions {
+        /// Target `SessionId` to resume.
+        session: SessionId,
+    },
+    /// Append one bounded [`SteeringGuidance`] value to a specific `Session`'s FIFO pending guidance queue.
+    QueueSessionSteeringGuidance {
+        /// Target `SessionId` whose guidance queue receives `guidance`.
+        session: SessionId,
+        /// Bounded operator [`SteeringGuidance`] delivered to the next submitted `Job` of `session`.
         guidance: SteeringGuidance,
     },
 }
@@ -393,20 +428,56 @@ pub enum Fact {
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
-    /// Operator steering paused new `Job` admissions (`Running -> Paused`).
+    /// Operator steering paused new `Job` admissions (`Running -> Paused`), globally (`None`) or for one `Session` (`Some`).
     AdmissionsPaused {
+        /// Optional target `SessionId`; `None` applies globally across all `Session`s.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        session: Option<SessionId>,
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
-    /// Operator steering resumed new `Job` admissions (`Paused -> Running`).
+    /// Operator steering resumed new `Job` admissions (`Paused -> Running`), globally (`None`) or for one `Session` (`Some`).
     AdmissionsResumed {
+        /// Optional target `SessionId`; `None` applies globally across all `Session`s.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        session: Option<SessionId>,
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
-    /// Bounded operator [`SteeringGuidance`] appended to the session's FIFO pending queue.
+    /// Bounded operator [`SteeringGuidance`] appended to the global (`None`) or per-`Session` (`Some`) FIFO pending queue.
     SteeringGuidanceQueued {
+        /// Optional target `SessionId`; `None` targets the global pending guidance queue.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+        session: Option<SessionId>,
         /// Bounded operator [`SteeringGuidance`] text.
         guidance: SteeringGuidance,
+        /// Causal ancestor `EventId`s.
+        causes: Vec<EventId>,
+    },
+    /// `Session` reached root `exit` with all work drained and transitioned to `SessionStatus::Completed`.
+    SessionCompleted {
+        /// Completed `SessionId`.
+        session: SessionId,
+        /// Final head `ContextId` of `session` at completion.
+        head_context_id: ContextId,
+        /// Causal ancestor `EventId`s.
+        causes: Vec<EventId>,
+    },
+    /// `Session` transitioned to `SessionStatus::Cancelled` without halting sibling `Session`s.
+    SessionCancelled {
+        /// Cancelled `SessionId`.
+        session: SessionId,
+        /// Causal ancestor `EventId`s.
+        causes: Vec<EventId>,
+    },
+    /// `Session` advanced its mutable head `ContextId` explicitly.
+    ContextUpdated {
+        /// Target `SessionId`.
+        session: SessionId,
+        /// Previous head `ContextId` of `session`.
+        previous_head: ContextId,
+        /// New head `ContextId` of `session`.
+        context_id: ContextId,
         /// Causal ancestor `EventId`s.
         causes: Vec<EventId>,
     },
@@ -433,9 +504,12 @@ impl CausalRecord for Fact {
             | Self::LateNotificationRecorded { causes, .. }
             | Self::SpliceAdmitted { causes, .. }
             | Self::SpliceRejected { causes, .. }
-            | Self::AdmissionsPaused { causes }
-            | Self::AdmissionsResumed { causes }
-            | Self::SteeringGuidanceQueued { causes, .. } => causes,
+            | Self::AdmissionsPaused { causes, .. }
+            | Self::AdmissionsResumed { causes, .. }
+            | Self::SteeringGuidanceQueued { causes, .. }
+            | Self::SessionCompleted { causes, .. }
+            | Self::SessionCancelled { causes, .. }
+            | Self::ContextUpdated { causes, .. } => causes,
         }
     }
 }
@@ -686,6 +760,106 @@ pub enum KernelError {
         /// Maximum permitted queued [`SteeringGuidance`] entries.
         max: usize,
     },
+    /// Referenced `SessionId` does not exist in this `ExecutionState`.
+    #[error("unknown session {}", .0.as_u64())]
+    UnknownSession(SessionId),
+    /// Additional `StartSession` supplied a `WorkflowNet` differing from the root `WorkflowNet`.
+    #[error("session {} workflow does not match active root workflow", .session.as_u64())]
+    SessionWorkflowMismatch {
+        /// Rejected `SessionId`.
+        session: SessionId,
+    },
+    /// `Command` requires `SessionStatus::Active` on the target `Session`.
+    #[error("session {} is not active (status {})", .session.as_u64(), .status.as_str())]
+    SessionNotActive {
+        /// Target `SessionId`.
+        session: SessionId,
+        /// Current non-active [`SessionStatus`].
+        status: SessionStatus,
+    },
+    /// Requested `Session` lifecycle transition is invalid for the current [`SessionStatus`].
+    #[error(
+        "invalid session transition for session {} from {} to {}",
+        .session.as_u64(),
+        .current.as_str(),
+        .target.as_str()
+    )]
+    InvalidSessionTransition {
+        /// Target `SessionId`.
+        session: SessionId,
+        /// Active or terminal [`SessionStatus`] that rejected the transition.
+        current: SessionStatus,
+        /// Requested target [`SessionStatus`].
+        target: SessionStatus,
+    },
+    /// `CompleteSession` requires at least one root `exit` `Token` owned by `Session` and zero active work.
+    #[error("session {} has not exited root with all work drained", .0.as_u64())]
+    SessionNotReadyToComplete(SessionId),
+    /// Referenced `ContextId` is already owned by another `SessionId`.
+    #[error(
+        "context {} is owned by session {}, not session {}",
+        .context_id.as_u64(),
+        .owner.as_u64(),
+        .requester.as_u64()
+    )]
+    ContextOwnedByAnotherSession {
+        /// Conflicting `ContextId`.
+        context_id: ContextId,
+        /// Existing owning `SessionId`.
+        owner: SessionId,
+        /// Requesting `SessionId` that tried to claim `context_id`.
+        requester: SessionId,
+    },
+    /// `Transition` firing attempted to synchronize input `Token`s belonging to distinct `SessionId`s.
+    #[error(
+        "transition cannot synchronize tokens from session {} and session {}",
+        .expected.as_u64(),
+        .actual.as_u64()
+    )]
+    CrossSessionTokenMix {
+        /// Owning `SessionId` of the first consumed `Token`.
+        expected: SessionId,
+        /// Conflicting owning `SessionId` of another consumed `Token`.
+        actual: SessionId,
+    },
+    /// `UpdateSessionContext` supplied a `ContextId` whose `Context` does not monotonically extend the current head `Context`.
+    #[error(
+        "context {} for session {} does not extend current head context {}",
+        .supplied.as_u64(),
+        .session.as_u64(),
+        .head.as_u64()
+    )]
+    SessionContextNotMonotonic {
+        /// Target `SessionId`.
+        session: SessionId,
+        /// Current head `ContextId` of `session`.
+        head: ContextId,
+        /// Rejected caller-supplied `ContextId`.
+        supplied: ContextId,
+    },
+}
+
+/// Read-only derived state of one `Session` threaded through the shared `WorkflowNet`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionRecord {
+    /// Unique identifier of this `Session`.
+    pub session_id: SessionId,
+    /// Current lifecycle [`SessionStatus`] (`Active`, `Completed`, or `Cancelled`).
+    pub status: SessionStatus,
+    /// Initial root `ContextId` registered when this `Session` started.
+    pub initial_context_id: ContextId,
+    /// Current mutable head `ContextId` of this `Session`.
+    pub head: ContextId,
+    /// Optional explicit [`SessionRunSalt`] persisted on `Fact::SessionStarted`.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub run_salt: Option<SessionRunSalt>,
+    /// Accepted `EventId` of this `Session`'s `Fact::SessionStarted`.
+    pub start_event: EventId,
+    /// Per-`Session` [`CoordinatorSteeringState`] controlling admission of this `Session`'s `Job`s.
+    pub steering_state: CoordinatorSteeringState,
+    /// Bounded count of accepted late notifications recorded across this `Session` (`0..=512`).
+    pub late_notification_count: SessionLateNotificationCount,
 }
 
 /// Read-only summary of a `Created` `Job` exposed for scheduling.
@@ -694,6 +868,8 @@ pub enum KernelError {
 pub struct CreatedJobSummary {
     /// Materialized `JobId`.
     pub job_id: JobId,
+    /// Owning `SessionId` resolved from this `Job`'s consumed input `Token`s.
+    pub session_id: SessionId,
     /// Owning `ScopeInstanceId`.
     pub scope: ScopeInstanceId,
     /// Active `RevisionId` at `Job` creation.
@@ -710,6 +886,8 @@ pub struct CreatedJobSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReadyTransition {
+    /// Owning `SessionId` of the matched input `Token`s.
+    pub session_id: SessionId,
     /// Owning `ScopeInstanceId`.
     pub scope: ScopeInstanceId,
     /// Current `RevisionId` of `scope`.
@@ -740,6 +918,8 @@ pub struct CompositeEntryInput<Item> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnmatchedDataToken {
+    /// Owning `SessionId` resolved from `token`'s `ContextId`.
+    pub session_id: SessionId,
     /// Owning `ScopeInstanceId`.
     pub scope: ScopeInstanceId,
     /// `PlaceId` holding the unmatched `Token`.
@@ -756,6 +936,9 @@ pub struct UnmatchedDataToken {
 pub struct ScopeRollup {
     /// `ScopeInstanceId` described by this rollup.
     pub scope_id: ScopeInstanceId,
+    /// Owning `SessionId` for isolated child scopes, or `None` for the shared root `WorkflowNet`.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub session_id: Option<SessionId>,
     /// Parent `ScopeInstanceId`, or `None` for the root scope.
     pub parent: Option<ScopeInstanceId>,
     /// Current active `RevisionId` of this `ScopeInstance`.
@@ -776,6 +959,8 @@ pub struct ScopeRollup {
 pub struct JobRecord {
     /// Materialized `JobId`.
     pub job_id: JobId,
+    /// Owning `SessionId` resolved from this `Job`'s consumed input `Token`s.
+    pub session_id: SessionId,
     /// Owning `ScopeInstanceId`.
     pub scope: ScopeInstanceId,
     /// `RevisionId` active when this `Job` was created.

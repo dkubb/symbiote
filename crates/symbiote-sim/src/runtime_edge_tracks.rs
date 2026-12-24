@@ -780,7 +780,10 @@ fn record_replaced_orderer_fact(
         | Fact::SpliceRejected { .. }
         | Fact::AdmissionsPaused { .. }
         | Fact::AdmissionsResumed { .. }
-        | Fact::SteeringGuidanceQueued { .. } => {}
+        | Fact::SteeringGuidanceQueued { .. }
+        | Fact::SessionCompleted { .. }
+        | Fact::SessionCancelled { .. }
+        | Fact::ContextUpdated { .. } => {}
     }
 }
 

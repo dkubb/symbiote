@@ -1082,7 +1082,10 @@ fn finalize_concurrent_run<W: WorkerPort<String>>(
             | Fact::SpliceRejected { .. }
             | Fact::AdmissionsPaused { .. }
             | Fact::AdmissionsResumed { .. }
-            | Fact::SteeringGuidanceQueued { .. } => {}
+            | Fact::SteeringGuidanceQueued { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. } => {}
         }
     }
     let final_context_items = exit_tokens
@@ -1190,7 +1193,10 @@ where
         | Fact::SpliceRejected { .. }
         | Fact::AdmissionsPaused { .. }
         | Fact::AdmissionsResumed { .. }
-        | Fact::SteeringGuidanceQueued { .. } => {}
+        | Fact::SteeringGuidanceQueued { .. }
+        | Fact::SessionCompleted { .. }
+        | Fact::SessionCancelled { .. }
+        | Fact::ContextUpdated { .. } => {}
     }
     Ok(())
 }

@@ -6,7 +6,8 @@ use symbiote_adapter_cli::{
 };
 use symbiote_adapter_llm::{CostMicros, TokenUsage};
 use symbiote_event_log::{Accepted, EventId};
-use symbiote_kernel::{Fact, FailureKind, JobId, SessionId};
+use symbiote_kernel::{Fact, FailureKind, JobId, RevisionId, ScopeInstanceId, SessionId};
+use symbiote_petri::TransitionId;
 use symbiote_plan::{CompiledPlan, TaskBinding, TaskId};
 use symbiote_runtime::ReportDropCause;
 use symbiote_runtime::{CoordinatorSteeringState, SteeringGuidance};
@@ -133,36 +134,31 @@ pub fn format_fact_progress_ndjson_with_diagnostic(
             *job,
             *transition,
         ),
-        Fact::JobSubmitted { job, producer_descriptor_id, .. } => json!({
-            "format_version": format_version, "event": "job_submitted",
-            "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
-            "producer_descriptor_id": producer_descriptor_id
-                .as_ref()
-                .map(symbiote_kernel::ArtifactDigest::as_str),
-        }),
+        Fact::JobSubmitted { job, producer_descriptor_id, .. } => {
+            job_submitted_progress_json(&event_id, depth, *job, producer_descriptor_id.as_ref())
+        }
         Fact::JobRunning { job, .. } => {
             job_fact_progress_json("job_running", &event_id, depth, *job)
         }
         Fact::JobInDoubt { job, .. } => {
             job_fact_progress_json("job_in_doubt", &event_id, depth, *job)
         }
-        Fact::JobSucceeded { job, outcome, output_context_id, proposed_expansion, .. } => json!({
-            "format_version": format_version, "event": "job_succeeded",
-            "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
-            "outcome": outcome.as_inner(), "output_context_id": output_context_id.into_inner(),
-            "has_expansion": proposed_expansion.is_some(),
-        }),
+        Fact::JobSucceeded {
+            job,
+            outcome,
+            output_context_id: ctx,
+            proposed_expansion: exp,
+            ..
+        } => job_succeeded_progress_json(&event_id, depth, *job, *outcome, *ctx, exp.is_some()),
         Fact::JobFailed { job, reason, .. } => {
             format_job_failed_json(&event_id, depth, *job, *reason, failure_diagnostic)
         }
         Fact::JobCancelled { job, .. } => {
             job_fact_progress_json("job_cancelled", &event_id, depth, *job)
         }
-        Fact::JobRetried { superseded, replacement, .. } => json!({
-            "format_version": format_version, "event": "job_retried",
-            "event_id": event_id, "depth": depth,
-            "superseded_job_id": superseded.as_u64(), "replacement_job_id": replacement.as_u64(),
-        }),
+        Fact::JobRetried { superseded, replacement, .. } => {
+            job_retried_progress_json(&event_id, depth, *superseded, *replacement)
+        }
         Fact::CancelRequested { job, .. } => {
             job_fact_progress_json("cancel_requested", &event_id, depth, *job)
         }
@@ -175,33 +171,27 @@ pub fn format_fact_progress_ndjson_with_diagnostic(
         Fact::LateNotificationRecorded { job, .. } => {
             job_fact_progress_json("late_notification_recorded", &event_id, depth, *job)
         }
-        Fact::SpliceAdmitted { scope, new_revision, .. } => json!({
-            "format_version": format_version, "event": "splice_admitted",
-            "event_id": event_id, "depth": depth,
-            "scope_id": scope.as_u64(), "new_revision": new_revision.as_u64(),
-        }),
-        Fact::SpliceRejected { scope, reason, .. } => json!({
-            "format_version": format_version, "event": "splice_rejected",
-            "event_id": event_id, "depth": depth,
-            "scope_id": scope.as_u64(), "reason": reason.as_str(),
-        }),
-        Fact::CompositeEntered { parent_scope, child_scope, transition, .. } => json!({
-            "format_version": format_version, "event": "composite_entered",
-            "event_id": event_id, "depth": depth,
-            "parent_scope_id": parent_scope.as_u64(), "child_scope_id": child_scope.as_u64(),
-            "transition_id": transition.as_inner(),
-        }),
-        Fact::CompositeEntryRejected { parent_scope, transition, reason, .. } => json!({
-            "format_version": format_version, "event": "composite_entry_rejected",
-            "event_id": event_id, "depth": depth,
-            "parent_scope_id": parent_scope.as_u64(), "transition_id": transition.as_inner(),
-            "reason": reason.as_str(),
-        }),
-        Fact::CompositeExited { parent_scope, child_scope, .. } => json!({
-            "format_version": format_version, "event": "composite_exited",
-            "event_id": event_id, "depth": depth,
-            "parent_scope_id": parent_scope.as_u64(), "child_scope_id": child_scope.as_u64(),
-        }),
+        Fact::SpliceAdmitted { scope, new_revision, .. } => {
+            splice_admitted_progress_json(&event_id, depth, *scope, *new_revision)
+        }
+        Fact::SpliceRejected { scope, reason, .. } => {
+            splice_rejected_progress_json(&event_id, depth, *scope, *reason)
+        }
+        Fact::CompositeEntered { parent_scope, child_scope, transition, .. } => {
+            composite_entered_progress_json(
+                &event_id,
+                depth,
+                *parent_scope,
+                *child_scope,
+                *transition,
+            )
+        }
+        Fact::CompositeEntryRejected { parent_scope, transition, reason, .. } => {
+            composite_rejected_progress_json(&event_id, depth, *parent_scope, *transition, *reason)
+        }
+        Fact::CompositeExited { parent_scope, child_scope, .. } => {
+            composite_exited_progress_json(&event_id, depth, *parent_scope, *child_scope)
+        }
         Fact::AdmissionsPaused { .. } => {
             steering_fact_progress_json("admissions_paused", &event_id, depth, None)
         }
@@ -214,8 +204,168 @@ pub fn format_fact_progress_ndjson_with_diagnostic(
             depth,
             Some(guidance.as_str()),
         ),
+        Fact::SessionCompleted { session, head_context_id, .. } => {
+            session_completed_progress_json(&event_id, depth, *session, *head_context_id)
+        }
+        Fact::SessionCancelled { session, .. } => {
+            session_cancelled_progress_json(&event_id, depth, *session)
+        }
+        Fact::ContextUpdated { session, previous_head, context_id, .. } => {
+            context_updated_progress_json(&event_id, depth, *session, *previous_head, *context_id)
+        }
     };
     payload.to_string()
+}
+
+fn job_submitted_progress_json(
+    event_id: &str,
+    depth: u32,
+    job: JobId,
+    producer_descriptor_id: Option<&symbiote_kernel::ArtifactDigest>,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "job_submitted",
+        "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
+        "producer_descriptor_id": producer_descriptor_id.map(symbiote_kernel::ArtifactDigest::as_str),
+    })
+}
+
+fn job_retried_progress_json(
+    event_id: &str,
+    depth: u32,
+    superseded: JobId,
+    replacement: JobId,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "job_retried",
+        "event_id": event_id, "depth": depth,
+        "superseded_job_id": superseded.as_u64(), "replacement_job_id": replacement.as_u64(),
+    })
+}
+
+fn job_succeeded_progress_json(
+    event_id: &str,
+    depth: u32,
+    job: JobId,
+    outcome: symbiote_petri::GuardTag,
+    output_context_id: symbiote_context::ContextId,
+    has_expansion: bool,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "job_succeeded",
+        "event_id": event_id, "depth": depth, "job_id": job.as_u64(),
+        "outcome": outcome.as_inner(), "output_context_id": output_context_id.into_inner(),
+        "has_expansion": has_expansion,
+    })
+}
+
+fn splice_admitted_progress_json(
+    event_id: &str,
+    depth: u32,
+    scope: ScopeInstanceId,
+    new_revision: RevisionId,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "splice_admitted",
+        "event_id": event_id, "depth": depth,
+        "scope_id": scope.as_u64(), "new_revision": new_revision.as_u64(),
+    })
+}
+
+fn splice_rejected_progress_json(
+    event_id: &str,
+    depth: u32,
+    scope: ScopeInstanceId,
+    reason: symbiote_kernel::SpliceRejectionReason,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "splice_rejected",
+        "event_id": event_id, "depth": depth,
+        "scope_id": scope.as_u64(), "reason": reason.as_str(),
+    })
+}
+
+fn composite_entered_progress_json(
+    event_id: &str,
+    depth: u32,
+    parent_scope: ScopeInstanceId,
+    child_scope: ScopeInstanceId,
+    transition: TransitionId,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "composite_entered",
+        "event_id": event_id, "depth": depth,
+        "parent_scope_id": parent_scope.as_u64(), "child_scope_id": child_scope.as_u64(),
+        "transition_id": transition.as_inner(),
+    })
+}
+
+fn composite_rejected_progress_json(
+    event_id: &str,
+    depth: u32,
+    parent_scope: ScopeInstanceId,
+    transition: TransitionId,
+    reason: symbiote_kernel::CompositeEntryRejectionReason,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "composite_entry_rejected",
+        "event_id": event_id, "depth": depth,
+        "parent_scope_id": parent_scope.as_u64(), "transition_id": transition.as_inner(),
+        "reason": reason.as_str(),
+    })
+}
+
+fn composite_exited_progress_json(
+    event_id: &str,
+    depth: u32,
+    parent_scope: ScopeInstanceId,
+    child_scope: ScopeInstanceId,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "composite_exited",
+        "event_id": event_id, "depth": depth,
+        "parent_scope_id": parent_scope.as_u64(), "child_scope_id": child_scope.as_u64(),
+    })
+}
+
+fn session_completed_progress_json(
+    event_id: &str,
+    depth: u32,
+    session: symbiote_kernel::SessionId,
+    head_context_id: symbiote_context::ContextId,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "session_completed",
+        "event_id": event_id, "depth": depth,
+        "session_id": session.as_u64(), "head_context_id": head_context_id.as_u64(),
+    })
+}
+
+fn session_cancelled_progress_json(
+    event_id: &str,
+    depth: u32,
+    session: symbiote_kernel::SessionId,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "session_cancelled",
+        "event_id": event_id, "depth": depth, "session_id": session.as_u64(),
+    })
+}
+
+fn context_updated_progress_json(
+    event_id: &str,
+    depth: u32,
+    session: symbiote_kernel::SessionId,
+    previous_head: symbiote_context::ContextId,
+    context_id: symbiote_context::ContextId,
+) -> Value {
+    json!({
+        "format_version": CliOutputFormatVersion::CURRENT.as_u8(), "event": "context_updated",
+        "event_id": event_id, "depth": depth,
+        "session_id": session.as_u64(),
+        "previous_head": previous_head.as_u64(),
+        "context_id": context_id.as_u64(),
+    })
 }
 
 /// Format one `Accepted` [`Fact`] as a single-line NDJSON progress notification.

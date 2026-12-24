@@ -7,6 +7,7 @@ use symbiote_context::Context;
 use symbiote_event_log::EventCapacity;
 use symbiote_kernel::{
     ArtifactDigest, CapabilityId, ExecutionView, Fact, JobId, JobPhase, ScopeInstanceId, SessionId,
+    SessionRecord,
 };
 use symbiote_petri::TransitionId;
 use symbiote_runtime::{
@@ -303,13 +304,56 @@ impl Deref for JobStatusList {
     }
 }
 
+/// Bounded canonical ascending collection of [`SessionRecord`] entries (`0..=MAX_STATUS_JOBS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionRecordList {
+    inner: BoundedList<SessionRecord, MAX_STATUS_JOBS>,
+}
+
+impl SessionRecordList {
+    /// Validate and wrap per-session records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BoundedListError`] if `items.len() > MAX_STATUS_JOBS`.
+    pub fn try_new(items: Vec<SessionRecord>) -> Result<Self, BoundedListError> {
+        BoundedList::try_new(items).map(|inner| Self { inner })
+    }
+
+    /// Construct a [`SessionRecordList`] directly from replayed sessions proven to stay
+    /// within `EventCapacity::MAX == MAX_STATUS_JOBS` (`65_536`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_proven_bounded(items: Vec<SessionRecord>) -> Self {
+        Self { inner: BoundedList::from_proven_bounded(items) }
+    }
+
+    /// Borrow the validated [`SessionRecord`] slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[SessionRecord] {
+        self.inner.as_slice()
+    }
+}
+
+impl Deref for SessionRecordList {
+    type Target = [SessionRecord];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 /// Read-only snapshot summary returned by [`inspect_session_status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStatusSummary {
     /// Inspected durable `Session` directory path.
     pub state_dir: StateDirPath,
-    /// Replayed `SessionId`, or `None` if no `SessionStarted` `Fact` exists yet.
+    /// Primary replayed `SessionId`, or `None` if no `SessionStarted` `Fact` exists yet.
     pub session_id: Option<SessionId>,
+    /// Bounded per-`Session` records in ascending `SessionId` order for multi-session nets.
+    pub sessions: SessionRecordList,
     /// Derived [`StatusDisposition`] (`NotStarted`, `Active`, `InDoubt`, `Completed`, `Stuck`, `Idle`, or `Corrupt`).
     pub disposition: StatusDisposition,
     /// Whether `ContextStore` verification succeeded or fell back to `ExecutionState::replay`.
@@ -537,7 +581,7 @@ pub(crate) fn classify_capacity_progress(
         SessionDisposition::Blocked(_) => CapacityProgressState::BlockedByAdmitted,
         SessionDisposition::Stuck(_) => CapacityProgressState::Stuck,
         SessionDisposition::Waiting => {
-            if view.is_root_exited() && view.is_all_scopes_drained() {
+            if view.is_root_exited() {
                 CapacityProgressState::Completed
             } else {
                 CapacityProgressState::Idle
@@ -771,7 +815,6 @@ fn collect_job_summaries<A: ArtifactStore>(
             _ => {}
         }
     }
-    let session_id = view.session_id();
     let mut jobs = Vec::with_capacity(job_ids.len());
     for job_id in job_ids {
         if let Some(record) = view.job(job_id) {
@@ -788,7 +831,7 @@ fn collect_job_summaries<A: ArtifactStore>(
                     for (witness_id, digest) in raw {
                         resolved.push(load_reconcile_rationale_artifact(
                             store,
-                            session_id,
+                            Some(record.session_id),
                             job_id,
                             *witness_id,
                             digest,
@@ -900,6 +943,9 @@ pub fn inspect_session_status(state_dir: &StateDirPath) -> Result<SessionStatusS
     Ok(SessionStatusSummary {
         state_dir: state_dir.clone(),
         session_id: view.session_id(),
+        sessions: SessionRecordList::from_proven_bounded(
+            view.sessions().into_iter().cloned().collect(),
+        ),
         disposition,
         context_status,
         context_warning: validated.context_warning(),

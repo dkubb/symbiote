@@ -831,3 +831,127 @@ mod job_doubt {
         assert_eq!(checked, Some(()));
     }
 }
+
+mod check_session_transition {
+    use super::super::{SessionAction, check_session_transition};
+    use crate::domain::SessionStatus;
+
+    #[test]
+    fn transitions_only_from_active_and_absorbs_terminal_statuses() {
+        assert_eq!(
+            check_session_transition(SessionStatus::Active, true, SessionAction::Complete),
+            Some(SessionStatus::Completed)
+        );
+        assert_eq!(
+            check_session_transition(SessionStatus::Active, false, SessionAction::Complete),
+            None
+        );
+        assert_eq!(
+            check_session_transition(SessionStatus::Active, false, SessionAction::Cancel),
+            Some(SessionStatus::Cancelled)
+        );
+        assert_eq!(
+            check_session_transition(SessionStatus::Active, true, SessionAction::Cancel),
+            Some(SessionStatus::Cancelled)
+        );
+        for terminal in [SessionStatus::Completed, SessionStatus::Cancelled] {
+            for ready in [false, true] {
+                assert_eq!(
+                    check_session_transition(terminal, ready, SessionAction::Complete),
+                    None
+                );
+                assert_eq!(check_session_transition(terminal, ready, SessionAction::Cancel), None);
+            }
+        }
+    }
+}
+
+mod check_session_admission_allowed {
+    use super::super::check_session_admission_allowed;
+    use crate::domain::{CoordinatorSteeringState, SessionStatus};
+
+    #[test]
+    fn requires_active_session_and_running_global_and_session_steering() {
+        assert!(check_session_admission_allowed(
+            CoordinatorSteeringState::Running,
+            CoordinatorSteeringState::Running,
+            SessionStatus::Active,
+        ));
+        assert!(!check_session_admission_allowed(
+            CoordinatorSteeringState::Running,
+            CoordinatorSteeringState::Running,
+            SessionStatus::Completed,
+        ));
+        assert!(!check_session_admission_allowed(
+            CoordinatorSteeringState::Running,
+            CoordinatorSteeringState::Running,
+            SessionStatus::Cancelled,
+        ));
+        assert!(!check_session_admission_allowed(
+            CoordinatorSteeringState::Paused,
+            CoordinatorSteeringState::Running,
+            SessionStatus::Active,
+        ));
+        assert!(!check_session_admission_allowed(
+            CoordinatorSteeringState::Running,
+            CoordinatorSteeringState::Paused,
+            SessionStatus::Active,
+        ));
+    }
+}
+
+mod check_context_ownership {
+    use super::super::check_context_ownership;
+    use crate::domain::SessionId;
+
+    #[test]
+    fn allows_unclaimed_or_same_owner_and_rejects_foreign_owner() {
+        let s1 = SessionId::const_new::<1>();
+        let s2 = SessionId::const_new::<2>();
+        assert!(check_context_ownership(None, s1));
+        assert!(check_context_ownership(Some(s1), s1));
+        assert!(!check_context_ownership(Some(s1), s2));
+    }
+}
+
+mod check_same_session_tokens {
+    use super::super::check_same_session_tokens;
+    use crate::domain::SessionId;
+
+    #[test]
+    fn returns_true_iff_two_session_ids_match() {
+        let s1 = SessionId::const_new::<1>();
+        let s2 = SessionId::const_new::<2>();
+        assert!(check_same_session_tokens(s1, s1));
+        assert!(check_same_session_tokens(s2, s2));
+        assert!(!check_same_session_tokens(s1, s2));
+        assert!(!check_same_session_tokens(s2, s1));
+    }
+}
+
+mod should_advance_session_head {
+    use symbiote_event_log::{CausalDepth, EventId};
+
+    use super::super::should_advance_session_head;
+
+    #[test]
+    fn compares_lexicographically_by_depth_then_producer_then_seq() {
+        let checked = (|| -> Option<()> {
+            let e1 = EventId::try_new(1, 1).ok()?;
+            let e2 = EventId::try_new(1, 2).ok()?;
+            let e_p2 = EventId::try_new(2, 1).ok()?;
+            let d0 = CausalDepth::ZERO;
+            let d1 = CausalDepth::try_new(1).ok()?;
+
+            assert!(!should_advance_session_head(d0, e1, d0, e1));
+            assert!(should_advance_session_head(d0, e1, d1, e1));
+            assert!(!should_advance_session_head(d1, e1, d0, e2));
+            assert!(should_advance_session_head(d0, e1, d0, e2));
+            assert!(!should_advance_session_head(d0, e2, d0, e1));
+            assert!(should_advance_session_head(d0, e1, d0, e_p2));
+            assert!(!should_advance_session_head(d0, e_p2, d0, e2));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}

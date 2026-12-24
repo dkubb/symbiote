@@ -1,15 +1,15 @@
 //! Verus-verified lifecycle transition laws and revision ordering proofs for `symbiote-kernel`.
 
 use symbiote_context::MAX_CONTEXT_ITEMS;
-use symbiote_event_log::{EventCapacity, EventId};
+use symbiote_event_log::{CausalDepth, EventCapacity, EventId};
 use symbiote_petri::GuardTag;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::{Seq, SpecNeg, int, nat, old};
+use vstd::prelude::{Map, Seq, SpecNeg, int, nat, old};
 
 use crate::domain::{
     CoordinatorSteeringState, EpochMillis, ExpansionState, FailureKind, JobLifecycle, JobPhase,
     LateNotificationCount, MAX_PENDING_STEERING_GUIDANCE, RetryEvidenceCount, RevisionId,
-    ScopeOutputState, SessionLateNotificationCount, SpliceAdmissibility,
+    ScopeOutputState, SessionId, SessionLateNotificationCount, SessionStatus, SpliceAdmissibility,
 };
 
 const _: () = assert!(KERNEL_MAX_CONTEXT_ITEMS == MAX_CONTEXT_ITEMS);
@@ -2811,6 +2811,478 @@ verin::verus! {
             in_doubt_count <= KERNEL_MAX_EVENTS,
     {
         lemma_jobs_bounded_by_events(job_deltas);
+    }
+
+    // =========================================================================
+    // Multi-Session Colored Petri Net laws, reverse lookup, and head confluence
+    // =========================================================================
+
+    /// Closed lifecycle transition input targeting one [`SessionStatus`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum SessionAction {
+        /// Complete an `Active` `Session` after its root `exit` `Token` arrives and all work drains.
+        Complete,
+        /// Cancel an `Active` `Session` while isolating sibling `Session`s.
+        Cancel,
+    }
+
+    /// Canonical specification of valid [`SessionStatus`] transitions.
+    pub open spec fn spec_session_transition(
+        current: SessionStatus,
+        ready_to_complete: bool,
+        action: SessionAction,
+    ) -> Option<SessionStatus> {
+        match (current, action) {
+            (SessionStatus::Active, SessionAction::Complete) if ready_to_complete => {
+                Some(SessionStatus::Completed)
+            }
+            (SessionStatus::Active, SessionAction::Cancel) => Some(SessionStatus::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// Executable Verus-verified [`SessionStatus`] transition check.
+    #[inline]
+    #[must_use]
+    pub const fn check_session_transition(
+        current: SessionStatus,
+        ready_to_complete: bool,
+        action: SessionAction,
+    ) -> (out: Option<SessionStatus>)
+        ensures
+            out == spec_session_transition(current, ready_to_complete, action),
+            out matches Some(next) ==> (!next.spec_is_active() && current.spec_is_active()),
+            !current.spec_is_active() ==> out is None,
+            (action == SessionAction::Complete && !ready_to_complete) ==> out is None,
+    {
+        match (current, action) {
+            (SessionStatus::Active, SessionAction::Complete) if ready_to_complete => {
+                Some(SessionStatus::Completed)
+            }
+            (SessionStatus::Active, SessionAction::Cancel) => Some(SessionStatus::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// Prove that terminal [`SessionStatus`] states (`Completed` and `Cancelled`) are absorbing
+    /// and that completion strictly requires `ready_to_complete`.
+    pub proof fn lemma_session_terminal_is_absorbing(
+        current: SessionStatus,
+        ready_to_complete: bool,
+        action: SessionAction,
+    )
+        ensures
+            !current.spec_is_active()
+                ==> spec_session_transition(current, ready_to_complete, action) is None,
+            !ready_to_complete
+                ==> spec_session_transition(current, ready_to_complete, SessionAction::Complete)
+                    is None,
+    {
+    }
+
+    /// Canonical specification of whether a `Job` belonging to a `Session` may be admitted.
+    pub open spec fn spec_session_admission_allowed(
+        global_steering: CoordinatorSteeringState,
+        session_steering: CoordinatorSteeringState,
+        session_status: SessionStatus,
+    ) -> bool {
+        global_steering.spec_allows_admissions()
+            && session_steering.spec_allows_admissions()
+            && session_status.spec_is_active()
+    }
+
+    /// Executable Verus-verified check governing whether a `Job` in a `Session` may be submitted.
+    #[inline]
+    #[must_use]
+    pub const fn check_session_admission_allowed(
+        global_steering: CoordinatorSteeringState,
+        session_steering: CoordinatorSteeringState,
+        session_status: SessionStatus,
+    ) -> (out: bool)
+        ensures
+            out == spec_session_admission_allowed(global_steering, session_steering, session_status),
+    {
+        global_steering.allows_admissions()
+            && session_steering.allows_admissions()
+            && session_status.is_active()
+    }
+
+    /// Prove per-`Session` pause and cancellation isolation: pausing or cancelling one `Session`
+    /// never blocks admissions for an `Active`, unpaused sibling `Session` when global steering runs.
+    pub proof fn lemma_session_isolation_admission(
+        paused_or_cancelled_steering: CoordinatorSteeringState,
+        paused_or_cancelled_status: SessionStatus,
+    )
+        requires
+            !paused_or_cancelled_steering.spec_allows_admissions()
+                || !paused_or_cancelled_status.spec_is_active(),
+        ensures
+            !spec_session_admission_allowed(
+                CoordinatorSteeringState::Running,
+                paused_or_cancelled_steering,
+                paused_or_cancelled_status,
+            ),
+            spec_session_admission_allowed(
+                CoordinatorSteeringState::Running,
+                CoordinatorSteeringState::Running,
+                SessionStatus::Active,
+            ),
+    {
+    }
+
+    /// Specification predicate: `ContextId` ownership check allowing fresh or same-`Session` reuse.
+    pub open spec fn spec_context_ownership_valid(
+        existing_owner: Option<SessionId>,
+        requester: SessionId,
+    ) -> bool {
+        match existing_owner {
+            None => true,
+            Some(owner) => owner@ == requester@,
+        }
+    }
+
+    /// Executable Verus-verified check ensuring every `ContextId` belongs to at most one `SessionId`.
+    #[inline]
+    #[must_use]
+    pub const fn check_context_ownership(
+        existing_owner: Option<SessionId>,
+        requester: SessionId,
+    ) -> (out: bool)
+        ensures
+            out == spec_context_ownership_valid(existing_owner, requester),
+    {
+        match existing_owner {
+            None => true,
+            Some(owner) => owner.as_u64() == requester.as_u64(),
+        }
+    }
+
+    /// Specification predicate: `true` iff two tokens belong to the same `SessionId`.
+    pub open spec fn spec_same_session_tokens(first: SessionId, candidate: SessionId) -> bool {
+        first@ == candidate@
+    }
+
+    /// Executable Verus-verified check preventing cross-`Session` token synchronization on a `Transition`.
+    #[inline]
+    #[must_use]
+    pub const fn check_same_session_tokens(first: SessionId, candidate: SessionId) -> (out: bool)
+        ensures
+            out == spec_same_session_tokens(first, candidate),
+    {
+        first.as_u64() == candidate.as_u64()
+    }
+
+    /// Spec equality on `(CausalDepth, EventId)` session-head stamps.
+    pub open spec fn spec_head_stamp_eq(
+        a_depth: CausalDepth,
+        a_event: EventId,
+        b_depth: CausalDepth,
+        b_event: EventId,
+    ) -> bool {
+        a_depth@ == b_depth@ && spec_event_ids_match(a_event, b_event)
+    }
+
+    /// Strict lexicographic total order on `(CausalDepth, ProducerId, LocalSeq)` stamps
+    /// governing confluent `Session` head `ContextId` selection.
+    pub open spec fn spec_head_stamp_gt(
+        cand_depth: CausalDepth,
+        cand_event: EventId,
+        cur_depth: CausalDepth,
+        cur_event: EventId,
+    ) -> bool {
+        cand_depth@ > cur_depth@
+            || (cand_depth@ == cur_depth@
+                && cand_event.spec_producer() > cur_event.spec_producer())
+            || (cand_depth@ == cur_depth@
+                && cand_event.spec_producer() == cur_event.spec_producer()
+                && cand_event.spec_seq() > cur_event.spec_seq())
+    }
+
+    /// Return `true` iff `(cand_depth, cand_event)` strictly dominates `(cur_depth, cur_event)`
+    /// in the confluent session-head join-semilattice.
+    #[inline]
+    #[must_use]
+    pub const fn should_advance_session_head(
+        cur_depth: CausalDepth,
+        cur_event: EventId,
+        cand_depth: CausalDepth,
+        cand_event: EventId,
+    ) -> (out: bool)
+        ensures
+            out == spec_head_stamp_gt(cand_depth, cand_event, cur_depth, cur_event),
+    {
+        if cand_depth.as_u16() != cur_depth.as_u16() {
+            cand_depth.as_u16() > cur_depth.as_u16()
+        } else if *cand_event.producer() != *cur_event.producer() {
+            *cand_event.producer() > *cur_event.producer()
+        } else {
+            *cand_event.seq() > *cur_event.seq()
+        }
+    }
+
+    /// Spec join-semilattice update for a `Session`'s `(CausalDepth, EventId, ContextId)` head.
+    pub open spec fn spec_join_head(
+        cur: (CausalDepth, EventId, nat),
+        cand: (CausalDepth, EventId, nat),
+    ) -> (CausalDepth, EventId, nat) {
+        if spec_head_stamp_gt(cand.0, cand.1, cur.0, cur.1) {
+            cand
+        } else {
+            cur
+        }
+    }
+
+    /// Prove that `spec_head_stamp_gt` is irreflexive.
+    pub proof fn lemma_head_stamp_irreflexive(depth: CausalDepth, event: EventId)
+        ensures
+            !spec_head_stamp_gt(depth, event, depth, event),
+    {
+    }
+
+    /// Prove that `spec_head_stamp_gt` is asymmetric.
+    pub proof fn lemma_head_stamp_asymmetric(
+        a_depth: CausalDepth,
+        a_event: EventId,
+        b_depth: CausalDepth,
+        b_event: EventId,
+    )
+        requires
+            spec_head_stamp_gt(a_depth, a_event, b_depth, b_event),
+        ensures
+            !spec_head_stamp_gt(b_depth, b_event, a_depth, a_event),
+    {
+    }
+
+    /// Prove that `spec_head_stamp_gt` is transitive.
+    pub proof fn lemma_head_stamp_transitive(
+        a_depth: CausalDepth,
+        a_event: EventId,
+        b_depth: CausalDepth,
+        b_event: EventId,
+        c_depth: CausalDepth,
+        c_event: EventId,
+    )
+        requires
+            spec_head_stamp_gt(a_depth, a_event, b_depth, b_event),
+            spec_head_stamp_gt(b_depth, b_event, c_depth, c_event),
+        ensures
+            spec_head_stamp_gt(a_depth, a_event, c_depth, c_event),
+    {
+    }
+
+    /// Prove that `spec_head_stamp_gt` strictly orders any two distinct stamps.
+    pub proof fn lemma_head_stamp_total(
+        a_depth: CausalDepth,
+        a_event: EventId,
+        b_depth: CausalDepth,
+        b_event: EventId,
+    )
+        requires
+            !spec_head_stamp_eq(a_depth, a_event, b_depth, b_event),
+        ensures
+            spec_head_stamp_gt(a_depth, a_event, b_depth, b_event)
+                || spec_head_stamp_gt(b_depth, b_event, a_depth, a_event),
+    {
+    }
+
+    /// Prove that applying two distinct concurrent head updates in either replay order
+    /// yields the identical `Session` head `ContextId` (causal replay confluence).
+    pub proof fn lemma_head_join_commutative(
+        base: (CausalDepth, EventId, nat),
+        a: (CausalDepth, EventId, nat),
+        b: (CausalDepth, EventId, nat),
+    )
+        requires
+            !spec_head_stamp_eq(a.0, a.1, b.0, b.1),
+        ensures
+            spec_join_head(spec_join_head(base, a), b)
+                == spec_join_head(spec_join_head(base, b), a),
+    {
+    }
+
+    /// Prove that any strictly deeper causal descendant unconditionally advances `Session` head.
+    pub proof fn lemma_head_causal_monotonicity(
+        parent: (CausalDepth, EventId, nat),
+        child: (CausalDepth, EventId, nat),
+    )
+        requires
+            child.0@ > parent.0@,
+        ensures
+            spec_join_head(parent, child) == child,
+    {
+    }
+
+    /// Formal model invariant linking every `SessionRecord`'s `head: ContextId` and every
+    /// registered `ContextId -> SessionId` reverse lookup in a multi-session Petri net.
+    pub open spec fn spec_session_registry_invariant(
+        sessions: Map<nat, (SessionStatus, nat)>,
+        ctx_to_session: Map<nat, nat>,
+    ) -> bool {
+        (forall|sid: nat|
+            #[trigger] sessions.dom().contains(sid) ==> (
+                ctx_to_session.dom().contains(sessions[sid].1)
+                && ctx_to_session[sessions[sid].1] == sid
+            ))
+        && (forall|cid: nat|
+            #[trigger] ctx_to_session.dom().contains(cid) ==> (
+                sessions.dom().contains(ctx_to_session[cid])
+            ))
+    }
+
+    /// Prove that an empty multi-session registry satisfies [`spec_session_registry_invariant`].
+    pub proof fn lemma_session_registry_empty_valid()
+        ensures
+            spec_session_registry_invariant(
+                Map::<nat, (SessionStatus, nat)>::empty(),
+                Map::<nat, nat>::empty(),
+            ),
+    {
+    }
+
+    /// Prove that starting a fresh `Session` with an unowned initial `ContextId` preserves
+    /// [`spec_session_registry_invariant`] and leaves every existing `Session` and reverse lookup untouched.
+    pub proof fn lemma_session_registry_start_preserves_inv(
+        sessions: Map<nat, (SessionStatus, nat)>,
+        ctx_to_session: Map<nat, nat>,
+        sid: nat,
+        initial_ctx: nat,
+    )
+        requires
+            spec_session_registry_invariant(sessions, ctx_to_session),
+            !sessions.dom().contains(sid),
+            !ctx_to_session.dom().contains(initial_ctx),
+        ensures
+            ({
+                let next_sessions = sessions.insert(sid, (SessionStatus::Active, initial_ctx));
+                let next_ctx = ctx_to_session.insert(initial_ctx, sid);
+                spec_session_registry_invariant(next_sessions, next_ctx)
+                    && next_ctx[initial_ctx] == sid
+                    && forall|other: nat|
+                        #[trigger] sessions.dom().contains(other)
+                            ==> next_sessions[other] == sessions[other]
+            }),
+    {
+        let next_sessions = sessions.insert(sid, (SessionStatus::Active, initial_ctx));
+        let next_ctx = ctx_to_session.insert(initial_ctx, sid);
+        assert forall|s: nat| #[trigger] next_sessions.dom().contains(s) implies (
+            next_ctx.dom().contains(next_sessions[s].1) && next_ctx[next_sessions[s].1] == s
+        ) by {
+            if s != sid {
+                assert(sessions.dom().contains(s));
+                let existing_head = sessions[s].1;
+                assert(ctx_to_session.dom().contains(existing_head));
+                assert(existing_head != initial_ctx);
+            }
+        };
+        assert forall|c: nat| #[trigger] next_ctx.dom().contains(c) implies (
+            next_sessions.dom().contains(next_ctx[c])
+        ) by {
+            if c != initial_ctx {
+                assert(ctx_to_session.dom().contains(c));
+                assert(sessions.dom().contains(ctx_to_session[c]));
+            }
+        };
+    }
+
+    /// Prove that registering a fresh or self-owned `ContextId` and advancing `sid`'s head
+    /// preserves [`spec_session_registry_invariant`] without disturbing any sibling `Session`.
+    pub proof fn lemma_session_registry_advance_head_preserves_inv(
+        sessions: Map<nat, (SessionStatus, nat)>,
+        ctx_to_session: Map<nat, nat>,
+        sid: nat,
+        new_ctx: nat,
+        advance_head: bool,
+    )
+        requires
+            spec_session_registry_invariant(sessions, ctx_to_session),
+            sessions.dom().contains(sid),
+            !ctx_to_session.dom().contains(new_ctx) || ctx_to_session[new_ctx] == sid,
+        ensures
+            ({
+                let next_ctx = ctx_to_session.insert(new_ctx, sid);
+                let next_head = if advance_head { new_ctx } else { sessions[sid].1 };
+                let next_sessions = sessions.insert(sid, (sessions[sid].0, next_head));
+                spec_session_registry_invariant(next_sessions, next_ctx)
+                    && next_ctx[new_ctx] == sid
+                    && next_ctx[next_sessions[sid].1] == sid
+                    && forall|other: nat|
+                        #[trigger] sessions.dom().contains(other) && other != sid
+                            ==> next_sessions[other] == sessions[other]
+            }),
+    {
+        let next_ctx = ctx_to_session.insert(new_ctx, sid);
+        let next_head = if advance_head { new_ctx } else { sessions[sid].1 };
+        let next_sessions = sessions.insert(sid, (sessions[sid].0, next_head));
+        assert forall|s: nat| #[trigger] next_sessions.dom().contains(s) implies (
+            next_ctx.dom().contains(next_sessions[s].1) && next_ctx[next_sessions[s].1] == s
+        ) by {
+            if s != sid {
+                assert(sessions.dom().contains(s));
+                let other_head = sessions[s].1;
+                assert(ctx_to_session.dom().contains(other_head));
+                assert(ctx_to_session[other_head] == s);
+                assert(other_head != new_ctx);
+            } else if !advance_head {
+                let old_head = sessions[sid].1;
+                assert(ctx_to_session.dom().contains(old_head));
+                assert(ctx_to_session[old_head] == sid);
+            }
+        };
+        assert forall|c: nat| #[trigger] next_ctx.dom().contains(c) implies (
+            next_sessions.dom().contains(next_ctx[c])
+        ) by {
+            if c != new_ctx {
+                assert(ctx_to_session.dom().contains(c));
+                assert(sessions.dom().contains(ctx_to_session[c]));
+            }
+        };
+    }
+
+    /// Prove that completing or cancelling one `Session` preserves [`spec_session_registry_invariant`]
+    /// and leaves every sibling `Session`'s status, head, and context ownership intact.
+    pub proof fn lemma_session_registry_status_transition_preserves_inv(
+        sessions: Map<nat, (SessionStatus, nat)>,
+        ctx_to_session: Map<nat, nat>,
+        sid: nat,
+        next_status: SessionStatus,
+    )
+        requires
+            spec_session_registry_invariant(sessions, ctx_to_session),
+            sessions.dom().contains(sid),
+        ensures
+            ({
+                let next_sessions = sessions.insert(sid, (next_status, sessions[sid].1));
+                spec_session_registry_invariant(next_sessions, ctx_to_session)
+                    && forall|other: nat|
+                        #[trigger] sessions.dom().contains(other) && other != sid
+                            ==> next_sessions[other] == sessions[other]
+            }),
+    {
+        let next_sessions = sessions.insert(sid, (next_status, sessions[sid].1));
+        assert forall|s: nat| #[trigger] next_sessions.dom().contains(s) implies (
+            ctx_to_session.dom().contains(next_sessions[s].1)
+                && ctx_to_session[next_sessions[s].1] == s
+        ) by {
+            assert(sessions.dom().contains(s));
+        };
+        assert forall|c: nat| #[trigger] ctx_to_session.dom().contains(c) implies (
+            next_sessions.dom().contains(ctx_to_session[c])
+        ) by {
+            assert(sessions.dom().contains(ctx_to_session[c]));
+        };
+    }
+
+    /// Prove that registered `Session` count never exceeds accepted event count
+    /// (`<= KERNEL_MAX_EVENTS = 65_536`).
+    pub proof fn lemma_sessions_bounded_by_events(session_deltas: Seq<nat>)
+        requires
+            session_deltas.len() <= KERNEL_MAX_EVENTS,
+            forall|i: int| 0 <= i < session_deltas.len() ==> (#[trigger] session_deltas[i]) <= 1nat,
+        ensures
+            spec_step_sum(session_deltas) <= session_deltas.len(),
+            spec_step_sum(session_deltas) <= KERNEL_MAX_EVENTS,
+    {
+        lemma_unit_step_sum_bounded(session_deltas);
     }
 
     // =========================================================================

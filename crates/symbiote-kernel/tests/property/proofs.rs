@@ -491,3 +491,131 @@ mod check_steering_transition {
         }
     }
 }
+
+mod check_session_transition {
+    use proptest::prelude::*;
+
+    use super::super::{SessionAction, check_session_transition};
+    use crate::domain::SessionStatus;
+
+    proptest! {
+        #[test]
+        fn active_transitions_and_terminal_absorbs(
+            status_idx in 0usize..SessionStatus::members().len(),
+            ready_to_complete in any::<bool>(),
+            is_complete in any::<bool>(),
+        ) {
+            let status = SessionStatus::members()[status_idx];
+            let action = if is_complete { SessionAction::Complete } else { SessionAction::Cancel };
+            let next = check_session_transition(status, ready_to_complete, action);
+            match (status, action) {
+                (SessionStatus::Active, SessionAction::Complete) if ready_to_complete => {
+                    prop_assert_eq!(next, Some(SessionStatus::Completed));
+                }
+                (SessionStatus::Active, SessionAction::Cancel) => {
+                    prop_assert_eq!(next, Some(SessionStatus::Cancelled));
+                }
+                _ => prop_assert_eq!(next, None),
+            }
+        }
+    }
+}
+
+mod check_session_admission_allowed {
+    use proptest::prelude::*;
+
+    use super::super::check_session_admission_allowed;
+    use crate::domain::{CoordinatorSteeringState, SessionStatus};
+
+    proptest! {
+        #[test]
+        fn matches_conjunction_of_active_and_running_states(
+            status_idx in 0usize..SessionStatus::members().len(),
+            global_idx in 0usize..CoordinatorSteeringState::members().len(),
+            sess_idx in 0usize..CoordinatorSteeringState::members().len(),
+        ) {
+            let status = SessionStatus::members()[status_idx];
+            let global = CoordinatorSteeringState::members()[global_idx];
+            let sess = CoordinatorSteeringState::members()[sess_idx];
+            prop_assert_eq!(
+                check_session_admission_allowed(global, sess, status),
+                global.allows_admissions() && sess.allows_admissions() && status.is_active()
+            );
+        }
+    }
+}
+
+mod check_context_ownership {
+    use proptest::prelude::*;
+
+    use super::super::check_context_ownership;
+    use crate::domain::SessionId;
+
+    proptest! {
+        #[test]
+        fn allows_none_or_matching_owner(
+            existing_raw in prop::option::of(1u64..=100),
+            requester_raw in 1u64..=100,
+        ) {
+            if let Some(requester) = SessionId::try_from_u64(requester_raw) {
+                let existing = existing_raw.and_then(SessionId::try_from_u64);
+                prop_assert_eq!(
+                    check_context_ownership(existing, requester),
+                    existing.is_none_or(|owner| owner == requester)
+                );
+            }
+        }
+    }
+}
+
+mod check_same_session_tokens {
+    use proptest::prelude::*;
+
+    use super::super::check_same_session_tokens;
+    use crate::domain::SessionId;
+
+    proptest! {
+        #[test]
+        fn returns_true_iff_session_ids_are_equal(
+            a_raw in 1u64..=16,
+            b_raw in 1u64..=16,
+        ) {
+            if let (Some(a), Some(b)) = (SessionId::try_from_u64(a_raw), SessionId::try_from_u64(b_raw)) {
+                prop_assert_eq!(check_same_session_tokens(a, b), a == b);
+            }
+        }
+    }
+}
+
+mod should_advance_session_head {
+    use proptest::prelude::*;
+    use symbiote_event_log::{CausalDepth, EventId};
+
+    use super::super::should_advance_session_head;
+
+    proptest! {
+        #[test]
+        fn forms_strict_total_order_and_commutative_join(
+            d1 in 0u16..=4,
+            p1 in 1u16..=3,
+            s1 in 1u64..=4,
+            d2 in 0u16..=4,
+            p2 in 1u16..=3,
+            s2 in 1u64..=4,
+        ) {
+            if let (Ok(depth1), Ok(ev1), Ok(depth2), Ok(ev2)) = (
+                CausalDepth::try_new(d1),
+                EventId::try_new(p1, s1),
+                CausalDepth::try_new(d2),
+                EventId::try_new(p2, s2),
+            ) {
+                let ab = should_advance_session_head(depth1, ev1, depth2, ev2);
+                let ba = should_advance_session_head(depth2, ev2, depth1, ev1);
+                let equal = (d1, p1, s1) == (d2, p2, s2);
+                prop_assert_eq!(ab, (d2, p2, s2) > (d1, p1, s1));
+                prop_assert!(!(ab && ba));
+                prop_assert_eq!(!ab && !ba, equal);
+            }
+        }
+    }
+}

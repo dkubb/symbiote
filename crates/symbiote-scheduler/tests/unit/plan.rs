@@ -26,6 +26,7 @@ fn summary(job_id: u64, capability: u16, depth: u16) -> CreatedJobSummary {
     assert!(depth_res.is_ok(), "invalid test CausalDepth({depth}): {depth_res:?}");
     CreatedJobSummary {
         job_id: job_res.unwrap_or(JobId::const_new::<1>()),
+        session_id: symbiote_kernel::SessionId::const_new::<1>(),
         scope: ROOT_SCOPE_ID,
         revision: INITIAL_REVISION_ID,
         transition: TransitionId::const_new::<1>(),
@@ -103,6 +104,7 @@ mod unmatched_token_batch {
 
         if let Ok(eid) = EventId::try_new(1, 1) {
             let tok0 = UnmatchedDataToken {
+                session_id: symbiote_kernel::SessionId::const_new::<1>(),
                 scope: ROOT_SCOPE_ID,
                 place: PlaceId::const_new::<1>(),
                 token_index: 0,
@@ -155,6 +157,7 @@ mod session_disposition {
                         let blocked = SessionDisposition::Blocked(counts);
                         assert_eq!(blocked.kind(), DispositionKind::Blocked);
                         let tok = UnmatchedDataToken {
+                            session_id: symbiote_kernel::SessionId::const_new::<1>(),
                             scope: ROOT_SCOPE_ID,
                             place: PlaceId::const_new::<1>(),
                             token_index: 0,
@@ -185,6 +188,7 @@ mod session_disposition {
         .ok();
         let selected = SelectedBatch::try_new(vec![JobId::const_new::<2>()]).ok();
         let tok = EventId::try_new(1, 1).ok().map(|eid| UnmatchedDataToken {
+            session_id: symbiote_kernel::SessionId::const_new::<1>(),
             scope: ROOT_SCOPE_ID,
             place: PlaceId::const_new::<1>(),
             token_index: 0,
@@ -713,6 +717,227 @@ mod plan_diagnosis {
                 }
             },
         );
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod plan_session_submissions {
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_kernel::{Command, ExecutionState, ROOT_SCOPE_ID, SessionId};
+    use symbiote_petri::{
+        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
+
+    use crate::{SessionPriorityRanker, plan_session_submissions};
+
+    use super::*;
+
+    fn single_step_wf(cap: CapabilityId) -> Option<WorkflowNet<CapabilityId, GuardTag>> {
+        let p1 = PlaceId::const_new::<1>();
+        let p2 = PlaceId::const_new::<2>();
+        let t1 = Transition::try_atomic(
+            TransitionId::const_new::<1>(),
+            vec![InputPort::dependency(p1, None)],
+            vec![p2],
+            cap,
+        )
+        .ok()?;
+        let net = PetriNet::try_new(vec![p1, p2], vec![t1]).ok()?;
+        WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()
+    }
+
+    #[test]
+    fn isolates_paused_session_while_selecting_active_sibling_session() {
+        let checked = (|| -> Option<()> {
+            let wf = single_step_wf(CapabilityId::const_new::<10>())?;
+            let mut state = ExecutionState::new();
+            let s1 = SessionId::const_new::<1>();
+            let s2 = SessionId::const_new::<2>();
+            let g = GuardTag::const_new::<1>();
+            let j1 = JobId::const_new::<1>();
+            let j2 = JobId::const_new::<2>();
+
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 1).ok()?,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf.clone(),
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: g,
+                            run_salt: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 2).ok()?,
+                        Command::StartSession {
+                            session: s2,
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<2>(),
+                            entry_outcome: g,
+                            run_salt: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 3).ok()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 4).ok()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j2,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 5).ok()?,
+                        Command::PauseSessionAdmissions { session: s1 },
+                    ))
+                    .ok()?,
+            );
+
+            let view = state.view();
+            let policy = SchedulerPolicy::new(Capacity::const_new::<2>(), SessionPriorityRanker);
+            // Global scheduler skips paused s1 and selects s2!
+            assert!(matches!(
+                plan_submissions(&view, &policy),
+                SessionDisposition::Selected(batch) if batch.as_slice() == [j2]
+            ));
+            assert!(verify_ranked_prefix(&view, &policy, &[j2]));
+            assert!(!verify_ranked_prefix(&view, &policy, &[j1]));
+
+            // Per-session planner reports Blocked for paused s1 and Selected([j2]) for active s2.
+            assert!(matches!(
+                plan_session_submissions(&view, &policy, s1),
+                SessionDisposition::Blocked(counts) if counts.queued().as_usize() == 1
+            ));
+            assert!(matches!(
+                plan_session_submissions(&view, &policy, s2),
+                SessionDisposition::Selected(batch) if batch.as_slice() == [j2]
+            ));
+            assert_eq!(
+                plan_session_submissions(&view, &policy, SessionId::const_new::<99>()),
+                SessionDisposition::Waiting
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn reports_waiting_for_ready_work_and_stuck_for_session_unmatched_tokens() {
+        let checked = (|| -> Option<()> {
+            let p1 = PlaceId::const_new::<1>();
+            let p2 = PlaceId::const_new::<2>();
+            let tr = Transition::try_atomic(
+                TransitionId::const_new::<1>(),
+                vec![InputPort::dependency(p1, Some(GuardTag::const_new::<1>()))],
+                vec![p2],
+                CapabilityId::const_new::<1>(),
+            )
+            .ok()?;
+            let net = PetriNet::try_new(vec![p1, p2], vec![tr]).ok()?;
+            let wf = WorkflowNet::try_new(net, p1, p2, Vec::new()).ok()?;
+
+            let s1 = SessionId::const_new::<1>();
+            let s2 = SessionId::const_new::<2>();
+            let mut state = ExecutionState::new();
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 1).ok()?,
+                        Command::StartSession {
+                            session: s1,
+                            workflow: wf.clone(),
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: GuardTag::const_new::<1>(),
+                            run_salt: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 2).ok()?,
+                        Command::StartSession {
+                            session: s2,
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<2>(),
+                            entry_outcome: GuardTag::const_new::<2>(),
+                            run_salt: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+
+            let view = state.view();
+            let policy = SchedulerPolicy::new(Capacity::const_new::<2>(), SessionPriorityRanker);
+            assert_eq!(plan_session_submissions(&view, &policy, s1), SessionDisposition::Waiting);
+            assert!(matches!(
+                plan_session_submissions(&view, &policy, s2),
+                SessionDisposition::Stuck(batch) if batch.as_slice().len() == 1
+            ));
+
+            // Materialize and submit s1's job so s1 has 0 created jobs and 1 admitted job -> Blocked.
+            let j1 = JobId::const_new::<1>();
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 3).ok()?,
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 4).ok()?,
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            assert!(matches!(
+                plan_session_submissions(&state.view(), &policy, s1),
+                SessionDisposition::Blocked(counts)
+                    if counts.admitted().as_usize() == 1 && counts.queued().as_usize() == 0
+            ));
+            Some(())
+        })();
         assert_eq!(checked, Some(()));
     }
 }

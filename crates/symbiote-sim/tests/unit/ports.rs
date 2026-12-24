@@ -28,6 +28,7 @@ use crate::rng::{SimRng, SimSeed};
 fn sample_job(job_id: JobId) -> CreatedJobSummary {
     CreatedJobSummary {
         job_id,
+        session_id: SessionId::const_new::<1>(),
         scope: ROOT_SCOPE_ID,
         revision: RevisionId::const_new::<1>(),
         transition: TransitionId::const_new::<1>(),

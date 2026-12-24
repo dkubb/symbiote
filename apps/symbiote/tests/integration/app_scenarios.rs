@@ -3953,6 +3953,7 @@ fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
     let scope_rollup = symbiote::ScopeRollupList::try_new(vec![symbiote_kernel::ScopeRollup {
         scope_id: ROOT_SCOPE_ID,
         parent: None,
+        session_id: None,
         revision: RevisionId::const_new::<1>(),
         open_jobs: 0,
         completed_jobs: 2,
@@ -3963,6 +3964,7 @@ fn build_app_26_canonical_status() -> Option<symbiote::SessionStatusSummary> {
     Some(symbiote::SessionStatusSummary {
         state_dir: StateDirPath::from_str(".symbiote/golden-session").ok()?,
         session_id: Some(symbiote_kernel::SessionId::const_new::<1>()),
+        sessions: symbiote::SessionRecordList::default(),
         disposition: StatusDisposition::Completed,
         context_status: ContextRecoveryStatus::Verified,
         context_warning: None,
@@ -6561,6 +6563,118 @@ fn app_39_run_plan_resume_preserves_durable_paused_state_and_queued_steering_gui
         let p_first = prompts[0].find("keep diff surgical")?;
         let p_second = prompts[0].find("verify replay")?;
         assert!(p_first < p_second);
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}
+
+// @APP-41
+#[test]
+fn app_41_multi_session_status_and_reconcile_report_and_isolate_concurrent_sessions() {
+    use symbiote_atlas::{InMemoryPatternCatalog, sequence};
+    use symbiote_context::Context;
+    use symbiote_kernel::{CapabilityId, JobId, SessionId, SessionStatus};
+    use symbiote_petri::GuardTag;
+    use symbiote_runtime::{
+        Coordinator, DeterministicEnv, FileContextLog, FileEventLogStore, TickKind,
+    };
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    let checked = (|| -> Option<()> {
+        let dir_path = std::env::temp_dir()
+            .join(format!("symbiote-app-41-multi-session-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir_path));
+        fs::create_dir_all(&dir_path).ok()?;
+        fs::write(
+            dir_path.join("plan_bindings.json"),
+            r#"{"format_version":2,"filter":"runnable","capacity":2,"bindings":[]}"#,
+        )
+        .ok()?;
+        let state_dir = StateDirPath::from_str(&dir_path.to_string_lossy()).ok()?;
+        let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+        let tag = GuardTag::const_new::<1>();
+        let s1 = SessionId::const_new::<1>();
+        let s2 = SessionId::const_new::<2>();
+
+        {
+            let store = FileEventLogStore::open(&dir_path).ok()?;
+            let (ctx_log, ctxs) = FileContextLog::<String>::open(&dir_path).ok()?;
+            let mut coord = Coordinator::with_context_sink(
+                store,
+                InMemoryPatternCatalog::new(),
+                App37SeedWorker { reports: VecDeque::new() },
+                DeterministicEnv::new(),
+                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                ctxs,
+                ctx_log,
+            );
+            drop(
+                coord
+                    .start_session(
+                        s1,
+                        wf.clone(),
+                        Context::try_new(vec!["s1".to_owned()]).ok()?,
+                        tag,
+                    )
+                    .ok()?,
+            );
+            drop(
+                coord
+                    .start_session(s2, wf, Context::try_new(vec!["s2".to_owned()]).ok()?, tag)
+                    .ok()?,
+            );
+            // Create both jobs, submit j1 (App37SeedWorker queues Started+Succeeded for j1),
+            // process j1 Started+Succeeded, submit j2 (queues Started for j2), process j2 Started.
+            for _ in 0..7 {
+                assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+            }
+            let j2 = JobId::const_new::<2>();
+            let s1_head = coord
+                .contexts()
+                .get(coord.view().session_head(s1)?)?
+                .extend(&["s1-final".to_owned()])
+                .ok()?;
+            drop(coord.update_session_context(s1, s1_head).ok()?);
+            drop(coord.complete_session(s1).ok()?);
+            drop(coord.mark_in_doubt(j2).ok()?);
+        }
+
+        // Inspect multi-session status in both Text and JSON.
+        let status = inspect_session_status(&state_dir).ok()?;
+        assert_eq!(status.sessions.len(), 2);
+        assert_eq!(status.sessions[0].session_id, s1);
+        assert_eq!(status.sessions[0].status, SessionStatus::Completed);
+        assert_eq!(status.sessions[1].session_id, s2);
+        assert_eq!(status.sessions[1].status, SessionStatus::Active);
+
+        let text = symbiote::format_session_status(&status, OutputFormat::Text);
+        assert!(text.contains("sessions:"));
+        assert!(text.contains("session=1 status=completed"));
+        assert!(text.contains("session=2 status=active"));
+
+        let json_str = symbiote::format_session_status(&status, OutputFormat::Json);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).ok()?;
+        assert_eq!(parsed["sessions"].as_array().map(Vec::len), Some(2));
+        assert_eq!(parsed["sessions"][0]["session_id"], 1);
+        assert_eq!(parsed["sessions"][0]["status"], "completed");
+        assert_eq!(parsed["sessions"][1]["session_id"], 2);
+        assert_eq!(parsed["sessions"][1]["status"], "active");
+
+        // Reconcile s2's InDoubt job cleanly without disturbing s1.
+        let evidence =
+            symbiote::ReconcileEvidence::try_new("operator confirmed s2 retry safe".to_owned())
+                .ok()?;
+        let reconciled = symbiote::reconcile_session_jobs(&symbiote::ReconcileOptions {
+            state_dir: state_dir.clone(),
+            target: symbiote::ReconcileTarget::All,
+            evidence,
+            format: OutputFormat::Json,
+        })
+        .ok()?;
+        assert_eq!(reconciled.reconciled_jobs.len(), 1);
+        assert_eq!(reconciled.reconciled_jobs[0].original_job, JobId::const_new::<2>());
+        assert_eq!(reconciled.remaining_in_doubt.as_usize(), 0);
+        drop(fs::remove_dir_all(&dir_path));
         Some(())
     })();
     assert_eq!(checked, Some(()));

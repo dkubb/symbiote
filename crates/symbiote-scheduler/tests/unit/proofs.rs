@@ -346,3 +346,42 @@ mod compare_tie_break_ordering {
         }
     }
 }
+
+mod plan_disposition_action_with_eligible {
+    use super::super::{PlannedDisposition, plan_disposition_action_with_eligible};
+    use super::*;
+
+    #[test]
+    fn selects_eligible_subset_and_blocks_when_only_paused_jobs_remain() {
+        let cap = Capacity::const_new::<2>();
+        let admitted = AdmissionCount::const_new::<0>();
+        let total = CreatedJobCount::const_new::<2>();
+        let eligible_one = CreatedJobCount::const_new::<1>();
+        let zero_eligible = CreatedJobCount::const_new::<0>();
+
+        assert!(matches!(
+            plan_disposition_action_with_eligible(
+                cap,
+                admitted,
+                total,
+                eligible_one,
+                UnmatchedTokenState::None,
+                ReadyWorkState::None,
+            ),
+            PlannedDisposition::Selected { batch_len: 1, counts }
+                if counts.admitted().as_usize() == 0 && counts.queued().as_usize() == 2
+        ));
+        assert!(matches!(
+            plan_disposition_action_with_eligible(
+                cap,
+                admitted,
+                total,
+                zero_eligible,
+                UnmatchedTokenState::None,
+                ReadyWorkState::None,
+            ),
+            PlannedDisposition::Blocked(counts)
+                if counts.admitted().as_usize() == 0 && counts.queued().as_usize() == 2
+        ));
+    }
+}

@@ -396,7 +396,7 @@ fn find_matching_evidence_for_current_in_doubt(
 
 fn validate_retry_evidence_headroom(
     view: ExecutionView<'_>,
-    session_id: SessionId,
+    _session_id: SessionId,
     targets: &[JobId],
     evidence: &ReconcileEvidence,
 ) -> Result<(), AppError> {
@@ -407,7 +407,7 @@ fn validate_retry_evidence_headroom(
         if record.is_cancel_requested() {
             continue;
         }
-        let witness = derive_retry_witness_id(session_id, job_id, evidence);
+        let witness = derive_retry_witness_id(record.session_id, job_id, evidence);
         let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
         if find_matching_evidence_for_current_in_doubt(view, job_id, expected_safety).is_none()
             && view.retry_evidence_count(job_id).is_some_and(|count| !count.can_record())
@@ -430,7 +430,7 @@ struct ReconcileResourceBudget {
 
 fn required_reconcile_resources(
     view: ExecutionView<'_>,
-    session_id: SessionId,
+    _session_id: SessionId,
     targets: &[JobId],
     evidence: &ReconcileEvidence,
 ) -> ReconcileResourceBudget {
@@ -446,7 +446,7 @@ fn required_reconcile_resources(
         if record.is_cancel_requested() {
             events = events.saturating_add(1);
         } else {
-            let witness = derive_retry_witness_id(session_id, job_id, evidence);
+            let witness = derive_retry_witness_id(record.session_id, job_id, evidence);
             let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
             if find_matching_evidence_for_current_in_doubt(view, job_id, expected_safety).is_none()
             {
@@ -700,7 +700,8 @@ fn reconcile_session_jobs_with_max_events(
             record_reconcile_rationale_provenance(&canonical_dir, job_id, None, &rationale_digest)?;
             ReconcileResolution::Cancelled { cancelled_event: cancelled.id() }
         } else {
-            let witness = derive_retry_witness_id(session_id, job_id, &options.evidence);
+            let job_session = coord.view().job(job_id).map_or(session_id, |rec| rec.session_id);
+            let witness = derive_retry_witness_id(job_session, job_id, &options.evidence);
             let expected_safety = RetrySafetyEvidence::explicit_policy(witness);
             let evidence_event = if let Some(existing_id) =
                 find_matching_evidence_for_current_in_doubt(coord.view(), job_id, expected_safety)

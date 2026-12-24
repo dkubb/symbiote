@@ -516,6 +516,10 @@ fn domain_types_serde_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let phase_json = serde_json::to_string(&phase)?;
     assert_eq!(serde_json::from_str::<JobPhase>(&phase_json)?, phase);
 
+    let session_status = crate::SessionStatus::Completed;
+    let session_status_json = serde_json::to_string(&session_status)?;
+    assert_eq!(serde_json::from_str::<crate::SessionStatus>(&session_status_json)?, session_status);
+
     let output_state = ScopeOutputState::Returned;
     let output_json = serde_json::to_string(&output_state)?;
     assert_eq!(serde_json::from_str::<ScopeOutputState>(&output_json)?, output_state);
@@ -1852,6 +1856,73 @@ mod pending_steering_guidance {
                 Some(())
             })();
             assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+mod session_status {
+    use core::str::FromStr;
+
+    use verin::ClosedSet;
+
+    use crate::domain::SessionStatus;
+
+    mod is_active {
+        use super::*;
+
+        #[test]
+        fn partitions_active_and_terminal_variants_with_round_trip_wire_names() {
+            assert_eq!(SessionStatus::members().len(), 3);
+            assert!(SessionStatus::Active.is_active());
+            assert!(!SessionStatus::Active.is_terminal());
+            assert!(!SessionStatus::Completed.is_active());
+            assert!(SessionStatus::Completed.is_terminal());
+            assert!(!SessionStatus::Cancelled.is_active());
+            assert!(SessionStatus::Cancelled.is_terminal());
+
+            for (idx, &status) in SessionStatus::members().iter().enumerate() {
+                assert_eq!(status.index(), idx);
+                assert_eq!(SessionStatus::verus_from_index(idx), Some(status));
+                assert_eq!(
+                    SessionStatus::verus_parse_bytes(status.as_str().as_bytes()),
+                    Some(status)
+                );
+                assert_eq!(SessionStatus::parse(status.as_str()), Ok(status));
+                assert_eq!(SessionStatus::from_str(status.as_str()), Ok(status));
+                assert_eq!(status.to_string(), status.as_str());
+                #[cfg(feature = "serde")]
+                {
+                    let encoded = serde_json::to_string(&status).ok();
+                    assert_eq!(
+                        encoded
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str::<SessionStatus>(s).ok()),
+                        Some(status)
+                    );
+                }
+            }
+            assert_eq!(SessionStatus::verus_from_index(SessionStatus::members().len()), None);
+            assert_eq!(SessionStatus::verus_parse_bytes(b"unknown"), None);
+            assert!(SessionStatus::parse("unknown").is_err());
+            assert!(SessionStatus::from_str("unknown").is_err());
+            assert_eq!(
+                crate::domain::ConsumedGuidanceCount::from_str("1"),
+                Ok(crate::domain::ConsumedGuidanceCount::const_new::<1>())
+            );
+            assert!(crate::domain::ConsumedGuidanceCount::from_str("0").is_err());
+            #[cfg(feature = "schemars")]
+            assert!(schemars::schema_for!(SessionStatus).as_object().is_some());
+        }
+    }
+
+    mod is_terminal {
+        use super::*;
+
+        #[test]
+        fn complements_is_active_for_every_member() {
+            for &status in SessionStatus::members() {
+                assert_ne!(status.is_active(), status.is_terminal());
+            }
         }
     }
 }

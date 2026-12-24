@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::ops::Deref;
 
-use symbiote_kernel::{CreatedJobSummary, ExecutionView, JobId, UnmatchedDataToken};
+use symbiote_kernel::{CreatedJobSummary, ExecutionView, JobId, SessionId, UnmatchedDataToken};
 
 use crate::domain::{
     AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind, ReadyWorkState,
@@ -12,7 +12,8 @@ use crate::domain::{
 };
 use crate::policy::{Ranker, SchedulerPolicy};
 use crate::proofs::{
-    PlannedDisposition, compare_tie_break_ordering, plan_disposition_action, selected_count,
+    PlannedDisposition, compare_tie_break_ordering, plan_disposition_action_with_eligible,
+    selected_count,
 };
 
 /// Maximum number of `JobId`s permitted in one [`SelectedBatch`] (`1024`, matching `Capacity`).
@@ -356,12 +357,15 @@ fn compute_planned_disposition(
     view: ExecutionView<'_>,
     capacity: Capacity,
 ) -> (PlannedDisposition, Vec<CreatedJobSummary>, Vec<UnmatchedDataToken>) {
-    let created = view.created_jobs();
+    let total_created = view.created_jobs();
+    let eligible_created = view.submittable_created_jobs();
     let admitted = AdmissionCount::try_from_usize(view.admission_count())
         .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
-    let created_count = CreatedJobCount::try_from_usize(created.len())
+    let total_created_count = CreatedJobCount::try_from_usize(total_created.len())
         .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
-    let (ready_work, unmatched) = if admitted.as_usize() == 0 && created.is_empty() {
+    let eligible_created_count = CreatedJobCount::try_from_usize(eligible_created.len())
+        .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
+    let (ready_work, unmatched) = if admitted.as_usize() == 0 && total_created.is_empty() {
         if !view.ready_atomic_transitions().is_empty()
             || !view.ready_composite_entries().is_empty()
             || !view.ready_composite_exits().is_empty()
@@ -376,9 +380,71 @@ fn compute_planned_disposition(
     };
     let unmatched_state =
         if unmatched.is_empty() { UnmatchedTokenState::None } else { UnmatchedTokenState::Present };
-    let planned =
-        plan_disposition_action(capacity, admitted, created_count, unmatched_state, ready_work);
-    (planned, created, unmatched)
+    let planned = plan_disposition_action_with_eligible(
+        capacity,
+        admitted,
+        total_created_count,
+        eligible_created_count,
+        unmatched_state,
+        ready_work,
+    );
+    (planned, eligible_created, unmatched)
+}
+
+fn compute_session_planned_disposition(
+    view: ExecutionView<'_>,
+    capacity: Capacity,
+    session: SessionId,
+) -> (PlannedDisposition, Vec<CreatedJobSummary>, Vec<UnmatchedDataToken>) {
+    let total_created = view.session_created_jobs(session);
+    let eligible_created: Vec<CreatedJobSummary> = view
+        .submittable_created_jobs()
+        .into_iter()
+        .filter(|job| job.session_id == session)
+        .collect();
+    let global_admitted = AdmissionCount::try_from_usize(view.admission_count())
+        .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
+    let session_admitted = AdmissionCount::try_from_usize(view.session_admission_count(session))
+        .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
+    let total_created_count = CreatedJobCount::try_from_usize(total_created.len())
+        .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
+    let eligible_created_count = CreatedJobCount::try_from_usize(eligible_created.len())
+        .unwrap_or(CreatedJobCount::const_new::<2_147_483_647>());
+    if eligible_created.is_empty() && total_created.is_empty() && session_admitted.as_usize() == 0 {
+        let (ready_work, unmatched) = if view.session_has_ready_work(session) {
+            (ReadyWorkState::Available, Vec::new())
+        } else {
+            let session_unmatched: Vec<UnmatchedDataToken> = view
+                .unmatched_guarded_tokens()
+                .into_iter()
+                .filter(|t| t.session_id == session)
+                .collect();
+            (ReadyWorkState::None, session_unmatched)
+        };
+        let unmatched_state = if unmatched.is_empty() {
+            UnmatchedTokenState::None
+        } else {
+            UnmatchedTokenState::Present
+        };
+        let planned = plan_disposition_action_with_eligible(
+            capacity,
+            session_admitted,
+            total_created_count,
+            eligible_created_count,
+            unmatched_state,
+            ready_work,
+        );
+        return (planned, eligible_created, unmatched);
+    }
+    let planned = plan_disposition_action_with_eligible(
+        capacity,
+        global_admitted,
+        total_created_count,
+        eligible_created_count,
+        UnmatchedTokenState::None,
+        ReadyWorkState::None,
+    );
+    (planned, eligible_created, Vec::new())
 }
 
 fn plan_submissions_inner(
@@ -443,11 +509,35 @@ pub fn plan_submissions<R: Ranker>(
     })
 }
 
+/// Compute the four-state [`SessionDisposition`] scoped strictly to one `SessionId`
+/// over a read-only [`ExecutionView`] while respecting shared admission [`Capacity`].
+#[must_use]
+pub fn plan_session_submissions<R: Ranker>(
+    view: &ExecutionView<'_>,
+    policy: &SchedulerPolicy<R>,
+    session: SessionId,
+) -> SessionDisposition {
+    let (planned, created, unmatched) =
+        compute_session_planned_disposition(*view, policy.capacity(), session);
+    match planned {
+        PlannedDisposition::Selected { batch_len, .. } => {
+            let mut ranked = rank_created_jobs(&created, policy.ranker());
+            ranked.truncate(batch_len);
+            SessionDisposition::Selected(SelectedBatch::from_proven_non_empty_unique(ranked))
+        }
+        PlannedDisposition::Blocked(counts) => SessionDisposition::Blocked(counts),
+        PlannedDisposition::Stuck => {
+            SessionDisposition::Stuck(UnmatchedTokenBatch::from_proven_non_empty_unique(unmatched))
+        }
+        PlannedDisposition::Waiting => SessionDisposition::Waiting,
+    }
+}
+
 /// Verify that `submitted_batch` obeys the strict ranked-prefix admission contract.
 ///
 /// Returns `true` if and only if `submitted_batch` stays within remaining
 /// admission capacity and forms an exact prefix of
-/// `rank_created_jobs(&view.created_jobs(), policy.ranker())` without skipping,
+/// `rank_created_jobs(&view.submittable_created_jobs(), policy.ranker())` without skipping,
 /// reordering, duplicating, or substituting any `JobId`.
 #[must_use]
 pub fn verify_ranked_prefix<R: Ranker>(
@@ -455,7 +545,7 @@ pub fn verify_ranked_prefix<R: Ranker>(
     policy: &SchedulerPolicy<R>,
     submitted_batch: &[JobId],
 ) -> bool {
-    let created = view.created_jobs();
+    let created = view.submittable_created_jobs();
     let admitted = AdmissionCount::try_from_usize(view.admission_count())
         .unwrap_or(AdmissionCount::const_new::<2_147_483_647>());
     let created_count = CreatedJobCount::try_from_usize(created.len())

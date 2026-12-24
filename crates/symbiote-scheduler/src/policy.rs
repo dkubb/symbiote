@@ -1,6 +1,6 @@
 //! Pure unlogged `Ranker` traits and `SchedulerPolicy` admission parameters.
 
-use symbiote_kernel::{CapabilityId, CreatedJobSummary};
+use symbiote_kernel::{CapabilityId, CreatedJobSummary, SessionId};
 
 use crate::domain::Capacity;
 
@@ -40,6 +40,21 @@ impl Ranker for CapabilityPriorityRanker {
     #[inline]
     fn rank(&self, job: &CreatedJobSummary) -> Self::Key {
         job.capability
+    }
+}
+
+/// Built-in [`Ranker`] that orders `Created` `Job`s by ascending `SessionId`.
+///
+/// Equal `SessionId` values break ties strictly by `(causal_depth, job_id)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct SessionPriorityRanker;
+
+impl Ranker for SessionPriorityRanker {
+    type Key = SessionId;
+
+    #[inline]
+    fn rank(&self, job: &CreatedJobSummary) -> Self::Key {
+        job.session_id
     }
 }
 

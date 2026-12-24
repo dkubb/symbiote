@@ -1589,4 +1589,98 @@ mod replay_depth {
             }
         }
     }
+
+    mod multi_session_reverse_lookup {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn maintains_total_context_to_session_lookup_and_replay_confluence(
+                session_count in 2usize..=5,
+                cancel_last in any::<bool>(),
+            ) {
+                let checked = (|| -> Option<()> {
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    let t1 = Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, None)],
+                        vec![p2],
+                        CapabilityId::const_new::<1>(),
+                    )
+                    .ok()?;
+                    let wf = WorkflowNet::try_new(
+                        PetriNet::try_new(vec![p1, p2], vec![t1]).ok()?,
+                        p1,
+                        p2,
+                        Vec::new(),
+                    )
+                    .ok()?;
+                    let g = GuardTag::const_new::<1>();
+                    let mut state = ExecutionState::new();
+                    let mut seq = 0u64;
+                    let mut next_ev = || -> Option<EventId> {
+                        seq += 1;
+                        EventId::try_new(1, seq).ok()
+                    };
+
+                    for idx in 1..=session_count {
+                        let sid = SessionId::try_from_u64(u64::try_from(idx).ok()?)?;
+                        let cid = ContextId::try_from_u64(u64::try_from(idx).ok()?)?;
+                        drop(
+                            state
+                                .apply(Proposal::new(
+                                    next_ev()?,
+                                    Command::StartSession {
+                                        session: sid,
+                                        workflow: wf.clone(),
+                                        initial_context_id: cid,
+                                        entry_outcome: g,
+                                        run_salt: None,
+                                    },
+                                ))
+                                .ok()?,
+                        );
+                    }
+                    if cancel_last {
+                        let last = SessionId::try_from_u64(u64::try_from(session_count).ok()?)?;
+                        drop(
+                            state
+                                .apply(Proposal::new(
+                                    next_ev()?,
+                                    Command::CancelSession { session: last },
+                                ))
+                                .ok()?,
+                        );
+                    }
+
+                    let view = state.view();
+                    assert_eq!(view.sessions().len(), session_count);
+                    for idx in 1..=session_count {
+                        let sid = SessionId::try_from_u64(u64::try_from(idx).ok()?)?;
+                        let cid = ContextId::try_from_u64(u64::try_from(idx).ok()?)?;
+                        assert_eq!(view.session_for_context(cid), Some(sid));
+                        assert_eq!(view.session_head(sid), Some(cid));
+                        assert_eq!(view.session_head_for_context(cid), Some((sid, cid)));
+                    }
+
+                    // Reorder independent StartSession(2..=N) events and verify exact confluence.
+                    let accepted = state.event_log().accepted();
+                    let mut reordered = vec![accepted[0].clone()];
+                    let tail_start = if cancel_last { accepted.len() - 1 } else { accepted.len() };
+                    for ev in accepted[1..tail_start].iter().rev() {
+                        reordered.push(ev.clone());
+                    }
+                    if cancel_last {
+                        reordered.push(accepted[accepted.len() - 1].clone());
+                    }
+                    let replayed = ExecutionState::replay(&reordered).ok()?;
+                    assert_eq!(replayed.view().sessions(), state.view().sessions());
+                    assert_eq!(replayed.view().context_owners(), state.view().context_owners());
+                    Some(())
+                })();
+                prop_assert_eq!(checked, Some(()));
+            }
+        }
+    }
 }

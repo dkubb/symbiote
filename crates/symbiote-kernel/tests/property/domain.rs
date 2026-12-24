@@ -654,3 +654,42 @@ mod consumed_guidance_count {
         }
     }
 }
+
+mod session_status {
+    use proptest::prelude::*;
+
+    use crate::domain::SessionStatus;
+
+    mod is_active {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn complements_is_terminal_and_roundtrips_wire_name(
+                idx in 0usize..SessionStatus::members().len(),
+            ) {
+                let status = SessionStatus::members()[idx];
+                prop_assert_ne!(status.is_active(), status.is_terminal());
+                prop_assert_eq!(status.is_active(), status == SessionStatus::Active);
+                prop_assert_eq!(SessionStatus::parse(status.as_str()), Ok(status));
+            }
+        }
+    }
+
+    mod is_terminal {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn true_only_for_completed_or_cancelled(
+                idx in 0usize..SessionStatus::members().len(),
+            ) {
+                let status = SessionStatus::members()[idx];
+                prop_assert_eq!(
+                    status.is_terminal(),
+                    matches!(status, SessionStatus::Completed | SessionStatus::Cancelled)
+                );
+            }
+        }
+    }
+}

@@ -2113,11 +2113,26 @@ tasks:
                 reason: symbiote_kernel::SpliceRejectionReason::PlaceLimitExceeded,
                 causes: vec![e1],
             },
-            Fact::AdmissionsPaused { causes: vec![e1] },
-            Fact::AdmissionsResumed { causes: vec![e2] },
+            Fact::AdmissionsPaused { session: None, causes: vec![e1] },
+            Fact::AdmissionsResumed { session: None, causes: vec![e2] },
+            Fact::SessionCompleted {
+                session: symbiote_kernel::SessionId::const_new::<1>(),
+                head_context_id: ctx1,
+                causes: vec![e2],
+            },
+            Fact::SessionCancelled {
+                session: symbiote_kernel::SessionId::const_new::<2>(),
+                causes: vec![e2],
+            },
+            Fact::ContextUpdated {
+                session: symbiote_kernel::SessionId::const_new::<1>(),
+                previous_head: ctx1,
+                context_id: symbiote_context::ContextId::const_new::<2>(),
+                causes: vec![e1],
+            },
         ];
         if let Ok(guidance) = symbiote_runtime::SteeringGuidance::try_new("focus".to_owned()) {
-            facts.push(Fact::SteeringGuidanceQueued { guidance, causes: vec![e1] });
+            facts.push(Fact::SteeringGuidanceQueued { session: None, guidance, causes: vec![e1] });
         }
         facts.extend(sample_composite_facts(e1, ctx1, g1, tok));
         facts
@@ -7173,6 +7188,56 @@ tasks:
                 Err(AppError::Runtime(RuntimeError::IncompleteContextRecovery(id)))
                     if id == missing_ctx
             ));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn covers_snapshot_context_checks_for_session_lifecycle_facts() {
+        use symbiote_context::{Context, ContextStore};
+        use symbiote_event_log::{EventId, EventLog, Proposal};
+        use symbiote_kernel::{Fact, SessionId};
+
+        let checked = (|| -> Option<()> {
+            let mut ctx_store = ContextStore::new();
+            let present_ctx =
+                ctx_store.intern(Context::try_new(vec!["ok".to_owned()]).ok()?).ok()?;
+            let mut ev_log = EventLog::new();
+            let completed_ev = ev_log
+                .admit(
+                    Proposal::new(
+                        EventId::try_new(1, 1).ok()?,
+                        Fact::SessionCompleted {
+                            session: SessionId::const_new::<1>(),
+                            head_context_id: present_ctx,
+                            causes: vec![],
+                        },
+                    ),
+                    |_, _| Ok::<_, ()>(()),
+                )
+                .ok()?;
+            let updated_ev = ev_log
+                .admit(
+                    Proposal::new(
+                        EventId::try_new(1, 2).ok()?,
+                        Fact::ContextUpdated {
+                            session: SessionId::const_new::<1>(),
+                            previous_head: present_ctx,
+                            context_id: present_ctx,
+                            causes: vec![],
+                        },
+                    ),
+                    |_, _| Ok::<_, ()>(()),
+                )
+                .ok()?;
+            assert!(
+                super::super::verify_snapshot_contexts_present(
+                    &[completed_ev, updated_ev],
+                    &ctx_store
+                )
+                .is_ok()
+            );
             Some(())
         })();
         assert_eq!(checked, Some(()));

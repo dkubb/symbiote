@@ -505,6 +505,7 @@ mod scope_rollup_list {
         let sample = ScopeRollup {
             scope_id: ROOT_SCOPE_ID,
             parent: None,
+            session_id: None,
             revision: RevisionId::const_new::<1>(),
             open_jobs: 0,
             completed_jobs: 0,
@@ -529,6 +530,7 @@ mod scope_rollup_list {
         let sample = ScopeRollup {
             scope_id: ROOT_SCOPE_ID,
             parent: None,
+            session_id: None,
             revision: RevisionId::const_new::<1>(),
             open_jobs: 0,
             completed_jobs: 0,
@@ -1715,6 +1717,7 @@ mod execute_session_with_worker {
         let sample_rollup = ScopeRollup {
             scope_id: ROOT_SCOPE_ID,
             parent: None,
+            session_id: None,
             revision: RevisionId::const_new::<1>(),
             open_jobs: 0,
             completed_jobs: 0,

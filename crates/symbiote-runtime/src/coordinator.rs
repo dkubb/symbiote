@@ -10,7 +10,8 @@ use symbiote_event_log::{Accepted, EventId, ProducerId, Proposal, Refusal};
 use symbiote_kernel::{
     CapabilityId, Command, CompositeEntryRejectionReason, EpochMillis, ExecutionView, Fact,
     FailureKind, JobId, JobPhase, KernelError, KernelToken, ReadyTransition, RetrySafetyEvidence,
-    RetrySafetyKind, SessionId, UnmatchedDataToken, check_cancel_observed_deadline_expired,
+    RetrySafetyKind, SessionId, SessionStatus, UnmatchedDataToken,
+    check_cancel_observed_deadline_expired,
 };
 use symbiote_petri::{GuardTag, PortKind, TransitionBody, WorkflowNet};
 use symbiote_scheduler::{
@@ -449,8 +450,19 @@ pub enum SteeringError {
 }
 
 fn check_inject_guidance_capacity(view: ExecutionView<'_>) -> Result<(), RuntimeError> {
-    if view.session_id().is_some() && view.pending_guidance().len() >= MAX_PENDING_STEERING_GUIDANCE
-    {
+    if view.pending_guidance().len() >= MAX_PENDING_STEERING_GUIDANCE {
+        return Err(RuntimeError::Steering(SteeringError::QueueFull {
+            max: MAX_PENDING_STEERING_GUIDANCE,
+        }));
+    }
+    Ok(())
+}
+
+fn check_inject_session_guidance_capacity(
+    view: ExecutionView<'_>,
+    session: SessionId,
+) -> Result<(), RuntimeError> {
+    if view.session_pending_guidance(session).len() >= MAX_PENDING_STEERING_GUIDANCE {
         return Err(RuntimeError::Steering(SteeringError::QueueFull {
             max: MAX_PENDING_STEERING_GUIDANCE,
         }));
@@ -1209,6 +1221,21 @@ impl<Item, S, P, W, E, R, C, A> Coordinator<Item, S, P, W, E, R, C, A> {
     pub fn pending_guidance(&self) -> &[SteeringGuidance] {
         self.persisted.view().pending_guidance()
     }
+
+    /// Return the per-`Session` durable [`CoordinatorSteeringState`] for `session`, if started.
+    #[inline]
+    #[must_use]
+    pub fn session_steering_state(&self, session: SessionId) -> Option<CoordinatorSteeringState> {
+        self.persisted.view().session_steering_state(session)
+    }
+
+    /// Borrow the FIFO slice of durable unconsumed [`SteeringGuidance`] queued specifically
+    /// for `session`, or an empty slice when unknown or empty.
+    #[inline]
+    #[must_use]
+    pub fn session_pending_guidance(&self, session: SessionId) -> &[SteeringGuidance] {
+        self.persisted.view().session_pending_guidance(session)
+    }
 }
 
 impl<Item, S, P, W, E, R> Coordinator<Item, S, P, W, E, R, NoopContextSink>
@@ -1479,16 +1506,18 @@ where
     where
         C: ContextStoreSink<Item>,
     {
-        let sink = &mut self.context_sink;
-        let id = self
-            .contexts
-            .intern_with_persist(context, |id, ctx| sink.persist_context(id, ctx))
-            .map_err(RuntimeError::Store)?
-            .map_err(RuntimeError::Context)?;
-        if let Some(stored) = self.contexts.get(id) {
-            self.context_sink.ensure_persisted(id, stored).map_err(RuntimeError::Store)?;
-        }
-        Ok(id)
+        self.contexts
+            .intern_with_persist(context, |id, ctx| self.context_sink.persist_context(id, ctx))
+            .map_err(RuntimeError::Store)
+            .and_then(|res| res.map_err(RuntimeError::Context))
+            .and_then(|id| {
+                self.contexts
+                    .get(id)
+                    .map_or(Ok(()), |stored| {
+                        self.context_sink.ensure_persisted(id, stored).map_err(RuntimeError::Store)
+                    })
+                    .map(|()| id)
+            })
     }
 
     fn verify_or_bind_current_worker(&mut self) -> Result<(), RuntimeError>
@@ -1512,6 +1541,9 @@ where
     /// Start a new `Session`, interning `initial_context`, persisting [`Fact::SessionStarted`],
     /// and binding [`WorkerPort`] to the resulting durable [`SessionBinding`].
     ///
+    /// Additional `Session`s may be started on the same shared root `WorkflowNet` with distinct
+    /// `SessionId`s and distinct initial `Context`s.
+    ///
     /// # Errors
     ///
     /// Returns [`RuntimeError`] if a pending dispatch failure awaits cleanup, `EventLog`
@@ -1530,11 +1562,33 @@ where
         W: WorkerPort<Item>,
         C: ContextStoreSink<Item>,
     {
-        self.prepare_direct_command()?;
-        self.persisted.ensure_empty_store_for_fresh_start()?;
-        let run_salt = self.run_salt;
-        let accepted =
-            self.intern_and_persist_context(initial_context).and_then(|initial_context_id| {
+        let salt = if self.persisted.view().session_id().is_none() { self.run_salt } else { None };
+        self.start_session_with_salt(session, workflow, initial_context, entry_outcome, salt)
+    }
+
+    /// Start a new `Session` with an explicit optional [`SessionRunSalt`], interning
+    /// `initial_context` and persisting [`Fact::SessionStarted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] under the same conditions as [`Self::start_session`].
+    pub fn start_session_with_salt(
+        &mut self,
+        session: SessionId,
+        workflow: WorkflowNet<CapabilityId, GuardTag>,
+        initial_context: Context<Item>,
+        entry_outcome: GuardTag,
+        run_salt: Option<SessionRunSalt>,
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        Item: Hash,
+        W: WorkerPort<Item>,
+        C: ContextStoreSink<Item>,
+    {
+        self.prepare_direct_command()
+            .and_then(|()| self.persisted.ensure_empty_store_for_fresh_start())
+            .and_then(|()| self.intern_and_persist_context(initial_context))
+            .and_then(|initial_context_id| {
                 self.apply_coordinator_command(Command::StartSession {
                     session,
                     workflow,
@@ -1542,12 +1596,135 @@ where
                     entry_outcome,
                     run_salt,
                 })
-            })?;
-        let identity = derive_session_identity(self.persisted.view(), &self.contexts);
-        self.session_binding = identity.map(|(binding, _, _)| binding);
-        self.session_initial_context_id = identity.map(|(_, ctx_id, _)| ctx_id);
-        self.verify_or_bind_current_worker()?;
-        Ok(accepted)
+            })
+            .and_then(|accepted| {
+                if self.session_binding.is_none() {
+                    let identity = derive_session_identity(self.persisted.view(), &self.contexts);
+                    self.session_binding = identity.map(|(binding, _, _)| binding);
+                    self.session_initial_context_id = identity.map(|(_, ctx_id, _)| ctx_id);
+                }
+                self.verify_or_bind_current_worker().map(|()| accepted)
+            })
+    }
+
+    /// Complete an `Active` `Session` after its root `exit` `Token` arrives and all its work drains,
+    /// persisting [`Fact::SessionCompleted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure or worker report awaits flushing,
+    /// `EventLog` capacity is exhausted, `session` is unknown, not `Active`, or not ready to
+    /// complete, or persistence fails.
+    pub fn complete_session(&mut self, session: SessionId) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.apply_direct_coordinator_command(Command::CompleteSession { session })
+    }
+
+    /// Cancel an `Active` `Session` without disturbing sibling `Session`s, persisting
+    /// [`Fact::SessionCancelled`]. Subsequent [`Self::tick`] calls automatically cancel
+    /// any remaining `Created` or uncancelled in-flight `Job`s of `session`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure or worker report awaits flushing,
+    /// `EventLog` capacity is exhausted, `session` is unknown or already terminal, or persistence fails.
+    pub fn cancel_session(&mut self, session: SessionId) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.apply_direct_coordinator_command(Command::CancelSession { session })
+    }
+
+    /// Advance an `Active` `Session`'s mutable head `ContextId` monotonically, interning and
+    /// persisting `context` before admitting [`Fact::ContextUpdated`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure or worker report awaits flushing,
+    /// `EventLog` capacity is exhausted, `session` is unknown or not `Active`, `context` does
+    /// not extend the current head or aliases another `Session`'s `ContextId`, or persistence fails.
+    pub fn update_session_context(
+        &mut self,
+        session: SessionId,
+        context: Context<Item>,
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        Item: Hash,
+        W: WorkerPort<Item>,
+        C: ContextStoreSink<Item>,
+    {
+        self.prepare_direct_command()
+            .and_then(|()| self.intern_and_persist_context(context))
+            .and_then(|context_id| {
+                self.apply_coordinator_command(Command::UpdateSessionContext {
+                    session,
+                    context_id,
+                })
+            })
+    }
+
+    /// Pause new `Job` admissions for one specific `Session` without blocking sibling `Session`s,
+    /// persisting [`Fact::AdmissionsPaused`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure or worker report awaits flushing,
+    /// `EventLog` capacity is exhausted, `session` is unknown, not `Active`, or already `Paused`,
+    /// or persistence fails.
+    pub fn pause_session_admissions(
+        &mut self,
+        session: SessionId,
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.apply_direct_coordinator_command(Command::PauseSessionAdmissions { session })
+    }
+
+    /// Resume new `Job` admissions for one specific `Session` after [`Self::pause_session_admissions`],
+    /// persisting [`Fact::AdmissionsResumed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] if a pending dispatch failure or worker report awaits flushing,
+    /// `EventLog` capacity is exhausted, `session` is unknown, not `Active`, or already `Running`,
+    /// or persistence fails.
+    pub fn resume_session_admissions(
+        &mut self,
+        session: SessionId,
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.apply_direct_coordinator_command(Command::ResumeSessionAdmissions { session })
+    }
+
+    /// Append bounded operator [`SteeringGuidance`] durably to one specific `Session`'s FIFO
+    /// queue by persisting [`Fact::SteeringGuidanceQueued`] with `session: Some(session)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Steering`] wrapping [`SteeringError::QueueFull`] when
+    /// [`MAX_PENDING_STEERING_GUIDANCE`] guidance entries are already buffered for `session`,
+    /// or another [`RuntimeError`] if direct command preconditions or kernel validation fail.
+    pub fn inject_session_guidance(
+        &mut self,
+        session: SessionId,
+        guidance: SteeringGuidance,
+    ) -> Result<Accepted<Fact>, RuntimeError>
+    where
+        W: WorkerPort<Item>,
+    {
+        self.prepare_direct_command()
+            .and_then(|()| check_inject_session_guidance_capacity(self.persisted.view(), session))
+            .and_then(|()| {
+                self.apply_coordinator_command(Command::QueueSessionSteeringGuidance {
+                    session,
+                    guidance,
+                })
+            })
     }
 
     /// Issue a cooperative cancellation signal on `job`, persisting [`Fact::CancelRequested`]
@@ -1972,6 +2149,10 @@ where
             return Ok(Some(outcome));
         }
 
+        if let Some(outcome) = self.drain_cancelled_session_job()? {
+            return Ok(Some(outcome));
+        }
+
         if let Some((scope, source_result_event)) =
             self.persisted.view().pending_expansions().into_iter().next()
         {
@@ -2123,6 +2304,42 @@ where
         let _ = self.owned_jobs.remove(&job);
         fence_worker_job(self.persisted.view(), &mut self.worker, job);
         Ok(Some(TickOutcome::Progressed(accepted)))
+    }
+
+    fn drain_cancelled_session_job(&mut self) -> Result<Option<TickOutcome>, RuntimeError> {
+        let next_action = {
+            let view = self.persisted.view();
+            view.sessions().into_iter().filter(|s| s.status == SessionStatus::Cancelled).find_map(
+                |s| {
+                    view.session_open_jobs(s.session_id).into_iter().find_map(|job_id| {
+                        view.job(job_id).and_then(|rec| match rec.phase() {
+                            JobPhase::Created => Some((job_id, false)),
+                            JobPhase::Submitted | JobPhase::Running
+                                if !rec.is_cancel_requested() =>
+                            {
+                                Some((job_id, true))
+                            }
+                            _ => None,
+                        })
+                    })
+                },
+            )
+        };
+        let Some((job, request_cancel)) = next_action else {
+            return Ok(None);
+        };
+        if request_cancel {
+            self.apply_coordinator_command(Command::RequestCancel { job }).map(|accepted| {
+                self.worker.send_cancel(job, CancelSignal::Requested(accepted.id()));
+                Some(TickOutcome::Progressed(accepted))
+            })
+        } else {
+            self.apply_coordinator_command(Command::ReportFailure {
+                job,
+                reason: FailureKind::Cancelled,
+            })
+            .map(|accepted| Some(TickOutcome::Progressed(accepted)))
+        }
     }
 
     /// Settle the oldest pending report, if there is one.
@@ -2526,11 +2743,11 @@ where
     }
 
     fn submit_and_dispatch(&mut self, job_id: JobId) -> Result<TickOutcome, RuntimeError> {
-        let (scope, transition) = self
+        let (session_id, scope, transition) = self
             .persisted
             .view()
             .job(job_id)
-            .map(|rec| (rec.scope, rec.transition))
+            .map(|rec| (rec.session_id, rec.scope, rec.transition))
             .ok_or(RuntimeError::Kernel(KernelError::UnknownJob(job_id)))?;
 
         let input = match self.persisted.derive_effective_input(job_id, &self.contexts) {
@@ -2554,7 +2771,13 @@ where
             capability: *input.capability(),
         });
         let dispatched = DispatchedJob { job_id, scope, transition, input, deadline_epoch_ms };
-        let guidance_to_deliver = self.persisted.view().pending_guidance().to_vec();
+        let view = self.persisted.view();
+        let session_guidance = view.session_pending_guidance(session_id);
+        let guidance_to_deliver = if session_guidance.is_empty() {
+            view.pending_guidance().to_vec()
+        } else {
+            session_guidance.to_vec()
+        };
         let provenance = self.worker.steered_producer_provenance(&dispatched, &guidance_to_deliver);
         let producer_descriptor_id = match provenance {
             crate::producer::ProducerProvenance::Recorded(recorded) => {
@@ -2741,6 +2964,9 @@ pub(crate) const fn fact_worker_report_job(fact: &Fact) -> Option<JobId> {
         | Fact::JobCancelled { job, .. }
         | Fact::LateNotificationRecorded { job, .. } => Some(*job),
         Fact::SessionStarted { .. }
+        | Fact::SessionCompleted { .. }
+        | Fact::SessionCancelled { .. }
+        | Fact::ContextUpdated { .. }
         | Fact::JobCreated { .. }
         | Fact::CompositeEntered { .. }
         | Fact::CompositeEntryRejected { .. }
@@ -3258,7 +3484,10 @@ fn is_capped_late_notification<Item>(view: ExecutionView<'_>, report: &WorkerRep
         return false;
     };
     matches!(record.phase(), JobPhase::Retried | JobPhase::Failed | JobPhase::Cancelled)
-        && (!count.can_record() || !view.session_late_notification_count().can_record())
+        && (!count.can_record()
+            || view
+                .session_late_notification_count_for(record.session_id)
+                .is_some_and(|session_count| !session_count.can_record()))
 }
 
 fn is_capped_retry_evidence<Item>(view: ExecutionView<'_>, report: &WorkerReport<Item>) -> bool {
@@ -3810,6 +4039,8 @@ fn verify_recovered_contexts_against_sink<Item, C: ContextStoreSink<Item>>(
 fn collect_fact_context_ids(fact: &Fact, out: &mut Vec<ContextId>) {
     match fact {
         Fact::SessionStarted { initial_context_id, .. } => out.push(*initial_context_id),
+        Fact::SessionCompleted { head_context_id, .. } => out.push(*head_context_id),
+        Fact::ContextUpdated { context_id, .. } => out.push(*context_id),
         Fact::JobCreated { input_tokens, .. } => {
             out.extend(input_tokens.iter().map(|(_, token)| *token.data()));
         }
@@ -3822,7 +4053,8 @@ fn collect_fact_context_ids(fact: &Fact, out: &mut Vec<ContextId>) {
         }
         Fact::CompositeExited { exit_token, .. } => out.push(*exit_token.data()),
         Fact::JobSucceeded { output_context_id, .. } => out.push(*output_context_id),
-        Fact::JobSubmitted { .. }
+        Fact::SessionCancelled { .. }
+        | Fact::JobSubmitted { .. }
         | Fact::JobRunning { .. }
         | Fact::JobInDoubt { .. }
         | Fact::RetryEvidenceRecorded { .. }
@@ -3971,9 +4203,9 @@ where
         }
         Err(err) => return Err(RuntimeError::Store(err)),
     };
-    if let Some(stored) = contexts.get(output_context_id) {
-        context_sink.ensure_persisted(output_context_id, stored).map_err(RuntimeError::Store)?;
-    }
+    contexts.get(output_context_id).map_or(Ok(()), |stored| {
+        context_sink.ensure_persisted(output_context_id, stored).map_err(RuntimeError::Store)
+    })?;
 
     Ok((
         Command::ReportSuccess { job, outcome, output_context_id, proposed_expansion },

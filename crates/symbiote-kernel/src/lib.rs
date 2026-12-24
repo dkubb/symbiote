@@ -21,22 +21,23 @@ pub use crate::domain::{
     PendingSteeringGuidance, ROOT_SCOPE_ID, RetryEvidenceCount, RetrySafetyEvidence,
     RetrySafetyKind, RetryWitnessId, RetryWitnessIdError, RevisionId, ScopeDrainState,
     ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount, SessionRunSalt,
-    SessionRunSaltError, SpliceAdmissibility, SpliceRejectionReason, SteeringGuidance, fnv1a_128,
-    fnv1a_128_hex,
+    SessionRunSaltError, SessionStatus, SpliceAdmissibility, SpliceRejectionReason,
+    SteeringGuidance, fnv1a_128, fnv1a_128_hex,
 };
 pub use crate::proofs::{
     DEFAULT_COMPOSITE_ENTRY_OUTCOME, ExpansionAction, KERNEL_MAX_CONTEXT_ITEMS, LifecycleAction,
-    ScopeAction, ScopeRole, SteeringAction, TransitionOutcome,
-    check_cancel_observed_deadline_expired, check_composite_entry_outcome,
+    ScopeAction, ScopeRole, SessionAction, SteeringAction, TransitionOutcome,
+    check_cancel_observed_deadline_expired, check_composite_entry_outcome, check_context_ownership,
     check_expansion_resolution, check_late_notification_allowed, check_phase_transition,
-    check_retry_evidence_allowed, check_revision_strictly_increasing, check_scope_action,
-    check_session_late_notification_allowed, check_splice_admissibility,
-    check_steering_guidance_queue_allowed, check_steering_transition, checked_provenance_join_len,
-    event_ids_match,
+    check_retry_evidence_allowed, check_revision_strictly_increasing, check_same_session_tokens,
+    check_scope_action, check_session_admission_allowed, check_session_late_notification_allowed,
+    check_session_transition, check_splice_admissibility, check_steering_guidance_queue_allowed,
+    check_steering_transition, checked_provenance_join_len, event_ids_match,
+    should_advance_session_head,
 };
 pub use crate::protocol::{
     Command, CompositeEntryInput, CreatedJobSummary, Fact, JobRecord, KernelError, ReadyTransition,
-    ScopeRollup, UnmatchedDataToken,
+    ScopeRollup, SessionRecord, UnmatchedDataToken,
 };
 pub use crate::sha256::{sha256, sha256_hex};
 pub use crate::state::{ExecutionState, ExecutionView};

@@ -775,7 +775,10 @@ mod check_store_parity {
             | Fact::SpliceRejected { .. }
             | Fact::AdmissionsPaused { .. }
             | Fact::AdmissionsResumed { .. }
-            | Fact::SteeringGuidanceQueued { .. } => None,
+            | Fact::SteeringGuidanceQueued { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. } => None,
         }) else {
             return AcceptedReportMetadata::default();
         };
@@ -1412,6 +1415,8 @@ mod check_fingerprint_match {
     fn sample_base_fingerprint() -> StateFingerprint {
         StateFingerprint {
             session_id: Some(SessionId::const_new::<1>()),
+            sessions: BTreeMap::new(),
+            context_owners: BTreeMap::new(),
             run_salt: None,
             highest_revision: INITIAL_REVISION_ID,
             session_late_notification_count: SessionLateNotificationCount::ZERO,
@@ -1421,6 +1426,7 @@ mod check_fingerprint_match {
             scope_rollup: vec![ScopeRollup {
                 scope_id: ROOT_SCOPE_ID,
                 parent: None,
+                session_id: None,
                 revision: INITIAL_REVISION_ID,
                 open_jobs: 1,
                 completed_jobs: 0,
@@ -1443,6 +1449,7 @@ mod check_fingerprint_match {
             current_retry_evidence: BTreeMap::new(),
             steering_state: symbiote_kernel::CoordinatorSteeringState::Running,
             pending_guidance: Vec::new(),
+            session_pending_guidance: BTreeMap::new(),
             job_consumed_guidance: BTreeMap::new(),
         }
     }
@@ -1472,6 +1479,7 @@ mod check_fingerprint_match {
                 let tok =
                     KernelToken::new(eid, ContextId::const_new::<1>(), GuardTag::const_new::<1>());
                 let ready = ReadyTransition {
+                    session_id: SessionId::const_new::<1>(),
                     scope: ROOT_SCOPE_ID,
                     revision: INITIAL_REVISION_ID,
                     transition: TransitionId::const_new::<1>(),
@@ -1479,6 +1487,7 @@ mod check_fingerprint_match {
                 };
                 let job_rec = JobRecord {
                     job_id: JobId::const_new::<1>(),
+                    session_id: SessionId::const_new::<1>(),
                     scope: ROOT_SCOPE_ID,
                     revision: INITIAL_REVISION_ID,
                     transition: TransitionId::const_new::<1>(),
@@ -1500,6 +1509,7 @@ mod check_fingerprint_match {
                 assert_field_mismatch(&base, "created_jobs", |fp| {
                     fp.created_jobs.push(CreatedJobSummary {
                         job_id: JobId::const_new::<1>(),
+                        session_id: SessionId::const_new::<1>(),
                         scope: ROOT_SCOPE_ID,
                         revision: INITIAL_REVISION_ID,
                         transition: TransitionId::const_new::<1>(),
@@ -1525,6 +1535,7 @@ mod check_fingerprint_match {
                 });
                 assert_field_mismatch(&base, "unmatched_guarded_tokens", |fp| {
                     fp.unmatched_guarded_tokens.push(UnmatchedDataToken {
+                        session_id: SessionId::const_new::<1>(),
                         scope: ROOT_SCOPE_ID,
                         place: PlaceId::const_new::<1>(),
                         token_index: 0,
@@ -3773,6 +3784,13 @@ mod state_fingerprint {
                 assert_ne!(fp_base, fp_alt_ctx);
                 assert_eq!(
                     check_fingerprint_match(&fp_base, &fp_alt_ctx),
+                    Err(OracleError::StateMismatch { field: "sessions" })
+                );
+                let mut fp_alt_marking_only = fp_alt_ctx;
+                fp_alt_marking_only.sessions.clone_from(&fp_base.sessions);
+                fp_alt_marking_only.context_owners.clone_from(&fp_base.context_owners);
+                assert_eq!(
+                    check_fingerprint_match(&fp_base, &fp_alt_marking_only),
                     Err(OracleError::StateMismatch { field: "scope_continuation_markings" })
                 );
             });
@@ -4014,6 +4032,7 @@ mod verify_producer_provenance {
                 ));
                 let mismatched_rec = JobRecord {
                     job_id: j1,
+                    session_id: SessionId::const_new::<1>(),
                     scope: ROOT_SCOPE_ID,
                     revision: INITIAL_REVISION_ID,
                     transition: TransitionId::const_new::<1>(),
@@ -5032,5 +5051,386 @@ mod strict_default_oracles {
             Err(OracleError::StateMismatch { field: "scoped_path_leaked_outside_scratch" })
         );
         drop(std::fs::remove_file(&leak_path));
+    }
+}
+
+mod check_session_context_invariants {
+    use symbiote_atlas::sequence;
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_kernel::{CapabilityId, Command, ExecutionState, SessionId};
+    use symbiote_petri::GuardTag;
+
+    use crate::check_session_context_invariants;
+
+    #[test]
+    fn passes_for_empty_and_multi_session_execution_views() {
+        let checked = (|| -> Option<()> {
+            let mut state = ExecutionState::new();
+            assert_eq!(check_session_context_invariants(state.view()), Ok(()));
+
+            let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+            let g = GuardTag::const_new::<1>();
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 1).ok()?,
+                        Command::StartSession {
+                            session: SessionId::const_new::<1>(),
+                            workflow: wf.clone(),
+                            initial_context_id: ContextId::const_new::<1>(),
+                            entry_outcome: g,
+                            run_salt: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            drop(
+                state
+                    .apply(Proposal::new(
+                        EventId::try_new(1, 2).ok()?,
+                        Command::StartSession {
+                            session: SessionId::const_new::<2>(),
+                            workflow: wf,
+                            initial_context_id: ContextId::const_new::<2>(),
+                            entry_outcome: g,
+                            run_salt: None,
+                        },
+                    ))
+                    .ok()?,
+            );
+            assert_eq!(check_session_context_invariants(state.view()), Ok(()));
+
+            // Two concurrent sessions both materialize T1 and propose splices:
+            // rev 2 splices structurally, rev 3 creates an isolated scope continuation.
+            let j1 = symbiote_kernel::JobId::const_new::<1>();
+            let j2 = symbiote_kernel::JobId::const_new::<2>();
+            let exp_wf = sequence(vec![CapabilityId::const_new::<9>()]).ok()?;
+            let steps = [
+                Command::CreateJob {
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    job: j1,
+                    transition: symbiote_petri::TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                },
+                Command::CreateJob {
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    job: j2,
+                    transition: symbiote_petri::TransitionId::const_new::<1>(),
+                    selected_indices: vec![0],
+                },
+                Command::SubmitJob {
+                    job: j1,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
+                Command::MarkRunning { job: j1 },
+                Command::ReportSuccess {
+                    job: j1,
+                    outcome: g,
+                    output_context_id: ContextId::const_new::<1>(),
+                    proposed_expansion: Some(exp_wf.clone()),
+                },
+                Command::SubmitJob {
+                    job: j2,
+                    deadline_epoch_ms: None,
+                    producer_descriptor_id: None,
+                },
+                Command::MarkRunning { job: j2 },
+                Command::ReportSuccess {
+                    job: j2,
+                    outcome: g,
+                    output_context_id: ContextId::const_new::<2>(),
+                    proposed_expansion: Some(exp_wf),
+                },
+                Command::AdmitSplice {
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    source_result_event: EventId::try_new(1, 7).ok()?,
+                    new_revision: symbiote_kernel::RevisionId::const_new::<2>(),
+                },
+                Command::AdmitSplice {
+                    scope: symbiote_kernel::ROOT_SCOPE_ID,
+                    source_result_event: EventId::try_new(1, 10).ok()?,
+                    new_revision: symbiote_kernel::RevisionId::const_new::<3>(),
+                },
+            ];
+            for (idx, cmd) in steps.into_iter().enumerate() {
+                let seq = u64::try_from(idx + 3).ok()?;
+                drop(state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()?);
+                assert_eq!(check_session_context_invariants(state.view()), Ok(()));
+            }
+            assert_eq!(state.view().scope_continuations(symbiote_kernel::ROOT_SCOPE_ID).len(), 1);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn audit_detects_every_multi_session_violation() {
+        use std::collections::BTreeMap;
+
+        use symbiote_kernel::{
+            CoordinatorSteeringState, SessionLateNotificationCount, SessionRecord, SessionStatus,
+        };
+
+        use super::super::{OracleError, SessionContextAudit, verify_session_context_audit};
+
+        let s1 = SessionId::const_new::<1>();
+        let s2 = SessionId::const_new::<2>();
+        let c1 = ContextId::const_new::<1>();
+        let c2 = ContextId::const_new::<2>();
+        let c9 = ContextId::const_new::<9>();
+        let checked = (|| -> Option<()> {
+            let rec1 = SessionRecord {
+                session_id: s1,
+                status: SessionStatus::Active,
+                initial_context_id: c1,
+                head: c2,
+                start_event: EventId::try_new(1, 1).ok()?,
+                run_salt: None,
+                steering_state: CoordinatorSteeringState::Running,
+                late_notification_count: SessionLateNotificationCount::ZERO,
+            };
+            let mut base_owners = BTreeMap::new();
+            let _ = base_owners.insert(c1, s1);
+            let _ = base_owners.insert(c2, s1);
+            let base = SessionContextAudit {
+                sessions: vec![rec1],
+                context_owners: base_owners,
+                head_lookups: vec![(s1, c2, Some((s1, c2)))],
+                marking_tokens: vec![(Some(s1), c2)],
+                job_tokens: vec![(s1, c1)],
+            };
+            assert_eq!(verify_session_context_audit(&base), Ok(()));
+
+            let mut bad = base.clone();
+            let _ = bad.context_owners.insert(c1, s2);
+            assert_eq!(
+                verify_session_context_audit(&bad),
+                Err(OracleError::StateMismatch { field: "session_initial_context_owner" })
+            );
+
+            let mut bad = base.clone();
+            let _ = bad.context_owners.insert(c2, s2);
+            assert_eq!(
+                verify_session_context_audit(&bad),
+                Err(OracleError::StateMismatch { field: "session_head_context_owner" })
+            );
+
+            let mut bad = base.clone();
+            bad.head_lookups = vec![(s1, c2, None)];
+            assert_eq!(
+                verify_session_context_audit(&bad),
+                Err(OracleError::StateMismatch { field: "session_head_reverse_lookup" })
+            );
+
+            let mut bad = base.clone();
+            let _ = bad.context_owners.insert(c9, s2);
+            assert_eq!(
+                verify_session_context_audit(&bad),
+                Err(OracleError::StateMismatch { field: "dangling_context_owner" })
+            );
+
+            let mut bad = base.clone();
+            bad.marking_tokens = vec![(Some(s1), c9)];
+            assert_eq!(
+                verify_session_context_audit(&bad),
+                Err(OracleError::StateMismatch { field: "unowned_marking_token" })
+            );
+
+            let mut bad = base.clone();
+            bad.marking_tokens = vec![(Some(s2), c2)];
+            assert_eq!(
+                verify_session_context_audit(&bad),
+                Err(OracleError::StateMismatch { field: "scope_session_mismatch" })
+            );
+
+            let mut bad = base;
+            bad.job_tokens = vec![(s2, c1)];
+            assert_eq!(
+                verify_session_context_audit(&bad),
+                Err(OracleError::StateMismatch { field: "job_token_session_mismatch" })
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn projection_detects_multi_session_mismatches() {
+        use std::collections::BTreeMap;
+
+        use symbiote_kernel::{
+            CoordinatorSteeringState, SessionLateNotificationCount, SessionRecord, SessionStatus,
+            SteeringGuidance,
+        };
+
+        use super::super::{
+            OracleError, StateFingerprint, check_fingerprint_match,
+            verify_view_projection_against_facts,
+        };
+
+        let s1 = SessionId::const_new::<1>();
+        let c1 = ContextId::const_new::<1>();
+        let c2 = ContextId::const_new::<2>();
+        let checked = (|| -> Option<()> {
+            let rec1 = SessionRecord {
+                session_id: s1,
+                status: SessionStatus::Active,
+                initial_context_id: c1,
+                head: c2,
+                start_event: EventId::try_new(1, 1).ok()?,
+                run_salt: None,
+                steering_state: CoordinatorSteeringState::Running,
+                late_notification_count: SessionLateNotificationCount::ZERO,
+            };
+            let state = ExecutionState::new();
+            let fp_a = StateFingerprint::from_view(&state.view());
+            let mut fp_b = fp_a.clone();
+            let g = SteeringGuidance::try_new("note".to_owned()).ok()?;
+            drop(fp_b.session_pending_guidance.insert(s1, vec![g]));
+            assert_eq!(
+                check_fingerprint_match(&fp_a, &fp_b),
+                Err(OracleError::StateMismatch { field: "session_pending_guidance" })
+            );
+            assert_eq!(
+                verify_view_projection_against_facts(
+                    &[],
+                    &fp_b,
+                    &BTreeMap::new(),
+                    &BTreeMap::new()
+                ),
+                Err(OracleError::StateMismatch { field: "session_pending_guidance" })
+            );
+
+            let mut fp_c = fp_a.clone();
+            let _ = fp_c.context_owners.insert(c1, s1);
+            assert_eq!(
+                verify_view_projection_against_facts(
+                    &[],
+                    &fp_c,
+                    &BTreeMap::new(),
+                    &BTreeMap::new()
+                ),
+                Err(OracleError::StateMismatch { field: "context_owners" })
+            );
+
+            let mut fp_d = fp_a;
+            let _ = fp_d.sessions.insert(s1, rec1);
+            assert_eq!(
+                verify_view_projection_against_facts(
+                    &[],
+                    &fp_d,
+                    &BTreeMap::new(),
+                    &BTreeMap::new()
+                ),
+                Err(OracleError::StateMismatch { field: "sessions" })
+            );
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn fact_derived_projection_ignores_orphan_facts() {
+        use symbiote_event_log::EventLog;
+        use symbiote_kernel::{
+            Fact, FailureKind, JobId, KernelToken, ROOT_SCOPE_ID, RetrySafetyEvidence,
+            RetryWitnessId, RevisionId, ScopeInstanceId,
+        };
+        use symbiote_petri::{PortKind, TransitionId};
+
+        use super::super::FactDerivedProjection;
+
+        let s1 = SessionId::const_new::<1>();
+        let c1 = ContextId::const_new::<1>();
+        let c2 = ContextId::const_new::<2>();
+        let c9 = ContextId::const_new::<9>();
+        let checked = (|| -> Option<()> {
+            let mut log = EventLog::new();
+            let orphan_tok =
+                KernelToken::new(EventId::try_new(1, 1).ok()?, c9, GuardTag::const_new::<1>());
+            let orphan_facts = [
+                Fact::SessionCompleted { session: s1, head_context_id: c1, causes: Vec::new() },
+                Fact::ContextUpdated {
+                    session: s1,
+                    previous_head: c1,
+                    context_id: c2,
+                    causes: Vec::new(),
+                },
+                Fact::JobCreated {
+                    scope: ROOT_SCOPE_ID,
+                    revision: RevisionId::const_new::<1>(),
+                    job: JobId::const_new::<1>(),
+                    transition: TransitionId::const_new::<1>(),
+                    input_tokens: Vec::new(),
+                    causes: Vec::new(),
+                },
+                Fact::JobCreated {
+                    scope: ROOT_SCOPE_ID,
+                    revision: RevisionId::const_new::<1>(),
+                    job: JobId::const_new::<3>(),
+                    transition: TransitionId::const_new::<1>(),
+                    input_tokens: vec![(PortKind::Dependency, orphan_tok)],
+                    causes: Vec::new(),
+                },
+                Fact::CompositeEntered {
+                    parent_scope: ROOT_SCOPE_ID,
+                    parent_revision: RevisionId::const_new::<1>(),
+                    child_scope: ScopeInstanceId::const_new::<2>(),
+                    transition: TransitionId::const_new::<1>(),
+                    consumed_tokens: Vec::new(),
+                    entry_context_id: c1,
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    causes: Vec::new(),
+                },
+                Fact::CompositeEntered {
+                    parent_scope: ROOT_SCOPE_ID,
+                    parent_revision: RevisionId::const_new::<1>(),
+                    child_scope: ScopeInstanceId::const_new::<3>(),
+                    transition: TransitionId::const_new::<1>(),
+                    consumed_tokens: vec![orphan_tok],
+                    entry_context_id: c1,
+                    entry_outcome: GuardTag::const_new::<1>(),
+                    causes: Vec::new(),
+                },
+                Fact::LateNotificationRecorded {
+                    job: JobId::const_new::<1>(),
+                    detail: "late".to_owned(),
+                    causes: Vec::new(),
+                },
+                Fact::RetryEvidenceRecorded {
+                    job: JobId::const_new::<1>(),
+                    evidence: RetrySafetyEvidence::typed_semantics(RetryWitnessId::const_new::<1>()),
+                    causes: Vec::new(),
+                },
+                Fact::JobSucceeded {
+                    job: JobId::const_new::<1>(),
+                    outcome: GuardTag::const_new::<1>(),
+                    output_context_id: c2,
+                    proposed_expansion: None,
+                    causes: Vec::new(),
+                },
+                Fact::JobRetried {
+                    superseded: JobId::const_new::<1>(),
+                    replacement: JobId::const_new::<2>(),
+                    evidence_event: EventId::try_new(1, 6).ok()?,
+                    causes: Vec::new(),
+                },
+                Fact::JobFailed {
+                    job: JobId::const_new::<2>(),
+                    reason: FailureKind::ValidationRejected,
+                    causes: Vec::new(),
+                },
+            ];
+            for (idx, fact) in orphan_facts.into_iter().enumerate() {
+                let seq = u64::try_from(idx + 1).ok()?;
+                drop(log.restore_accepted(EventId::try_new(1, seq).ok()?, fact).ok()?);
+            }
+            let proj = FactDerivedProjection::from_accepted(log.accepted());
+            assert_eq!(proj.sessions.len(), 0);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
     }
 }

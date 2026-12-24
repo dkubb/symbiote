@@ -404,6 +404,8 @@ mod check_fingerprint_match {
         }
         Some(StateFingerprint {
             session_id: None,
+            sessions: BTreeMap::new(),
+            context_owners: BTreeMap::new(),
             run_salt: None,
             highest_revision: INITIAL_REVISION_ID,
             session_late_notification_count: SessionLateNotificationCount::ZERO,
@@ -427,6 +429,7 @@ mod check_fingerprint_match {
             current_retry_evidence: BTreeMap::new(),
             steering_state: symbiote_kernel::CoordinatorSteeringState::Running,
             pending_guidance: Vec::new(),
+            session_pending_guidance: BTreeMap::new(),
             job_consumed_guidance: BTreeMap::new(),
         })
     }
@@ -1207,6 +1210,107 @@ mod check_ranked_prefix {
                     }
                 }
             }
+        }
+    }
+}
+
+mod check_session_context_invariants {
+    use symbiote_atlas::sequence;
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_kernel::{CapabilityId, Command, ExecutionState, SessionId};
+    use symbiote_petri::GuardTag;
+
+    use super::*;
+    use crate::check_session_context_invariants;
+
+    proptest! {
+        #[test]
+        fn holds_for_any_number_of_started_sessions(session_count in 0usize..=6) {
+            let checked = (|| -> Option<()> {
+                let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+                let g = GuardTag::const_new::<1>();
+                let mut state = ExecutionState::new();
+                for idx in 1..=session_count {
+                    let raw = u64::try_from(idx).ok()?;
+                    drop(
+                        state
+                            .apply(Proposal::new(
+                                EventId::try_new(1, raw).ok()?,
+                                Command::StartSession {
+                                    session: SessionId::try_from_u64(raw)?,
+                                    workflow: wf.clone(),
+                                    initial_context_id: ContextId::try_from_u64(raw)?,
+                                    entry_outcome: g,
+                                    run_salt: None,
+                                },
+                            ))
+                            .ok()?,
+                    );
+                }
+                assert_eq!(check_session_context_invariants(state.view()), Ok(()));
+                if session_count >= 2 {
+                    let j1 = JobId::const_new::<1>();
+                    let j2 = JobId::const_new::<2>();
+                    let exp_wf = sequence(vec![CapabilityId::const_new::<9>()]).ok()?;
+                    let base = u64::try_from(session_count).ok()?;
+                    let steps = [
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j1,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                        Command::CreateJob {
+                            scope: ROOT_SCOPE_ID,
+                            job: j2,
+                            transition: TransitionId::const_new::<1>(),
+                            selected_indices: vec![0],
+                        },
+                        Command::SubmitJob {
+                            job: j1,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                        Command::MarkRunning { job: j1 },
+                        Command::ReportSuccess {
+                            job: j1,
+                            outcome: g,
+                            output_context_id: ContextId::const_new::<1>(),
+                            proposed_expansion: Some(exp_wf.clone()),
+                        },
+                        Command::SubmitJob {
+                            job: j2,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                        },
+                        Command::MarkRunning { job: j2 },
+                        Command::ReportSuccess {
+                            job: j2,
+                            outcome: g,
+                            output_context_id: ContextId::const_new::<2>(),
+                            proposed_expansion: Some(exp_wf),
+                        },
+                        Command::AdmitSplice {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: EventId::try_new(1, base + 5).ok()?,
+                            new_revision: symbiote_kernel::RevisionId::const_new::<2>(),
+                        },
+                        Command::AdmitSplice {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: EventId::try_new(1, base + 8).ok()?,
+                            new_revision: symbiote_kernel::RevisionId::const_new::<3>(),
+                        },
+                    ];
+                    for (idx, cmd) in steps.into_iter().enumerate() {
+                        let seq = base + u64::try_from(idx + 1).ok()?;
+                        drop(state.apply(Proposal::new(EventId::try_new(1, seq).ok()?, cmd)).ok()?);
+                        assert_eq!(check_session_context_invariants(state.view()), Ok(()));
+                    }
+                }
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
         }
     }
 }

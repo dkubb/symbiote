@@ -849,7 +849,10 @@ const fn adapter_loop_fact_job(fact: &Fact) -> Option<(JobId, bool)> {
         | Fact::SpliceRejected { .. }
         | Fact::AdmissionsPaused { .. }
         | Fact::AdmissionsResumed { .. }
-        | Fact::SteeringGuidanceQueued { .. } => None,
+        | Fact::SteeringGuidanceQueued { .. }
+        | Fact::SessionCompleted { .. }
+        | Fact::SessionCancelled { .. }
+        | Fact::ContextUpdated { .. } => None,
     }
 }
 
@@ -1085,7 +1088,10 @@ fn finalize_adapter_report<S: EventLogStore, W: WorkerPort<String>>(
                     | Fact::SpliceRejected { .. }
                     | Fact::AdmissionsPaused { .. }
                     | Fact::AdmissionsResumed { .. }
-                    | Fact::SteeringGuidanceQueued { .. } => {}
+                    | Fact::SteeringGuidanceQueued { .. }
+                    | Fact::SessionCompleted { .. }
+                    | Fact::SessionCancelled { .. }
+                    | Fact::ContextUpdated { .. } => {}
                 }
             }
             let final_context_items = exit_tokens

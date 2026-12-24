@@ -282,6 +282,12 @@ pub(super) fn verify_snapshot_contexts_present(
             Fact::SessionStarted { initial_context_id, .. } => {
                 referenced.push(*initial_context_id);
             }
+            Fact::SessionCompleted { head_context_id, .. } => {
+                referenced.push(*head_context_id);
+            }
+            Fact::ContextUpdated { context_id, .. } => {
+                referenced.push(*context_id);
+            }
             Fact::JobCreated { input_tokens, .. } => {
                 referenced.extend(input_tokens.iter().map(|(_, token)| *token.data()));
             }
@@ -294,7 +300,8 @@ pub(super) fn verify_snapshot_contexts_present(
             }
             Fact::CompositeExited { exit_token, .. } => referenced.push(*exit_token.data()),
             Fact::JobSucceeded { output_context_id, .. } => referenced.push(*output_context_id),
-            Fact::JobSubmitted { .. }
+            Fact::SessionCancelled { .. }
+            | Fact::JobSubmitted { .. }
             | Fact::JobRunning { .. }
             | Fact::JobInDoubt { .. }
             | Fact::RetryEvidenceRecorded { .. }

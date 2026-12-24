@@ -114,6 +114,7 @@ mod nested_terminal_chaos_scenario {
         let make_scope = |id, parent, output_state, drain_state, open_jobs| ScopeRollup {
             scope_id: id,
             parent,
+            session_id: None,
             revision: INITIAL_REVISION_ID,
             open_jobs,
             completed_jobs: 0,

@@ -9148,3 +9148,153 @@ fn rt_37_durable_paused_state_and_queued_guidance_survive_file_store_crash_recov
     })();
     assert_eq!(checked, Some(()));
 }
+
+fn run_rt_38_phase1_seed_three_sessions_and_crash(
+    dir: &std::path::Path,
+    tag: GuardTag,
+    g_s2: &symbiote_runtime::SteeringGuidance,
+) -> Option<()> {
+    use symbiote_runtime::{
+        FileContextLog, FileEventLogStore, OrderedWorkerPort, SequencedWorkerReport,
+    };
+
+    let wf = sequence(vec![CapabilityId::const_new::<1>()]).ok()?;
+    let s1 = SessionId::const_new::<1>();
+    let s2 = SessionId::const_new::<2>();
+    let s3 = SessionId::const_new::<3>();
+    let store = FileEventLogStore::open(dir).ok()?;
+    let (ctx_log, ctxs) = FileContextLog::<String>::open(dir).ok()?;
+    let mut coord = Coordinator::with_context_sink(
+        store,
+        InMemoryPatternCatalog::new(),
+        OrderedWorkerPort::new(Rt36SteeringCaptureWorker::default()),
+        DeterministicEnv::new(),
+        SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+        ctxs,
+        ctx_log,
+    );
+    drop(
+        coord
+            .start_session(s1, wf.clone(), Context::try_new(vec!["s1".to_owned()]).ok()?, tag)
+            .ok()?,
+    );
+    drop(
+        coord
+            .start_session(s2, wf.clone(), Context::try_new(vec!["s2".to_owned()]).ok()?, tag)
+            .ok()?,
+    );
+    drop(coord.start_session(s3, wf, Context::try_new(vec!["s3".to_owned()]).ok()?, tag).ok()?);
+    drop(coord.pause_session_admissions(s2).ok()?);
+    drop(coord.inject_session_guidance(s2, g_s2.clone()).ok()?);
+    for _ in 0..3 {
+        assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    }
+    drop(coord.cancel_session(s3).ok()?);
+    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    let j1 = JobId::const_new::<1>();
+    coord
+        .worker_mut()
+        .enqueue_sequenced_report(SequencedWorkerReport {
+            seq: symbiote_runtime::JobReportSeq::const_new::<1>(),
+            report: WorkerReport::Started { job: j1 },
+        })
+        .ok()?;
+    coord
+        .worker_mut()
+        .enqueue_sequenced_report(SequencedWorkerReport {
+            seq: symbiote_runtime::JobReportSeq::const_new::<2>(),
+            report: WorkerReport::Succeeded {
+                job: j1,
+                outcome: tag,
+                context_delta: vec!["s1-step".to_owned()],
+                expansion: None,
+            },
+        })
+        .ok()?;
+    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    assert_eq!(coord.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+    drop(coord.complete_session(s1).ok()?);
+    Some(())
+}
+
+// @RT-38
+#[test]
+fn rt_38_multi_session_coordinator_recovers_and_isolates_pause_guidance_and_cancellation() {
+    use symbiote_runtime::{
+        CoordinatorSteeringState, FileContextLog, FileEventLogStore, OrderedWorkerPort,
+        SequencedWorkerReport, SteeringGuidance,
+    };
+
+    let checked = (|| -> Option<()> {
+        let dir = std::env::temp_dir()
+            .join(format!("symbiote-rt-38-multi-session-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let tag = GuardTag::const_new::<1>();
+        let s1 = SessionId::const_new::<1>();
+        let s2 = SessionId::const_new::<2>();
+        let s3 = SessionId::const_new::<3>();
+        let g_s2 = SteeringGuidance::try_new("session-2-only".to_owned()).ok()?;
+
+        run_rt_38_phase1_seed_three_sessions_and_crash(&dir, tag, &g_s2)?;
+
+        let store = FileEventLogStore::open(&dir).ok()?;
+        let (ctx_log, ctxs) = FileContextLog::<String>::open(&dir).ok()?;
+        let mut recovered = Coordinator::recover_with_context_sink(
+            store,
+            InMemoryPatternCatalog::new(),
+            OrderedWorkerPort::new(Rt36SteeringCaptureWorker::default()),
+            DeterministicEnv::new(),
+            SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+            ctxs,
+            ctx_log,
+        )
+        .ok()?;
+        assert_eq!(
+            recovered.view().session(s1).map(|r| r.status),
+            Some(symbiote_kernel::SessionStatus::Completed)
+        );
+        assert_eq!(recovered.session_steering_state(s2), Some(CoordinatorSteeringState::Paused));
+        assert_eq!(recovered.session_pending_guidance(s2), std::slice::from_ref(&g_s2));
+        assert_eq!(
+            recovered.view().session(s3).map(|r| r.status),
+            Some(symbiote_kernel::SessionStatus::Cancelled)
+        );
+
+        drop(recovered.resume_session_admissions(s2).ok()?);
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        let j2 = JobId::const_new::<2>();
+        assert_eq!(recovered.worker().inner().delivered, vec![(j2, vec![g_s2.clone()])]);
+        assert_eq!(recovered.view().job_consumed_guidance(j2), &[g_s2]);
+        recovered
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: symbiote_runtime::JobReportSeq::const_new::<1>(),
+                report: WorkerReport::Started { job: j2 },
+            })
+            .ok()?;
+        recovered
+            .worker_mut()
+            .enqueue_sequenced_report(SequencedWorkerReport {
+                seq: symbiote_runtime::JobReportSeq::const_new::<2>(),
+                report: WorkerReport::Succeeded {
+                    job: j2,
+                    outcome: tag,
+                    context_delta: vec!["s2-step".to_owned()],
+                    expansion: None,
+                },
+            })
+            .ok()?;
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        assert_eq!(recovered.tick().map(|o| o.kind()), Ok(TickKind::Progressed));
+        drop(recovered.complete_session(s2).ok()?);
+        assert_eq!(
+            recovered.view().session(s2).map(|r| r.status),
+            Some(symbiote_kernel::SessionStatus::Completed)
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+        Some(())
+    })();
+    assert_eq!(checked, Some(()));
+}

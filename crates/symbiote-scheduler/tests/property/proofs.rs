@@ -234,3 +234,55 @@ mod compare_tie_break_ordering {
         }
     }
 }
+
+mod plan_disposition_action_with_eligible {
+    use super::super::{PlannedDisposition, plan_disposition_action_with_eligible};
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn selects_min_remaining_eligible_and_blocks_paused_created_jobs(
+            cap_raw in 1usize..=8,
+            admitted_raw in 0usize..=8,
+            total_raw in 0usize..=8,
+            eligible_raw in 0usize..=8,
+            unmatched_flag in any::<bool>(),
+            ready_flag in any::<bool>(),
+        ) {
+            let eligible_bounded = eligible_raw.min(total_raw);
+            if let (Some(cap), Some(admitted), Some(total), Some(eligible)) = (
+                Capacity::try_from_usize(cap_raw),
+                AdmissionCount::try_from_usize(admitted_raw),
+                CreatedJobCount::try_from_usize(total_raw),
+                CreatedJobCount::try_from_usize(eligible_bounded),
+            ) {
+                let unmatched = if unmatched_flag {
+                    UnmatchedTokenState::Present
+                } else {
+                    UnmatchedTokenState::None
+                };
+                let ready = if ready_flag { ReadyWorkState::Available } else { ReadyWorkState::None };
+                let out = plan_disposition_action_with_eligible(
+                    cap, admitted, total, eligible, unmatched, ready,
+                );
+                let rem = cap_raw.saturating_sub(admitted_raw);
+                if rem > 0 && eligible_bounded > 0 {
+                    let ok = matches!(
+                        out,
+                        PlannedDisposition::Selected { batch_len, counts }
+                            if batch_len == rem.min(eligible_bounded)
+                                && counts.admitted().as_usize() == admitted_raw
+                                && counts.queued().as_usize() == total_raw
+                    );
+                    prop_assert!(ok);
+                } else if admitted_raw > 0 || total_raw > 0 {
+                    prop_assert!(matches!(out, PlannedDisposition::Blocked(_)));
+                } else if unmatched_flag && !ready_flag {
+                    prop_assert_eq!(out, PlannedDisposition::Stuck);
+                } else {
+                    prop_assert_eq!(out, PlannedDisposition::Waiting);
+                }
+            }
+        }
+    }
+}

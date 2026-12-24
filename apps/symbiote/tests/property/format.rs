@@ -162,6 +162,7 @@ mod format_session_summary {
                 ScopeRollupList::try_new(vec![ScopeRollup {
                     scope_id: ROOT_SCOPE_ID,
                     parent: None,
+                    session_id: None,
                     revision: RevisionId::const_new::<1>(),
                     open_jobs: 0,
                     completed_jobs: 2,
@@ -342,6 +343,7 @@ mod format_session_status {
                 let summary = SessionStatusSummary {
                     state_dir,
                     session_id: Some(SessionId::const_new::<1>()),
+                    sessions: crate::status::SessionRecordList::default(),
                     disposition,
                     context_status: ContextRecoveryStatus::Verified,
                     context_warning: None,

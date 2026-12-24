@@ -113,8 +113,25 @@ fn sample_facts_for_causes(
             reason: SpliceRejectionReason::PlaceLimitExceeded,
             causes: vec![e1, e2],
         },
-        Fact::AdmissionsPaused { causes: vec![e1] },
-        Fact::AdmissionsResumed { causes: vec![e2] },
+        Fact::AdmissionsPaused { session: None, causes: vec![e1] },
+        Fact::AdmissionsResumed { session: None, causes: vec![e2] },
+    ]
+}
+
+fn sample_multi_session_facts(ctx: ContextId, e1: EventId, e2: EventId) -> Vec<Fact> {
+    vec![
+        Fact::SessionCompleted {
+            session: SessionId::const_new::<1>(),
+            head_context_id: ctx,
+            causes: vec![e1, e2],
+        },
+        Fact::SessionCancelled { session: SessionId::const_new::<1>(), causes: vec![e1] },
+        Fact::ContextUpdated {
+            session: SessionId::const_new::<1>(),
+            previous_head: ctx,
+            context_id: ContextId::const_new::<2>(),
+            causes: vec![e1],
+        },
     ]
 }
 
@@ -132,7 +149,8 @@ fn fact_causal_record_exposes_declared_causes_for_all_variants() {
     let guidance = crate::domain::SteeringGuidance::try_new("focus".to_owned()).ok();
     let checked = wf.zip(events).zip(guidance).map(|((wf, (e1, e2)), guidance)| {
         let mut facts = sample_facts_for_causes(wf, e1, e2);
-        facts.push(Fact::SteeringGuidanceQueued { guidance, causes: vec![e1] });
+        facts.extend(sample_multi_session_facts(ContextId::const_new::<1>(), e1, e2));
+        facts.push(Fact::SteeringGuidanceQueued { session: None, guidance, causes: vec![e1] });
         assert_eq!(facts[0].causes(), &[]);
         for fact in &facts[1..] {
             assert_ne!(fact.causes(), []);
@@ -385,6 +403,7 @@ mod job_record {
 
     use crate::domain::{
         CapabilityId, EpochMillis, JobId, JobLifecycle, JobPhase, RevisionId, ScopeInstanceId,
+        SessionId,
     };
     use crate::protocol::JobRecord;
 
@@ -397,6 +416,7 @@ mod job_record {
             let dl = EpochMillis::from_millis(4_000);
             let mut rec = JobRecord {
                 job_id: JobId::const_new::<1>(),
+                session_id: SessionId::const_new::<1>(),
                 scope: ScopeInstanceId::const_new::<1>(),
                 revision: RevisionId::const_new::<1>(),
                 transition: TransitionId::const_new::<1>(),
@@ -421,6 +441,90 @@ mod job_record {
             assert_eq!(rec.phase(), JobPhase::CancelObserved);
             assert_eq!(rec.cancel_observed_deadline(), Some(dl));
             assert_eq!(rec.in_doubt_event(), None);
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+}
+
+mod multi_session_protocol {
+    use symbiote_context::ContextId;
+    use symbiote_event_log::{CausalRecord as _, EventId};
+
+    use crate::domain::{
+        CoordinatorSteeringState, SessionId, SessionLateNotificationCount, SessionStatus,
+        SteeringGuidance,
+    };
+    use crate::protocol::{Fact, KernelError, SessionRecord};
+
+    #[test]
+    fn multi_session_facts_and_errors_format_and_preserve_causes() {
+        let checked = (|| -> Option<()> {
+            let e1 = EventId::try_new(1, 1).ok()?;
+            let e2 = EventId::try_new(1, 2).ok()?;
+            let s1 = SessionId::const_new::<1>();
+            let s2 = SessionId::const_new::<2>();
+            let c1 = ContextId::const_new::<1>();
+            let c2 = ContextId::const_new::<2>();
+            let g = SteeringGuidance::try_new("focus-s1".to_owned()).ok()?;
+
+            let facts = vec![
+                Fact::SessionCompleted { session: s1, head_context_id: c2, causes: vec![e1] },
+                Fact::SessionCancelled { session: s2, causes: vec![e2] },
+                Fact::ContextUpdated {
+                    session: s1,
+                    previous_head: c1,
+                    context_id: c2,
+                    causes: vec![e1],
+                },
+                Fact::AdmissionsPaused { session: Some(s1), causes: vec![e1] },
+                Fact::AdmissionsResumed { session: Some(s1), causes: vec![e2] },
+                Fact::SteeringGuidanceQueued { session: Some(s1), guidance: g, causes: vec![e1] },
+            ];
+            for fact in &facts {
+                assert_eq!(fact.causes().len(), 1);
+                #[cfg(feature = "serde")]
+                {
+                    let encoded = serde_json::to_string(fact).ok()?;
+                    let decoded: Fact = serde_json::from_str(&encoded).ok()?;
+                    assert_eq!(&decoded, fact);
+                }
+            }
+
+            let record = SessionRecord {
+                session_id: s1,
+                status: SessionStatus::Active,
+                initial_context_id: c1,
+                head: c2,
+                run_salt: None,
+                start_event: e1,
+                steering_state: CoordinatorSteeringState::Running,
+                late_notification_count: SessionLateNotificationCount::ZERO,
+            };
+            assert_eq!(record.session_id, s1);
+            assert_eq!(record.head, c2);
+
+            let errors = [
+                KernelError::UnknownSession(s2),
+                KernelError::SessionWorkflowMismatch { session: s2 },
+                KernelError::SessionNotActive { session: s2, status: SessionStatus::Cancelled },
+                KernelError::InvalidSessionTransition {
+                    session: s1,
+                    current: SessionStatus::Completed,
+                    target: SessionStatus::Cancelled,
+                },
+                KernelError::SessionNotReadyToComplete(s1),
+                KernelError::ContextOwnedByAnotherSession {
+                    context_id: c1,
+                    owner: s1,
+                    requester: s2,
+                },
+                KernelError::CrossSessionTokenMix { expected: s1, actual: s2 },
+                KernelError::SessionContextNotMonotonic { session: s1, head: c1, supplied: c2 },
+            ];
+            for err in &errors {
+                assert_ne!(err.to_string(), "");
+            }
             Some(())
         })();
         assert_eq!(checked, Some(()));

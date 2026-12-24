@@ -10,8 +10,8 @@ use symbiote_kernel::{
     ArtifactDigest, CapabilityId, CoordinatorSteeringState, CreatedJobSummary, ExecutionState,
     ExecutionView, Fact, FailureKind, INITIAL_REVISION_ID, JobId, JobPhase, JobRecord, KernelError,
     KernelToken, ReadyTransition, RetrySafetyEvidence, RevisionId, ScopeInstanceId, ScopeRollup,
-    SessionId, SessionLateNotificationCount, SessionRunSalt, SpliceAdmissibility, SteeringGuidance,
-    UnmatchedDataToken,
+    SessionId, SessionLateNotificationCount, SessionRecord, SessionRunSalt, SessionStatus,
+    SpliceAdmissibility, SteeringGuidance, UnmatchedDataToken, should_advance_session_head,
 };
 use symbiote_petri::{GuardTag, Marking, WorkflowNet};
 use symbiote_runtime::{
@@ -124,9 +124,13 @@ pub type ScopeContinuationMarkings = Vec<(RevisionId, Marking<KernelToken>)>;
 /// Exhaustive arrival-order-invariant projection derived from an [`ExecutionView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateFingerprint {
-    /// Active [`SessionId`], or `None` before `StartSession`.
+    /// Active [`SessionId`] (first started), or `None` before `StartSession`.
     pub session_id: Option<SessionId>,
-    /// Persisted [`SessionRunSalt`] from `StartSession`, if any.
+    /// All materialized [`SessionRecord`]s in ascending `SessionId` order.
+    pub sessions: BTreeMap<SessionId, SessionRecord>,
+    /// Total reverse lookup from every registered `ContextId` to its owning `SessionId`.
+    pub context_owners: BTreeMap<ContextId, SessionId>,
+    /// Persisted [`SessionRunSalt`] from the first `StartSession`, if any.
     pub run_salt: Option<SessionRunSalt>,
     /// Highest [`RevisionId`] assigned across all scopes in this `Session`.
     pub highest_revision: RevisionId,
@@ -174,8 +178,10 @@ pub struct StateFingerprint {
     pub current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
     /// Active durable [`CoordinatorSteeringState`] reconstructed from steering facts.
     pub steering_state: CoordinatorSteeringState,
-    /// Ordered FIFO queue of unconsumed [`SteeringGuidance`] entries awaiting submission.
+    /// Ordered FIFO queue of unconsumed global [`SteeringGuidance`] entries awaiting submission.
     pub pending_guidance: Vec<SteeringGuidance>,
+    /// Ordered FIFO queue of unconsumed per-`Session` [`SteeringGuidance`] entries.
+    pub session_pending_guidance: BTreeMap<SessionId, Vec<SteeringGuidance>>,
     /// Ordered FIFO [`SteeringGuidance`] entries durably consumed per submitted `JobId`.
     pub job_consumed_guidance: BTreeMap<JobId, Vec<SteeringGuidance>>,
 }
@@ -185,31 +191,7 @@ impl StateFingerprint {
     #[must_use]
     pub fn from_view(view: &ExecutionView<'_>) -> Self {
         let scope_rollup = view.scope_rollup();
-        let mut scope_markings = BTreeMap::new();
-        let mut scope_workflows = BTreeMap::new();
-        let mut scope_continuations = BTreeMap::new();
-        let mut scope_continuation_markings = BTreeMap::new();
-        for rollup in &scope_rollup {
-            scope_markings
-                .extend(view.scope_marking(rollup.scope_id).cloned().map(|m| (rollup.scope_id, m)));
-            scope_workflows.extend(
-                view.scope_workflow(rollup.scope_id).cloned().map(|w| (rollup.scope_id, w)),
-            );
-            let raw_conts = view.scope_continuations(rollup.scope_id);
-            if !raw_conts.is_empty() {
-                let cont_workflows: Vec<(RevisionId, WorkflowNet<CapabilityId, GuardTag>)> =
-                    raw_conts.iter().map(|&(rev, wf)| (rev, wf.clone())).collect();
-                let cont_markings: Vec<(RevisionId, Marking<KernelToken>)> = raw_conts
-                    .into_iter()
-                    .filter_map(|(rev, _)| {
-                        view.scope_continuation_marking(rollup.scope_id, rev)
-                            .map(|marking| (rev, marking.clone()))
-                    })
-                    .collect();
-                drop(scope_continuations.insert(rollup.scope_id, cont_workflows));
-                drop(scope_continuation_markings.insert(rollup.scope_id, cont_markings));
-            }
-        }
+        let scope_maps = collect_scope_fingerprint_maps(*view, &scope_rollup);
         let pending_expansions = view
             .pending_expansions()
             .into_iter()
@@ -217,48 +199,25 @@ impl StateFingerprint {
                 (scope, event_id, view.pending_splice_admissibility(scope, event_id))
             })
             .collect();
-        let mut jobs = BTreeMap::new();
-        let mut late_notifications = BTreeMap::new();
-        let mut retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> =
-            BTreeMap::new();
-        for event in view.event_log().accepted() {
-            match event.payload() {
-                Fact::JobCreated { job, .. } | Fact::JobRetried { replacement: job, .. } => {
-                    jobs.extend(view.job(*job).cloned().map(|record| (*job, record)));
-                }
-                Fact::LateNotificationRecorded { job, .. } => {
-                    drop(late_notifications.insert(*job, view.late_notifications(*job).to_vec()));
-                }
-                Fact::RetryEvidenceRecorded { job, .. } => {
-                    retry_evidence_events.entry(*job).or_default().extend(
-                        view.retry_evidence(*job, event.id())
-                            .copied()
-                            .map(|evidence| (event.id(), evidence)),
-                    );
-                }
-                Fact::SessionStarted { .. }
-                | Fact::CompositeEntered { .. }
-                | Fact::CompositeEntryRejected { .. }
-                | Fact::CompositeExited { .. }
-                | Fact::JobSubmitted { .. }
-                | Fact::JobRunning { .. }
-                | Fact::JobInDoubt { .. }
-                | Fact::CancelRequested { .. }
-                | Fact::CancelAcknowledged { .. }
-                | Fact::JobSucceeded { .. }
-                | Fact::JobFailed { .. }
-                | Fact::JobCancelled { .. }
-                | Fact::SpliceAdmitted { .. }
-                | Fact::SpliceRejected { .. }
-                | Fact::AdmissionsPaused { .. }
-                | Fact::AdmissionsResumed { .. }
-                | Fact::SteeringGuidanceQueued { .. } => {}
+        let job_maps = collect_job_fingerprint_maps(*view);
+        let current_retry_evidence =
+            collect_current_retry_evidence(*view, job_maps.jobs.keys().copied());
+        let job_consumed_guidance =
+            collect_job_consumed_guidance(*view, job_maps.jobs.keys().copied());
+        let sessions: BTreeMap<SessionId, SessionRecord> =
+            view.sessions().into_iter().map(|rec| (rec.session_id, rec.clone())).collect();
+        let context_owners = view.context_owners().clone();
+        let mut session_pending_guidance = BTreeMap::new();
+        for &sid in sessions.keys() {
+            let queued = view.session_pending_guidance(sid);
+            if !queued.is_empty() {
+                drop(session_pending_guidance.insert(sid, queued.to_vec()));
             }
         }
-        let current_retry_evidence = collect_current_retry_evidence(*view, jobs.keys().copied());
-        let job_consumed_guidance = collect_job_consumed_guidance(*view, jobs.keys().copied());
         Self {
             session_id: view.session_id(),
+            sessions,
+            context_owners,
             run_salt: view.run_salt(),
             highest_revision: view.highest_revision(),
             session_late_notification_count: view.session_late_notification_count(),
@@ -272,19 +231,117 @@ impl StateFingerprint {
             ready_composite_exits: view.ready_composite_exits(),
             pending_expansions,
             unmatched_guarded_tokens: view.unmatched_guarded_tokens(),
-            scope_markings,
-            scope_workflows,
-            scope_continuations,
-            scope_continuation_markings,
-            jobs,
-            late_notifications,
-            retry_evidence_events,
+            scope_markings: scope_maps.markings,
+            scope_workflows: scope_maps.workflows,
+            scope_continuations: scope_maps.continuations,
+            scope_continuation_markings: scope_maps.continuation_markings,
+            jobs: job_maps.jobs,
+            late_notifications: job_maps.late_notifications,
+            retry_evidence_events: job_maps.retry_evidence_events,
             current_retry_evidence,
             steering_state: view.steering_state(),
             pending_guidance: view.pending_guidance().to_vec(),
+            session_pending_guidance,
             job_consumed_guidance,
         }
     }
+}
+
+type ContinuationWorkflowList = Vec<(RevisionId, WorkflowNet<CapabilityId, GuardTag>)>;
+type ContinuationMarkingList = Vec<(RevisionId, Marking<KernelToken>)>;
+
+struct ScopeFingerprintMaps {
+    markings: BTreeMap<ScopeInstanceId, Marking<KernelToken>>,
+    workflows: BTreeMap<ScopeInstanceId, WorkflowNet<CapabilityId, GuardTag>>,
+    continuations: BTreeMap<ScopeInstanceId, ContinuationWorkflowList>,
+    continuation_markings: BTreeMap<ScopeInstanceId, ContinuationMarkingList>,
+}
+
+struct JobFingerprintMaps {
+    jobs: BTreeMap<JobId, JobRecord>,
+    late_notifications: BTreeMap<JobId, Vec<EventId>>,
+    retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
+}
+
+fn collect_scope_fingerprint_maps(
+    view: ExecutionView<'_>,
+    scope_rollup: &[ScopeRollup],
+) -> ScopeFingerprintMaps {
+    let mut scope_markings = BTreeMap::new();
+    let mut scope_workflows = BTreeMap::new();
+    let mut scope_continuations = BTreeMap::new();
+    let mut scope_continuation_markings = BTreeMap::new();
+    for rollup in scope_rollup {
+        scope_markings
+            .extend(view.scope_marking(rollup.scope_id).cloned().map(|m| (rollup.scope_id, m)));
+        scope_workflows
+            .extend(view.scope_workflow(rollup.scope_id).cloned().map(|w| (rollup.scope_id, w)));
+        let raw_conts = view.scope_continuations(rollup.scope_id);
+        if !raw_conts.is_empty() {
+            let cont_workflows: Vec<(RevisionId, WorkflowNet<CapabilityId, GuardTag>)> =
+                raw_conts.iter().map(|&(rev, wf)| (rev, wf.clone())).collect();
+            let cont_markings: Vec<(RevisionId, Marking<KernelToken>)> = raw_conts
+                .into_iter()
+                .filter_map(|(rev, _)| {
+                    view.scope_continuation_marking(rollup.scope_id, rev)
+                        .map(|marking| (rev, marking.clone()))
+                })
+                .collect();
+            drop(scope_continuations.insert(rollup.scope_id, cont_workflows));
+            drop(scope_continuation_markings.insert(rollup.scope_id, cont_markings));
+        }
+    }
+    ScopeFingerprintMaps {
+        markings: scope_markings,
+        workflows: scope_workflows,
+        continuations: scope_continuations,
+        continuation_markings: scope_continuation_markings,
+    }
+}
+
+fn collect_job_fingerprint_maps(view: ExecutionView<'_>) -> JobFingerprintMaps {
+    let mut jobs = BTreeMap::new();
+    let mut late_notifications = BTreeMap::new();
+    let mut retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> =
+        BTreeMap::new();
+    for event in view.event_log().accepted() {
+        match event.payload() {
+            Fact::JobCreated { job, .. } | Fact::JobRetried { replacement: job, .. } => {
+                jobs.extend(view.job(*job).cloned().map(|record| (*job, record)));
+            }
+            Fact::LateNotificationRecorded { job, .. } => {
+                drop(late_notifications.insert(*job, view.late_notifications(*job).to_vec()));
+            }
+            Fact::RetryEvidenceRecorded { job, .. } => {
+                retry_evidence_events.entry(*job).or_default().extend(
+                    view.retry_evidence(*job, event.id())
+                        .copied()
+                        .map(|evidence| (event.id(), evidence)),
+                );
+            }
+            Fact::SessionStarted { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. }
+            | Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. } => {}
+        }
+    }
+    JobFingerprintMaps { jobs, late_notifications, retry_evidence_events }
 }
 
 fn collect_current_retry_evidence(
@@ -491,6 +548,12 @@ pub fn check_fingerprint_match(
     if expected.session_id != actual.session_id {
         return Err(OracleError::StateMismatch { field: "session_id" });
     }
+    if expected.sessions != actual.sessions {
+        return Err(OracleError::StateMismatch { field: "sessions" });
+    }
+    if expected.context_owners != actual.context_owners {
+        return Err(OracleError::StateMismatch { field: "context_owners" });
+    }
     if expected.run_salt != actual.run_salt {
         return Err(OracleError::StateMismatch { field: "run_salt" });
     }
@@ -560,6 +623,9 @@ pub fn check_fingerprint_match(
     if expected.pending_guidance != actual.pending_guidance {
         return Err(OracleError::StateMismatch { field: "pending_guidance" });
     }
+    if expected.session_pending_guidance != actual.session_pending_guidance {
+        return Err(OracleError::StateMismatch { field: "session_pending_guidance" });
+    }
     if expected.job_consumed_guidance != actual.job_consumed_guidance {
         return Err(OracleError::StateMismatch { field: "job_consumed_guidance" });
     }
@@ -588,6 +654,9 @@ fn check_cancel_lineage_facts<'a>(
                 });
             }
             Fact::SessionStarted { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. }
             | Fact::JobCreated { .. }
             | Fact::CompositeEntered { .. }
             | Fact::CompositeEntryRejected { .. }
@@ -636,6 +705,9 @@ fn check_splice_isolation_facts<'a>(
                 }
             }
             Fact::SessionStarted { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. }
             | Fact::JobCreated { .. }
             | Fact::CompositeEntered { .. }
             | Fact::CompositeEntryRejected { .. }
@@ -688,6 +760,9 @@ fn collect_materialized_job_ids(view: ExecutionView<'_>) -> BTreeSet<JobId> {
                 let _ = job_ids.insert(*job);
             }
             Fact::SessionStarted { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. }
             | Fact::CompositeEntered { .. }
             | Fact::CompositeEntryRejected { .. }
             | Fact::CompositeExited { .. }
@@ -1209,90 +1284,238 @@ struct FactDerivedProjection {
     current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
     steering_state: CoordinatorSteeringState,
     pending_guidance: Vec<SteeringGuidance>,
+    session_pending_guidance: BTreeMap<SessionId, Vec<SteeringGuidance>>,
     job_consumed_guidance: BTreeMap<JobId, Vec<SteeringGuidance>>,
+    sessions: BTreeMap<SessionId, (SessionStatus, ContextId, ContextId, CoordinatorSteeringState)>,
+    context_owners: BTreeMap<ContextId, SessionId>,
 }
 
 impl FactDerivedProjection {
     fn from_accepted(accepted: &[Accepted<Fact>]) -> Self {
-        let mut run_salt = None;
-        let mut highest_revision = INITIAL_REVISION_ID;
-        let mut late_notifications: BTreeMap<JobId, Vec<EventId>> = BTreeMap::new();
-        let mut session_late_notification_count = 0usize;
-        let mut retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> =
-            BTreeMap::new();
-        let mut current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>> =
-            BTreeMap::new();
-        let mut steering_state = CoordinatorSteeringState::Running;
-        let mut pending_guidance: Vec<SteeringGuidance> = Vec::new();
-        let mut job_consumed_guidance: BTreeMap<JobId, Vec<SteeringGuidance>> = BTreeMap::new();
+        let mut acc = FactProjectionAccumulator::default();
         for event in accepted {
-            match event.payload() {
-                Fact::SessionStarted { run_salt: salt, .. } => {
-                    run_salt = *salt;
-                }
-                Fact::SpliceAdmitted { new_revision, .. } => {
-                    highest_revision = highest_revision.max(*new_revision);
-                }
-                Fact::LateNotificationRecorded { job, .. } => {
-                    late_notifications.entry(*job).or_default().push(event.id());
-                    session_late_notification_count += 1;
-                }
-                Fact::RetryEvidenceRecorded { job, evidence, .. } => {
-                    let _ = retry_evidence_events
-                        .entry(*job)
-                        .or_default()
-                        .insert(event.id(), *evidence);
-                    let _ = current_retry_evidence
-                        .entry(*job)
-                        .or_default()
-                        .insert(event.id(), *evidence);
-                }
-                Fact::JobInDoubt { job, .. }
-                | Fact::JobRunning { job, .. }
-                | Fact::JobSucceeded { job, .. }
-                | Fact::JobFailed { job, .. }
-                | Fact::JobCancelled { job, .. }
-                | Fact::CancelAcknowledged { job, .. } => {
-                    drop(current_retry_evidence.remove(job));
-                }
-                Fact::JobRetried { superseded, .. } => {
-                    drop(current_retry_evidence.remove(superseded));
-                }
-                Fact::AdmissionsPaused { .. } => {
-                    steering_state = CoordinatorSteeringState::Paused;
-                }
-                Fact::AdmissionsResumed { .. } => {
-                    steering_state = CoordinatorSteeringState::Running;
-                }
-                Fact::SteeringGuidanceQueued { guidance, .. } => {
-                    pending_guidance.push(guidance.clone());
-                }
-                Fact::JobSubmitted { job, consumed_guidance_count: Some(_), .. } => {
-                    let drained = core::mem::take(&mut pending_guidance);
-                    drop(job_consumed_guidance.insert(*job, drained));
-                }
-                Fact::JobCreated { .. }
-                | Fact::CompositeEntered { .. }
-                | Fact::CompositeEntryRejected { .. }
-                | Fact::CompositeExited { .. }
-                | Fact::JobSubmitted { consumed_guidance_count: None, .. }
-                | Fact::CancelRequested { .. }
-                | Fact::SpliceRejected { .. } => {}
-            }
+            acc.apply(event);
         }
-        for ids in late_notifications.values_mut() {
+        acc.finish()
+    }
+}
+
+#[derive(Default)]
+struct FactProjectionAccumulator {
+    first_session: Option<SessionId>,
+    run_salt: Option<SessionRunSalt>,
+    highest_revision: Option<RevisionId>,
+    late_notifications: BTreeMap<JobId, Vec<EventId>>,
+    per_session_late_counts: BTreeMap<SessionId, usize>,
+    retry_evidence_events: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
+    current_retry_evidence: BTreeMap<JobId, BTreeMap<EventId, RetrySafetyEvidence>>,
+    steering_state: Option<CoordinatorSteeringState>,
+    pending_guidance: Vec<SteeringGuidance>,
+    session_pending_guidance: BTreeMap<SessionId, Vec<SteeringGuidance>>,
+    job_consumed_guidance: BTreeMap<JobId, Vec<SteeringGuidance>>,
+    context_owners: BTreeMap<ContextId, SessionId>,
+    job_owners: BTreeMap<JobId, SessionId>,
+    session_heads: BTreeMap<SessionId, (CausalDepth, EventId, ContextId)>,
+    sessions: BTreeMap<SessionId, (SessionStatus, ContextId, ContextId, CoordinatorSteeringState)>,
+}
+
+impl FactProjectionAccumulator {
+    fn advance_session_head(&mut self, sid: SessionId, event: &Accepted<Fact>, ctx: ContextId) {
+        let _ = self.context_owners.insert(ctx, sid);
+        if let Some(head_slot) = self.session_heads.get_mut(&sid)
+            && should_advance_session_head(head_slot.0, head_slot.1, event.depth(), event.id())
+        {
+            *head_slot = (event.depth(), event.id(), ctx);
+            let _ = self.sessions.entry(sid).and_modify(|entry| {
+                entry.2 = ctx;
+            });
+        }
+    }
+
+    fn apply(&mut self, event: &Accepted<Fact>) {
+        match event.payload() {
+            Fact::SessionStarted { session, initial_context_id, run_salt: salt, .. } => {
+                if self.first_session.is_none() {
+                    self.first_session = Some(*session);
+                    self.run_salt = *salt;
+                }
+                let _ = self.context_owners.insert(*initial_context_id, *session);
+                let _ = self
+                    .session_heads
+                    .insert(*session, (event.depth(), event.id(), *initial_context_id));
+                let _ = self.sessions.insert(
+                    *session,
+                    (
+                        SessionStatus::Active,
+                        *initial_context_id,
+                        *initial_context_id,
+                        CoordinatorSteeringState::Running,
+                    ),
+                );
+            }
+            Fact::SessionCompleted { session, .. } => {
+                let _ = self.sessions.entry(*session).and_modify(|e| {
+                    e.0 = SessionStatus::Completed;
+                });
+            }
+            Fact::SessionCancelled { session, .. } => {
+                let _ = self.sessions.entry(*session).and_modify(|e| {
+                    e.0 = SessionStatus::Cancelled;
+                });
+            }
+            Fact::ContextUpdated { session, context_id, .. } => {
+                self.advance_session_head(*session, event, *context_id);
+            }
+            Fact::JobCreated { job, input_tokens, .. } => {
+                let _ = input_tokens
+                    .first()
+                    .and_then(|(_, tok)| self.context_owners.get(tok.data()).copied())
+                    .and_then(|sid| self.job_owners.insert(*job, sid));
+            }
+            Fact::CompositeEntered { consumed_tokens, entry_context_id, .. } => {
+                consumed_tokens
+                    .first()
+                    .and_then(|tok| self.context_owners.get(tok.data()).copied())
+                    .into_iter()
+                    .for_each(|sid| self.advance_session_head(sid, event, *entry_context_id));
+            }
+            Fact::SpliceAdmitted { new_revision, .. } => {
+                let current = self.highest_revision.unwrap_or(INITIAL_REVISION_ID);
+                self.highest_revision = Some(current.max(*new_revision));
+            }
+            Fact::LateNotificationRecorded { job, .. } => {
+                self.late_notifications.entry(*job).or_default().push(event.id());
+                self.job_owners.get(job).copied().into_iter().for_each(|sid| {
+                    *self.per_session_late_counts.entry(sid).or_insert(0) += 1;
+                });
+            }
+            Fact::RetryEvidenceRecorded { job, evidence, .. } => {
+                let _ = self
+                    .retry_evidence_events
+                    .entry(*job)
+                    .or_default()
+                    .insert(event.id(), *evidence);
+                let _ = self
+                    .current_retry_evidence
+                    .entry(*job)
+                    .or_default()
+                    .insert(event.id(), *evidence);
+            }
+            Fact::JobSucceeded { job, output_context_id, .. } => {
+                drop(self.current_retry_evidence.remove(job));
+                self.job_owners.get(job).copied().into_iter().for_each(|sid| {
+                    self.advance_session_head(sid, event, *output_context_id);
+                });
+            }
+            Fact::JobInDoubt { job, .. }
+            | Fact::JobRunning { job, .. }
+            | Fact::JobFailed { job, .. }
+            | Fact::JobCancelled { job, .. }
+            | Fact::CancelAcknowledged { job, .. } => {
+                drop(self.current_retry_evidence.remove(job));
+            }
+            Fact::JobRetried { superseded, replacement, .. } => {
+                drop(self.current_retry_evidence.remove(superseded));
+                let _ = self
+                    .job_owners
+                    .get(superseded)
+                    .copied()
+                    .and_then(|sid| self.job_owners.insert(*replacement, sid));
+            }
+            Fact::AdmissionsPaused { .. }
+            | Fact::AdmissionsResumed { .. }
+            | Fact::SteeringGuidanceQueued { .. }
+            | Fact::JobSubmitted { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::SpliceRejected { .. } => self.apply_steering_or_submission(event),
+        }
+    }
+
+    fn apply_steering_or_submission(&mut self, event: &Accepted<Fact>) {
+        match event.payload() {
+            Fact::AdmissionsPaused { session: None, .. } => {
+                self.steering_state = Some(CoordinatorSteeringState::Paused);
+            }
+            Fact::AdmissionsPaused { session: Some(sid), .. } => {
+                let _ = self.sessions.entry(*sid).and_modify(|e| {
+                    e.3 = CoordinatorSteeringState::Paused;
+                });
+            }
+            Fact::AdmissionsResumed { session: None, .. } => {
+                self.steering_state = Some(CoordinatorSteeringState::Running);
+            }
+            Fact::AdmissionsResumed { session: Some(sid), .. } => {
+                let _ = self.sessions.entry(*sid).and_modify(|e| {
+                    e.3 = CoordinatorSteeringState::Running;
+                });
+            }
+            Fact::SteeringGuidanceQueued { session: None, guidance, .. } => {
+                self.pending_guidance.push(guidance.clone());
+            }
+            Fact::SteeringGuidanceQueued { session: Some(sid), guidance, .. } => {
+                self.session_pending_guidance.entry(*sid).or_default().push(guidance.clone());
+            }
+            Fact::JobSubmitted { job, consumed_guidance_count: Some(_), .. } => {
+                let drained = self
+                    .job_owners
+                    .get(job)
+                    .and_then(|sid| {
+                        self.session_pending_guidance
+                            .get_mut(sid)
+                            .filter(|q| !q.is_empty())
+                            .map(core::mem::take)
+                    })
+                    .unwrap_or_else(|| core::mem::take(&mut self.pending_guidance));
+                drop(self.job_consumed_guidance.insert(*job, drained));
+            }
+            Fact::SessionStarted { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. }
+            | Fact::JobCreated { .. }
+            | Fact::CompositeEntered { .. }
+            | Fact::CompositeEntryRejected { .. }
+            | Fact::CompositeExited { .. }
+            | Fact::JobSubmitted { consumed_guidance_count: None, .. }
+            | Fact::JobRunning { .. }
+            | Fact::JobInDoubt { .. }
+            | Fact::RetryEvidenceRecorded { .. }
+            | Fact::JobRetried { .. }
+            | Fact::CancelRequested { .. }
+            | Fact::CancelAcknowledged { .. }
+            | Fact::JobSucceeded { .. }
+            | Fact::JobFailed { .. }
+            | Fact::JobCancelled { .. }
+            | Fact::LateNotificationRecorded { .. }
+            | Fact::SpliceAdmitted { .. }
+            | Fact::SpliceRejected { .. } => {}
+        }
+    }
+
+    fn finish(mut self) -> FactDerivedProjection {
+        self.session_pending_guidance.retain(|_, q| !q.is_empty());
+        for ids in self.late_notifications.values_mut() {
             ids.sort();
         }
-        Self {
-            run_salt,
-            highest_revision,
-            late_notifications,
+        let session_late_notification_count = self
+            .first_session
+            .and_then(|sid| self.per_session_late_counts.get(&sid).copied())
+            .unwrap_or(0);
+        FactDerivedProjection {
+            run_salt: self.run_salt,
+            highest_revision: self.highest_revision.unwrap_or(INITIAL_REVISION_ID),
+            late_notifications: self.late_notifications,
             session_late_notification_count,
-            retry_evidence_events,
-            current_retry_evidence,
-            steering_state,
-            pending_guidance,
-            job_consumed_guidance,
+            retry_evidence_events: self.retry_evidence_events,
+            current_retry_evidence: self.current_retry_evidence,
+            steering_state: self.steering_state.unwrap_or(CoordinatorSteeringState::Running),
+            pending_guidance: self.pending_guidance,
+            session_pending_guidance: self.session_pending_guidance,
+            job_consumed_guidance: self.job_consumed_guidance,
+            sessions: self.sessions,
+            context_owners: self.context_owners,
         }
     }
 }
@@ -1346,10 +1569,118 @@ fn verify_view_projection_against_facts(
     if fp.pending_guidance != expected.pending_guidance {
         return Err(OracleError::StateMismatch { field: "pending_guidance" });
     }
+    if fp.session_pending_guidance != expected.session_pending_guidance {
+        return Err(OracleError::StateMismatch { field: "session_pending_guidance" });
+    }
     if fp.job_consumed_guidance != expected.job_consumed_guidance {
         return Err(OracleError::StateMismatch { field: "job_consumed_guidance" });
     }
+    if fp.context_owners != expected.context_owners {
+        return Err(OracleError::StateMismatch { field: "context_owners" });
+    }
+    let observed_sessions: BTreeMap<
+        SessionId,
+        (SessionStatus, ContextId, ContextId, CoordinatorSteeringState),
+    > = fp
+        .sessions
+        .iter()
+        .map(|(&sid, rec)| {
+            (sid, (rec.status, rec.initial_context_id, rec.head, rec.steering_state))
+        })
+        .collect();
+    if observed_sessions != expected.sessions {
+        return Err(OracleError::StateMismatch { field: "sessions" });
+    }
     Ok(())
+}
+
+type HeadLookupEntry = (SessionId, ContextId, Option<(SessionId, ContextId)>);
+
+#[derive(Debug, Clone)]
+struct SessionContextAudit {
+    sessions: Vec<SessionRecord>,
+    context_owners: BTreeMap<ContextId, SessionId>,
+    head_lookups: Vec<HeadLookupEntry>,
+    marking_tokens: Vec<(Option<SessionId>, ContextId)>,
+    job_tokens: Vec<(SessionId, ContextId)>,
+}
+
+fn verify_session_context_audit(audit: &SessionContextAudit) -> Result<(), OracleError> {
+    let mut session_ids = BTreeSet::new();
+    for rec in &audit.sessions {
+        let _ = session_ids.insert(rec.session_id);
+        if audit.context_owners.get(&rec.initial_context_id).copied() != Some(rec.session_id) {
+            return Err(OracleError::StateMismatch { field: "session_initial_context_owner" });
+        }
+        if audit.context_owners.get(&rec.head).copied() != Some(rec.session_id) {
+            return Err(OracleError::StateMismatch { field: "session_head_context_owner" });
+        }
+    }
+    for &(sid, head, observed) in &audit.head_lookups {
+        if observed != Some((sid, head)) {
+            return Err(OracleError::StateMismatch { field: "session_head_reverse_lookup" });
+        }
+    }
+    for &owner_sid in audit.context_owners.values() {
+        if !session_ids.contains(&owner_sid) {
+            return Err(OracleError::StateMismatch { field: "dangling_context_owner" });
+        }
+    }
+    for &(scope_sid, ctx_id) in &audit.marking_tokens {
+        let Some(&tok_sid) = audit.context_owners.get(&ctx_id) else {
+            return Err(OracleError::StateMismatch { field: "unowned_marking_token" });
+        };
+        if scope_sid.is_some_and(|expected_sid| tok_sid != expected_sid) {
+            return Err(OracleError::StateMismatch { field: "scope_session_mismatch" });
+        }
+    }
+    for &(job_sid, ctx_id) in &audit.job_tokens {
+        if audit.context_owners.get(&ctx_id).copied() != Some(job_sid) {
+            return Err(OracleError::StateMismatch { field: "job_token_session_mismatch" });
+        }
+    }
+    Ok(())
+}
+
+/// Independently verify multi-session `Session -> head: ContextId` and total
+/// `ContextId -> SessionId` reverse-lookup invariants across all sessions, markings,
+/// scopes, and jobs in `view`.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] naming the violated multi-session invariant.
+pub fn check_session_context_invariants(view: ExecutionView<'_>) -> Result<(), OracleError> {
+    let sessions = view.sessions();
+    let head_lookups = sessions
+        .iter()
+        .map(|rec| (rec.session_id, rec.head, view.session_head_for_context(rec.head)))
+        .collect();
+    let mut marking_tokens = Vec::new();
+    for rollup in view.scope_rollup() {
+        let active_marking = view.scope_marking(rollup.scope_id).into_iter();
+        let cont_markings = view
+            .scope_continuations(rollup.scope_id)
+            .into_iter()
+            .filter_map(|(rev, _)| view.scope_continuation_marking(rollup.scope_id, rev));
+        for marking in active_marking.chain(cont_markings) {
+            for (_, tokens) in marking.places() {
+                marking_tokens.extend(tokens.iter().map(|tok| (rollup.session_id, *tok.data())));
+            }
+        }
+    }
+    let job_tokens = collect_materialized_job_ids(view)
+        .into_iter()
+        .filter_map(|job_id| view.job(job_id))
+        .flat_map(|rec| rec.input_tokens.iter().map(move |(_, tok)| (rec.session_id, *tok.data())))
+        .collect();
+    let audit = SessionContextAudit {
+        sessions: sessions.into_iter().cloned().collect(),
+        context_owners: view.context_owners().clone(),
+        head_lookups,
+        marking_tokens,
+        job_tokens,
+    };
+    verify_session_context_audit(&audit)
 }
 
 fn check_view_projection_parity(
@@ -1389,30 +1720,33 @@ pub fn check_step_invariants(
     view: &ExecutionView<'_>,
     capacity: Capacity,
 ) -> Result<(), OracleError> {
-    check_cancel_lineage(*view).and_then(|()| check_splice_isolation(*view)).and_then(|()| {
-        let admitted = view.admission_count();
-        if admitted > capacity.as_usize() {
-            return Err(OracleError::CapacityExceeded { admitted, capacity });
-        }
+    check_cancel_lineage(*view)
+        .and_then(|()| check_splice_isolation(*view))
+        .and_then(|()| check_session_context_invariants(*view))
+        .and_then(|()| {
+            let admitted = view.admission_count();
+            if admitted > capacity.as_usize() {
+                return Err(OracleError::CapacityExceeded { admitted, capacity });
+            }
 
-        let accepted_ids: Vec<EventId> =
-            view.event_log().accepted().iter().map(Accepted::id).collect();
-        let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
-        let live_fp = StateFingerprint::from_view(view);
+            let accepted_ids: Vec<EventId> =
+                view.event_log().accepted().iter().map(Accepted::id).collect();
+            let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
+            let live_fp = StateFingerprint::from_view(view);
 
-        check_view_projection_parity(*view, &live_fp)
-            .and_then(|()| check_disjoint_event_ids(&accepted_ids, &rejected_ids))
-            .and_then(|()| {
-                ExecutionState::replay(view.event_log().accepted())
-                    .map_err(OracleError::ReplayFailed)
-            })
-            .and_then(|replayed| {
-                let replayed_view = replayed.view();
-                let replayed_fp = StateFingerprint::from_view(&replayed_view);
-                check_view_projection_parity(replayed_view, &replayed_fp)
-                    .and_then(|()| check_fingerprint_match(&live_fp, &replayed_fp))
-            })
-    })
+            check_view_projection_parity(*view, &live_fp)
+                .and_then(|()| check_disjoint_event_ids(&accepted_ids, &rejected_ids))
+                .and_then(|()| {
+                    ExecutionState::replay(view.event_log().accepted())
+                        .map_err(OracleError::ReplayFailed)
+                })
+                .and_then(|replayed| {
+                    let replayed_view = replayed.view();
+                    let replayed_fp = StateFingerprint::from_view(&replayed_view);
+                    check_view_projection_parity(replayed_view, &replayed_fp)
+                        .and_then(|()| check_fingerprint_match(&live_fp, &replayed_fp))
+                })
+        })
 }
 
 /// Check admission capacity, accepted/rejected `EventId` disjointness, bijective
@@ -1429,31 +1763,35 @@ pub fn check_step_invariants_with_contexts<Item: Clone + Eq + Hash + ContextItem
     contexts: &ContextStore<Item>,
     capacity: Capacity,
 ) -> Result<(), OracleError> {
-    check_cancel_lineage(*view).and_then(|()| check_splice_isolation(*view)).and_then(|()| {
-        let admitted = view.admission_count();
-        if admitted > capacity.as_usize() {
-            return Err(OracleError::CapacityExceeded { admitted, capacity });
-        }
-        verify_context_entries_bijection(contexts.entries()).and_then(|()| {
-            let accepted_ids: Vec<EventId> =
-                view.event_log().accepted().iter().map(Accepted::id).collect();
-            let rejected_ids: Vec<EventId> = view.event_log().rejected().iter().copied().collect();
-            let live_fp = StateFingerprint::from_view(view);
+    check_cancel_lineage(*view)
+        .and_then(|()| check_splice_isolation(*view))
+        .and_then(|()| check_session_context_invariants(*view))
+        .and_then(|()| {
+            let admitted = view.admission_count();
+            if admitted > capacity.as_usize() {
+                return Err(OracleError::CapacityExceeded { admitted, capacity });
+            }
+            verify_context_entries_bijection(contexts.entries()).and_then(|()| {
+                let accepted_ids: Vec<EventId> =
+                    view.event_log().accepted().iter().map(Accepted::id).collect();
+                let rejected_ids: Vec<EventId> =
+                    view.event_log().rejected().iter().copied().collect();
+                let live_fp = StateFingerprint::from_view(view);
 
-            check_view_projection_parity(*view, &live_fp)
-                .and_then(|()| check_disjoint_event_ids(&accepted_ids, &rejected_ids))
-                .and_then(|()| {
-                    ExecutionState::replay_with_contexts(view.event_log().accepted(), contexts)
-                        .map_err(OracleError::ReplayFailed)
-                })
-                .and_then(|replayed| {
-                    let replayed_view = replayed.view();
-                    let replayed_fp = StateFingerprint::from_view(&replayed_view);
-                    check_view_projection_parity(replayed_view, &replayed_fp)
-                        .and_then(|()| check_fingerprint_match(&live_fp, &replayed_fp))
-                })
+                check_view_projection_parity(*view, &live_fp)
+                    .and_then(|()| check_disjoint_event_ids(&accepted_ids, &rejected_ids))
+                    .and_then(|()| {
+                        ExecutionState::replay_with_contexts(view.event_log().accepted(), contexts)
+                            .map_err(OracleError::ReplayFailed)
+                    })
+                    .and_then(|replayed| {
+                        let replayed_view = replayed.view();
+                        let replayed_fp = StateFingerprint::from_view(&replayed_view);
+                        check_view_projection_parity(replayed_view, &replayed_fp)
+                            .and_then(|()| check_fingerprint_match(&live_fp, &replayed_fp))
+                    })
+            })
         })
-    })
 }
 
 enum WorkerReportFactKind {
@@ -1498,6 +1836,9 @@ const fn classify_worker_report_fact(fact: &Fact) -> Option<WorkerReportFactKind
             Some(WorkerReportFactKind::OtherWorkerReport { job: *job })
         }
         Fact::SessionStarted { .. }
+        | Fact::SessionCompleted { .. }
+        | Fact::SessionCancelled { .. }
+        | Fact::ContextUpdated { .. }
         | Fact::JobCreated { .. }
         | Fact::CompositeEntered { .. }
         | Fact::CompositeEntryRejected { .. }
@@ -1659,7 +2000,7 @@ pub fn check_ranked_prefix<R: Ranker>(
         return Err(OracleError::RankedPrefixViolation { submitted: submitted_batch.to_vec() });
     }
     let mut expected: Vec<(R::Key, CausalDepth, JobId)> = pre_view
-        .created_jobs()
+        .submittable_created_jobs()
         .iter()
         .map(|job| (policy.ranker().rank(job), job.causal_depth, job.job_id))
         .collect();

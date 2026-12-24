@@ -698,7 +698,10 @@ fn collect_succeeded_tasks<'a>(
             | Fact::SpliceRejected { .. }
             | Fact::AdmissionsPaused { .. }
             | Fact::AdmissionsResumed { .. }
-            | Fact::SteeringGuidanceQueued { .. } => {}
+            | Fact::SteeringGuidanceQueued { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. } => {}
         }
     }
 

@@ -488,7 +488,10 @@ impl NestedTerminalChaosScenario {
             | Fact::SpliceRejected { .. }
             | Fact::AdmissionsPaused { .. }
             | Fact::AdmissionsResumed { .. }
-            | Fact::SteeringGuidanceQueued { .. } => {}
+            | Fact::SteeringGuidanceQueued { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. } => {}
         }
 
         while let Some((superseded, evidence_event)) = find_pending_retry(coord.view()) {
@@ -603,7 +606,10 @@ impl NestedTerminalChaosScenario {
                         | Fact::LateNotificationRecorded { .. }
                         | Fact::AdmissionsPaused { .. }
                         | Fact::AdmissionsResumed { .. }
-                        | Fact::SteeringGuidanceQueued { .. } => {}
+                        | Fact::SteeringGuidanceQueued { .. }
+                        | Fact::SessionCompleted { .. }
+                        | Fact::SessionCancelled { .. }
+                        | Fact::ContextUpdated { .. } => {}
                     }
                 }
 

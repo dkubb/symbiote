@@ -600,27 +600,71 @@ fn append_job_status_lines(out: &mut String, job: &JobStatusSummary) {
     }
 }
 
+fn sessions_status_json(sessions: &[symbiote_kernel::SessionRecord]) -> Vec<Value> {
+    sessions
+        .iter()
+        .map(|rec| {
+            json!({
+                "session_id": rec.session_id.as_u64(),
+                "status": rec.status.as_str(),
+                "initial_context_id": rec.initial_context_id.as_u64(),
+                "head": rec.head.as_u64(),
+                "steering_state": rec.steering_state.as_str(),
+                "late_notification_count": rec.late_notification_count.as_usize(),
+            })
+        })
+        .collect()
+}
+
 /// Format a read-only [`SessionStatusSummary`] according to [`OutputFormat`].
 #[must_use]
 pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat) -> String {
     if format == OutputFormat::Json {
-        let value = json!({
-            "format_version": CliOutputFormatVersion::CURRENT.as_u8(),
-            "state_dir": status.state_dir.as_str(),
-            "session_id": status.session_id.map(symbiote_kernel::SessionId::as_u64),
-            "disposition": status.disposition.as_str(),
-            "context_status": status.context_status.as_str(),
-            "context_warning": status.context_warning.as_ref().map(crate::status::StatusDiagnostic::as_str),
-            "event_log_tail_health": status.event_log_tail_health.as_str(),
-            "context_log_tail_health": status.context_log_tail_health.as_str(),
-            "provenance_log_tail_health": status.provenance_log_tail_health.as_str(),
-            "accepted_events": status.accepted_events.as_usize(),
-            "rejected_events": status.rejected_events.as_usize(),
-            "admission_count": status.admission_count.as_usize(),
-            "scope_rollup": scope_rollup_json(status.scope_rollup.as_slice()),
-            "jobs": jobs_status_json(status.jobs.as_slice()),
-            "final_context": status.final_context.as_ref().map(symbiote_context::Context::items),
-        });
+        let mut obj = Map::from_iter([
+            ("format_version".to_owned(), Value::from(CliOutputFormatVersion::CURRENT.as_u8())),
+            ("state_dir".to_owned(), Value::from(status.state_dir.as_str())),
+            (
+                "session_id".to_owned(),
+                json!(status.session_id.map(symbiote_kernel::SessionId::as_u64)),
+            ),
+            ("disposition".to_owned(), Value::from(status.disposition.as_str())),
+            ("context_status".to_owned(), Value::from(status.context_status.as_str())),
+            (
+                "context_warning".to_owned(),
+                json!(status.context_warning.as_ref().map(crate::status::StatusDiagnostic::as_str)),
+            ),
+            (
+                "event_log_tail_health".to_owned(),
+                Value::from(status.event_log_tail_health.as_str()),
+            ),
+            (
+                "context_log_tail_health".to_owned(),
+                Value::from(status.context_log_tail_health.as_str()),
+            ),
+            (
+                "provenance_log_tail_health".to_owned(),
+                Value::from(status.provenance_log_tail_health.as_str()),
+            ),
+            ("accepted_events".to_owned(), Value::from(status.accepted_events.as_usize())),
+            ("rejected_events".to_owned(), Value::from(status.rejected_events.as_usize())),
+            ("admission_count".to_owned(), Value::from(status.admission_count.as_usize())),
+            (
+                "scope_rollup".to_owned(),
+                Value::Array(scope_rollup_json(status.scope_rollup.as_slice())),
+            ),
+            ("jobs".to_owned(), Value::Array(jobs_status_json(status.jobs.as_slice()))),
+            (
+                "final_context".to_owned(),
+                json!(status.final_context.as_ref().map(symbiote_context::Context::items)),
+            ),
+        ]);
+        if status.sessions.len() > 1 {
+            drop(obj.insert(
+                "sessions".to_owned(),
+                Value::Array(sessions_status_json(status.sessions.as_slice())),
+            ));
+        }
+        let value = Value::Object(obj);
         return format!("{value:#}");
     }
 
@@ -630,6 +674,21 @@ pub fn format_session_status(status: &SessionStatusSummary, format: OutputFormat
     let session_label =
         status.session_id.map_or_else(|| "none".to_owned(), |id| id.as_u64().to_string());
     let _ = writeln!(out, "session_id: {session_label}");
+    if status.sessions.len() > 1 {
+        let _ = writeln!(out, "sessions:");
+        for rec in status.sessions.as_slice() {
+            let _ = writeln!(
+                out,
+                "  - session={} status={} initial_context={} head={} steering={} late_notifications={}",
+                rec.session_id.as_u64(),
+                rec.status.as_str(),
+                rec.initial_context_id.as_u64(),
+                rec.head.as_u64(),
+                rec.steering_state.as_str(),
+                rec.late_notification_count.as_usize(),
+            );
+        }
+    }
     let _ = writeln!(out, "disposition: {}", status.disposition.as_str());
     let _ = writeln!(out, "context_status: {}", status.context_status.as_str());
     if let Some(warning) = &status.context_warning {

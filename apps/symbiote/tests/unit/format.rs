@@ -137,6 +137,7 @@ mod format_session_summary {
             ScopeRollup {
                 scope_id: ROOT_SCOPE_ID,
                 parent: None,
+                session_id: None,
                 revision: RevisionId::const_new::<2>(),
                 open_jobs: 0,
                 completed_jobs: 2,
@@ -146,6 +147,7 @@ mod format_session_summary {
             ScopeRollup {
                 scope_id: ScopeInstanceId::const_new::<2>(),
                 parent: Some(ROOT_SCOPE_ID),
+                session_id: None,
                 revision: RevisionId::const_new::<1>(),
                 open_jobs: 0,
                 completed_jobs: 1,
@@ -347,6 +349,7 @@ mod format_plan_execution_output {
             let scope_rollup = ScopeRollupList::try_new(vec![ScopeRollup {
                 scope_id: ROOT_SCOPE_ID,
                 parent: None,
+                session_id: None,
                 revision: RevisionId::const_new::<1>(),
                 open_jobs: 0,
                 completed_jobs: 1,
@@ -423,6 +426,7 @@ mod format_session_status {
             let rollup = ScopeRollupList::try_new(vec![ScopeRollup {
                 scope_id: ROOT_SCOPE_ID,
                 parent: None,
+                session_id: None,
                 revision: RevisionId::const_new::<1>(),
                 open_jobs: 0,
                 completed_jobs: 1,
@@ -433,6 +437,7 @@ mod format_session_status {
             let completed = SessionStatusSummary {
                 state_dir: state_dir.clone(),
                 session_id: Some(SessionId::const_new::<1>()),
+                sessions: crate::status::SessionRecordList::default(),
                 disposition: StatusDisposition::Completed,
                 context_status: ContextRecoveryStatus::Verified,
                 context_warning: None,
@@ -467,6 +472,7 @@ mod format_session_status {
             let degraded = SessionStatusSummary {
                 state_dir,
                 session_id: None,
+                sessions: crate::status::SessionRecordList::default(),
                 disposition: StatusDisposition::Corrupt,
                 context_status: ContextRecoveryStatus::Unavailable,
                 context_warning: StatusDiagnostic::from_str("missing context 1").ok(),
@@ -489,6 +495,72 @@ mod format_session_status {
             assert!(deg_text.contains("provenance_log_tail_health: torn_trailing_line"));
             assert!(deg_text.contains("context_warning: missing context 1"));
             assert!(deg_text.contains("final_context: <unavailable>"));
+            Some(())
+        })();
+        assert_eq!(checked, Some(()));
+    }
+
+    #[test]
+    fn formats_multi_session_records_in_text_and_json_when_more_than_one_session() {
+        let checked = (|| -> Option<()> {
+            let state_dir = StateDirPath::from_str(".symbiote/multi").ok()?;
+            let e1 = symbiote_event_log::EventId::try_new(1, 1).ok()?;
+            let e2 = symbiote_event_log::EventId::try_new(1, 2).ok()?;
+            let multi_sessions = crate::status::SessionRecordList::try_new(vec![
+                symbiote_kernel::SessionRecord {
+                    session_id: SessionId::const_new::<1>(),
+                    status: symbiote_kernel::SessionStatus::Completed,
+                    initial_context_id: symbiote_context::ContextId::const_new::<1>(),
+                    head: symbiote_context::ContextId::const_new::<2>(),
+                    run_salt: None,
+                    start_event: e1,
+                    steering_state: symbiote_kernel::CoordinatorSteeringState::Running,
+                    late_notification_count: symbiote_kernel::SessionLateNotificationCount::ZERO,
+                },
+                symbiote_kernel::SessionRecord {
+                    session_id: SessionId::const_new::<2>(),
+                    status: symbiote_kernel::SessionStatus::Active,
+                    initial_context_id: symbiote_context::ContextId::const_new::<3>(),
+                    head: symbiote_context::ContextId::const_new::<3>(),
+                    run_salt: None,
+                    start_event: e2,
+                    steering_state: symbiote_kernel::CoordinatorSteeringState::Paused,
+                    late_notification_count: symbiote_kernel::SessionLateNotificationCount::ZERO,
+                },
+            ])
+            .ok()?;
+            let multi = SessionStatusSummary {
+                state_dir,
+                session_id: Some(SessionId::const_new::<1>()),
+                sessions: multi_sessions,
+                disposition: StatusDisposition::Active,
+                context_status: ContextRecoveryStatus::Verified,
+                context_warning: None,
+                event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                context_log_tail_health: crate::status::ContextLogTailHealth::Clean,
+                provenance_log_tail_health: crate::status::ProvenanceLogTailHealth::Clean,
+                accepted_events: EventCount::const_new::<2>(),
+                rejected_events: EventCount::const_new::<0>(),
+                admission_count: EventCount::const_new::<0>(),
+                scope_rollup: ScopeRollupList::empty(),
+                jobs: JobStatusList::default(),
+                final_context: None,
+            };
+            let multi_text = super::super::format_session_status(&multi, OutputFormat::Text);
+            assert!(multi_text.contains("sessions:"));
+            assert!(multi_text.contains("session=1 status=completed initial_context=1 head=2"));
+            assert!(
+                multi_text
+                    .contains("session=2 status=active initial_context=3 head=3 steering=paused")
+            );
+            let multi_json: Value = serde_json::from_str(&super::super::format_session_status(
+                &multi,
+                OutputFormat::Json,
+            ))
+            .ok()?;
+            assert_eq!(multi_json["sessions"].as_array().map(Vec::len), Some(2));
+            assert_eq!(multi_json["sessions"][0]["head"], 2);
+            assert_eq!(multi_json["sessions"][1]["steering_state"], "paused");
             Some(())
         })();
         assert_eq!(checked, Some(()));
@@ -549,6 +621,7 @@ mod format_session_status {
             let summary = SessionStatusSummary {
                 state_dir,
                 session_id: Some(SessionId::const_new::<1>()),
+                sessions: crate::status::SessionRecordList::default(),
                 disposition: StatusDisposition::Completed,
                 context_status: ContextRecoveryStatus::Verified,
                 context_warning: None,
@@ -617,6 +690,7 @@ mod format_session_status {
             let summary = SessionStatusSummary {
                 state_dir,
                 session_id: Some(SessionId::const_new::<1>()),
+                sessions: crate::status::SessionRecordList::default(),
                 disposition: StatusDisposition::Completed,
                 context_status: ContextRecoveryStatus::Verified,
                 context_warning: None,
@@ -742,6 +816,7 @@ mod format_session_status {
         let summary = SessionStatusSummary {
             state_dir,
             session_id: Some(SessionId::const_new::<1>()),
+            sessions: crate::status::SessionRecordList::default(),
             disposition: StatusDisposition::Corrupt,
             context_status: ContextRecoveryStatus::Verified,
             context_warning: None,

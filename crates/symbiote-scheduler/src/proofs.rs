@@ -497,6 +497,143 @@ verin::verus! {
         }
     }
 
+    /// Plan the verified four-state `PlannedDisposition` when only `eligible_created`
+    /// of `total_created` `Created` `Job`s belong to `Active`, unpaused `Session`s.
+    ///
+    /// Enforces per-`Session` pause and cancellation isolation:
+    /// - When `eligible_created > 0` and remaining capacity is positive, selects up to
+    ///   `min(eligible_created, remaining_capacity)` while preserving total queued counts
+    ///   for non-mutating diagnosis.
+    /// - When `eligible_created == 0` while `total_created > 0` (all queued jobs belong to
+    ///   paused or cancelled `Session`s) or `admitted > 0`, returns `Blocked` with
+    ///   Verus-proven non-empty `(admitted, total_created)`.
+    /// - Otherwise reduces identically to `plan_disposition_action`.
+    #[inline]
+    #[must_use]
+    pub fn plan_disposition_action_with_eligible(
+        capacity: Capacity,
+        admitted: AdmissionCount,
+        total_created: CreatedJobCount,
+        eligible_created: CreatedJobCount,
+        unmatched_tokens: UnmatchedTokenState,
+        ready_work: ReadyWorkState,
+    ) -> (out: PlannedDisposition)
+        requires
+            eligible_created@ <= total_created@,
+        ensures
+            ({
+                let eligible_queue = if eligible_created@ > 0 {
+                    CreatedQueueState::NonEmpty
+                } else {
+                    CreatedQueueState::Empty
+                };
+                let avail = spec_remaining_capacity(capacity@ as int, admitted@ as int);
+                let base_kind = spec_classify_disposition(
+                    eligible_queue,
+                    avail,
+                    admitted@ as int,
+                    unmatched_tokens,
+                    ready_work,
+                );
+                match out {
+                    PlannedDisposition::Selected { batch_len, counts } => (
+                        base_kind == DispositionKind::Selected
+                        && batch_len == spec_selected_count(
+                            capacity@ as int,
+                            admitted@ as int,
+                            eligible_created@ as int,
+                        )
+                        && 1 <= batch_len && batch_len <= 1024
+                        && batch_len <= eligible_created@
+                        && counts.spec_admitted() == admitted
+                        && counts.spec_queued() == total_created
+                        && BlockedCounts::spec_non_empty(admitted, total_created)
+                    ),
+                    PlannedDisposition::Blocked(counts) => (
+                        base_kind != DispositionKind::Selected
+                        && (total_created@ > 0 || admitted@ > 0)
+                        && counts.spec_admitted() == admitted
+                        && counts.spec_queued() == total_created
+                        && BlockedCounts::spec_non_empty(admitted, total_created)
+                    ),
+                    PlannedDisposition::Stuck => (
+                        base_kind == DispositionKind::Stuck
+                        && total_created@ == 0
+                        && eligible_created@ == 0
+                        && admitted@ == 0
+                        && unmatched_tokens == UnmatchedTokenState::Present
+                        && ready_work == ReadyWorkState::None
+                    ),
+                    PlannedDisposition::Waiting => (
+                        base_kind == DispositionKind::Waiting
+                        && total_created@ == 0
+                        && eligible_created@ == 0
+                        && admitted@ == 0
+                    ),
+                }
+            }),
+    {
+        let avail = available_capacity(capacity, admitted);
+        if eligible_created.as_usize() > 0 && avail.as_usize() > 0 {
+            PlannedDisposition::Selected {
+                batch_len: selected_count(capacity, admitted, eligible_created),
+                counts: BlockedCounts::from_proven_non_empty(admitted, total_created),
+            }
+        } else if total_created.as_usize() > 0 || admitted.as_usize() > 0 {
+            PlannedDisposition::Blocked(BlockedCounts::from_proven_non_empty(
+                admitted,
+                total_created,
+            ))
+        } else {
+            match classify_disposition(
+                CreatedQueueState::Empty,
+                avail,
+                admitted,
+                unmatched_tokens,
+                ready_work,
+            ) {
+                DispositionKind::Stuck => PlannedDisposition::Stuck,
+                DispositionKind::Waiting => PlannedDisposition::Waiting,
+                DispositionKind::Selected | DispositionKind::Blocked => {
+                    proof {
+                        assert(false);
+                    }
+                    PlannedDisposition::Waiting
+                }
+            }
+        }
+    }
+
+    /// Prove that when all `Created` `Job`s are eligible (`eligible_created == total_created`),
+    /// [`plan_disposition_action_with_eligible`] produces the exact same disposition kind as
+    /// [`plan_disposition_action`].
+    pub proof fn lemma_eligible_disposition_agrees_when_all_eligible(
+        capacity: Capacity,
+        admitted: AdmissionCount,
+        created: CreatedJobCount,
+        unmatched_tokens: UnmatchedTokenState,
+        ready_work: ReadyWorkState,
+    )
+        ensures
+            ({
+                let created_queue = if created@ > 0 {
+                    CreatedQueueState::NonEmpty
+                } else {
+                    CreatedQueueState::Empty
+                };
+                let avail = spec_remaining_capacity(capacity@ as int, admitted@ as int);
+                let kind = spec_classify_disposition(
+                    created_queue,
+                    avail,
+                    admitted@ as int,
+                    unmatched_tokens,
+                    ready_work,
+                );
+                (created@ > 0 && avail > 0) <==> (kind == DispositionKind::Selected)
+            }),
+    {
+    }
+
     /// Compare two [`TieBreakKey`] values into a total [`core::cmp::Ordering`] via
     /// [`compare_tie_break`], linking production job sorting to the verified strict
     /// lexicographic order `(rank_key, causal_depth, job_id)`.

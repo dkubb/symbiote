@@ -348,7 +348,10 @@ fn handle_disk_progressed(
         | Fact::SpliceRejected { .. }
         | Fact::AdmissionsPaused { .. }
         | Fact::AdmissionsResumed { .. }
-        | Fact::SteeringGuidanceQueued { .. } => {}
+        | Fact::SteeringGuidanceQueued { .. }
+        | Fact::SessionCompleted { .. }
+        | Fact::SessionCancelled { .. }
+        | Fact::ContextUpdated { .. } => {}
     }
     Ok(())
 }
@@ -414,7 +417,10 @@ fn run_in_memory_twin(
                 | Fact::SpliceRejected { .. }
                 | Fact::AdmissionsPaused { .. }
                 | Fact::AdmissionsResumed { .. }
-                | Fact::SteeringGuidanceQueued { .. } => {}
+                | Fact::SteeringGuidanceQueued { .. }
+                | Fact::SessionCompleted { .. }
+                | Fact::SessionCancelled { .. }
+                | Fact::ContextUpdated { .. } => {}
             },
             TickOutcome::ReportRefused { .. } | TickOutcome::ReportDropped { .. } => {}
             TickOutcome::Blocked { .. } => {
@@ -1444,7 +1450,10 @@ fn reconcile_power_crash_in_flight_jobs(
             | Fact::SpliceRejected { .. }
             | Fact::AdmissionsPaused { .. }
             | Fact::AdmissionsResumed { .. }
-            | Fact::SteeringGuidanceQueued { .. } => None,
+            | Fact::SteeringGuidanceQueued { .. }
+            | Fact::SessionCompleted { .. }
+            | Fact::SessionCancelled { .. }
+            | Fact::ContextUpdated { .. } => None,
         })
         .collect();
     for (job_id, phase) in unowned {

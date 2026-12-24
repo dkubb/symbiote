@@ -482,3 +482,76 @@ mod inspect_session_status {
         }
     }
 }
+
+mod session_record_list {
+    use proptest::prelude::*;
+    use symbiote_context::ContextId;
+    use symbiote_event_log::EventId;
+    use symbiote_kernel::{
+        CoordinatorSteeringState, SessionId, SessionLateNotificationCount, SessionRecord,
+        SessionStatus,
+    };
+
+    use super::super::SessionRecordList;
+
+    mod try_new {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_exact_entries_for_bounded_counts(count in 0usize..=8) {
+                let checked = (|| -> Option<()> {
+                    let mut items = Vec::with_capacity(count);
+                    for idx in 1..=count {
+                        let raw = u64::try_from(idx).ok()?;
+                        items.push(SessionRecord {
+                            session_id: SessionId::try_from_u64(raw)?,
+                            status: SessionStatus::Active,
+                            initial_context_id: ContextId::try_from_u64(raw)?,
+                            head: ContextId::try_from_u64(raw)?,
+                            run_salt: None,
+                            start_event: EventId::try_new(1, raw).ok()?,
+                            steering_state: CoordinatorSteeringState::Running,
+                            late_notification_count: SessionLateNotificationCount::ZERO,
+                        });
+                    }
+                    let list = SessionRecordList::try_new(items.clone()).ok()?;
+                    assert_eq!(list.as_slice(), items.as_slice());
+                    assert_eq!(&*list, items.as_slice());
+                    Some(())
+                })();
+                prop_assert_eq!(checked, Some(()));
+            }
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn matches_deref_slice_len(count in 0usize..=4) {
+                let checked = (|| -> Option<()> {
+                    let mut items = Vec::with_capacity(count);
+                    for idx in 1..=count {
+                        let raw = u64::try_from(idx).ok()?;
+                        items.push(SessionRecord {
+                            session_id: SessionId::try_from_u64(raw)?,
+                            status: SessionStatus::Completed,
+                            initial_context_id: ContextId::try_from_u64(raw)?,
+                            head: ContextId::try_from_u64(raw)?,
+                            run_salt: None,
+                            start_event: EventId::try_new(1, raw).ok()?,
+                            steering_state: CoordinatorSteeringState::Running,
+                            late_notification_count: SessionLateNotificationCount::ZERO,
+                        });
+                    }
+                    let list = SessionRecordList::try_new(items).ok()?;
+                    assert_eq!(list.as_slice().len(), count);
+                    Some(())
+                })();
+                prop_assert_eq!(checked, Some(()));
+            }
+        }
+    }
+}

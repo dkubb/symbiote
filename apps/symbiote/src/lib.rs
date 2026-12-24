@@ -385,7 +385,7 @@ pub use symbiote_runtime::LogTailHealth;
 
 pub use crate::status::{
     CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobProducerProvenance,
-    JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth,
+    JobStatusList, JobStatusSummary, MAX_STATUS_JOBS, ProvenanceLogTailHealth, SessionRecordList,
     SessionStatusSummary, StatusDiagnostic, StatusDisposition, inspect_session_status,
 };
 

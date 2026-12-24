@@ -399,31 +399,37 @@ fn kernel_02_refusals_leave_state_unchanged_and_consume_event_ids() -> TestResul
         Err(Refusal::RepeatedAcceptedId(ev(1, 2)?))
     );
     assert!(!state.event_log().contains_rejected(ev(1, 2)?));
+    let start = |sid, cid, workflow| Command::StartSession {
+        session: sid,
+        workflow,
+        initial_context_id: cid,
+        entry_outcome: GuardTag::const_new::<1>(),
+        run_salt: None,
+    };
     assert_eq!(
         state.apply(Proposal::new(
             ev(1, 3)?,
-            Command::StartSession {
-                session: SessionId::const_new::<2>(),
-                workflow: wf.clone(),
-                initial_context_id: ContextId::const_new::<1>(),
-                entry_outcome: GuardTag::const_new::<1>(),
-                run_salt: None,
-            },
+            start(SessionId::const_new::<1>(), ContextId::const_new::<2>(), wf.clone())
         )),
         Err(Refusal::DomainRejected(KernelError::SessionAlreadyStarted))
+    );
+    assert_eq!(
+        state.apply(Proposal::new(
+            ev(1, 4)?,
+            start(SessionId::const_new::<2>(), ContextId::const_new::<1>(), wf.clone())
+        )),
+        Err(Refusal::DomainRejected(KernelError::ContextOwnedByAnotherSession {
+            context_id: ContextId::const_new::<1>(),
+            owner: SessionId::const_new::<1>(),
+            requester: SessionId::const_new::<2>(),
+        }))
     );
 
     let mut bounded =
         ExecutionState::with_max_events(symbiote_event_log::EventCapacity::const_new::<1>());
     bounded.apply(Proposal::new(
         ev(1, 1)?,
-        Command::StartSession {
-            session: SessionId::const_new::<1>(),
-            workflow: wf,
-            initial_context_id: ContextId::const_new::<1>(),
-            entry_outcome: GuardTag::const_new::<1>(),
-            run_salt: None,
-        },
+        start(SessionId::const_new::<1>(), ContextId::const_new::<1>(), wf),
     ))?;
     assert_eq!(
         bounded.apply(Proposal::new(
@@ -6647,5 +6653,329 @@ fn kernel_22_durable_steering_pause_resume_and_guidance_replay() -> TestResult {
             max: MAX_PENDING_STEERING_GUIDANCE,
         })
     );
+    Ok(())
+}
+
+type Kernel23Seed = (ExecutionState, ContextStore<String>, [ContextId; 7], u64);
+
+fn seed_kernel_23_two_sessions() -> Result<Kernel23Seed, Box<dyn std::error::Error>> {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let p4 = PlaceId::const_new::<4>();
+    let t1 = TransitionId::const_new::<1>();
+    let t2 = TransitionId::const_new::<2>();
+    let wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2, p3, p4],
+            vec![
+                Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, None)],
+                    vec![p2, p3],
+                    CapabilityId::const_new::<1>(),
+                )?,
+                Transition::try_atomic(
+                    t2,
+                    vec![InputPort::dependency(p2, None), InputPort::dependency(p3, None)],
+                    vec![p4],
+                    CapabilityId::const_new::<2>(),
+                )?,
+            ],
+        )?,
+        p1,
+        p4,
+        Vec::new(),
+    )?;
+    let mut store = ContextStore::<String>::new();
+    let s1_c0 = store.intern(Context::try_new(vec!["s1".to_owned()])?)?;
+    let s1_c1 = store.intern(Context::try_new(vec!["s1".to_owned(), "a".to_owned()])?)?;
+    let s1_c2 =
+        store.intern(Context::try_new(vec!["s1".to_owned(), "a".to_owned(), "b".to_owned()])?)?;
+    let s1_c3 = store.intern(Context::try_new(vec![
+        "s1".to_owned(),
+        "a".to_owned(),
+        "b".to_owned(),
+        "head".to_owned(),
+    ])?)?;
+    let s2_c0 = store.intern(Context::try_new(vec!["s2".to_owned()])?)?;
+    let s2_c1 = store.intern(Context::try_new(vec!["s2".to_owned(), "a".to_owned()])?)?;
+    let bad_c = store.intern(Context::try_new(vec!["unrelated".to_owned()])?)?;
+
+    let g = GuardTag::const_new::<1>();
+    let mut state = ExecutionState::new();
+    let mut seq = 0u64;
+    let mut next_ev = || {
+        seq += 1;
+        ev(1, seq)
+    };
+    for (session, initial_context_id) in
+        [(SessionId::const_new::<1>(), s1_c0), (SessionId::const_new::<2>(), s2_c0)]
+    {
+        state.apply_with_contexts(
+            Proposal::new(
+                next_ev()?,
+                Command::StartSession {
+                    session,
+                    workflow: wf.clone(),
+                    initial_context_id,
+                    entry_outcome: g,
+                    run_salt: None,
+                },
+            ),
+            &store,
+        )?;
+    }
+    for (job, out) in [(JobId::const_new::<1>(), s1_c1), (JobId::const_new::<2>(), s2_c1)] {
+        advance_kernel_23_job(&mut state, &store, &mut seq, job, t1, vec![0], out)?;
+    }
+    Ok((state, store, [s1_c0, s1_c1, s1_c2, s1_c3, s2_c0, s2_c1, bad_c], seq))
+}
+
+fn advance_kernel_23_job(
+    state: &mut ExecutionState,
+    store: &ContextStore<String>,
+    seq: &mut u64,
+    job: JobId,
+    transition: TransitionId,
+    selected_indices: Vec<usize>,
+    output_context_id: ContextId,
+) -> TestResult {
+    let g = GuardTag::const_new::<1>();
+    let mut next_ev = || {
+        *seq += 1;
+        ev(1, *seq)
+    };
+    state.apply_with_contexts(
+        Proposal::new(
+            next_ev()?,
+            Command::CreateJob { scope: ROOT_SCOPE_ID, job, transition, selected_indices },
+        ),
+        store,
+    )?;
+    state.apply_with_contexts(
+        Proposal::new(
+            next_ev()?,
+            Command::SubmitJob { job, deadline_epoch_ms: None, producer_descriptor_id: None },
+        ),
+        store,
+    )?;
+    state.apply_with_contexts(Proposal::new(next_ev()?, Command::MarkRunning { job }), store)?;
+    state.apply_with_contexts(
+        Proposal::new(
+            next_ev()?,
+            Command::ReportSuccess { job, outcome: g, output_context_id, proposed_expansion: None },
+        ),
+        store,
+    )?;
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-23`).
+#[test]
+fn kernel_23_parallel_sessions_share_net_with_head_and_reverse_context_lookup() -> TestResult {
+    let (mut state, store, [s1_c0, s1_c1, s1_c2, s1_c3, s2_c0, s2_c1, bad_c], mut seq) =
+        seed_kernel_23_two_sessions()?;
+    let s1 = SessionId::const_new::<1>();
+    let s2 = SessionId::const_new::<2>();
+    let t2 = TransitionId::const_new::<2>();
+    let next_ev = |seq: &mut u64| {
+        *seq += 1;
+        ev(1, *seq)
+    };
+
+    assert_eq!(
+        state.apply_with_contexts(
+            Proposal::new(
+                next_ev(&mut seq)?,
+                Command::CreateJob {
+                    scope: ROOT_SCOPE_ID,
+                    job: JobId::const_new::<3>(),
+                    transition: t2,
+                    selected_indices: vec![0, 1],
+                },
+            ),
+            &store,
+        ),
+        Err(Refusal::DomainRejected(KernelError::CrossSessionTokenMix {
+            expected: s1,
+            actual: s2,
+        }))
+    );
+
+    advance_kernel_23_job(
+        &mut state,
+        &store,
+        &mut seq,
+        JobId::const_new::<3>(),
+        t2,
+        vec![0, 0],
+        s1_c2,
+    )?;
+    assert_eq!(
+        state.apply_with_contexts(
+            Proposal::new(
+                next_ev(&mut seq)?,
+                Command::UpdateSessionContext { session: s1, context_id: bad_c },
+            ),
+            &store,
+        ),
+        Err(Refusal::DomainRejected(KernelError::SessionContextNotMonotonic {
+            session: s1,
+            head: s1_c2,
+            supplied: bad_c,
+        }))
+    );
+    state.apply_with_contexts(
+        Proposal::new(
+            next_ev(&mut seq)?,
+            Command::UpdateSessionContext { session: s1, context_id: s1_c3 },
+        ),
+        &store,
+    )?;
+    state.apply_with_contexts(
+        Proposal::new(next_ev(&mut seq)?, Command::CompleteSession { session: s1 }),
+        &store,
+    )?;
+
+    let view = state.view();
+    assert_eq!(
+        view.session(s1).map(|r| (r.status, r.head)),
+        Some((symbiote_kernel::SessionStatus::Completed, s1_c3))
+    );
+    assert_eq!(
+        view.session(s2).map(|r| (r.status, r.head)),
+        Some((symbiote_kernel::SessionStatus::Active, s2_c1))
+    );
+    for cid in [s1_c0, s1_c1, s1_c2, s1_c3] {
+        assert_eq!(view.session_for_context(cid), Some(s1));
+        assert_eq!(view.session_head_for_context(cid), Some((s1, s1_c3)));
+    }
+    for cid in [s2_c0, s2_c1] {
+        assert_eq!(view.session_for_context(cid), Some(s2));
+        assert_eq!(view.session_head_for_context(cid), Some((s2, s2_c1)));
+    }
+
+    let mut replayed = ExecutionState::replay_with_contexts(state.event_log().accepted(), &store)?;
+    for &rid in state.event_log().rejected() {
+        replayed.restore_rejected(rid)?;
+    }
+    assert_eq!(replayed, state);
+    Ok(())
+}
+
+/// Bound to `spec/features/kernel.feature` (`@KERNEL-24`).
+#[test]
+fn kernel_24_per_session_pause_guidance_and_cancellation_stay_isolated_across_replay() -> TestResult
+{
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let t1 = TransitionId::const_new::<1>();
+    let wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![Transition::try_atomic(
+                t1,
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                CapabilityId::const_new::<1>(),
+            )?],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+    let s1 = SessionId::const_new::<1>();
+    let s2 = SessionId::const_new::<2>();
+    let s3 = SessionId::const_new::<3>();
+    let g = GuardTag::const_new::<1>();
+    let j1 = JobId::const_new::<1>();
+    let j2 = JobId::const_new::<2>();
+    let j3 = JobId::const_new::<3>();
+
+    let mut state = ExecutionState::new();
+    let mut seq = 0u64;
+    let mut next_ev = || {
+        seq += 1;
+        ev(1, seq)
+    };
+
+    for (sid, cid) in [
+        (s1, ContextId::const_new::<1>()),
+        (s2, ContextId::const_new::<2>()),
+        (s3, ContextId::const_new::<3>()),
+    ] {
+        state.apply(Proposal::new(
+            next_ev()?,
+            Command::StartSession {
+                session: sid,
+                workflow: wf.clone(),
+                initial_context_id: cid,
+                entry_outcome: g,
+                run_salt: None,
+            },
+        ))?;
+    }
+    for job in [j1, j2, j3] {
+        state.apply(Proposal::new(
+            next_ev()?,
+            Command::CreateJob {
+                scope: ROOT_SCOPE_ID,
+                job,
+                transition: t1,
+                selected_indices: vec![0],
+            },
+        ))?;
+    }
+
+    // Pause s2 with per-session guidance and cancel s3; s1 submits without consuming s2's guidance.
+    state.apply(Proposal::new(next_ev()?, Command::PauseSessionAdmissions { session: s2 }))?;
+    let note = symbiote_kernel::SteeringGuidance::try_new("only-for-s2".to_owned())?;
+    state.apply(Proposal::new(
+        next_ev()?,
+        Command::QueueSessionSteeringGuidance { session: s2, guidance: note.clone() },
+    ))?;
+    state.apply(Proposal::new(next_ev()?, Command::CancelSession { session: s3 }))?;
+
+    assert_eq!(
+        state.apply(Proposal::new(
+            next_ev()?,
+            Command::SubmitJob { job: j2, deadline_epoch_ms: None, producer_descriptor_id: None },
+        )),
+        Err(Refusal::DomainRejected(KernelError::AdmissionsPaused))
+    );
+    assert_eq!(
+        state.apply(Proposal::new(
+            next_ev()?,
+            Command::SubmitJob { job: j3, deadline_epoch_ms: None, producer_descriptor_id: None },
+        )),
+        Err(Refusal::DomainRejected(KernelError::SessionNotActive {
+            session: s3,
+            status: symbiote_kernel::SessionStatus::Cancelled,
+        }))
+    );
+
+    // s1 submits and finishes cleanly without touching s2's guidance.
+    state.apply(Proposal::new(
+        next_ev()?,
+        Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None },
+    ))?;
+    assert_eq!(state.view().job_consumed_guidance(j1), &[]);
+    assert_eq!(state.view().session_pending_guidance(s2), std::slice::from_ref(&note));
+
+    // Resume s2: submitting j2 consumes s2's guidance exclusively.
+    state.apply(Proposal::new(next_ev()?, Command::ResumeSessionAdmissions { session: s2 }))?;
+    state.apply(Proposal::new(
+        next_ev()?,
+        Command::SubmitJob { job: j2, deadline_epoch_ms: None, producer_descriptor_id: None },
+    ))?;
+    assert_eq!(state.view().job_consumed_guidance(j2), &[note]);
+    assert_eq!(state.view().session_pending_guidance(s2), &[]);
+
+    let mut replayed = ExecutionState::replay(state.event_log().accepted())?;
+    for &rid in state.event_log().rejected() {
+        replayed.restore_rejected(rid)?;
+    }
+    assert_eq!(replayed, state);
     Ok(())
 }

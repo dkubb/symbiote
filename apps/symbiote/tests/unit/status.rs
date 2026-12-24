@@ -2200,3 +2200,56 @@ mod require_intact_job_artifacts {
         );
     }
 }
+
+mod session_record_list {
+    use symbiote_context::ContextId;
+    use symbiote_event_log::EventId;
+    use symbiote_kernel::{
+        CoordinatorSteeringState, SessionId, SessionLateNotificationCount, SessionRecord,
+        SessionStatus,
+    };
+
+    use super::super::{MAX_STATUS_JOBS, SessionRecordList};
+
+    fn sample_record(id: u64) -> Option<SessionRecord> {
+        Some(SessionRecord {
+            session_id: SessionId::try_from_u64(id)?,
+            status: SessionStatus::Active,
+            initial_context_id: ContextId::try_from_u64(id)?,
+            head: ContextId::try_from_u64(id)?,
+            run_salt: None,
+            start_event: EventId::try_new(1, id).ok()?,
+            steering_state: CoordinatorSteeringState::Running,
+            late_notification_count: SessionLateNotificationCount::ZERO,
+        })
+    }
+
+    mod try_new {
+        use super::*;
+
+        #[test]
+        fn accepts_within_bound_and_rejects_excessive_entries() {
+            let checked = (|| -> Option<()> {
+                let rec = sample_record(1)?;
+                let ok = SessionRecordList::try_new(vec![rec.clone()]).ok()?;
+                assert_eq!(ok.len(), 1);
+                assert_eq!(ok.as_slice(), std::slice::from_ref(&rec));
+                assert_eq!(&*ok, std::slice::from_ref(&rec));
+                let overflow = SessionRecordList::try_new(vec![rec; MAX_STATUS_JOBS + 1]);
+                assert!(overflow.is_err());
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
+    }
+
+    mod as_slice {
+        use super::*;
+
+        #[test]
+        fn exposes_empty_and_populated_slices() {
+            let empty = SessionRecordList::default();
+            assert_eq!(empty.as_slice(), []);
+        }
+    }
+}

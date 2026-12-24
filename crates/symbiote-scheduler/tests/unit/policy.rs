@@ -12,6 +12,7 @@ fn sample_summary(
 ) -> CreatedJobSummary {
     CreatedJobSummary {
         job_id,
+        session_id: symbiote_kernel::SessionId::const_new::<1>(),
         scope: ROOT_SCOPE_ID,
         revision: INITIAL_REVISION_ID,
         transition: TransitionId::const_new::<1>(),
@@ -118,6 +119,41 @@ mod scheduler_policy {
         fn borrows_configured_ranker() {
             let policy = SchedulerPolicy::new(Capacity::const_new::<8>(), CapabilityPriorityRanker);
             assert_eq!(policy.ranker(), &CapabilityPriorityRanker);
+        }
+    }
+}
+
+mod session_priority_ranker {
+    use symbiote_kernel::SessionId;
+
+    use crate::SessionPriorityRanker;
+
+    use super::*;
+
+    mod ranker {
+        use super::*;
+
+        mod rank {
+            use super::*;
+
+            #[test]
+            fn ranks_by_owning_session_id() {
+                let mut a = sample_summary(
+                    JobId::const_new::<1>(),
+                    CapabilityId::const_new::<5>(),
+                    CausalDepth::ZERO,
+                );
+                a.session_id = SessionId::const_new::<2>();
+                let mut b = sample_summary(
+                    JobId::const_new::<2>(),
+                    CapabilityId::const_new::<1>(),
+                    CausalDepth::ZERO,
+                );
+                b.session_id = SessionId::const_new::<1>();
+                assert_eq!(SessionPriorityRanker.rank(&a), SessionId::const_new::<2>());
+                assert_eq!(SessionPriorityRanker.rank(&b), SessionId::const_new::<1>());
+                assert!(SessionPriorityRanker.rank(&b) < SessionPriorityRanker.rank(&a));
+            }
         }
     }
 }

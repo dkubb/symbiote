@@ -19,10 +19,12 @@ pub use crate::domain::{
 pub use crate::plan::{
     DiagnosisDisposition, MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError,
     SessionDisposition, UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_diagnosis,
-    plan_submissions, rank_created_jobs, verify_ranked_prefix,
+    plan_session_submissions, plan_submissions, rank_created_jobs, verify_ranked_prefix,
 };
-pub use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy};
+pub use crate::policy::{
+    CapabilityPriorityRanker, CausalFifoRanker, Ranker, SchedulerPolicy, SessionPriorityRanker,
+};
 pub use crate::proofs::{
-    classify_disposition, compare_tie_break, remaining_capacity, selected_batch_limit,
-    selected_count,
+    classify_disposition, compare_tie_break, plan_disposition_action_with_eligible,
+    remaining_capacity, selected_batch_limit, selected_count,
 };

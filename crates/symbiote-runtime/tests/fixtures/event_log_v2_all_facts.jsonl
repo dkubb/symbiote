@@ -31,7 +31,13 @@
 {"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":31},"payload":{"SpliceRejected":{"scope":1,"source_result_event":{"producer":1,"seq":2},"reason":"revision_space_exhausted","causes":[{"producer":1,"seq":2}]}},"depth":2}}
 {"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":32},"payload":{"SpliceRejected":{"scope":1,"source_result_event":{"producer":1,"seq":2},"reason":"invalid_target_outputs","causes":[{"producer":1,"seq":2}]}},"depth":2}}
 {"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":33},"payload":{"AdmissionsPaused":{"causes":[{"producer":1,"seq":1}]}},"depth":1}}
-{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":34},"payload":{"AdmissionsResumed":{"causes":[{"producer":1,"seq":2}]}},"depth":2}}
-{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":35},"payload":{"SteeringGuidanceQueued":{"guidance":"focus","causes":[{"producer":1,"seq":1}]}},"depth":1}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":34},"payload":{"AdmissionsPaused":{"session":42,"causes":[{"producer":1,"seq":1}]}},"depth":1}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":35},"payload":{"AdmissionsResumed":{"causes":[{"producer":1,"seq":2}]}},"depth":2}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":36},"payload":{"AdmissionsResumed":{"session":42,"causes":[{"producer":1,"seq":2}]}},"depth":2}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":37},"payload":{"SteeringGuidanceQueued":{"guidance":"focus","causes":[{"producer":1,"seq":1}]}},"depth":1}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":38},"payload":{"SteeringGuidanceQueued":{"session":42,"guidance":"focus","causes":[{"producer":1,"seq":1}]}},"depth":1}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":39},"payload":{"SessionCompleted":{"session":42,"head_context_id":2,"causes":[{"producer":1,"seq":2}]}},"depth":2}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":40},"payload":{"SessionCancelled":{"session":42,"causes":[{"producer":1,"seq":2}]}},"depth":2}}
+{"kind":"accepted","format_version":2,"event":{"id":{"producer":1,"seq":41},"payload":{"ContextUpdated":{"session":42,"previous_head":1,"context_id":2,"causes":[{"producer":1,"seq":1}]}},"depth":1}}
 {"kind":"rejected","format_version":2,"id":{"producer":2,"seq":1},"reason":"v2-fixture-stale-report","job_report_cursor":[1,3]}
 {"kind":"report_cursor","format_version":2,"job":1,"next_expected":4}
