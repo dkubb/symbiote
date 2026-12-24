@@ -2179,6 +2179,11 @@ verin::verus! {
                     ==> spec_is_valid_posix_env_name((#[trigger] self.secret_vars@[i])@)
         }
 
+        /// The build cache mode, which [`ChildEnvPolicyView`] leaves out.
+        pub closed spec fn spec_build_cache(&self) -> SharedBuildCacheMode {
+            self.build_cache
+        }
+
         /// Construct the minimal non-secret baseline policy (`0` profiles,
         /// `0` extra operational variables, `0` secrets).
         #[must_use]
@@ -2187,6 +2192,7 @@ verin::verus! {
                 out@.profile_mask == 0,
                 out@.operational_vars.len() == 0,
                 out@.secret_vars.len() == 0,
+                out.spec_build_cache() == SharedBuildCacheMode::Disabled,
         {
             Self {
                 profile_mask: 0,
@@ -2204,6 +2210,7 @@ verin::verus! {
                 out@.profile_mask == 3u8,
                 out@.operational_vars.len() == 0,
                 out@.secret_vars.len() == 0,
+                out.spec_build_cache() == SharedBuildCacheMode::Disabled,
         {
             Self {
                 profile_mask: PROFILE_MASK_NETWORK_PROXY_AND_CA,
@@ -2221,6 +2228,7 @@ verin::verus! {
                 out@.profile_mask == 7u8,
                 out@.operational_vars.len() == 0,
                 out@.secret_vars.len() == 0,
+                out.spec_build_cache() == SharedBuildCacheMode::Disabled,
         {
             Self {
                 profile_mask: PROFILE_MASK_ALL,
@@ -2238,6 +2246,7 @@ verin::verus! {
                 out@.profile_mask == (self@.profile_mask | spec_profile_bit(profile)),
                 out@.operational_vars == self@.operational_vars,
                 out@.secret_vars == self@.secret_vars,
+                out.spec_build_cache() == self.spec_build_cache(),
                 forall|p: OperationalEnvProfile|
                     #[trigger] spec_mask_has_profile(out@.profile_mask, p)
                         <==> (spec_mask_has_profile(self@.profile_mask, p) || p == profile),
@@ -2274,6 +2283,7 @@ verin::verus! {
         pub fn with_build_cache(self, build_cache: SharedBuildCacheMode) -> (out: Self)
             ensures
                 out@ == self@,
+                out.spec_build_cache() == build_cache,
         {
             proof {
                 vstd::prelude::use_type_invariant(&self);
@@ -2289,7 +2299,10 @@ verin::verus! {
         /// Borrow the configured [`SharedBuildCacheMode`].
         #[inline]
         #[must_use]
-        pub const fn build_cache(&self) -> &SharedBuildCacheMode {
+        pub const fn build_cache(&self) -> (out: &SharedBuildCacheMode)
+            ensures
+                *out == self.spec_build_cache(),
+        {
             &self.build_cache
         }
 
@@ -2716,6 +2729,7 @@ verin::verus! {
                     Ok(policy) => {
                         &&& policy@.profile_mask == self@.profile_mask
                         &&& policy@.secret_vars == self@.secret_vars
+                        &&& policy.spec_build_cache() == self.spec_build_cache()
                         &&& policy@.operational_vars.len() <= MAX_OPERATIONAL_ENV_VARS
                         &&& spec_seq_strictly_sorted(policy@.operational_vars)
                         &&& spec_seq_no_duplicates(policy@.operational_vars)
@@ -2748,6 +2762,7 @@ verin::verus! {
                 invariant
                     0 <= idx <= list@.len(),
                     profile_mask == self@.profile_mask,
+                    build_cache == self.spec_build_cache(),
                     profile_mask <= PROFILE_MASK_ALL,
                     list@.len() <= MAX_OPERATIONAL_ENV_VARS,
                     list@.map_values(|v: OperationalEnvVarName| v@) == self@.operational_vars,
@@ -2824,6 +2839,7 @@ verin::verus! {
                     Ok(policy) => {
                         &&& policy@.profile_mask == self@.profile_mask
                         &&& policy@.operational_vars == self@.operational_vars
+                        &&& policy.spec_build_cache() == self.spec_build_cache()
                         &&& policy@.secret_vars.len() <= MAX_SECRET_ENV_VARS
                         &&& spec_seq_strictly_sorted(policy@.secret_vars)
                         &&& spec_seq_no_duplicates(policy@.secret_vars)
@@ -2856,6 +2872,7 @@ verin::verus! {
                 invariant
                     0 <= idx <= list@.len(),
                     profile_mask == self@.profile_mask,
+                    build_cache == self.spec_build_cache(),
                     profile_mask <= PROFILE_MASK_ALL,
                     operational_vars@.len() <= MAX_OPERATIONAL_ENV_VARS,
                     operational_vars@.map_values(|v: OperationalEnvVarName| v@)
