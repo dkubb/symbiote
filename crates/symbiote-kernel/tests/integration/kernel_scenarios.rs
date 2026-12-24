@@ -6986,3 +6986,244 @@ fn kernel_24_per_session_pause_guidance_and_cancellation_stay_isolated_across_re
     assert_eq!(replayed, state);
     Ok(())
 }
+
+#[test]
+fn multi_session_isolation_lifecycle_and_replay_guards_reject_invalid_commands() -> TestResult {
+    let p1 = PlaceId::const_new::<1>();
+    let p2 = PlaceId::const_new::<2>();
+    let p3 = PlaceId::const_new::<3>();
+    let t1 = TransitionId::const_new::<1>();
+    let t2 = TransitionId::const_new::<2>();
+    let g1 = GuardTag::const_new::<1>();
+    let g2 = GuardTag::const_new::<2>();
+    let cap = CapabilityId::const_new::<1>();
+    let s1 = SessionId::const_new::<1>();
+    let s2 = SessionId::const_new::<2>();
+    let c1 = ContextId::const_new::<1>();
+    let c2 = ContextId::const_new::<2>();
+    let j1 = JobId::const_new::<1>();
+    let j2 = JobId::const_new::<2>();
+
+    let wf = linear_chain_workflow(1, cap)?;
+    let alt_wf = linear_chain_workflow(2, cap)?;
+
+    let mut d = Driver::new();
+    drop(d.start(1, wf.clone(), c1, g1)?);
+    // 1. SessionWorkflowMismatch on second session with different workflow.
+    assert_eq!(
+        d.reject(Command::StartSession {
+            session: s2,
+            workflow: alt_wf,
+            initial_context_id: c2,
+            entry_outcome: g1,
+            run_salt: None,
+        })?,
+        Refusal::DomainRejected(KernelError::SessionWorkflowMismatch { session: s2 })
+    );
+    drop(d.start(2, wf.clone(), c2, g1)?);
+
+    // 2. SubmitJob on already-submitted job -> InvalidPhaseTransition; ReportSuccess with another session's context -> ContextOwnedByAnotherSession.
+    d.ok(Command::CreateJob {
+        scope: ROOT_SCOPE_ID,
+        job: j1,
+        transition: t1,
+        selected_indices: vec![0],
+    })?;
+    d.ok(Command::SubmitJob { job: j1, deadline_epoch_ms: None, producer_descriptor_id: None })?;
+    assert_eq!(
+        d.reject(Command::SubmitJob {
+            job: j1,
+            deadline_epoch_ms: None,
+            producer_descriptor_id: None,
+        })?,
+        Refusal::DomainRejected(KernelError::InvalidPhaseTransition {
+            job: j1,
+            phase: JobPhase::Submitted,
+        })
+    );
+    d.ok(Command::MarkRunning { job: j1 })?;
+    assert_eq!(
+        d.reject(Command::ReportSuccess {
+            job: j1,
+            outcome: g1,
+            output_context_id: c2,
+            proposed_expansion: None,
+        })?,
+        Refusal::DomainRejected(KernelError::ContextOwnedByAnotherSession {
+            context_id: c2,
+            owner: s2,
+            requester: s1,
+        })
+    );
+
+    // 3. Cancel s1 while j1 is InDoubt with retry evidence -> RetryJob rejects SessionNotActive.
+    d.ok(Command::MarkInDoubt { job: j1 })?;
+    let ev = d
+        .ok(Command::RecordRetryEvidence {
+            job: j1,
+            evidence: RetrySafetyEvidence::explicit_policy(RetryWitnessId::const_new::<7>()),
+        })?
+        .id();
+    d.ok(Command::CancelSession { session: s1 })?;
+    assert_eq!(
+        d.reject(Command::RetryJob { superseded: j1, replacement: j2, evidence_event: ev })?,
+        Refusal::DomainRejected(KernelError::SessionNotActive {
+            session: s1,
+            status: symbiote_kernel::SessionStatus::Cancelled,
+        })
+    );
+
+    // 4. Cancel s2 while its entry token is still sitting at p1 -> CreateJob rejects SessionNotActive.
+    d.ok(Command::CancelSession { session: s2 })?;
+    assert_eq!(
+        d.reject(Command::CreateJob {
+            scope: ROOT_SCOPE_ID,
+            job: j2,
+            transition: t1,
+            selected_indices: vec![0],
+        })?,
+        Refusal::DomainRejected(KernelError::SessionNotActive {
+            session: s2,
+            status: symbiote_kernel::SessionStatus::Cancelled,
+        })
+    );
+
+    // 5. Replay CancelAcknowledged with empty causes -> ReplayLogMismatch.
+    let start_acc = d.state.event_log().accepted()[0].clone();
+    let bad_cancel_ack =
+        admit_forged(&start_acc, Fact::CancelAcknowledged { job: j1, causes: Vec::new() })?;
+    let bad_ev = bad_cancel_ack.id();
+    assert_eq!(
+        ExecutionState::replay(&[start_acc, bad_cancel_ack]),
+        Err(KernelError::ReplayLogMismatch(bad_ev))
+    );
+
+    // 6. Composite transition with 2 input ports (tests CrossSessionTokenMix, SessionNotActive, ContextOwnedByAnotherSession)
+    //    plus guarded-only place for unmatched_guarded_tokens skipping an inactive session.
+    let child_wf = linear_chain_workflow(1, cap)?;
+    let comp_2in_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![Transition::try_composite(
+                t1,
+                vec![InputPort::dependency(p1, None), InputPort::dependency(p1, None)],
+                vec![p2],
+                child_wf.clone(),
+            )?],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+    let mut cd = Driver::new();
+    drop(cd.start(1, comp_2in_wf.clone(), c1, g1)?);
+    drop(cd.start(2, comp_2in_wf, c2, g1)?);
+    assert_eq!(
+        cd.reject(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: ScopeInstanceId::const_new::<2>(),
+            transition: t1,
+            selected_indices: vec![0, 1],
+            entry_context_id: c1,
+        })?,
+        Refusal::DomainRejected(KernelError::CrossSessionTokenMix { expected: s1, actual: s2 })
+    );
+    assert_eq!(
+        cd.reject(Command::RejectCompositeEntry {
+            parent_scope: ROOT_SCOPE_ID,
+            transition: t1,
+            selected_indices: vec![0, 1],
+            reason: CompositeEntryRejectionReason::InvalidRecord,
+        })?,
+        Refusal::DomainRejected(KernelError::CrossSessionTokenMix { expected: s1, actual: s2 })
+    );
+
+    let comp_1in_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2],
+            vec![Transition::try_composite(
+                t1,
+                vec![InputPort::dependency(p1, None)],
+                vec![p2],
+                child_wf,
+            )?],
+        )?,
+        p1,
+        p2,
+        Vec::new(),
+    )?;
+    let mut cd1 = Driver::new();
+    drop(cd1.start(1, comp_1in_wf.clone(), c1, g1)?);
+    drop(cd1.start(2, comp_1in_wf, c2, g1)?);
+    assert_eq!(
+        cd1.reject(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: ScopeInstanceId::const_new::<2>(),
+            transition: t1,
+            selected_indices: vec![0],
+            entry_context_id: c2,
+        })?,
+        Refusal::DomainRejected(KernelError::ContextOwnedByAnotherSession {
+            context_id: c2,
+            owner: s2,
+            requester: s1,
+        })
+    );
+    cd1.ok(Command::CancelSession { session: s1 })?;
+    assert_eq!(
+        cd1.reject(Command::EnterComposite {
+            parent_scope: ROOT_SCOPE_ID,
+            child_scope: ScopeInstanceId::const_new::<2>(),
+            transition: t1,
+            selected_indices: vec![0],
+            entry_context_id: c1,
+        })?,
+        Refusal::DomainRejected(KernelError::SessionNotActive {
+            session: s1,
+            status: symbiote_kernel::SessionStatus::Cancelled,
+        })
+    );
+    assert_eq!(
+        cd1.reject(Command::RejectCompositeEntry {
+            parent_scope: ROOT_SCOPE_ID,
+            transition: t1,
+            selected_indices: vec![0],
+            reason: CompositeEntryRejectionReason::InvalidRecord,
+        })?,
+        Refusal::DomainRejected(KernelError::SessionNotActive {
+            session: s1,
+            status: symbiote_kernel::SessionStatus::Cancelled,
+        })
+    );
+
+    // 7. Guarded-only place: cancelled session's unmatched token is skipped by unmatched_guarded_tokens.
+    let guarded_wf = WorkflowNet::try_new(
+        PetriNet::try_new(
+            vec![p1, p2, p3],
+            vec![
+                Transition::try_atomic(
+                    t1,
+                    vec![InputPort::dependency(p1, Some(g2))],
+                    vec![p2],
+                    cap,
+                )?,
+                Transition::try_atomic(
+                    t2,
+                    vec![InputPort::dependency(p1, Some(g1))],
+                    vec![p3],
+                    cap,
+                )?,
+            ],
+        )?,
+        p1,
+        p2,
+        vec![p3],
+    )?;
+    let mut gd = Driver::new();
+    drop(gd.start(1, guarded_wf, c1, GuardTag::const_new::<9>())?);
+    assert_eq!(gd.state.view().unmatched_guarded_tokens().len(), 1);
+    gd.ok(Command::CancelSession { session: s1 })?;
+    assert!(gd.state.view().unmatched_guarded_tokens().is_empty());
+
+    Ok(())
+}
