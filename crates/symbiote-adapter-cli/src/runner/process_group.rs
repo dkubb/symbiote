@@ -213,8 +213,8 @@ pub(super) fn classify_kill_output(success: bool, stderr: &str) -> io::Result<Gr
 #[cfg(unix)]
 pub(super) fn kill_process_group(pgid: PosixPid) -> io::Result<GroupKillOutcome> {
     let target = format!("-{}", pgid.as_u32());
-    let output = ask("/bin/kill", &["-s", "KILL", "--", &target], Reads::Stderr)?;
-    classify_kill_output(output.succeeded, &output.text)
+    ask("/bin/kill", &["-s", "KILL", "--", &target], Reads::Stderr)
+        .and_then(|output| classify_kill_output(output.succeeded, &output.text))
 }
 
 /// Tell whether no member of the group can be signaled any more, its leader among them.
@@ -285,19 +285,17 @@ pub(super) fn classify_kill_zero_output(success: bool, stderr: &str) -> io::Resu
 #[cfg(unix)]
 pub(super) fn process_group_is_absent_via_kill_zero(pgid: PosixPid) -> io::Result<bool> {
     let target = format!("-{}", pgid.as_u32());
-    let output = ask("/bin/kill", &["-0", "--", &target], Reads::Stderr)?;
-    classify_kill_zero_output(output.succeeded, &output.text)
+    ask("/bin/kill", &["-0", "--", &target], Reads::Stderr)
+        .and_then(|output| classify_kill_zero_output(output.succeeded, &output.text))
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn process_group_has_only_zombies(leader_pid: PosixPid) -> io::Result<bool> {
     let raw_pid = leader_pid.as_u32();
     let pgid_arg = raw_pid.to_string();
-    let output = ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &pgid_arg], Reads::Stdout)?;
-    if !output.succeeded {
-        return Ok(false);
-    }
-    Ok(parse_ps_group_has_only_zombies(&output.text, raw_pid).unwrap_or(false))
+    ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &pgid_arg], Reads::Stdout).map(|output| {
+        output.succeeded && parse_ps_group_has_only_zombies(&output.text, raw_pid).unwrap_or(false)
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -416,10 +414,13 @@ pub(super) fn probe_process_group_stopped(pgid: PosixPid) -> io::Result<GroupPro
     {
         let raw_pgid = pgid.as_u32();
         let pgid_arg = raw_pgid.to_string();
-        let output = ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &pgid_arg], Reads::Stdout)?;
-        resolve_macos_group_probe(output.succeeded, &output.text, raw_pgid, &mut || {
-            process_group_is_absent_via_kill_zero(pgid)
-        })
+        ask("/bin/ps", &["-o", "pid=,pgid=,stat=", "-g", &pgid_arg], Reads::Stdout).and_then(
+            |output| {
+                resolve_macos_group_probe(output.succeeded, &output.text, raw_pgid, &mut || {
+                    process_group_is_absent_via_kill_zero(pgid)
+                })
+            },
+        )
     }
     #[cfg(target_os = "linux")]
     {
@@ -550,11 +551,13 @@ pub(super) fn probe_leader_is_zombie(pid: PosixPid) -> io::Result<bool> {
     #[cfg(not(target_os = "linux"))]
     {
         let pid_arg = raw_pid.to_string();
-        let output = ask("/bin/ps", &["-o", "stat=", "-p", &pid_arg], Reads::Stdout)?;
-        if !output.succeeded {
-            return Err(io::Error::other("failed to inspect child process state"));
-        }
-        Ok(parse_ps_leader_is_zombie(&output.text).unwrap_or(false))
+        ask("/bin/ps", &["-o", "stat=", "-p", &pid_arg], Reads::Stdout).and_then(|output| {
+            if output.succeeded {
+                Ok(parse_ps_leader_is_zombie(&output.text).unwrap_or(false))
+            } else {
+                Err(io::Error::other("failed to inspect child process state"))
+            }
+        })
     }
 }
 

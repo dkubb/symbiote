@@ -175,12 +175,9 @@ impl ManagedChildPort for OsManagedChild {
     fn poll_leader_state(&mut self) -> io::Result<LeaderPollStatus> {
         #[cfg(unix)]
         {
-            let pid = parse_child_posix_pid(self.child.id())?;
-            if probe_leader_is_zombie(pid)? {
-                Ok(LeaderPollStatus::ExitedUnreaped)
-            } else {
-                Ok(LeaderPollStatus::Running)
-            }
+            parse_child_posix_pid(self.child.id()).and_then(probe_leader_is_zombie).map(|zombie| {
+                if zombie { LeaderPollStatus::ExitedUnreaped } else { LeaderPollStatus::Running }
+            })
         }
         #[cfg(not(unix))]
         {
@@ -224,7 +221,7 @@ impl ManagedChildPort for OsManagedChild {
     fn probe_group_has_only_zombies(&mut self) -> io::Result<bool> {
         #[cfg(target_os = "macos")]
         {
-            process_group_has_only_zombies(parse_child_posix_pid(self.child.id())?)
+            parse_child_posix_pid(self.child.id()).and_then(process_group_has_only_zombies)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -244,7 +241,7 @@ impl ManagedChildPort for OsManagedChild {
         }
         #[cfg(unix)]
         {
-            probe_process_group_stopped(parse_child_posix_pid(self.child.id())?)
+            parse_child_posix_pid(self.child.id()).and_then(probe_process_group_stopped)
         }
         #[cfg(not(unix))]
         {
@@ -255,7 +252,7 @@ impl ManagedChildPort for OsManagedChild {
     fn probe_reaped_group_absent(&mut self) -> io::Result<bool> {
         #[cfg(unix)]
         {
-            process_group_is_absent_via_kill_zero(parse_child_posix_pid(self.child.id())?)
+            parse_child_posix_pid(self.child.id()).and_then(process_group_is_absent_via_kill_zero)
         }
         #[cfg(not(unix))]
         {

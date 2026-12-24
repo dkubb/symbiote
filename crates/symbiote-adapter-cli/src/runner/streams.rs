@@ -42,10 +42,11 @@ pub(super) fn output_limit_exceeded_detail(max_bytes: usize) -> String {
 
 fn spawn_pipe_reader<R: io::Read + Send + 'static>(pipe: R) -> io::Result<OutputStreamSlot> {
     let (tx, rx) = mpsc::channel::<StreamChunk>();
-    let _handle = thread::Builder::new().spawn(move || {
-        read_bounded_stream_chunks(pipe, MAX_PROCESS_OUTPUT_BYTES, &tx);
-    })?;
-    Ok(OutputStreamSlot::pending(rx))
+    thread::Builder::new()
+        .spawn(move || {
+            read_bounded_stream_chunks(pipe, MAX_PROCESS_OUTPUT_BYTES, &tx);
+        })
+        .map(|_handle| OutputStreamSlot::pending(rx))
 }
 
 #[cfg(unix)]
@@ -66,8 +67,9 @@ fn spawn_stdin_writer(
     wanted: Option<Wanted>,
 ) -> io::Result<ChildStdinStream> {
     let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(1);
-    let _handle = thread::Builder::new().spawn(move || drop(tx.send(write())))?;
-    Ok(ChildStdinStream(StreamSlot::Pending { rx, _wanted: wanted }))
+    thread::Builder::new()
+        .spawn(move || drop(tx.send(write())))
+        .map(|_handle| ChildStdinStream(StreamSlot::Pending { rx, _wanted: wanted }))
 }
 
 pub(super) enum StreamSlot<T> {
