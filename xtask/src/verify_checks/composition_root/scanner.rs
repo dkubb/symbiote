@@ -1,7 +1,6 @@
 //! AST expression, item, block, and macro scanner for concrete port construction.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -16,7 +15,8 @@ use crate::verify_checks::import_resolver::{ImportScope, extend_scope_with_type_
 use crate::verify_checks::port_parity::PortTraitCatalog;
 use crate::verify_checks::syn_helpers::{
     extract_macro_rules_expansion_bodies, is_inert_macro_path, is_macro_rules_path, item_attrs,
-    module_search_dirs_for_known_root, rewrite_dollar_crate_tokens, unraw_ident,
+    module_search_dirs_for_known_root, read_and_parse_rust_file, rewrite_dollar_crate_tokens,
+    unraw_ident,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,14 +56,11 @@ pub(super) fn scan_file_for_concrete_ports(
         return Ok(());
     }
     let result = (|| {
-        let content = fs::read_to_string(file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        let parsed = syn::parse_file(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let parsed = read_and_parse_rust_file(file)?;
         let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
             return Ok(());
         };
-        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let file_dir = file.parent().unwrap_or(Path::new(""));
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
         let mut scope = ImportScope::from_items(
@@ -140,9 +137,6 @@ struct ConcretePortScanCtx<'a> {
 
 impl ConcretePortScanCtx<'_> {
     fn record_match(&mut self, matched: ConcreteRealWorldPort, line: usize) {
-        if self.violation.is_some() {
-            return;
-        }
         if self.rel_file == matched.defining_file {
             return;
         }
@@ -202,9 +196,8 @@ impl ConcretePortScanCtx<'_> {
             if raw_segs.len() == 1 {
                 return Ok(Some(port));
             }
-            if let Some(assoc) = raw_segs.last()
-                && self.info_for_port(port).is_none_or(|info| info.is_constructing_assoc(assoc))
-            {
+            let assoc = &raw_segs[raw_segs.len() - 1];
+            if self.info_for_port(port).is_none_or(|info| info.is_constructing_assoc(assoc)) {
                 return Ok(Some(port));
             }
             return Ok(None);
@@ -215,10 +208,9 @@ impl ConcretePortScanCtx<'_> {
             }
             // Associated function/const call: `ConcretePort::new` or `crate::mod::ConcretePort::open`.
             if candidate.len() >= 3
-                && let Some(assoc) = candidate.last()
                 && let Some(info) =
                     self.match_resolved_type(&candidate[..candidate.len() - 1], &cand_cfg)
-                && info.is_constructing_assoc(assoc)
+                && info.is_constructing_assoc(&candidate[candidate.len() - 1])
             {
                 return Ok(Some(info.port));
             }
@@ -317,10 +309,8 @@ fn extract_impl_self_type_name(item_impl: &syn::ItemImpl) -> Option<String> {
     }
     match cur {
         syn::Type::Path(tp) if tp.qself.is_none() => {
-            if tp.path.leading_colon.is_none()
-                && tp.path.segments.len() == 1
-                && let Some(only) = tp.path.segments.first()
-                && type_params.contains(&unraw_ident(&only.ident))
+            if let Some(only) = tp.path.get_ident()
+                && type_params.contains(&unraw_ident(only))
             {
                 return None;
             }
@@ -586,6 +576,16 @@ fn scan_block_for_concrete_ports(
             {
                 Some(item.clone())
             }
+            syn::Stmt::Macro(stmt_mac)
+                if conjoin_attrs_cfg(inherited_cfg, &stmt_mac.attrs).is_some() =>
+            {
+                Some(syn::Item::Macro(syn::ItemMacro {
+                    attrs: stmt_mac.attrs.clone(),
+                    ident: None,
+                    mac: stmt_mac.mac.clone(),
+                    semi_token: stmt_mac.semi_token,
+                }))
+            }
             _ => None,
         })
         .collect();
@@ -663,9 +663,15 @@ struct ConcretePortExprVisitor<'a, 'b> {
     err: Option<String>,
 }
 
+impl ConcretePortExprVisitor<'_, '_> {
+    const fn stopped(&self) -> bool {
+        self.ctx.violation.is_some() || self.err.is_some()
+    }
+}
+
 impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        if self.ctx.violation.is_some() || self.err.is_some() {
+        if self.stopped() {
             return;
         }
         if let Err(err) = scan_block_for_concrete_ports(
@@ -680,7 +686,7 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
     }
 
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-        if self.ctx.violation.is_some() || self.err.is_some() {
+        if self.stopped() {
             return;
         }
         let Some(next_cfg) = conjoin_attrs_cfg(&self.inherited_cfg, expr_attrs(expr)) else {
@@ -692,7 +698,7 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if self.ctx.violation.is_some() || self.err.is_some() {
+        if self.stopped() {
             return;
         }
         let Some(next_cfg) = conjoin_attrs_cfg(&self.inherited_cfg, &arm.attrs) else {
@@ -704,7 +710,7 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
     }
 
     fn visit_field_value(&mut self, field_value: &'ast syn::FieldValue) {
-        if self.ctx.violation.is_some() || self.err.is_some() {
+        if self.stopped() {
             return;
         }
         let Some(next_cfg) = conjoin_attrs_cfg(&self.inherited_cfg, &field_value.attrs) else {
@@ -716,9 +722,6 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
     }
 
     fn visit_expr_path(&mut self, expr_path: &'ast syn::ExprPath) {
-        if self.ctx.violation.is_some() || self.err.is_some() {
-            return;
-        }
         if let Some(qself) = &expr_path.qself {
             if let syn::Type::Path(tp) = peel_type_parens_and_groups(qself.ty.as_ref())
                 && tp.qself.is_none()
@@ -736,42 +739,39 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
                     }
                 };
                 if let Some(port) = matched_port {
-                    let item_name = expr_path.path.segments.last().map(|s| unraw_ident(&s.ident));
-                    let is_constructing = if let Some(item_name) = item_name.as_deref() {
-                        if qself.position == 0 {
-                            self.ctx
-                                .info_for_port(port)
-                                .is_none_or(|info| info.is_constructing_assoc(item_name))
-                        } else {
-                            let trait_segs: Vec<String> = expr_path
-                                .path
-                                .segments
-                                .iter()
-                                .take(qself.position)
-                                .map(|s| unraw_ident(&s.ident))
-                                .collect();
-                            let resolved_traits = if expr_path.path.leading_colon.is_some() {
-                                vec![trait_segs.clone()]
-                            } else {
-                                match self.scope.resolve_segments(&trait_segs, &self.inherited_cfg)
-                                {
-                                    Ok(cands) => cands.into_iter().map(|(p, _)| p).collect(),
-                                    Err(err) => {
-                                        self.err = Some(err);
-                                        return;
-                                    }
-                                }
-                            };
-                            self.ctx.info_for_port(port).is_none_or(|info| {
-                                info.is_constructing_qualified_trait_item(
-                                    &trait_segs,
-                                    &resolved_traits,
-                                    item_name,
-                                )
-                            })
-                        }
+                    let item_name = unraw_ident(
+                        &expr_path.path.segments[expr_path.path.segments.len() - 1].ident,
+                    );
+                    let is_constructing = if qself.position == 0 {
+                        self.ctx
+                            .info_for_port(port)
+                            .is_none_or(|info| info.is_constructing_assoc(&item_name))
                     } else {
-                        true
+                        let trait_segs: Vec<String> = expr_path
+                            .path
+                            .segments
+                            .iter()
+                            .take(qself.position)
+                            .map(|s| unraw_ident(&s.ident))
+                            .collect();
+                        let resolved_traits = if expr_path.path.leading_colon.is_some() {
+                            vec![trait_segs.clone()]
+                        } else {
+                            match self.scope.resolve_segments(&trait_segs, &self.inherited_cfg) {
+                                Ok(cands) => cands.into_iter().map(|(p, _)| p).collect(),
+                                Err(err) => {
+                                    self.err = Some(err);
+                                    return;
+                                }
+                            }
+                        };
+                        self.ctx.info_for_port(port).is_none_or(|info| {
+                            info.is_constructing_qualified_trait_item(
+                                &trait_segs,
+                                &resolved_traits,
+                                &item_name,
+                            )
+                        })
                     };
                     if is_constructing {
                         let line =
@@ -806,9 +806,6 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
     }
 
     fn visit_expr_struct(&mut self, expr_struct: &'ast syn::ExprStruct) {
-        if self.ctx.violation.is_some() || self.err.is_some() {
-            return;
-        }
         match self.ctx.match_type_path(
             &expr_struct.path,
             self.scope,
@@ -833,7 +830,7 @@ impl<'ast> syn::visit::Visit<'ast> for ConcretePortExprVisitor<'_, '_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if self.ctx.violation.is_some() || self.err.is_some() {
+        if self.stopped() {
             return;
         }
         if let Err(err) = scan_macro_for_concrete_ports(
@@ -1087,15 +1084,12 @@ fn scan_macro_for_concrete_ports(
             return Ok(());
         }
         let inc_result = (|| {
-            let content = fs::read_to_string(&inc_file)
-                .map_err(|err| format!("failed to read `{}`: {err}", inc_file.display()))?;
-            let parsed = syn::parse_file(&content)
-                .map_err(|err| format!("failed to parse `{}`: {err}", inc_file.display()))?;
+            let parsed = read_and_parse_rust_file(&inc_file)?;
             let Some(inc_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
                 return Ok(());
             };
             let inc_rel = normalize_repo_rel_path(ctx.repo_root, &inc_file);
-            let inc_dir = inc_file.parent().unwrap_or_else(|| Path::new(""));
+            let inc_dir = inc_file.parent().unwrap_or(Path::new(""));
             let mut inc_ctx = ConcretePortScanCtx {
                 repo_root: ctx.repo_root,
                 pkg_dir: ctx.pkg_dir,

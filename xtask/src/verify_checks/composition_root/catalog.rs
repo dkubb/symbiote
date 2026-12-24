@@ -13,7 +13,7 @@ use crate::verify_checks::import_resolver::{CrateExportGraph, ImportScope};
 use crate::verify_checks::port_parity::{CfgPathCatalog, insert_cfg_path_entry};
 use crate::verify_checks::syn_helpers::{
     SynUseBinding, collect_item_use_bindings, item_attrs, module_search_dirs_for_known_root,
-    unraw_ident,
+    read_and_parse_rust_file, unraw_ident,
 };
 use crate::verify_checks::workspace::{
     CrateTargetKind, collect_crate_entry_files, target_crate_ident,
@@ -185,14 +185,11 @@ fn collect_concrete_port_exports_in_file(
         return Ok(());
     }
     let result = (|| {
-        let content = fs::read_to_string(file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        let parsed = syn::parse_file(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let parsed = read_and_parse_rust_file(file)?;
         let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
             return Ok(());
         };
-        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let file_dir = file.parent().unwrap_or(Path::new(""));
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
         let rel_file = normalize_repo_rel_path(repo_root, file);
@@ -370,49 +367,50 @@ pub(super) fn build_concrete_port_catalog(
                 &mut found_targets,
             )?;
             let target_ident = target_crate_ident(pkg_name, target_idx, entry.kind);
+            let lib_exports = (entry.kind == CrateTargetKind::Lib)
+                .then(|| reexports.resolve_export_table(&crate_ident, false))
+                .transpose()?;
+            let internal_exports = reexports.resolve_export_table(&target_ident, true)?;
             for port in owned_ports {
                 let key = (crate_ident.clone(), port.type_name.to_owned());
                 let def_key = (port.defining_file.to_owned(), port.type_name.to_owned());
                 if let Some(rel_targets) = found_targets.get(&def_key) {
                     for (rel_target, target_cfg) in rel_targets {
-                        if entry.kind == CrateTargetKind::Lib {
-                            for (path, export_cfg) in
-                                reexports.public_export_paths_for(&crate_ident, rel_target)?
-                            {
+                        if let Some(lib_table) = &lib_exports {
+                            for (path, export_cfg) in lib_table.paths_for(rel_target) {
                                 let eff = CfgExpr::and(target_cfg.clone(), export_cfg);
                                 insert_cfg_path_entry(&mut public_paths, path, key.clone(), eff);
                             }
                         }
-                        for (path, internal_cfg) in
-                            reexports.export_paths_for(&target_ident, rel_target, true)?
-                        {
+                        for (path, internal_cfg) in internal_exports.paths_for(rel_target) {
                             let eff = CfgExpr::and(target_cfg.clone(), internal_cfg);
                             insert_cfg_path_entry(&mut internal_paths, path, key.clone(), eff);
                         }
                     }
-                    if entry.kind == CrateTargetKind::Lib
-                        && let Some(info) = port_by_key.get_mut(&key)
+                }
+            }
+            if let Some(lib_table) = &lib_exports {
+                for ((k_crate, k_type), info) in &mut port_by_key {
+                    if *k_crate != crate_ident
+                        || !found_targets
+                            .contains_key(&(info.port.defining_file.to_owned(), k_type.clone()))
                     {
-                        let existing: Vec<(Vec<String>, BTreeSet<String>)> = info
-                            .trait_non_constructors
-                            .iter()
-                            .filter(|(p, _)| {
-                                p.first().map(String::as_str) == Some(crate_ident.as_str())
-                            })
-                            .map(|(p, m)| (p.clone(), m.clone()))
-                            .collect();
-                        for (trait_path, methods) in existing {
-                            if trait_path.len() < 2 {
-                                continue;
-                            }
-                            for (exported, _) in
-                                reexports.public_export_paths_for(&crate_ident, &trait_path[1..])?
-                            {
-                                info.trait_non_constructors
-                                    .entry(exported)
-                                    .or_default()
-                                    .extend(methods.iter().cloned());
-                            }
+                        continue;
+                    }
+                    let existing: Vec<(Vec<String>, BTreeSet<String>)> = info
+                        .trait_non_constructors
+                        .iter()
+                        .filter(|(p, _)| {
+                            p.first().map(String::as_str) == Some(crate_ident.as_str())
+                        })
+                        .map(|(p, m)| (p.clone(), m.clone()))
+                        .collect();
+                    for (trait_path, methods) in existing {
+                        for (exported, _) in lib_table.paths_for(&trait_path[1..]) {
+                            info.trait_non_constructors
+                                .entry(exported)
+                                .or_default()
+                                .extend(methods.iter().cloned());
                         }
                     }
                 }
@@ -442,10 +440,7 @@ fn collect_file_mod_paths_in_file(
         return Ok(());
     }
     let result = (|| {
-        let content = fs::read_to_string(file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        let parsed = syn::parse_file(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let parsed = read_and_parse_rust_file(file)?;
         let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
             return Ok(());
         };
@@ -453,7 +448,7 @@ fn collect_file_mod_paths_in_file(
         if rel_file == target_rel_file {
             out_mod_paths.insert(mod_path.to_vec());
         }
-        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let file_dir = file.parent().unwrap_or(Path::new(""));
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
         collect_file_mod_paths_in_items(
@@ -578,8 +573,7 @@ fn discover_defining_file_mod_paths(
 ) -> Result<Vec<Vec<String>>, String> {
     let full_path = repo_root.join(entry.defining_file);
     let mut pkg_dir = None;
-    let mut cur = full_path.parent();
-    while let Some(dir) = cur {
+    for dir in full_path.ancestors().skip(1) {
         if dir.join("Cargo.toml").is_file() {
             pkg_dir = Some(dir.to_path_buf());
             break;
@@ -587,7 +581,6 @@ fn discover_defining_file_mod_paths(
         if dir == repo_root {
             break;
         }
-        cur = dir.parent();
     }
     let Some(pkg_dir) = pkg_dir else {
         return Ok(vec![Vec::new()]);
@@ -642,7 +635,7 @@ pub(in crate::verify_checks) fn verify_concrete_port_definition_exists(
             &crate_ident,
             entry.type_name,
             &CfgExpr::True,
-        )?;
+        );
         let scope = ImportScope::from_items(
             &crate_ident,
             base_mod_path,
@@ -739,14 +732,13 @@ fn collect_derived_trait_api_from_meta(
         let parser = syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated;
         if let Ok(paths) = syn::parse::Parser::parse2(parser, list.tokens.clone()) {
             for path in paths {
-                if let Some(last) = path.segments.last() {
-                    record_derived_trait_methods(
-                        &unraw_ident(&last.ident),
-                        constructors,
-                        non_constructors,
-                        derives_default,
-                    );
-                }
+                let tail_seg = &path.segments[path.segments.len() - 1];
+                record_derived_trait_methods(
+                    &unraw_ident(&tail_seg.ident),
+                    constructors,
+                    non_constructors,
+                    derives_default,
+                );
             }
         }
         return;
@@ -783,7 +775,7 @@ impl SelfAliasTable {
         segs: &[String],
         leading_colon: bool,
     ) -> Option<Vec<String>> {
-        let first = segs.first().map(String::as_str)?;
+        let first = segs[0].as_str();
         if leading_colon {
             if first == self.crate_ident {
                 return Some(segs[1..].to_vec());
@@ -817,9 +809,6 @@ impl SelfAliasTable {
 
     fn resolve_path_candidates(&self, mod_path: &[String], path: &syn::Path) -> Vec<Vec<String>> {
         let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-        if segs.is_empty() {
-            return Vec::new();
-        }
         let leading_colon = path.leading_colon.is_some();
         let mut out = Vec::new();
         if let Some(direct) = self.normalize_rel_path(mod_path, &segs, leading_colon) {
@@ -828,9 +817,9 @@ impl SelfAliasTable {
         if leading_colon {
             return out;
         }
-        if let Some((first, tail)) = segs.split_first()
-            && let Some(bindings) = self.mod_uses.get(mod_path)
-        {
+        let first = &segs[0];
+        let tail = &segs[1..];
+        if let Some(bindings) = self.mod_uses.get(mod_path) {
             for binding in bindings {
                 if binding.path.is_empty() {
                     continue;
@@ -906,7 +895,7 @@ impl SelfAliasTable {
         crate_ident: &str,
         type_name: &str,
         inherited_cfg: &CfgExpr,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let mut table = Self { crate_ident: crate_ident.to_owned(), ..Self::default() };
         let mut all_types = Vec::new();
         Self::collect_decl_items(
@@ -917,11 +906,9 @@ impl SelfAliasTable {
             &mut all_types,
         );
         if all_types.is_empty() {
-            return Ok(table);
+            return table;
         }
-        let max_iters = (all_types.len() + 2).max(8);
-        let mut converged = false;
-        for _ in 0..max_iters {
+        loop {
             let mut changed = false;
             for (mod_path, alias_name, rhs_ty) in &all_types {
                 let mut full_alias = mod_path.clone();
@@ -934,16 +921,10 @@ impl SelfAliasTable {
                 }
             }
             if !changed {
-                converged = true;
                 break;
             }
         }
-        if !converged {
-            return Err(format!(
-                "incomplete return-type alias resolution: fixpoint did not converge within {max_iters} iterations"
-            ));
-        }
-        Ok(table)
+        table
     }
 }
 
@@ -959,12 +940,10 @@ impl<'ast> syn::visit::Visit<'ast> for TypeMentionsSelfOrName<'_> {
         if self.found {
             return;
         }
-        if let Some(last) = path.segments.last() {
-            let ident = unraw_ident(&last.ident);
-            if ident == "Self" || ident == self.type_name {
-                self.found = true;
-                return;
-            }
+        let ident = unraw_ident(&path.segments[path.segments.len() - 1].ident);
+        if ident == "Self" || ident == self.type_name {
+            self.found = true;
+            return;
         }
         for candidate in self.self_aliases.resolve_path_candidates(self.mod_path, path) {
             if self.self_aliases.alias_paths.contains(&candidate)

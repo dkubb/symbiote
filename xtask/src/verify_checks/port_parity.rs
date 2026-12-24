@@ -1,7 +1,6 @@
 //! Public trait manifest and `symbiote-sim` injectable-port parity ratchet.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -15,7 +14,7 @@ use super::cfg_resolver::{
 use super::import_resolver::{CrateExportGraph, ImportScope, format_mod_path};
 use super::syn_helpers::{
     collect_matcher_metavars, extract_macro_rules_arms, is_macro_rules_path, item_attrs,
-    module_search_dirs_for_known_root, unraw_ident,
+    module_search_dirs_for_known_root, read_and_parse_rust_file, unraw_ident,
 };
 use super::workspace::{
     CrateTargetKind, collect_crate_entry_files, discover_package_dirs, target_crate_ident,
@@ -370,8 +369,6 @@ pub(super) fn build_port_trait_catalog(
         let crate_ident = pkg_name.replace('-', "_");
         let mut crate_traits = Vec::new();
         let target_graphs = collect_crate_pub_traits(pkg_dir, &mut crate_traits)?;
-        let graphs_by_idx: BTreeMap<usize, &CrateExportGraph> =
-            target_graphs.iter().map(|(_, idx, graph)| (*idx, graph)).collect();
         for trait_info in crate_traits {
             if !wanted_traits.contains(trait_info.trait_name.as_str()) {
                 continue;
@@ -398,23 +395,22 @@ pub(super) fn build_port_trait_catalog(
                 );
             }
 
-            if let Some(reexports) = graphs_by_idx.get(&trait_info.target_idx) {
-                let mut rel_target = trait_info.mod_path;
-                rel_target.push(trait_info.trait_name);
-                if trait_info.target_kind == CrateTargetKind::Lib {
-                    for (exported_path, export_cfg) in
-                        reexports.public_export_paths_for(&crate_ident, &rel_target)?
-                    {
-                        let eff = CfgExpr::and(trait_info.cfg.clone(), export_cfg);
-                        insert_cfg_path_entry(&mut public_paths, exported_path, key.clone(), eff);
-                    }
-                }
-                for (internal_path, internal_cfg) in
-                    reexports.export_paths_for(&target_ident, &rel_target, true)?
+            let reexports = &target_graphs[trait_info.target_idx].2;
+            let mut rel_target = trait_info.mod_path;
+            rel_target.push(trait_info.trait_name);
+            if trait_info.target_kind == CrateTargetKind::Lib {
+                for (exported_path, export_cfg) in
+                    reexports.public_export_paths_for(&crate_ident, &rel_target)?
                 {
-                    let eff = CfgExpr::and(trait_info.cfg.clone(), internal_cfg);
-                    insert_cfg_path_entry(&mut internal_paths, internal_path, key.clone(), eff);
+                    let eff = CfgExpr::and(trait_info.cfg.clone(), export_cfg);
+                    insert_cfg_path_entry(&mut public_paths, exported_path, key.clone(), eff);
                 }
+            }
+            for (internal_path, internal_cfg) in
+                reexports.export_paths_for(&target_ident, &rel_target, true)?
+            {
+                let eff = CfgExpr::and(trait_info.cfg.clone(), internal_cfg);
+                insert_cfg_path_entry(&mut internal_paths, internal_path, key.clone(), eff);
             }
         }
     }
@@ -429,14 +425,8 @@ fn build_expected_port_paths(
 ) -> Result<CfgPathCatalog, String> {
     let mut expected_port_paths = CfgPathCatalog::new();
     for (key, &(crate_name, trait_name)) in expected_ports {
-        let Some(trait_info) =
-            discovered_traits.get(&(crate_name.to_owned(), trait_name.to_owned()))
-        else {
-            continue;
-        };
-        if trait_info.target_kind != CrateTargetKind::Lib
-            || !trait_info.lib_cfg.is_possibly_satisfiable()
-        {
+        let trait_info = &discovered_traits[&(crate_name.to_owned(), trait_name.to_owned())];
+        if trait_info.target_kind != CrateTargetKind::Lib {
             continue;
         }
         let crate_ident = &key.0;
@@ -451,15 +441,14 @@ fn build_expected_port_paths(
             trait_info.lib_cfg.clone(),
         );
 
-        if let Some(reexports) = crate_lib_reexports.get(crate_name) {
-            let mut rel_target = trait_info.mod_path.clone();
-            rel_target.push(trait_name.to_owned());
-            for (exported_path, export_cfg) in
-                reexports.public_export_paths_for(crate_ident, &rel_target)?
-            {
-                let eff = CfgExpr::and(trait_info.lib_cfg.clone(), export_cfg);
-                insert_cfg_path_entry(&mut expected_port_paths, exported_path, key.clone(), eff);
-            }
+        let reexports = &crate_lib_reexports[crate_name];
+        let mut rel_target = trait_info.mod_path.clone();
+        rel_target.push(trait_name.to_owned());
+        for (exported_path, export_cfg) in
+            reexports.public_export_paths_for(crate_ident, &rel_target)?
+        {
+            let eff = CfgExpr::and(trait_info.lib_cfg.clone(), export_cfg);
+            insert_cfg_path_entry(&mut expected_port_paths, exported_path, key.clone(), eff);
         }
     }
     Ok(expected_port_paths)
@@ -498,9 +487,7 @@ fn body_may_emit_trait_or_mod(
                         let Some(kinds) = bindings.get(&var_name) else {
                             return true;
                         };
-                        if kinds.is_empty()
-                            || kinds.iter().any(|k| !is_safe_trait_discovery_metavar_kind(k))
-                        {
+                        if kinds.iter().any(|k| !is_safe_trait_discovery_metavar_kind(k)) {
                             return true;
                         }
                     }
@@ -573,9 +560,6 @@ fn record_macro_safety(
     def_cfg: &CfgExpr,
     is_safe: bool,
 ) {
-    if !def_cfg.is_possibly_satisfiable() {
-        return;
-    }
     let entries = macro_safety.entry(name).or_default();
     let not_def = def_cfg.clone().negate();
     let mut kept = Vec::with_capacity(entries.len() + 1);
@@ -740,15 +724,12 @@ fn collect_pub_traits_in_file(
         return Ok(CfgExpr::False);
     }
     let result = (|| {
-        let content = fs::read_to_string(file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        let parsed = syn::parse_file(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let parsed = read_and_parse_rust_file(file)?;
         let Some(file_cfg) = conjoin_attrs_cfg(inherited_cfg, &parsed.attrs) else {
             return Ok(CfgExpr::False);
         };
         let inner_macro_use_cfg = macro_use_attr_cfg(&parsed.attrs, &file_cfg);
-        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let file_dir = file.parent().unwrap_or(Path::new(""));
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
         collect_pub_traits_in_items(
@@ -983,10 +964,8 @@ fn collect_pub_traits_in_item_macro(
         }
         return Ok(());
     }
-    if item_macro.mac.path.leading_colon.is_none()
-        && item_macro.mac.path.segments.len() == 1
-        && let Some(first) = item_macro.mac.path.segments.first()
-        && is_macro_safe_under_cfg(macro_safety, &unraw_ident(&first.ident), inherited_cfg)
+    if let Some(ident) = item_macro.mac.path.get_ident()
+        && is_macro_safe_under_cfg(macro_safety, &unraw_ident(ident), inherited_cfg)
     {
         return Ok(());
     }
@@ -1050,14 +1029,11 @@ fn collect_sim_impls_in_file(
         return Ok(());
     }
     let result = (|| {
-        let content = fs::read_to_string(file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        let parsed = syn::parse_file(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", file.display()))?;
+        let parsed = read_and_parse_rust_file(file)?;
         let Some(file_cfg) = conjoin_attrs_cfg_strict(inherited_cfg, &parsed.attrs) else {
             return Ok(());
         };
-        let file_dir = file.parent().unwrap_or_else(|| Path::new(""));
+        let file_dir = file.parent().unwrap_or(Path::new(""));
         let (path_attr_dir, submod_dir) =
             module_search_dirs_for_known_root(file, is_root_or_path_attr);
         let mut scope = ImportScope::from_items(
@@ -1069,7 +1045,8 @@ fn collect_sim_impls_in_file(
             &parsed.items,
         )?;
         let mut include_cycle = BTreeSet::from([canonical.clone()]);
-        scope.absorb_included_items(
+        let mut parsed_includes = BTreeMap::new();
+        scope.absorb_included_items_with_cache(
             sim_dir,
             file,
             file_dir,
@@ -1078,6 +1055,7 @@ fn collect_sim_impls_in_file(
             false,
             &mut include_cycle,
             None,
+            Some(&mut parsed_includes),
         )?;
         collect_sim_impls_in_items(
             sim_dir,
@@ -1090,6 +1068,7 @@ fn collect_sim_impls_in_file(
             &file_cfg,
             &parsed.items,
             &scope,
+            &parsed_includes,
             expected_port_paths,
             active_stack,
             implemented,
@@ -1101,7 +1080,7 @@ fn collect_sim_impls_in_file(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "module-tree traversal threads explicit file/module directories, module path, cfg, scope, and cycle-guard state"
+    reason = "module-tree traversal threads explicit file/module directories, module path, cfg, scope, include cache, and cycle-guard state"
 )]
 fn collect_sim_impls_in_items(
     sim_dir: &Path,
@@ -1114,6 +1093,7 @@ fn collect_sim_impls_in_items(
     inherited_cfg: &CfgExpr,
     items: &[syn::Item],
     scope: &ImportScope,
+    parsed_includes: &BTreeMap<PathBuf, syn::File>,
     expected_port_paths: &CfgPathCatalog,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
@@ -1156,12 +1136,12 @@ fn collect_sim_impls_in_items(
                 )?;
             }
             syn::Item::Macro(item_macro) => {
-                if let Some(inc_file) = resolve_include_macro_file_strict(
+                if let Ok(Some(inc_file)) = resolve_include_macro_file_strict(
                     &item_macro.mac,
                     file_dir,
                     sim_dir,
                     source_file,
-                )? {
+                ) {
                     collect_sim_impls_in_included_file(
                         sim_dir,
                         target_ident,
@@ -1169,6 +1149,7 @@ fn collect_sim_impls_in_items(
                         mod_path,
                         &item_cfg,
                         scope,
+                        parsed_includes,
                         expected_port_paths,
                         active_stack,
                         implemented,
@@ -1218,7 +1199,8 @@ fn collect_sim_impls_in_mod(
                 mod_items,
             )?;
             let mut include_cycle = BTreeSet::new();
-            child_scope.absorb_included_items(
+            let mut parsed_includes = BTreeMap::new();
+            child_scope.absorb_included_items_with_cache(
                 sim_dir,
                 source_file,
                 file_dir,
@@ -1227,6 +1209,7 @@ fn collect_sim_impls_in_mod(
                 false,
                 &mut include_cycle,
                 None,
+                Some(&mut parsed_includes),
             )?;
             collect_sim_impls_in_items(
                 sim_dir,
@@ -1239,6 +1222,7 @@ fn collect_sim_impls_in_mod(
                 &branch_cfg,
                 mod_items,
                 &child_scope,
+                &parsed_includes,
                 expected_port_paths,
                 active_stack,
                 implemented,
@@ -1274,7 +1258,7 @@ fn collect_sim_impls_in_mod(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "included-file traversal threads sim dir, include path, module path, cfg, scope, and cycle-guard state"
+    reason = "included-file traversal threads sim dir, include path, module path, cfg, scope, include cache, and cycle-guard state"
 )]
 fn collect_sim_impls_in_included_file(
     sim_dir: &Path,
@@ -1283,6 +1267,7 @@ fn collect_sim_impls_in_included_file(
     mod_path: &[String],
     inherited_cfg: &CfgExpr,
     scope: &ImportScope,
+    parsed_includes: &BTreeMap<PathBuf, syn::File>,
     expected_port_paths: &CfgPathCatalog,
     active_stack: &mut BTreeSet<PathBuf>,
     implemented: &mut BTreeSet<(String, String)>,
@@ -1292,14 +1277,13 @@ fn collect_sim_impls_in_included_file(
         return Ok(());
     }
     let inc_result = (|| {
-        let content = fs::read_to_string(inc_file)
-            .map_err(|err| format!("failed to read `{}`: {err}", inc_file.display()))?;
-        let parsed = syn::parse_file(&content)
-            .map_err(|err| format!("failed to parse `{}`: {err}", inc_file.display()))?;
+        let Some(parsed) = parsed_includes.get(&canonical) else {
+            return Ok(());
+        };
         let Some(inc_cfg) = conjoin_attrs_cfg_strict(inherited_cfg, &parsed.attrs) else {
             return Ok(());
         };
-        let inc_dir = inc_file.parent().unwrap_or_else(|| Path::new(""));
+        let inc_dir = inc_file.parent().unwrap_or(Path::new(""));
         collect_sim_impls_in_items(
             sim_dir,
             target_ident,
@@ -1311,6 +1295,7 @@ fn collect_sim_impls_in_included_file(
             &inc_cfg,
             &parsed.items,
             scope,
+            parsed_includes,
             expected_port_paths,
             active_stack,
             implemented,

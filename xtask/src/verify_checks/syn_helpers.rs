@@ -391,6 +391,12 @@ pub(super) fn visit_item_macro_rules(
     }
 }
 
+pub(super) fn read_and_parse_rust_file(file: &Path) -> Result<syn::File, String> {
+    let content = std::fs::read_to_string(file)
+        .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+    syn::parse_file(&content).map_err(|err| format!("failed to parse `{}`: {err}", file.display()))
+}
+
 pub(super) fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
     match item {
         syn::Item::Const(i) => &i.attrs,

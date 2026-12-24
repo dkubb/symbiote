@@ -2,11 +2,12 @@
 //! port-parity and composition-root checks.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::cfg_resolver::{CfgExpr, conjoin_attrs_cfg, resolve_include_macro_file_strict};
-use super::syn_helpers::{SynUseBinding, collect_item_use_bindings, item_attrs, unraw_ident};
+use super::syn_helpers::{
+    SynUseBinding, collect_item_use_bindings, item_attrs, read_and_parse_rust_file, unraw_ident,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExportBinding {
@@ -119,17 +120,15 @@ impl CrateExportGraph {
             {
                 let raw_path: Vec<String> =
                     tp.path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-                if !raw_path.is_empty() {
-                    let is_pub = matches!(item_type.vis, syn::Visibility::Public(_));
-                    entry.explicit_uses.push(ExplicitUseEntry {
-                        local_name: unraw_ident(&item_type.ident),
-                        raw_path,
-                        leading_colon: tp.path.leading_colon.is_some(),
-                        is_pub,
-                        cfg: item_cfg.clone(),
-                    });
-                    continue;
-                }
+                let is_pub = matches!(item_type.vis, syn::Visibility::Public(_));
+                entry.explicit_uses.push(ExplicitUseEntry {
+                    local_name: unraw_ident(&item_type.ident),
+                    raw_path,
+                    leading_colon: tp.path.leading_colon.is_some(),
+                    is_pub,
+                    cfg: item_cfg.clone(),
+                });
+                continue;
             }
             let (local_ident, is_pub_mod) = match item {
                 syn::Item::Trait(i) => (Some(&i.ident), false),
@@ -146,9 +145,7 @@ impl CrateExportGraph {
                 let mut full = mod_path.to_vec();
                 full.push(name.clone());
                 let slot = entry.local_defs.entry(name).or_default();
-                if let Some(existing) =
-                    slot.iter_mut().find(|d| d.canonical == full && d.is_pub_mod == is_pub_mod)
-                {
+                if let Some(existing) = slot.iter_mut().find(|d| d.is_pub_mod == is_pub_mod) {
                     existing.cfg = CfgExpr::or(existing.cfg.clone(), item_cfg.clone());
                 } else {
                     slot.push(LocalDefEntry { canonical: full, is_pub_mod, cfg: item_cfg.clone() });
@@ -204,7 +201,7 @@ impl CrateExportGraph {
         expanded: &[String],
         mod_info: &CrateModuleExportInfo,
     ) -> Option<Vec<String>> {
-        let first = expanded.first().map(String::as_str)?;
+        let first = expanded[0].as_str();
         match first {
             "crate" => Some(expanded[1..].to_vec()),
             "self" => {
@@ -239,7 +236,7 @@ impl CrateExportGraph {
         mod_info: &CrateModuleExportInfo,
     ) -> Result<(CfgPathList, CfgExpr), String> {
         const MAX_PRIVATE_ALIAS_STEPS: usize = 8;
-        if leading_colon || raw.is_empty() || !use_cfg.is_possibly_satisfiable() {
+        if leading_colon {
             return Ok((Vec::new(), use_cfg.clone()));
         }
         let mut work = vec![(raw.to_vec(), use_cfg.clone())];
@@ -248,9 +245,7 @@ impl CrateExportGraph {
             let mut next_work: Vec<(Vec<String>, CfgExpr)> = Vec::new();
             let mut step_changed = false;
             for (path, cur_cfg) in &work {
-                let Some(first) = path.first() else {
-                    continue;
-                };
+                let first = &path[0];
                 let Some(reps) = mod_info.private_aliases.get(first) else {
                     push_unique_resolved(&mut next_work, path.clone(), cur_cfg.clone())?;
                     continue;
@@ -289,7 +284,7 @@ impl CrateExportGraph {
         let mut unnormalized_cfg = CfgExpr::False;
         for (expanded, cfg) in work {
             if let Some(norm) = Self::normalize_single_path(mod_path, &expanded, mod_info) {
-                push_unique_resolved(&mut normalized, norm, cfg)?;
+                push_unique_resolved_unbounded(&mut normalized, norm, cfg);
             } else {
                 unnormalized_cfg = CfgExpr::or(unnormalized_cfg, cfg);
             }
@@ -540,10 +535,7 @@ impl CrateExportGraph {
         self.export_paths_for(crate_ident, rel_target, false)
     }
 
-    fn pub_edge_cfg(mod_info: Option<&CrateModuleExportInfo>, name: &str) -> CfgExpr {
-        let Some(info) = mod_info else {
-            return CfgExpr::False;
-        };
+    fn pub_edge_cfg(info: &CrateModuleExportInfo, name: &str) -> CfgExpr {
         let mut out = CfgExpr::False;
         for u in &info.explicit_uses {
             if u.is_pub && u.local_name == name {
@@ -560,15 +552,15 @@ impl CrateExportGraph {
         out
     }
 
-    pub(super) fn export_paths_for(
+    pub(super) fn resolve_export_table(
         &self,
         crate_ident: &str,
-        rel_target: &[String],
         include_private: bool,
-    ) -> Result<Vec<(Vec<String>, CfgExpr)>, String> {
+    ) -> Result<ResolvedExportTable, String> {
         const MAX_EXPORT_PATH_DEPTH: usize = 8;
         let (explicit_exports, glob_exports) = self.resolve_reexports(include_private)?;
-        let mut results: BTreeMap<Vec<String>, CfgExpr> = BTreeMap::new();
+        let mut results_by_dest: BTreeMap<Vec<String>, BTreeMap<Vec<String>, CfgExpr>> =
+            BTreeMap::new();
         let mut queue: Vec<(Vec<String>, Vec<String>, CfgExpr)> =
             vec![(Vec::new(), Vec::new(), CfgExpr::True)];
         let mut visited: BTreeMap<(Vec<String>, Vec<String>), CfgExpr> = BTreeMap::new();
@@ -586,41 +578,37 @@ impl CrateExportGraph {
                 visited.insert(visit_key, path_cfg.clone());
                 path_cfg
             };
-            let mod_info = self.modules.get(&mod_path);
+            let Some(mod_info) = self.modules.get(&mod_path) else {
+                continue;
+            };
             let mut effective: BTreeMap<String, Vec<(ExportBinding, CfgExpr, CfgExpr)>> =
                 BTreeMap::new();
-            if let Some(e_map) = explicit_exports.get(&mod_path) {
-                for (name, entries) in e_map {
-                    let traverse_cfg = if include_private {
-                        CfgExpr::True
-                    } else {
-                        Self::pub_edge_cfg(mod_info, name)
-                    };
-                    let slot = effective.entry(name.clone()).or_default();
-                    for entry in entries {
-                        let edge_cfg = CfgExpr::and(active_cfg.clone(), entry.cfg.clone());
-                        if edge_cfg.is_possibly_satisfiable() {
-                            slot.push((entry.binding.clone(), edge_cfg, traverse_cfg.clone()));
-                        }
+            let e_map = &explicit_exports[&mod_path];
+            for (name, entries) in e_map {
+                let traverse_cfg = if include_private {
+                    CfgExpr::True
+                } else {
+                    Self::pub_edge_cfg(mod_info, name)
+                };
+                let slot = effective.entry(name.clone()).or_default();
+                for entry in entries {
+                    let edge_cfg = CfgExpr::and(active_cfg.clone(), entry.cfg.clone());
+                    if edge_cfg.is_possibly_satisfiable() {
+                        slot.push((entry.binding.clone(), edge_cfg, traverse_cfg.clone()));
                     }
                 }
             }
-            if let Some(g_map) = glob_exports.get(&mod_path) {
-                for (name, entries) in g_map {
-                    let exp_cov = explicit_exports
-                        .get(&mod_path)
-                        .and_then(|m| m.get(name))
-                        .map_or(CfgExpr::False, |v| covered_export_cfg(v));
-                    let not_exp = exp_cov.negate();
-                    let slot = effective.entry(name.clone()).or_default();
-                    for entry in entries {
-                        let edge_cfg = CfgExpr::and(
-                            CfgExpr::and(active_cfg.clone(), entry.cfg.clone()),
-                            not_exp.clone(),
-                        );
-                        if edge_cfg.is_possibly_satisfiable() {
-                            slot.push((entry.binding.clone(), edge_cfg, CfgExpr::True));
-                        }
+            for (name, entries) in &glob_exports[&mod_path] {
+                let exp_cov = e_map.get(name).map_or(CfgExpr::False, |v| covered_export_cfg(v));
+                let not_exp = exp_cov.negate();
+                let slot = effective.entry(name.clone()).or_default();
+                for entry in entries {
+                    let edge_cfg = CfgExpr::and(
+                        CfgExpr::and(active_cfg.clone(), entry.cfg.clone()),
+                        not_exp.clone(),
+                    );
+                    if edge_cfg.is_possibly_satisfiable() {
+                        slot.push((entry.binding.clone(), edge_cfg, CfgExpr::True));
                     }
                 }
             }
@@ -629,16 +617,16 @@ impl CrateExportGraph {
                     let ExportBinding::Local(dest) = binding else {
                         continue;
                     };
-                    if dest.as_slice() == rel_target {
-                        let mut full = Vec::with_capacity(2 + public_prefix.len());
-                        full.push(crate_ident.to_owned());
-                        full.extend(public_prefix.iter().cloned());
-                        full.push(name.clone());
-                        results
-                            .entry(full)
-                            .and_modify(|prev| *prev = CfgExpr::or(prev.clone(), edge_cfg.clone()))
-                            .or_insert_with(|| edge_cfg.clone());
-                    }
+                    let mut full = Vec::with_capacity(2 + public_prefix.len());
+                    full.push(crate_ident.to_owned());
+                    full.extend(public_prefix.iter().cloned());
+                    full.push(name.clone());
+                    results_by_dest
+                        .entry(dest.clone())
+                        .or_default()
+                        .entry(full)
+                        .and_modify(|prev| *prev = CfgExpr::or(prev.clone(), edge_cfg.clone()))
+                        .or_insert_with(|| edge_cfg.clone());
                     let next_cfg = CfgExpr::and(edge_cfg, traverse_cfg);
                     if next_cfg.is_possibly_satisfiable() && self.modules.contains_key(&dest) {
                         if public_prefix.len() >= MAX_EXPORT_PATH_DEPTH {
@@ -653,13 +641,39 @@ impl CrateExportGraph {
                 }
             }
         }
-        if include_private {
+        Ok(ResolvedExportTable {
+            crate_ident: crate_ident.to_owned(),
+            include_private,
+            by_dest: results_by_dest,
+        })
+    }
+
+    pub(super) fn export_paths_for(
+        &self,
+        crate_ident: &str,
+        rel_target: &[String],
+        include_private: bool,
+    ) -> Result<Vec<(Vec<String>, CfgExpr)>, String> {
+        Ok(self.resolve_export_table(crate_ident, include_private)?.paths_for(rel_target))
+    }
+}
+
+pub(super) struct ResolvedExportTable {
+    crate_ident: String,
+    include_private: bool,
+    by_dest: BTreeMap<Vec<String>, BTreeMap<Vec<String>, CfgExpr>>,
+}
+
+impl ResolvedExportTable {
+    pub(super) fn paths_for(&self, rel_target: &[String]) -> Vec<(Vec<String>, CfgExpr)> {
+        let mut results = self.by_dest.get(rel_target).cloned().unwrap_or_default();
+        if self.include_private {
             let mut canonical = Vec::with_capacity(1 + rel_target.len());
-            canonical.push(crate_ident.to_owned());
+            canonical.push(self.crate_ident.clone());
             canonical.extend(rel_target.iter().cloned());
             results.entry(canonical).or_insert(CfgExpr::True);
         }
-        Ok(results.into_iter().collect())
+        results.into_iter().collect()
     }
 }
 
@@ -702,12 +716,34 @@ pub(super) fn push_unique_resolved_bounded(
     Ok(())
 }
 
+fn push_unique_resolved_unbounded(
+    out: &mut Vec<(Vec<String>, CfgExpr)>,
+    path: Vec<String>,
+    cfg: CfgExpr,
+) {
+    if let Some((_, existing_cfg)) = out.iter_mut().find(|(p, _)| *p == path) {
+        *existing_cfg = CfgExpr::or(existing_cfg.clone(), cfg);
+    } else {
+        out.push((path, cfg));
+    }
+}
+
 fn push_unique_resolved(
     out: &mut Vec<(Vec<String>, CfgExpr)>,
     path: Vec<String>,
     cfg: CfgExpr,
 ) -> Result<(), String> {
     push_unique_resolved_bounded(out, path, cfg, MAX_IMPORT_CANDIDATES)
+}
+
+fn push_unique_target_unbounded(out: &mut Vec<ImportTarget>, cand: ImportTarget) {
+    if let Some(existing) =
+        out.iter_mut().find(|t| t.path == cand.path && t.absolute == cand.absolute)
+    {
+        existing.cfg = CfgExpr::or(existing.cfg.clone(), cand.cfg);
+    } else {
+        out.push(cand);
+    }
 }
 
 pub(super) fn push_unique_target_bounded(
@@ -891,7 +927,7 @@ impl ImportScope {
                     p
                 };
                 let target = ImportTarget { path, absolute: true, cfg: item_cfg.clone() };
-                push_unique_target(self.local_defs.entry(name).or_default(), target)?;
+                push_unique_target_unbounded(self.local_defs.entry(name).or_default(), target);
             }
             for binding in collect_item_use_bindings(std::iter::once(item)) {
                 item_use_entries.push((binding, item_cfg.clone()));
@@ -959,7 +995,36 @@ impl ImportScope {
         items: &[syn::Item],
         shadow_inherited: bool,
         active_includes: &mut BTreeSet<PathBuf>,
+        extra_type_aliases: Option<&mut Vec<(String, syn::Path, CfgExpr)>>,
+    ) -> Result<(), String> {
+        self.absorb_included_items_with_cache(
+            pkg_dir,
+            source_file,
+            file_dir,
+            inherited_cfg,
+            items,
+            shadow_inherited,
+            active_includes,
+            extra_type_aliases,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive include absorption threads package, source paths, cfg, shadowing mode, cycle guard, alias collector, and optional AST cache"
+    )]
+    pub(super) fn absorb_included_items_with_cache(
+        &mut self,
+        pkg_dir: &Path,
+        source_file: &Path,
+        file_dir: &Path,
+        inherited_cfg: &CfgExpr,
+        items: &[syn::Item],
+        shadow_inherited: bool,
+        active_includes: &mut BTreeSet<PathBuf>,
         mut extra_type_aliases: Option<&mut Vec<(String, syn::Path, CfgExpr)>>,
+        mut parsed_cache: Option<&mut BTreeMap<PathBuf, syn::File>>,
     ) -> Result<(), String> {
         let mut absorbed_any = false;
         for item in items {
@@ -979,10 +1044,7 @@ impl ImportScope {
                 continue;
             }
             let step_result = (|| {
-                let content = fs::read_to_string(&inc_file)
-                    .map_err(|err| format!("failed to read `{}`: {err}", inc_file.display()))?;
-                let parsed = syn::parse_file(&content)
-                    .map_err(|err| format!("failed to parse `{}`: {err}", inc_file.display()))?;
+                let parsed = read_and_parse_rust_file(&inc_file)?;
                 let Some(inc_cfg) = conjoin_attrs_cfg(&item_cfg, &parsed.attrs) else {
                     return Ok(());
                 };
@@ -990,9 +1052,12 @@ impl ImportScope {
                 if let Some(aliases_out) = extra_type_aliases.as_deref_mut() {
                     collect_type_alias_paths(&parsed.items, &inc_cfg, aliases_out);
                 }
+                if let Some(cache) = parsed_cache.as_deref_mut() {
+                    cache.insert(canonical.clone(), parsed.clone());
+                }
                 absorbed_any = true;
-                let inc_dir = inc_file.parent().unwrap_or_else(|| Path::new(""));
-                self.absorb_included_items(
+                let inc_dir = inc_file.parent().unwrap_or(Path::new(""));
+                self.absorb_included_items_with_cache(
                     pkg_dir,
                     &inc_file,
                     inc_dir,
@@ -1001,6 +1066,7 @@ impl ImportScope {
                     shadow_inherited,
                     active_includes,
                     extra_type_aliases.as_deref_mut(),
+                    parsed_cache.as_deref_mut(),
                 )
             })();
             active_includes.remove(&canonical);
@@ -1054,10 +1120,9 @@ impl ImportScope {
         if target.absolute {
             return push_unique_target(out, target.clone());
         }
-        if target.path.first().map(String::as_str) == Some("self") {
-            let Some(second) = target.path.get(1) else {
-                return push_unique_target(out, target.clone());
-            };
+        let first = &target.path[0];
+        if first == "self" {
+            let second = &target.path[1];
             let mut covered = CfgExpr::False;
             if let Some(locals) = local_defs.get(second) {
                 Self::apply_replacements(target, 2, "self", locals, &mut covered, out)?;
@@ -1080,8 +1145,7 @@ impl ImportScope {
             if remainder.is_possibly_satisfiable() {
                 let tail = &target.path[1..];
                 for glob in globs_snapshot {
-                    if glob.path.is_empty() || glob.path.first().map(String::as_str) == Some("self")
-                    {
+                    if glob.path[0] == "self" {
                         continue;
                     }
                     if is_glob_entry && glob.path.windows(tail.len()).any(|w| w == tail) {
@@ -1108,28 +1172,25 @@ impl ImportScope {
             }
             return Ok(());
         }
-        if let Some(first) = target.path.first() {
-            let mut covered = CfgExpr::False;
-            if let Some(replacements) = snapshot.get(first) {
-                Self::apply_replacements(target, 1, first, replacements, &mut covered, out)?;
-            }
-            if let Some(locals) = local_defs.get(first) {
-                Self::apply_replacements(target, 1, first, locals, &mut covered, out)?;
-            }
-            let remainder = CfgExpr::and(target.cfg.clone(), covered.negate());
-            if remainder.is_possibly_satisfiable() {
-                push_unique_target(
-                    out,
-                    ImportTarget {
-                        path: target.path.clone(),
-                        absolute: target.absolute,
-                        cfg: remainder,
-                    },
-                )?;
-            }
-            return Ok(());
+        let mut covered = CfgExpr::False;
+        if let Some(replacements) = snapshot.get(first) {
+            Self::apply_replacements(target, 1, first, replacements, &mut covered, out)?;
         }
-        push_unique_target(out, target.clone())
+        if let Some(locals) = local_defs.get(first) {
+            Self::apply_replacements(target, 1, first, locals, &mut covered, out)?;
+        }
+        let remainder = CfgExpr::and(target.cfg.clone(), covered.negate());
+        if remainder.is_possibly_satisfiable() {
+            push_unique_target(
+                out,
+                ImportTarget {
+                    path: target.path.clone(),
+                    absolute: target.absolute,
+                    cfg: remainder,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn resolve_chained_aliases(&mut self) -> Result<(), String> {
@@ -1305,7 +1366,7 @@ impl ImportScope {
                 if combined.is_possibly_satisfiable() {
                     let mut rebuilt = target.path.clone();
                     rebuilt.extend(tail.iter().cloned());
-                    push_unique_resolved(&mut candidates, rebuilt, combined)?;
+                    push_unique_resolved_unbounded(&mut candidates, rebuilt, combined);
                     explicit_covered = CfgExpr::or(explicit_covered, target.cfg.clone());
                 }
             }
@@ -1364,9 +1425,6 @@ impl ImportScope {
             return Ok(Vec::new());
         }
         let segs: Vec<String> = path.segments.iter().map(|seg| unraw_ident(&seg.ident)).collect();
-        if segs.is_empty() {
-            return Ok(Vec::new());
-        }
         if path.leading_colon.is_some() {
             return Ok(vec![(segs, query_cfg.clone())]);
         }
@@ -1415,10 +1473,10 @@ pub(super) fn extend_scope_with_type_aliases(
                     && resolved[0] == scope.crate_ident
                     && resolved[1] == *alias;
                 if !is_self_local {
-                    push_unique_target(
+                    push_unique_target_unbounded(
                         &mut candidates,
                         ImportTarget { path: resolved, absolute: true, cfg: effective_cfg },
-                    )?;
+                    );
                 }
             }
             if !candidates.is_empty() {
