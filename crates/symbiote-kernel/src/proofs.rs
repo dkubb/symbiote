@@ -2267,13 +2267,81 @@ verin::verus! {
         }
     }
 
+    /// Specification test that `a` and `b` are equal before `k` and `a` is smaller at `k`.
+    pub open spec fn spec_smaller_at(a: Seq<usize>, b: Seq<usize>, k: int) -> bool {
+        0 <= k < a.len() && k < b.len() && a[k] < b[k]
+            && forall|i: int| 0 <= i < k ==> #[trigger] a[i] == b[i]
+    }
+
+    /// Specification test that `a` starts `b`, or is lexicographically smaller than it.
+    pub open spec fn spec_lex_le(a: Seq<usize>, b: Seq<usize>) -> bool {
+        (a.len() <= b.len() && forall|i: int| 0 <= i < a.len() ==> #[trigger] a[i] == b[i])
+            || exists|k: int| #[trigger] spec_smaller_at(a, b, k)
+    }
+
+    /// Specification test that the next port after `chosen` may take the unused token `t`.
+    ///
+    /// A guarded port takes any token of its tag: `spec_hall_holds` already counts that port.
+    /// An unguarded port must leave enough tokens of the same tag for the later ports.
+    pub open spec fn spec_token_fits(
+        ports: Seq<Option<u16>>,
+        token_tags: Seq<u16>,
+        chosen: Seq<usize>,
+        t: int,
+    ) -> bool {
+        let used = spec_used_from_chosen(token_tags.len(), chosen);
+        chosen.len() < ports.len() && 0 <= t < token_tags.len() && !used[t] && match ports[chosen.len() as int] {
+            Some(req) => token_tags[t] == req,
+            None => spec_unused_tag_count(token_tags, used, token_tags[t])
+                > spec_port_tag_demand(ports, chosen.len() as int + 1, token_tags[t]),
+        }
+    }
+
+    /// Prove that a valid assignment that begins with `chosen` continues with a token that is
+    /// unused, fits the port, and leaves enough tokens of its tag for the later ports.
+    proof fn lemma_next_token_of_valid_assignment(
+        ports: Seq<Option<u16>>,
+        token_tags: Seq<u16>,
+        chosen: Seq<usize>,
+        a: Seq<usize>,
+    )
+        requires
+            chosen.len() < ports.len(),
+            spec_valid_place_assignment(ports, token_tags, a),
+            forall|i: int| 0 <= i < chosen.len() ==> #[trigger] chosen[i] == a[i],
+        ensures
+            spec_token_fits(ports, token_tags, chosen, a[chosen.len() as int] as int),
+    {
+        let p = chosen.len() as int;
+        let t = a[p] as int;
+        let tag = token_tags[t];
+        let used = spec_used_from_chosen(token_tags.len(), chosen);
+        assert forall|q: int| p <= q < ports.len() implies !used[(#[trigger] a[q]) as int] by {
+            if used[a[q] as int] {
+                let k = choose|k: int|
+                    0 <= k < chosen.len() && (#[trigger] chosen[k]) as int == a[q] as int;
+                assert(a[k] != a[q]);
+            }
+        };
+        let next_used = used.update(t, true);
+        assert forall|q: int| p + 1 <= q < ports.len()
+            implies !next_used[(#[trigger] a[q]) as int] by {
+            assert(a[p] != a[q]);
+        };
+        lemma_valid_suffix_assignment_implies_hall(ports, p + 1, token_tags, next_used, a);
+        assert(spec_port_tag_demand(ports, p + 1, tag)
+            <= spec_unused_tag_count(token_tags, next_used, tag));
+        lemma_mark_used_counts_prefix(token_tags, used, t, tag, token_tags.len() as int);
+    }
+
     /// Verus-verified greedy port-to-token assignment for one place (`PROOF-CANDIDATE-016`).
     ///
-    /// Proves BOTH:
+    /// Proves:
     /// 1. **Soundness**: every `Some(chosen)` satisfies `spec_valid_place_assignment(ports@, token_tags@, chosen@)`.
     /// 2. **Completeness**: whenever ANY valid injective guard-respecting assignment exists,
-    ///    this greedy selector returns `Some` (selecting the lexicographically smallest valid
-    ///    assignment in declared port order).
+    ///    this greedy selector returns `Some`.
+    /// 3. **Choice**: the result is the lexicographically smallest valid assignment in
+    ///    declared port order, so equal guards and tags always give equal choices.
     #[must_use]
     pub fn assign_place_ports_greedy(
         ports: &[Option<u16>],
@@ -2283,6 +2351,9 @@ verin::verus! {
             out matches Some(chosen) ==> spec_valid_place_assignment(ports@, token_tags@, chosen@),
             (exists|a: Seq<usize>| spec_valid_place_assignment(ports@, token_tags@, a))
                 <==> out is Some,
+            out matches Some(chosen) ==> forall|a: Seq<usize>|
+                #[trigger] spec_valid_place_assignment(ports@, token_tags@, a)
+                    ==> spec_lex_le(chosen@, a),
     {
         let mut chosen: Vec<usize> = Vec::with_capacity(ports.len());
         proof {
@@ -2385,6 +2456,9 @@ verin::verus! {
                     ),
                 forall|p1: int, p2: int|
                     0 <= p1 < p2 < p ==> (#[trigger] chosen@[p1]) != (#[trigger] chosen@[p2]),
+                forall|a: Seq<usize>|
+                    #[trigger] spec_valid_place_assignment(ports@, token_tags@, a)
+                        ==> spec_lex_le(chosen@, a),
             decreases ports@.len() - p,
         {
             let guard = ports[p];
@@ -2402,6 +2476,7 @@ verin::verus! {
                         token_tags@.len() as int,
                     );
                     assert(!used[witness_t] && token_tags@[witness_t] == req);
+                    assert(spec_token_fits(ports@, token_tags@, chosen@, witness_t));
                 } else {
                     lemma_total_guarded_demand_le_remaining(ports@, next_p as int);
                     assert(spec_total_guarded_demand(ports@, next_p as int)
@@ -2417,6 +2492,12 @@ verin::verus! {
                             ports@,
                             next_p as int,
                         );
+                    } else {
+                        let t = choose|t: int|
+                            0 <= t < token_tags@.len() && !used[t]
+                                && spec_unused_tag_count(token_tags@, used, #[trigger] token_tags@[t])
+                                    > spec_port_tag_demand(ports@, next_p as int, token_tags@[t]);
+                        assert(spec_token_fits(ports@, token_tags@, chosen@, t));
                     }
                 }
             }
@@ -2428,47 +2509,33 @@ verin::verus! {
                 invariant
                     scan <= token_tags@.len(),
                     p < ports@.len(),
+                    chosen@.len() == p,
                     next_p == p + 1,
                     guard == ports@[p as int],
+                    forall|a: Seq<usize>|
+                        #[trigger] spec_valid_place_assignment(ports@, token_tags@, a)
+                            && (forall|i: int| 0 <= i < p ==> #[trigger] chosen@[i] == a[i])
+                            ==> (if found { found_idx } else { scan }) <= a[p as int],
                     spec_hall_holds(
                         ports@,
                         p as int,
                         token_tags@,
                         spec_used_from_chosen(token_tags@.len(), chosen@),
                     ),
-                    found ==> (
-                        found_idx < token_tags@.len()
-                        && !spec_used_from_chosen(token_tags@.len(), chosen@)[found_idx as int]
-                        && (match guard {
-                            Some(req) => token_tags@[found_idx as int] == req,
-                            None => spec_unused_tag_count(
-                                token_tags@,
-                                spec_used_from_chosen(token_tags@.len(), chosen@),
-                                token_tags@[found_idx as int],
-                            ) > spec_port_tag_demand(
-                                ports@,
-                                next_p as int,
-                                token_tags@[found_idx as int],
-                            ),
-                        })
-                    ),
-                    !found ==> exists|t: int|
-                        scan <= t < token_tags@.len()
-                        && !(#[trigger] spec_used_from_chosen(token_tags@.len(), chosen@)[t])
-                        && (match guard {
-                            Some(req) => token_tags@[t] == req,
-                            None => spec_unused_tag_count(
-                                token_tags@,
-                                spec_used_from_chosen(token_tags@.len(), chosen@),
-                                token_tags@[t],
-                            ) > spec_port_tag_demand(
-                                ports@,
-                                next_p as int,
-                                token_tags@[t],
-                            ),
-                        }),
+                    found ==> spec_token_fits(ports@, token_tags@, chosen@, found_idx as int),
+                    !found ==> exists|t: int| scan <= t
+                        && #[trigger] spec_token_fits(ports@, token_tags@, chosen@, t),
                 decreases token_tags@.len() - scan,
             {
+                proof {
+                    assert forall|a: Seq<usize>|
+                        #[trigger] spec_valid_place_assignment(ports@, token_tags@, a)
+                            && (forall|i: int| 0 <= i < p ==> #[trigger] chosen@[i] == a[i])
+                            && a[p as int] == scan
+                        implies spec_token_fits(ports@, token_tags@, chosen@, scan as int) by {
+                        lemma_next_token_of_valid_assignment(ports@, token_tags@, chosen@, a);
+                    };
+                }
                 if !slice_contains_usize(&chosen, scan) {
                     let tag = token_tags[scan];
                     let eligible = if let Some(req) = guard {
@@ -2551,6 +2618,28 @@ verin::verus! {
                 };
             }
 
+            proof {
+                let next_chosen = chosen@.push(found_idx);
+                assert forall|a: Seq<usize>|
+                    #[trigger] spec_valid_place_assignment(ports@, token_tags@, a)
+                    implies spec_lex_le(next_chosen, a) by {
+                    assert(spec_lex_le(chosen@, a));
+                    if exists|k: int| #[trigger] spec_smaller_at(chosen@, a, k) {
+                        let k = choose|k: int| #[trigger] spec_smaller_at(chosen@, a, k);
+                        assert forall|i: int| 0 <= i < k implies #[trigger] next_chosen[i] == a[i] by {
+                            assert(chosen@[i] == a[i]);
+                        };
+                        assert(spec_smaller_at(next_chosen, a, k));
+                    } else {
+                        assert forall|i: int| 0 <= i < p implies #[trigger] next_chosen[i] == a[i] by {
+                            assert(chosen@[i] == a[i]);
+                        };
+                        if found_idx < a[p as int] {
+                            assert(spec_smaller_at(next_chosen, a, p as int));
+                        }
+                    }
+                };
+            }
             chosen.push(found_idx);
             p = next_p;
         }
