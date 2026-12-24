@@ -446,3 +446,188 @@ fn crate_tier_dependencies_validates_real_repo_and_rejects_malformed_manifests()
 
     Ok(())
 }
+
+#[test]
+fn architecture_doc_parity_and_tier_deps_cover_mermaid_table_metadata_and_tier0_edges()
+-> Result<(), String> {
+    let dir = TempDir::new("arch-edges")?;
+    setup_arch_doc_parity_workspace(&dir)?;
+
+    // Cargo binary spawn failure and invalid JSON output from cargo metadata fail closed.
+    assert!(
+        super::super::architecture::check_architecture_doc_parity_with_cargo(
+            &dir.path,
+            &[],
+            "symbiote-nonexistent-cargo-bin"
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::architecture::check_architecture_doc_parity_with_cargo(
+            &dir.path,
+            &[],
+            "/bin/echo"
+        )
+        .is_err()
+    );
+
+    // Missing docs/architecture.md fails closed.
+    assert!(check_architecture_doc_parity_with(&dir.path, &[]).is_err());
+
+    // Valid doc with non-mermaid fence in section 2, comments, `graph TB`, and non-inventory tables.
+    let valid_with_extras = "\
+# Architecture
+
+Crates: `symbiote-core`, `symbiote-rt`, `symbiote`.
+
+| ColA | ColB |
+| --- | --- |
+| a | b |
+
+| Crate | Other | Kind |
+| --- | --- | --- |
+| x | y | z |
+
+| Crate | Trait | Other |
+| --- | --- | --- |
+| x | y | z |
+
+## 2. Crate Dependency DAG
+
+```text
+ignored non-mermaid block
+```
+
+```mermaid
+graph TB
+  %% comment line
+
+  core[\"symbiote-core\"]
+  rt[\"symbiote-rt\"]
+  app[\"apps/symbiote (symbiote)\"]
+  rt --> core
+  app --> rt
+```
+
+## 4. Trait Inventory
+
+| Crate | Trait | Kind | Role |
+| --- | --- | --- | --- |
+| `symbiote-core` | `CoreTrait` | `DomainTrait` | Core |
+";
+    let manifest = [PublicTraitManifestEntry {
+        crate_name: "symbiote-core",
+        trait_name: "CoreTrait",
+        kind: PublicTraitKind::DomainTrait,
+    }];
+    dir.write("docs/architecture.md", valid_with_extras)?;
+    assert_eq!(check_architecture_doc_parity_with(&dir.path, &manifest), Ok(()));
+
+    // Duplicate PUBLIC_TRAIT_MANIFEST entry fails closed.
+    let dup_manifest = [manifest[0], manifest[0]];
+    assert!(check_architecture_doc_parity_with(&dir.path, &dup_manifest).is_err());
+
+    // Various malformed section 2 / Mermaid / trait inventory cases fail closed.
+    let cases = [
+        // Multiple mermaid blocks in section 2.
+        valid_with_extras.replace(
+            "## 4. Trait Inventory",
+            "```mermaid\nflowchart TB\n```\n\n## 4. Trait Inventory",
+        ),
+        // Unclosed fence in section 2.
+        "# Architecture\n`symbiote-core` `symbiote-rt` `symbiote`\n## 2. DAG\n```mermaid\nflowchart TB\n".to_owned(),
+        // Section 2 without any mermaid block.
+        "# Architecture\n`symbiote-core` `symbiote-rt` `symbiote`\n## 2. DAG\nNo diagram.\n## 4. Traits\n| Crate | Trait | Kind |\n| --- | --- | --- |\n".to_owned(),
+        // Invalid node label.
+        valid_with_extras.replace("core[\"symbiote-core\"]", "core[\"Bad Label!!\"]"),
+        // Duplicate node ID.
+        valid_with_extras.replace(
+            "rt[\"symbiote-rt\"]",
+            "rt[\"symbiote-rt\"]\n  rt[\"other\"]",
+        ),
+        // Duplicate package node under different IDs.
+        valid_with_extras.replace(
+            "rt[\"symbiote-rt\"]",
+            "rt[\"symbiote-rt\"]\n  rt2[\"symbiote-rt\"]",
+        ),
+        // Edge with undeclared `from_id`.
+        valid_with_extras.replace("rt --> core", "ghost --> core"),
+        // Workspace package missing from section 2 diagram (but present in backticks).
+        valid_with_extras
+            .replace("  app[\"apps/symbiote (symbiote)\"]\n", "")
+            .replace("  app --> rt\n", ""),
+        // Stale package node in section 2 diagram.
+        valid_with_extras.replace(
+            "rt[\"symbiote-rt\"]",
+            "rt[\"symbiote-rt\"]\n  extra[\"extra-pkg\"]",
+        ),
+        // Trait row with < 3 columns.
+        format!("{valid_with_extras}| `only` | `two` |\n"),
+        // Trait row with empty Crate cell.
+        format!("{valid_with_extras}| `` | `T` | `Port` |\n"),
+        // Trait row with empty Trait cell.
+        format!("{valid_with_extras}| `symbiote-core` | `` | `Port` |\n"),
+        // Trait row with invalid Kind cell.
+        format!("{valid_with_extras}| `symbiote-core` | `Bad` | `InvalidKind` |\n"),
+    ];
+    for (idx, bad_doc) in cases.iter().enumerate() {
+        dir.write("docs/architecture.md", bad_doc)?;
+        assert!(
+            check_architecture_doc_parity_with(&dir.path, &manifest).is_err(),
+            "expected architecture doc case #{idx} to fail"
+        );
+    }
+
+    // Bad workspace Cargo.toml makes `cargo metadata` exit non-zero.
+    let bad_meta = TempDir::new("arch-bad-meta")?;
+    bad_meta.write("Cargo.toml", "not valid toml = = =")?;
+    assert!(check_architecture_doc_parity_with(&bad_meta.path, &[]).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn crate_tier_dependencies_cover_missing_root_tier0_and_stale_design_edges() -> Result<(), String> {
+    let bad_meta = TempDir::new("tier-bad-meta")?;
+    bad_meta.write("Cargo.toml", "not valid toml = = =")?;
+    let missing_root = TempDir::new("tier-missing-root")?;
+    assert!(check_crate_tier_dependencies_with(&missing_root.path, &[], &[]).is_err());
+    assert!(check_crate_tier_dependencies_with(&bad_meta.path, &[], &[]).is_err());
+
+    let tier_dir = TempDir::new("tier-edges")?;
+    tier_dir.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")?;
+    tier_dir.write_bytes("crates/symbiote-t0/Cargo.toml", &[0xff])?;
+    assert!(check_crate_tier_dependencies_with(&tier_dir.path, &[], &[]).is_err());
+
+    tier_dir.write(
+        "crates/symbiote-t0/Cargo.toml",
+        "[package]\nname = \"symbiote-t0\"\n[package.metadata.symbiote]\ntier = 0\n[target]\nbad = 1\n[dependencies]\nsymbiote-t1 = { path = \"../symbiote-t1\" }\n",
+    )?;
+    tier_dir.write(
+        "crates/symbiote-t1/Cargo.toml",
+        "[package]\nname = \"symbiote-t1\"\n[package.metadata.symbiote]\ntier = 1\n",
+    )?;
+    // Invalid StaticCrateEdge in design or debt lists fails closed.
+    let bad_edge = [StaticCrateEdge::new("BAD NAME", "symbiote-t1")];
+    assert!(check_crate_tier_dependencies_with(&tier_dir.path, &bad_edge, &[]).is_err());
+    assert!(check_crate_tier_dependencies_with(&tier_dir.path, &[], &bad_edge).is_err());
+
+    // Tier 0 package depending on another workspace package fails closed.
+    let t0_err = check_crate_tier_dependencies_with(&tier_dir.path, &[], &[])
+        .err()
+        .ok_or("expected Tier 0 dependency violation")?;
+    assert!(t0_err.contains("Tier 0 package"), "{t0_err}");
+
+    // Remove Tier 0 dep; stale design edge fails closed.
+    tier_dir.write(
+        "crates/symbiote-t0/Cargo.toml",
+        "[package]\nname = \"symbiote-t0\"\n[package.metadata.symbiote]\ntier = 0\n[target]\nbad = 1\n",
+    )?;
+    let stale_design = [StaticCrateEdge::new("symbiote-t1", "symbiote-t0")];
+    let stale_err = check_crate_tier_dependencies_with(&tier_dir.path, &stale_design, &[])
+        .err()
+        .ok_or("expected stale design edge error")?;
+    assert!(stale_err.contains("stale `ALLOWED_INTRA_TIER_DESIGN_EDGES`"), "{stale_err}");
+
+    Ok(())
+}

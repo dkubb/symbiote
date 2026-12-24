@@ -367,3 +367,144 @@ fn plan_yaml_provenance_validates_optional_archive_and_rejects_invalid_archival(
 
     Ok(())
 }
+
+#[test]
+fn plan_yaml_provenance_covers_shallow_clone_malformed_yaml_and_git_errors() -> Result<(), String> {
+    // Missing plan.yaml fails closed.
+    let empty = TempDir::new("plan-prov-missing")?;
+    assert!(check_plan_yaml_provenance(&empty.path).is_err());
+
+    // Invalid UTF-8 in plan.yaml and docs/plan-archive.yaml fail closed.
+    let bad_utf8 = TempDir::new("plan-prov-utf8")?;
+    bad_utf8.write_bytes("plan.yaml", &[0xff])?;
+    assert!(check_plan_yaml_provenance(&bad_utf8.path).is_err());
+
+    let bad_arch_utf8 = TempDir::new("plan-prov-arch-utf8")?;
+    bad_arch_utf8.write("plan.yaml", "tasks: []\n")?;
+    bad_arch_utf8.write_bytes("docs/plan-archive.yaml", &[0xff])?;
+    assert!(check_plan_yaml_provenance(&bad_arch_utf8.path).is_err());
+
+    // Malformed YAML structures and incomplete decision records fail closed.
+    let malformed = TempDir::new("plan-prov-malformed")?;
+    for bad_yaml in [
+        "tasks: [unclosed",
+        "- top_level_list\n",
+        "other: []\n",
+        "tasks:\n- not_a_mapping\n",
+        "tasks:\n- status: pending\n",
+        "tasks:\n- id: '   '\n  status: pending\n",
+    ] {
+        malformed.write("plan.yaml", bad_yaml)?;
+        assert!(
+            check_plan_yaml_provenance(&malformed.path).is_err(),
+            "expected malformed YAML to fail: `{bad_yaml}`"
+        );
+    }
+
+    // Active dependent referencing a non-archived task + decision missing decision_maker.
+    let non_git = TempDir::new("plan-prov-non-git")?;
+    non_git.write(
+        "plan.yaml",
+        concat!(
+            "tasks:\n",
+            "- id: T-BASE\n",
+            "  status: pending\n",
+            "- id: T-DEP\n",
+            "  status: pending\n",
+            "  depends_on:\n",
+            "  - T-BASE\n",
+        ),
+    )?;
+    // Non-git directory fails `git rev-parse --is-shallow-repository`.
+    assert!(check_plan_yaml_provenance(&non_git.path).is_err());
+
+    // Decision tasks missing `answer` or `decision_maker` fail evidence check before git.
+    non_git.write(
+        "plan.yaml",
+        concat!(
+            "tasks:\n",
+            "- id: T-DEC-NO-ANS\n",
+            "  status: completed\n",
+            "  decision:\n",
+            "    decision_maker: 'Dan'\n",
+            "    evidence: 'ok'\n",
+        ),
+    )?;
+    assert!(check_plan_yaml_provenance(&non_git.path).is_err());
+
+    non_git.write(
+        "plan.yaml",
+        concat!(
+            "tasks:\n",
+            "- id: T-DEC\n",
+            "  status: completed\n",
+            "  decision:\n",
+            "    answer: 'Yes'\n",
+        ),
+    )?;
+    assert!(check_plan_yaml_provenance(&non_git.path).is_err());
+
+    // Unborn HEAD git repo fails `git rev-list HEAD` when checking a completed task OID.
+    let unborn = TempDir::new("plan-prov-unborn")?;
+    run_git_ok(&unborn.path, &["init", "--quiet"])?;
+    unborn.write(
+        "plan.yaml",
+        concat!(
+            "tasks:\n",
+            "- id: T-UNBORN\n",
+            "  status: completed\n",
+            "  git_head_revision: '1111111111111111111111111111111111111111'\n",
+            "  evidence: 'ok'\n",
+        ),
+    )?;
+    assert!(check_plan_yaml_provenance(&unborn.path).is_err());
+
+    Ok(())
+}
+
+#[test]
+fn plan_yaml_provenance_covers_shallow_clone_and_git_spawn_errors() -> Result<(), String> {
+    // Shallow clone (`git clone --depth 1`): accepts valid non-zero OID and rejects zero-padded placeholder.
+    let origin = TempDir::new("plan-prov-origin")?;
+    let first_oid = init_temp_git_repo(&origin.path)?;
+    run_git_ok(&origin.path, &["commit", "--allow-empty", "--quiet", "-m", "Second commit"])?;
+    let shallow_parent = TempDir::new("plan-prov-shallow")?;
+    let shallow_repo = shallow_parent.path.join("clone");
+    let origin_url = format!("file://{}", origin.path.display());
+    let clone_status = std::process::Command::new("git")
+        .args(["clone", "--quiet", "--depth", "1", &origin_url])
+        .arg(&shallow_repo)
+        .status()
+        .map_err(|err| format!("failed to run git clone: {err}"))?;
+    assert!(clone_status.success(), "shallow git clone failed");
+
+    fs::write(
+        shallow_repo.join("plan.yaml"),
+        format!(
+            "tasks:\n- id: T-SHALLOW-OK\n  status: completed\n  git_head_revision: '{first_oid}'\n  evidence: 'ok'\n"
+        ),
+    )
+    .map_err(|err| err.to_string())?;
+    assert_eq!(check_plan_yaml_provenance(&shallow_repo), Ok(()));
+
+    fs::write(
+        shallow_repo.join("plan.yaml"),
+        "tasks:\n- id: T-SHALLOW-ZERO\n  status: completed\n  git_head_revision: '0000000000000000000000000000000000000000'\n  evidence: 'ok'\n",
+    )
+    .map_err(|err| err.to_string())?;
+    let zero_err = check_plan_yaml_provenance(&shallow_repo)
+        .err()
+        .ok_or("expected zero-padded placeholder OID to fail in shallow clone")?;
+    assert!(zero_err.contains("zero-padded placeholder OID"), "{zero_err}");
+
+    // Unspawnable git binary exercises `run_git_output` spawn error mapping.
+    let spawn_err = super::super::plan_provenance::check_plan_yaml_provenance_with_git(
+        &shallow_repo,
+        "symbiote-nonexistent-git-binary-for-test",
+    )
+    .err()
+    .ok_or("expected nonexistent git binary to fail")?;
+    assert!(spawn_err.contains("failed to run"), "{spawn_err}");
+
+    Ok(())
+}

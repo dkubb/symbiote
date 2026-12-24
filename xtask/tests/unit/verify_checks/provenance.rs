@@ -599,3 +599,372 @@ fn regex_edge_cases_enforce_ascii_bounds_and_delimiters_across_verify_checks() -
 
     Ok(())
 }
+
+#[test]
+fn constraint_provenance_covers_fences_nested_bullets_plan_and_descriptor_errors()
+-> Result<(), String> {
+    // 1. Missing/malformed plan.yaml errors.
+    let plan_err_dir = TempDir::new("prov-plan-err")?;
+    assert!(
+        check_constraint_provenance_with(
+            &plan_err_dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+    plan_err_dir.write_bytes("plan.yaml", &[0xff])?;
+    assert!(
+        check_constraint_provenance_with(
+            &plan_err_dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+    for bad_plan in [
+        "tasks: [unclosed",
+        "- top_list\n",
+        "other: []\n",
+        "tasks:\n- not_a_map\n",
+        "tasks:\n- status: pending\n",
+    ] {
+        plan_err_dir.write("plan.yaml", bad_plan)?;
+        assert!(
+            check_constraint_provenance_with(
+                &plan_err_dir.path,
+                SAMPLE_VERIFY_DESCRIPTORS,
+                SAMPLE_TOP_DESCRIPTORS,
+                SAMPLE_ALLOWLIST_DESCRIPTORS,
+                SAMPLE_PRIMITIVE_DESCRIPTORS,
+            )
+            .is_err(),
+            "expected bad plan.yaml to fail: `{bad_plan}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn constraint_provenance_covers_fences_nested_bullets_and_word_boundaries() -> Result<(), String> {
+    // Rich preferences markdown: top-level fence before section, `* ` rule, fence inside rule,
+    //    unbold title, non-metadata nested bullet, unknown metadata key, multiline continuation
+    //    (both non-empty and initially empty), planned/check_* word boundary skips, and non-.rs file.
+    let dir = TempDir::new("prov-rich")?;
+    write_valid_constraint_provenance_fixture(&dir)?;
+    dir.write("xtask/src/README.md", "ignored non-rs file\n")?;
+    dir.write(
+        "xtask/src/verify_checks.rs",
+        concat!(
+            "const DEMO_ALLOWLIST: &[&str] = &[];\n",
+            "pub(crate) fn run_all(repo_root: &std::path::Path) -> Result<(), String> {\n",
+            "    (noop)(repo_root);\n",
+            "    check_alpha(repo_root)?;\n",
+            "    check_beta(repo_root)?;\n",
+            "    Ok(())\n",
+            "}\n",
+        ),
+    )?;
+    dir.write(
+        "spec/PREFERENCES.md",
+        concat!(
+            "# Preferences\n\n",
+            "```text\n",
+            "## Fake heading inside intro fence\n",
+            "```\n\n",
+            "## 1. Rules\n\n",
+            "* Plain unbold rule mentioning unplanned, planned-work, and xcheck_alpha or check_alpha_x\n",
+            "\t- tab-indented note without colon\n",
+            "    - plain note without colon\n",
+            "    - unknown_key: ignored prose\n",
+            "    * `origin_task`:\n",
+            "      `T-EXAMPLE-1`\n",
+            "    - `enforcement_owner`: `xtask verify` (`active`, `xcheck_alpha`, `check_alpha-x`)\n",
+            "      continued owner line\n",
+            "    - `Revisit when:` compiler enforces it\n",
+            "    same-indent prose resets active key\n",
+            "    ```text\n",
+            "    planned (T-EXAMPLE-1) inside fence is ignored\n",
+            "    ```\n",
+            "    1. ordered sub-item resets active key\n",
+            "    trailing prose at indent 4\n",
+        ),
+    )?;
+    assert_eq!(
+        check_constraint_provenance_with(
+            &dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        ),
+        Ok(())
+    );
+
+    // Also test `planned` at start/end of prose and `check_alpha` at start/end of owner_val.
+    dir.write(
+        "spec/PREFERENCES.md",
+        concat!(
+            "## 1. Rules\n\n",
+            "- **Rule:** planned (`T-EXAMPLE-2`) and trailing planned\n",
+            "    - `origin_task`: `T-EXAMPLE-1`\n",
+            "    - `enforcement_owner`: planned (T-EXAMPLE-2) active check_alpha\n",
+            "    - `Revisit when:` later\n",
+        ),
+    )?;
+    assert_eq!(
+        check_constraint_provenance_with(
+            &dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        ),
+        Ok(())
+    );
+
+    Ok(())
+}
+
+#[test]
+fn constraint_provenance_rejects_invalid_descriptors() -> Result<(), String> {
+    let dir = TempDir::new("prov-bad-desc")?;
+    write_valid_constraint_provenance_fixture(&dir)?;
+
+    // Descriptor empty/duplicate errors for verify & allowlist descriptors.
+    let bad_verify_cases: &[&[VerifyCheckDescriptor]] = &[
+        &[
+            VerifyCheckDescriptor {
+                name: "  ",
+                origin_task: "T-1",
+                enforcement_owner: "x",
+                revisit_when: "y",
+            },
+            SAMPLE_VERIFY_DESCRIPTORS[0],
+        ],
+        &[VerifyCheckDescriptor {
+            name: "check_alpha",
+            origin_task: " ",
+            enforcement_owner: "x",
+            revisit_when: "y",
+        }],
+        &[VerifyCheckDescriptor {
+            name: "check_alpha",
+            origin_task: "T-1",
+            enforcement_owner: " ",
+            revisit_when: "y",
+        }],
+    ];
+    for case in bad_verify_cases {
+        assert!(
+            check_constraint_provenance_with(
+                &dir.path,
+                case,
+                SAMPLE_TOP_DESCRIPTORS,
+                SAMPLE_ALLOWLIST_DESCRIPTORS,
+                SAMPLE_PRIMITIVE_DESCRIPTORS,
+            )
+            .is_err()
+        );
+    }
+
+    let bad_allowlist_cases: &[&[AllowlistProvenanceDescriptor]] = &[
+        &[AllowlistProvenanceDescriptor {
+            name: " ",
+            source_file: "xtask/src/verify_checks.rs",
+            origin_task: "T-1",
+            enforcement_owner: "x",
+            revisit_when: "y",
+        }],
+        &[SAMPLE_ALLOWLIST_DESCRIPTORS[0], SAMPLE_ALLOWLIST_DESCRIPTORS[0]],
+        &[AllowlistProvenanceDescriptor {
+            name: "DEMO_ALLOWLIST",
+            source_file: " ",
+            origin_task: "T-1",
+            enforcement_owner: "x",
+            revisit_when: "y",
+        }],
+        &[AllowlistProvenanceDescriptor {
+            name: "DEMO_ALLOWLIST",
+            source_file: "xtask/src/verify_checks.rs",
+            origin_task: " ",
+            enforcement_owner: "x",
+            revisit_when: "y",
+        }],
+        &[AllowlistProvenanceDescriptor {
+            name: "DEMO_ALLOWLIST",
+            source_file: "xtask/src/verify_checks.rs",
+            origin_task: "T-1",
+            enforcement_owner: " ",
+            revisit_when: "y",
+        }],
+        &[AllowlistProvenanceDescriptor {
+            name: "DEMO_ALLOWLIST",
+            source_file: "xtask/src/verify_checks.rs",
+            origin_task: "T-1",
+            enforcement_owner: "x",
+            revisit_when: " ",
+        }],
+    ];
+    for case in bad_allowlist_cases {
+        assert!(
+            check_constraint_provenance_with(
+                &dir.path,
+                SAMPLE_VERIFY_DESCRIPTORS,
+                SAMPLE_TOP_DESCRIPTORS,
+                case,
+                SAMPLE_PRIMITIVE_DESCRIPTORS,
+            )
+            .is_err()
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn constraint_provenance_covers_missing_fns_syntax_and_io_errors() -> Result<(), String> {
+    // Missing fn run_all / empty check calls / syntax errors / missing or unreadable files.
+    let no_calls = TempDir::new("prov-no-calls")?;
+    write_valid_constraint_provenance_fixture(&no_calls)?;
+    no_calls.write("xtask/src/verify_checks.rs", "pub fn run_all() {}\n")?;
+    assert!(
+        check_constraint_provenance_with(
+            &no_calls.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+    no_calls.write("xtask/src/verify_checks.rs", "pub fn other() {}\n")?;
+    assert!(
+        check_constraint_provenance_with(
+            &no_calls.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+    no_calls.write("xtask/src/verify_checks.rs", "fn broken(\n")?;
+    assert!(
+        check_constraint_provenance_with(
+            &no_calls.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+    no_calls.write_bytes("xtask/src/verify_checks.rs", &[0xff])?;
+    assert!(
+        check_constraint_provenance_with(
+            &no_calls.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+
+    // Missing spec/PREFERENCES.md, invalid main.rs, invalid extra xtask/src file, unreadable xtask/src.
+    Ok(())
+}
+
+#[test]
+fn constraint_provenance_covers_preferences_main_extra_and_locked_io_errors() -> Result<(), String>
+{
+    let io_dir = TempDir::new("prov-io")?;
+    write_valid_constraint_provenance_fixture(&io_dir)?;
+    fs::remove_file(io_dir.path.join("spec/PREFERENCES.md")).map_err(|e| e.to_string())?;
+    assert!(
+        check_constraint_provenance_with(
+            &io_dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+
+    write_valid_constraint_provenance_fixture(&io_dir)?;
+    io_dir.write("xtask/src/main.rs", "fn broken(\n")?;
+    assert!(
+        check_constraint_provenance_with(
+            &io_dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+    io_dir.write_bytes("xtask/src/main.rs", &[0xff])?;
+    assert!(
+        check_constraint_provenance_with(
+            &io_dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+
+    write_valid_constraint_provenance_fixture(&io_dir)?;
+    io_dir.write("xtask/src/extra.rs", "fn broken(\n")?;
+    assert!(
+        check_constraint_provenance_with(
+            &io_dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+    io_dir.write_bytes("xtask/src/extra.rs", &[0xff])?;
+    assert!(
+        check_constraint_provenance_with(
+            &io_dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        )
+        .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let locked_dir = TempDir::new("prov-locked")?;
+        write_valid_constraint_provenance_fixture(&locked_dir)?;
+        let sub = locked_dir.path.join("xtask/src/locked");
+        fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).map_err(|e| e.to_string())?;
+        let res = check_constraint_provenance_with(
+            &locked_dir.path,
+            SAMPLE_VERIFY_DESCRIPTORS,
+            SAMPLE_TOP_DESCRIPTORS,
+            SAMPLE_ALLOWLIST_DESCRIPTORS,
+            SAMPLE_PRIMITIVE_DESCRIPTORS,
+        );
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        assert!(res.is_err());
+    }
+
+    Ok(())
+}

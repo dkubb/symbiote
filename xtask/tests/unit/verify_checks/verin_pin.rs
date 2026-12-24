@@ -659,3 +659,183 @@ fn verin_pin_parity_validates_both_docs_independently() -> Result<(), String> {
 
     Ok(())
 }
+
+#[test]
+fn verin_pin_and_forwarding_cover_all_manifest_target_override_and_lockfile_edges()
+-> Result<(), String> {
+    const REV: &str = "125026ed390ff25d6d20344377719a699ed61cb8";
+
+    // 1. `check_verus_feature_forwarding` edge cases: missing/bad root, bad members,
+    //    xtask already included in workspace members, non-table dep, missing workspace dep,
+    //    workspace dep with verin git url, non-table [target] entry, missing [package] name,
+    //    and invalid UTF-8 / invalid TOML member manifest.
+    let fwd_missing = TempDir::new("verus-fwd-missing")?;
+    assert!(check_verus_feature_forwarding(&fwd_missing.path).is_err());
+
+    let fwd_bad_root = TempDir::new("verus-fwd-bad-root")?;
+    fwd_bad_root.write("Cargo.toml", "bad = = =")?;
+    assert!(check_verus_feature_forwarding(&fwd_bad_root.path).is_err());
+    fwd_bad_root.write("Cargo.toml", "[workspace]\nmembers = [\"../escape\"]\n")?;
+    assert!(check_verus_feature_forwarding(&fwd_bad_root.path).is_err());
+
+    let fwd = TempDir::new("verus-fwd-edges")?;
+    fwd.write(
+        "Cargo.toml",
+        concat!(
+            "[workspace]\nmembers = [\"crates/*\", \"xtask\"]\n",
+            "[workspace.dependencies]\n",
+            "v_git = { git = \"https://github.com/dkubb/verin.git\" }\n",
+            "plain = \"1.0\"\n",
+        ),
+    )?;
+    fwd.write(
+        "xtask/Cargo.toml",
+        concat!(
+            "[package]\nname = \"xtask\"\n",
+            "[package.metadata.verus]\nverify = true\n",
+            "[features]\nverus = [\"v_git/verus\"]\n",
+            "[dependencies]\n",
+            "serde = \"1.0\"\n",
+            "plain = { workspace = true }\n",
+            "missing_ws = { workspace = true }\n",
+            "v_git = { workspace = true }\n",
+            "[target]\nbad = 1\n",
+        ),
+    )?;
+    assert_eq!(check_verus_feature_forwarding(&fwd.path), Ok(()));
+
+    fwd.write("crates/bad/Cargo.toml", "[package]\n")?;
+    assert!(check_verus_feature_forwarding(&fwd.path).is_err());
+    fwd.write_bytes("crates/bad/Cargo.toml", &[0xff])?;
+    assert!(check_verus_feature_forwarding(&fwd.path).is_err());
+
+    // 2. `check_verin_pin_parity` error & target-table matrix.
+    let pin_empty = TempDir::new("verin-pin-empty")?;
+    assert!(check_verin_pin_parity(&pin_empty.path).is_err());
+
+    let pin = TempDir::new("verin-pin-edges")?;
+    let root_no_replace = format!(
+        concat!(
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"xtask\"]\n",
+            "[workspace.dependencies]\n",
+            "verin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n",
+            "serde = \"1.0\"\n",
+            "[patch]\nnot_a_table = \"ignored\"\n",
+            "[patch.crates-io]\nserde = \"1.0\"\n",
+            "[target]\nbad = 1\n",
+            "[target.'cfg(unix)'.dependencies]\nserde = \"1.0\"\n",
+        ),
+        REV = REV,
+    );
+    let root_ok = format!(
+        "{root_no_replace}[replace]\n\"https://example.com/other#foo:0.1.0\" = \"0.1.0\"\n"
+    );
+    let xtask_ok = format!(
+        concat!(
+            "[package]\nname = \"xtask\"\n",
+            "[dependencies]\n",
+            "verin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n",
+            "serde = \"1.0\"\n",
+            "[dev-dependencies]\nserde = \"1.0\"\n",
+            "[target]\nbad = 1\n",
+            "[target.'cfg(unix)'.dependencies]\nserde = \"1.0\"\n",
+        ),
+        REV = REV,
+    );
+    let member_ok = concat!(
+        "[package]\nname = \"symbiote-petri\"\n",
+        "[dependencies]\nverin = { workspace = true }\nserde = \"1.0\"\n",
+        "[target]\nbad = 1\n",
+        "[target.'cfg(unix)'.dependencies]\nverin = { workspace = true }\n",
+    );
+    let doc_ok = format!("{REV} https://github.com/dkubb/verin.git x{REV} {REV}x {REV}");
+    let lock_with_non_table = format!(
+        "version = 4\npackage = [\"not-a-table\", {{ name = \"verin\", version = \"0.0.0\", source = \"git+https://github.com/dkubb/verin.git?rev={REV}#{REV}\" }}]\n"
+    );
+
+    pin.write("Cargo.toml", &root_ok)?;
+    pin.write("xtask/Cargo.toml", &xtask_ok)?;
+    pin.write("crates/symbiote-petri/Cargo.toml", member_ok)?;
+    pin.write("Cargo.lock", &lock_with_non_table)?;
+    pin.write("xtask/Cargo.lock", &sample_verin_lockfile(REV))?;
+    pin.write("docs/verification.md", &doc_ok)?;
+    pin.write(
+        "docs/verin-feature-requests.md",
+        &format!("https://github.com/dkubb/verin.git\n{REV}"),
+    )?;
+    assert_eq!(check_verin_pin_parity(&pin.path), Ok(()));
+
+    // Boundary-only SHA in docs (surrounded by alphanumeric chars) must fail.
+    pin.write(
+        "docs/verification.md",
+        &format!("https://github.com/dkubb/verin.git x{REV} {REV}x"),
+    )?;
+    assert!(check_verin_pin_parity(&pin.path).is_err());
+    pin.write("docs/verification.md", &doc_ok)?;
+
+    // Bad lockfile TOML and lockfile missing `package`.
+    pin.write("Cargo.lock", "bad = = =")?;
+    assert!(check_verin_pin_parity(&pin.path).is_err());
+    pin.write("Cargo.lock", "version = 4\n")?;
+    assert!(check_verin_pin_parity(&pin.path).is_err());
+    pin.write("Cargo.lock", &lock_with_non_table)?;
+
+    // Root errors: invalid TOML, missing [workspace.dependencies], missing verin, non-table verin,
+    // wrong git url, missing rev, root [dependencies].verin, root target verin, bad [replace] variants,
+    // and invalid workspace members.
+    for bad_root in [
+        "bad = = =\n".to_owned(),
+        "[workspace]\nmembers = [\"crates/*\"]\n".to_owned(),
+        "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nserde = \"1.0\"\n".to_owned(),
+        "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nverin = \"0.0.0\"\n".to_owned(),
+        format!("[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nverin = {{ git = \"https://example.com/other.git\", rev = \"{REV}\", default-features = false }}\n"),
+        "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\nverin = { git = \"https://github.com/dkubb/verin.git\", default-features = false }\n".to_owned(),
+        format!("{root_ok}\n[dependencies]\nverin = \"0.0.0\"\n"),
+        format!("{root_ok}\n[target.'cfg(windows)'.dependencies]\nverin = \"0.0.0\"\n"),
+        format!("{root_no_replace}\n[replace]\n\"https://github.com/dkubb/verin.git#foo:0.1.0\" = \"0.1.0\"\n"),
+        format!("{root_no_replace}\n[replace]\n\"https://example.com/other#verin:0.1.0\" = \"0.1.0\"\n"),
+        format!("{root_no_replace}\n[replace]\n\"https://example.com/other#foo:0.1.0\" = {{ package = \"verin\", path = \"../v\" }}\n"),
+        format!("[workspace]\nmembers = [\"../escape\"]\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{REV}\", default-features = false }}\n"),
+    ] {
+        pin.write("Cargo.toml", &bad_root)?;
+        assert!(check_verin_pin_parity(&pin.path).is_err(), "expected root failure:\n{bad_root}");
+    }
+    pin.write("Cargo.toml", &root_ok)?;
+
+    // xtask errors: missing file, invalid TOML, legacy marker, missing [dependencies],
+    // missing verin, invalid verin spec, target verin.
+    fs::remove_file(pin.path.join("xtask/Cargo.toml")).map_err(|e| e.to_string())?;
+    assert!(check_verin_pin_parity(&pin.path).is_err());
+    for bad_xtask in [
+        "bad = = =\n".to_owned(),
+        format!("{xtask_ok}\n# .tools/verin-pin\n"),
+        "[package]\nname = \"xtask\"\n".to_owned(),
+        "[package]\nname = \"xtask\"\n[dependencies]\nserde = \"1.0\"\n".to_owned(),
+        "[package]\nname = \"xtask\"\n[dependencies]\nverin = \"0.0.0\"\n".to_owned(),
+        format!("{xtask_ok}\n[target.'cfg(windows)'.dependencies]\nverin = \"0.0.0\"\n"),
+    ] {
+        pin.write("xtask/Cargo.toml", &bad_xtask)?;
+        assert!(check_verin_pin_parity(&pin.path).is_err(), "expected xtask failure:\n{bad_xtask}");
+    }
+    pin.write("xtask/Cargo.toml", &xtask_ok)?;
+
+    // Member errors: invalid UTF-8, invalid TOML, [patch] override, non-table verin,
+    // workspace = true with inline forbidden field, target verin violation.
+    pin.write_bytes("crates/symbiote-petri/Cargo.toml", &[0xff])?;
+    assert!(check_verin_pin_parity(&pin.path).is_err());
+    for bad_member in [
+        "bad = = =\n",
+        "[package]\nname = \"symbiote-petri\"\n[patch.\"https://github.com/dkubb/verin.git\"]\nverin = { path = \"../v\" }\n",
+        "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = \"0.0.0\"\n",
+        "[package]\nname = \"symbiote-petri\"\n[dependencies]\nverin = { workspace = true, path = \"../v\" }\n",
+        "[package]\nname = \"symbiote-petri\"\n[target.'cfg(unix)'.dependencies]\nverin = \"0.0.0\"\n",
+    ] {
+        pin.write("crates/symbiote-petri/Cargo.toml", bad_member)?;
+        assert!(
+            check_verin_pin_parity(&pin.path).is_err(),
+            "expected member failure:\n{bad_member}"
+        );
+    }
+
+    Ok(())
+}

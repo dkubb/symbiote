@@ -654,3 +654,191 @@ jobs:
 
     Ok(())
 }
+
+#[test]
+fn workflow_pinning_covers_all_lockfile_schema_parity_yaml_and_io_edges() -> Result<(), String> {
+    // 1. Empty workflows dir (no .yml/.yaml), unreadable workflow/lockfile, and unreadable subdir.
+    let no_wf = TempDir::new("wf-none")?;
+    no_wf.write(".github/workflows/actions.lock", "version: 'v0.0.3'\n")?;
+    assert!(check_github_workflows_pinned(&no_wf.path).is_err());
+
+    let bad_lock_utf8 = TempDir::new("wf-utf8-lock")?;
+    bad_lock_utf8.write(".github/workflows/ci.yml", SAMPLE_WORKFLOW_YAML)?;
+    bad_lock_utf8.write_bytes(".github/workflows/actions.lock", &[0xff])?;
+    assert!(check_github_workflows_pinned(&bad_lock_utf8.path).is_err());
+
+    let bad_wf_utf8 = TempDir::new("wf-utf8-yml")?;
+    bad_wf_utf8.write(".github/workflows/actions.lock", SAMPLE_ACTIONS_LOCK)?;
+    bad_wf_utf8.write_bytes(".github/workflows/ci.yml", &[0xff])?;
+    assert!(check_github_workflows_pinned(&bad_wf_utf8.path).is_err());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let locked_wf = TempDir::new("wf-locked-sub")?;
+        locked_wf.write(".github/workflows/actions.lock", SAMPLE_ACTIONS_LOCK)?;
+        let sub = locked_wf.path.join(".github/workflows/locked");
+        fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).map_err(|e| e.to_string())?;
+        let res = check_github_workflows_pinned(&locked_wf.path);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        assert!(res.is_err());
+    }
+
+    // 2. Lockfile schema rejection matrix covering every structural error path.
+    for (label, bad_lock) in [
+        ("empty doc", ""),
+        ("multi doc", "---\nversion: 'v1'\n---\nversion: 'v2'\n"),
+        ("non-mapping root", "- list\n"),
+        ("non-string version", "version: 123\n"),
+        ("empty version", "version: '   '\n"),
+        ("non-mapping workflows", "version: 'v1'\nworkflows: []\n"),
+        ("non-string workflow key", "version: 'v1'\nworkflows:\n  123: []\n"),
+        ("empty workflow path", "version: 'v1'\nworkflows:\n  '': []\n"),
+        ("abs workflow path", "version: 'v1'\nworkflows:\n  '/abs.yml': []\n"),
+        ("dotdot workflow path", "version: 'v1'\nworkflows:\n  '../evil.yml': []\n"),
+        ("non-seq workflow pins", "version: 'v1'\nworkflows:\n  '.github/workflows/ci.yml': {}\n"),
+        (
+            "non-string workflow pin",
+            "version: 'v1'\nworkflows:\n  '.github/workflows/ci.yml': [123]\n",
+        ),
+        (
+            "pin missing @",
+            "version: 'v1'\nworkflows:\n  '.github/workflows/ci.yml': ['actions/checkout']\n",
+        ),
+        (
+            "pin bad owner/repo format",
+            "version: 'v1'\nworkflows:\n  '.github/workflows/ci.yml': ['a/b/c@v1']\n",
+        ),
+        ("non-mapping dependencies", "version: 'v1'\nworkflows: {}\ndependencies: []\n"),
+        ("non-string dep key", "version: 'v1'\nworkflows: {}\ndependencies:\n  123: {}\n"),
+        ("bad dep key", "version: 'v1'\nworkflows: {}\ndependencies:\n  'badkey': {}\n"),
+        (
+            "non-mapping dep entry",
+            "version: 'v1'\nworkflows: {}\ndependencies:\n  'actions/checkout@v7.0.1': []\n",
+        ),
+        (
+            "missing ref",
+            "version: 'v1'\nworkflows: {}\ndependencies:\n  'actions/checkout@v7.0.1':\n    commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'\n    owner_id: 1\n    repo_id: 1\n",
+        ),
+        (
+            "missing commit",
+            "version: 'v1'\nworkflows: {}\ndependencies:\n  'actions/checkout@v7.0.1':\n    ref: 'v7.0.1'\n    owner_id: 1\n    repo_id: 1\n",
+        ),
+        (
+            "empty hostname",
+            "version: 'v1'\nworkflows: {}\ndependencies:\n  'actions/checkout@v7.0.1':\n    ref: 'v7.0.1'\n    commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'\n    owner_id: 1\n    repo_id: 1\n    hostname: '  '\n",
+        ),
+        (
+            "non-seq dep uses",
+            "version: 'v1'\nworkflows: {}\ndependencies:\n  'actions/checkout@v7.0.1':\n    ref: 'v7.0.1'\n    commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'\n    owner_id: 1\n    repo_id: 1\n    uses: 'not-a-list'\n",
+        ),
+        (
+            "non-string dep uses entry",
+            "version: 'v1'\nworkflows: {}\ndependencies:\n  'actions/checkout@v7.0.1':\n    ref: 'v7.0.1'\n    commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'\n    owner_id: 1\n    repo_id: 1\n    uses: [123]\n",
+        ),
+        (
+            "invalid child pin in dep uses",
+            "version: 'v1'\nworkflows: {}\ndependencies:\n  'actions/checkout@v7.0.1':\n    ref: 'v7.0.1'\n    commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'\n    owner_id: 1\n    repo_id: 1\n    uses: ['badpin']\n",
+        ),
+        ("missing workflow entry in lockfile", "version: 'v1'\n"),
+        (
+            "workflow pin missing from dependencies",
+            "version: 'v1'\nworkflows:\n  '.github/workflows/ci.yml': ['actions/checkout@v7.0.1']\n",
+        ),
+    ] {
+        let dir = TempDir::new("wf-schema-edge")?;
+        dir.write(".github/workflows/ci.yml", SAMPLE_WORKFLOW_YAML)?;
+        dir.write(".github/workflows/actions.lock", bad_lock)?;
+        assert!(
+            check_github_workflows_pinned(&dir.path).is_err(),
+            "expected lockfile schema failure for `{label}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn workflow_pinning_covers_diamond_deps_and_yaml_visitor_edges() -> Result<(), String> {
+    // Valid lockfile with valid `hostname`, shared pin across two workflows, and diamond
+    //    transitive dependency (hits duplicate reachable inserts).
+    let diamond = TempDir::new("wf-diamond")?;
+    diamond.write(".github/workflows/a.yml", SAMPLE_WORKFLOW_YAML)?;
+    diamond.write(
+        ".github/workflows/b.yml",
+        "jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v7.0.1\n      - uses: actions/other@v1.0.0\n",
+    )?;
+    diamond.write(
+        ".github/workflows/actions.lock",
+        concat!(
+            "version: 'v0.0.3'\n",
+            "workflows:\n",
+            "  '.github/workflows/a.yml': ['actions/checkout@v7.0.1']\n",
+            "  '.github/workflows/b.yml': ['actions/checkout@v7.0.1', 'actions/other@v1.0.0']\n",
+            "dependencies:\n",
+            "  'actions/checkout@v7.0.1':\n",
+            "    ref: 'v7.0.1'\n",
+            "    commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'\n",
+            "    owner_id: 1\n",
+            "    repo_id: 2\n",
+            "    hostname: 'github.com'\n",
+            "    uses: ['actions/shared@v1.0.0']\n",
+            "  'actions/other@v1.0.0':\n",
+            "    ref: 'v1.0.0'\n",
+            "    commit: 'sha1-1111111111111111111111111111111111111111'\n",
+            "    owner_id: 1\n",
+            "    repo_id: 3\n",
+            "    uses: ['actions/shared@v1.0.0']\n",
+            "  'actions/shared@v1.0.0':\n",
+            "    ref: 'v1.0.0'\n",
+            "    commit: 'sha1-2222222222222222222222222222222222222222'\n",
+            "    owner_id: 1\n",
+            "    repo_id: 4\n",
+        ),
+    )?;
+    assert_eq!(check_github_workflows_pinned(&diamond.path), Ok(()));
+
+    // 4. Additional YAML uses & visitor edges: empty uses, empty/whitespace ref, `/latest` and
+    //    `-latest` refs, mapping anchor alias (non-scalar alias), and extra non-exempt paths.
+    for (label, bad_yaml) in [
+        ("empty uses", "jobs:\n  ci:\n    steps:\n      - uses: '   '\n"),
+        ("empty ref", "jobs:\n  ci:\n    steps:\n      - uses: 'actions/checkout@'\n"),
+        ("whitespace ref", "jobs:\n  ci:\n    steps:\n      - uses: 'actions/checkout@v1 extra'\n"),
+        (
+            "slash latest ref",
+            "jobs:\n  ci:\n    steps:\n      - uses: 'actions/checkout@foo/latest'\n",
+        ),
+        (
+            "dash latest ref",
+            "jobs:\n  ci:\n    steps:\n      - uses: 'actions/checkout@foo-latest'\n",
+        ),
+        (
+            "bad yaml after violation",
+            "jobs:\n  ci:\n    runs-on: ubuntu-latest\n    bad: [unclosed\n",
+        ),
+    ] {
+        assert!(
+            find_workflow_pinning_violation(bad_yaml).is_some(),
+            "expected violation for `{label}`"
+        );
+    }
+
+    // Valid YAML with mapping alias (non-scalar alias -> value = None) and non-exempt paths
+    // exercising is_exempt_display_or_run_path false branches cleanly.
+    let valid_misc = concat!(
+        "other:\n  a:\n    b: value\n  steps:\n    - name: ok\n  ci:\n    steps:\n      - name: ok\n",
+        "runs:\n  other:\n    - name: ok\n",
+        "  steps:\n    - id: s1\n",
+        "jobs:\n  ci:\n    defaults: &def\n      shell: bash\n",
+        "    alias_map: *def\n",
+        "    other_list:\n      - id: x\n",
+        "    steps:\n      - id: s2\n",
+    );
+    assert_eq!(find_workflow_pinning_violation(valid_misc), None);
+    let seq_under_jobs = "jobs:\n  - name: ok\n  - steps:\n      - name: ok\n";
+    assert_eq!(find_workflow_pinning_violation(seq_under_jobs), None);
+
+    Ok(())
+}
