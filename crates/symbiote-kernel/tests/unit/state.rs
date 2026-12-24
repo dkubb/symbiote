@@ -673,9 +673,7 @@ pub(super) mod execution_state {
         use super::*;
         use crate::domain::{CompositeEntryRejectionReason, ScopeInstanceId};
         use crate::protocol::Fact;
-        use crate::state::{
-            TokenLineage, join_slices_with_verified_contributions, try_provenance_join_slices,
-        };
+        use crate::state::{TokenLineage, join_contributions, try_provenance_join_slices};
 
         fn child_atomic_wf() -> Option<WorkflowNet<CapabilityId, GuardTag>> {
             let p1 = PlaceId::const_new::<1>();
@@ -2277,10 +2275,7 @@ pub(super) mod execution_state {
                 drop(lin_pass.insert(e1, node(c_root, Vec::new(), false)));
                 drop(lin_pass.insert(e2, node(c_l, vec![e1], true)));
                 assert_eq!(try_provenance_join_slices(&[e2], &lin_pass, &store), Ok(None));
-                assert!(matches!(
-                    join_slices_with_verified_contributions(&[e1], &lin_pass, &store),
-                    Ok(None)
-                ));
+                assert!(matches!(join_contributions(&[e1], &lin_pass, &store), Ok(None)));
                 let mut lin_ok = BTreeMap::new();
                 drop(lin_ok.insert(e1, node(c_root, Vec::new(), false)));
                 drop(lin_ok.insert(e2, node(c_l, vec![e1, e1], false)));

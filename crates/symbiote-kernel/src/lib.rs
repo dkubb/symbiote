@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod contributions;
 mod domain;
 mod proofs;
 mod protocol;

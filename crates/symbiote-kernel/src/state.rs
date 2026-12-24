@@ -19,8 +19,8 @@ pub use self::view::ExecutionView;
 
 #[cfg(test)]
 use self::context_join::{
-    BorrowedSliceJoin, dependency_origins, join_slices_with_verified_contributions,
-    token_dependencies, try_provenance_join_slices,
+    BorrowedSliceJoin, dependency_origins, join_contributions, token_dependencies,
+    try_provenance_join_slices,
 };
 #[cfg(test)]
 use self::matching::find_matching_indices;
@@ -28,8 +28,9 @@ use self::matching::find_matching_indices;
 use self::model::SortedEventIds;
 use self::model::{
     JobState, PendingExpansion, ScopeState, SessionState, TokenLineage, TransitionEffect,
-    ValidatedTransition, ValidationMode, VerifiedContributions,
+    ValidatedTransition, ValidationMode,
 };
+use crate::contributions::CachedContributions;
 use crate::domain::{
     CapabilityId, CoordinatorSteeringState, INITIAL_REVISION_ID, JobId, PendingSteeringGuidance,
     RevisionId, ScopeInstanceId, SessionId,
@@ -419,7 +420,7 @@ impl ExecutionState {
         &mut self,
         event: &Accepted<Fact>,
         witnessed: WitnessedTransition,
-        verified_contributions: Option<VerifiedContributions>,
+        verified_contributions: Option<CachedContributions>,
     ) -> Result<(), KernelError> {
         let event_id = event.id();
         let fact = event.payload();

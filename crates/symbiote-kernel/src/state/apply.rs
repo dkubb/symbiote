@@ -2,22 +2,20 @@
 
 use std::collections::BTreeSet;
 use std::hash::Hash;
-use std::sync::Arc;
 
 use symbiote_context::{ContextError, ContextId, ContextItemBytes, ContextStore};
 use symbiote_event_log::{CausalDepth, EventId};
 use symbiote_petri::{GuardTag, Marking, PlaceId, TransitionId, WorkflowNet};
 
 use super::context_join::dependency_origins;
-
 use super::model::{
     AdmitSpliceEffect, CompositeParent, ContinuationState, CreateJobEffect, EnterCompositeEffect,
     ExitCompositeEffect, GuidanceConsumptionSource, JobState, PendingExpansion, ScopeState,
     ScopeWorkflowOwner, SessionState, SortedEventIds, SplicePlan, SucceedJobEffect, TokenLineage,
-    TransitionEffect, UpdatePhaseEffect, VerifiedContribution, VerifiedContributionSet,
-    VerifiedContributions,
+    TransitionEffect, UpdatePhaseEffect,
 };
 use super::{ExecutionState, WitnessedTransition};
+use crate::contributions::{CachedContributions, VerifiedContributions};
 use crate::domain::{
     CapabilityId, CompositeEntryRejectionReason, CoordinatorSteeringState, INITIAL_REVISION_ID,
     JobLifecycle, JobPhase, KernelToken, LateNotificationCount, ROOT_SCOPE_ID, ScopeInstanceId,
@@ -31,7 +29,7 @@ impl ExecutionState {
         &mut self,
         witnessed: WitnessedTransition,
         causal_depth: CausalDepth,
-        verified_contributions: Option<VerifiedContributions>,
+        verified_contributions: Option<CachedContributions>,
     ) {
         let event_id = witnessed.event_id();
         match witnessed.effect {
@@ -207,7 +205,7 @@ impl ExecutionState {
         &mut self,
         event_id: EventId,
         eff: &ExitCompositeEffect,
-        verified_contributions: Option<VerifiedContributions>,
+        verified_contributions: Option<CachedContributions>,
     ) {
         let _ = self.scopes.entry(eff.child_scope).and_modify(|child_state| {
             let _ = child_state.marking.remove_at(eff.exit_place, eff.exit_token_index);
@@ -291,7 +289,7 @@ impl ExecutionState {
         workflow: WorkflowNet<CapabilityId, GuardTag>,
         entry_token: KernelToken,
         run_salt: Option<SessionRunSalt>,
-        verified_contributions: Option<VerifiedContributions>,
+        verified_contributions: Option<CachedContributions>,
     ) {
         let initial_context_id = *entry_token.data();
         if self.root_initial_workflow.is_none() {
@@ -366,7 +364,7 @@ impl ExecutionState {
         event_id: EventId,
         causal_depth: CausalDepth,
         eff: EnterCompositeEffect,
-        verified_contributions: Option<VerifiedContributions>,
+        verified_contributions: Option<CachedContributions>,
     ) {
         let entry_context_id = *eff.entry_token.data();
         let dep_origins = dependency_origins(&eff.consumed_pairs);
@@ -447,7 +445,7 @@ impl ExecutionState {
         event_id: EventId,
         causal_depth: CausalDepth,
         eff: SucceedJobEffect,
-        verified_contributions: Option<VerifiedContributions>,
+        verified_contributions: Option<CachedContributions>,
     ) {
         let mut dep_origins = Vec::new();
         let _ = self.jobs.entry(eff.job).and_modify(|job_state| {
@@ -579,27 +577,16 @@ impl ExecutionState {
         &self,
         witnessed: &WitnessedTransition,
         contexts: &ContextStore<Item>,
-    ) -> Result<Option<VerifiedContributions>, KernelError> {
+    ) -> Result<Option<CachedContributions>, KernelError> {
         match &witnessed.effect {
             TransitionEffect::StartSession { entry_token, .. } => {
                 let ctx_id = *entry_token.data();
-                let Some(ctx) = contexts.get(ctx_id) else {
+                if contexts.get(ctx_id).is_none() {
                     return Err(KernelError::MissingContext(ctx_id));
-                };
-                let entries = if ctx.is_empty() {
-                    Arc::from([])
-                } else {
-                    Arc::from([VerifiedContribution {
-                        event_id: witnessed.event_id,
-                        context_id: ctx_id,
-                        delta_start: 0,
-                        delta_end: ctx.len(),
-                    }])
-                };
-                Ok(Some(VerifiedContributionSet {
-                    witness: contexts.provenance_witness(),
-                    entries,
-                }))
+                }
+                let added =
+                    VerifiedContributions::empty(contexts).with(witnessed.event_id, ctx_id, 0);
+                Ok(Some(added.cache()))
             }
             TransitionEffect::UpdateSessionContext { session, previous_head, context_id } => {
                 Self::verify_session_context_update(*session, *previous_head, *context_id, contexts)
@@ -617,7 +604,7 @@ impl ExecutionState {
                         supplied: supplied_id,
                     });
                 }
-                Ok(contribs)
+                Ok(contribs.map(|contribs| contribs.cache()))
             }
             TransitionEffect::RejectCompositeEntry {
                 parent_scope,
@@ -651,9 +638,7 @@ impl ExecutionState {
             TransitionEffect::ExitComposite(eff) => Ok(self
                 .token_lineage
                 .get(&eff.exit_token_origin)
-                .and_then(|lineage| lineage.verified_contributions.as_ref())
-                .filter(|contribs| contribs.is_valid_for(contexts))
-                .cloned()),
+                .and_then(|lineage| lineage.verified_contributions.clone())),
             TransitionEffect::SucceedJob(eff) => {
                 self.verify_succeed_job_contexts(witnessed.event_id, eff, contexts)
             }
@@ -676,7 +661,7 @@ impl ExecutionState {
         previous_head: ContextId,
         context_id: ContextId,
         contexts: &ContextStore<Item>,
-    ) -> Result<Option<VerifiedContributions>, KernelError> {
+    ) -> Result<Option<CachedContributions>, KernelError> {
         let Some(prev_ctx) = contexts.get(previous_head) else {
             return Err(KernelError::MissingContext(previous_head));
         };
@@ -698,7 +683,7 @@ impl ExecutionState {
         event_id: EventId,
         eff: &SucceedJobEffect,
         contexts: &ContextStore<Item>,
-    ) -> Result<Option<VerifiedContributions>, KernelError> {
+    ) -> Result<Option<CachedContributions>, KernelError> {
         let Some(output_ctx) = contexts.get(eff.output_context_id) else {
             return Err(KernelError::MissingContext(eff.output_context_id));
         };
@@ -714,21 +699,7 @@ impl ExecutionState {
                 output_context_id: eff.output_context_id,
             });
         }
-        let next_contribs = parent_contribs.map(|parent| {
-            let entries = if output_ctx.len() == derived_ctx.len() {
-                parent.entries
-            } else {
-                let mut next = parent.entries.to_vec();
-                next.push(VerifiedContribution {
-                    event_id,
-                    context_id: eff.output_context_id,
-                    delta_start: derived_ctx.len(),
-                    delta_end: output_ctx.len(),
-                });
-                Arc::from(next)
-            };
-            VerifiedContributionSet { witness: contexts.provenance_witness(), entries }
-        });
-        Ok(next_contribs)
+        Ok(parent_contribs
+            .map(|parent| parent.with(event_id, eff.output_context_id, derived_ctx.len()).cache()))
     }
 }

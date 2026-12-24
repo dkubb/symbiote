@@ -1,9 +1,8 @@
 //! Internal state-machine records, transition effects, and lineage types for `ExecutionState`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
-use symbiote_context::{ContextId, ContextStore, ContextStoreWitness};
+use symbiote_context::ContextId;
 use symbiote_event_log::{CausalDepth, EventId};
 use symbiote_petri::{
     GuardTag, IsolatedSplice, Marking, PlaceId, PortKind, SpliceError, SpliceReservation,
@@ -11,6 +10,7 @@ use symbiote_petri::{
 };
 
 use super::WitnessedTransition;
+use crate::contributions::CachedContributions;
 use crate::domain::{
     ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, CoordinatorSteeringState,
     EpochMillis, INITIAL_REVISION_ID, JobId, JobLifecycle, KernelToken, LateNotificationCount,
@@ -359,35 +359,14 @@ pub(super) struct PendingExpansion {
     pub(super) child_workflow: WorkflowNet<CapabilityId, GuardTag>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct VerifiedContribution {
-    pub(super) event_id: EventId,
-    pub(super) context_id: ContextId,
-    pub(super) delta_start: usize,
-    pub(super) delta_end: usize,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct VerifiedContributionSet {
-    pub(super) witness: ContextStoreWitness,
-    pub(super) entries: Arc<[VerifiedContribution]>,
-}
-
-impl VerifiedContributionSet {
-    pub(super) fn is_valid_for<Item>(&self, store: &ContextStore<Item>) -> bool {
-        store.is_monotonic_extension_of(&self.witness)
-    }
-}
-
-pub(super) type VerifiedContributions = VerifiedContributionSet;
-pub(super) type ValidatedTransition = (WitnessedTransition, Option<VerifiedContributions>);
+pub(super) type ValidatedTransition = (WitnessedTransition, Option<CachedContributions>);
 
 #[derive(Debug, Clone)]
 pub(super) struct TokenLineage {
     pub(super) context_id: ContextId,
     pub(super) dep_origins: Vec<EventId>,
     pub(super) is_passthrough: bool,
-    pub(super) verified_contributions: Option<VerifiedContributions>,
+    pub(super) verified_contributions: Option<CachedContributions>,
 }
 
 impl PartialEq for TokenLineage {

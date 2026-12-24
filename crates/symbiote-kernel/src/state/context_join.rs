@@ -1,7 +1,6 @@
 //! Dependency-context joining and verified contribution lineage tracking.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use symbiote_context::{
     BoundedSlices, Context, ContextError, ContextId, ContextItemBytes, ContextStore,
@@ -11,13 +10,12 @@ use symbiote_event_log::EventId;
 use symbiote_petri::{GuardTag, PortKind};
 
 use super::ExecutionState;
-use super::model::{
-    TokenLineage, VerifiedContribution, VerifiedContributionSet, VerifiedContributions,
-};
+use super::model::TokenLineage;
+use crate::contributions::VerifiedContributions;
 use crate::domain::KernelToken;
 use crate::proofs::{
     ConsumedInput, DEFAULT_COMPOSITE_ENTRY_OUTCOME, check_composite_entry_outcome,
-    checked_provenance_join_len, dedup_contributions_in_port_order, dependencies,
+    checked_provenance_join_len, dependencies,
 };
 use crate::protocol::KernelError;
 
@@ -43,9 +41,8 @@ pub(super) fn dependency_origins(tokens: &[(PortKind, KernelToken)]) -> Vec<Even
 }
 
 pub(super) type BorrowedSliceJoin<'a, Item> = (Vec<&'a [Item]>, usize);
-type VerifiedSliceJoin<'a, Item> = (Vec<&'a [Item]>, usize, VerifiedContributions);
-type CollectedSlices<'a, Item> = (Vec<&'a [Item]>, Option<VerifiedContributions>);
-type BoundedJoin<'a, Item> = (BoundedSlices<'a, Item>, Option<VerifiedContributions>);
+type CollectedSlices<'a, Item> = (Vec<&'a [Item]>, Option<VerifiedContributions<'a, Item>>);
+type BoundedJoin<'a, Item> = (BoundedSlices<'a, Item>, Option<VerifiedContributions<'a, Item>>);
 
 impl ExecutionState {
     pub(super) fn check_dependency_join_bounds<Item: Eq + ContextItemBytes>(
@@ -90,21 +87,14 @@ impl ExecutionState {
             dep_contexts.push(ctx);
         }
         if dep_contexts.is_empty() {
-            return Ok((
-                Vec::new(),
-                Some(VerifiedContributionSet {
-                    witness: store.provenance_witness(),
-                    entries: Arc::from([]),
-                }),
-            ));
+            return Ok((Vec::new(), Some(VerifiedContributions::empty(store))));
         }
         if dep_contexts.len() == 1 {
             let contribs = self
                 .token_lineage
                 .get(&dep_origins[0])
                 .and_then(|lineage| lineage.verified_contributions.as_ref())
-                .filter(|contribs| contribs.is_valid_for(store))
-                .cloned();
+                .and_then(|cached| cached.for_store(store));
             if contribs.is_none()
                 && let Some(nodes) = collect_indexed_lineage(&dep_origins, &self.token_lineage)
             {
@@ -112,10 +102,8 @@ impl ExecutionState {
             }
             return Ok((vec![dep_contexts[0].items()], contribs));
         }
-        if let Some((slices, _total_len, contribs)) =
-            join_slices_with_verified_contributions(&dep_origins, &self.token_lineage, store)?
-        {
-            return Ok((slices, Some(contribs)));
+        if let Some(contribs) = join_contributions(&dep_origins, &self.token_lineage, store)? {
+            return Ok((contribs.slices(), Some(contribs)));
         }
         if let Some((slices, _total_len)) =
             try_provenance_join_slices(&dep_origins, &self.token_lineage, store)?
@@ -131,59 +119,30 @@ impl ExecutionState {
     }
 
     pub(super) fn join_dependency_contexts_with_contributions<
+        'a,
         Item: Clone + Eq + ContextItemBytes,
     >(
         &self,
         tokens: &[(PortKind, KernelToken)],
-        store: &ContextStore<Item>,
-    ) -> Result<(Context<Item>, Option<VerifiedContributions>), KernelError> {
+        store: &'a ContextStore<Item>,
+    ) -> Result<(Context<Item>, Option<VerifiedContributions<'a, Item>>), KernelError> {
         let (slices, contribs) = self.join_dependency_slices(tokens, store)?;
         Ok((slices.to_context(), contribs))
     }
 }
 
-pub(super) fn join_slices_with_verified_contributions<'a, Item: Eq + ContextItemBytes>(
+/// Join the contributions kept for `roots`, or return `None` when one has none for `store`.
+pub(super) fn join_contributions<'a, Item>(
     roots: &[EventId],
     lineage: &BTreeMap<EventId, TokenLineage>,
     store: &'a ContextStore<Item>,
-) -> Result<Option<VerifiedSliceJoin<'a, Item>>, KernelError> {
-    let mut flat_contribs: Vec<&VerifiedContribution> = Vec::new();
-    let mut keys_and_lens: Vec<((u16, u64), usize)> = Vec::new();
-    for root in roots {
-        let Some(contribs) = lineage
-            .get(root)
-            .and_then(|node| node.verified_contributions.as_ref())
-            .filter(|contribs| contribs.is_valid_for(store))
-        else {
-            return Ok(None);
-        };
-        for contrib in contribs.entries.iter() {
-            flat_contribs.push(contrib);
-            keys_and_lens.push((
-                (*contrib.event_id.producer(), *contrib.event_id.seq()),
-                contrib.delta_end - contrib.delta_start,
-            ));
-        }
-    }
-
-    let Some((kept_indices, total_len)) = dedup_contributions_in_port_order(&keys_and_lens) else {
-        return Err(KernelError::Context(ContextError::LimitExceeded));
+) -> Result<Option<VerifiedContributions<'a, Item>>, KernelError> {
+    let parts: Option<Vec<_>> =
+        roots.iter().map(|root| lineage.get(root)?.verified_contributions.as_ref()).collect();
+    let Some(parts) = parts else {
+        return Ok(None);
     };
-    let merged: Vec<VerifiedContribution> =
-        kept_indices.into_iter().map(|idx| flat_contribs[idx].clone()).collect();
-    let slices: Vec<&'a [Item]> = merged
-        .iter()
-        .filter_map(|contrib| {
-            store
-                .get(contrib.context_id)
-                .and_then(|ctx| ctx.items().get(contrib.delta_start..contrib.delta_end))
-        })
-        .collect();
-    Ok(Some((
-        slices,
-        total_len,
-        VerifiedContributionSet { witness: store.provenance_witness(), entries: Arc::from(merged) },
-    )))
+    VerifiedContributions::try_join(store, &parts).map_err(KernelError::Context)
 }
 
 struct IndexedLineageNode {
