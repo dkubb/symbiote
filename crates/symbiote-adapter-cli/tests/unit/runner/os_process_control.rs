@@ -660,6 +660,32 @@ fn make_prepared_linux_leaf(
 }
 
 #[cfg(target_os = "linux")]
+fn wait_for_linux_cgroup_launcher_exec(
+    managed: &crate::runner::OsManagedChild,
+    leaf_dir: &std::path::Path,
+) {
+    let pid = managed.child.id();
+    let expected_pid = pid.to_string();
+    let procs_path = leaf_dir.join("cgroup.procs");
+    let cmdline_path = format!("/proc/{pid}/cmdline");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let wrote_pid =
+            std::fs::read_to_string(&procs_path).is_ok_and(|s| s.trim() == expected_pid);
+        let execed_sleep =
+            std::fs::read(&cmdline_path).is_ok_and(|cmd| cmd.starts_with(b"/bin/sleep\0"));
+        if wrote_pid && execed_sleep {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        std::fs::read(&cmdline_path).is_ok_and(|cmd| cmd.starts_with(b"/bin/sleep\0")),
+        "cgroup launcher did not finish exec'ing /bin/sleep before deadline"
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn exercises_linux_os_process_control_and_managed_child_cgroup_hooks() {
     use std::fs;
@@ -734,6 +760,7 @@ fn exercises_linux_os_process_control_and_managed_child_cgroup_hooks() {
         assert_eq!(managed.containment_tier(), ContainmentTier::FullContainment);
         assert_eq!(managed.probe_group_has_only_zombies().ok(), Some(false));
         if let Some(ref ldir) = leaf_dir {
+            wait_for_linux_cgroup_launcher_exec(&managed, ldir);
             assert!(fs::write(ldir.join("cgroup.procs"), "12345\n").is_ok());
             assert_eq!(
                 managed.probe_group_stopped().ok(),
@@ -742,10 +769,14 @@ fn exercises_linux_os_process_control_and_managed_child_cgroup_hooks() {
             assert!(fs::write(ldir.join("cgroup.procs"), "not-a-pid\n").is_ok());
             assert!(managed.probe_group_stopped().is_err());
             assert!(fs::write(ldir.join("cgroup.procs"), "").is_ok());
-            assert!(managed.probe_group_stopped().is_ok());
+            assert_eq!(
+                managed.probe_group_stopped().ok(),
+                Some(GroupProbeStatus::LiveMembersRemain)
+            );
         }
         assert!(managed.kill_process_group().is_ok());
         drop(managed.child.wait());
+        assert_eq!(managed.probe_group_stopped().ok(), Some(GroupProbeStatus::NoLiveMembers));
         assert!(managed.finalize_containment().is_err());
         if let Some(ref ldir) = leaf_dir {
             drop(fs::remove_file(ldir.join("cgroup.procs")));
@@ -791,6 +822,7 @@ fn propagates_linux_cgroup_kill_error_from_managed_child() {
     assert!(spawned.is_ok());
     if let Ok(mut managed) = spawned {
         if let Some(ldir) = managed.cgroup.as_ref().map(|leaf| leaf.leaf_dir().to_path_buf()) {
+            wait_for_linux_cgroup_launcher_exec(&managed, &ldir);
             drop(fs::remove_file(ldir.join("cgroup.kill")));
             assert!(fs::create_dir_all(ldir.join("cgroup.kill")).is_ok());
             assert!(managed.kill_process_group().is_err());
