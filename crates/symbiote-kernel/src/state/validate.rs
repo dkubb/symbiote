@@ -23,8 +23,8 @@ use crate::domain::{
 use crate::proofs::{
     DependencySource, ExpansionAction, LifecycleAction, ScopeAction, ScopeRole, SessionAction,
     SteeringAction, check_context_ownership, check_expansion_resolution, check_phase_transition,
-    check_retry_evidence_allowed, check_revision_strictly_increasing, check_same_session_tokens,
-    check_scope_action, check_session_admission_allowed, check_session_late_notification_allowed,
+    check_retry_evidence_allowed, check_same_session_tokens, check_scope_action,
+    check_session_admission_allowed, check_session_late_notification_allowed,
     check_session_transition, check_steering_guidance_queue_allowed, check_steering_transition,
     dependency_source,
 };
@@ -335,11 +335,11 @@ impl ExecutionState {
         let _ = self.ensure_session_active(session_id)?;
         let mut raw_causes: Vec<EventId> =
             input_tokens.iter().map(|(_, token)| *token.origin()).collect();
-        raw_causes.push(scope_state.latest_structural_event);
+        raw_causes.push(scope_state.revision.changed_by());
         let causes = dedup_causes(&raw_causes);
         let fact = Fact::JobCreated {
             scope,
-            revision: scope_state.active_revision,
+            revision: scope_state.revision.id(),
             job,
             transition: transition_id,
             input_tokens: input_tokens.clone(),
@@ -352,7 +352,7 @@ impl ExecutionState {
                 session_id,
                 scope,
                 owner,
-                revision: scope_state.active_revision,
+                revision: scope_state.revision.id(),
                 job,
                 transition: transition_id,
                 capability,
@@ -402,14 +402,14 @@ impl ExecutionState {
             consumed_pairs.iter().map(|(_, token)| *token).collect();
         let mut raw_causes: Vec<EventId> =
             consumed_tokens.iter().map(|token| *token.origin()).collect();
-        raw_causes.push(parent_state.latest_structural_event);
+        raw_causes.push(parent_state.revision.changed_by());
         raw_causes.extend(session_state.latest_context_update_event);
         let causes = dedup_causes(&raw_causes);
         let entry_token = KernelToken::new(event_id, entry_context_id, entry_outcome);
         let fact = Fact::CompositeEntered {
             parent_scope,
             child_scope,
-            parent_revision: parent_state.active_revision,
+            parent_revision: parent_state.revision.id(),
             transition: transition_id,
             consumed_tokens,
             entry_context_id,
@@ -469,11 +469,11 @@ impl ExecutionState {
             consumed_pairs.iter().map(|(_, token)| *token).collect();
         let mut raw_causes: Vec<EventId> =
             consumed_tokens.iter().map(|token| *token.origin()).collect();
-        raw_causes.push(parent_state.latest_structural_event);
+        raw_causes.push(parent_state.revision.changed_by());
         let causes = dedup_causes(&raw_causes);
         let fact = Fact::CompositeEntryRejected {
             parent_scope,
-            parent_revision: parent_state.active_revision,
+            parent_revision: parent_state.revision.id(),
             transition: transition_id,
             consumed_tokens,
             reason,
@@ -1053,12 +1053,12 @@ impl ExecutionState {
         if pending.scope != scope {
             return Err(KernelError::PendingExpansionNotFound { scope, source_result_event });
         }
-        if !check_revision_strictly_increasing(self.highest_revision, new_revision) {
+        let Some(admitted) = self.revision.advance(new_revision, event_id) else {
             return Err(KernelError::RevisionNotStrictlyIncreasing {
-                current: self.highest_revision,
+                current: self.revision.newest(),
                 proposed: new_revision,
             });
-        }
+        };
         let (admissibility, plan) =
             match scope_state.plan_splice(pending.transition, &pending.child_workflow) {
                 Ok(plan) => (SpliceAdmissibility::Admissible, Ok(plan)),
@@ -1067,16 +1067,14 @@ impl ExecutionState {
         let _ = check_expansion_resolution(
             ExpansionState::Pending,
             admissibility,
-            self.highest_revision,
+            self.revision.newest(),
             ExpansionAction::Admit,
         );
         let plan = plan.map_err(KernelError::SpliceRejected)?;
         let forwarded_token =
             KernelToken::new(source_result_event, pending.output_context_id, pending.outcome);
-        let mut raw_causes = vec![source_result_event, scope_state.latest_structural_event];
-        raw_causes.extend(self.latest_revision_event);
-        raw_causes.extend(scope_state.structural_readers_at_current_revision.iter().copied());
-        let causes = dedup_causes(&raw_causes);
+        let causes =
+            dedup_causes(&scope_state.revision.splice_causes(source_result_event, self.revision));
         let fact = Fact::SpliceAdmitted { scope, source_result_event, new_revision, causes };
         Ok(WitnessedTransition {
             event_id,
@@ -1085,7 +1083,7 @@ impl ExecutionState {
                 session_id: pending.session_id,
                 scope,
                 source_result_event,
-                new_revision,
+                admitted,
                 plan,
                 forwarded_token,
             }),
@@ -1107,7 +1105,7 @@ impl ExecutionState {
         }
         let (structural_admissibility, rejection_reason) =
             match scope_state.plan_splice(pending.transition, &pending.child_workflow) {
-                Ok(_) if !self.highest_revision.has_next() => (
+                Ok(_) if !self.revision.newest().has_next() => (
                     SpliceAdmissibility::Admissible,
                     Some(SpliceRejectionReason::RevisionSpaceExhausted),
                 ),
@@ -1120,15 +1118,15 @@ impl ExecutionState {
         let Some((ExpansionState::Rejected, reason)) = check_expansion_resolution(
             ExpansionState::Pending,
             structural_admissibility,
-            self.highest_revision,
+            self.revision.newest(),
             ExpansionAction::Reject,
         )
         .zip(rejection_reason) else {
             return Err(KernelError::SpliceStillAdmissible { scope, source_result_event });
         };
-        let mut raw_causes = vec![source_result_event, scope_state.latest_structural_event];
+        let mut raw_causes = vec![source_result_event, scope_state.revision.changed_by()];
         if reason == SpliceRejectionReason::RevisionSpaceExhausted {
-            raw_causes.extend(self.latest_revision_event);
+            raw_causes = self.revision.cite(raw_causes);
         }
         let causes = dedup_causes(&raw_causes);
         let fact = Fact::SpliceRejected { scope, source_result_event, reason, causes };

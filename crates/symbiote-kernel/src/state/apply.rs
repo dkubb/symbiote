@@ -23,6 +23,7 @@ use crate::domain::{
 };
 use crate::proofs::JobDoubt;
 use crate::protocol::{JobRecord, KernelError};
+use crate::revisions::{ScopeRevision, SessionRevision};
 
 impl ExecutionState {
     pub(super) fn apply_witnessed(
@@ -117,7 +118,7 @@ impl ExecutionState {
                     s.record.late_notification_count = next_session_count;
                 });
             }
-            TransitionEffect::AdmitSplice(eff) => self.apply_admit_splice(event_id, eff),
+            TransitionEffect::AdmitSplice(eff) => self.apply_admit_splice(eff),
             TransitionEffect::RejectSplice { session_id, scope, source_result_event } => {
                 self.apply_reject_splice(event_id, session_id, scope, source_result_event);
             }
@@ -297,8 +298,7 @@ impl ExecutionState {
             self.first_session = Some(session);
             self.root_start_event = Some(event_id);
             self.root_initial_workflow = Some(workflow.clone());
-            self.highest_revision = INITIAL_REVISION_ID;
-            self.latest_revision_event = None;
+            self.revision = SessionRevision::Start(INITIAL_REVISION_ID);
             drop(
                 self.scopes.insert(
                     ROOT_SCOPE_ID,
@@ -335,7 +335,7 @@ impl ExecutionState {
     ) {
         let _ = self.scopes.entry(eff.scope).and_modify(|s| {
             s.set_marking_for(eff.owner, eff.next_marking);
-            let _ = s.structural_readers_at_current_revision.insert(event_id);
+            s.revision.add_reader(event_id);
         });
         let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
             let _ = s.active_gated_events.insert(event_id);
@@ -386,7 +386,7 @@ impl ExecutionState {
         ));
         let _ = self.scopes.entry(eff.parent_scope).and_modify(|parent_state| {
             parent_state.set_marking_for(eff.parent_continuation, eff.next_parent_marking);
-            let _ = parent_state.structural_readers_at_current_revision.insert(event_id);
+            parent_state.revision.add_reader(event_id);
         });
         let child_marking = eff.child_workflow.initial_marking(eff.entry_token);
         drop(self.scopes.insert(
@@ -417,7 +417,7 @@ impl ExecutionState {
     ) {
         let _ = self.scopes.entry(parent_scope).and_modify(|parent_state| {
             parent_state.set_marking_for(parent_continuation, next_parent_marking);
-            let _ = parent_state.structural_readers_at_current_revision.insert(event_id);
+            parent_state.revision.add_reader(event_id);
         });
         let _ = self.sessions.entry(session_id).and_modify(|s| {
             let _ = s.active_gated_events.insert(event_id);
@@ -487,12 +487,11 @@ impl ExecutionState {
         }
     }
 
-    fn apply_admit_splice(&mut self, event_id: EventId, eff: AdmitSpliceEffect) {
+    fn apply_admit_splice(&mut self, eff: AdmitSpliceEffect) {
         drop(self.pending_expansions.remove(&eff.source_result_event));
-        self.highest_revision = eff.new_revision;
-        self.latest_revision_event = Some(event_id);
+        self.revision = SessionRevision::Spliced(eff.admitted);
         let _ = self.sessions.entry(eff.session_id).and_modify(|s| {
-            let _ = s.all_session_events.insert(event_id);
+            let _ = s.all_session_events.insert(eff.admitted.splice());
         });
         let _ = self.scopes.entry(eff.scope).and_modify(|scope_state| {
             match eff.plan {
@@ -536,7 +535,7 @@ impl ExecutionState {
                         .collect();
                     let marking = cont_wf.initial_marking(eff.forwarded_token);
                     let slot = scope_state.continuations.push(
-                        eff.new_revision,
+                        eff.admitted.id(),
                         owner,
                         ContinuationState {
                             workflow: cont_wf,
@@ -551,9 +550,7 @@ impl ExecutionState {
                     }
                 }
             }
-            scope_state.active_revision = eff.new_revision;
-            scope_state.latest_structural_event = event_id;
-            scope_state.structural_readers_at_current_revision.clear();
+            scope_state.revision = ScopeRevision::spliced(eff.admitted);
         });
     }
 
@@ -566,7 +563,7 @@ impl ExecutionState {
     ) {
         drop(self.pending_expansions.remove(&source_result_event));
         let _ = self.scopes.entry(scope).and_modify(|scope_state| {
-            let _ = scope_state.structural_readers_at_current_revision.insert(event_id);
+            scope_state.revision.add_reader(event_id);
         });
         let _ = self.sessions.entry(session_id).and_modify(|s| {
             let _ = s.all_session_events.insert(event_id);

@@ -1182,6 +1182,13 @@ fn kernel_05_cross_scope_splice_cites_prior_splice_revision_event() -> TestResul
     let child_splice_ev = child_splice.id();
     assert!(child_splice.payload().causes().contains(&j_child_created));
 
+    // The root scope did not change, so its ready transitions keep the first revision.
+    let root_ready = md.state.view().ready_atomic_transitions();
+    let mut root_revisions =
+        root_ready.iter().filter(|r| r.scope == ROOT_SCOPE_ID).map(|r| r.revision).peekable();
+    assert!(root_revisions.peek().is_some());
+    assert!(root_revisions.all(|revision| revision == RevisionId::const_new::<1>()));
+
     // Splice 2 inside root scope advances session highest_revision to 3 and must cite
     // child_splice_ev as well as root's pre-splice CompositeEntered and JobCreated readers.
     let j_root = JobId::const_new::<3>();

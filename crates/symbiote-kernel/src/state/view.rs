@@ -256,7 +256,7 @@ impl<'a> ExecutionView<'a> {
             Ok(_) => SpliceAdmissibility::Admissible,
             Err(_) => SpliceAdmissibility::Inadmissible,
         };
-        Some(check_splice_admissibility(structural, self.state.highest_revision))
+        Some(check_splice_admissibility(structural, self.state.revision.newest()))
     }
 
     /// Return all data tokens belonging to `Active` `Session`s sitting on places where
@@ -322,7 +322,7 @@ impl<'a> ExecutionView<'a> {
                     scope_id,
                     session_id: scope_state.session_id,
                     parent,
-                    revision: scope_state.active_revision,
+                    revision: scope_state.revision.id(),
                     open_jobs,
                     completed_jobs,
                     output_state,
@@ -455,14 +455,14 @@ impl<'a> ExecutionView<'a> {
     #[inline]
     #[must_use]
     pub fn scope_revision(&self, scope: ScopeInstanceId) -> Option<RevisionId> {
-        self.state.scopes.get(&scope).map(|s| s.active_revision)
+        self.state.scopes.get(&scope).map(|s| s.revision.id())
     }
 
     /// Return the highest `RevisionId` assigned across all scopes in this `ExecutionState`.
     #[inline]
     #[must_use]
     pub const fn highest_revision(&self) -> RevisionId {
-        self.state.highest_revision
+        self.state.revision.newest()
     }
 
     /// Borrow the current active `WorkflowNet` for `scope`, if it exists.
@@ -663,28 +663,13 @@ impl<'a> ExecutionView<'a> {
     fn ready_transitions_by_kind(self, atomic: bool) -> Vec<ReadyTransition> {
         let mut ready = Vec::new();
         for (&scope_id, scope_state) in &self.state.scopes {
-            collect_ready_transitions(
+            scope_state.collect_ready_transitions(
                 scope_id,
-                scope_state.active_revision,
-                &scope_state.active_workflow,
-                &scope_state.marking,
                 &self.state.sessions,
                 &self.state.context_to_session,
                 atomic,
                 &mut ready,
             );
-            for cont in scope_state.continuations.values() {
-                collect_ready_transitions(
-                    scope_id,
-                    scope_state.active_revision,
-                    &cont.workflow,
-                    &cont.marking,
-                    &self.state.sessions,
-                    &self.state.context_to_session,
-                    atomic,
-                    &mut ready,
-                );
-            }
         }
         ready
     }
@@ -694,7 +679,7 @@ impl<'a> ExecutionView<'a> {
     clippy::too_many_arguments,
     reason = "internal helper scans one marking with session registry and reverse context map"
 )]
-fn collect_ready_transitions(
+pub(super) fn collect_ready_transitions(
     scope: ScopeInstanceId,
     revision: RevisionId,
     wf: &WorkflowNet<CapabilityId, GuardTag>,

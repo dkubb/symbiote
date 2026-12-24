@@ -10,19 +10,21 @@ use symbiote_petri::{
 };
 
 use super::WitnessedTransition;
+use super::view::collect_ready_transitions;
 use crate::contributions::CachedContributions;
 use crate::domain::{
     ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, CoordinatorSteeringState,
-    EpochMillis, INITIAL_REVISION_ID, JobId, JobLifecycle, KernelToken, LateNotificationCount,
-    PendingSteeringGuidance, RevisionId, ScopeInstanceId, ScopeOutputState, SessionId,
-    SessionLateNotificationCount, SessionRunSalt, SessionStatus, SteeringGuidance,
+    EpochMillis, JobId, JobLifecycle, KernelToken, LateNotificationCount, PendingSteeringGuidance,
+    RevisionId, ScopeInstanceId, ScopeOutputState, SessionId, SessionLateNotificationCount,
+    SessionRunSalt, SessionStatus, SteeringGuidance,
 };
 pub(super) use crate::proofs::ScopeWorkflowOwner;
 use crate::proofs::{
     ContinuationArena, ContinuationSlot, JobDoubt, OuterNet, OutputRole, exit_places,
     exit_reservation, should_advance_session_head,
 };
-use crate::protocol::{JobRecord, SessionRecord};
+use crate::protocol::{JobRecord, ReadyTransition, SessionRecord};
+use crate::revisions::{AdmittedRevision, ScopeRevision};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CompositeParent {
@@ -58,15 +60,13 @@ pub(super) enum SplicePlan {
 pub(super) struct ScopeState {
     pub(super) session_id: Option<SessionId>,
     pub(super) parent: Option<CompositeParent>,
-    pub(super) active_revision: RevisionId,
+    pub(super) revision: ScopeRevision,
     pub(super) active_workflow: WorkflowNet<CapabilityId, GuardTag>,
     pub(super) marking: Marking<KernelToken>,
     pub(super) spliced_targets: BTreeSet<TransitionId>,
     pub(super) declared_outputs: BTreeMap<TransitionId, Vec<PlaceId>>,
     pub(super) continuation_transitions: BTreeMap<TransitionId, ContinuationSlot>,
     pub(super) continuations: ContinuationArena<ContinuationState>,
-    pub(super) latest_structural_event: EventId,
-    pub(super) structural_readers_at_current_revision: BTreeSet<EventId>,
     pub(super) output_state: ScopeOutputState,
 }
 
@@ -85,16 +85,40 @@ impl ScopeState {
         Self {
             session_id,
             parent,
-            active_revision: INITIAL_REVISION_ID,
+            revision: ScopeRevision::start(start_event),
             active_workflow: workflow,
             marking,
             spliced_targets: BTreeSet::new(),
             declared_outputs,
             continuation_transitions: BTreeMap::new(),
             continuations: ContinuationArena::new(),
-            latest_structural_event: start_event,
-            structural_readers_at_current_revision: BTreeSet::new(),
             output_state: ScopeOutputState::Pending,
+        }
+    }
+
+    /// Add the transitions of this scope that can run now. A net kept beside the main one
+    /// has no revision of its own; its steps belong to the revision of the scope.
+    pub(super) fn collect_ready_transitions(
+        &self,
+        scope: ScopeInstanceId,
+        sessions: &BTreeMap<SessionId, SessionState>,
+        context_to_session: &BTreeMap<ContextId, SessionId>,
+        atomic: bool,
+        out: &mut Vec<ReadyTransition>,
+    ) {
+        let nets = self.continuations.values().map(|cont| (&cont.workflow, &cont.marking));
+        for (workflow, marking) in [(&self.active_workflow, &self.marking)].into_iter().chain(nets)
+        {
+            collect_ready_transitions(
+                scope,
+                self.revision.id(),
+                workflow,
+                marking,
+                sessions,
+                context_to_session,
+                atomic,
+                out,
+            );
         }
     }
 
@@ -438,7 +462,7 @@ pub(super) struct AdmitSpliceEffect {
     pub(super) session_id: SessionId,
     pub(super) scope: ScopeInstanceId,
     pub(super) source_result_event: EventId,
-    pub(super) new_revision: RevisionId,
+    pub(super) admitted: AdmittedRevision,
     pub(super) plan: SplicePlan,
     pub(super) forwarded_token: KernelToken,
 }

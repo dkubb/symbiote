@@ -10,6 +10,7 @@ mod contributions;
 mod domain;
 mod proofs;
 mod protocol;
+mod revisions;
 mod sha256;
 mod state;
 

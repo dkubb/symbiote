@@ -33,9 +33,10 @@ use self::model::{
 use crate::contributions::CachedContributions;
 use crate::domain::{
     CapabilityId, CoordinatorSteeringState, INITIAL_REVISION_ID, JobId, PendingSteeringGuidance,
-    RevisionId, ScopeInstanceId, SessionId,
+    ScopeInstanceId, SessionId,
 };
 use crate::protocol::{Command, Fact, KernelError};
+use crate::revisions::SessionRevision;
 
 /// Move-once internal domain-checked transition witness minted by [`ExecutionState::validate_command`].
 ///
@@ -75,8 +76,7 @@ pub struct ExecutionState {
     root_initial_workflow: Option<WorkflowNet<CapabilityId, GuardTag>>,
     sessions: BTreeMap<SessionId, SessionState>,
     context_to_session: BTreeMap<ContextId, SessionId>,
-    highest_revision: RevisionId,
-    latest_revision_event: Option<EventId>,
+    revision: SessionRevision,
     scopes: BTreeMap<ScopeInstanceId, ScopeState>,
     jobs: BTreeMap<JobId, JobState>,
     pending_expansions: BTreeMap<EventId, PendingExpansion>,
@@ -106,8 +106,7 @@ impl ExecutionState {
             root_initial_workflow: None,
             sessions: BTreeMap::new(),
             context_to_session: BTreeMap::new(),
-            highest_revision: INITIAL_REVISION_ID,
-            latest_revision_event: None,
+            revision: SessionRevision::Start(INITIAL_REVISION_ID),
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_expansions: BTreeMap::new(),
@@ -131,8 +130,7 @@ impl ExecutionState {
             root_initial_workflow: None,
             sessions: BTreeMap::new(),
             context_to_session: BTreeMap::new(),
-            highest_revision: INITIAL_REVISION_ID,
-            latest_revision_event: None,
+            revision: SessionRevision::Start(INITIAL_REVISION_ID),
             scopes: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_expansions: BTreeMap::new(),
