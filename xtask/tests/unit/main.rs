@@ -2074,3 +2074,113 @@ fn main_regex_helpers_enforce_ascii_only_digits_and_program_boundaries() {
     assert!(!super::is_python_program("python/"));
     assert!(!super::is_python_program("python\u{0663}"));
 }
+
+#[test]
+fn run_cli_handles_missing_unknown_repo_root_and_executor_outcomes() {
+    use std::process::ExitCode;
+
+    let ok_exec: fn(TaskCommand, &Path, &[String]) -> Result<(), String> = |_, _, _| Ok(());
+    let err_exec: fn(TaskCommand, &Path, &[String]) -> Result<(), String> =
+        |_, _, _| Err("boom".to_owned());
+
+    assert_eq!(super::run_cli(&[], Ok(PathBuf::from(".")), ok_exec), ExitCode::FAILURE);
+    assert_eq!(
+        super::run_cli(&["nope".to_owned()], Ok(PathBuf::from(".")), ok_exec),
+        ExitCode::FAILURE
+    );
+    assert_eq!(
+        super::run_cli(&["check".to_owned()], Err("no root".to_owned()), ok_exec),
+        ExitCode::FAILURE
+    );
+    assert_eq!(
+        super::run_cli(&["check".to_owned()], Ok(PathBuf::from(".")), ok_exec),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        super::run_cli(&["check".to_owned()], Ok(PathBuf::from(".")), err_exec),
+        ExitCode::FAILURE
+    );
+    assert!(super::resolve_repo_root_from(Path::new("/")).is_err());
+    assert!(super::dispatch(TaskCommand::Coverage, Path::new("."), &["--bad".to_owned()]).is_err());
+}
+
+#[test]
+fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<(), String> {
+    let ok_path: fn(&Path) -> Result<(), String> = |_| Ok(());
+    let ok_args: fn(&Path, &[String]) -> Result<(), String> = |_, _| Ok(());
+    let ok_rti: fn(&Path, bool, &[String]) -> Result<(), String> = |_, _, _| Ok(());
+    let fail_path: fn(&Path) -> Result<(), String> = |_| Err("step failed".to_owned());
+    let fail_args: fn(&Path, &[String]) -> Result<(), String> =
+        |_, _| Err("step failed".to_owned());
+
+    let ok_handlers = super::CommandHandlers {
+        check: ok_path,
+        fmt_check: ok_path,
+        lint: ok_path,
+        test: ok_path,
+        docs: ok_path,
+        doc_build: ok_path,
+        verify: ok_path,
+        commit_msg: ok_args,
+        verus: ok_path,
+        coverage: ok_args,
+        dst: ok_args,
+        dst_cov: ok_args,
+        dst_mutants: ok_args,
+        deny: ok_path,
+        rti: ok_rti,
+        primitive_audit: ok_args,
+        merge_pr: ok_args,
+    };
+
+    for &cmd in TaskCommand::members() {
+        assert_eq!(super::dispatch_with(cmd, Path::new("."), &[], &ok_handlers), Ok(()));
+    }
+
+    // Verify every `?` short-circuit inside `TaskCommand::Ci`.
+    let ci_fail_variants = [
+        super::CommandHandlers { fmt_check: fail_path, ..ok_handlers },
+        super::CommandHandlers { check: fail_path, ..ok_handlers },
+        super::CommandHandlers { lint: fail_path, ..ok_handlers },
+        super::CommandHandlers { test: fail_path, ..ok_handlers },
+        super::CommandHandlers { docs: fail_path, ..ok_handlers },
+        super::CommandHandlers { doc_build: fail_path, ..ok_handlers },
+        super::CommandHandlers { verify: fail_path, ..ok_handlers },
+        super::CommandHandlers { commit_msg: fail_args, ..ok_handlers },
+        super::CommandHandlers { verus: fail_path, ..ok_handlers },
+    ];
+    for handlers in ci_fail_variants {
+        assert!(super::dispatch_with(TaskCommand::Ci, Path::new("."), &[], &handlers).is_err());
+    }
+
+    // Verify every `?` step and the passing path of `run_verify`.
+    let bad_py = TestTempDir::new("run-verify-py")?;
+    bad_py.write("bad.py", "print('hi')\n")?;
+    assert!(super::run_verify(&bad_py.path).is_err());
+
+    let no_tcb = TestTempDir::new("run-verify-tcb")?;
+    assert!(super::run_verify(&no_tcb.path).is_err());
+
+    let bad_rust = TestTempDir::new("run-verify-rust")?;
+    bad_rust.write("docs/verification.md", &sample_valid_tcb_manifest(""))?;
+    bad_rust.write("crates/demo/src/lib.rs", "pub fn missing_forbid() {}\n")?;
+    assert!(super::run_verify(&bad_rust.path).is_err());
+
+    let bad_tier0 = TestTempDir::new("run-verify-tier0")?;
+    bad_tier0.write("docs/verification.md", &sample_valid_tcb_manifest(""))?;
+    bad_tier0
+        .write("crates/symbiote-petri/Cargo.toml", "[package]\nname = \"symbiote-petri\"\n")?;
+    bad_tier0.write(
+        "crates/symbiote-petri/src/lib.rs",
+        "#![forbid(unsafe_code)]\npub fn leak_session() {}\n",
+    )?;
+    assert!(super::run_verify(&bad_tier0.path).is_err());
+
+    let bad_checks = TestTempDir::new("run-verify-checks")?;
+    bad_checks.write("docs/verification.md", &sample_valid_tcb_manifest(""))?;
+    assert!(super::run_verify(&bad_checks.path).is_err());
+
+    assert_eq!(super::run_verify_tail(Path::new("."), ok_path), Ok(()));
+    assert!(super::run_verify_tail(Path::new("."), fail_path).is_err());
+    Ok(())
+}

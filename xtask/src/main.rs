@@ -109,20 +109,27 @@ pub(crate) fn is_valid_xtask_command(raw: &str) -> bool {
 }
 
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
-    let Some(raw_cmd) = args.next() else {
+    let args: Vec<String> = env::args().skip(1).collect();
+    run_cli(&args, resolve_repo_root(), dispatch)
+}
+
+fn run_cli(
+    args: &[String],
+    repo_root: Result<PathBuf, String>,
+    executor: fn(TaskCommand, &Path, &[String]) -> Result<(), String>,
+) -> ExitCode {
+    let Some((raw_cmd, extra_args)) = args.split_first() else {
         print_usage();
         return ExitCode::FAILURE;
     };
-    let extra_args: Vec<String> = args.collect();
 
-    let Ok(cmd) = TaskCommand::parse(&raw_cmd) else {
+    let Ok(cmd) = TaskCommand::parse(raw_cmd) else {
         eprintln!("unknown xtask command: `{raw_cmd}`");
         print_usage();
         return ExitCode::FAILURE;
     };
 
-    let repo_root = match resolve_repo_root() {
+    let repo_root = match repo_root {
         Ok(path) => path,
         Err(err) => {
             eprintln!("error: {err}");
@@ -130,7 +137,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match dispatch(cmd, &repo_root, &extra_args) {
+    match executor(cmd, &repo_root, extra_args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("xtask `{}` failed: {err}", cmd.as_str());
@@ -164,43 +171,95 @@ fn print_usage() {
 }
 
 fn resolve_repo_root() -> Result<PathBuf, String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    resolve_repo_root_from(Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+fn resolve_repo_root_from(manifest_dir: &Path) -> Result<PathBuf, String> {
     manifest_dir
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "xtask manifest has no parent repository directory".to_owned())
 }
 
+struct CommandHandlers {
+    check: fn(&Path) -> Result<(), String>,
+    fmt_check: fn(&Path) -> Result<(), String>,
+    lint: fn(&Path) -> Result<(), String>,
+    test: fn(&Path) -> Result<(), String>,
+    docs: fn(&Path) -> Result<(), String>,
+    doc_build: fn(&Path) -> Result<(), String>,
+    verify: fn(&Path) -> Result<(), String>,
+    commit_msg: fn(&Path, &[String]) -> Result<(), String>,
+    verus: fn(&Path) -> Result<(), String>,
+    coverage: fn(&Path, &[String]) -> Result<(), String>,
+    dst: fn(&Path, &[String]) -> Result<(), String>,
+    dst_cov: fn(&Path, &[String]) -> Result<(), String>,
+    dst_mutants: fn(&Path, &[String]) -> Result<(), String>,
+    deny: fn(&Path) -> Result<(), String>,
+    rti: fn(&Path, bool, &[String]) -> Result<(), String>,
+    primitive_audit: fn(&Path, &[String]) -> Result<(), String>,
+    merge_pr: fn(&Path, &[String]) -> Result<(), String>,
+}
+
+const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
+    check: runner::run_check,
+    fmt_check: runner::run_fmt_check,
+    lint: runner::run_lint,
+    test: runner::run_test,
+    docs: runner::run_docs,
+    doc_build: runner::run_doc_build,
+    verify: run_verify,
+    commit_msg: commit_msg::run,
+    verus: verus_runner::run_verus,
+    coverage: coverage::run,
+    dst: dst::run,
+    dst_cov: dst_cov::run_dst_coverage,
+    dst_mutants: dst_mutants::run,
+    deny: runner::run_deny,
+    rti: runner::run_rti,
+    primitive_audit: primitive_audit::run,
+    merge_pr: merge_pr::run,
+};
+
 fn dispatch(cmd: TaskCommand, repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
+    dispatch_with(cmd, repo_root, extra_args, &LIVE_COMMAND_HANDLERS)
+}
+
+fn dispatch_with(
+    cmd: TaskCommand,
+    repo_root: &Path,
+    extra_args: &[String],
+    handlers: &CommandHandlers,
+) -> Result<(), String> {
     match cmd {
-        TaskCommand::Check => runner::run_check(repo_root),
-        TaskCommand::FmtCheck => runner::run_fmt_check(repo_root),
-        TaskCommand::Lint => runner::run_lint(repo_root),
-        TaskCommand::Test => runner::run_test(repo_root),
-        TaskCommand::Docs => runner::run_docs(repo_root),
-        TaskCommand::DocBuild => runner::run_doc_build(repo_root),
-        TaskCommand::Verify => run_verify(repo_root),
-        TaskCommand::CommitMsg => commit_msg::run(repo_root, extra_args),
-        TaskCommand::Verus => verus_runner::run_verus(repo_root),
-        TaskCommand::Coverage => coverage::run(repo_root, extra_args),
-        TaskCommand::Dst => dst::run(repo_root, extra_args),
-        TaskCommand::DstCov => dst_cov::run_dst_coverage(repo_root, extra_args),
-        TaskCommand::DstMutants => dst_mutants::run(repo_root, extra_args),
-        TaskCommand::Deny => runner::run_deny(repo_root),
-        TaskCommand::Rti => runner::run_rti(repo_root, false, extra_args),
-        TaskCommand::RtiAll => runner::run_rti(repo_root, true, extra_args),
-        TaskCommand::PrimitiveAudit => primitive_audit::run(repo_root, extra_args),
-        TaskCommand::MergePr => merge_pr::run(repo_root, extra_args),
+        TaskCommand::Check => (handlers.check)(repo_root),
+        TaskCommand::FmtCheck => (handlers.fmt_check)(repo_root),
+        TaskCommand::Lint => (handlers.lint)(repo_root),
+        TaskCommand::Test => (handlers.test)(repo_root),
+        TaskCommand::Docs => (handlers.docs)(repo_root),
+        TaskCommand::DocBuild => (handlers.doc_build)(repo_root),
+        TaskCommand::Verify => (handlers.verify)(repo_root),
+        TaskCommand::CommitMsg => (handlers.commit_msg)(repo_root, extra_args),
+        TaskCommand::Verus => (handlers.verus)(repo_root),
+        TaskCommand::Coverage => (handlers.coverage)(repo_root, extra_args),
+        TaskCommand::Dst => (handlers.dst)(repo_root, extra_args),
+        TaskCommand::DstCov => (handlers.dst_cov)(repo_root, extra_args),
+        TaskCommand::DstMutants => (handlers.dst_mutants)(repo_root, extra_args),
+        TaskCommand::Deny => (handlers.deny)(repo_root),
+        TaskCommand::Rti => (handlers.rti)(repo_root, false, extra_args),
+        TaskCommand::RtiAll => (handlers.rti)(repo_root, true, extra_args),
+        TaskCommand::PrimitiveAudit => (handlers.primitive_audit)(repo_root, extra_args),
+        TaskCommand::MergePr => (handlers.merge_pr)(repo_root, extra_args),
         TaskCommand::Ci => {
-            runner::run_fmt_check(repo_root)?;
-            runner::run_check(repo_root)?;
-            runner::run_lint(repo_root)?;
-            runner::run_test(repo_root)?;
-            runner::run_docs(repo_root)?;
-            runner::run_doc_build(repo_root)?;
-            run_verify(repo_root)?;
-            commit_msg::run(repo_root, &[])?;
-            verus_runner::run_verus(repo_root)
+            (handlers.fmt_check)(repo_root)?;
+            (handlers.check)(repo_root)?;
+            (handlers.lint)(repo_root)?;
+            (handlers.test)(repo_root)?;
+            (handlers.docs)(repo_root)?;
+            (handlers.doc_build)(repo_root)?;
+            (handlers.verify)(repo_root)?;
+            (handlers.commit_msg)(repo_root, &[])?;
+            (handlers.verus)(repo_root)
         }
     }
 }
@@ -239,7 +298,14 @@ fn run_verify(repo_root: &Path) -> Result<(), String> {
     hygiene::check_tcb_manifest(repo_root)?;
     hygiene::check_rust_hygiene(repo_root)?;
     hygiene::check_tier0_isolation(repo_root)?;
-    verify_checks::run_all(repo_root)?;
+    run_verify_tail(repo_root, verify_checks::run_all)
+}
+
+fn run_verify_tail(
+    repo_root: &Path,
+    run_all_checks: fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    run_all_checks(repo_root)?;
     println!(
         "verify: passed no-Python, TCB manifest (zero-escape policy & crate linkage parity), AST hygiene, Tier 0 isolation, and SDLC ratchets"
     );
