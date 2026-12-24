@@ -273,3 +273,12 @@ Feature: Deterministic Simulation Testing world, fault injection, and replay-con
       And virtual-time OrphanPool draining drives bounded retry backoffs to completion without real sleeps, real child processes confirm stop termination with isolated process-group leak checks, and replaced ordered-report workers resume per-job cursors cleanly after refusal
       And out-of-order reports buffer up to capacity and deliver in strict ascending order while mismatched cancel acknowledgements and Coordinator misuse calls fail without mutating accepted state, and all forwarding simulation WorkerPort wrappers implement required port methods explicitly with zero silent fail-open defaults
       And valid provider JSON envelopes parse identically while hostile JSON payloads reject deterministically without leaking secrets
+
+  Rule: Concurrent multi-Session colored PetriNet execution preserves per-Session isolation, reverse ContextId ownership, crash recovery, and replay confluence under seeded chaos
+
+    @SIM-29 @DST
+    Scenario: Multi-Session colored PetriNet chaos verifies concurrent execution, per-Session pause and cancellation isolation, monotonic head Context updates, and causal replay confluence
+      Given three concurrent Sessions threaded through one shared fan-out and fan-in WorkflowNet under bounded capacities 1 and 4 with seeded store faults, delivery reordering, and mid-flight Coordinator crash recovery
+      When the second Session pauses with per-Session SteeringGuidance and resumes, the third Session cancels mid-flight, and the first Session performs a monotonic head Context update before completion
+      Then every tick preserves total reverse ContextId ownership and Session head invariants with zero cross-Session SteeringGuidance leakage
+      And both capacities converge to identical completed Session head Contexts, cancelled third Session state, and randomized causal replay confluence

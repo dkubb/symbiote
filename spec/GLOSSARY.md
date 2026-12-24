@@ -29,7 +29,9 @@ scope.
 | `Context` | Noun | `core` | An immutable, bounded sequence of context items referenced by a `ContextId`. | `prompt`, `memory`, `bag` |
 | `ContextId` | Noun | `core` | An immutable identifier referencing a `Context` value. | `ctx_ref`, `context_key` |
 | `EffectiveInput` | Noun | `core` | The content-addressed `(CapabilityId, Context)` pair derived from `Dependency` input tokens, excluding `JobId` and timing. | `job_payload`, `input_blob` |
-| `Session` | Noun | `core` | A top-level execution instance rooted at an initial `WorkflowNet` and `EventLog`. | `run`, `conversation` |
+| `Session` | Noun | `core` | A concurrent execution instance threaded through a shared `WorkflowNet` and `EventLog`, tracking a mutable head `ContextId` and closed `SessionStatus`. | `run`, `conversation` |
+| `SessionStatus` | Noun | `core` | A closed three-state lifecycle classification (`Active`, `Completed`, or `Cancelled`) stating whether a `Session` permits new `Job` admissions or has reached an absorbing terminal state. | `session_state_str`, `session_flag` |
+| `SessionRecord` | Noun | `core` | A projected per-`Session` state summary pairing `SessionId`, `SessionStatus`, initial `ContextId`, mutable head `ContextId`, optional run salt, start `EventId`, per-`Session` `CoordinatorSteeringState`, and per-`Session` late-notification count. | `session_row`, `session_meta` |
 | `Revision` | Noun | `core` | An immutable numbered version of a `Session`'s active `WorkflowNet` created by initialization or `Splice`. | `version`, `epoch` |
 | `ScopeInstance` | Noun | `core` | An isolated runtime instantiation of a `WorkflowNet` scope so concurrent invocations of a composite `Transition` do not collide. | `frame`, `call_stack` |
 | `ScopeOutputState` | Noun | `core` | A closed classification (`Pending` or `Returned`) recording whether a `ScopeInstance` has returned at least one `exit` output, without retiring remaining work or additional `exit` `Token`s in that scope. | `scope_closed` |

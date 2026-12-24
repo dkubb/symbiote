@@ -400,3 +400,14 @@ Feature: Steppable Runtime Coordinator and injectable effect boundaries
       Then the recovered Coordinator reconstructs CoordinatorSteeringState Paused and both queued SteeringGuidance values in FIFO order without failing open to submit the second Job
       When the recovered Coordinator resumes admissions and ticks to completion
       Then the second Job receives both queued SteeringGuidance values in FIFO order, clears PendingSteeringGuidance, and finishes the Session cleanly with zero refused events
+
+  Rule: Coordinator drives multiple concurrent Sessions through one shared WorkflowNet with per-Session isolation and durable crash recovery
+
+    @RT-38
+    Scenario: Durable multi-Session Coordinator recovers per-Session lifecycle, pause steering, guidance, and cancellation isolation across disk reopen
+      Given a Coordinator backed by a durable file EventLogStore running three concurrent Sessions through one shared WorkflowNet
+      When the second Session pauses admissions with per-Session SteeringGuidance, the third Session cancels and drains its Created Job, and the first Session succeeds and completes before crash recovery
+      And a fresh Coordinator recovers from the same durable file EventLogStore
+      Then recovery reconstructs SessionStatus Completed for the first Session, CoordinatorSteeringState Paused with intact SteeringGuidance for the second Session, and SessionStatus Cancelled for the third Session
+      When the recovered Coordinator resumes the second Session and ticks to completion
+      Then the second Session's Job receives its SteeringGuidance exclusively and transitions cleanly to SessionStatus Completed

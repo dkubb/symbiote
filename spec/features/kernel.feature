@@ -279,3 +279,24 @@ Feature: Lowered Petri execution authority and replayable kernel state
       Then the Job-submitted Fact records ConsumedGuidanceCount matching the queued FIFO SteeringGuidance values and clears PendingSteeringGuidance
       And replaying the EventLog in both persisted order and reversed independent causal order reproduces identical CoordinatorSteeringState, PendingSteeringGuidance, and per-Job consumed SteeringGuidance
       And a legacy Job-submitted Fact serialized without ConsumedGuidanceCount decodes cleanly with zero consumed SteeringGuidance
+
+  Rule: Multiple concurrent Sessions thread through one shared WorkflowNet with mutable head ContextId and total reverse ContextId ownership
+
+    @KERNEL-23
+    Scenario: Parallel Sessions advance independently inside one shared WorkflowNet while maintaining total reverse ContextId ownership and monotonic head updates
+      Given an execution state initialized with two concurrent Sessions sharing one WorkflowNet and distinct initial ContextIds
+      When both Sessions fire Transitions concurrently inside the same Places
+      Then cross-Session Token synchronization fails closed without mutating execution state
+      And every registered ContextId resolves back to its owning SessionId and that Session's current head ContextId
+      When the first Session reaches exit, proposes a non-monotonic head Context update, then proposes a monotonic head Context update and completes
+      Then the non-monotonic Context update fails closed while the monotonic Context update advances the Session head ContextId and completion transitions the Session to SessionStatus Completed
+      And full EventLog replay with Contexts reproduces identical Sessions, head ContextIds, and reverse ContextId ownership
+
+    @KERNEL-24
+    Scenario: Per-Session pause, SteeringGuidance, and cancellation remain isolated across concurrent Sessions and replay cleanly
+      Given an execution state with three concurrent Sessions each holding a Created Job in the shared WorkflowNet
+      When the second Session pauses admissions with per-Session SteeringGuidance and the third Session cancels
+      Then submitting the second Session's Job fails closed for paused admissions and submitting the third Session's Job fails closed for inactive SessionStatus Cancelled
+      And the first Session submits its Job without consuming the second Session's PendingSteeringGuidance
+      When the second Session resumes admissions and submits its Job
+      Then the second Session's Job consumes only the second Session's SteeringGuidance and EventLog replay reproduces identical state

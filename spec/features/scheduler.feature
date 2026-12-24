@@ -65,3 +65,12 @@ Feature: Pure read-only capacity Scheduler over execution views
       When ranked-prefix verification validates candidate JobId submission batches
       Then the empty batch, the first-ranked single Job, and the top-two ranked prefix return true
       And batches that exceed remaining capacity, skip a higher-ranked Job, reorder Jobs, duplicate a JobId, or cite an unknown JobId return false
+
+  Rule: Multi-Session scheduling isolates paused and cancelled Sessions without starving active siblings
+
+    @SCHED-09
+    Scenario: Session-priority ranking and per-Session submission planning skip paused or cancelled Sessions while scheduling active sibling Sessions
+      Given an execution view with three concurrent Sessions each holding one Created Job where the first Session is Paused and the third Session is Cancelled
+      When global submission planning, ranked-prefix verification, and per-Session submission planning evaluate the execution view under Session-priority ranking
+      Then global submission planning selects only the active second Session's Job and rejects ranked prefixes containing the paused or cancelled Session's Jobs
+      And per-Session submission planning returns Blocked for the paused first Session and cancelled third Session and Selected for the active second Session

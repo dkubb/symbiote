@@ -178,17 +178,25 @@ exceptions:
     pattern modules gated behind the non-default `routing` Cargo feature.
     Depends only on `symbiote-petri`.
 - **`symbiote-kernel`:** Lowered Petri execution authority (`SessionId`,
-    `RevisionId`, `JobId`, `CapabilityId`, `OutcomeTag`, `JobPhase`,
-    `ScopeInstanceId`). Parses `Command` into sealed `WitnessedTransition`,
-    emits minimal `Fact`s into `EventLog`, derives `ExecutionState` solely via
-    `replay`, computes job `EffectiveInput` from `Dependency` ports only,
-    supports scoped sub-net entry/exit and dynamic `splice` with open-job
+    `SessionStatus`, `SessionRecord`, `RevisionId`, `JobId`, `CapabilityId`,
+    `OutcomeTag`, `JobPhase`, `ScopeInstanceId`). Threads multiple concurrent
+    `Session`s through one shared `WorkflowNet` with mutable per-`Session`
+    `head: ContextId` (updated via a confluent causal-depth join-semilattice)
+    and a total reverse `ContextId -> SessionId` ownership map preventing
+    cross-`Session` token mixing. Parses `Command` into sealed
+    `WitnessedTransition`, emits minimal `Fact`s into `EventLog`, derives
+    `ExecutionState` solely via `replay`, computes job `EffectiveInput` from
+    `Dependency` ports only, supports scoped sub-net entry/exit, per-`Session`
+    pause/guidance/cancellation isolation, and dynamic `splice` with open-job
     transport, enforces `ObservedNoSuccess` on cancellation races, and gates
     retries behind `RetrySafetyEvidence`.
 - **`symbiote-scheduler`:** Pure read-only capacity planner over
-    `ExecutionView`. Computes replay-independent `admission_count`, ranks
-    eligible `Created` jobs through the injectable `Ranker` port with
-    deterministic `(rank, causal_depth, job_id)` tie-breaking, and returns
+    `ExecutionView`. Computes replay-independent `admission_count`, filters
+    paused or inactive `Session`s via `submittable_created_jobs`, ranks
+    eligible `Created` jobs through the injectable `Ranker` port (including
+    `CausalFifoRanker`, `CapabilityPriorityRanker`, and
+    `SessionPriorityRanker`) with deterministic `(rank, causal_depth, job_id)`
+    tie-breaking, exposes per-`Session` `plan_session_submissions`, and returns
     four-state `SessionDisposition` (`Selected`, `Blocked`,
     `Stuck(UnmatchedToken)`, `Waiting`).
 

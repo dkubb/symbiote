@@ -400,3 +400,13 @@ Feature: Symbiote composition root and CLI/session policy binary
       Then the Job is Failed, the provider is not asked again, and the dependent PlanTask does not start
       And a child Transition spliced from a PatternCatalog keeps accepting any valid GuardTag outcome
       And independent plan outcome checks track Jobs by scope and transition place, preserve exact declared Context order without sorting, and fail closed on unknown progress events
+
+  Rule: CLI status inspection and operator reconciliation surface and isolate multiple concurrent Sessions in one durable directory
+
+    @APP-41
+    Scenario: Multi-Session durable status formatting and offline reconciliation report per-Session heads and reconcile one Session without disturbing a completed sibling Session
+      Given a durable state directory containing two concurrent Sessions where the first Session reached SessionStatus Completed and the second Session holds one InDoubt Job
+      When read-only Session inspection formats both text and JSON output
+      Then both outputs include the multi-Session summary listing each SessionId, SessionStatus, and head ContextId
+      When offline reconciliation retries the InDoubt Job
+      Then reconciliation resolves only the second Session's InDoubt Job with zero remaining InDoubt Jobs while preserving the completed first Session intact
