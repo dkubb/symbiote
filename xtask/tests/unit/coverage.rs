@@ -21,7 +21,12 @@ fn sample_json(
                 "data": [{{
                     "files": [{{
                         "filename": "crates/demo/src/\"totals\".rs",
-                        "summary": {{}}
+                        "summary": {{
+                            "regions": {{"count": {}, "covered": {}, "notcovered": {}, "percent": 100.0}},
+                            "functions": {{"count": {}, "covered": {}, "percent": 100.0}},
+                            "lines": {{"count": {}, "covered": {}, "percent": 100.0}},
+                            "branches": {{"count": {}, "covered": {}, "notcovered": {}, "percent": 0.0}}
+                        }}
                     }}],
                     "totals": {{
                         "regions": {{"count": {}, "covered": {}, "notcovered": {}, "percent": 100.0}},
@@ -33,6 +38,16 @@ fn sample_json(
                 "type": "llvm.coverage.json.export",
                 "version": "3.1.0"
             }}"#,
+        regions.0,
+        regions.1,
+        regions.2,
+        functions.0,
+        functions.1,
+        lines.0,
+        lines.1,
+        branches.0,
+        branches.1,
+        branches.2,
         regions.0,
         regions.1,
         regions.2,

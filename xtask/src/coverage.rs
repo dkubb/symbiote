@@ -243,8 +243,9 @@ fn run_with_cargo(
     run_command_spec(repo_root, &test_spec)?;
 
     let json = run_command_stdout(repo_root, &report_spec)?;
-    let totals = parse_llvm_cov_totals(&json)?;
-    out.write_all(format_report(totals, mode, &toolchain).as_bytes())
+    let (totals, uncovered) = parse_llvm_cov_report(&json)?;
+    let report_text = append_uncovered_files(format_report(totals, mode, &toolchain), &uncovered);
+    out.write_all(report_text.as_bytes())
         .map_err(|err| format!("failed to write coverage report: {err}"))?;
     let workspace_gate = evaluate_gate(totals, mode);
 
@@ -254,8 +255,8 @@ fn run_with_cargo(
         run_command_spec(repo_root, &x_clean)?;
         run_command_spec(repo_root, &x_test)?;
         let x_json = run_command_stdout(repo_root, &x_report)?;
-        let x_totals = parse_llvm_cov_totals(&x_json)?;
-        out.write_all(
+        let (x_totals, x_uncovered) = parse_llvm_cov_report(&x_json)?;
+        let x_report_text = append_uncovered_files(
             format_report_for(
                 "XTASK COVERAGE SUMMARY",
                 "XTASK_COVERAGE_FLOOR",
@@ -263,10 +264,11 @@ fn run_with_cargo(
                 mode,
                 &toolchain,
                 XTASK_COVERAGE_FLOOR,
-            )
-            .as_bytes(),
-        )
-        .map_err(|err| format!("failed to write xtask coverage report: {err}"))?;
+            ),
+            &x_uncovered,
+        );
+        out.write_all(x_report_text.as_bytes())
+            .map_err(|err| format!("failed to write xtask coverage report: {err}"))?;
         evaluate_gate_for(
             "xtask",
             "XTASK_COVERAGE_FLOOR",
@@ -531,6 +533,17 @@ fn format_report_for(
     out
 }
 
+fn append_uncovered_files(mut report: String, uncovered: &[String]) -> String {
+    if !uncovered.is_empty() {
+        report.push_str("Uncovered files:\n");
+        for line in uncovered {
+            report.push_str(line);
+            report.push('\n');
+        }
+    }
+    report
+}
+
 #[derive(Debug, Deserialize)]
 struct LlvmCovExportDto {
     data: Vec<LlvmCovDataDto>,
@@ -538,7 +551,36 @@ struct LlvmCovExportDto {
 
 #[derive(Debug, Deserialize)]
 struct LlvmCovDataDto {
+    #[serde(default)]
+    files: Vec<LlvmCovFileDto>,
     totals: LlvmCovTotalsDto,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlvmCovFileDto {
+    filename: String,
+    summary: LlvmCovFileSummaryDto,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlvmCovFileSummaryDto {
+    regions: LlvmCovFileAxisDto,
+    functions: LlvmCovFileAxisDto,
+    lines: LlvmCovFileAxisDto,
+    branches: LlvmCovFileAxisDto,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct LlvmCovFileAxisDto {
+    count: u64,
+    covered: u64,
+    notcovered: Option<u64>,
+}
+
+impl LlvmCovFileAxisDto {
+    fn missed(self) -> u64 {
+        self.notcovered.unwrap_or_else(|| self.count.saturating_sub(self.covered))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -579,7 +621,12 @@ pub(crate) fn parse_axis_dto(
     }
 }
 
+#[cfg(test)]
 fn parse_llvm_cov_totals(json: &str) -> Result<CoverageTotals, String> {
+    parse_llvm_cov_report(json).map(|(totals, _)| totals)
+}
+
+fn parse_llvm_cov_report(json: &str) -> Result<(CoverageTotals, Vec<String>), String> {
     let report: LlvmCovExportDto = serde_json::from_str(json)
         .map_err(|err| format!("failed to parse llvm-cov JSON summary: {err}"))?;
     if report.data.is_empty() {
@@ -587,6 +634,7 @@ fn parse_llvm_cov_totals(json: &str) -> Result<CoverageTotals, String> {
     }
 
     let mut combined = CoverageTotals::default();
+    let mut uncovered = Vec::new();
     for entry in report.data {
         let parsed = CoverageTotals::new(
             parse_axis_dto(entry.totals.regions, CoverageAxis::Regions)?,
@@ -597,8 +645,20 @@ fn parse_llvm_cov_totals(json: &str) -> Result<CoverageTotals, String> {
         combined = combined
             .checked_add(parsed)
             .ok_or_else(|| "llvm-cov coverage totals overflowed u64".to_owned())?;
+        for file in entry.files {
+            let regions = file.summary.regions.missed();
+            let functions = file.summary.functions.missed();
+            let lines = file.summary.lines.missed();
+            let branches = file.summary.branches.missed();
+            if (regions | functions | lines | branches) != 0 {
+                uncovered.push(format!(
+                    "  {}: regions={regions}, functions={functions}, lines={lines}, branches={branches}",
+                    file.filename
+                ));
+            }
+        }
     }
-    Ok(combined)
+    Ok((combined, uncovered))
 }
 
 #[cfg(test)]
