@@ -5008,9 +5008,13 @@ mod strict_default_oracles {
             Err(OracleError::StateMismatch { field: "process_group_probe_error" })
         );
 
-        #[cfg(unix)]
+        #[cfg(all(feature = "adapters", unix))]
         {
-            use crate::oracle::probe_process_group_alive;
+            use core::time::Duration;
+
+            use crate::oracle::{
+                probe_process_group_alive, probe_process_group_alive_with_timeout,
+            };
 
             // Missing shell fails closed with spawn error instead of Dead.
             assert_eq!(
@@ -5026,6 +5030,11 @@ mod strict_default_oracles {
                 "/bin/false"
             };
             assert_eq!(probe_process_group_alive(false_bin, 0), Ok(ProcessGroupProbeStatus::Dead));
+            // Bounded deadline kills and rejects a slow/hanging probe helper instead of blocking.
+            assert_eq!(
+                probe_process_group_alive_with_timeout("/bin/sh", 0, Duration::ZERO),
+                Err(OracleError::StateMismatch { field: "process_group_probe_timeout" })
+            );
         }
 
         // Scoped path-leak checks ignore unrelated existing paths and catch targeted creations.

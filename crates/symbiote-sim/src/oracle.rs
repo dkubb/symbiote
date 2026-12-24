@@ -1076,22 +1076,47 @@ pub const fn classify_process_group_probe_exit(
 
 /// Probe whether any member of the Unix process group led by `pgid` is alive
 /// using POSIX-portable `kill -0 -<pgid>` (compatible with both `dash` and
-/// `bash`).
+/// `bash`) with a bounded 5 s deadline.
 ///
 /// # Errors
 ///
-/// Returns [`OracleError::StateMismatch`] if `shell` cannot spawn or exits
-/// with a status other than `0` (alive) or `1` (no such process group).
-#[cfg(unix)]
+/// Returns [`OracleError::StateMismatch`] if `shell` cannot spawn, does not
+/// answer within the deadline, or exits with a status other than `0` (alive)
+/// or `1` (no such process group).
+#[cfg(all(feature = "adapters", unix))]
 pub fn probe_process_group_alive(
     shell: &str,
     pgid: u32,
 ) -> Result<ProcessGroupProbeStatus, OracleError> {
-    let status = std::process::Command::new(shell)
-        .args(["-c", &format!("kill -0 -{pgid} 2>/dev/null")])
-        .status()
-        .map_err(|_| OracleError::StateMismatch { field: "process_group_probe_spawn" })?;
-    classify_process_group_probe_exit(status.code())
+    probe_process_group_alive_with_timeout(shell, pgid, core::time::Duration::from_secs(5))
+}
+
+/// Bounded implementation of [`probe_process_group_alive`] with an explicit
+/// wall-clock deadline.
+///
+/// # Errors
+///
+/// Returns [`OracleError::StateMismatch`] if `shell` cannot spawn, exceeds
+/// `timeout`, or exits with a status other than `0` (alive) or `1` (dead).
+#[cfg(all(feature = "adapters", unix))]
+pub fn probe_process_group_alive_with_timeout(
+    shell: &str,
+    pgid: u32,
+    timeout: core::time::Duration,
+) -> Result<ProcessGroupProbeStatus, OracleError> {
+    let exit_code = symbiote_adapter_cli::probe_helper_exit_code(
+        shell,
+        &["-c", &format!("kill -0 -{pgid} 2>/dev/null")],
+        timeout,
+    )
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::TimedOut {
+            OracleError::StateMismatch { field: "process_group_probe_timeout" }
+        } else {
+            OracleError::StateMismatch { field: "process_group_probe_spawn" }
+        }
+    })?;
+    classify_process_group_probe_exit(exit_code)
 }
 
 /// Collect every relative path referenced by `argv` (either as a standalone

@@ -144,7 +144,7 @@ pub use crate::nested_terminal_chaos::{
     NestedTerminalChaosScenario, NestedTerminalReport, PATTERN_NT_L2_SIDE_SPLICE,
     run_nested_terminal_chaos_scenario,
 };
-#[cfg(unix)]
+#[cfg(all(feature = "adapters", unix))]
 pub use crate::oracle::probe_process_group_alive;
 pub use crate::oracle::{
     ConfluenceReport, EnospcProbeOutcome, FaultFiredCounts, FaultFiredFloor, InvariantOracle,
