@@ -8336,5 +8336,97 @@ pub(super) mod execution_view {
             })();
             assert_eq!(checked, Some(()));
         }
+
+        #[test]
+        fn session_query_helpers_filter_submittable_open_and_admitted_jobs_per_session() {
+            let checked = (|| -> Option<()> {
+                let wf = single_atomic_wf()?;
+                let s1 = SessionId::const_new::<1>();
+                let s2 = SessionId::const_new::<2>();
+                let mut state = start_two_sessions_on_wf(&wf)?;
+                let j1 = JobId::const_new::<1>();
+                let j2 = JobId::const_new::<2>();
+                let tr = TransitionId::const_new::<1>();
+
+                assert!(state.view().session_has_ready_work(s1));
+                assert!(state.view().session_has_ready_work(s2));
+                assert!(!state.view().session_has_ready_work(SessionId::const_new::<99>()));
+
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            EventId::try_new(1, 3).ok()?,
+                            Command::CreateJob {
+                                job: j1,
+                                scope: ROOT_SCOPE_ID,
+                                transition: tr,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .ok()?,
+                );
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            EventId::try_new(1, 4).ok()?,
+                            Command::CreateJob {
+                                job: j2,
+                                scope: ROOT_SCOPE_ID,
+                                transition: tr,
+                                selected_indices: vec![0],
+                            },
+                        ))
+                        .ok()?,
+                );
+                assert_eq!(state.view().submittable_created_jobs().len(), 2);
+                assert_eq!(state.view().session_created_jobs(s1).len(), 1);
+                assert_eq!(state.view().session_created_jobs(s2).len(), 1);
+                assert_eq!(state.view().session_open_jobs(s1), vec![j1]);
+                assert_eq!(state.view().session_open_jobs(s2), vec![j2]);
+                assert_eq!(state.view().session_admission_count(s1), 0);
+
+                // Pause s1: only s2's created job remains submittable.
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            EventId::try_new(1, 5).ok()?,
+                            Command::PauseSessionAdmissions { session: s1 },
+                        ))
+                        .ok()?,
+                );
+                let submittable = state.view().submittable_created_jobs();
+                assert_eq!(submittable.len(), 1);
+                assert_eq!(submittable[0].job_id, j2);
+
+                // Submit j2 and cancel s1: s2 has 1 admitted job, neither has submittable jobs.
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            EventId::try_new(1, 6).ok()?,
+                            Command::SubmitJob {
+                                job: j2,
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        ))
+                        .ok()?,
+                );
+                drop(
+                    state
+                        .apply(Proposal::new(
+                            EventId::try_new(1, 7).ok()?,
+                            Command::CancelSession { session: s1 },
+                        ))
+                        .ok()?,
+                );
+                assert_eq!(state.view().submittable_created_jobs(), Vec::new());
+                assert_eq!(state.view().session_admission_count(s2), 1);
+                assert_eq!(state.view().session_admission_count(s1), 0);
+                assert!(!state.view().session_has_ready_work(s1));
+                assert!(!state.view().session_has_ready_work(s2));
+                Some(())
+            })();
+            assert_eq!(checked, Some(()));
+        }
     }
 }

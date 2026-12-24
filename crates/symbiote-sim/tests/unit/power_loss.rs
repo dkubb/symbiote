@@ -269,7 +269,15 @@ mod power_recorder {
         }
         assert!(saw_posix && saw_journaled);
 
-        // Error propagation if root disappears during recording.
+        // Error propagation if root does not exist, is a regular file, or disappears during recording.
+        assert!(
+            PowerRecorder::with_order(&scratch.0.join("does-not-exist"), DirOrder::Posix, 1, 2)
+                .is_err()
+        );
+        let plain_file = scratch.0.join("plain-file.txt");
+        assert!(fs::write(&plain_file, b"not-a-dir").is_ok());
+        assert!(PowerRecorder::with_order(&plain_file, DirOrder::Posix, 1, 2).is_err());
+
         let vanishing = ScratchDir::new("vanish");
         let rec = PowerRecorder::with_order(&vanishing.0, DirOrder::Posix, 1, 2);
         assert!(rec.is_ok());

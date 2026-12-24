@@ -1905,6 +1905,21 @@ mod session_status {
             assert_eq!(SessionStatus::verus_parse_bytes(b"unknown"), None);
             assert!(SessionStatus::parse("unknown").is_err());
             assert!(SessionStatus::from_str("unknown").is_err());
+            assert!(SessionStatus::Active < SessionStatus::Completed);
+            assert!(SessionStatus::Completed < SessionStatus::Cancelled);
+            let mut status_set = std::collections::BTreeSet::new();
+            let mut status_hash = std::collections::HashSet::new();
+            for &status in SessionStatus::members() {
+                status_set.insert(status);
+                status_hash.insert(status);
+            }
+            assert_eq!(status_set.len(), 3);
+            assert_eq!(status_hash.len(), 3);
+            #[cfg(feature = "serde")]
+            {
+                assert!(serde_json::from_str::<SessionStatus>("\"unknown\"").is_err());
+                assert!(serde_json::from_str::<SessionStatus>("123").is_err());
+            }
             assert_eq!(
                 crate::domain::ConsumedGuidanceCount::from_str("1"),
                 Ok(crate::domain::ConsumedGuidanceCount::const_new::<1>())
