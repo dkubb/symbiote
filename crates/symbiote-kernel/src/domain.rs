@@ -868,6 +868,38 @@ verin::verus! {
             || spec_is_labeled_sha256_digest(bytes)
     }
 
+    /// Specification of checking the digits of an `algorithm` digest that start at `start`.
+    pub open spec fn spec_digest_payload_check(
+        bytes: Seq<u8>,
+        start: int,
+        algorithm: DigestAlgorithm,
+    ) -> Result<DigestAlgorithm, ArtifactDigestError> {
+        let len = start + algorithm.spec_hex_len();
+        if bytes.len() != len {
+            Err(ArtifactDigestError::InvalidLength)
+        } else if !spec_slice_is_lower_hex(bytes, start, len) {
+            Err(ArtifactDigestError::InvalidHex)
+        } else {
+            Ok(algorithm)
+        }
+    }
+
+    /// Specification of validating `bytes` as an [`ArtifactDigest`], including which error is
+    /// reported: an unknown algorithm before a wrong length, and that before a wrong digit.
+    pub open spec fn spec_artifact_digest_check(
+        bytes: Seq<u8>,
+    ) -> Result<DigestAlgorithm, ArtifactDigestError> {
+        if forall|j: int| 0 <= j < bytes.len() ==> #[trigger] bytes[j] != b':' {
+            spec_digest_payload_check(bytes, 0, DigestAlgorithm::Fnv1a128)
+        } else if spec_starts_with_sha256_prefix(bytes) {
+            spec_digest_payload_check(bytes, 7, DigestAlgorithm::Sha256)
+        } else if spec_starts_with_fnv1a128_prefix(bytes) {
+            spec_digest_payload_check(bytes, 9, DigestAlgorithm::Fnv1a128)
+        } else {
+            Err(ArtifactDigestError::UnknownAlgorithm)
+        }
+    }
+
     fn find_colon(bytes: &[u8]) -> (out: Option<usize>)
         ensures
             match out {
@@ -951,6 +983,7 @@ verin::verus! {
         bytes: &[u8],
     ) -> (out: Result<DigestAlgorithm, ArtifactDigestError>)
         ensures
+            out == spec_artifact_digest_check(bytes@),
             out == Ok(DigestAlgorithm::Sha256) <==> spec_is_labeled_sha256_digest(bytes@),
             out == Ok(DigestAlgorithm::Fnv1a128)
                 <==> (spec_is_legacy_fnv1a128_digest(bytes@)
@@ -997,14 +1030,14 @@ verin::verus! {
                     Ok(DigestAlgorithm::Fnv1a128)
                 } else {
                     proof {
-                        if spec_is_labeled_sha256_digest(bytes@) {
+                        if spec_starts_with_sha256_prefix(bytes@) {
                             assert(bytes@[6] == b':');
                             assert(colon == 6);
                             assert(forall|k: int|
                                 0 <= k < sha256_prefix@.len()
                                     ==> #[trigger] bytes@[k] == sha256_prefix@[k]);
                         }
-                        if spec_is_labeled_fnv1a128_digest(bytes@) {
+                        if spec_starts_with_fnv1a128_prefix(bytes@) {
                             assert(bytes@[8] == b':');
                             assert(colon == 8);
                             assert(forall|k: int|
@@ -1070,7 +1103,11 @@ verin::verus! {
                             && valid@ == vstd::utf8::encode_utf8(raw@)
                             && valid.spec_chars() == raw@
                     }
-                    Err(_) => !spec_valid_artifact_digest_bytes(vstd::utf8::encode_utf8(raw@)),
+                    Err(error) => {
+                        !spec_valid_artifact_digest_bytes(vstd::utf8::encode_utf8(raw@))
+                            && spec_artifact_digest_check(vstd::utf8::encode_utf8(raw@))
+                                == Err::<DigestAlgorithm, _>(error)
+                    }
                 },
         {
             #[expect(
