@@ -310,33 +310,44 @@ fast commit-time gates instead of running full DST sweeps on every commit:
    `cargo xtask dst-cov`, and `cargo xtask dst-mutants` periodically or when
    auditing oracle strength on critical modules.
 
-## 9. Gates Inside a Plan Task (`planned (T-EFF-PLAN-TASK-GATE-LOOP)`)
+## 9. Gates Inside a Plan Task (`active`)
 
-Today `sym run-plan` treats a provider's outcome-1 completion report as the end
-of a task and does not execute task-specific verification gates defined outside
-the provider's writable scope. Planned direction (`T-EFF-PLAN-TASK-GATE-LOOP`,
-not active yet): compile each plan task as a bounded, unrolled Petri-net loop
-of work and product-executed gates:
+When external verification gates are configured on `sym run-plan` via
+`--gate-cmd <CMD>` or an external `--gate-spec <FILE>` manifest (with bounded
+`--max-task-tries <1..=8>`, defaulting to `3`), `symbiote-plan` compiles each
+`PlanTask` in `CompileMode::GateLoop(MaxTaskTries)` as an acyclic, statically
+unrolled Petri-net chain of work, product-executed gates, and gate-pass
+transitions (`@PLAN-12`, `@RT-39`, `@APP-42`; without external gates,
+`CompileMode::Direct` preserves single-transition task execution):
 
 1. **Work**: a provider run receives the task, constraints, and acceptance
-   criteria and reports `done` or `not_done`.
-1. **Gates**: `done` is only a claim; it routes the token to product-executed
-   gate commands (no provider involvement).
-1. **Feedback**: if any gate fails, its output is appended to the `Context` of
-   the next bounded try.
+   criteria and reports `done` (outcome `1`) or `not_done` (outcome `2`).
+1. **Gates**: `done` is only a claim; it routes the token to a product-executed
+   `PlanStepKind::Gate` transition (`PlanGateWorkerPort`) that runs immutable
+   external gate commands directly without provider involvement.
+1. **Feedback**: if any gate fails or times out on try `k < max_tries`, bounded
+   structured failure output (command, exit status, stderr/stdout excerpts) is
+   appended to the `Context` of try `k + 1`.
 1. **Review** (optional, later): an adversarial review step after gates pass,
    whose findings also route to the next try.
-1. **Exit**: only passing gates (and clean review when configured) advance the
-   token so dependent tasks become enabled.
+1. **Exit**: only passing all external gates advances through synthetic
+   `PlanStepKind::GatePass` to the task exit `Place` so dependent tasks become
+   enabled.
 
-Design rules:
+Active design rules:
 
-- **Fixed bounded retries**: tries are unrolled statically into an acyclic net
-  so the loop cannot run forever; failing the final try halts cleanly while
+- **Fixed bounded retries**: tries `1..=MaxTaskTries` (`1..=8`) are unrolled
+  statically into an acyclic net so the loop cannot run forever; failing the
+  final try halts cleanly (`Stuck`) without unblocking dependents while
   preserving state.
-- **Immediate stop on `not_done`**: a `not_done` report halts without burning
-  further tries or unblocking dependents.
-- **Immutable gate authority**: the provider cannot modify its own gate
-  definitions (defined outside provider-writable paths).
-- **Net-native durability**: because each try is a Petri-net transition, the
-  event log, `--resume`, and replay cover every attempt and gate result.
+- **Immediate stop on `not_done`**: a `not_done` report halts cleanly without
+  running external gates, burning further tries, or unblocking dependents.
+- **Immutable gate authority**: `--gate-spec` files, gate executables, and
+  path arguments are validated fail-closed outside every provider-writable
+  working directory, and persisted gate-loop policy (including manifest
+  `ArtifactDigest`) is tamper-checked on `--resume`.
+- **Net-native durability**: every work attempt, external gate execution, and
+  gate-pass transition is a first-class Petri-net transition in the `EventLog`,
+  so `sym status`, `sym reconcile` (treating interrupted external gates as
+  `InDoubt`), `--resume`, and context-verified causal replay cover every
+  attempt and gate result.
