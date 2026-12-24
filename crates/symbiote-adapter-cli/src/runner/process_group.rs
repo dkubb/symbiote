@@ -8,6 +8,8 @@ use std::process::ExitStatus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View;
 
+#[cfg(all(unix, any(target_os = "linux", test)))]
+use super::helper::Answer;
 #[cfg(unix)]
 use super::helper::{Reads, ask};
 use super::types::{ExitCode, ProcessExit};
@@ -408,6 +410,74 @@ pub(super) fn resolve_macos_group_probe(
     Err(io::Error::other("inconclusive process group inspection"))
 }
 
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(super) fn is_proc_vanished_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3)
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(super) fn read_proc_dir_entries(
+    proc_root: &std::path::Path,
+) -> io::Result<Vec<io::Result<std::ffi::OsString>>> {
+    Ok(std::fs::read_dir(proc_root)?
+        .map(|entry| entry.map(|dir_entry| dir_entry.file_name()))
+        .collect())
+}
+
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(super) fn probe_linux_process_group_stopped_in(
+    proc_root: &std::path::Path,
+    pgid: PosixPid,
+    is_absent: &mut dyn FnMut() -> io::Result<bool>,
+    read_entries: &mut dyn FnMut(
+        &std::path::Path,
+    ) -> io::Result<Vec<io::Result<std::ffi::OsString>>>,
+) -> io::Result<GroupProbeStatus> {
+    let raw_pgid = pgid.as_u32();
+    if is_absent()? {
+        return Ok(GroupProbeStatus::NoLiveMembers);
+    }
+    let mountinfo = std::fs::read_to_string(proc_root.join("self/mountinfo"))?;
+    if !proc_mountinfo_has_unrestricted_visibility(&mountinfo) {
+        return Ok(GroupProbeStatus::RestrictedVisibility);
+    }
+    for entry in read_entries(proc_root)? {
+        let name = entry?;
+        let Some(pid_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(member_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let pid_dir = proc_root.join(member_pid.to_string());
+        let stat = match std::fs::read(pid_dir.join("stat")) {
+            Ok(content) => content,
+            Err(err) if is_proc_vanished_error(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        let Some(group_id) = parse_proc_stat_pgid(&stat) else {
+            return Err(io::Error::other("malformed /proc stat during group inspection"));
+        };
+        if group_id != raw_pgid {
+            continue;
+        }
+        let status_bytes = match std::fs::read(pid_dir.join("status")) {
+            Ok(content) => content,
+            Err(err) if is_proc_vanished_error(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        let status = String::from_utf8_lossy(&status_bytes);
+        match parse_proc_status_is_waitable_zombie(&status) {
+            Some(true) => {}
+            Some(false) => return Ok(GroupProbeStatus::LiveMembersRemain),
+            None => {
+                return Err(io::Error::other("malformed /proc status during group inspection"));
+            }
+        }
+    }
+    Ok(GroupProbeStatus::NoLiveMembers)
+}
+
 #[cfg(unix)]
 pub(super) fn probe_process_group_stopped(pgid: PosixPid) -> io::Result<GroupProbeStatus> {
     #[cfg(target_os = "macos")]
@@ -424,57 +494,12 @@ pub(super) fn probe_process_group_stopped(pgid: PosixPid) -> io::Result<GroupPro
     }
     #[cfg(target_os = "linux")]
     {
-        let raw_pgid = pgid.as_u32();
-        if process_group_is_absent_via_kill_zero(pgid)? {
-            return Ok(GroupProbeStatus::NoLiveMembers);
-        }
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
-        if !proc_mountinfo_has_unrestricted_visibility(&mountinfo) {
-            return Ok(GroupProbeStatus::RestrictedVisibility);
-        }
-        for entry in std::fs::read_dir("/proc")? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(pid_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(member_pid) = pid_str.parse::<u32>() else {
-                continue;
-            };
-            let stat = match std::fs::read(format!("/proc/{member_pid}/stat")) {
-                Ok(content) => content,
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            let Some(group_id) = parse_proc_stat_pgid(&stat) else {
-                return Err(io::Error::other("malformed /proc stat during group inspection"));
-            };
-            if group_id != raw_pgid {
-                continue;
-            }
-            let status_bytes = match std::fs::read(format!("/proc/{member_pid}/status")) {
-                Ok(content) => content,
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            let status = String::from_utf8_lossy(&status_bytes);
-            match parse_proc_status_is_waitable_zombie(&status) {
-                Some(true) => {}
-                Some(false) => return Ok(GroupProbeStatus::LiveMembersRemain),
-                None => {
-                    return Err(io::Error::other("malformed /proc status during group inspection"));
-                }
-            }
-        }
-        Ok(GroupProbeStatus::NoLiveMembers)
+        probe_linux_process_group_stopped_in(
+            std::path::Path::new("/proc"),
+            pgid,
+            &mut || process_group_is_absent_via_kill_zero(pgid),
+            &mut read_proc_dir_entries,
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -530,27 +555,38 @@ pub(super) fn parse_ps_linux_is_waitable_zombie(stdout: &str) -> Option<bool> {
     Some(stat.starts_with('Z') && nlwp == 1)
 }
 
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(super) fn probe_linux_leader_is_zombie_in(
+    proc_root: &std::path::Path,
+    pid: PosixPid,
+    ask_ps: &mut dyn FnMut(&str) -> io::Result<Answer>,
+) -> io::Result<bool> {
+    let raw_pid = pid.as_u32();
+    if let Ok(status_bytes) = std::fs::read(proc_root.join(raw_pid.to_string()).join("status")) {
+        let status = String::from_utf8_lossy(&status_bytes);
+        return parse_proc_status_is_waitable_zombie(&status)
+            .ok_or_else(|| io::Error::other("failed to parse /proc child process status"));
+    }
+    let pid_arg = raw_pid.to_string();
+    let output = ask_ps(&pid_arg)?;
+    if !output.succeeded {
+        return Err(io::Error::other("failed to inspect child process state"));
+    }
+    parse_ps_linux_is_waitable_zombie(&output.text)
+        .ok_or_else(|| io::Error::other("malformed ps output while probing child state"))
+}
+
 #[cfg(unix)]
 pub(super) fn probe_leader_is_zombie(pid: PosixPid) -> io::Result<bool> {
-    let raw_pid = pid.as_u32();
     #[cfg(target_os = "linux")]
     {
-        if let Ok(status_bytes) = std::fs::read(format!("/proc/{raw_pid}/status")) {
-            let status = String::from_utf8_lossy(&status_bytes);
-            return parse_proc_status_is_waitable_zombie(&status)
-                .ok_or_else(|| io::Error::other("failed to parse /proc child process status"));
-        }
-        let pid_arg = raw_pid.to_string();
-        let output = ask("/bin/ps", &["-o", "stat=,nlwp=", "-p", &pid_arg], Reads::Stdout)?;
-        if !output.succeeded {
-            return Err(io::Error::other("failed to inspect child process state"));
-        }
-        parse_ps_linux_is_waitable_zombie(&output.text)
-            .ok_or_else(|| io::Error::other("malformed ps output while probing child state"))
+        probe_linux_leader_is_zombie_in(std::path::Path::new("/proc"), pid, &mut |pid_arg| {
+            ask("/bin/ps", &["-o", "stat=,nlwp=", "-p", pid_arg], Reads::Stdout)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let pid_arg = raw_pid.to_string();
+        let pid_arg = pid.as_u32().to_string();
         ask("/bin/ps", &["-o", "stat=", "-p", &pid_arg], Reads::Stdout).and_then(|output| {
             if output.succeeded {
                 Ok(parse_ps_leader_is_zombie(&output.text).unwrap_or(false))

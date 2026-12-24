@@ -1153,6 +1153,20 @@ impl<F: CgroupV2Fs> CgroupV2Leaf<F> {
     }
 }
 
+#[cfg(all(target_os = "linux", test))]
+impl CgroupV2Leaf<OsCgroupV2Fs> {
+    /// Construct a prepared leaf backed by [`OsCgroupV2Fs`] for an already
+    /// populated test directory on hosts without a delegated cgroup v2 mount.
+    pub(crate) fn prepared_os_leaf_in_existing_dir(leaf_dir: PathBuf) -> Self {
+        Self {
+            fs: OsCgroupV2Fs::new(),
+            leaf_dir,
+            state: CgroupLeafState::Prepared,
+            attachment_timing: CgroupAttachmentTiming::PostSpawn,
+        }
+    }
+}
+
 impl<F: CgroupV2Fs> Drop for CgroupV2Leaf<F> {
     fn drop(&mut self) {
         match self.state {
@@ -1212,7 +1226,7 @@ const CGROUP_V2_MOUNT: &str = "/sys/fs/cgroup";
 
 /// Upper bound on the bytes read from `/proc/self/cgroup`: one maximum-length
 /// unified path, its `0::` prefix, and the short cgroup v1 lines around it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const MAX_PROC_SELF_CGROUP_BYTES: u64 = 16_384;
 
 /// Parse the unified (`0::<path>`) entry of `/proc/self/cgroup` into the
@@ -1223,17 +1237,23 @@ fn parse_own_cgroup_v2_root(proc_self_cgroup: &str) -> Option<CgroupV2Root> {
     CgroupV2Root::try_new(format!("{CGROUP_V2_MOUNT}/{path}").trim_end_matches('/')).ok()
 }
 
+/// Read and parse a `/proc/self/cgroup`-formatted file into a candidate root.
+#[cfg(any(target_os = "linux", test))]
+fn read_cgroup_v2_root_from_path(path: &Path) -> Option<CgroupV2Root> {
+    use std::io::Read as _;
+    let mut contents = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    let _read = file.take(MAX_PROC_SELF_CGROUP_BYTES).read_to_string(&mut contents).ok()?;
+    parse_own_cgroup_v2_root(&contents)
+}
+
 /// Return the cgroup v2 directory that holds the current process, if any.
 ///
 /// This is only a candidate root. The caller must still prove that it can
 /// create, enter, kill, and remove a leaf there.
 #[cfg(target_os = "linux")]
 pub(crate) fn own_cgroup_v2_root() -> Option<CgroupV2Root> {
-    use std::io::Read as _;
-    let mut contents = String::new();
-    let file = std::fs::File::open("/proc/self/cgroup").ok()?;
-    let _read = file.take(MAX_PROC_SELF_CGROUP_BYTES).read_to_string(&mut contents).ok()?;
-    parse_own_cgroup_v2_root(&contents)
+    read_cgroup_v2_root_from_path(Path::new("/proc/self/cgroup"))
 }
 
 #[cfg(test)]

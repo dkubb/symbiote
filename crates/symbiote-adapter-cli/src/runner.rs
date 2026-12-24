@@ -85,7 +85,9 @@ use self::process_group::process_group_has_only_zombies;
 use self::process_group::status_to_process_exit;
 #[cfg(all(test, unix))]
 use self::process_group::{
-    classify_kill_output, classify_kill_zero_output, resolve_macos_group_probe,
+    classify_kill_output, classify_kill_zero_output, is_proc_vanished_error,
+    probe_linux_leader_is_zombie_in, probe_linux_process_group_stopped_in, read_proc_dir_entries,
+    resolve_macos_group_probe,
 };
 #[cfg(unix)]
 use self::process_group::{
@@ -204,7 +206,7 @@ impl ManagedChildPort for OsManagedChild {
             if let Some(leaf) = self.cgroup.as_mut() {
                 let direct = self.child.kill();
                 leaf.kill_cgroup().map_err(crate::cgroup::CgroupV2Error::into_io_error)?;
-                direct?;
+                return direct.and(group);
             }
             group
         }
@@ -365,6 +367,18 @@ impl OsProcessControl {
     pub const fn cgroup_v2_root(&self) -> Option<&CgroupV2Root> {
         self.cgroup_v2_root.as_ref()
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_child_in_cgroup_with(
+        root: &CgroupV2Root,
+        spec: &CommandSpec,
+        env_policy: &ChildEnvPolicy,
+        prepare_leaf: fn(&CgroupV2Root) -> io::Result<CgroupV2Leaf<OsCgroupV2Fs>>,
+    ) -> io::Result<OsManagedChild> {
+        let leaf = prepare_leaf(root)?;
+        let (child, leaf) = spawn_in_cgroup_leaf(spec, env_policy, leaf)?;
+        Ok(OsManagedChild { child, cgroup: Some(leaf) })
+    }
 }
 
 #[cfg(unix)]
@@ -411,9 +425,12 @@ impl ProcessControlPort for OsProcessControl {
     ) -> io::Result<Self::Child> {
         #[cfg(target_os = "linux")]
         if let Some(root) = self.cgroup_v2_root.as_ref() {
-            let leaf = prepare_os_cgroup_leaf(root)?;
-            let (child, leaf) = spawn_in_cgroup_leaf(spec, env_policy, leaf)?;
-            return Ok(OsManagedChild { child, cgroup: Some(leaf) });
+            return Self::spawn_child_in_cgroup_with(
+                root,
+                spec,
+                env_policy,
+                prepare_os_cgroup_leaf,
+            );
         }
 
         Ok(OsManagedChild {
