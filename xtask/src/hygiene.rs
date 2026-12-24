@@ -12,7 +12,9 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use regex_lite::Regex;
 
 use crate::domain;
-use crate::runner::{parse_manifest_table, table_has_verus_verify, table_package_name};
+use crate::runner::{
+    discover_package_dirs, parse_manifest_table, table_has_verus_verify, table_package_name,
+};
 use crate::verify_checks::{
     self, eval_static_str_tokens, extract_unconditional_mod_path_attrs, module_search_dirs,
     unraw_ident,
@@ -295,29 +297,19 @@ const REQUIRED_TCB_ZERO_ESCAPE_MARKERS: &[&str] = &[
 
 fn discover_all_verus_package_names(repo_root: &Path) -> Result<BTreeSet<String>, String> {
     let mut names = BTreeSet::new();
-    for root in ["crates", "apps"] {
-        let dir = repo_root.join(root);
-        if !dir.is_dir() {
+    for pkg_dir in discover_package_dirs(repo_root)? {
+        let manifest_path = pkg_dir.join("Cargo.toml");
+        if !manifest_path.is_file() {
             continue;
         }
-        let entries = fs::read_dir(&dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("failed to read crate entry: {err}"))?;
-            let manifest_path = entry.path().join("Cargo.toml");
-            if !manifest_path.is_file() {
-                continue;
-            }
-            let content = fs::read_to_string(&manifest_path)
-                .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-            let table = parse_manifest_table(&content)
-                .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
-            if table_has_verus_verify(&table) {
-                let name = table_package_name(&table).ok_or_else(|| {
-                    format!("missing package name in `{}`", manifest_path.display())
-                })?;
-                names.insert(name);
-            }
+        let content = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
+        let table = parse_manifest_table(&content)
+            .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        if table_has_verus_verify(&table) {
+            let name = table_package_name(&table)
+                .ok_or_else(|| format!("missing package name in `{}`", manifest_path.display()))?;
+            names.insert(name);
         }
     }
     let xtask_manifest = repo_root.join("xtask/Cargo.toml");
@@ -671,7 +663,7 @@ fn scan_rust_file_hygiene(
     }
 
     let mut included = Vec::new();
-    let parent_dir = file.parent().unwrap_or_else(|| Path::new(""));
+    let parent_dir = file.parent().unwrap_or(Path::new(""));
     let manifest_dir = find_crate_manifest_dir(file, repo_root);
     let (path_attr_dir, submod_dir) = module_search_dirs(file, flags.is_path_attr_mod);
     let ctx = IncludeScanContext {
@@ -884,7 +876,7 @@ pub(crate) fn find_rust_hygiene_violations(source: &str) -> Result<Vec<String>, 
 fn flatten_use_tree_for_namespaces(
     tree: &syn::UseTree,
     prefix: &[String],
-    out: &mut Vec<(Vec<String>, Option<String>)>,
+    out: &mut Vec<(Vec<String>, String)>,
 ) {
     match tree {
         syn::UseTree::Path(node) => {
@@ -898,8 +890,8 @@ fn flatten_use_tree_for_namespaces(
             if name != "self" {
                 full.push(name.clone());
             }
-            if !full.is_empty() {
-                let local = if name == "self" { full.last().cloned() } else { Some(name) };
+            if let Some(last) = full.last() {
+                let local = if name == "self" { last.clone() } else { name };
                 out.push((full, local));
             }
         }
@@ -914,7 +906,7 @@ fn flatten_use_tree_for_namespaces(
                 full.push(name);
             }
             if !full.is_empty() {
-                out.push((full, Some(alias)));
+                out.push((full, alias));
             }
         }
         syn::UseTree::Glob(_) => {}
@@ -926,7 +918,7 @@ fn flatten_use_tree_for_namespaces(
     }
 }
 
-fn collect_namespace_bindings(stream: TokenStream, out: &mut Vec<(Vec<String>, Option<String>)>) {
+fn collect_namespace_bindings(stream: TokenStream, out: &mut Vec<(Vec<String>, String)>) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut i = 0;
     while i < tokens.len() {
@@ -959,7 +951,7 @@ fn collect_namespace_bindings(stream: TokenStream, out: &mut Vec<(Vec<String>, O
                     {
                         let alias = unraw_ident(alias_ident);
                         if alias != "_" {
-                            out.push((vec![unraw_ident(&ext.ident)], Some(alias)));
+                            out.push((vec![unraw_ident(&ext.ident)], alias));
                         }
                     }
                     i = end + 1;
@@ -989,10 +981,8 @@ fn collect_verus_namespaces(
     namespaces.extend(inherited_namespaces.iter().cloned());
     loop {
         let prev_len = namespaces.len();
-        for (path, local) in &bindings {
-            if path.iter().any(|seg| namespaces.contains(seg))
-                && let Some(alias) = local
-            {
+        for (path, alias) in &bindings {
+            if path.iter().any(|seg| namespaces.contains(seg)) {
                 namespaces.insert(alias.clone());
             }
         }
@@ -1726,3 +1716,7 @@ pub(crate) fn contains_identifier_word(haystack: &str, needle: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/hygiene.rs"]
+mod tests;
