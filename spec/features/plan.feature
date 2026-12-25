@@ -4,11 +4,11 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
 
     @PLAN-01
     Scenario: Plan domain wrappers and closed sets enforce bounds and wire values
-      Given bounded plan YAML, TaskId, title, description, branch, worktree path, and assignee inputs
-      And closed sets TaskStatus, PlanFilter, and PlanStepKind
-      When domain construction and closed-set parsing run
+      Given bounded PlanYaml (1..=1_048_576 untrimmed UTF-8 bytes), TaskId (1..=128 trimmed ASCII letters, digits, "-", "_", ".", "/"), TaskTitle, TaskBranch, and TaskAssignee (1..=256 trimmed printable single-line bytes), TaskWorktreePath (1..=1024 trimmed printable single-line bytes), TaskDescription (1..=16_384 trimmed UTF-8 bytes permitting escaped control characters), MaxTaskTries (1..=8, default 3), and TaskAttempt (map-only JSON)
+      And closed sets TaskStatus (pending, active, completed, error), PlanFilter (all, runnable, pending_only), and PlanStepKind (plan_fork, task, gate, gate_pass, plan_join)
+      When domain construction, JSON decoding, and closed-set parsing run
       Then valid inputs normalize and succeed within byte and alphabet bounds
-      And empty, oversized, or disallowed inputs fail closed
+      And empty, oversized, disallowed, or positional-array TaskAttempt inputs fail closed
       And every closed-set variant round-trips across wire strings and indices
 
   Rule: TaskGraph enforces strict acyclic task invariants and subgraph filtering
@@ -18,20 +18,21 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
       Given task lists containing duplicate TaskId values, self-dependencies, duplicate dependencies, unknown dependencies, or a dependency cycle
       When TaskGraph validation runs on each task list
       Then validation fails closed with the matching typed TaskGraph rejection
+      And cycle rejections report participating TaskId values in sorted lexicographical order
 
     @PLAN-03
     Scenario: TaskGraph filtering extracts deterministic All, Runnable, and PendingOnly subgraphs
       Given a validated TaskGraph with Completed, Active, Pending, and Error tasks connected by dependencies
       When TaskGraph filtering runs for All, Runnable, and PendingOnly
-      Then All retains every PlanTask and every dependency
-      And Runnable retains Active and Pending tasks whose prerequisites are Completed or Runnable while excluding Error-blocked tasks
-      And PendingOnly retains Pending tasks whose prerequisites are Completed or PendingOnly while excluding Active-blocked and Error-blocked tasks
+      Then All retains every PlanTask and every dependency in Kahn lexicographical TaskId min-heap topological order
+      And Runnable retains Active and Pending tasks whose prerequisites are Completed or Runnable while stripping Completed prerequisites and excluding Error-blocked tasks
+      And PendingOnly retains Pending tasks whose prerequisites are Completed or PendingOnly while stripping Completed prerequisites and excluding Active-blocked and Error-blocked tasks
 
   Rule: Pure-Rust YAML parsing enforces the strict dag-chart plan schema
 
     @PLAN-04
     Scenario: Plan YAML parsing parses valid dag-chart YAML and fails closed on invalid input
-      Given valid YAML containing an optional single leading UTF-8 BOM, plain, single-quoted, double-quoted, block, and optional null scalars plus trailing-comma and multi-line inline "depends_on", "decision", "error", "evidence", Git revisions, and "git_prerequisites"
+      Given valid YAML parsed from PlanYaml or string input containing an optional single leading UTF-8 BOM, plain, single-quoted, double-quoted (including escaped C0, DEL, C1, and Unicode line separators in TaskDescription), next-line indented scalars and flow sequences, literal and folded block scalars with explicit indentation indicators, optional null tokens, trailing-comma and multi-line inline "depends_on", "decision", "error", "evidence", 40-hex SHA-1 and 64-hex SHA-256 Git revisions, and "git_prerequisites"
       And invalid YAML missing "tasks" or containing duplicate top-level "tasks" keys, raw Unicode line separators, null required fields, unknown fields, duplicate fields, malformed nested decision or prerequisite blocks, or syntax errors
       When plan YAML parsing runs on each document
       Then valid YAML produces a topologically ordered TaskGraph preserving all PlanTask execution fields while mapping optional YAML null tokens to absence and validating auxiliary dag-chart metadata
@@ -43,7 +44,7 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
     Scenario: Single-root single-leaf diamond TaskGraph compiles with zero synthetic transitions
       Given a diamond TaskGraph with one root, two parallel middle tasks, and one join leaf
       When TaskGraph compilation runs with PlanFilter All
-      Then CompiledPlan builds a validated WorkflowNet with 6 places, 4 transitions, and zero synthetic fork or join transitions
+      Then CompiledPlan builds a validated WorkflowNet with 6 places, 4 transitions in topological order, and zero synthetic fork or join transitions
       And every internal dependency edge owns a dedicated Place guaranteeing ConflictsResolved
       And the join leaf reads its Dependency input ports in declared "depends_on" order
 
@@ -51,16 +52,16 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
     Scenario: Multi-root multi-leaf TaskGraph inserts PlanFork and PlanJoin with deterministic bindings
       Given a TaskGraph with multiple roots and multiple leaves
       When TaskGraph compilation runs with PlanFilter All
-      Then CompiledPlan inserts a synthetic PlanFork and a synthetic PlanJoin on their reserved capability identifiers
-      And every atomic Transition CapabilityId maps 1:1 to a TaskBinding with deterministic canonical topological IDs
+      Then CompiledPlan records its PlanFilter and inserts synthetic PlanFork (CAP_PLAN_FORK = 1) and PlanJoin (CAP_PLAN_JOIN = 2)
+      And every atomic Transition CapabilityId and TransitionId maps 1:1 to a role-discriminated TaskBindingBody (PlanFork, Task(BoundTask), Gate(BoundGate), GatePass(BoundGatePass), PlanJoin(JoinedLeaves)) in canonical Kahn lexicographical TaskId topological order
       And each TaskBinding PlanStepKind distinguishes synthetic PlanFork and PlanJoin transitions from Task transitions
 
     @PLAN-07
     Scenario: Compilation rejects empty subgraphs and Petri capacity overflows fail-closed
-      Given a TaskGraph with zero matching tasks under PlanFilter Runnable and oversized task inputs exceeding PetriNet capacity bounds
+      Given a TaskGraph with zero matching tasks under PlanFilter Runnable and oversized task inputs exceeding PetriNet capacity bounds (MAX_PLAN_TASKS = 1024, PETRI_MAX_TRANSITIONS = 1024, MAX_COMPILED_PLAN_TICKS = 4097)
       When TaskGraph compilation runs on each case
       Then empty subgraphs fail with an empty-subgraph rejection
-      And oversized inputs fail closed with place, transition, input-port, or output-port limit rejections
+      And oversized inputs fail closed across the closed 8-variant CompileError with port limits validated in topological emission order (PlanFork, then tasks, then PlanJoin)
 
   Rule: Live repository plan.yaml compiles and executes end-to-end
 
@@ -107,9 +108,9 @@ Feature: Plan YAML to Validated WorkflowNet Compilation
     @PLAN-12
     Scenario: Gate-loop compilation unrolls each PlanTask into bounded acyclic work, external gate, and gate-pass Transitions
       Given an acyclic TaskGraph with dependent PlanTasks and a bounded MaxTaskTries ceiling
-      When TaskGraph compilation runs in GateLoop CompileMode
-      Then each PlanTask compiles into strictly acyclic statically unrolled tries from 1 up to MaxTaskTries
-      And each try assigns disjoint CapabilityIds across work (1001..=2024), external gate (2025..=3048), and synthetic gate-pass (3049..=4072) bindings
-      And each work Transition routes outcome 1 to its try's external gate Transition while unmatched outcomes never enable the gate or dependent PlanTasks
-      And each external gate Transition routes outcome 1 through its synthetic gate-pass Transition to the task exit Place and routes outcome 2 to the next try's work Transition when tries remain
+      When TaskGraph compilation runs with GateLoop CompileMode carrying MaxTaskTries
+      Then each PlanTask compiles into 3 * MaxTaskTries transitions and 2 * MaxTaskTries internal places across strictly acyclic statically unrolled tries from 1 up to MaxTaskTries
+      And each try assigns disjoint CapabilityIds across work (1001..=2024), external gate (2025..=3048), and synthetic gate-pass (3049..=4072) bindings carrying TaskAttempt metadata distinguishing the first try from retries
+      And each work Transition routes WORK_DONE_GUARD (1) to its try's external gate Transition while unmatched outcomes never enable the gate or dependent PlanTasks
+      And each external gate Transition writes to a shared per-try gate-output Place feeding both its synthetic gate-pass Transition (GATE_PASS_GUARD = 1) to the task exit Place and the next try's work Transition (GATE_FAIL_GUARD = 2) when tries remain
       And exhausting MaxTaskTries without a gate pass leaves no retry arc so execution halts without unblocking dependent PlanTasks
