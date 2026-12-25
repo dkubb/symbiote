@@ -51,6 +51,28 @@ or specialized mirror, bridged to runtime code via tests and DST).
     `dkubb/verin` (`docs/verification.md`).
 - **Rust standard library and `vstd`:** Standard Verus runtime and `alloc`
     specifications.
+- **Self-hosted FIPS 180-4 SHA-256 (`crates/symbiote-kernel/src/sha256.rs`):**
+    Pure-Rust, `#![forbid(unsafe_code)]`, zero-dependency SHA-256
+    implementation (~194 lines) used strictly for non-secret content-addressed
+    artifact integrity (`ArtifactDigest`) and validated against NIST FIPS 180-4
+    golden vectors plus incremental/chunking property tests.
+    - **Build-vs-depend rationale:** `symbiote-kernel` is a Tier 1
+        Verus-verified crate whose runtime dependencies are limited to Tier 0
+        crates, `verin`, and `thiserror`. Self-hosting FIPS 180-4 avoids
+        pulling `sha2`'s transitive dependency tree (`digest`,
+        `generic-array`/`hybrid-array`, `typenum`, `cpufeatures`) and optional
+        `unsafe` SIMD/assembly backends while keeping 100.00% 4-axis coverage
+        and `#![forbid(unsafe_code)]` verifiable directly inside
+        `symbiote-kernel`. Because SHA-256 here has zero secret key material,
+        zero protocol negotiation, and a fixed NIST specification, the audit
+        surface is small and static.
+    - `origin_task`: `T-SECURITY-CRYPTO-ARTIFACT-DIGEST` (ownership rationale
+        recorded in `T-DOC-CRYPTO-PROVENANCE-AND-GLOSSARY-SCOPE`).
+    - `Revisit when:` Symbiote requires keyed or stateful cryptography (HMAC,
+        AEAD, or asymmetric signatures), software SHA-256 becomes a profiled
+        bottleneck on large artifacts, or an audited `#![forbid(unsafe_code)]`
+        crate provides FIPS 180-4 SHA-256 without widening `symbiote-kernel`'s
+        TCB or weakening `#![forbid(unsafe_code)]`.
 - **No additional local TCB escapes** are recorded at this time.
 
 ## 4. Test Execution
@@ -164,7 +186,9 @@ cryptographic collision-resistant integrity checks across `symbiote-kernel` and
     - Emits explicitly labeled `sha256:<64-lowercase-hex>` digests computed by
         a pure-Rust, `#![forbid(unsafe_code)]`, zero-dependency FIPS 180-4
         SHA-256 implementation in `crates/symbiote-kernel/src/sha256.rs`
-        validated against NIST FIPS 180-4 golden vectors.
+        validated against NIST FIPS 180-4 golden vectors (see Section 3 for the
+        build-vs-depend ownership rationale and `Revisit when:` trigger versus
+        external crates such as `sha2`).
     - Provides 256-bit collision resistance and second-preimage resistance for
         content-addressed prompt artifacts, standing instructions, and
         `ProducerDescriptor` payloads incorporating untrusted plan text or
