@@ -138,9 +138,10 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
       # Enforces strict 100.00% 4-axis (regions, functions, lines, branches)
-      # coverage across both the workspace and standalone `xtask`.
-      - name: Run cargo xtask coverage
-        run: cargo xtask coverage
+      # fixed-suite coverage (excluding property tests) across both the
+      # workspace and standalone `xtask`.
+      - name: Run cargo xtask coverage --fixed
+        run: cargo xtask coverage --fixed
       - name: Print uncovered lines on coverage failure
         if: failure()
         run: |

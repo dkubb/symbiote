@@ -1579,6 +1579,63 @@ mod cli_worker_port {
         }
 
         #[test]
+        fn sweep_stale_schema_entries_preserves_live_other_pid_directories() {
+            use std::collections::BTreeMap;
+            use std::fs;
+            use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+            use super::super::super::{
+                CODEX_SCHEMA_DIR_PREFIX, SchemaSweepStats, sweep_stale_schema_entries,
+            };
+
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let root = std::env::temp_dir().join(format!(
+                "symbiote-cli-sweep-live-pid-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            assert!(fs::create_dir_all(&root).is_ok());
+
+            let live_one_name = format!("{CODEX_SCHEMA_DIR_PREFIX}42-1");
+            let live_two_name = format!("{CODEX_SCHEMA_DIR_PREFIX}42-2");
+            let live_one_dir = root.join(&live_one_name);
+            let live_two_dir = root.join(&live_two_name);
+            assert!(fs::create_dir(&live_one_dir).is_ok());
+            assert!(fs::create_dir(&live_two_dir).is_ok());
+
+            let mut entries = vec![
+                Ok((live_one_name.into(), live_one_dir.clone())),
+                Ok((live_two_name.into(), live_two_dir.clone())),
+            ]
+            .into_iter();
+            let mut probes = Vec::new();
+            let mut cache = BTreeMap::new();
+            let mut stats = SchemaSweepStats::default();
+
+            let hit_eof = sweep_stale_schema_entries(
+                &mut entries,
+                1,
+                16,
+                &mut |pid| {
+                    probes.push(pid.as_u32());
+                    Ok(false)
+                },
+                &mut cache,
+                &mut stats,
+            );
+
+            assert!(hit_eof);
+            assert_eq!(probes, [42], "second entry for the same live PID must hit cache");
+            assert_eq!(stats.scanned, 2);
+            assert_eq!(stats.inspected, 2);
+            assert_eq!(stats.removed, 0);
+            assert!(live_one_dir.exists(), "live foreign PID directory must not be removed");
+            assert!(live_two_dir.exists(), "cached live foreign PID directory must not be removed");
+
+            drop(fs::remove_dir_all(&root));
+        }
+
+        #[test]
         fn sweep_stale_schema_dirs_with_cursor_returns_empty_stats_when_mutex_is_poisoned() {
             use std::sync::Arc;
             use std::thread;

@@ -726,8 +726,36 @@ mod child_stdin_stream {
         proptest! {
             #[test]
             fn writes_arbitrary_ascii_payload(body in "[a-z0-9]{1,24}") {
-                let stream = ChildStdinStream::from_writer(Vec::<u8>::new(), body.into_bytes());
-                prop_assert!(stream.is_ok());
+                use std::sync::{Arc, Mutex};
+
+                struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+                impl std::io::Write for SharedBuf {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        let mut guard =
+                            self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+
+                let expected = body.into_bytes();
+                let written = Arc::new(Mutex::new(Vec::new()));
+                let stream =
+                    ChildStdinStream::from_writer(SharedBuf(Arc::clone(&written)), expected.clone());
+                let finished = matches!(
+                    stream.map(ChildStdinStream::into_slot),
+                    Ok(super::super::super::streams::StreamSlot::Pending { rx, .. })
+                        if matches!(rx.recv(), Ok(Ok(())))
+                );
+                prop_assert!(finished);
+                let actual = written
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                prop_assert_eq!(actual, expected);
             }
         }
     }

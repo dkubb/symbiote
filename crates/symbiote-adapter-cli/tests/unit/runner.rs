@@ -1162,8 +1162,33 @@ mod child_stdin_stream {
 
         #[test]
         fn spawns_background_writer_for_payload() {
-            let writer_stream = ChildStdinStream::from_writer(std::io::sink(), b"abc".to_vec());
-            assert!(writer_stream.is_ok());
+            use std::sync::{Arc, Mutex};
+
+            struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for SharedBuf {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    let mut guard =
+                        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let writer_stream =
+                ChildStdinStream::from_writer(SharedBuf(Arc::clone(&written)), b"abc".to_vec());
+            assert!(matches!(
+                writer_stream.map(ChildStdinStream::into_slot),
+                Ok(super::super::super::streams::StreamSlot::Pending { rx, .. })
+                    if matches!(rx.recv(), Ok(Ok(())))
+            ));
+            assert_eq!(
+                written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_slice(),
+                b"abc"
+            );
         }
     }
 

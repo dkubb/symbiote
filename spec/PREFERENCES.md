@@ -175,12 +175,12 @@ or Verus gates over time. Every ratified entry carries structured provenance
        tests continue discovering new bugs.
     - `origin_task`: `T-TEST-DETERMINISTIC-COVERAGE-HARDENING` (corrected in
       `T-DOC-PER-SUITE-COVERAGE-PREFERENCES`).
-    - `enforcement_owner`: `cargo xtask coverage` combined-suite 100.00% 4-axis
-      gate (`active`), per-suite `cargo xtask coverage` modes (`--fixed`,
-      `--property`, `--suite`) paired with `xtask verify`
-      (`check_proptest_module_isolation`) (`active`), per-function
-      `cargo xtask rti` (`active`), `prose/rubric` (`active`), fixed-suite
-      100.00% CI enforcement (`planned (T-CI-ENFORCE-FIXED-SUITE-COVERAGE)`),
+    - `enforcement_owner`: `cargo xtask coverage --fixed` 100.00% 4-axis CI
+      Coverage Gate in `.github/workflows/ci.yml` (`active`), per-suite
+      `cargo xtask coverage` modes (`--fixed`, `--property`, `--suite`) paired
+      with `xtask verify` (`check_proptest_module_isolation`) (`active`),
+      combined-suite `cargo xtask coverage` 100.00% 4-axis gate (`active`),
+      per-function `cargo xtask rti` (`active`), `prose/rubric` (`active`),
       and property-suite seed-0 floor and 100.00% burndown
       (`planned (T-TEST-PROPERTY-COVERAGE-100-BURNDOWN)`).
     - `Revisit when:` `cargo xtask coverage` enforces both the fixed-test suite
