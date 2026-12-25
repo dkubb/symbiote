@@ -1254,3 +1254,39 @@ esac
         Ok(())
     }
 }
+
+#[test]
+fn floor_selectors_dispatch_combined_fixed_and_property_suites() {
+    use super::{
+        WORKSPACE_PROPERTY_COVERAGE_FLOOR, WORKSPACE_PROPERTY_COVERAGE_SLACK_CAP,
+        XTASK_PROPERTY_COVERAGE_FLOOR, XTASK_PROPERTY_COVERAGE_SLACK_CAP,
+        workspace_floor_for_suite, xtask_floor_for_suite,
+    };
+
+    for suite in [CoverageSuite::Combined, CoverageSuite::Fixed] {
+        assert_eq!(
+            workspace_floor_for_suite(suite),
+            ("WORKSPACE_COVERAGE_FLOOR", WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP)
+        );
+        assert_eq!(
+            xtask_floor_for_suite(suite),
+            ("XTASK_COVERAGE_FLOOR", XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP)
+        );
+    }
+    assert_eq!(
+        workspace_floor_for_suite(CoverageSuite::Property),
+        (
+            "WORKSPACE_PROPERTY_COVERAGE_FLOOR",
+            WORKSPACE_PROPERTY_COVERAGE_FLOOR,
+            WORKSPACE_PROPERTY_COVERAGE_SLACK_CAP,
+        )
+    );
+    assert_eq!(
+        xtask_floor_for_suite(CoverageSuite::Property),
+        (
+            "XTASK_PROPERTY_COVERAGE_FLOOR",
+            XTASK_PROPERTY_COVERAGE_FLOOR,
+            XTASK_PROPERTY_COVERAGE_SLACK_CAP,
+        )
+    );
+}

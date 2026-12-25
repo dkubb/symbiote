@@ -32,6 +32,33 @@ pub const WORKSPACE_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0
 /// (`T-TEST-COVERAGE-100-BURNDOWN`).
 pub const XTASK_COVERAGE_FLOOR: CoverageFloor = CoverageFloor::from_limits(0, 0, 0, 0);
 
+/// Checked-in 4-axis workspace `--property` (`PROPTEST_RNG_SEED=0`) coverage
+/// regression floor on Linux (`T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
+///
+/// Ratchet these missed-count limits downward crate by crate toward zero.
+#[cfg(target_os = "linux")]
+pub const WORKSPACE_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
+    CoverageFloor::from_limits(11_350, 1_550, 11_050, 1_960);
+
+/// Checked-in 4-axis workspace `--property` (`PROPTEST_RNG_SEED=0`) coverage
+/// regression floor on non-Linux hosts (measured baseline at `8f7b17e0f`:
+/// 10,979 regions, 1,501 functions, 10,660 lines, 1,853 branches missed;
+/// tracked in `T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
+///
+/// Ratchet these missed-count limits downward crate by crate toward zero.
+#[cfg(not(target_os = "linux"))]
+pub const WORKSPACE_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
+    CoverageFloor::from_limits(10_990, 1_510, 10_670, 1_860);
+
+/// Checked-in 4-axis standalone `xtask` `--property` (`PROPTEST_RNG_SEED=0`)
+/// coverage regression floor (measured baseline at `15860787c`: 19,786 regions,
+/// 1,625 functions, 18,071 lines, 4,690 branches missed; tracked in
+/// `T-TEST-PROPERTY-COVERAGE-100-BURNDOWN`).
+///
+/// Ratchet these missed-count limits downward toward zero.
+pub const XTASK_PROPERTY_COVERAGE_FLOOR: CoverageFloor =
+    CoverageFloor::from_limits(19_830, 1_640, 18_120, 4_710);
+
 /// Maximum allowed slack below [`WORKSPACE_COVERAGE_FLOOR`] before
 /// `cargo xtask coverage --floor` fails and requires ratcheting the floor down.
 ///
@@ -47,6 +74,46 @@ pub const WORKSPACE_COVERAGE_SLACK_CAP: CoverageSlackCap =
 /// `7/5/8/8`, which passes comfortably inside `30/12/30/20`.
 pub const XTASK_COVERAGE_SLACK_CAP: CoverageSlackCap =
     CoverageSlackCap::from_limits(30, 12, 30, 20);
+
+/// Maximum allowed slack below [`WORKSPACE_PROPERTY_COVERAGE_FLOOR`] before
+/// `cargo xtask coverage --property --floor` requires ratcheting the floor down.
+pub const WORKSPACE_PROPERTY_COVERAGE_SLACK_CAP: CoverageSlackCap =
+    CoverageSlackCap::from_limits(60, 20, 60, 25);
+
+/// Maximum allowed slack below [`XTASK_PROPERTY_COVERAGE_FLOOR`] before
+/// `cargo xtask coverage --property --floor` requires ratcheting the floor down.
+pub const XTASK_PROPERTY_COVERAGE_SLACK_CAP: CoverageSlackCap =
+    CoverageSlackCap::from_limits(60, 20, 60, 25);
+
+const fn workspace_floor_for_suite(
+    suite: CoverageSuite,
+) -> (&'static str, CoverageFloor, CoverageSlackCap) {
+    match suite {
+        CoverageSuite::Combined | CoverageSuite::Fixed => {
+            ("WORKSPACE_COVERAGE_FLOOR", WORKSPACE_COVERAGE_FLOOR, WORKSPACE_COVERAGE_SLACK_CAP)
+        }
+        CoverageSuite::Property => (
+            "WORKSPACE_PROPERTY_COVERAGE_FLOOR",
+            WORKSPACE_PROPERTY_COVERAGE_FLOOR,
+            WORKSPACE_PROPERTY_COVERAGE_SLACK_CAP,
+        ),
+    }
+}
+
+const fn xtask_floor_for_suite(
+    suite: CoverageSuite,
+) -> (&'static str, CoverageFloor, CoverageSlackCap) {
+    match suite {
+        CoverageSuite::Combined | CoverageSuite::Fixed => {
+            ("XTASK_COVERAGE_FLOOR", XTASK_COVERAGE_FLOOR, XTASK_COVERAGE_SLACK_CAP)
+        }
+        CoverageSuite::Property => (
+            "XTASK_PROPERTY_COVERAGE_FLOOR",
+            XTASK_PROPERTY_COVERAGE_FLOOR,
+            XTASK_PROPERTY_COVERAGE_SLACK_CAP,
+        ),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CoverageConfig {
@@ -276,10 +343,22 @@ fn run_with_cargo(
 
     let json = run_command_stdout(repo_root, &report_spec)?;
     let (totals, uncovered) = parse_llvm_cov_report(&json)?;
-    let report_text = append_uncovered_files(format_report(totals, config, &toolchain), &uncovered);
+    let (ws_floor_name, ws_floor, ws_slack) = workspace_floor_for_suite(config.suite);
+    let report_text = append_uncovered_files(
+        format_report_for(
+            "WORKSPACE COVERAGE SUMMARY",
+            ws_floor_name,
+            totals,
+            config,
+            &toolchain,
+            ws_floor,
+        ),
+        &uncovered,
+    );
     out.write_all(report_text.as_bytes())
         .map_err(|err| format!("failed to write coverage report: {err}"))?;
-    let workspace_gate = evaluate_gate(totals, config.mode);
+    let workspace_gate =
+        evaluate_gate_for("workspace", ws_floor_name, totals, config.mode, ws_floor, ws_slack);
 
     let xtask_gate = if repo_root.join("xtask/Cargo.toml").is_file() {
         let (x_clean, x_test, x_report) = build_xtask_command_specs_with(
@@ -292,27 +371,21 @@ fn run_with_cargo(
         run_command_spec(repo_root, &x_test)?;
         let x_json = run_command_stdout(repo_root, &x_report)?;
         let (x_totals, x_uncovered) = parse_llvm_cov_report(&x_json)?;
+        let (x_floor_name, x_floor, x_slack) = xtask_floor_for_suite(config.suite);
         let x_report_text = append_uncovered_files(
             format_report_for(
                 "XTASK COVERAGE SUMMARY",
-                "XTASK_COVERAGE_FLOOR",
+                x_floor_name,
                 x_totals,
                 config,
                 &toolchain,
-                XTASK_COVERAGE_FLOOR,
+                x_floor,
             ),
             &x_uncovered,
         );
         out.write_all(x_report_text.as_bytes())
             .map_err(|err| format!("failed to write xtask coverage report: {err}"))?;
-        evaluate_gate_for(
-            "xtask",
-            "XTASK_COVERAGE_FLOOR",
-            x_totals,
-            config.mode,
-            XTASK_COVERAGE_FLOOR,
-            XTASK_COVERAGE_SLACK_CAP,
-        )
+        evaluate_gate_for("xtask", x_floor_name, x_totals, config.mode, x_floor, x_slack)
     } else {
         Ok(())
     };
@@ -406,10 +479,12 @@ fn parse_args(extra_args: &[String]) -> Result<CoverageConfig, String> {
     })
 }
 
+#[cfg(test)]
 fn evaluate_gate(totals: CoverageTotals, mode: CoverageMode) -> Result<(), String> {
     evaluate_gate_with_floor(totals, mode, WORKSPACE_COVERAGE_FLOOR)
 }
 
+#[cfg(test)]
 fn evaluate_gate_with_floor(
     totals: CoverageTotals,
     mode: CoverageMode,
@@ -418,6 +493,7 @@ fn evaluate_gate_with_floor(
     evaluate_gate_with_floor_and_slack(totals, mode, floor, WORKSPACE_COVERAGE_SLACK_CAP)
 }
 
+#[cfg(test)]
 fn evaluate_gate_with_floor_and_slack(
     totals: CoverageTotals,
     mode: CoverageMode,
@@ -525,6 +601,7 @@ fn evaluate_gate_for(
     }
 }
 
+#[cfg(test)]
 fn format_report(
     totals: CoverageTotals,
     config: CoverageConfig,
@@ -533,6 +610,7 @@ fn format_report(
     format_report_with_floor(totals, config, toolchain, WORKSPACE_COVERAGE_FLOOR)
 }
 
+#[cfg(test)]
 fn format_report_with_floor(
     totals: CoverageTotals,
     config: CoverageConfig,
