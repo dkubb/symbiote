@@ -103,7 +103,10 @@ or specialized mirror, bridged to runtime code via tests and DST).
     `cargo llvm-cov nextest --workspace --all-targets --branch --no-report`
     under the pinned nightly toolchain (`nightly-2026-12-09`) with default
     workspace features and gates all four axes (regions, functions, lines,
-    branches). Because `symbiote-atlas`'s `routing` feature is non-default,
+    branches); `.github/workflows/ci.yml` enforces
+    `cargo xtask coverage --fixed` (excluding all `proptests::` tests) at
+    100.00% on all four axes across the workspace and standalone `xtask`.
+    Because `symbiote-atlas`'s `routing` feature is non-default,
     `crates/symbiote-atlas/src/action.rs`,
     `crates/symbiote-atlas/src/routing.rs`, and
     `crates/symbiote-atlas/src/sdlc.rs` are excluded from the default-feature
