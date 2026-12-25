@@ -463,21 +463,50 @@ or Verus gates over time. Every ratified entry carries structured provenance
       pre-context planning) (`active`).
     - `Revisit when:` `dag-chart` adds an automated priority ranker or
       `atomic-changes` revises its canonical verb order.
-- **Explicit merge commits for parallel task branches (`dag-chart` topology):**
-    When parallel task branches are integrated, join them with explicit merge
-    commits (as `dag-chart` recommends) instead of rebasing independent streams
-    into a single linear history. Any task that depends on multiple
-    prerequisites starts its branch from an explicit merge commit of those
-    prerequisite branches (first parent `main`, remaining parents the
-    prerequisite branch heads), then builds its commits on top. Single-stream
-    PRs may stay linear; publish verified heads by fast-forwarding via
-    `cargo xtask merge-pr` and never rewrite already-published history.
-    - `origin_task`: `T-SDLC-PARALLEL-MERGE-AND-FAULT-ASSERTION`.
-    - `enforcement_owner`: `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
-      `skills/symbiote-sdlc/references/gates.md`) and `cargo xtask merge-pr`
-      (`active`).
-    - `Revisit when:` `dag-chart` integration tooling mechanically enforces
-      multi-parent merge ancestry on PR submission.
+- **Minimal-DAG merge topology and ancestor-gated pipelined CI (`dag-chart`
+    topology):** Preserve the minimal task DAG across arbitrary base branches
+    (`main -> child -> grandchild`). Define **already-published history** as
+    commits on `main` or another shared base branch — never commits on an
+    unmerged PR branch — and never rewrite already-published history:
+    1. **Zero redundant merge nodes and zero foxtrot merges:** When integrating
+       `feature_head` into target `base_ref` at `base_oid = origin/<base>`, if
+       `base_oid` is already an ancestor of `feature_head` (`base_ref` did not
+       move), fast-forward `base_ref` directly to `feature_head` with no merge
+       commit, and fail closed if `HEAD` or any commit in the range is a
+       redundant merge whose parents are already ancestor-comparable. If
+       `base_ref` and `feature_head` diverged (or when joining two or more
+       prerequisite branches), require `HEAD` to be a genuine non-redundant
+       local merge commit with exact parent order `[base_oid, feature_head]`
+       (`parent_1 == base_oid`, `parent_2 == feature_head`, neither an
+       ancestor of the other; never GitHub UI merge commits and never reversed
+       foxtrot merges). If `origin/<base>` moves while CI runs, reset the
+       integration branch to the new `base_oid` and re-merge the original
+       `feature_head` rather than stacking merge-on-merge.
+    1. **Permitted rebasing on unmerged PR branches:** Permit rebasing an
+       unmerged PR branch (1) to fold a CI fix directly into the commit that
+       caused it (reproduce, find the owning commit, fix it there, rebase the
+       later commits and dependent unmerged branches, push with
+       `--force-with-lease`, and repeat until green — never add fix-up commits
+       on top of a failing commit), (2) to reduce overall diff size, or (3) to
+       rewrite unshared `[WIP]` checkpoints into atomic commits.
+    1. **Ancestor-gated pipelined CI:** Run gates on branch `HEAD` on push.
+       Forbid pushing new commits onto a branch whose parent build is failing;
+       permit pushing new commits while a parent build is still running
+       (`.github/workflows/ci.yml` cancels the superseded in-progress PR run
+       via `cancel-in-progress`). Never treat `cancelled` as passed on its own
+       (and never accept `cancelled` on `origin/<base>`); accept a cancelled
+       run on an intermediate ancestor commit strictly inside `base..HEAD` only
+       when a later commit containing it (`HEAD`) passed all required checks
+       (including that check). Any real failure or still-running ancestor build
+       always blocks merging.
+    - `origin_task`: `T-SDLC-PARALLEL-MERGE-AND-FAULT-ASSERTION` (expanded in
+      `T-SDLC-DAG-MERGE-TOPOLOGY-AND-ANCESTOR-CI`).
+    - `enforcement_owner`: `cargo xtask merge-pr` (fail-closed topology,
+      parent-order, ancestor-build, and unchanged-base verification) and
+      `prose/rubric` (`skills/symbiote-sdlc/SKILL.md`,
+      `skills/symbiote-sdlc/references/gates.md`) (`active`).
+    - `Revisit when:` `dag-chart` integration tooling enforces minimal-DAG
+      merge ancestry and ancestor-gated CI across all branches natively.
 - **Preferred bug-fix shape (tighter type over runtime check):** Prefer fixing
     a bug by tightening the type, closed enum, typestate, or Verus invariant so
     the buggy state fails to compile rather than layering a runtime guard onto

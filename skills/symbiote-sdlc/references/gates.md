@@ -59,20 +59,51 @@ Rules:
   parallel streams) and push `<head_sha>:refs/heads/<base>` **before** deleting
   the remote staging branch so GitHub automatically marks the PR as `Merged`
   and links `#N` on base-branch commits without rewriting SHAs or triggering
-  duplicate CI runs. If CI fails on a staging branch, reproduce the failure,
-  fold the fix into the commit that introduced the defect, rebase downstream
-  branches, and `--force-with-lease` push until green before fast-forwarding
-  the base branch.
-- **Explicit merge commits for parallel task branches (`dag-chart` topology)**:
-  when integrating parallel task branches, join them with explicit merge
-  commits (matching `dag-chart`'s recommended workflow) instead of rebasing
-  independent streams into one linear history. Start any task with multiple
-  prerequisites from an explicit merge commit whose first parent is the chosen
-  `main` commit and whose remaining parents are the prerequisite branch heads,
-  then build task commits on top. Single-stream PRs may stay linear; publish
-  via `cargo xtask merge-pr` fast-forward (which preserves explicit merge
-  commits on `main` without rewriting SHAs), and never rewrite existing
-  published history.
+  duplicate CI runs. If CI fails on an unmerged PR branch, reproduce the
+  failure, find the owning commit that caused it, fix it there, rebase the later
+  commits and dependent unmerged branches, push with `--force-with-lease`, and
+  repeat until green before fast-forwarding the base branch (never add fix-up
+  commits on top of a failing commit).
+- **Minimal-DAG merge topology (`dag-chart` alignment)**: across arbitrary base
+  branches (`main -> child -> grandchild`), preserve minimal non-redundant DAG
+  history without rewriting **already-published history** (commits on `main` or
+  another shared base branch, not commits on an unmerged PR branch):
+    - When `base_oid = origin/<base>` is already an ancestor of `feature_head`
+      (base did not move), fast-forward directly to `feature_head` with no
+      merge commit; fail closed on redundant merge commits where one parent is
+      already an ancestor of another.
+    - When `base_ref` and `feature_head` diverged (or when joining two or more
+      prerequisite branches), require `HEAD` to be a genuine non-redundant
+      local merge commit with exact parent order `[base_oid, feature_head]`
+      (`parent_1 == base_oid`, `parent_2 == feature_head`, neither parent an
+      ancestor of the other; never GitHub UI merge commits and never reversed
+      foxtrot merges). If `origin/<base>` moves while CI runs, reset the
+      integration branch to the new `base_oid` and re-merge the original
+      `feature_head` rather than stacking merge-on-merge.
+    - Permit rebasing an unmerged PR branch to fold a CI fix into the commit
+      that caused it (reproduce, find the owning commit, fix it there, rebase
+      the later commits and dependent unmerged branches, push with
+      `--force-with-lease`, and repeat until green — never add fix-up commits
+      on top of a failing one), to reduce overall diff size, or to rewrite
+      unshared `[WIP]` checkpoints into atomic commits.
+- **Ancestor-gated pipelined CI**: run gates on branch `HEAD` on push, and on
+  failure bisect and fold the fix into the owning commit on the unmerged PR
+  branch. Never push new commits onto a branch while a parent build is failing;
+  pushing new commits while a parent build is still running is permitted
+  (`.github/workflows/ci.yml` cancels the superseded PR run via
+  `cancel-in-progress`). Never treat `cancelled` as passed on its own (and
+  never accept `cancelled` on `origin/<base>`); accept a cancelled run on an
+  intermediate ancestor commit strictly inside `base..HEAD` only when a later
+  commit containing it (`HEAD`) passed all required checks (including that
+  check). Any real failure or still-running ancestor build always blocks
+  merging, even if descendants finish running.
+  `cargo xtask merge-pr <PR> [--base <BRANCH>]` enforces all four checks
+  fail-closed for any target base branch: (1) zero redundant merge commits in
+  `base..HEAD`, (2) `parent_1 == origin/<base>` whenever `HEAD` is a merge
+  commit, (3) green CI on `HEAD` and passing (or strictly superseded-cancelled)
+  builds across ancestor and prerequisite commits in the merge range with zero
+  real failures or still-running builds, and (4) exact-SHA fast-forward push
+  only while `origin/<base>` remains unchanged.
 - **Canonical branch naming (`dkubb/${verb}/${slug}`)**: name every task,
   worktree, and CI staging branch `dkubb/${verb}/${slug}`, where `${verb}` is
   drawn from the closed nine-verb set (`remove`, `fix`, `move`, `rename`,

@@ -177,13 +177,29 @@ Load these local references when needed:
 
 - Follow `dag-chart` startup: inspect the task, claim ownership, and bind to
   its 1:1 worktree and branch.
-- **Preserve parallel branch topology with explicit merge commits**: when a
-  task depends on multiple prerequisites, start its branch from an explicit
-  merge commit joining those prerequisite branches (first parent `main`,
-  remaining parents the prerequisite heads) per `dag-chart`, and join parallel
-  task branches with explicit merge commits when integrating them instead of
-  rebasing independent streams into one linear history. Single-stream PRs may
-  stay linear; never rewrite already-published history.
+- **Minimal-DAG merge topology and ancestor-gated pipelined CI**: across
+  arbitrary base branches (`main -> child -> grandchild`), fast-forward
+  directly with no merge commit when `origin/<base>` did not move, and fail
+  closed on redundant merges whose parents are ancestor-comparable. When base
+  and feature branches diverge or a task depends on two or more prerequisites,
+  create a genuine non-redundant local merge commit with exact parent order
+  `[base_oid, feature_head]` (`parent_1 == origin/<base>`, never a GitHub UI
+  merge or reversed foxtrot merge); if `origin/<base>` moves during CI, reset
+  to the new `base_oid` and re-merge rather than stacking merge-on-merge.
+  Never rewrite **already-published history** (commits on `main` or another
+  shared base branch, not commits on an unmerged PR branch). Rebasing an
+  unmerged PR branch is explicitly permitted to fold a CI fix into the commit
+  that caused it (reproduce, find the owning commit, fix it there, rebase the
+  later commits and dependent unmerged branches, push with `--force-with-lease`,
+  and repeat until green — never add fix-up commits on top of a failing commit),
+  to reduce overall diff size, or to rewrite unshared `[WIP]` checkpoints into
+  atomic commits. Run gates on branch `HEAD` on push, forbid pushing new
+  commits while a parent build is failing, permit pushing while a parent build
+  is still running (`.github/workflows/ci.yml` cancels the superseded run via
+  `cancel-in-progress`), never treat `cancelled` as passed on its own (accepting
+  a cancelled ancestor strictly inside `base..HEAD` only when a later commit
+  containing it passed all required checks), and always block merging on any
+  real failure or still-running ancestor build.
 - Read only node-scoped context: this SOP, `spec/GLOSSARY.md`,
   `spec/PREFERENCES.md`, referenced `.feature` specs, relevant Verus/Lean and
   Rust files, and exact project gates.
