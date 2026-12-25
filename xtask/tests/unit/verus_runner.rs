@@ -271,7 +271,7 @@ fn read_local_verus_version_falls_back_to_verus_cli_and_fails_closed_when_absent
 }
 
 #[test]
-fn plans_verus_feature_matrix_including_schemars_and_routing_combinations() {
+fn plans_largest_verus_feature_set_for_every_feature_combination() {
     let base = VerusPackage {
         name: "demo".to_owned(),
         has_serde: false,
@@ -279,39 +279,50 @@ fn plans_verus_feature_matrix_including_schemars_and_routing_combinations() {
         has_routing: false,
     };
     assert_eq!(plan_verus_feature_sets(&base), vec!["verus"]);
-
-    let schemars_only = VerusPackage { has_schemars: true, ..base.clone() };
-    assert_eq!(plan_verus_feature_sets(&schemars_only), vec!["verus", "verus,schemars"]);
-
-    let serde_and_schemars = VerusPackage { has_serde: true, has_schemars: true, ..base.clone() };
     assert_eq!(
-        plan_verus_feature_sets(&serde_and_schemars),
-        vec!["verus", "verus,serde", "verus,schemars", "verus,serde,schemars"]
+        plan_verus_feature_sets(&VerusPackage { has_serde: true, ..base.clone() }),
+        vec!["verus,serde"]
     );
-
-    let routing_only = VerusPackage { has_routing: true, ..base.clone() };
-    assert_eq!(plan_verus_feature_sets(&routing_only), vec!["verus", "verus,routing"]);
-
-    let schemars_and_routing =
-        VerusPackage { has_schemars: true, has_routing: true, ..base.clone() };
     assert_eq!(
-        plan_verus_feature_sets(&schemars_and_routing),
-        vec!["verus", "verus,schemars", "verus,routing", "verus,schemars,routing"]
+        plan_verus_feature_sets(&VerusPackage { has_schemars: true, ..base.clone() }),
+        vec!["verus,schemars"]
     );
-
-    let full = VerusPackage { has_serde: true, has_schemars: true, has_routing: true, ..base };
     assert_eq!(
-        plan_verus_feature_sets(&full),
-        vec![
-            "verus",
-            "verus,serde",
-            "verus,schemars",
-            "verus,serde,schemars",
-            "verus,routing",
-            "verus,serde,routing",
-            "verus,schemars,routing",
-            "verus,serde,schemars,routing",
-        ]
+        plan_verus_feature_sets(&VerusPackage {
+            has_serde: true,
+            has_schemars: true,
+            ..base.clone()
+        }),
+        vec!["verus,serde,schemars"]
+    );
+    assert_eq!(
+        plan_verus_feature_sets(&VerusPackage { has_routing: true, ..base.clone() }),
+        vec!["verus,routing"]
+    );
+    assert_eq!(
+        plan_verus_feature_sets(&VerusPackage {
+            has_serde: true,
+            has_routing: true,
+            ..base.clone()
+        }),
+        vec!["verus,serde,routing"]
+    );
+    assert_eq!(
+        plan_verus_feature_sets(&VerusPackage {
+            has_schemars: true,
+            has_routing: true,
+            ..base.clone()
+        }),
+        vec!["verus,schemars,routing"]
+    );
+    assert_eq!(
+        plan_verus_feature_sets(&VerusPackage {
+            has_serde: true,
+            has_schemars: true,
+            has_routing: true,
+            ..base
+        }),
+        vec!["verus,serde,schemars,routing"]
     );
 }
 
