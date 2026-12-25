@@ -13,7 +13,10 @@ proptest! {
     ) {
         let p1 = PlaceId::const_new::<1>();
 
-        let mut forward = Marking::empty();
+        let mut forward = Marking::default();
+        prop_assert_eq!(&forward, &Marking::<u16>::empty());
+        prop_assert!(forward.is_empty());
+        prop_assert_eq!(forward.remove_at(p1, 0), None);
         for &tok in &tokens {
             forward.push(p1, tok);
         }
@@ -28,6 +31,19 @@ proptest! {
 
         prop_assert_eq!(&forward, &reversed);
         prop_assert_eq!(forward.tokens_at(p1), expected.as_slice());
+        prop_assert_eq!(forward.count_at(p1), expected.len());
+        prop_assert_eq!(forward.total_tokens(), expected.len());
+        prop_assert_eq!(forward.is_empty(), expected.is_empty());
+        prop_assert_eq!(forward.remove_at(p1, expected.len()), None);
+
+        if let Some(&first) = expected.first() {
+            let single = Marking::with_token(p1, first);
+            prop_assert_eq!(single.total_tokens(), 1);
+            prop_assert!(!single.is_empty());
+            let mut draining = single;
+            prop_assert_eq!(draining.remove_at(p1, 0), Some(first));
+            prop_assert!(draining.is_empty());
+        }
 
         if !expected.is_empty() {
             let mid = expected.len() / 2;
@@ -35,6 +51,21 @@ proptest! {
             let expected_removed = expected.remove(mid);
             prop_assert_eq!(removed, Some(expected_removed));
             prop_assert_eq!(forward.tokens_at(p1), expected.as_slice());
+        }
+
+        #[cfg(feature = "serde")]
+        {
+            if let Ok(wire) = serde_json::to_string(&forward) {
+                prop_assert_eq!(serde_json::from_str::<Marking<u16>>(&wire).ok(), Some(forward));
+            }
+            let non_map = r#"{"places": []}"#;
+            prop_assert!(serde_json::from_str::<Marking<u16>>(non_map).is_err());
+            let dup_place = r#"{"places": {"1": [1], "1": [2]}}"#;
+            prop_assert!(serde_json::from_str::<Marking<u16>>(dup_place).is_err());
+            let bad_entry = r#"{"places": {"1": "not-a-vec"}}"#;
+            prop_assert!(serde_json::from_str::<Marking<u16>>(bad_entry).is_err());
+            let unknown_field = r#"{"places": {}, "extra": 1}"#;
+            prop_assert!(serde_json::from_str::<Marking<u16>>(unknown_field).is_err());
         }
     }
 

@@ -189,6 +189,5 @@ where
 mod tests;
 
 #[cfg(test)]
-#[cfg(feature = "schemars")]
 #[path = "../tests/property/token.rs"]
 mod proptests;

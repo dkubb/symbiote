@@ -197,6 +197,5 @@ where
 mod tests;
 
 #[cfg(test)]
-#[cfg(any(feature = "serde", feature = "schemars"))]
 #[path = "../tests/property/port.rs"]
 mod proptests;

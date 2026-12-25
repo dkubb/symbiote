@@ -990,4 +990,96 @@ mod workflow_net {
             }
         }
     }
+
+    mod splice_isolated_and_assembly_guards {
+        use alloc::borrow::ToOwned;
+        use alloc::collections::BTreeMap;
+
+        use super::*;
+        use crate::splice::{assemble_isolated_splice, assemble_spliced_workflow};
+
+        proptest! {
+            #[test]
+            fn rejects_unknown_target_excess_outputs_and_colliding_remapped_endpoints(
+                unknown_raw in 10u16..=64,
+            ) {
+                let p1 = PlaceId::const_new::<1>();
+                let p2 = PlaceId::const_new::<2>();
+                let t1 = TransitionId::const_new::<1>();
+                if let (Some(unknown_t), Ok(tr)) = (
+                    TransitionId::try_from_u16(unknown_raw),
+                    Transition::try_atomic(
+                        t1,
+                        vec![InputPort::<GuardTag>::dependency(p1, None)],
+                        vec![p2],
+                        "step".to_owned(),
+                    ),
+                ) && let Ok(net) = PetriNet::try_new(vec![p1, p2], vec![tr])
+                    && let Ok(wf) = WorkflowNet::try_new(net, p1, p2, Vec::new())
+                {
+                    prop_assert_eq!(
+                        wf.splice_isolated(unknown_t, &wf),
+                        Err(SpliceError::UnknownTargetTransition(unknown_t))
+                    );
+                    // Verify both `splice` and `splice_isolated` succeed on valid multi-transition / terminal shapes.
+                    prop_assert!(wf.splice_isolated(t1, &wf).is_ok());
+                    let p3 = PlaceId::const_new::<3>();
+                    let p4 = PlaceId::const_new::<4>();
+                    let t2 = TransitionId::const_new::<2>();
+                    if let (Ok(pt1), Ok(pt2), Ok(ct1)) = (
+                        Transition::try_atomic(
+                            t1,
+                            vec![InputPort::<GuardTag>::dependency(p1, None)],
+                            vec![p2],
+                            "p1".to_owned(),
+                        ),
+                        Transition::try_atomic(
+                            t2,
+                            vec![InputPort::<GuardTag>::dependency(p2, None)],
+                            vec![p3],
+                            "p2".to_owned(),
+                        ),
+                        Transition::try_atomic(
+                            t1,
+                            vec![InputPort::<GuardTag>::dependency(p1, None)],
+                            vec![p2, p4],
+                            "c1".to_owned(),
+                        ),
+                    ) && let (Ok(pnet), Ok(cnet)) = (
+                        PetriNet::try_new(vec![p1, p2, p3], vec![pt1, pt2]),
+                        PetriNet::try_new(vec![p1, p2, p4], vec![ct1]),
+                    ) && let (Ok(parent_wf), Ok(child_wf)) = (
+                        WorkflowNet::try_new(pnet, p1, p3, Vec::new()),
+                        WorkflowNet::try_new(cnet, p1, p2, vec![p4]),
+                    ) {
+                        prop_assert!(parent_wf.splice(t1, &child_wf).is_ok());
+                    }
+
+                    // Defensive check in assemble_spliced_workflow when target_outputs exceeds MAX_OUTPUT_PLACES.
+                    let over_outputs = vec![p2; MAX_OUTPUT_PLACES + 1];
+                    let mut pmap = BTreeMap::new();
+                    let _ = pmap.insert(p1, p3);
+                    let mut tmap = BTreeMap::new();
+                    let _ = tmap.insert(t1, t2);
+                    prop_assert_eq!(
+                        assemble_spliced_workflow(&wf, t1, &over_outputs, &wf, vec![p3], pmap, tmap.clone()),
+                        Err(SpliceError::OutputPortLimitExceeded {
+                            transition: t1,
+                            count: MAX_OUTPUT_PLACES + 1,
+                            max: MAX_OUTPUT_PLACES,
+                        })
+                    );
+
+                    // Defensive check in assemble_isolated_splice when remapped entry == remapped exit.
+                    let mut bad_pmap = BTreeMap::new();
+                    let _ = bad_pmap.insert(p1, p3);
+                    let _ = bad_pmap.insert(p2, p3);
+                    prop_assert_eq!(
+                        assemble_isolated_splice(&wf, &[p2], vec![p3], bad_pmap, tmap),
+                        Err(SpliceError::PlaceLimitExceeded { total: 2, max: MAX_PLACES })
+                    );
+                }
+            }
+        }
+    }
 }
