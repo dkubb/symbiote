@@ -90,3 +90,7 @@ impl CliRunLimits {
 #[cfg(test)]
 #[path = "../tests/unit/run_limits.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/run_limits.rs"]
+mod proptests;

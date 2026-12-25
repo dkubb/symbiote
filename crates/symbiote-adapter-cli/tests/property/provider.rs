@@ -544,3 +544,234 @@ mod cli_provider_config {
         }
     }
 }
+
+mod full_provider_contracts {
+    use super::super::CliGatewayError;
+    use super::*;
+    use crate::env_policy::{ChildEnvPolicy, OperationalEnvVarName, SecretEnvVarName};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn extra_cli_args_config_builders_and_stdout_extractors_enforce_all_fail_closed_contracts(
+            msg in "[a-zA-Z0-9][a-zA-Z0-9_-]{0,16}",
+        ) {
+            // 1. ExtraCliArgs: reserved built-ins, aliases, --config settings, short flags, switches, bare words, Deref, Serialize/Deserialize, JsonSchema!
+            let reserved_cases: &[&[&str]] = &[
+                &["--sandbox"],
+                &["--mode=auto"],
+                &["--model=gpt-5.4"],
+                &["--print=hi"],
+                &["--output-format=json"],
+                &["--full-auto"],
+                &["--cd", "/tmp"],
+                &["--profile=x"],
+                &["--prompt=hi"],
+                &["--output-last-message=f"],
+                &["--settings=f"],
+                &["--dangerously-skip-permissions"],
+                &["--config", "model=gpt"],
+                &["--config", " \"model\" = gpt"],
+                &["--config", "approval_policy=never"],
+                &["--config", "sandbox_mode=off"],
+                &["--config", "developer_instructions=hi"],
+                &["--config=model=gpt"],
+                &["-s"],
+                &["-C", "/tmp"],
+                &["-m", "gpt"],
+                &["-o", "out.json"],
+                &["-cmodel=gpt"],
+                &["-c=approval_policy=never"],
+                &["-"],
+                &["--"],
+                &["bare_prompt"],
+                &["--skip-git-repo-check", "bare_prompt"],
+                &["--config", "safe_key=1", "bare_prompt"],
+            ];
+            for case in reserved_cases {
+                let args: Vec<CliArg> = case
+                    .iter()
+                    .filter_map(|s| CliArg::try_new((*s).to_owned()).ok())
+                    .collect();
+                prop_assert!(ExtraCliArgs::try_new(args).is_err());
+            }
+
+            let allowed_args: Vec<CliArg> = [
+                "--skip-git-repo-check",
+                "-x",
+                "val1",
+                "--config",
+                "safe_key=1",
+                "--custom=1",
+            ]
+            .into_iter()
+            .filter_map(|s| CliArg::try_new(s.to_owned()).ok())
+            .collect();
+            let extra = ExtraCliArgs::try_new(allowed_args);
+            prop_assert!(extra.is_ok());
+            if let Ok(extra) = extra {
+                let slice: &[CliArg] = &extra;
+                prop_assert_eq!(slice.len(), 6);
+                let json_str = serde_json::to_string(&extra).ok();
+                prop_assert_eq!(
+                    json_str.as_deref().and_then(|s| serde_json::from_str::<ExtraCliArgs>(s).ok()),
+                    Some(extra)
+                );
+            }
+            prop_assert!(serde_json::from_str::<ExtraCliArgs>(r#"["--sandbox"]"#).is_err());
+            prop_assert!(serde_json::from_str::<ExtraCliArgs>("123").is_err());
+            let schema = schemars::schema_for!(ExtraCliArgs);
+            prop_assert!(schema.as_object().is_some());
+
+            // 2. CliProviderConfig builders + Deserialize with default env_policy!
+            let agy_cfg = CliProviderConfig::agy().with_env_policy(ChildEnvPolicy::minimal());
+            let codex_cfg = CliProviderConfig::codex();
+            prop_assert_eq!(agy_cfg.provider, CliProviderKind::Agy);
+            prop_assert_eq!(codex_cfg.provider, CliProviderKind::Codex);
+            if let (Ok(op_var), Ok(sec_var)) = (
+                OperationalEnvVarName::try_new("MY_CUSTOM_OP".to_owned()),
+                SecretEnvVarName::try_new("MY_CUSTOM_TOKEN".to_owned()),
+            ) {
+                let with_op = agy_cfg.try_with_operational_env_var(op_var);
+                prop_assert!(with_op.is_ok());
+                if let Ok(c) = with_op {
+                    prop_assert!(c.try_with_secret_env_var(sec_var).is_ok());
+                }
+            }
+            let min_cfg_json = r#"{"provider":"agy","program":"agy"}"#;
+            let parsed_min = serde_json::from_str::<CliProviderConfig>(min_cfg_json);
+            prop_assert!(parsed_min.is_ok());
+
+            // 3. extract_cli_assistant_text for Agy (plain, direct JSON, receipt all branches, NDJSON all branches)!
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Agy, "   "),
+                Err(CliGatewayError::EmptyOutput)
+            );
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Agy, &msg),
+                Ok(msg.clone())
+            );
+            let direct = format!(r#"{{"outcome":1,"context_delta":["{msg}"]}}"#);
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Agy, &direct),
+                Ok(direct)
+            );
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"outcome":1,"context_delta":[],"extra":2}"#),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "direct object with extra key rejected");
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"structured_output":{"outcome":1}}"#),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "receipt with only structured_output missing status rejected");
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"unknown":1}"#),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "unknown agy object rejected");
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, "{bad"),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "bad single-line agy json rejected");
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"response":"hi"}"#),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "missing status rejected");
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"status":123}"#),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "non-string status rejected");
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"status":"ERROR","error":"boom"}"#),
+                Err(CliGatewayError::ProviderReportedError("boom".to_owned()))
+            );
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"status":"FAILED"}"#),
+                Err(CliGatewayError::ProviderReportedError("FAILED".to_owned()))
+            );
+            let with_struct = r#"{"status":"SUCCESS","structured_output":{"outcome":1,"context_delta":[]}}"#;
+            prop_assert!(extract_cli_assistant_text(CliProviderKind::Agy, with_struct).is_ok());
+            let with_resp = format!(r#"{{"status":"SUCCESS","structured_output":null,"response":"{msg}"}}"#);
+            prop_assert_eq!(extract_cli_assistant_text(CliProviderKind::Agy, &with_resp), Ok(msg.clone()));
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"status":"SUCCESS","response":"  "}"#),
+                Err(CliGatewayError::MissingAssistantText)
+            );
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"status":"SUCCESS","response":123}"#),
+                Err(CliGatewayError::MissingAssistantText)
+            );
+            // Direct JSON object with "outcome" but missing "context_delta" is NOT a direct provider response object
+            // and is rejected as an unrecognized JSON receipt object for Agy.
+            let outcome_only = r#"{"outcome":1}"#;
+            prop_assert!(
+                matches!(
+                    extract_cli_assistant_text(CliProviderKind::Agy, outcome_only),
+                    Err(CliGatewayError::MalformedProviderOutput(_))
+                ),
+                "outcome without context_delta is not a direct provider response object"
+            );
+
+            // Agy NDJSON paths!
+            let ndjson_ok = format!(
+                "{{\"event\":\"delta\"}}\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"{msg}\"}}}}"
+            );
+            prop_assert_eq!(extract_cli_assistant_text(CliProviderKind::Agy, &ndjson_ok), Ok(msg.clone()));
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Agy, r#"{"event":"delta"}"#),
+                Err(CliGatewayError::MissingAssistantText)
+            );
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, "{\"event\":\"result\",\"result\":123}"),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "non-object result rejected");
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, "{\"event\":\"delta\"}\n{bad"),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "malformed ndjson line rejected");
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Agy, "{\"event\":\"delta\"}\n123"),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "non-object ndjson line rejected");
+
+            // 4. extract_cli_assistant_text for Codex (plain, direct JSON, JSONL all event types & errors)!
+            prop_assert_eq!(extract_cli_assistant_text(CliProviderKind::Codex, &msg), Ok(msg.clone()));
+            let codex_direct = format!(r#"{{"outcome":1,"context_delta":["{msg}"]}}"#);
+            prop_assert_eq!(extract_cli_assistant_text(CliProviderKind::Codex, &codex_direct), Ok(codex_direct));
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Codex, "{bad\n"),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "bad codex jsonl");
+            prop_assert!(matches!(
+                extract_cli_assistant_text(CliProviderKind::Codex, "{\"type\":\"x\"}\n123"),
+                Err(CliGatewayError::MalformedProviderOutput(_))
+            ), "non-object codex jsonl");
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, r#"{"type":"error","message":"oops"}"#),
+                Err(CliGatewayError::ProviderReportedError("oops".to_owned()))
+            );
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, r#"{"type":"turn.failed","error":{"message":"tf"}}"#),
+                Err(CliGatewayError::ProviderReportedError("tf".to_owned()))
+            );
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, r#"{"type":"turn.failed"}"#),
+                Err(CliGatewayError::ProviderReportedError("turn failed".to_owned()))
+            );
+            // Stream covering turn.started, error cleared by turn.completed, item.completed (agent_message, message, unknown), top-level agent_message, unknown type!
+            let codex_stream = format!(
+                "{{\"type\":\"error\"}}\n{{\"type\":\"turn.started\"}}\n{{\"type\":\"other\"}}\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"unknown\"}}}}\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{msg}\"}}}}\n{{\"type\":\"item.completed\",\"item\":{{\"type\":\"message\",\"content\":[{{\"text\":\"{msg}\"}},{{\"other\":1}}]}}}}\n{{\"type\":\"agent_message\",\"text\":\"{msg}\"}}\n{{\"type\":\"turn.completed\"}}"
+            );
+            prop_assert_eq!(extract_cli_assistant_text(CliProviderKind::Codex, &codex_stream), Ok(msg));
+            // Empty/non-string/non-object fields in codex stream -> MissingAssistantText!
+            let codex_blank = r#"{"type":"item.completed","item":123}
+{"type":"item.completed","item":{"type":"message","content":[{"text":"   "}]}}
+{"type":"agent_message","text":123}
+{"type":"agent_message","text":"   "}"#;
+            prop_assert_eq!(
+                extract_cli_assistant_text(CliProviderKind::Codex, codex_blank),
+                Err(CliGatewayError::MissingAssistantText)
+            );
+        }
+    }
+}

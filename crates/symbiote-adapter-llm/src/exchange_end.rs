@@ -137,3 +137,7 @@ impl ExchangeEnd {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/property/exchange_end.rs"]
+mod proptests;

@@ -92,3 +92,44 @@ fn runs_are_refused_at_the_limit_and_start_again_after_orphans_have_ended() {
     })();
     assert_eq!(checked, Some(()));
 }
+
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1))]
+
+        #[test]
+        fn runner_refuses_new_runs_while_orphan_pool_is_at_hard_limit(tag in "[a-z]{1,6}") {
+            let Ok(program) = ProgramName::from_str(&tag) else {
+                return Err(TestCaseError::fail("lowercase program name must validate"));
+            };
+            let spec = CommandSpec {
+                program,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let asked = Arc::new(AtomicUsize::new(0));
+            let control = Counts(Arc::clone(&asked));
+            let mut runner = StdProcessRunner::with_clock_and_control(SystemClock::new(), control);
+            let may_end = Arc::new(AtomicBool::new(false));
+            for _ in 0..HARD_LIMIT {
+                adopt_orphan(Box::new(Runs(Arc::clone(&may_end))));
+            }
+            prop_assert_eq!(runner.run(&spec), Err(ProcessError::TooManyOrphans));
+            prop_assert_eq!(runner.spawn(&spec).err(), Some(ProcessError::TooManyOrphans));
+            prop_assert_eq!(asked.load(Ordering::Acquire), 0);
+
+            may_end.store(true, Ordering::Release);
+            let since = Instant::now();
+            while runner.run(&spec) == Err(ProcessError::TooManyOrphans) {
+                prop_assert!(since.elapsed() < LIMIT, "runs remained refused past drain limit");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            prop_assert_eq!(asked.load(Ordering::Acquire), 1);
+        }
+    }
+}

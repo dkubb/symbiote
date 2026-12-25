@@ -517,3 +517,310 @@ mod prepare_cgroup_leaf_with_temp_id {
         }
     }
 }
+
+mod full_cgroup_contracts {
+    use core::hash::{Hash as _, Hasher as _};
+    use core::num::NonZeroU32;
+    use core::str::FromStr as _;
+    use std::collections::hash_map::DefaultHasher;
+    use std::io;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::cgroup::{
+        CgroupAttachmentTiming, CgroupControlFile, CgroupLeafName, CgroupLeafState,
+        CgroupProcsState, CgroupV2Error, CgroupV2Fs, CgroupV2Leaf, CgroupV2Root, ContainmentTier,
+        OsCgroupV2Fs, parse_own_cgroup_v2_root, read_cgroup_v2_root_from_path,
+    };
+
+    struct FsControl {
+        create_result: Result<(), io::ErrorKind>,
+        has_procs: bool,
+        has_kill: bool,
+        write_procs_result: Result<(), io::ErrorKind>,
+        write_kill_result: Result<(), io::ErrorKind>,
+        procs_contents: Result<String, io::ErrorKind>,
+        remove_result: Result<(), io::ErrorKind>,
+    }
+
+    #[derive(Clone)]
+    struct ConfigurableCgroupFs(Arc<Mutex<FsControl>>);
+
+    impl ConfigurableCgroupFs {
+        fn ok() -> Self {
+            Self(Arc::new(Mutex::new(FsControl {
+                create_result: Ok(()),
+                has_procs: true,
+                has_kill: true,
+                write_procs_result: Ok(()),
+                write_kill_result: Ok(()),
+                procs_contents: Ok(String::new()),
+                remove_result: Ok(()),
+            })))
+        }
+    }
+
+    impl CgroupV2Fs for ConfigurableCgroupFs {
+        fn create_leaf_dir(&self, _leaf_dir: &Path) -> io::Result<()> {
+            let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.create_result.map_err(|kind| io::Error::new(kind, "create failed"))
+        }
+
+        fn remove_leaf_dir(&self, _leaf_dir: &Path) -> io::Result<()> {
+            let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.remove_result {
+                Ok(()) => Ok(()),
+                Err(kind) => Err(io::Error::new(kind, "remove err")),
+            }
+        }
+
+        fn control_file_exists(&self, _leaf_dir: &Path, file: CgroupControlFile) -> bool {
+            let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match file {
+                CgroupControlFile::Procs => guard.has_procs,
+                CgroupControlFile::Kill => guard.has_kill,
+            }
+        }
+
+        fn write_control_file(
+            &self,
+            _leaf_dir: &Path,
+            file: CgroupControlFile,
+            _bytes: &[u8],
+        ) -> io::Result<()> {
+            let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match file {
+                CgroupControlFile::Procs => guard
+                    .write_procs_result
+                    .map_err(|kind| io::Error::new(kind, "write procs failed")),
+                CgroupControlFile::Kill => guard
+                    .write_kill_result
+                    .map_err(|kind| io::Error::new(kind, "write kill failed")),
+            }
+        }
+
+        fn read_control_file(
+            &self,
+            _leaf_dir: &Path,
+            _file: CgroupControlFile,
+        ) -> io::Result<String> {
+            let guard = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &guard.procs_contents {
+                Ok(s) => Ok(s.clone()),
+                Err(kind) => Err(io::Error::new(*kind, "read failed")),
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn cgroup_types_os_fs_leaf_lifecycle_and_proc_parser_enforce_all_contracts(
+            leaf_seg in "[a-z0-9]{1,8}",
+            pid_raw in 1u32..=100_000,
+        ) {
+            // 1. CgroupV2Root & CgroupLeafName traits (try_new errors, Display, Debug, FromStr, TryFrom, Serialize/Deserialize, JsonSchema, Clone).
+            prop_assert!(CgroupV2Root::try_new("").is_err());
+            prop_assert!(CgroupV2Root::try_new("/sys/../etc").is_err());
+            prop_assert!(CgroupV2Root::try_new("relative/path").is_err());
+            prop_assert!(CgroupLeafName::try_new("").is_err());
+            prop_assert!(CgroupLeafName::try_new(".").is_err());
+            prop_assert!(CgroupLeafName::try_new("..").is_err());
+            prop_assert!(CgroupLeafName::try_new("bad/leaf").is_err());
+
+            let root_res = CgroupV2Root::try_from("/sys/fs/cgroup/symbiote");
+            let leaf_res = CgroupLeafName::try_from(format!("leaf-{leaf_seg}").as_str());
+            prop_assert!(root_res.is_ok() && leaf_res.is_ok());
+            if let (Ok(root), Ok(leaf_name), Some(pid)) = (root_res, leaf_res, NonZeroU32::new(pid_raw)) {
+                prop_assert_eq!(CgroupV2Root::from_str(root.as_str()), Ok(root.clone()));
+                prop_assert_eq!(root.to_string(), root.as_str());
+                let rdbg = format!("{root:?}");
+                prop_assert!(rdbg.contains("CgroupV2Root"));
+                let rj = serde_json::to_string(&root).ok();
+                prop_assert_eq!(rj.as_deref().and_then(|s| serde_json::from_str::<CgroupV2Root>(s).ok()), Some(root.clone()));
+                prop_assert!(serde_json::from_str::<CgroupV2Root>("\"relative\"").is_err());
+                prop_assert!(serde_json::from_str::<CgroupV2Root>("123").is_err());
+                prop_assert!(schemars::schema_for!(CgroupV2Root).as_object().is_some());
+
+                prop_assert_eq!(CgroupLeafName::from_str(leaf_name.as_str()), Ok(leaf_name.clone()));
+                prop_assert_eq!(leaf_name.to_string(), leaf_name.as_str());
+                let ldbg = format!("{leaf_name:?}");
+                prop_assert!(ldbg.contains("CgroupLeafName"));
+                let lj = serde_json::to_string(&leaf_name).ok();
+                prop_assert_eq!(lj.as_deref().and_then(|s| serde_json::from_str::<CgroupLeafName>(s).ok()), Some(leaf_name.clone()));
+                prop_assert!(serde_json::from_str::<CgroupLeafName>("\".\"").is_err());
+                prop_assert!(serde_json::from_str::<CgroupLeafName>("123").is_err());
+                prop_assert!(schemars::schema_for!(CgroupLeafName).as_object().is_some());
+
+                let io_err = CgroupV2Error::KillFailed { detail: "eperm".to_owned() }.into_io_error();
+                prop_assert_eq!(io_err.kind(), io::ErrorKind::Other);
+
+                // 2. Full CgroupV2Leaf<ConfigurableCgroupFs> lifecycle + trait impls + Drop in every state!
+                let fs_fail = ConfigurableCgroupFs::ok();
+                fs_fail.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).create_result = Err(io::ErrorKind::Other);
+                prop_assert!(matches!(
+                    CgroupV2Leaf::prepare(&root, &leaf_name, fs_fail),
+                    Err(CgroupV2Error::CreateLeafFailed { .. })
+                ), "create failure returns CreateLeafFailed");
+
+                let fs_noprocs = ConfigurableCgroupFs::ok();
+                fs_noprocs.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_procs = false;
+                prop_assert!(matches!(
+                    CgroupV2Leaf::prepare(&root, &leaf_name, fs_noprocs),
+                    Err(CgroupV2Error::KillControlUnsupported { .. })
+                ), "missing procs returns KillControlUnsupported");
+
+                // Prepare + attach_pid failure -> cleans up and transitions to CleanedUp!
+                let fs_wfail = ConfigurableCgroupFs::ok();
+                fs_wfail.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_procs_result = Err(io::ErrorKind::Other);
+                if let Ok(mut leaf_wf) = CgroupV2Leaf::prepare(&root, &leaf_name, fs_wfail) {
+                    prop_assert!(leaf_wf.attach_pid(pid).is_err());
+                    prop_assert_eq!(leaf_wf.state(), CgroupLeafState::CleanedUp);
+                    prop_assert_eq!(leaf_wf.kill_cgroup(), Ok(()));
+                    prop_assert_eq!(leaf_wf.probe_empty(), Ok(CgroupProcsState::Empty));
+                    prop_assert_eq!(leaf_wf.cleanup_leaf(), Ok(()));
+                }
+
+                // Drop while Prepared!
+                let fs_prep = ConfigurableCgroupFs::ok();
+                if let Ok(leaf_p) = CgroupV2Leaf::prepare(&root, &leaf_name, fs_prep) {
+                    prop_assert_eq!(leaf_p.state(), CgroupLeafState::Prepared);
+                    prop_assert_eq!(leaf_p.containment_tier(), ContainmentTier::ProcessGroupOnly);
+                    prop_assert!(leaf_p.procs_path().ends_with("cgroup.procs"));
+                    drop(leaf_p);
+                }
+
+                // attach_pre_exec_pid + Debug/PartialEq/Ord/Hash + Drop while Attached!
+                let fs_a = ConfigurableCgroupFs::ok();
+                let fs_b = ConfigurableCgroupFs::ok();
+                if let (Ok(mut la), Ok(mut lb)) = (
+                    CgroupV2Leaf::prepare(&root, &leaf_name, fs_a),
+                    CgroupV2Leaf::prepare(&root, &leaf_name, fs_b),
+                ) {
+                    prop_assert_eq!(la.attach_pre_exec_pid(pid), Ok(()));
+                    prop_assert!(la.attach_pid(pid).is_err());
+                    prop_assert_eq!(la.attachment_timing(), CgroupAttachmentTiming::PreExecAtomic);
+                    prop_assert_eq!(la.containment_tier(), ContainmentTier::FullContainment);
+                    prop_assert_eq!(lb.enter_by_launcher(), Ok(()));
+                    prop_assert!(lb.enter_by_launcher().is_err());
+                    prop_assert_eq!(&la, &lb);
+                    prop_assert_eq!(la.partial_cmp(&lb), Some(core::cmp::Ordering::Equal));
+                    // Also cover PartialEq/Ord when state, attachment_timing, or leaf_dir differ!
+                    if let (Ok(other_name), Ok(lc_prep)) = (
+                        CgroupLeafName::try_new(format!("other-{leaf_seg}")),
+                        CgroupV2Leaf::prepare(&root, &leaf_name, ConfigurableCgroupFs::ok()),
+                    ) {
+                        prop_assert_ne!(&la, &lc_prep);
+                        let _ = la.cmp(&lc_prep);
+                        if let Ok(mut lc_post) = CgroupV2Leaf::prepare(&root, &leaf_name, ConfigurableCgroupFs::ok()) {
+                            prop_assert_eq!(lc_post.attach_pid(pid), Ok(()));
+                            prop_assert_ne!(&la, &lc_post);
+                            let _ = la.cmp(&lc_post);
+                        }
+                        if let Ok(ld_other) = CgroupV2Leaf::prepare(&root, &other_name, ConfigurableCgroupFs::ok()) {
+                            prop_assert_ne!(&la, &ld_other);
+                            let _ = la.cmp(&ld_other);
+                        }
+                    }
+                    let ladbg = format!("{la:?}");
+                    prop_assert!(ladbg.contains("CgroupV2Leaf"));
+                    let mut h = DefaultHasher::new();
+                    la.hash(&mut h);
+                    let _ = h.finish();
+                    drop(la);
+                    drop(lb);
+                }
+
+                // Full kill/probe/cleanup error and success matrix on one ConfigurableCgroupFs!
+                let fs_full = ConfigurableCgroupFs::ok();
+                if let Ok(mut leaf) = CgroupV2Leaf::prepare(&root, &leaf_name, fs_full.clone()) {
+                    prop_assert_eq!(leaf.attach_pid(pid), Ok(()));
+                    fs_full.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_kill_result = Err(io::ErrorKind::Other);
+                    prop_assert!(matches!(leaf.kill_cgroup(), Err(CgroupV2Error::KillFailed { .. })), "kill err");
+                    fs_full.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).write_kill_result = Ok(());
+                    prop_assert_eq!(leaf.kill_cgroup(), Ok(()));
+
+                    fs_full.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).procs_contents = Err(io::ErrorKind::PermissionDenied);
+                    prop_assert!(matches!(leaf.probe_empty(), Err(CgroupV2Error::ProbeFailed { .. })), "probe err");
+                    fs_full.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).procs_contents = Ok("not-a-pid\n".to_owned());
+                    prop_assert!(matches!(leaf.probe_empty(), Err(CgroupV2Error::MalformedProcs { .. })), "malformed procs");
+                    fs_full.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).procs_contents = Ok(format!("\n{}\n", pid.get()));
+                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Populated));
+                    fs_full.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).procs_contents = Ok("\n  \n".to_owned());
+                    prop_assert_eq!(leaf.probe_empty(), Ok(CgroupProcsState::Empty));
+
+                    fs_full.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_result = Err(io::ErrorKind::PermissionDenied);
+                    prop_assert!(matches!(leaf.cleanup_leaf(), Err(CgroupV2Error::CleanupFailed { .. })), "cleanup err");
+                    fs_full.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_result = Err(io::ErrorKind::NotFound);
+                    prop_assert_eq!(leaf.cleanup_leaf(), Ok(()));
+                }
+                let fs_rm_ok = ConfigurableCgroupFs::ok();
+                if let Ok(mut leaf_ok) = CgroupV2Leaf::prepare(&root, &leaf_name, fs_rm_ok) {
+                    prop_assert_eq!(leaf_ok.cleanup_leaf(), Ok(()));
+                }
+                // Exercise missing Procs AND missing Kill on the same ConfigurableCgroupFs instantiation!
+                let fs_no_procs = ConfigurableCgroupFs::ok();
+                fs_no_procs.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_procs = false;
+                prop_assert!(CgroupV2Leaf::prepare(&root, &leaf_name, fs_no_procs).is_err());
+                let fs_no_kill = ConfigurableCgroupFs::ok();
+                fs_no_kill.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).has_kill = false;
+                prop_assert!(CgroupV2Leaf::prepare(&root, &leaf_name, fs_no_kill).is_err());
+
+                // 3. OsCgroupV2Fs + parse_own_cgroup_v2_root + read_cgroup_v2_root_from_path!
+                prop_assert_eq!(
+                    parse_own_cgroup_v2_root("1:cpu:/x\n0::/user.slice\n").map(|r| r.as_str().to_owned()),
+                    Some("/sys/fs/cgroup/user.slice".to_owned())
+                );
+                prop_assert_eq!(
+                    parse_own_cgroup_v2_root("0::/\n").map(|r| r.as_str().to_owned()),
+                    Some("/sys/fs/cgroup".to_owned())
+                );
+                prop_assert_eq!(parse_own_cgroup_v2_root("1:cpu:/x\n"), None);
+
+                let tmp_base = std::env::temp_dir().join(format!(
+                    "sym-cg-prop-{}-{}-{leaf_seg}",
+                    std::process::id(),
+                    pid.get()
+                ));
+                drop(std::fs::remove_dir_all(&tmp_base));
+                if std::fs::create_dir_all(&tmp_base).is_ok() {
+                    let proc_file = tmp_base.join("proc_cgroup");
+                    if std::fs::write(&proc_file, "0::/test.slice\n").is_ok() {
+                        prop_assert!(read_cgroup_v2_root_from_path(&proc_file).is_some());
+                    }
+                    prop_assert_eq!(read_cgroup_v2_root_from_path(&tmp_base.join("missing")), None);
+                    prop_assert_eq!(read_cgroup_v2_root_from_path(&tmp_base), None);
+
+                    let os_fs = OsCgroupV2Fs::new();
+                    let os_leaf_dir = tmp_base.join("leaf");
+                    prop_assert!(os_fs.create_leaf_dir(&os_leaf_dir).is_ok());
+                    prop_assert!(!os_fs.control_file_exists(&os_leaf_dir, CgroupControlFile::Procs));
+                    prop_assert!(os_fs.write_control_file(&os_leaf_dir, CgroupControlFile::Procs, b"123\n").is_ok());
+                    prop_assert!(os_fs.control_file_exists(&os_leaf_dir, CgroupControlFile::Procs));
+                    let read_back = os_fs.read_control_file(&os_leaf_dir, CgroupControlFile::Procs).ok();
+                    prop_assert_eq!(read_back.as_deref(), Some("123\n"));
+                    drop(std::fs::remove_file(os_leaf_dir.join("cgroup.procs")));
+                    prop_assert!(os_fs.remove_leaf_dir(&os_leaf_dir).is_ok());
+
+                    #[cfg(target_os = "linux")]
+                    {
+                        if let Ok(tmp_root) = CgroupV2Root::try_new(tmp_base.to_string_lossy().into_owned()) {
+                            prop_assert!(!crate::cgroup::is_os_cgroup_v2_root_ready(&tmp_root));
+                            prop_assert!(crate::cgroup::prepare_os_cgroup_leaf(&tmp_root).is_err());
+                            drop(crate::cgroup::own_cgroup_v2_root());
+                            let existing_dir = tmp_base.join("existing");
+                            if std::fs::create_dir_all(&existing_dir).is_ok() {
+                                let existing_leaf = CgroupV2Leaf::prepared_os_leaf_in_existing_dir(existing_dir);
+                                prop_assert_eq!(existing_leaf.state(), CgroupLeafState::Prepared);
+                            }
+                        }
+                    }
+
+                    drop(std::fs::remove_dir_all(&tmp_base));
+                }
+            }
+        }
+    }
+}

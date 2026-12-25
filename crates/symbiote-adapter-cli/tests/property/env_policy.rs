@@ -1087,6 +1087,7 @@ mod shared_build_cache_mode {
                 return Err(TestCaseError::fail("valid path rejected"));
             };
             let mode = SharedBuildCacheMode::SharedTargetDir(dir);
+            prop_assert_eq!(mode.mode_name(), "target-dir");
             let formatted = mode.to_string();
             prop_assert_eq!(SharedBuildCacheMode::from_str(&formatted), Ok(mode.clone()));
             prop_assert_eq!(mode.injected_env_var(), Some(("CARGO_TARGET_DIR", path.as_str())));
@@ -1094,6 +1095,41 @@ mod shared_build_cache_mode {
             let policy = ChildEnvPolicy::minimal().with_build_cache(mode);
             prop_assert!(!policy.allows_any_secret());
             prop_assert!(!policy.allows_raw_name("OPENAI_API_KEY"));
+
+            // Exercise Disabled, Sccache, error paths, and strict deserialization limits!
+            let disabled = SharedBuildCacheMode::default();
+            prop_assert!(disabled.is_disabled());
+            prop_assert!(!disabled.is_enabled());
+            prop_assert_eq!(disabled.mode_name(), "disabled");
+            prop_assert_eq!(disabled.injected_env_var(), None);
+            prop_assert_eq!(disabled.to_string(), "disabled");
+            prop_assert_eq!(SharedBuildCacheMode::from_str("disabled"), Ok(disabled));
+
+            let sccache = SharedBuildCacheMode::Sccache;
+            prop_assert!(!sccache.is_disabled());
+            prop_assert!(sccache.is_enabled());
+            prop_assert_eq!(sccache.mode_name(), "sccache");
+            prop_assert_eq!(sccache.injected_env_var(), Some(("RUSTC_WRAPPER", "sccache")));
+            prop_assert_eq!(sccache.to_string(), "sccache");
+            prop_assert_eq!(SharedBuildCacheMode::from_str("sccache"), Ok(sccache));
+            prop_assert!(SharedBuildCacheMode::from_str("target-dir:").is_err());
+            prop_assert!(SharedBuildCacheMode::from_str("unknown-mode").is_err());
+            let bad_mode_json = serde_json::from_str::<SharedBuildCacheMode>("\"unknown\"");
+            prop_assert!(bad_mode_json.is_err());
+            let bad_mode_type = serde_json::from_str::<SharedBuildCacheMode>("123");
+            prop_assert!(bad_mode_type.is_err());
+
+            // EnvVarName, OperationalEnvVarName, and ChildEnvPolicy Deserialize error paths (including bounded seq overflow).
+            prop_assert!(serde_json::from_str::<EnvVarName>("\"1INVALID\"").is_err());
+            prop_assert!(serde_json::from_str::<EnvVarName>("123").is_err());
+            prop_assert!(serde_json::from_str::<OperationalEnvVarName>("\"OPENAI_API_KEY\"").is_err());
+            prop_assert!(serde_json::from_str::<OperationalEnvVarName>("123").is_err());
+            let exact_profiles = r#"{"profiles":["network-proxy","ca-bundle","codex-config"]}"#;
+            prop_assert!(serde_json::from_str::<ChildEnvPolicy>(exact_profiles).is_ok());
+            let over_profiles = r#"{"profiles":["network-proxy","ca-bundle","codex-config","network-proxy"]}"#;
+            prop_assert!(serde_json::from_str::<ChildEnvPolicy>(over_profiles).is_err());
+            let bad_profile_elem = r#"{"profiles":[123]}"#;
+            prop_assert!(serde_json::from_str::<ChildEnvPolicy>(bad_profile_elem).is_err());
         }
     }
 }

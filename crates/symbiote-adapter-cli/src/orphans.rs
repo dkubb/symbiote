@@ -444,3 +444,7 @@ pub fn observe_orphans(observer: &mut dyn SoftLimitObserver) {
 #[cfg(test)]
 #[path = "../tests/unit/orphans.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/orphans.rs"]
+mod proptests;
