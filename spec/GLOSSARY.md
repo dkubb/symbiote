@@ -1,10 +1,15 @@
 # Symbiote Glossary
 
-This document defines the canonical domain nouns and verbs for `symbiote`. Use
-only approved terms across specs, Gherkin scenarios, Verus proofs, and Rust
-docstrings within each entry's declared `Scope` (`core`, `runtime`,
-`adapter-cli`, `plan`, or `atlas`). Never introduce silent synonyms within
-scope.
+This document defines the canonical cross-boundary domain nouns and verbs for
+`symbiote`. Use only approved terms across specs, Gherkin scenarios, Verus
+proofs, and Rust docstrings within each entry's declared `Scope` (`core`,
+`runtime`, `adapter-cli`, `plan`, or `atlas`). Never introduce silent synonyms
+within scope. Crate-local OS and implementation structs (such as
+`DrainWaitKind`, `EnvVarName`, `OperationalEnvProfile`,
+`OperationalEnvVarName`, `SecretEnvVarName`, `StdinDeliveryState`,
+`CgroupAttachmentTiming`, and `SessionEscapeStatus`) are documented in their
+owning crates (`crates/symbiote-runtime/src/lib.rs`,
+`crates/symbiote-adapter-cli/src/lib.rs`) rather than here.
 
 | Term | Role | Scope | Definition (Strict STE) | Forbidden Synonyms |
 | --- | --- | --- | --- | --- |
@@ -60,7 +65,6 @@ scope.
 | `WorkflowCostSummary` | Noun | `atlas` | A verified static accounting summary of `NativeTransition`, `LlmTransition`, total declared atomic `Transition` counts, and static per-transition LLM token budget sum across a `WorkflowNet` (not a dynamic upper bound for cyclic feedback loops). | `cost_report`, `budget_stats` |
 | `Runtime` | Noun | `runtime` | The thin steppable `Coordinator` and its injectable effect ports (`EventLogStore`, `ContextStoreSink`, `WorkerPort`, `RuntimeEnv`, `ClockPort`, `DrainWaitPort`, `TempIdPort`, `ArtifactStore`, and `SoftLimitObserver`) consuming `PatternCatalog`. | `engine`, `executor_loop` |
 | `DrainWaitPort` | Noun | `runtime` | An injectable deterministic wait seam routing blocked-poll, worker-draining, and orphan-cleanup pauses through virtual time or an explicit `ClockPort` instead of raw wall-clock sleeps. | `raw_drain_sleep`, `poll_sleep_cb` |
-| `DrainWaitKind` | Noun | `runtime` | A closed three-state classification (`BlockedPoll`, `WorkerDrain`, or `OrphanCleanup`) naming why a bounded drain or poll pause was requested through `DrainWaitPort`. | `wait_reason_str`, `sleep_kind_flag` |
 | `SoftLimitObserver` | Noun | `runtime` | An injectable telemetry port receiving typed crossings whenever a bounded Tier 0 resource exceeds its `1x` expected worst-case threshold ahead of its `2x` hard ceiling. | `soft_cap_hook`, `limit_warn_cb` |
 | `TickMode` | Noun | `runtime` | A closed two-state `Coordinator` stepping mode (`Normal` or `DrainOnly`) controlling whether a tick may submit new `Created` `Job`s. | `drain_flag`, `submit_mode` |
 | `WorkerJobOwnership` | Noun | `runtime` | A closed classification (`Unknown` or `Owned`) stating whether a `WorkerPort` holds in-flight execution state or an unacknowledged report for a `Job`. | `worker_owns_flag` |
@@ -81,16 +85,9 @@ scope.
 | `GateCommandSpec` | Noun | `plan` | A bounded immutable external verification command (`program`, `args`, and optional timeout ceiling) executed directly by Symbiote outside provider-writable working directories. | `gate_shell_str`, `raw_gate_cmd` |
 | `TaskBinding` | Noun | `plan` | The deterministic association between a `CapabilityId`, its `TransitionId`, its `PlanStepKind`, and any bound `PlanTask` metadata. | `cap_entry`, `task_map_row` |
 | `CompiledPlan` | Noun | `plan` | A validated `WorkflowNet` compiled from a filtered `TaskGraph` paired with its complete deterministic `CapabilityId`-to-`TaskBinding` catalog. | `compiled_dag`, `plan_bundle` |
-| `EnvVarName` | Noun | `adapter-cli` | A validated POSIX environment variable name (`1..=128` ASCII bytes matching `[A-Za-z_][A-Za-z0-9_]*`) without `=`, whitespace, or control bytes. | `raw_env_key`, `env_var_str` |
-| `OperationalEnvProfile` | Noun | `adapter-cli` | A closed set (`NetworkProxy`, `CaBundle`, `CodexConfig`) of non-secret operational child-process environment profiles. | `proxy_env_flag`, `env_preset` |
-| `OperationalEnvVarName` | Noun | `adapter-cli` | A validated non-secret `EnvVarName` permitted for operational child-process passthrough after rejecting secret-shaped names. | `non_secret_env_str` |
-| `SecretEnvVarName` | Noun | `adapter-cli` | A validated `EnvVarName` explicitly nominated for scoped per-provider opt-in secret forwarding. | `secret_env_str`, `credential_env_key` |
 | `ChildEnvPolicy` | Noun | `adapter-cli` | A bounded, validated child-process environment passthrough policy separating minimal baseline, non-secret operational profiles and variables, and explicit per-provider opt-in secret variable names. | `env_whitelist`, `child_env_allowlist` |
-| `StdinDeliveryState` | Noun | `adapter-cli` | A closed classification (`NotProvided`, `Delivered`, or `ChildExitedEarly`) recording how child process standard input bytes completed. | `stdin_broken_pipe_flag`, `epipe_bool` |
 | `ConfirmedTermination` | Noun | `adapter-cli` | A sealed witness minted only when child process and process-group reaping or worker exit confirms termination. | `stop_flag`, `reaped_bool` |
 | `ProcessControlPort` | Noun | `adapter-cli` | An injectable seam under `StdProcessRunner` abstracting child spawning, stream setup, signaling, and process-group inspection. | `os_proc_hook`, `raw_child_ops` |
 | `ManagedChildPort` | Noun | `adapter-cli` | An injectable handle to one spawned child process exposing leader polling, reaping, group signaling, and process-group probes. | `child_mock`, `proc_handle_raw` |
 | `ContainmentTier` | Noun | `adapter-cli` | A closed classification (`FullContainment` or `ProcessGroupOnly`) stating whether child termination guarantees lifetime-complete full process-tree containment across `setsid()` via pre-exec cgroup membership or only POSIX process-group isolation (including post-spawn cgroup attachment). | `containment_mode`, `sandbox_tier` |
-| `CgroupAttachmentTiming` | Noun | `adapter-cli` | A closed classification (`PreExecAtomic` or `PostSpawn`) stating whether a child entered a delegated cgroup v2 leaf before its first instruction or via post-spawn PID migration, which cannot claim `FullContainment`. | `attach_mode`, `cgroup_race_flag` |
-| `SessionEscapeStatus` | Noun | `adapter-cli` | A closed classification (`Contained`, `UnverifiedProcessGroupOnly`, or `EscapeDetected`) recording whether a child's `setsid()` descendants were contained, unverified under process-group isolation, or observed escaping. | `escape_flag`, `setsid_escaped` |
 | `AnswerRule` | Noun | `adapter-cli` | A closed policy (`AnyOutcome` or `DoneOrNotDone`) controlling which `outcome` tags a routed CLI provider may return before succeeding a `Job` or issuing a single correction prompt. | `outcome_mode`, `retry_rule_flag` |

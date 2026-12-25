@@ -6,6 +6,16 @@
 //! `ArtifactStore`, and `SoftLimitObserver`) plus re-exported `PatternCatalog`,
 //! a deterministic steppable `Coordinator` with zero Tokio, network, or
 //! filesystem I/O, and optional `serde`-gated durable on-disk persistence stores.
+//!
+//! # Crate-Local Vocabulary
+//!
+//! Cross-boundary runtime terms live in `spec/GLOSSARY.md`. Crate-local helper
+//! enums stay documented here so the global glossary remains scoped to
+//! cross-boundary contracts:
+//!
+//! - [`DrainWaitKind`]: Closed three-state classification (`BlockedPoll`,
+//!   `WorkerDrain`, or `OrphanCleanup`) naming why a bounded drain or poll
+//!   pause was requested through [`DrainWaitPort`].
 
 #![forbid(unsafe_code)]
 

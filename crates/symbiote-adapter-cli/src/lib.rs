@@ -3,6 +3,36 @@
 //! This Tier 3 crate drives local `agy` and `codex` CLIs as `WorkerPort`
 //! providers behind an injectable [`ProcessRunner`] seam with fail-closed
 //! Anti-Corruption Layer validation.
+//!
+//! # Crate-Local OS Vocabulary
+//!
+//! Cross-boundary adapter terms (`ChildEnvPolicy`, `ConfirmedTermination`,
+//! `ProcessControlPort`, `ManagedChildPort`, `ContainmentTier`, and
+//! `AnswerRule`) live in `spec/GLOSSARY.md`. Crate-local OS and containment
+//! implementation types remain documented here alongside their owning modules:
+//!
+//! - [`EnvVarName`]: Validated POSIX environment variable name (`1..=128` ASCII
+//!   bytes matching `[A-Za-z_][A-Za-z0-9_]*`) without `=`, whitespace, or
+//!   control bytes.
+//! - [`OperationalEnvProfile`]: Closed set (`NetworkProxy`, `CaBundle`,
+//!   `CodexConfig`) of non-secret operational child-process environment
+//!   profiles.
+//! - [`OperationalEnvVarName`]: Validated non-secret [`EnvVarName`] permitted
+//!   for operational child-process passthrough after rejecting secret-shaped
+//!   names.
+//! - [`SecretEnvVarName`]: Validated [`EnvVarName`] explicitly nominated for
+//!   scoped per-provider opt-in secret forwarding.
+//! - [`StdinDeliveryState`]: Closed classification (`NotProvided`, `Delivered`,
+//!   or `ChildExitedEarly`) recording how child process standard input bytes
+//!   completed.
+//! - [`CgroupAttachmentTiming`]: Closed classification (`PreExecAtomic` or
+//!   `PostSpawn`) stating whether a child entered a delegated cgroup v2 leaf
+//!   before its first instruction or via post-spawn PID migration, which cannot
+//!   claim [`ContainmentTier::FullContainment`].
+//! - [`SessionEscapeStatus`]: Closed classification (`Contained`,
+//!   `UnverifiedProcessGroupOnly`, or `EscapeDetected`) recording whether a
+//!   child's `setsid()` descendants were contained, unverified under
+//!   process-group isolation, or observed escaping.
 
 #![forbid(unsafe_code)]
 
