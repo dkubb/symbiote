@@ -726,3 +726,7 @@ fn validate_port_impl_classification(
 fn normalize_repo_rel_path(repo_root: &Path, file: &Path) -> String {
     file.strip_prefix(repo_root).unwrap_or(file).to_string_lossy().replace('\\', "/")
 }
+
+#[cfg(test)]
+#[path = "../../../tests/property/verify_checks/composition_root.rs"]
+mod proptests;

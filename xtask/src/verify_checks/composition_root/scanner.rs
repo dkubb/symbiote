@@ -1121,3 +1121,7 @@ fn scan_macro_for_concrete_ports(
     }
     scan_macro_tokens_for_concrete_ports(mac.tokens.clone(), scope, self_port, inherited_cfg, ctx)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/property/verify_checks/composition_root_scanner.rs"]
+mod proptests;

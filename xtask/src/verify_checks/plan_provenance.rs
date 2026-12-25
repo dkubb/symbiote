@@ -332,3 +332,7 @@ pub(super) fn resolve_head_ancestor_oids_batch(
     }
     Ok(resolved)
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/plan_provenance.rs"]
+mod proptests;

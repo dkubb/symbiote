@@ -829,3 +829,7 @@ fn validate_allowlist_descriptor_fields(
     })?);
     Ok(name)
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/provenance.rs"]
+mod proptests;
