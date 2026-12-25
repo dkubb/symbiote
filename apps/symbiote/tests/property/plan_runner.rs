@@ -2195,3 +2195,3924 @@ mod compiled_step_summary {
         }
     }
 }
+
+mod complete_a3_leaves {
+    use core::str::FromStr as _;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    use symbiote_adapter_cli::{
+        ChildEnvPolicy, CliExecutionMode, CliFailureClass, CliFailureDiagnostic, CliTimeoutSecs,
+        CommandArgs, CommandSpec, CommandStdin, ContainmentTier, ExitCode, ProcessError,
+        ProcessExit, ProcessFailure, ProcessOutput, ProcessSpawner, ProgramName,
+        SharedBuildCacheMode, SpawnedProcess, TaskRouteKey, WorkingDir,
+    };
+    use symbiote_context::{Context, ContextId, ContextStore};
+    use symbiote_event_log::{EventId, EventLog, Proposal};
+    use symbiote_kernel::{
+        ArtifactDigest, CapabilityId, CompositeEntryRejectionReason, ExecutionState, Fact,
+        FailureKind, JobId, KernelToken, ROOT_SCOPE_ID, RevisionId, ScopeInstanceId, SessionId,
+        SpliceRejectionReason,
+    };
+    use symbiote_petri::{GuardTag, PortKind, TransitionId};
+    use symbiote_plan::{
+        BoundGate, BoundGatePass, BoundTask, CompileMode, MaxTaskTries, PlanStepKind, PlanTask,
+        TaskAttempt, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskTryNumber,
+        TaskWorktreePath,
+    };
+    use symbiote_runtime::{
+        ClockPort, EventLogSnapshot, LogTailHealth, MonotonicInstant, ReportDropCause,
+        SessionPersistence, StoreError, StoreIoErrorKind, StoreIoOp,
+    };
+    use symbiote_scheduler::Capacity;
+
+    use super::*;
+    use crate::cli::{
+        CatalogMode, CliProviderChoice, ExecutionMode, PlanCapacity, PlanFilterMode, PlanPath,
+        StateDirPath,
+    };
+    use crate::plan_runner::gates::{GateCliConfig, GateCommandLine, GateSpecSource};
+    use crate::plan_runner::ndjson::{
+        format_completed_ndjson, format_halted_ndjson, format_in_doubt_halted_ndjson,
+        format_interrupted_ndjson, format_process_containment_ndjson, format_report_dropped_ndjson,
+        format_report_refused_ndjson, format_session_recovered_ndjson,
+    };
+    use crate::plan_runner::resume::{
+        LoadedContextLog, LockedOpenError, build_validated_resume_state,
+        reject_parent_traversal_through_missing_dir, replay_with_context_fallback,
+        restore_rejected_ids, started_session_and_workflow, validate_initial_context_for_store,
+        validate_resume_event_snapshot, verify_resumed_plan, verify_snapshot_contexts_present,
+    };
+    use crate::plan_runner::routing::{
+        PinnedWorktreeSpawner, build_plan_router_with_gates, checked_prompt_text,
+        fallback_plan_working_dir_with, insert_plan_route, path_to_utf8_str,
+        render_task_instructions, resolve_task_working_dir_with, shortest_pinned_limit,
+        validated_working_dir, verify_pinned_working_dir_with,
+    };
+    use crate::plan_runner::types::{
+        BoundedList, BoundedListError, CompiledStepList, CompiledStepSummary, InDoubtJobList,
+        InDoubtJobSummary, MAX_COMPILED_STEPS, SyntheticStepPresence,
+        load_and_compile_plan_with_mode,
+    };
+    use crate::session::{AppError, BudgetStopResumability, HaltKind};
+
+    struct SteppingClock {
+        now_ms: AtomicU64,
+        step_ms: u64,
+    }
+
+    impl SteppingClock {
+        fn new(step_ms: u64) -> Self {
+            Self { now_ms: AtomicU64::new(1_000), step_ms }
+        }
+    }
+
+    impl ClockPort for SteppingClock {
+        fn now(&self) -> MonotonicInstant {
+            let v = self.now_ms.fetch_add(self.step_ms, Ordering::Relaxed);
+            MonotonicInstant::from_millis(v)
+        }
+
+        fn sleep(&self, _duration: core::time::Duration) {}
+    }
+
+    struct DummyHandle;
+
+    impl SpawnedProcess for DummyHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    struct ConfigurableRoutingSpawner {
+        ceiling: Option<CliTimeoutSecs>,
+    }
+
+    impl ProcessSpawner for ConfigurableRoutingSpawner {
+        type Handle = DummyHandle;
+
+        fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+            self.ceiling
+        }
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            Ok(DummyHandle)
+        }
+
+        fn spawn_with_budget(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+            _budget_ms: u64,
+        ) -> Result<Self::Handle, ProcessError> {
+            Ok(DummyHandle)
+        }
+
+        fn spawn_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, ProcessFailure> {
+            Ok(DummyHandle)
+        }
+
+        fn spawn_with_env_policy(
+            &mut self,
+            _spec: &CommandSpec,
+            _env_policy: &ChildEnvPolicy,
+            _timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+        ) -> Result<Self::Handle, ProcessFailure> {
+            Ok(DummyHandle)
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn types_covers_gate_steps_bounded_lists_and_plan_load_errors(
+            tr_raw in 1u16..=64u16,
+            try_raw in 1u8..=3u8,
+        ) {
+            // BlockedPollCount Default + FromStr parse error & range error
+            prop_assert_eq!(BlockedPollCount::default(), BlockedPollCount::ZERO);
+            prop_assert!(BlockedPollCount::from_str("abc").is_err());
+            prop_assert!(BlockedPollCount::from_str("10000000001").is_err());
+            prop_assert_eq!(BlockedPollCount::from_str("0").ok(), Some(BlockedPollCount::ZERO));
+
+            // SyntheticStepPresence
+            prop_assert!(SyntheticStepPresence::from_present(true).is_present());
+            prop_assert!(!SyntheticStepPresence::from_present(false).is_present());
+
+            // BoundedListError Display/accessors + BoundedList clone/hash/default/try_new
+            let err = BoundedListError::new(5, 3);
+            prop_assert_eq!(err.actual(), 5);
+            prop_assert_eq!(err.max(), 3);
+            prop_assert!(err.to_string().contains('5'));
+            let bl_def: BoundedList<u32, 4> = BoundedList::default();
+            let bl_ok = BoundedList::<u32, 4>::try_new(vec![1, 2]);
+            prop_assert!(bl_ok.is_ok());
+            if let Ok(bl) = bl_ok {
+                let bl_clone = bl.clone();
+                let mut h1 = DefaultHasher::new();
+                let mut h2 = DefaultHasher::new();
+                bl.hash(&mut h1);
+                bl_clone.hash(&mut h2);
+                prop_assert_eq!(h1.finish(), h2.finish());
+                prop_assert_eq!(bl_def.as_slice().len(), 0);
+            }
+            prop_assert!(BoundedList::<u32, 2>::try_new(vec![1, 2, 3]).is_err());
+
+            // CompiledStepSummary Gate & GatePass + all accessors
+            if let (Some(tr), Ok(tid), Some(try_nz), Ok(wd)) = (
+                TransitionId::try_from_u16(tr_raw),
+                TaskId::try_new("T-GATE".to_owned()),
+                core::num::NonZeroU8::new(try_raw),
+                WorkingDir::try_new("/workspace/gate".to_owned()),
+            ) && let Ok(try_num) = TaskTryNumber::try_new(try_nz)
+                && let Ok(attempt) = TaskAttempt::try_new(try_num, MaxTaskTries::const_new::<3>())
+                && let Ok(bg) = BoundGate::try_new(CapabilityId::const_new::<2025>(), tid.clone(), attempt)
+                && let Ok(bgp) = BoundGatePass::try_new(CapabilityId::const_new::<3049>(), tid.clone(), attempt)
+                && let Ok(title) = TaskTitle::try_new("T".to_owned())
+                && let Ok(bt) = BoundTask::try_from_plan_task(
+                    CapabilityId::const_new::<1001>(),
+                    &PlanTask::new(tid.clone(), title, TaskStatus::Pending),
+                )
+            {
+                let gate_step = CompiledStepSummary::Gate {
+                    transition_id: tr,
+                    gate: bg,
+                    working_dir: wd.clone(),
+                };
+                let pass_step = CompiledStepSummary::GatePass {
+                    transition_id: tr,
+                    gate_pass: bgp,
+                };
+                let task_step = CompiledStepSummary::Task {
+                    transition_id: tr,
+                    task: bt,
+                    working_dir: wd,
+                };
+                let fork_step = CompiledStepSummary::PlanFork { transition_id: tr };
+                prop_assert_eq!(gate_step.capability_id(), CapabilityId::const_new::<2025>());
+                prop_assert_eq!(pass_step.capability_id(), CapabilityId::const_new::<3049>());
+                prop_assert_eq!(gate_step.transition_id(), tr);
+                prop_assert_eq!(pass_step.transition_id(), tr);
+                prop_assert_eq!(gate_step.kind(), PlanStepKind::Gate);
+                prop_assert_eq!(pass_step.kind(), PlanStepKind::GatePass);
+                prop_assert!(gate_step.task().is_none());
+                prop_assert!(pass_step.task().is_none());
+                prop_assert!(gate_step.joined_leaves().is_none());
+                prop_assert!(pass_step.joined_leaves().is_none());
+                prop_assert_eq!(gate_step.attempt(), Some(attempt));
+                prop_assert_eq!(pass_step.attempt(), Some(attempt));
+                prop_assert_eq!(task_step.attempt(), None);
+                prop_assert_eq!(fork_step.attempt(), None);
+                prop_assert_eq!(gate_step.task_id(), Some(&tid));
+                prop_assert_eq!(pass_step.task_id(), Some(&tid));
+                prop_assert!(gate_step.title().is_none());
+                prop_assert!(pass_step.title().is_none());
+                prop_assert!(gate_step.status().is_none());
+                prop_assert!(pass_step.status().is_none());
+                prop_assert!(gate_step.depends_on().is_empty());
+                prop_assert!(pass_step.depends_on().is_empty());
+                prop_assert!(gate_step.git_branch().is_none());
+                prop_assert!(pass_step.git_branch().is_none());
+                prop_assert!(gate_step.working_dir().is_some());
+                prop_assert!(pass_step.working_dir().is_none());
+
+                // CompiledStepList try_new ok/err & Deref & Default
+                let csl_ok = CompiledStepList::try_new(vec![fork_step.clone(), gate_step, pass_step]);
+                prop_assert!(csl_ok.is_ok_and(|l| l.len() == 3));
+                prop_assert!(CompiledStepList::try_new(vec![fork_step; MAX_COMPILED_STEPS + 1]).is_err());
+                prop_assert!(CompiledStepList::default().is_empty());
+
+                // InDoubtJobSummary clone + InDoubtJobList try_new ok/err & clone & default & Deref
+                let item = InDoubtJobSummary {
+                    job_id: JobId::const_new::<1>(),
+                    scope_id: ROOT_SCOPE_ID,
+                    transition_id: tr,
+                    task_id: Some(tid),
+                };
+                let item_c = item.clone();
+                prop_assert_eq!(&item_c, &item);
+                let idl = InDoubtJobList::try_new(vec![item.clone()]);
+                prop_assert!(idl.is_ok());
+                if let Ok(l) = idl {
+                    let lc = l.clone();
+                    prop_assert_eq!(lc.len(), 1);
+                    prop_assert_eq!(l.as_slice().len(), 1);
+                }
+                prop_assert!(InDoubtJobList::default().is_empty());
+                prop_assert!(InDoubtJobList::try_new(vec![item; 65_537]).is_err());
+            }
+
+            // load_and_compile_plan_with_mode error branches (missing, dir read error, oversized, invalid UTF-8, empty yaml, bad yaml, compile error)
+            if let Ok(tmp) = PropPlanDir::new() {
+                let missing = tmp.0.join("missing.yaml");
+                if let Ok(pp) = PlanPath::try_new(missing.to_string_lossy().into_owned()) {
+                    prop_assert!(load_and_compile_plan_with_mode(&pp, PlanFilterMode::Runnable, CompileMode::Direct).is_err());
+                }
+                // Opening a directory succeeds on Unix, then read_to_end fails with EISDIR!
+                #[cfg(unix)]
+                if let Ok(pp_dir) = PlanPath::try_new(tmp.0.to_string_lossy().into_owned()) {
+                    prop_assert!(load_and_compile_plan_with_mode(&pp_dir, PlanFilterMode::Runnable, CompileMode::Direct).is_err());
+                }
+                let big_path = tmp.0.join("big.yaml");
+                prop_assert!(fs::write(&big_path, vec![b' '; symbiote_plan::MAX_PLAN_YAML_BYTES + 1]).is_ok());
+                if let Ok(pp) = PlanPath::try_new(big_path.to_string_lossy().into_owned()) {
+                    prop_assert!(load_and_compile_plan_with_mode(&pp, PlanFilterMode::Runnable, CompileMode::Direct).is_err());
+                }
+                let bad_utf8 = tmp.0.join("bad_utf8.yaml");
+                prop_assert!(fs::write(&bad_utf8, [0xffu8, 0xfeu8]).is_ok());
+                if let Ok(pp) = PlanPath::try_new(bad_utf8.to_string_lossy().into_owned()) {
+                    prop_assert!(load_and_compile_plan_with_mode(&pp, PlanFilterMode::Runnable, CompileMode::Direct).is_err());
+                }
+                let empty_yaml = tmp.0.join("empty.yaml");
+                prop_assert!(fs::write(&empty_yaml, "").is_ok());
+                if let Ok(pp) = PlanPath::try_new(empty_yaml.to_string_lossy().into_owned()) {
+                    prop_assert!(load_and_compile_plan_with_mode(&pp, PlanFilterMode::Runnable, CompileMode::Direct).is_err());
+                }
+                let bad_yaml = tmp.0.join("bad_syntax.yaml");
+                prop_assert!(fs::write(&bad_yaml, "tasks: [not: valid: yaml\n").is_ok());
+                if let Ok(pp) = PlanPath::try_new(bad_yaml.to_string_lossy().into_owned()) {
+                    prop_assert!(load_and_compile_plan_with_mode(&pp, PlanFilterMode::Runnable, CompileMode::Direct).is_err());
+                }
+                let no_runnable = tmp.0.join("completed_only.yaml");
+                prop_assert!(fs::write(&no_runnable, "tasks:\n- id: T-1\n  title: Done\n  status: completed\n").is_ok());
+                if let Ok(pp) = PlanPath::try_new(no_runnable.to_string_lossy().into_owned()) {
+                    prop_assert!(load_and_compile_plan_with_mode(&pp, PlanFilterMode::Runnable, CompileMode::Direct).is_err());
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn ndjson_covers_every_fact_variant_and_auxiliary_formatter(
+            job_raw in 1u64..=32u64,
+            ticks in 0usize..=100usize,
+            blocked in 0u64..=100u64,
+        ) {
+            if let (Ok(tmp), Some(job), Some(job2), Ok(e1), Ok(e2), Ok(digest), Ok(guidance)) = (
+                PropPlanDir::new(),
+                JobId::try_from_u64(job_raw),
+                JobId::try_from_u64(job_raw + 1),
+                EventId::try_new(1, 1),
+                EventId::try_new(1, 2),
+                ArtifactDigest::from_bytes(b"ndjson-desc"),
+                symbiote_runtime::SteeringGuidance::try_new("focus on tests".to_owned()),
+            ) {
+                let yaml = "tasks:\n- id: T-1\n  title: One\n  status: pending\n";
+                let file_path = tmp.0.join("gate.yaml");
+                prop_assert!(fs::write(&file_path, yaml).is_ok());
+                if let Ok(pp) = PlanPath::try_new(file_path.to_string_lossy().into_owned())
+                    && let Ok(compiled) = load_and_compile_plan_with_mode(
+                        &pp,
+                        PlanFilterMode::Runnable,
+                        CompileMode::GateLoop(MaxTaskTries::const_new::<2>()),
+                    )
+                    && let Ok(sub_wf) = symbiote_atlas::sequence(vec![CapabilityId::const_new::<1>()])
+                {
+                    let sid = SessionId::const_new::<1>();
+                    let ctx1 = ContextId::const_new::<1>();
+                    let ctx2 = ContextId::const_new::<2>();
+                    let tr1 = TransitionId::const_new::<1>();
+                    let tag1 = GuardTag::const_new::<1>();
+                    let tok = KernelToken::new(e1, ctx1, tag1);
+                    let rev1 = RevisionId::const_new::<1>();
+                    let rev2 = RevisionId::const_new::<2>();
+                    let child_scope = ScopeInstanceId::const_new::<2>();
+                    let wit = symbiote_kernel::RetryWitnessId::from(job);
+
+                    let facts: Vec<Fact> = vec![
+                        Fact::SessionStarted {
+                            session: sid,
+                            workflow: sub_wf,
+                            initial_context_id: ctx1,
+                            entry_outcome: tag1,
+                            run_salt: None,
+                            causes: Vec::new(),
+                        },
+                        Fact::JobCreated {
+                            scope: ROOT_SCOPE_ID,
+                            revision: rev1,
+                            job,
+                            transition: tr1,
+                            input_tokens: vec![(PortKind::Dependency, tok)],
+                            causes: Vec::new(),
+                        },
+                        Fact::JobSubmitted {
+                            job,
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: Some(digest),
+                            consumed_guidance_count: None,
+                            causes: Vec::new(),
+                        },
+                        Fact::JobRunning { job, causes: Vec::new() },
+                        Fact::JobInDoubt { job, causes: Vec::new() },
+                        Fact::JobSucceeded {
+                            job,
+                            outcome: tag1,
+                            output_context_id: ctx2,
+                            proposed_expansion: None,
+                            causes: Vec::new(),
+                        },
+                        Fact::JobFailed { job, reason: FailureKind::CapabilityError, causes: Vec::new() },
+                        Fact::JobFailed { job, reason: FailureKind::ValidationRejected, causes: Vec::new() },
+                        Fact::JobFailed { job, reason: FailureKind::TimedOut, causes: Vec::new() },
+                        Fact::JobFailed { job, reason: FailureKind::Cancelled, causes: Vec::new() },
+                        Fact::JobCancelled { job, causes: Vec::new() },
+                        Fact::JobRetried {
+                            superseded: job,
+                            replacement: job2,
+                            evidence_event: e2,
+                            causes: Vec::new(),
+                        },
+                        Fact::CancelRequested { job, causes: Vec::new() },
+                        Fact::CancelAcknowledged { job, causes: Vec::new() },
+                        Fact::RetryEvidenceRecorded {
+                            job,
+                            evidence: symbiote_kernel::RetrySafetyEvidence::typed_semantics(wit),
+                            causes: Vec::new(),
+                        },
+                        Fact::LateNotificationRecorded {
+                            job,
+                            detail: "late".to_owned(),
+                            causes: Vec::new(),
+                        },
+                        Fact::SpliceAdmitted {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: e2,
+                            new_revision: rev2,
+                            causes: Vec::new(),
+                        },
+                        Fact::SpliceRejected {
+                            scope: ROOT_SCOPE_ID,
+                            source_result_event: e2,
+                            reason: SpliceRejectionReason::UnknownTargetTransition,
+                            causes: Vec::new(),
+                        },
+                        Fact::CompositeEntered {
+                            parent_scope: ROOT_SCOPE_ID,
+                            parent_revision: rev1,
+                            child_scope,
+                            transition: tr1,
+                            consumed_tokens: vec![tok],
+                            entry_context_id: ctx1,
+                            entry_outcome: tag1,
+                            causes: Vec::new(),
+                        },
+                        Fact::CompositeEntryRejected {
+                            parent_scope: ROOT_SCOPE_ID,
+                            parent_revision: rev1,
+                            transition: tr1,
+                            consumed_tokens: vec![tok],
+                            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                            causes: Vec::new(),
+                        },
+                        Fact::CompositeExited {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope,
+                            exit_token: tok,
+                            causes: Vec::new(),
+                        },
+                        Fact::AdmissionsPaused { session: Some(sid), causes: Vec::new() },
+                        Fact::AdmissionsResumed { session: Some(sid), causes: Vec::new() },
+                        Fact::SteeringGuidanceQueued { session: Some(sid), guidance, causes: Vec::new() },
+                        Fact::SessionCompleted { session: sid, head_context_id: ctx2, causes: Vec::new() },
+                        Fact::SessionCancelled { session: sid, causes: Vec::new() },
+                        Fact::ContextUpdated {
+                            session: sid,
+                            previous_head: ctx1,
+                            context_id: ctx2,
+                            causes: Vec::new(),
+                        },
+                    ];
+
+                    let diag = CliFailureDiagnostic::try_new(
+                        CliFailureClass::SpawnFailed,
+                        Some(ProcessExit::Exited(ExitCode::const_new::<2>())),
+                        None,
+                    )
+                    .ok();
+
+                    for fact in facts {
+                        let mut log = EventLog::new();
+                        if let Ok(acc) = log.admit(Proposal::new(e1, fact), |_, _| Ok::<(), ()>(())) {
+                            let line_plain = format_fact_progress_ndjson(&acc, &compiled);
+                            let line_diag = format_fact_progress_ndjson_with_diagnostic(
+                                &acc,
+                                &compiled,
+                                diag.as_ref(),
+                            );
+                            prop_assert!(!line_plain.contains('\n'));
+                            prop_assert!(!line_diag.contains('\n'));
+                            prop_assert!(serde_json::from_str::<serde_json::Value>(&line_plain).is_ok());
+                            prop_assert!(serde_json::from_str::<serde_json::Value>(&line_diag).is_ok());
+                        }
+                    }
+
+                    // Auxiliary NDJSON formatters
+                    for line in [
+                        format_report_refused_ndjson(e1, "stale"),
+                        format_report_dropped_ndjson(
+                            job,
+                            &ReportDropCause::NumberUsed {
+                                seq: symbiote_runtime::JobReportSeq::INITIAL,
+                                other_recorded: true,
+                            },
+                        ),
+                        format_session_recovered_ndjson(sid, ticks),
+                        format_completed_ndjson(sid, ticks, blocked, ticks),
+                        format_halted_ndjson(HaltKind::Idle),
+                        format_halted_ndjson(HaltKind::Stuck),
+                        format_in_doubt_halted_ndjson(&InDoubtJobList::default()),
+                        format_process_containment_ndjson(ContainmentTier::FullContainment),
+                        format_process_containment_ndjson(ContainmentTier::ProcessGroupOnly),
+                        format_interrupted_ndjson(BudgetStopResumability::Resumable, &[job]),
+                        format_interrupted_ndjson(BudgetStopResumability::Transient, &[]),
+                    ] {
+                        prop_assert!(!line.contains('\n'));
+                        prop_assert!(serde_json::from_str::<serde_json::Value>(&line).is_ok());
+                    }
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn platform_covers_identity_checks_anchors_and_temp_file_cleanup(_dummy in 0u8..=4u8) {
+            use crate::plan_runner::platform::{
+                PlanDirAnchor, PlanFileIdentity, PlanIdentityOutcome, PlanPathIdentityCheck,
+                classify_plan_dir_and_file_identity, cleanup_uninspected_temp_plan_file_for_meta,
+                create_temp_plan_bindings_file, create_temp_plan_bindings_file_with,
+                ensure_plan_dir_identity_matches, plan_path_identity_check,
+            };
+
+            if let Ok(tmp) = PropPlanDir::new() {
+                let f1_path = tmp.0.join("f1");
+                let f2_path = tmp.0.join("f2");
+                prop_assert!(fs::write(&f1_path, b"1").is_ok());
+                prop_assert!(fs::write(&f2_path, b"2").is_ok());
+                if let (Ok(m1), Ok(m2)) = (fs::metadata(&f1_path), fs::metadata(&f2_path)) {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let exp = (m1.dev(), m1.ino());
+                    prop_assert_eq!(
+                        plan_path_identity_check(exp, Ok(m1), &f1_path, "op").ok(),
+                        Some(PlanPathIdentityCheck::Matches)
+                    );
+                    prop_assert_eq!(
+                        plan_path_identity_check(exp, Ok(m2), &f2_path, "op").ok(),
+                        Some(PlanPathIdentityCheck::Mismatch)
+                    );
+                    prop_assert_eq!(
+                        plan_path_identity_check(
+                            exp,
+                            Err(io::Error::from(io::ErrorKind::NotFound)),
+                            &f1_path,
+                            "op",
+                        )
+                        .ok(),
+                        Some(PlanPathIdentityCheck::Missing)
+                    );
+                    prop_assert!(
+                        plan_path_identity_check(
+                            exp,
+                            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                            &f1_path,
+                            "op",
+                        )
+                        .is_err()
+                    );
+                }
+
+                // PlanDirAnchor open_with error paths, arm_lock_error, sync_all_with
+                prop_assert!(
+                    PlanDirAnchor::open_with(
+                        &tmp.0,
+                        |_| Err(io::Error::other("open fail")),
+                        fs::File::metadata,
+                    )
+                    .is_err()
+                );
+                prop_assert!(
+                    PlanDirAnchor::open_with(
+                        &tmp.0,
+                        |p| fs::File::open(p),
+                        |_| Err(io::Error::other("meta fail")),
+                    )
+                    .is_err()
+                );
+                if let Ok(anchor) = PlanDirAnchor::open(&tmp.0) {
+                    anchor.arm_lock_error();
+                    prop_assert!(anchor.lock_exclusive(&tmp.0).is_err());
+                    prop_assert!(anchor.lock_exclusive(&tmp.0).is_ok());
+                    prop_assert!(anchor.sync_all_with(&tmp.0, |_| Ok(())).is_ok());
+                    prop_assert!(anchor.sync_all_with(&tmp.0, |_| Err(io::Error::other("sync fail"))).is_err());
+                    prop_assert!(anchor.ensure_matches(&tmp.0).is_ok());
+
+                    // ensure_plan_dir_identity_matches all arms
+                    let io_err = AppError::Io { operation: "op", detail: "boom".to_owned() };
+                    prop_assert!(ensure_plan_dir_identity_matches(Ok(PlanPathIdentityCheck::Matches), &tmp.0).is_ok());
+                    prop_assert!(ensure_plan_dir_identity_matches(Ok(PlanPathIdentityCheck::Missing), &tmp.0).is_err());
+                    prop_assert!(ensure_plan_dir_identity_matches(Ok(PlanPathIdentityCheck::Mismatch), &tmp.0).is_err());
+                    prop_assert!(ensure_plan_dir_identity_matches(Err(io_err.clone()), &tmp.0).is_err());
+
+                    // classify_plan_dir_and_file_identity all arms
+                    let c_ok = classify_plan_dir_and_file_identity(
+                        Ok(PlanPathIdentityCheck::Matches),
+                        Ok(PlanPathIdentityCheck::Matches),
+                        &f1_path,
+                        "op",
+                    );
+                    let is_matches = matches!(c_ok, PlanIdentityOutcome::Matches);
+                    prop_assert!(is_matches);
+                    for dir_r in [
+                        Ok(PlanPathIdentityCheck::Missing),
+                        Ok(PlanPathIdentityCheck::Mismatch),
+                        Err(io_err.clone()),
+                    ] {
+                        let out = classify_plan_dir_and_file_identity(
+                            dir_r,
+                            Ok(PlanPathIdentityCheck::Matches),
+                            &f1_path,
+                            "op",
+                        );
+                        let is_not_matches = !matches!(out, PlanIdentityOutcome::Matches);
+                        prop_assert!(is_not_matches);
+                    }
+                    for file_r in [
+                        Ok(PlanPathIdentityCheck::Missing),
+                        Ok(PlanPathIdentityCheck::Mismatch),
+                        Err(io_err.clone()),
+                    ] {
+                        let out = classify_plan_dir_and_file_identity(
+                            Ok(PlanPathIdentityCheck::Matches),
+                            file_r,
+                            &f1_path,
+                            "op",
+                        );
+                        let is_not_matches = !matches!(out, PlanIdentityOutcome::Matches);
+                        prop_assert!(is_not_matches);
+                    }
+
+                    // PlanFileIdentity::from_file_with + create_temp_plan_bindings_file_with + cleanup_uninspected_temp_plan_file_for_meta
+                    if let Ok(file_h) = fs::File::open(&f1_path) {
+                        let fstat_err = PlanFileIdentity::from_file_with(&file_h, &f1_path, |_| {
+                            Err(io::Error::other("fstat fail"))
+                        });
+                        prop_assert!(fstat_err.is_err());
+                        if let Ok(fid) = PlanFileIdentity::from_file_with(&file_h, &f1_path, fs::File::metadata) {
+                            // retry_identity Err
+                            let e1 = cleanup_uninspected_temp_plan_file_for_meta(
+                                &anchor,
+                                &tmp.0,
+                                &f1_path,
+                                Err(io_err.clone()),
+                                fs::symlink_metadata(&f1_path),
+                                io_err.clone(),
+                                &mut |_| Ok(()),
+                            );
+                            let is_io1 = matches!(e1, AppError::Io { .. });
+                            prop_assert!(is_io1);
+
+                            // lock failure during cleanup
+                            anchor.arm_lock_error();
+                            let e2 = cleanup_uninspected_temp_plan_file_for_meta(
+                                &anchor,
+                                &tmp.0,
+                                &f1_path,
+                                Ok(fid),
+                                fs::symlink_metadata(&f1_path),
+                                io_err.clone(),
+                                &mut |_| Ok(()),
+                            );
+                            let is_io2 = matches!(e2, AppError::Io { .. });
+                            prop_assert!(is_io2);
+
+                            // remove Ok vs remove Err
+                            let e3 = cleanup_uninspected_temp_plan_file_for_meta(
+                                &anchor,
+                                &tmp.0,
+                                &f1_path,
+                                Ok(fid),
+                                fs::symlink_metadata(&f1_path),
+                                io_err.clone(),
+                                &mut |_| Ok(()),
+                            );
+                            prop_assert_eq!(e3, io_err.clone());
+                            let e4 = cleanup_uninspected_temp_plan_file_for_meta(
+                                &anchor,
+                                &tmp.0,
+                                &f1_path,
+                                Ok(fid),
+                                fs::symlink_metadata(&f1_path),
+                                io_err,
+                                &mut |_| Err(io::Error::other("unlink fail")),
+                            );
+                            let is_io4 = matches!(e4, AppError::Io { .. });
+                            prop_assert!(is_io4);
+                        }
+                    }
+
+                    // create_temp_plan_bindings_file_with open err, meta err (first fail then ok), and real create_temp_plan_bindings_file
+                    let tmp_a = tmp.0.join("tmp_a");
+                    let mut rem = |p: &Path| fs::remove_file(p);
+                    prop_assert!(
+                        create_temp_plan_bindings_file_with(
+                            &anchor,
+                            &tmp.0,
+                            &tmp_a,
+                            |_| Err(io::Error::other("open fail")),
+                            fs::File::metadata,
+                            &mut rem,
+                        )
+                        .is_err()
+                    );
+                    let mut meta_calls = 0usize;
+                    let meta_fail_res = create_temp_plan_bindings_file_with(
+                        &anchor,
+                        &tmp.0,
+                        &tmp_a,
+                        |p| fs::OpenOptions::new().create_new(true).write(true).open(p),
+                        |f| {
+                            meta_calls += 1;
+                            if meta_calls == 1 {
+                                Err(io::Error::other("first meta fail"))
+                            } else {
+                                f.metadata()
+                            }
+                        },
+                        &mut rem,
+                    );
+                    prop_assert!(meta_fail_res.is_err());
+                    let tmp_b = tmp.0.join("tmp_b");
+                    let created = create_temp_plan_bindings_file(&anchor, &tmp.0, &tmp_b, &mut rem);
+                    prop_assert!(created.is_ok());
+                    drop(created);
+                    drop(fs::remove_file(&tmp_b));
+                }
+            }
+        }
+
+        #[test]
+        fn routing_covers_spawner_budgets_workdirs_instructions_and_gate_routing(
+            ceiling_opt in prop::option::of(1u16..=30u16),
+            timeout_opt in prop::option::of(1u16..=30u16),
+            budget_opt in prop::option::of(prop_oneof![Just(0u64), 100u64..=5_000u64]),
+            has_desc in any::<bool>(),
+            has_branch in any::<bool>(),
+            try_num_raw in 1u8..=2u8,
+        ) {
+            let ceiling = ceiling_opt.and_then(|v| core::num::NonZeroU16::new(v).and_then(|nz| CliTimeoutSecs::try_new(nz).ok()));
+            let timeout = timeout_opt.and_then(|v| core::num::NonZeroU16::new(v).and_then(|nz| CliTimeoutSecs::try_new(nz).ok()));
+            let _ = shortest_pinned_limit(timeout, ceiling, budget_opt);
+            prop_assert_eq!(shortest_pinned_limit(None, None, Some(500)), Some((CliTimeoutSecs::DEFAULT, 500)));
+            prop_assert_eq!(shortest_pinned_limit(None, None, None), None);
+
+            // validated_working_dir: valid, invalid, leading/trailing whitespace
+            prop_assert!(validated_working_dir("wd", "/tmp").is_ok());
+            prop_assert!(validated_working_dir("wd", "").is_err());
+            prop_assert!(validated_working_dir("wd", " /tmp").is_err());
+            prop_assert!(checked_prompt_text(String::new()).is_err());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                let bad_os = std::ffi::OsStr::from_bytes(&[0xff, 0xfe]);
+                prop_assert!(path_to_utf8_str("f", "lbl", Path::new(bad_os)).is_err());
+            }
+
+            if let Ok(tmp) = PropPlanDir::new() {
+                let canon_tmp = fs::canonicalize(&tmp.0).unwrap_or_else(|_| tmp.0.clone());
+                let other_dir = tmp.0.join("other");
+                prop_assert!(fs::create_dir_all(&other_dir).is_ok());
+                let canon_other = fs::canonicalize(&other_dir).unwrap_or_else(|_| other_dir.clone());
+                let missing_dir = tmp.0.join("missing");
+
+                if let (Ok(prog), Ok(wd_canon), Ok(wd_missing)) = (
+                    ProgramName::try_new("echo".to_owned()),
+                    WorkingDir::try_new(canon_tmp.to_string_lossy().into_owned()),
+                    WorkingDir::try_new(missing_dir.to_string_lossy().into_owned()),
+                ) {
+                    let spec_none = CommandSpec {
+                        program: prog.clone(),
+                        args: CommandArgs::default(),
+                        stdin: CommandStdin::empty(),
+                        working_dir: None,
+                    };
+                    let spec_ok = CommandSpec {
+                        program: prog.clone(),
+                        args: CommandArgs::default(),
+                        stdin: CommandStdin::empty(),
+                        working_dir: Some(wd_canon.clone()),
+                    };
+                    let spec_missing = CommandSpec {
+                        program: prog,
+                        args: CommandArgs::default(),
+                        stdin: CommandStdin::empty(),
+                        working_dir: Some(wd_missing),
+                    };
+
+                    // verify_pinned_working_dir_with all arms
+                    prop_assert!(verify_pinned_working_dir_with(&spec_none, &mut |p| fs::canonicalize(p)).is_ok());
+                    prop_assert!(verify_pinned_working_dir_with(&spec_ok, &mut |p| fs::canonicalize(p)).is_ok());
+                    prop_assert!(verify_pinned_working_dir_with(&spec_missing, &mut |p| fs::canonicalize(p)).is_err());
+                    prop_assert!(
+                        verify_pinned_working_dir_with(&spec_ok, &mut |_| Err(io::Error::other("canon fail")))
+                            .is_err()
+                    );
+                    prop_assert!(
+                        verify_pinned_working_dir_with(&spec_ok, &mut |_| Ok(canon_other.clone()))
+                            .is_err()
+                    );
+
+                    // PinnedWorktreeSpawner with fast clock & stepping-timeout clock
+                    let mut sp_ok = PinnedWorktreeSpawner::new(
+                        ConfigurableRoutingSpawner { ceiling },
+                        SteppingClock::new(1),
+                    );
+                    let _ = sp_ok.max_timeout();
+                    prop_assert!(sp_ok.spawn(&spec_ok).is_ok());
+                    prop_assert!(sp_ok.spawn_with_timeout(&spec_ok, CliTimeoutSecs::const_new::<5>()).is_ok());
+                    prop_assert!(sp_ok.spawn_with_budget(&spec_ok, CliTimeoutSecs::const_new::<5>(), 500).is_ok());
+                    prop_assert!(sp_ok.spawn_with_budget(&spec_ok, CliTimeoutSecs::const_new::<5>(), 0).is_err());
+                    prop_assert!(sp_ok.spawn_with_stop_handle(&spec_ok, timeout, Some(0)).is_err());
+                    prop_assert!(sp_ok.spawn_with_stop_handle(&spec_ok, timeout, Some(500)).is_ok());
+                    prop_assert!(
+                        sp_ok
+                            .spawn_with_env_policy(&spec_ok, &ChildEnvPolicy::minimal(), timeout, Some(500))
+                            .is_ok()
+                    );
+
+                    let mut sp_none_ceil = PinnedWorktreeSpawner::new(
+                        ConfigurableRoutingSpawner { ceiling: None },
+                        SteppingClock::new(1),
+                    );
+                    prop_assert!(sp_none_ceil.spawn(&spec_ok).is_ok());
+                    // verify_pinned_working_dir error propagation inside PinnedWorktreeSpawner
+                    prop_assert!(sp_none_ceil.spawn(&spec_missing).is_err());
+                    prop_assert!(sp_none_ceil.spawn_with_timeout(&spec_missing, CliTimeoutSecs::const_new::<5>()).is_err());
+
+                    // Bare plan_path with empty parent -> "." fallback + missing parent dir under Execute
+                    if let Ok(bare_pp) = PlanPath::try_new("bare.yaml".to_owned()) {
+                        prop_assert!(
+                            fallback_plan_working_dir_with(
+                                &bare_pp,
+                                ExecutionMode::DryRun,
+                                &mut |p| fs::canonicalize(p),
+                                &mut |p| std::path::absolute(p),
+                            )
+                            .is_ok()
+                        );
+                    }
+                    if let Ok(miss_pp) = PlanPath::try_new(tmp.0.join("no_dir/p.yaml").to_string_lossy().into_owned())
+                        && let Ok(real_y) = PlanPath::try_new(tmp.0.join("real_plan.yaml").to_string_lossy().into_owned())
+                    {
+                        prop_assert!(fs::write(tmp.0.join("real_plan.yaml"), "tasks:\n- id: T-1\n  title: One\n  status: pending\n  git_worktree_path: no_such_wt\n").is_ok());
+                        if let Ok(comp_wt) = load_and_compile_plan(&real_y, PlanFilterMode::Runnable) {
+                            prop_assert!(build_plan_router(&real_y, &comp_wt, ExecutionMode::Execute).is_err());
+                            prop_assert!(build_plan_router(&miss_pp, &comp_wt, ExecutionMode::Execute).is_err());
+                            prop_assert!(build_plan_router(&miss_pp, &comp_wt, ExecutionMode::DryRun).is_ok());
+                        }
+                    }
+
+                    // Clock advances >= limit_ms during verify_pinned_working_dir -> TimedOut!
+                    let mut sp_expire = PinnedWorktreeSpawner::new(
+                        ConfigurableRoutingSpawner { ceiling: Some(CliTimeoutSecs::const_new::<1>()) },
+                        SteppingClock::new(5_000),
+                    );
+                    prop_assert!(sp_expire.spawn(&spec_ok).is_err());
+                    prop_assert!(sp_expire.spawn_with_timeout(&spec_ok, CliTimeoutSecs::const_new::<1>()).is_err());
+                    prop_assert!(sp_expire.spawn_with_budget(&spec_ok, CliTimeoutSecs::const_new::<1>(), 100).is_err());
+
+                    // fallback_plan_working_dir_with all arms
+                    if let Ok(pp) = PlanPath::try_new(tmp.0.join("p.yaml").to_string_lossy().into_owned()) {
+                        prop_assert!(
+                            fallback_plan_working_dir_with(
+                                &pp,
+                                ExecutionMode::DryRun,
+                                &mut |_| Err(io::Error::other("c")),
+                                &mut |p| std::path::absolute(p),
+                            )
+                            .is_ok()
+                        );
+                        prop_assert!(
+                            fallback_plan_working_dir_with(
+                                &pp,
+                                ExecutionMode::DryRun,
+                                &mut |_| Err(io::Error::other("c")),
+                                &mut |_| Err(io::Error::other("a")),
+                            )
+                            .is_err()
+                        );
+                        prop_assert!(
+                            fallback_plan_working_dir_with(
+                                &pp,
+                                ExecutionMode::Execute,
+                                &mut |_| Err(io::Error::other("c")),
+                                &mut |p| std::path::absolute(p),
+                            )
+                            .is_err()
+                        );
+                    }
+
+                    // resolve_task_working_dir_with + render_task_instructions
+                    let _ = try_num_raw;
+                    if let (Ok(tid), Ok(title)) = (
+                        TaskId::try_new("T-R".to_owned()),
+                        TaskTitle::try_new("Route Task".to_owned()),
+                    ) {
+                        let mut pt = PlanTask::new(tid, title, TaskStatus::Pending);
+                        if has_desc && let Ok(desc) = TaskDescription::try_new("desc body".to_owned()) {
+                            pt = pt.with_description(desc);
+                        }
+                        if has_branch && let Ok(br) = TaskBranch::try_new("dkubb/add/r".to_owned()) {
+                            pt = pt.with_git_branch(br);
+                        }
+                        if let Ok(wt_abs) = TaskWorktreePath::try_new(canon_other.to_string_lossy().into_owned()) {
+                            pt = pt.with_git_worktree_path(wt_abs);
+                        }
+                        if let Ok(bt) = BoundTask::try_from_plan_task(
+                            CapabilityId::const_new::<1001>(),
+                            &pt,
+                        ) {
+                            prop_assert!(render_task_instructions(&bt).is_ok());
+                            prop_assert!(
+                                resolve_task_working_dir_with(&bt, &wd_canon, ExecutionMode::Execute, &mut |p| fs::canonicalize(p))
+                                    .is_ok()
+                            );
+                            prop_assert!(
+                                resolve_task_working_dir_with(
+                                    &bt,
+                                    &wd_canon,
+                                    ExecutionMode::Execute,
+                                    &mut |_| Err(io::Error::other("c fail")),
+                                )
+                                .is_err()
+                            );
+                            prop_assert!(
+                                resolve_task_working_dir_with(
+                                    &bt,
+                                    &wd_canon,
+                                    ExecutionMode::DryRun,
+                                    &mut |p| fs::canonicalize(p),
+                                )
+                                .is_ok()
+                            );
+                            prop_assert!(
+                                resolve_task_working_dir_with(
+                                    &bt,
+                                    &wd_canon,
+                                    ExecutionMode::DryRun,
+                                    &mut |_| Err(io::Error::other("c fail")),
+                                )
+                                .is_ok()
+                            );
+                        }
+                        // Missing worktree under Execute
+                        if let Ok(wt_miss) = TaskWorktreePath::try_new("no-such-wt".to_owned()) {
+                            let pt_miss = pt.with_git_worktree_path(wt_miss);
+                            if let Ok(bt_miss) = BoundTask::try_from_plan_task(
+                                CapabilityId::const_new::<1001>(),
+                                &pt_miss,
+                            ) {
+                                prop_assert!(
+                                    resolve_task_working_dir_with(
+                                        &bt_miss,
+                                        &wd_canon,
+                                        ExecutionMode::Execute,
+                                        &mut |p| fs::canonicalize(p),
+                                    )
+                                    .is_err()
+                                );
+                            }
+                        }
+                    }
+
+                    // insert_plan_route overflow (MAX_TASK_ROUTES)
+                    let mut big_router = symbiote_adapter_cli::CapabilityTaskRouter::new();
+                    let mut hit_err = false;
+                    for i in 1u16..=4_200u16 {
+                        if let Some(tr) = TransitionId::try_from_u16(i.min(1024))
+                            && let Some(cap) = CapabilityId::try_from_u16(i)
+                        {
+                            let key = TaskRouteKey::new(
+                                ScopeInstanceId::const_new::<1>(),
+                                tr,
+                                cap,
+                            );
+                            let route = symbiote_adapter_cli::TaskRoute::Synthetic(
+                                symbiote_adapter_cli::SyntheticOutcome::empty(GuardTag::const_new::<1>()),
+                            );
+                            if insert_plan_route(&mut big_router, key, route).is_err() {
+                                hit_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    prop_assert!(hit_err);
+
+                    // build_plan_router_with_gates: GateLoop with None policy (error) vs Some policy (ok)
+                    let gate_yaml = "tasks:\n- id: T-A\n  title: A\n  status: pending\n- id: T-B\n  title: B\n  status: pending\n  depends_on:\n  - T-A\n";
+                    let gp = tmp.0.join("gate_route.yaml");
+                    prop_assert!(fs::write(&gp, gate_yaml).is_ok());
+                    if let Ok(pp) = PlanPath::try_new(gp.to_string_lossy().into_owned())
+                        && let Ok(compiled) = load_and_compile_plan_with_mode(
+                            &pp,
+                            PlanFilterMode::Runnable,
+                            CompileMode::GateLoop(MaxTaskTries::const_new::<2>()),
+                        )
+                    {
+                        prop_assert!(
+                            build_plan_router_with_gates(&pp, &compiled, ExecutionMode::DryRun, None).is_err()
+                        );
+                        if let Ok(line) = GateCommandLine::try_new("true".to_owned()) {
+                            let cfg = GateCliConfig {
+                                source: GateSpecSource::Commands(vec![line]),
+                                max_tries: MaxTaskTries::const_new::<2>(),
+                            };
+                            let built = build_plan_router_with_gates(
+                                &pp,
+                                &compiled,
+                                ExecutionMode::DryRun,
+                                Some(&cfg),
+                            );
+                            prop_assert!(built.is_ok());
+                            if let Ok((_, _, steps, _, _)) = built {
+                                prop_assert!(
+                                    validate_concurrent_write_workdirs(
+                                        steps.as_slice(),
+                                        CliExecutionMode::WorkspaceWrite,
+                                        Capacity::const_new::<2>(),
+                                    )
+                                    .is_ok()
+                                );
+                                prop_assert!(
+                                    validate_concurrent_write_workdirs(
+                                        steps.as_slice(),
+                                        CliExecutionMode::ReadOnly,
+                                        Capacity::const_new::<2>(),
+                                    )
+                                    .is_ok()
+                                );
+                                // Reverse steps order so descendant T-B precedes ancestor T-A -> hits !has_ancestor(second, first) false!
+                                let mut rev_steps = steps.as_slice().to_vec();
+                                rev_steps.reverse();
+                                prop_assert!(
+                                    validate_concurrent_write_workdirs(
+                                        rev_steps.as_slice(),
+                                        CliExecutionMode::WorkspaceWrite,
+                                        Capacity::const_new::<2>(),
+                                    )
+                                    .is_ok()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn resume_covers_verification_context_fallback_and_path_guards(_dummy in 0u8..=4u8) {
+            // started_session_and_workflow non-SessionStarted -> None
+            let non_start = Fact::SessionCancelled {
+                session: SessionId::const_new::<1>(),
+                causes: Vec::new(),
+            };
+            prop_assert!(started_session_and_workflow(&non_start).is_none());
+
+            // LockedOpenError Display + From<StoreError> + From<AppError>
+            let lo_store = LockedOpenError::from(StoreError::LockHeld);
+            let lo_app = LockedOpenError::from(AppError::MissingConfig("x"));
+            prop_assert!(!lo_store.to_string().is_empty());
+            prop_assert!(!lo_app.to_string().is_empty());
+
+            // validate_initial_context_for_store ok and ID-exhausted error
+            if let Ok(ctx0) = Context::try_new(vec!["init".to_owned()]) {
+                let empty_cs = ContextStore::new();
+                prop_assert!(validate_initial_context_for_store(&empty_cs, &ctx0).is_ok());
+                let mut full_cs = ContextStore::with_start_id(
+                    ContextId::const_new::<9_223_372_036_854_775_807>(),
+                );
+                prop_assert!(full_cs.intern(Context::empty()).is_ok());
+                prop_assert!(validate_initial_context_for_store(&full_cs, &ctx0).is_err());
+            }
+
+            if let Ok(tmp) = PropPlanDir::new() {
+                // reject_parent_traversal_through_missing_dir: leading "..", existing dir/.., missing dir/..
+                if let Ok(sd) = StateDirPath::try_new(tmp.0.to_string_lossy().into_owned()) {
+                    prop_assert!(reject_parent_traversal_through_missing_dir(&sd, Path::new("../ok")).is_ok());
+                    prop_assert!(reject_parent_traversal_through_missing_dir(&sd, &tmp.0.join("..")).is_ok());
+                    prop_assert!(
+                        reject_parent_traversal_through_missing_dir(&sd, &tmp.0.join("missing/..")).is_err()
+                    );
+                }
+
+                // verify_snapshot_contexts_present across all Fact variants + missing context
+                if let (Ok(e1), Ok(sub_wf)) = (
+                    EventId::try_new(1, 1),
+                    symbiote_atlas::sequence(vec![CapabilityId::const_new::<1>()]),
+                ) {
+                    let sid = SessionId::const_new::<1>();
+                    let ctx1 = ContextId::const_new::<1>();
+                    let tr1 = TransitionId::const_new::<1>();
+                    let tag1 = GuardTag::const_new::<1>();
+                    let tok = KernelToken::new(e1, ctx1, tag1);
+                    let rev1 = RevisionId::const_new::<1>();
+                    let job = JobId::const_new::<1>();
+                    let child_scope = ScopeInstanceId::const_new::<2>();
+                    let mut present_store = ContextStore::new();
+                    let _ = present_store.intern(Context::empty());
+                    let all_ctx_facts = vec![
+                        Fact::SessionStarted {
+                            session: sid,
+                            workflow: sub_wf,
+                            initial_context_id: ctx1,
+                            entry_outcome: tag1,
+                            run_salt: None,
+                            causes: Vec::new(),
+                        },
+                        Fact::SessionCompleted { session: sid, head_context_id: ctx1, causes: Vec::new() },
+                        Fact::ContextUpdated {
+                            session: sid,
+                            previous_head: ctx1,
+                            context_id: ctx1,
+                            causes: Vec::new(),
+                        },
+                        Fact::JobCreated {
+                            scope: ROOT_SCOPE_ID,
+                            revision: rev1,
+                            job,
+                            transition: tr1,
+                            input_tokens: vec![(PortKind::Dependency, tok)],
+                            causes: Vec::new(),
+                        },
+                        Fact::CompositeEntered {
+                            parent_scope: ROOT_SCOPE_ID,
+                            parent_revision: rev1,
+                            child_scope,
+                            transition: tr1,
+                            consumed_tokens: vec![tok],
+                            entry_context_id: ctx1,
+                            entry_outcome: tag1,
+                            causes: Vec::new(),
+                        },
+                        Fact::CompositeEntryRejected {
+                            parent_scope: ROOT_SCOPE_ID,
+                            parent_revision: rev1,
+                            transition: tr1,
+                            consumed_tokens: vec![tok],
+                            reason: CompositeEntryRejectionReason::ContextLimitExceeded,
+                            causes: Vec::new(),
+                        },
+                        Fact::CompositeExited {
+                            parent_scope: ROOT_SCOPE_ID,
+                            child_scope,
+                            exit_token: tok,
+                            causes: Vec::new(),
+                        },
+                        Fact::JobSucceeded {
+                            job,
+                            outcome: tag1,
+                            output_context_id: ctx1,
+                            proposed_expansion: None,
+                            causes: Vec::new(),
+                        },
+                        Fact::SessionCancelled { session: sid, causes: Vec::new() },
+                    ];
+                    let mut accepted_list = Vec::new();
+                    for fact in all_ctx_facts {
+                        let mut l = EventLog::new();
+                        if let Ok(a) = l.admit(Proposal::new(e1, fact), |_, _| Ok::<(), ()>(())) {
+                            accepted_list.push(a);
+                        }
+                    }
+                    prop_assert!(verify_snapshot_contexts_present(&accepted_list, &present_store).is_ok());
+                    prop_assert!(verify_snapshot_contexts_present(&accepted_list, &ContextStore::new()).is_err());
+
+                    // replay_with_context_fallback: non-context kernel error (SessionCancelled without SessionStarted)
+                    let mut bad_l = EventLog::new();
+                    if let Ok(bad_a) = bad_l.admit(
+                        Proposal::new(e1, Fact::SessionCancelled { session: sid, causes: Vec::new() }),
+                        |_, _| Ok::<(), ()>(()),
+                    ) {
+                        prop_assert!(
+                            replay_with_context_fallback(
+                                std::slice::from_ref(&bad_a),
+                                ContextStore::new(),
+                                crate::status::ContextLogTailHealth::Clean,
+                            )
+                            .is_err()
+                        );
+                        // build_validated_resume_state with Present + bad accepted (line 260),
+                        // Missing + bad accepted, Unreadable(UnsupportedFormatVersion), and Unreadable(Io)
+                        if let Ok(persist) = SessionPersistence::open_readonly(&tmp.0) {
+                            let bad_snap_p = EventLogSnapshot { accepted: vec![bad_a.clone()], rejected: Vec::new() };
+                            prop_assert!(
+                                build_validated_resume_state(
+                                    persist,
+                                    bad_snap_p,
+                                    LogTailHealth::Clean,
+                                    LoadedContextLog::Present(
+                                        ContextStore::new(),
+                                        crate::status::ContextLogTailHealth::Clean,
+                                    ),
+                                )
+                                .is_err()
+                            );
+                        }
+                        if let Ok(persist) = SessionPersistence::open_readonly(&tmp.0) {
+                            let bad_snap_m = EventLogSnapshot { accepted: vec![bad_a.clone()], rejected: Vec::new() };
+                            prop_assert!(
+                                build_validated_resume_state(
+                                    persist,
+                                    bad_snap_m,
+                                    LogTailHealth::Clean,
+                                    LoadedContextLog::Missing,
+                                )
+                                .is_err()
+                            );
+                        }
+                        let v99_dir = tmp.0.join("v99_ctx");
+                        prop_assert!(fs::create_dir_all(&v99_dir).is_ok());
+                        let v99_line = "{\"format_version\":99,\"context_id\":1,\"items\":[]}\n";
+                        prop_assert!(fs::write(v99_dir.join("contexts.jsonl"), v99_line).is_ok());
+                        if let Err(unsup) = symbiote_runtime::FileContextLog::<String>::load_readonly(&v99_dir)
+                            && let Ok(persist) = SessionPersistence::open_readonly(&tmp.0)
+                        {
+                            prop_assert!(
+                                build_validated_resume_state(
+                                    persist,
+                                    EventLogSnapshot::default(),
+                                    LogTailHealth::Clean,
+                                    LoadedContextLog::Unreadable(unsup),
+                                )
+                                .is_err()
+                            );
+                        }
+                        if let Ok(persist) = SessionPersistence::open_readonly(&tmp.0) {
+                            let io_st = StoreError::Io {
+                                op: StoreIoOp::OpenFile,
+                                kind: StoreIoErrorKind::PermissionDenied,
+                            };
+                            let bad_snap = EventLogSnapshot { accepted: vec![bad_a.clone()], rejected: Vec::new() };
+                            prop_assert!(
+                                build_validated_resume_state(
+                                    persist,
+                                    bad_snap,
+                                    LogTailHealth::Clean,
+                                    LoadedContextLog::Unreadable(io_st),
+                                )
+                                .is_err()
+                            );
+                        }
+                        // replay_with_context_fallback with non-monotonic JobSucceeded context (line 217)!
+                        if let (Ok(e2), Ok(e3), Ok(e4), Ok(e5), Ok(e6), Ok(c_init), Ok(sub_w)) = (
+                            EventId::try_new(1, 2),
+                            EventId::try_new(1, 3),
+                            EventId::try_new(1, 4),
+                            EventId::try_new(1, 5),
+                            EventId::try_new(1, 6),
+                            Context::try_new(vec!["keep-me".to_owned()]),
+                            symbiote_atlas::sequence(vec![CapabilityId::const_new::<1>()]),
+                        ) {
+                            let mut cs_nm = ContextStore::new();
+                            if let (Ok(cid_init), Ok(cid_empty)) =
+                                (cs_nm.intern(c_init), cs_nm.intern(Context::empty()))
+                            {
+                                let mut st_nm = ExecutionState::new();
+                                drop(st_nm.apply(Proposal::new(
+                                    e1,
+                                    symbiote_kernel::Command::StartSession {
+                                        session: sid,
+                                        workflow: sub_w,
+                                        initial_context_id: cid_init,
+                                        entry_outcome: tag1,
+                                        run_salt: None,
+                                    },
+                                )));
+                                drop(st_nm.apply(Proposal::new(
+                                    e2,
+                                    symbiote_kernel::Command::CreateJob {
+                                        scope: ROOT_SCOPE_ID,
+                                        transition: tr1,
+                                        job,
+                                        selected_indices: vec![0],
+                                    },
+                                )));
+                                drop(st_nm.apply(Proposal::new(
+                                    e3,
+                                    symbiote_kernel::Command::SubmitJob {
+                                        job,
+                                        deadline_epoch_ms: None,
+                                        producer_descriptor_id: None,
+                                    },
+                                )));
+                                drop(st_nm.apply(Proposal::new(
+                                    e4,
+                                    symbiote_kernel::Command::MarkRunning { job },
+                                )));
+                                drop(st_nm.apply(Proposal::new(
+                                    e5,
+                                    symbiote_kernel::Command::ReportSuccess {
+                                        job,
+                                        outcome: tag1,
+                                        output_context_id: cid_empty,
+                                        proposed_expansion: None,
+                                    },
+                                )));
+                                let _ = e6;
+                                let nm_res = replay_with_context_fallback(
+                                    st_nm.view().event_log().accepted(),
+                                    cs_nm,
+                                    crate::status::ContextLogTailHealth::Clean,
+                                );
+                                prop_assert!(nm_res.is_ok());
+
+                                // replay_with_context_fallback where replay_with_contexts fails on event 1 (MissingContext)
+                                // AND fallback replay fails on event 2 (duplicate SessionStarted) -> line 217!
+                                let mut combined = st_nm.view().event_log().accepted()[..1].to_vec();
+                                let mut dup_log = EventLog::new();
+                                if let Ok(dup_start) = dup_log.admit(
+                                    Proposal::new(
+                                        e6,
+                                        st_nm.view().event_log().accepted()[0].payload().clone(),
+                                    ),
+                                    |_, _| Ok::<(), ()>(()),
+                                ) {
+                                    combined.push(dup_start);
+                                    prop_assert!(
+                                        replay_with_context_fallback(
+                                            &combined,
+                                            ContextStore::new(),
+                                            crate::status::ContextLogTailHealth::Clean,
+                                        )
+                                        .is_err()
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // restore_rejected_ids conflict tested below against accepted e1 in st1
+                }
+
+                // verify_resumed_plan & validate_resume_event_snapshot error paths
+                let y1 = "tasks:\n- id: T-1\n  title: One\n  status: pending\n";
+                let y2 = "tasks:\n- id: T-1\n  title: One\n  status: pending\n- id: T-2\n  title: Two\n  status: pending\n";
+                let p1 = tmp.0.join("p1.yaml");
+                let p2 = tmp.0.join("p2.yaml");
+                prop_assert!(fs::write(&p1, y1).is_ok());
+                prop_assert!(fs::write(&p2, y2).is_ok());
+                if let (Ok(pp1), Ok(pp2), Ok(sd)) = (
+                    PlanPath::try_new(p1.to_string_lossy().into_owned()),
+                    PlanPath::try_new(p2.to_string_lossy().into_owned()),
+                    StateDirPath::try_new(tmp.0.to_string_lossy().into_owned()),
+                ) && let (Ok(c1), Ok(c2)) = (
+                    load_and_compile_plan(&pp1, PlanFilterMode::Runnable),
+                    load_and_compile_plan(&pp2, PlanFilterMode::Runnable),
+                ) && let Ok((_, steps1, base1)) =
+                    super::super::build_plan_router_with_base(&pp1, &c1, ExecutionMode::Execute)
+                {
+                    let opts1 = RunPlanOptions {
+                        plan_path: pp1,
+                        provider: CliProviderChoice::Codex,
+                        model: None,
+                        worker_mode: CliExecutionMode::ReadOnly,
+                        catalog: CatalogMode::None,
+                        filter: PlanFilterMode::Runnable,
+                        capacity: PlanCapacity::Default,
+                        state_dir: Some(sd.clone()),
+                        resume: ResumeMode::Resume,
+                        execution_mode: ExecutionMode::Execute,
+                        format: OutputFormat::Json,
+                        max_ticks: MaxTicks::const_new::<64>(),
+                        poll_ms: PollIntervalMs::const_new::<10>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<10>(),
+                        liveness_timeout_secs: None,
+                        env_passthrough: crate::cli::CliEnvPassthrough::default(),
+                        build_cache: SharedBuildCacheMode::Disabled,
+                        gate_config: None,
+                    };
+                    let exp1 = super::super::build_persisted_plan_bindings(
+                        &c1,
+                        &steps1,
+                        &opts1,
+                        Capacity::const_new::<1>(),
+                        &base1,
+                    );
+
+                    // Empty snapshot & invalid accepted snapshot -> validate_resume_event_snapshot error (lines 413-414, 422)
+                    prop_assert!(
+                        validate_resume_event_snapshot(
+                            &sd,
+                            &tmp.0,
+                            &EventLogSnapshot::default(),
+                            &c1,
+                            steps1.as_slice(),
+                            &exp1,
+                            PlanCapacity::Default,
+                        )
+                        .is_err()
+                    );
+                    if let Ok(ebad) = EventId::try_new(1, 1) {
+                        let mut bl = EventLog::new();
+                        if let Ok(ba) = bl.admit(
+                            Proposal::new(
+                                ebad,
+                                Fact::SessionCancelled {
+                                    session: SessionId::const_new::<1>(),
+                                    causes: Vec::new(),
+                                },
+                            ),
+                            |_, _| Ok::<(), ()>(()),
+                        ) {
+                            let bad_ev_snap = EventLogSnapshot { accepted: vec![ba], rejected: Vec::new() };
+                            prop_assert!(
+                                validate_resume_event_snapshot(
+                                    &sd,
+                                    &tmp.0,
+                                    &bad_ev_snap,
+                                    &c1,
+                                    steps1.as_slice(),
+                                    &exp1,
+                                    PlanCapacity::Default,
+                                )
+                                .is_err()
+                            );
+                        }
+                    }
+
+                    // Unstarted view -> verify_resumed_plan error (line 50)
+                    let empty_state = ExecutionState::new();
+                    prop_assert!(
+                        verify_resumed_plan(
+                            &tmp.0,
+                            empty_state.view(),
+                            &c1,
+                            steps1.as_slice(),
+                            &exp1,
+                            PlanCapacity::Default,
+                        )
+                        .is_err()
+                    );
+
+                    // Started with c1 workflow, verify against c2 -> workflow mismatch (line 56)
+                    if let Ok(e1) = EventId::try_new(1, 1) {
+                        let mut st1 = ExecutionState::new();
+                        drop(st1.apply(Proposal::new(
+                            e1,
+                            symbiote_kernel::Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: c1.workflow().clone(),
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                                run_salt: None,
+                            },
+                        )));
+                        // restore_rejected_ids conflict against accepted e1 (both direct & via validate_resume_event_snapshot line 422!)
+                        let conflict_snap = EventLogSnapshot {
+                            accepted: st1.view().event_log().accepted().to_vec(),
+                            rejected: vec![e1],
+                        };
+                        prop_assert!(
+                            validate_resume_event_snapshot(
+                                &sd,
+                                &tmp.0,
+                                &conflict_snap,
+                                &c1,
+                                steps1.as_slice(),
+                                &exp1,
+                                PlanCapacity::Default,
+                            )
+                            .is_err()
+                        );
+                        prop_assert!(restore_rejected_ids(&mut st1, &[e1]).is_err());
+                        prop_assert!(
+                            verify_resumed_plan(
+                                &tmp.0,
+                                st1.view(),
+                                &c2,
+                                steps1.as_slice(),
+                                &exp1,
+                                PlanCapacity::Default,
+                            )
+                            .is_err()
+                        );
+                        // Missing plan_bindings.json -> line 61
+                        prop_assert!(
+                            verify_resumed_plan(
+                                &tmp.0,
+                                st1.view(),
+                                &c1,
+                                steps1.as_slice(),
+                                &exp1,
+                                PlanCapacity::Default,
+                            )
+                            .is_err()
+                        );
+                        // Persisted plan_bindings with mismatched capacity -> line 66
+                        prop_assert!(super::super::save_plan_bindings(&tmp.0, &exp1).is_ok());
+                        prop_assert!(
+                            verify_resumed_plan(
+                                &tmp.0,
+                                st1.view(),
+                                &c1,
+                                steps1.as_slice(),
+                                &exp1,
+                                PlanCapacity::Explicit(Capacity::const_new::<2>()),
+                            )
+                            .is_err()
+                        );
+                        // Persisted filter mismatch (branch 73) & bindings mismatch (branch 74)
+                        let mut exp_diff_filter = exp1.clone();
+                        exp_diff_filter.filter = PlanFilterMode::All;
+                        prop_assert!(
+                            verify_resumed_plan(
+                                &tmp.0,
+                                st1.view(),
+                                &c1,
+                                steps1.as_slice(),
+                                &exp_diff_filter,
+                                PlanCapacity::Default,
+                            )
+                            .is_err()
+                        );
+                        let mut exp_diff_bindings = exp1;
+                        exp_diff_bindings.bindings.clear();
+                        prop_assert!(
+                            verify_resumed_plan(
+                                &tmp.0,
+                                st1.view(),
+                                &c1,
+                                steps1.as_slice(),
+                                &exp_diff_bindings,
+                                PlanCapacity::Default,
+                            )
+                            .is_err()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod complete_bindings {
+    use std::collections::BTreeMap;
+
+    use symbiote_adapter_cli::{
+        CliExecutionMode, CommandArgs, OperationalEnvVarName, ProgramName, SecretEnvVarName,
+        SharedBuildCacheMode, WorkingDir,
+    };
+    use symbiote_adapter_llm::ModelName;
+    use symbiote_kernel::{CapabilityId, ExecutionState, ROOT_SCOPE_ID, ScopeInstanceId};
+    use symbiote_petri::TransitionId;
+    use symbiote_plan::{CompileMode, MaxTaskTries, PlanStepKind};
+    use symbiote_scheduler::Capacity;
+
+    use super::*;
+    use crate::cli::{
+        CatalogMode, CliEnvPassthrough, CliProviderChoice, ExecutionMode, PlanCapacity,
+        PlanFilterMode, PlanPath,
+    };
+    use crate::plan_runner::bindings::{
+        LegacySessionRunConfig, MAX_PLAN_BINDINGS_BYTES, PLAN_BINDINGS_FILE_NAME,
+        PersistedPlanBinding, PersistedPlanBindings, PersistedRunConfig, PlanBindingsSaveOps,
+        SerializedPlanBindings, SessionRunConfig, build_persisted_plan_bindings_with_gates,
+        decode_plan_bindings_bytes, load_status_plan, read_bounded_plan_bindings,
+        remove_owned_plan_file_for_check, remove_plan_file_ignoring_not_found_with,
+        remove_temp_plan_after_link_with_checks, rollback_owned_plan_file_with_sync,
+        save_plan_bindings_bytes_with_anchor_and_ops, save_plan_bindings_bytes_with_ops,
+        save_plan_bindings_with_dir_sync, verify_published_plan_target_with_recovery,
+        verify_temp_plan_file_with_recovery, write_and_sync_plan_file,
+    };
+    use crate::plan_runner::gates::{
+        GateCliConfig, GateCommandLine, GateCommandSpec, GateSpecSource, PersistedGateLoopConfig,
+    };
+    use crate::plan_runner::platform::{PlanDirAnchor, PlanFileIdentity, PlanPathIdentityCheck};
+    use crate::plan_runner::routing::build_plan_router_with_gates;
+    use crate::plan_runner::types::load_and_compile_plan_with_mode;
+    use crate::session::AppError;
+
+    struct PropFailBindingsReader;
+
+    impl io::Read for PropFailBindingsReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("simulated bindings read err"))
+        }
+    }
+
+    fn fail_encode(_: &PersistedPlanBindings) -> serde_json::Result<Vec<u8>> {
+        Err(<serde_json::Error as serde::ser::Error>::custom("encode boom"))
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches SerializedPlanBindings::try_encode_with encoder callback signature"
+    )]
+    fn huge_encode(_: &PersistedPlanBindings) -> serde_json::Result<Vec<u8>> {
+        Ok(vec![b' '; MAX_PLAN_BINDINGS_BYTES + 1])
+    }
+
+    fn prop_remove_file(p: &Path) -> io::Result<()> {
+        fs::remove_file(p)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn run_config_structural_match_legacy_projection_and_codec_bounds(
+            cap_a in 1u16..=4u16,
+            has_model in any::<bool>(),
+        ) {
+            if let (Ok(wd1), Ok(wd2), Ok(op_v), Ok(sec_v), Ok(m1), Ok(prog), Some(cap)) = (
+                WorkingDir::try_new("/workspace/a".to_owned()),
+                WorkingDir::try_new("/workspace/b".to_owned()),
+                OperationalEnvVarName::try_new("RUST_LOG".to_owned()),
+                SecretEnvVarName::try_new("API_TOKEN".to_owned()),
+                ModelName::try_new("gpt-5".to_owned()),
+                ProgramName::try_new("true".to_owned()),
+                Capacity::try_from_usize(usize::from(cap_a)),
+            ) {
+                let gate_cfg = PersistedGateLoopConfig {
+                    max_tries: MaxTaskTries::const_new::<2>(),
+                    gate_spec_digest: None,
+                    default_gates: vec![GateCommandSpec {
+                        program: prog,
+                        args: CommandArgs::default(),
+                        timeout_secs: None,
+                    }],
+                    task_gates: BTreeMap::new(),
+                };
+                let base_cfg = SessionRunConfig {
+                    worker_mode: CliExecutionMode::ReadOnly,
+                    catalog: CatalogMode::None,
+                    provider: CliProviderChoice::Codex,
+                    model: if has_model { Some(m1.clone()) } else { None },
+                    base_dir: wd1.clone(),
+                    capacity: cap,
+                    pass_env: vec![op_v],
+                    pass_secret_env: vec![sec_v],
+                    gate_loop: Some(gate_cfg),
+                };
+                prop_assert!(base_cfg.verify_structural_match(&base_cfg).is_ok());
+
+                // Every individual field mismatch arm in verify_structural_match
+                let mut diff_cap = base_cfg.clone();
+                diff_cap.capacity = Capacity::const_new::<8>();
+                prop_assert!(base_cfg.verify_structural_match(&diff_cap).is_err());
+
+                let mut diff_wm = base_cfg.clone();
+                diff_wm.worker_mode = CliExecutionMode::WorkspaceWrite;
+                prop_assert!(base_cfg.verify_structural_match(&diff_wm).is_err());
+
+                let mut diff_cat = base_cfg.clone();
+                diff_cat.catalog = CatalogMode::Starter;
+                prop_assert!(base_cfg.verify_structural_match(&diff_cat).is_err());
+
+                let mut diff_prov = base_cfg.clone();
+                diff_prov.provider = CliProviderChoice::Agy;
+                prop_assert!(base_cfg.verify_structural_match(&diff_prov).is_err());
+
+                let mut diff_model = base_cfg.clone();
+                diff_model.model = if has_model { None } else { Some(m1.clone()) };
+                prop_assert!(base_cfg.verify_structural_match(&diff_model).is_err());
+
+                let mut diff_pe = base_cfg.clone();
+                diff_pe.pass_env.clear();
+                prop_assert!(base_cfg.verify_structural_match(&diff_pe).is_err());
+
+                let mut diff_pse = base_cfg.clone();
+                diff_pse.pass_secret_env.clear();
+                prop_assert!(base_cfg.verify_structural_match(&diff_pse).is_err());
+
+                let mut diff_gl = base_cfg.clone();
+                diff_gl.gate_loop = None;
+                prop_assert!(base_cfg.verify_structural_match(&diff_gl).is_err());
+
+                let mut diff_bd = base_cfg.clone();
+                diff_bd.base_dir = wd2;
+                prop_assert!(base_cfg.verify_structural_match(&diff_bd).is_err());
+
+                // LegacySessionRunConfig::project_for_resume branches
+                let mut expected_no_gate = base_cfg.clone();
+                expected_no_gate.gate_loop = None;
+                let legacy_with_prov = PersistedRunConfig::Legacy(LegacySessionRunConfig {
+                    worker_mode: expected_no_gate.worker_mode,
+                    catalog: expected_no_gate.catalog,
+                    provider: Some(expected_no_gate.provider),
+                    model: expected_no_gate.model.clone(),
+                    base_dir: Some(wd1),
+                    capacity: cap,
+                    pass_env: expected_no_gate.pass_env.clone(),
+                    pass_secret_env: expected_no_gate.pass_secret_env.clone(),
+                });
+                prop_assert_eq!(legacy_with_prov.capacity(), cap);
+                prop_assert!(
+                    legacy_with_prov
+                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, &[])
+                        .is_ok()
+                );
+
+                // Legacy without base_dir: Task with absolute path + Fork with None/Some(abs) -> ok; Task with relative -> err
+                let legacy_no_base = PersistedRunConfig::Legacy(LegacySessionRunConfig {
+                    worker_mode: expected_no_gate.worker_mode,
+                    catalog: expected_no_gate.catalog,
+                    provider: None,
+                    model: expected_no_gate.model.clone(),
+                    base_dir: None,
+                    capacity: cap,
+                    pass_env: expected_no_gate.pass_env.clone(),
+                    pass_secret_env: expected_no_gate.pass_secret_env.clone(),
+                });
+                let abs_bindings = vec![
+                    PersistedPlanBinding {
+                        capability_id: CapabilityId::const_new::<1001>(),
+                        transition_id: TransitionId::const_new::<1>(),
+                        kind: PlanStepKind::Task,
+                        task_id: Some("T-1".to_owned()),
+                        title: Some("One".to_owned()),
+                        description: None,
+                        git_branch: None,
+                        working_dir: Some("/abs/work".to_owned()),
+                        try_number: None,
+                        max_tries: None,
+                    },
+                    PersistedPlanBinding {
+                        capability_id: CapabilityId::const_new::<1>(),
+                        transition_id: TransitionId::const_new::<2>(),
+                        kind: PlanStepKind::PlanFork,
+                        task_id: None,
+                        title: None,
+                        description: None,
+                        git_branch: None,
+                        working_dir: Some("/abs/fork".to_owned()),
+                        try_number: None,
+                        max_tries: None,
+                    },
+                    PersistedPlanBinding {
+                        capability_id: CapabilityId::const_new::<2>(),
+                        transition_id: TransitionId::const_new::<3>(),
+                        kind: PlanStepKind::PlanJoin,
+                        task_id: None,
+                        title: None,
+                        description: None,
+                        git_branch: None,
+                        working_dir: None,
+                        try_number: None,
+                        max_tries: None,
+                    },
+                ];
+                prop_assert!(
+                    legacy_no_base
+                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, &abs_bindings)
+                        .is_ok()
+                );
+                let rel_bindings = vec![PersistedPlanBinding {
+                    capability_id: CapabilityId::const_new::<1001>(),
+                    transition_id: TransitionId::const_new::<1>(),
+                    kind: PlanStepKind::Task,
+                    task_id: Some("T-1".to_owned()),
+                    title: Some("One".to_owned()),
+                    description: None,
+                    git_branch: None,
+                    working_dir: Some("rel/work".to_owned()),
+                    try_number: None,
+                    max_tries: None,
+                }];
+                prop_assert!(
+                    legacy_no_base
+                        .resolve_for_resume(&expected_no_gate, PlanCapacity::Default, &rel_bindings)
+                        .is_err()
+                );
+            }
+
+            // decode_plan_bindings_bytes error paths + read_bounded_plan_bindings
+            let fake_path = Path::new("/tmp/plan_bindings.json");
+            let too_many_op: Vec<String> = (0..70).map(|i| format!("\"OP_{i}\"")).collect();
+            let too_many_sec: Vec<String> = (0..40).map(|i| format!("\"SEC_{i}\"")).collect();
+            let bad_payloads = vec![
+                b"{not json".to_vec(),
+                b"{\"format_version\":99}".to_vec(),
+                b"{\"format_version\":\"bad\"}".to_vec(),
+                b"{\"format_version\":2}".to_vec(),
+                b"{\"format_version\":2,\"filter\":\"runnable\",\"bindings\":[]}".to_vec(),
+                b"{\"format_version\":2,\"filter\":\"runnable\",\"capacity\":999,\"bindings\":[]}".to_vec(),
+                format!(
+                    "{{\"format_version\":2,\"filter\":\"runnable\",\"capacity\":1,\"pass_env\":[{}],\"bindings\":[]}}",
+                    too_many_op.join(",")
+                )
+                .into_bytes(),
+                format!(
+                    "{{\"format_version\":2,\"filter\":\"runnable\",\"capacity\":1,\"pass_secret_env\":[{}],\"bindings\":[]}}",
+                    too_many_sec.join(",")
+                )
+                .into_bytes(),
+                b"{\"format_version\":2,\"filter\":\"runnable\",\"capacity\":1,\"gate_loop\":{\"max_tries\":2},\"bindings\":[]}".to_vec(),
+            ];
+            for payload in bad_payloads {
+                prop_assert!(decode_plan_bindings_bytes(&payload, fake_path).is_err());
+            }
+            // Legacy v0 without capacity -> defaults to Capacity(1)
+            let v0_ok = decode_plan_bindings_bytes(
+                b"{\"filter\":\"runnable\",\"bindings\":[]}",
+                fake_path,
+            );
+            prop_assert!(v0_ok.is_ok_and(|d| d.run_config.capacity() == Capacity::const_new::<1>()));
+
+            // read_bounded_plan_bindings IO error + oversized
+            prop_assert!(read_bounded_plan_bindings(&mut PropFailBindingsReader, fake_path).is_err());
+            let mut huge_slice: &[u8] = &vec![b' '; MAX_PLAN_BINDINGS_BYTES + 1];
+            prop_assert!(read_bounded_plan_bindings(&mut huge_slice, fake_path).is_err());
+
+            // remove_plan_file_ignoring_not_found_with all 3 arms
+            prop_assert!(remove_plan_file_ignoring_not_found_with(fake_path, |_| Ok(())).is_ok());
+            let nf_res = remove_plan_file_ignoring_not_found_with(fake_path, |_| {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            });
+            prop_assert!(nf_res.is_ok());
+            let perm_res = remove_plan_file_ignoring_not_found_with(fake_path, |_| {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            });
+            prop_assert!(perm_res.is_err());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn bindings_save_publish_rollback_and_load_status_cover_every_error_branch(
+            _dummy in 0u8..=3u8,
+        ) {
+            if let Ok(tmp) = PropPlanDir::new() {
+                let yaml = "tasks:\n- id: T-1\n  title: One\n  description: desc text\n  git_branch: dkubb/add/t1\n  status: pending\n";
+                let plan_file = tmp.0.join("plan.yaml");
+                prop_assert!(fs::write(&plan_file, yaml).is_ok());
+                if let Ok(pp) = PlanPath::try_new(plan_file.to_string_lossy().into_owned())
+                    && let Ok(compiled) = load_and_compile_plan_with_mode(
+                        &pp,
+                        PlanFilterMode::Runnable,
+                        CompileMode::GateLoop(MaxTaskTries::const_new::<2>()),
+                    )
+                    && let Ok(g_line) = GateCommandLine::try_new("true".to_owned())
+                {
+                    let g_cfg = GateCliConfig {
+                        source: GateSpecSource::Commands(vec![g_line]),
+                        max_tries: MaxTaskTries::const_new::<2>(),
+                    };
+                    if let Ok((_, _, steps, base_dir, gate_policy)) = build_plan_router_with_gates(
+                        &pp,
+                        &compiled,
+                        ExecutionMode::DryRun,
+                        Some(&g_cfg),
+                    ) {
+                        let opts = RunPlanOptions {
+                            plan_path: pp,
+                            provider: CliProviderChoice::Codex,
+                            model: None,
+                            worker_mode: CliExecutionMode::ReadOnly,
+                            catalog: CatalogMode::None,
+                            filter: PlanFilterMode::Runnable,
+                            capacity: PlanCapacity::Default,
+                            state_dir: None,
+                            resume: ResumeMode::Fresh,
+                            execution_mode: ExecutionMode::Execute,
+                            format: OutputFormat::Json,
+                            max_ticks: MaxTicks::const_new::<32>(),
+                            poll_ms: PollIntervalMs::const_new::<10>(),
+                            max_blocked_polls: MaxBlockedPolls::const_new::<10>(),
+                            liveness_timeout_secs: None,
+                            env_passthrough: CliEnvPassthrough::default(),
+                            build_cache: SharedBuildCacheMode::Disabled,
+                            gate_config: Some(g_cfg),
+                        };
+                        let persisted = build_persisted_plan_bindings_with_gates(
+                            &compiled,
+                            &steps,
+                            &opts,
+                            Capacity::const_new::<1>(),
+                            &base_dir,
+                            gate_policy.map(|p| p.persisted().clone()),
+                        );
+
+                        // SerializedPlanBindings::try_encode_with error & oversized
+                        prop_assert!(SerializedPlanBindings::try_encode_with(&persisted, fail_encode).is_err());
+                        prop_assert!(SerializedPlanBindings::try_encode_with(&persisted, huge_encode).is_err());
+                        let enc_res = SerializedPlanBindings::try_encode(&persisted);
+                        prop_assert!(enc_res.is_ok());
+
+                        if let Ok(encoded) = enc_res {
+                            let state = tmp.0.join("state");
+                            prop_assert!(fs::create_dir_all(&state).is_ok());
+
+                            // load_status_plan on unstarted view: missing -> legacy_default, directory -> NonRegular err,
+                            // dangling symlink -> Io err, valid file -> from_bindings (with non-root is_synthetic_step!)
+                            let empty_exec = ExecutionState::new();
+                            let leg = load_status_plan(&state, empty_exec.view());
+                            prop_assert!(leg.is_ok());
+                            if let Ok(lp) = leg {
+                                prop_assert!(!lp.is_synthetic_step(
+                                    ScopeInstanceId::const_new::<2>(),
+                                    TransitionId::const_new::<1>(),
+                                    CapabilityId::const_new::<1>(),
+                                ));
+                            }
+                            let pb_path = state.join(PLAN_BINDINGS_FILE_NAME);
+                            prop_assert!(fs::create_dir(&pb_path).is_ok());
+                            prop_assert!(load_status_plan(&state, empty_exec.view()).is_err());
+                            drop(fs::remove_dir(&pb_path));
+                            drop(std::os::unix::fs::symlink(state.join("nowhere.json"), &pb_path));
+                            prop_assert!(load_status_plan(&state, empty_exec.view()).is_err());
+                            drop(fs::remove_file(&pb_path));
+
+                            // Oversized plan_bindings.json (> 4 MiB) -> read_bounded_plan_bindings error in load_plan_bindings_optional (line 1440)!
+                            prop_assert!(fs::write(&pb_path, vec![b' '; MAX_PLAN_BINDINGS_BYTES + 1]).is_ok());
+                            prop_assert!(load_status_plan(&state, empty_exec.view()).is_err());
+                            drop(fs::remove_file(&pb_path));
+
+                            // save_plan_bindings_with_dir_sync -> valid plan_bindings.json, missing dir (line 1281), oversized bindings (line 1295)
+                            prop_assert!(
+                                save_plan_bindings_with_dir_sync(&state, &persisted, PlanDirAnchor::sync_all)
+                                    .is_ok()
+                            );
+                            let loaded_sp = load_status_plan(&state, empty_exec.view());
+                            prop_assert!(loaded_sp.is_ok());
+                            if let Ok(sp) = loaded_sp {
+                                prop_assert!(!sp.is_synthetic_step(
+                                    ROOT_SCOPE_ID,
+                                    TransitionId::const_new::<999>(),
+                                    CapabilityId::const_new::<999>(),
+                                ));
+                            }
+                            drop(fs::remove_file(&pb_path));
+
+                            let miss_dir = tmp.0.join("missing_state");
+                            prop_assert!(
+                                save_plan_bindings_with_dir_sync(&miss_dir, &persisted, PlanDirAnchor::sync_all)
+                                    .is_err()
+                            );
+                            let mut huge_persisted = persisted.clone();
+                            let huge_desc = "d".repeat(50_000);
+                            if let Some(mut first_b) = huge_persisted.bindings.first().cloned() {
+                                first_b.description = Some(huge_desc);
+                                huge_persisted.bindings = vec![first_b; 100];
+                                prop_assert!(
+                                    save_plan_bindings_with_dir_sync(
+                                        &state,
+                                        &huge_persisted,
+                                        PlanDirAnchor::sync_all,
+                                    )
+                                    .is_err()
+                                );
+                            }
+
+                            // save_plan_bindings_bytes_with_ops: one concrete instantiation covering open-err, ok, and link-err!
+                            let make_ops = || PlanBindingsSaveOps {
+                                write_and_sync: write_and_sync_plan_file,
+                                sync_dir: PlanDirAnchor::sync_all,
+                                remove: prop_remove_file,
+                            };
+                            prop_assert!(
+                                save_plan_bindings_bytes_with_ops(&miss_dir, &encoded, make_ops())
+                                    .is_err()
+                            );
+                            prop_assert!(
+                                save_plan_bindings_bytes_with_ops(&state, &encoded, make_ops())
+                                    .is_ok()
+                            );
+                            // Target already exists -> save_plan_bindings_bytes_with_anchor_and_ops returns Err on same instantiation!
+                            prop_assert!(
+                                save_plan_bindings_bytes_with_ops(&state, &encoded, make_ops())
+                                    .is_err()
+                            );
+                            drop(fs::remove_file(&pb_path));
+
+                            // Exercise every unix helper and error arm in bindings.rs using one anchor
+                            if let Ok(anchor) = PlanDirAnchor::open(&state) {
+                                let probe = state.join("probe.tmp");
+                                prop_assert!(fs::write(&probe, b"p").is_ok());
+                                let io_err = AppError::Io { operation: "op", detail: "boom".to_owned() };
+                                if let Ok(pf) = fs::File::open(&probe)
+                                    && let Ok(fid) = PlanFileIdentity::from_file_with(&pf, &probe, fs::File::metadata)
+                                {
+                                    // remove_owned_plan_file_for_check all arms
+                                    prop_assert!(
+                                        remove_owned_plan_file_for_check(
+                                            Ok(PlanPathIdentityCheck::Missing),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        remove_owned_plan_file_for_check(
+                                            Err(io_err.clone()),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert_eq!(
+                                        remove_owned_plan_file_for_check(
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Missing),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .ok(),
+                                        Some(false)
+                                    );
+                                    prop_assert!(
+                                        remove_owned_plan_file_for_check(
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Mismatch),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        remove_owned_plan_file_for_check(
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Err(io_err.clone()),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+
+                                    // verify_temp_plan_file_with_recovery: lock err, Matches, Unowned, MetadataError (cleanup ok & err)
+                                    anchor.arm_lock_error();
+                                    prop_assert!(
+                                        verify_temp_plan_file_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        verify_temp_plan_file_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_ok()
+                                    );
+                                    prop_assert!(
+                                        verify_temp_plan_file_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Missing),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        verify_temp_plan_file_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Err(io_err.clone()),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        verify_temp_plan_file_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Err(io_err.clone()),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Err(io::Error::other("rm fail")),
+                                        )
+                                        .is_err()
+                                    );
+
+                                    // verify_published_plan_target_with_recovery: lock err, Matches, Unowned, MetadataError (rb ok & err)
+                                    anchor.arm_lock_error();
+                                    prop_assert!(
+                                        verify_published_plan_target_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                            &mut |_, _| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        verify_published_plan_target_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                            &mut |_, _| Ok(()),
+                                        )
+                                        .is_ok()
+                                    );
+                                    prop_assert!(
+                                        verify_published_plan_target_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Missing),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                            &mut |_, _| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        verify_published_plan_target_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Err(io_err.clone()),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                            &mut |_, _| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        verify_published_plan_target_with_recovery(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Err(io_err.clone()),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            "op",
+                                            &mut |_| Ok(()),
+                                            &mut |_, _| Err(io_err.clone()),
+                                        )
+                                        .is_err()
+                                    );
+
+                                    // remove_temp_plan_after_link_with_checks: lock err, dir Missing, dir Err (rec ok & err), file Err (rec ok & err), file Ok
+                                    anchor.arm_lock_error();
+                                    prop_assert!(
+                                        remove_temp_plan_after_link_with_checks(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        remove_temp_plan_after_link_with_checks(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Missing),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        remove_temp_plan_after_link_with_checks(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Err(io_err.clone()),
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        remove_temp_plan_after_link_with_checks(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Err(io_err.clone()),
+                                            &probe,
+                                            &mut |_| Err(io::Error::other("rm fail")),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        remove_temp_plan_after_link_with_checks(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            Ok(PlanPathIdentityCheck::Matches),
+                                            Ok(PlanPathIdentityCheck::Missing),
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                        )
+                                        .is_ok()
+                                    );
+
+                                    // rollback_owned_plan_file_with_sync: lock err, removed=false, removed=true sync err
+                                    anchor.arm_lock_error();
+                                    prop_assert!(
+                                        rollback_owned_plan_file_with_sync(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                            &mut |_, _| Ok(()),
+                                        )
+                                        .is_err()
+                                    );
+                                    prop_assert!(
+                                        rollback_owned_plan_file_with_sync(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                            &mut |_, _| Err(io_err.clone()),
+                                        )
+                                        .is_err()
+                                    );
+                                    drop(fs::remove_file(&probe));
+                                    prop_assert!(
+                                        rollback_owned_plan_file_with_sync(
+                                            &anchor,
+                                            &state,
+                                            fid,
+                                            &probe,
+                                            &mut |_| Ok(()),
+                                            &mut |_, _| Ok(()),
+                                        )
+                                        .is_ok()
+                                    );
+                                }
+
+                                // save_plan_bindings_bytes_with_anchor_and_ops:
+                                // 1) write error (cleanup ok & cleanup err)
+                                let write_err_ok = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: |_: &mut fs::File, _: &[u8]| {
+                                            Err(io::Error::other("write fail"))
+                                        },
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |p: &Path| fs::remove_file(p),
+                                    },
+                                );
+                                prop_assert!(write_err_ok.is_err());
+                                let write_err_rm = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: |_: &mut fs::File, _: &[u8]| {
+                                            // Also exercise remove_owned_plan_file_with lock error (line 856)
+                                            anchor.arm_lock_error();
+                                            Err(io::Error::other("write fail"))
+                                        },
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |_: &Path| Err(io::Error::other("rm fail")),
+                                    },
+                                );
+                                prop_assert!(write_err_rm.is_err());
+                                // Clean any leftover tmp file
+                                if let Ok(entries) = fs::read_dir(&state) {
+                                    for ent in entries.flatten() {
+                                        drop(fs::remove_file(ent.path()));
+                                    }
+                                }
+
+                                // 1b) target unlinked during remove -> verify_published_plan_target_with_recovery_locked fails before sync (line 1018)!
+                                let pb_for_rm = pb_path.clone();
+                                let verify_before_sync_err = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |p: &Path| {
+                                            let r = fs::remove_file(p);
+                                            drop(fs::remove_file(&pb_for_rm));
+                                            r
+                                        },
+                                    },
+                                );
+                                prop_assert!(verify_before_sync_err.is_err());
+
+                                // 1c) create_temp_plan_bindings_file fails when state dir is read-only (line 1107)!
+                                {
+                                    use std::os::unix::fs::PermissionsExt as _;
+                                    drop(fs::set_permissions(&state, fs::Permissions::from_mode(0o500)));
+                                    let ro_save = save_plan_bindings_bytes_with_anchor_and_ops(
+                                        &state,
+                                        &anchor,
+                                        &encoded,
+                                        |_: &Path| {},
+                                        PlanBindingsSaveOps {
+                                            write_and_sync: write_and_sync_plan_file,
+                                            sync_dir: PlanDirAnchor::sync_all,
+                                            remove: |p: &Path| fs::remove_file(p),
+                                        },
+                                    );
+                                    drop(fs::set_permissions(&state, fs::Permissions::from_mode(0o700)));
+                                    prop_assert!(ro_save.is_err());
+                                }
+
+                                // 2) lock error in before_publish
+                                let lock_pub = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| anchor.arm_lock_error(),
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |p: &Path| fs::remove_file(p),
+                                    },
+                                );
+                                prop_assert!(lock_pub.is_err());
+                                if let Ok(entries) = fs::read_dir(&state) {
+                                    for ent in entries.flatten() {
+                                        drop(fs::remove_file(ent.path()));
+                                    }
+                                }
+
+                                // 3) tmp unlinked in before_publish -> verify_temp fails
+                                let unlinked_pub = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |tmp_p: &Path| drop(fs::remove_file(tmp_p)),
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |p: &Path| fs::remove_file(p),
+                                    },
+                                );
+                                prop_assert!(unlinked_pub.is_err());
+
+                                // 4) sync_dir fails -> rollback succeeds vs rollback fails
+                                let mut sync_calls = 0usize;
+                                let sync_fail_rb_ok = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: |_: &PlanDirAnchor, _: &Path| {
+                                            sync_calls += 1;
+                                            if sync_calls == 1 {
+                                                Err(AppError::Io { operation: "sync", detail: "s1".to_owned() })
+                                            } else {
+                                                Ok(())
+                                            }
+                                        },
+                                        remove: |p: &Path| fs::remove_file(p),
+                                    },
+                                );
+                                prop_assert!(sync_fail_rb_ok.is_err());
+                                let sync_fail_rb_err = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: |_: &PlanDirAnchor, _: &Path| {
+                                            Err(AppError::Io { operation: "sync", detail: "always".to_owned() })
+                                        },
+                                        remove: |p: &Path| fs::remove_file(p),
+                                    },
+                                );
+                                prop_assert!(sync_fail_rb_err.is_err());
+
+                                // 5) (Ok, Err(unlink_err)) -> rollback ok vs rollback err
+                                let mut rm_calls = 0usize;
+                                let unlink_fail_rb_ok = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |p: &Path| {
+                                            rm_calls += 1;
+                                            if rm_calls == 1 {
+                                                Err(io::Error::other("unlink tmp fail"))
+                                            } else {
+                                                fs::remove_file(p)
+                                            }
+                                        },
+                                    },
+                                );
+                                prop_assert!(unlink_fail_rb_ok.is_err());
+                                let unlink_fail_rb_err = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |_: &Path| Err(io::Error::other("always rm fail")),
+                                    },
+                                );
+                                prop_assert!(unlink_fail_rb_err.is_err());
+                                if let Ok(entries) = fs::read_dir(&state) {
+                                    for ent in entries.flatten() {
+                                        drop(fs::remove_file(ent.path()));
+                                    }
+                                }
+
+                                // 6) (Err(link_err), Ok) & (Err(link_err), Err(unlink_err)) when target pre-exists
+                                prop_assert!(fs::write(&pb_path, b"existing").is_ok());
+                                let link_err_ok = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |p: &Path| fs::remove_file(p),
+                                    },
+                                );
+                                prop_assert!(link_err_ok.is_err());
+                                let link_err_rm = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |_: &Path| Err(io::Error::other("rm fail")),
+                                    },
+                                );
+                                prop_assert!(link_err_rm.is_err());
+                                if let Ok(entries) = fs::read_dir(&state) {
+                                    for ent in entries.flatten() {
+                                        drop(fs::remove_file(ent.path()));
+                                    }
+                                }
+
+                                // 7) PublishedPlanBindings::rollback_with error mapping
+                                let pub_ok = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |p: &Path| fs::remove_file(p),
+                                    },
+                                );
+                                if let Ok(published) = pub_ok {
+                                    prop_assert!(
+                                        published
+                                            .rollback_with(
+                                                &anchor,
+                                                &mut |_: &Path| Err(io::Error::other("rb rm fail")),
+                                                &mut PlanDirAnchor::sync_all,
+                                            )
+                                            .is_err()
+                                    );
+                                }
+                                drop(fs::remove_file(&pb_path));
+
+                                // 8) dir_anchor.ensure_matches error when state dir is removed!
+                                drop(fs::remove_dir_all(&state));
+                                let dir_gone = save_plan_bindings_bytes_with_anchor_and_ops(
+                                    &state,
+                                    &anchor,
+                                    &encoded,
+                                    |_: &Path| {},
+                                    PlanBindingsSaveOps {
+                                        write_and_sync: write_and_sync_plan_file,
+                                        sync_dir: PlanDirAnchor::sync_all,
+                                        remove: |p: &Path| fs::remove_file(p),
+                                    },
+                                );
+                                prop_assert!(dir_gone.is_err());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+mod complete_execution_and_runner {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::time::Duration;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::Arc;
+
+    use symbiote_adapter_cli::{
+        CliExecutionMode, CommandSpec, ExitCode, FakeProcessRunner, ProcessError, ProcessExit,
+        ProcessOutput, ProcessSpawner, SharedBuildCacheMode, SpawnedProcess,
+        ThreadedProcessSpawner, WorkerProgressTelemetry,
+    };
+    use symbiote_context::{Context, ContextId, ContextStore};
+    use symbiote_event_log::{EventId, Proposal};
+    use symbiote_kernel::{CapabilityId, ExecutionState, Fact, JobId, ROOT_SCOPE_ID, SessionId};
+    use symbiote_petri::{
+        GuardTag, InputPort, PetriNet, PlaceId, Transition, TransitionId, WorkflowNet,
+    };
+    use symbiote_runtime::{
+        ArtifactDigest, ArtifactLookup, ArtifactStore, ArtifactStoreError, BlockedCounts,
+        Coordinator, DeterministicEnv, DrainWaitKind, DrainWaitPort, EventLogSnapshot,
+        InMemoryArtifactStore, InMemoryEventLogStore, ManualClock, NoopContextSink, OsTempIdPort,
+        ReportDropCause, SessionPersistence, TickMode, TickOutcome,
+    };
+    use symbiote_scheduler::{
+        AdmissionCount, Capacity, CausalFifoRanker, CreatedJobCount, SchedulerPolicy,
+    };
+
+    use super::*;
+    use crate::cli::{
+        CatalogMode, CliEnvPassthrough, CliProviderChoice, ExecutionMode, PlanCapacity,
+        PlanFilterMode, PlanPath, StateDirPath,
+    };
+    use crate::plan_runner::bindings::SerializedPlanBindings;
+    use crate::plan_runner::execution::{
+        BudgetStopDisposition, LoopMode, LoopProgress, PlanLoopParams, StatePersistenceMode,
+        TelemetryEmissionTracker, TerminalViewOutcome, WorktreeProvenanceTracker,
+        active_worktree_starts, apply_tick_outcome, catalog_for_mode, catalog_ids_for_mode,
+        check_normal_in_doubt_halt, classify_admitted_jobs, classify_budget_stop,
+        classify_terminal_view, has_drain_work, step_synthetic_in_doubt_recovery_dyn,
+        unrecoverable_in_doubt_at_budget,
+    };
+    use crate::plan_runner::gates::{GateCliConfig, GateCommandLine, GateSpecSource};
+    use crate::provenance::{
+        DurableProvenanceIndex, GitCommitOid, WorktreeCommitSpan, record_worktree_commit_provenance,
+    };
+    use crate::session::{AppError, HaltKind};
+    use symbiote_plan::MaxTaskTries;
+
+    struct NeverExitHandle;
+
+    impl SpawnedProcess for NeverExitHandle {
+        fn try_wait(&mut self) -> Result<Option<ProcessOutput>, ProcessError> {
+            Ok(None)
+        }
+        fn kill(&mut self) -> Result<(), ProcessError> {
+            Ok(())
+        }
+    }
+
+    struct NeverExitSpawner;
+
+    impl ProcessSpawner for NeverExitSpawner {
+        type Handle = NeverExitHandle;
+
+        fn spawn(&mut self, _spec: &CommandSpec) -> Result<Self::Handle, ProcessError> {
+            Ok(NeverExitHandle)
+        }
+    }
+
+    struct QueuePropWorker {
+        reports: VecDeque<symbiote_runtime::WorkerReport<String>>,
+    }
+
+    impl symbiote_runtime::WorkerPort<String> for QueuePropWorker {
+        fn dispatch(
+            &mut self,
+            job: symbiote_runtime::DispatchedJob<String>,
+        ) -> Result<(), symbiote_runtime::WorkerError> {
+            if job.job_id == JobId::const_new::<1>() {
+                self.reports.push_back(symbiote_runtime::WorkerReport::Started { job: job.job_id });
+                self.reports.push_back(symbiote_runtime::WorkerReport::Succeeded {
+                    job: job.job_id,
+                    outcome: GuardTag::const_new::<1>(),
+                    context_delta: Vec::new(),
+                    expansion: None,
+                });
+            }
+            Ok(())
+        }
+        fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
+        fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+            self.reports.pop_front()
+        }
+        fn poll_durable_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+            self.reports.pop_front()
+        }
+        fn poll_sequenced_report(
+            &mut self,
+        ) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+            None
+        }
+        fn acknowledge_report(&mut self, _job: JobId) {}
+        fn unacknowledged_report(&self) -> Option<symbiote_runtime::WorkerReport<String>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+            None
+        }
+        fn job_ownership(&self, _job: JobId) -> symbiote_runtime::WorkerJobOwnership {
+            symbiote_runtime::WorkerJobOwnership::Unknown
+        }
+        fn next_job_deadline(
+            &self,
+            _target: symbiote_runtime::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn producer_provenance(
+            &self,
+            _job: &symbiote_runtime::DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+            None
+        }
+        fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+            symbiote_runtime::WorkerRetentionState::Clean
+        }
+        fn verify_session_binding(
+            &self,
+            _expected: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn bind_session(
+            &mut self,
+            _binding: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn session_initial_context(&self) -> Option<&Context<String>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            _expected: symbiote_runtime::SessionBinding,
+            _initial_context: &Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn bind_session_with_context(
+            &mut self,
+            _binding: symbiote_runtime::SessionBinding,
+            _initial_context: &Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: JobId,
+            _cursor: symbiote_runtime::JobReportCursor,
+        ) {
+        }
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[symbiote_runtime::SteeringGuidance],
+        ) {
+        }
+    }
+
+    struct ToggleFailArtifactStore {
+        inner: InMemoryArtifactStore,
+        fail_put: Arc<AtomicBool>,
+    }
+
+    impl ArtifactStore for ToggleFailArtifactStore {
+        fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+            if self.fail_put.load(Ordering::Acquire) {
+                return Err(ArtifactStoreError::PayloadTooLarge {
+                    size: bytes.len(),
+                    max_bytes: 0,
+                });
+            }
+            self.inner.put(bytes)
+        }
+
+        fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+            self.inner.get(digest)
+        }
+    }
+
+    struct PropDrainWait;
+
+    impl DrainWaitPort for PropDrainWait {
+        fn wait(&self, _kind: DrainWaitKind, _duration: Duration) {
+            std::thread::yield_now();
+        }
+    }
+
+    struct IdlePropWorker;
+
+    impl symbiote_runtime::WorkerPort<String> for IdlePropWorker {
+        fn dispatch(
+            &mut self,
+            _job: symbiote_runtime::DispatchedJob<String>,
+        ) -> Result<(), symbiote_runtime::WorkerError> {
+            Ok(())
+        }
+        fn send_cancel(&mut self, _job: JobId, _signal: symbiote_runtime::CancelSignal) {}
+        fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+            None
+        }
+        fn poll_durable_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+            None
+        }
+        fn poll_sequenced_report(
+            &mut self,
+        ) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+            None
+        }
+        fn acknowledge_report(&mut self, _job: JobId) {}
+        fn unacknowledged_report(&self) -> Option<symbiote_runtime::WorkerReport<String>> {
+            None
+        }
+        fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+            None
+        }
+        fn job_ownership(&self, _job: JobId) -> symbiote_runtime::WorkerJobOwnership {
+            symbiote_runtime::WorkerJobOwnership::Unknown
+        }
+        fn next_job_deadline(
+            &self,
+            _target: symbiote_runtime::JobDeadlineTarget,
+        ) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn producer_provenance(
+            &self,
+            _job: &symbiote_runtime::DispatchedJob<String>,
+        ) -> symbiote_runtime::ProducerProvenance {
+            symbiote_runtime::ProducerProvenance::Synthetic
+        }
+        fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+            None
+        }
+        fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+            None
+        }
+        fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+            symbiote_runtime::WorkerRetentionState::Clean
+        }
+        fn verify_session_binding(
+            &self,
+            _expected: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn bind_session(
+            &mut self,
+            _binding: symbiote_runtime::SessionBinding,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn session_initial_context(&self) -> Option<&Context<String>> {
+            None
+        }
+        fn verify_session_binding_with_context(
+            &self,
+            _expected: symbiote_runtime::SessionBinding,
+            _initial_context: &Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn bind_session_with_context(
+            &mut self,
+            _binding: symbiote_runtime::SessionBinding,
+            _initial_context: &Context<String>,
+        ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+            Ok(())
+        }
+        fn restore_job_report_cursor(
+            &mut self,
+            _job: JobId,
+            _cursor: symbiote_runtime::JobReportCursor,
+        ) {
+        }
+        fn deliver_steering_guidance(
+            &mut self,
+            _job: JobId,
+            _guidance: &[symbiote_runtime::SteeringGuidance],
+        ) {
+        }
+    }
+
+    fn run_ports(
+        opts: &RunPlanOptions,
+        runner: FakeProcessRunner,
+        interrupt: bool,
+    ) -> Result<PlanExecutionOutput, AppError> {
+        let flag = AtomicBool::new(interrupt);
+        crate::execute_plan_with_ports(
+            opts,
+            ThreadedProcessSpawner::new(runner),
+            &ManualClock::new(),
+            &OsTempIdPort::new(),
+            &PropDrainWait,
+            &flag,
+            |_| {},
+        )
+    }
+
+    fn base_plan_options(plan_path: PlanPath) -> RunPlanOptions {
+        RunPlanOptions {
+            plan_path,
+            provider: CliProviderChoice::Codex,
+            model: None,
+            worker_mode: CliExecutionMode::ReadOnly,
+            catalog: CatalogMode::None,
+            filter: PlanFilterMode::Runnable,
+            capacity: PlanCapacity::Default,
+            state_dir: None,
+            resume: ResumeMode::Fresh,
+            execution_mode: ExecutionMode::Execute,
+            format: OutputFormat::Json,
+            max_ticks: MaxTicks::const_new::<128>(),
+            poll_ms: PollIntervalMs::const_new::<1>(),
+            max_blocked_polls: MaxBlockedPolls::const_new::<5_000>(),
+            liveness_timeout_secs: None,
+            env_passthrough: CliEnvPassthrough::default(),
+            build_cache: SharedBuildCacheMode::Disabled,
+            gate_config: None,
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn runner_validation_hooks_prepare_conflicts_and_execute_with_ports(
+            oid_hex in "[0-9a-f]{40}",
+        ) {
+            if let Ok(tmp) = PropPlanDir::new() {
+                // Create a valid git worktree dir so WorktreeProvenanceTracker runs end-to-end!
+                let repo_dir = tmp.0.join("repo");
+                prop_assert!(fs::create_dir_all(repo_dir.join(".git")).is_ok());
+                let head_content = format!("{oid_hex}\n");
+                prop_assert!(fs::write(repo_dir.join(".git/HEAD"), &head_content).is_ok());
+                let yaml = "\
+tasks:
+- id: T-1
+  title: One
+  status: pending
+  git_worktree_path: repo
+";
+                let plan_file = tmp.0.join("plan.yaml");
+                prop_assert!(fs::write(&plan_file, yaml).is_ok());
+                if let Ok(pp) = PlanPath::try_new(plan_file.to_string_lossy().into_owned())
+                    && let Ok(compiled) = load_and_compile_plan(&pp, PlanFilterMode::Runnable)
+                    && let Ok((_, steps, base_dir)) =
+                        super::super::build_plan_router_with_base(&pp, &compiled, ExecutionMode::Execute)
+                {
+                    let opts_base = base_plan_options(pp.clone());
+                    let persisted = super::super::build_persisted_plan_bindings(
+                        &compiled,
+                        &steps,
+                        &opts_base,
+                        Capacity::const_new::<1>(),
+                        &base_dir,
+                    );
+                    let encoded = SerializedPlanBindings::try_encode(&persisted);
+                    prop_assert!(encoded.is_ok());
+
+                    // 1. prepare_plan_execution conflicts & dry-run
+                    let mut opts_res_dry = opts_base.clone();
+                    opts_res_dry.resume = ResumeMode::Resume;
+                    opts_res_dry.execution_mode = ExecutionMode::DryRun;
+                    prop_assert!(run_ports(&opts_res_dry, FakeProcessRunner::new(), false).is_err());
+
+                    let mut opts_cat_ww = opts_base.clone();
+                    opts_cat_ww.catalog = CatalogMode::Starter;
+                    opts_cat_ww.worker_mode = CliExecutionMode::WorkspaceWrite;
+                    prop_assert!(run_ports(&opts_cat_ww, FakeProcessRunner::new(), false).is_err());
+
+                    let mut opts_big_cap = opts_base.clone();
+                    opts_big_cap.capacity = PlanCapacity::Explicit(Capacity::const_new::<100>());
+                    prop_assert!(run_ports(&opts_big_cap, FakeProcessRunner::new(), false).is_err());
+
+                    let mut opts_res_no_dir = opts_base.clone();
+                    opts_res_no_dir.resume = ResumeMode::Resume;
+                    opts_res_no_dir.state_dir = None;
+                    prop_assert!(run_ports(&opts_res_no_dir, FakeProcessRunner::new(), false).is_err());
+
+                    // DryRun via execute_plan_with_ports
+                    let mut opts_dry = opts_base.clone();
+                    opts_dry.execution_mode = ExecutionMode::DryRun;
+                    let dry_out = run_ports(&opts_dry, FakeProcessRunner::new(), false);
+                    let is_dry = matches!(dry_out, Ok(PlanExecutionOutput::DryRun(_)));
+                    prop_assert!(is_dry);
+
+                    // Concurrent write workdir error in prepare_plan_execution (line 721)
+                    let par_yaml = "tasks:\n- id: T-A\n  title: A\n  status: pending\n- id: T-B\n  title: B\n  status: pending\n";
+                    let par_file = tmp.0.join("par.yaml");
+                    prop_assert!(fs::write(&par_file, par_yaml).is_ok());
+                    if let Ok(par_pp) = PlanPath::try_new(par_file.to_string_lossy().into_owned()) {
+                        let mut opts_par_err = base_plan_options(par_pp);
+                        opts_par_err.worker_mode = CliExecutionMode::WorkspaceWrite;
+                        opts_par_err.capacity = PlanCapacity::Explicit(Capacity::const_new::<2>());
+                        prop_assert!(run_ports(&opts_par_err, FakeProcessRunner::new(), false).is_err());
+                    }
+
+                    // build_plan_router_with_gates error inside prepare_plan_execution (line 712)
+                    let miss_wt_yaml = "tasks:\n- id: T-1\n  title: One\n  status: pending\n  git_worktree_path: absent_dir\n";
+                    let miss_wt_file = tmp.0.join("miss_wt.yaml");
+                    prop_assert!(fs::write(&miss_wt_file, miss_wt_yaml).is_ok());
+                    if let Ok(m_pp) = PlanPath::try_new(miss_wt_file.to_string_lossy().into_owned()) {
+                        let opts_m = base_plan_options(m_pp);
+                        prop_assert!(run_ports(&opts_m, FakeProcessRunner::new(), false).is_err());
+                    }
+
+                    // 2. Execute fresh durable with WorkspaceWrite + git worktree via execute_plan_with_ports
+                    //    AND execute_plan_with_spawner_clock_and_temp_id (with Starter catalog + failure diagnostic!)
+                    let state_ok = tmp.0.join("state_ok");
+                    if let Ok(sd_ok) = StateDirPath::try_new(state_ok.to_string_lossy().into_owned()) {
+                        let mut opts_exec = opts_base.clone();
+                        opts_exec.worker_mode = CliExecutionMode::WorkspaceWrite;
+                        opts_exec.state_dir = Some(sd_ok.clone());
+                        let mut runner = FakeProcessRunner::new();
+                        runner.push_stdout("{\"outcome\":1,\"context_delta\":[\"done\"]}");
+                        let res = run_ports(&opts_exec, runner, false);
+                        prop_assert!(res.is_ok());
+
+                        // load_validated_resume_state_readonly on valid dir
+                        prop_assert!(super::super::load_validated_resume_state_readonly(&sd_ok).is_ok());
+
+                        // validate_fresh_dir_empty when state_ok already has non-empty event log -> err (line 161-164)
+                        prop_assert!(super::super::validate_fresh_state_readonly(&sd_ok).is_err());
+
+                        // Corrupt provenance.jsonl on state_ok -> execute_resumed_persistent fails closed
+                        let mut opts_res = opts_exec.clone();
+                        opts_res.resume = ResumeMode::Resume;
+                        let bad_prov = "{bad\n";
+                        prop_assert!(fs::write(state_ok.join("provenance.jsonl"), bad_prov).is_ok());
+                        prop_assert!(run_ports(&opts_res, FakeProcessRunner::new(), false).is_err());
+                        drop(fs::remove_file(state_ok.join("provenance.jsonl")));
+
+                        // Mismatched capacity on validate_resume_state_readonly -> verify_resumed_plan Err (plan_runner.rs:304)
+                        prop_assert!(super::super::validate_resume_state_readonly(
+                            &sd_ok,
+                            &compiled,
+                            steps.as_slice(),
+                            &persisted,
+                            PlanCapacity::Explicit(Capacity::const_new::<2>()),
+                        ).is_err());
+
+                        // Fresh run on already-populated state_ok -> execute_fresh_persistent Err (plan_runner.rs:467)
+                        prop_assert!(run_ports(&opts_exec, FakeProcessRunner::new(), false).is_err());
+
+                        // Held writer lock on state_ok -> execute_resumed_persistent hits open_session_logs_with_guard Err (plan_runner.rs:561)
+                        if let Ok(held_p) = SessionPersistence::open(&state_ok)
+                            && let Ok(_held_logs) = held_p.open_session_logs::<String>()
+                        {
+                            prop_assert!(run_ports(&opts_res, FakeProcessRunner::new(), false).is_err());
+                        }
+
+                        // Read-only provenance.jsonl on state_ok -> passes readonly preflight, fails DurableProvenanceIndex::load (plan_runner.rs:566)
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            let prov_ro = state_ok.join("provenance.jsonl");
+                            prop_assert!(fs::write(&prov_ro, "").is_ok());
+                            drop(fs::set_permissions(&prov_ro, fs::Permissions::from_mode(0o400)));
+                            let ro_res = run_ports(&opts_res, FakeProcessRunner::new(), false);
+                            drop(fs::set_permissions(&prov_ro, fs::Permissions::from_mode(0o600)));
+                            drop(fs::remove_file(&prov_ro));
+                            prop_assert!(ro_res.is_err());
+                        }
+
+                        // Corrupt event_log.jsonl -> validate_fresh_state_readonly (plan_runner.rs:160) & open_fresh_persistent_logs_and_bindings_dyn (plan_runner.rs:326)
+                        let bad_fresh = tmp.0.join("bad_fresh_log");
+                        prop_assert!(fs::create_dir_all(&bad_fresh).is_ok());
+                        prop_assert!(fs::write(bad_fresh.join("event_log.jsonl"), "not-json\n").is_ok());
+                        if let Ok(sd_bf) = StateDirPath::try_new(bad_fresh.to_string_lossy().into_owned()) {
+                            prop_assert!(super::super::validate_fresh_state_readonly(&sd_bf).is_err());
+                            if let Ok(enc_bf) = SerializedPlanBindings::try_encode(&persisted)
+                                && let Ok(ic_bf) = Context::try_new(vec!["init".to_owned()])
+                            {
+                                prop_assert!(super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                                    &sd_bf,
+                                    &enc_bf,
+                                    &ic_bf,
+                                    |_| Ok(()),
+                                    |_| Ok(()),
+                                ).is_err());
+                            }
+                        }
+
+                        // Gate config in prepare_plan_execution -> covers CompileMode::GateLoop (plan_runner.rs:712) & gate_policy.map (plan_runner.rs:736)
+                        if let Ok(gcmd) = GateCommandLine::try_new("true".to_owned()) {
+                            let mut opts_gated = opts_base.clone();
+                            opts_gated.max_ticks = MaxTicks::const_new::<32>();
+                            opts_gated.gate_config = Some(GateCliConfig {
+                                source: GateSpecSource::Commands(vec![gcmd]),
+                                max_tries: MaxTaskTries::const_new::<2>(),
+                            });
+                            let mut g_runner = FakeProcessRunner::new();
+                            g_runner.push_stdout("{\"outcome\":1,\"context_delta\":[\"gated\"]}");
+                            g_runner.push_stdout("");
+                            let g_res = run_ports(&opts_gated, g_runner, false);
+                            prop_assert!(g_res.is_ok());
+                        }
+
+                        // Exact 4th tick single-task failure -> finish_budget_stop_dyn Halted(Idle) (execution.rs:711-712)!
+                        let mut opts_halt4 = opts_base.clone();
+                        opts_halt4.max_ticks = MaxTicks::const_new::<4>();
+                        let mut h4_runner = FakeProcessRunner::new();
+                        h4_runner.push_error(ProcessError::NoScriptedResponse);
+                        let h4_res = run_ports(&opts_halt4, h4_runner, false);
+                        let is_h4_idle = matches!(h4_res, Err(AppError::SessionHalted(HaltKind::Idle)));
+                        prop_assert!(is_h4_idle);
+
+                        // Durable run with max_ticks = 1 -> has_drain_work == false at tick budget (execution.rs:1117)!
+                        let state_t1 = tmp.0.join("state_t1");
+                        if let Ok(sd_t1) = StateDirPath::try_new(state_t1.to_string_lossy().into_owned()) {
+                            let mut opts_t1 = opts_base.clone();
+                            opts_t1.state_dir = Some(sd_t1);
+                            opts_t1.max_ticks = MaxTicks::const_new::<1>();
+                            let t1_res = run_ports(&opts_t1, FakeProcessRunner::new(), false);
+                            let is_t1_resumable = matches!(
+                                t1_res,
+                                Err(AppError::TickBudgetExceeded {
+                                    resumability: crate::session::BudgetStopResumability::Resumable,
+                                    ..
+                                })
+                            );
+                            prop_assert!(is_t1_resumable);
+                        }
+
+                        // Transient run with NeverExitSpawner & max_blocked_polls = 2 -> hits BudgetTrigger::BlockedPoll (execution.rs:345)!
+                        let mut opts_bp = opts_base.clone();
+                        opts_bp.max_blocked_polls = MaxBlockedPolls::const_new::<2>();
+                        let bp_res = crate::execute_plan_with_ports(
+                            &opts_bp,
+                            NeverExitSpawner,
+                            &ManualClock::new(),
+                            &OsTempIdPort::new(),
+                            &PropDrainWait,
+                            &AtomicBool::new(false),
+                            |_| {},
+                        );
+                        let is_bp_err = matches!(
+                            bp_res,
+                            Err(AppError::BlockedPollBudgetExceeded {
+                                resumability: crate::session::BudgetStopResumability::Transient,
+                                ..
+                            })
+                        );
+                        prop_assert!(is_bp_err);
+
+                        // Durable runs with hanging job:
+                        // - pre_cancel=false -> hits already_requested == false (L864 F, L872-874)
+                        // - pre_cancel=true  -> hits already_requested == true  (L864 T, L865-870)!
+                        for pre_cancel in [false, true] {
+                            let state_ic = tmp.0.join(if pre_cancel { "state_ic_yes" } else { "state_ic_no" });
+                            if let Ok(sd_ic) = StateDirPath::try_new(state_ic.to_string_lossy().into_owned()) {
+                                let mut opts_ic1 = opts_base.clone();
+                                opts_ic1.state_dir = Some(sd_ic.clone());
+                                opts_ic1.max_ticks = MaxTicks::const_new::<1>();
+                                prop_assert!(run_ports(&opts_ic1, FakeProcessRunner::new(), false).is_err());
+                                if let Ok(p_ic) = SessionPersistence::open(&state_ic)
+                                    && let Ok((st_ic, clog_ic, ctxs_ic)) = p_ic.open_session_logs::<String>()
+                                    && let Ok(mut c_ic) = Coordinator::recover_with_context_sink(
+                                        st_ic,
+                                        symbiote_atlas::InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                                        IdlePropWorker,
+                                        DeterministicEnv::new(),
+                                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                                        ctxs_ic,
+                                        clog_ic,
+                                    )
+                                {
+                                    prop_assert!(c_ic.tick().is_ok()); // JobSubmitted
+                                    if pre_cancel {
+                                        prop_assert!(c_ic.request_cancel(JobId::const_new::<1>()).is_ok());
+                                    }
+                                }
+                                let mut opts_ic2 = opts_base.clone();
+                                opts_ic2.state_dir = Some(sd_ic);
+                                opts_ic2.resume = ResumeMode::Resume;
+                                let ic_res = crate::execute_plan_with_ports(
+                                    &opts_ic2,
+                                    NeverExitSpawner,
+                                    &ManualClock::new(),
+                                    &OsTempIdPort::new(),
+                                    &PropDrainWait,
+                                    &AtomicBool::new(true),
+                                    |_| {},
+                                );
+                                let is_ic_int = matches!(
+                                    ic_res,
+                                    Err(AppError::Interrupted {
+                                        resumability: crate::session::BudgetStopResumability::Resumable
+                                    })
+                                );
+                                prop_assert!(is_ic_int);
+                            }
+                        }
+
+                        // Parallel 2-task durable plan with synthetic PlanFork marked InDoubt ->
+                        // resuming via execute_plan_with_ports exercises drive_plan_coordinator synthetic recovery (execution.rs:1131-1134)!
+                        let fork_yaml = "tasks:\n- id: T-F1\n  title: Fork one\n  status: pending\n- id: T-F2\n  title: Fork two\n  status: pending\n";
+                        let fork_plan = tmp.0.join("fork_resume.yaml");
+                        let state_fork = tmp.0.join("state_fork");
+                        prop_assert!(fs::write(&fork_plan, fork_yaml).is_ok());
+                        if let (Ok(fpp), Ok(sd_fk)) = (
+                            PlanPath::try_new(fork_plan.to_string_lossy().into_owned()),
+                            StateDirPath::try_new(state_fork.to_string_lossy().into_owned()),
+                        ) {
+                            let mut opts_fk1 = base_plan_options(fpp);
+                            opts_fk1.state_dir = Some(sd_fk);
+                            opts_fk1.max_ticks = MaxTicks::const_new::<1>();
+                            prop_assert!(run_ports(&opts_fk1, FakeProcessRunner::new(), false).is_err());
+                            if let Ok(p_fk) = SessionPersistence::open(&state_fork)
+                                && let Ok((st_fk, clog_fk, ctxs_fk)) = p_fk.open_session_logs::<String>()
+                                && let Ok(mut c_fk) = Coordinator::recover_with_context_sink(
+                                    st_fk,
+                                    symbiote_atlas::InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                                    IdlePropWorker,
+                                    DeterministicEnv::new(),
+                                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                                    ctxs_fk,
+                                    clog_fk,
+                                )
+                            {
+                                prop_assert!(c_fk.tick().is_ok()); // JobSubmitted (synthetic PlanFork)
+                                prop_assert!(c_fk.mark_in_doubt(JobId::const_new::<1>()).is_ok());
+                            }
+                            let mut opts_fk2 = opts_fk1;
+                            opts_fk2.resume = ResumeMode::Resume;
+                            opts_fk2.max_ticks = MaxTicks::const_new::<32>();
+                            let mut fk_runner = FakeProcessRunner::new();
+                            fk_runner.push_stdout("{\"outcome\":1,\"context_delta\":[\"f1\"]}");
+                            fk_runner.push_stdout("{\"outcome\":1,\"context_delta\":[\"f2\"]}");
+                            let fk_res = run_ports(&opts_fk2, fk_runner, false);
+                            prop_assert!(fk_res.is_ok());
+                        }
+
+                        // load_readonly_context_log NonRegular (directory) & DanglingSymlink on contexts.jsonl
+                        let ctx_p = state_ok.join("contexts.jsonl");
+                        let orig_ctx = fs::read(&ctx_p).ok();
+                        drop(fs::remove_file(&ctx_p));
+                        prop_assert!(fs::create_dir(&ctx_p).is_ok());
+                        prop_assert!(super::super::load_validated_resume_state_readonly(&sd_ok).is_ok());
+                        drop(fs::remove_dir(&ctx_p));
+                        #[cfg(unix)]
+                        {
+                            drop(std::os::unix::fs::symlink(state_ok.join("missing_ctx"), &ctx_p));
+                            prop_assert!(super::super::load_validated_resume_state_readonly(&sd_ok).is_ok());
+                            drop(fs::remove_file(&ctx_p));
+                        }
+                        if let Some(orig) = orig_ctx {
+                            prop_assert!(fs::write(&ctx_p, orig).is_ok());
+                        }
+                    }
+
+                    // Starter catalog + failing process -> covers catalog_for_mode(Starter), catalog_ids_for_mode(Starter),
+                    // failure_diagnostic (execution.rs:668, 796), and execute_plan_with_spawner_clock_and_temp_id!
+                    let mut opts_fail = opts_base.clone();
+                    opts_fail.catalog = CatalogMode::Starter;
+                    let mut fail_runner = FakeProcessRunner::new();
+                    fail_runner.push_output(ProcessOutput::new(
+                        ProcessExit::Exited(ExitCode::const_new::<2>()),
+                        String::new(),
+                        "boom".to_owned(),
+                    ));
+                    let fail_res = crate::execute_plan_with_spawner_clock_and_temp_id(
+                        &opts_fail,
+                        ThreadedProcessSpawner::new(fail_runner),
+                        ManualClock::new(),
+                        OsTempIdPort::new(),
+                        |_| {},
+                        |_| {},
+                    );
+                    prop_assert!(fail_res.is_err());
+
+                    // Pre-set interrupt flag on Transient AND Durable runs -> covers handle_interrupt_dyn + finish_interrupt_emission!
+                    let mut opts_int_tr = opts_base.clone();
+                    opts_int_tr.state_dir = None;
+                    let int_tr_res = run_ports(&opts_int_tr, FakeProcessRunner::new(), true);
+                    let is_tr_int = matches!(
+                        int_tr_res,
+                        Err(AppError::Interrupted { resumability: crate::session::BudgetStopResumability::Transient })
+                    );
+                    prop_assert!(is_tr_int);
+
+                    let state_int = tmp.0.join("state_int");
+                    if let Ok(sd_int) = StateDirPath::try_new(state_int.to_string_lossy().into_owned()) {
+                        let mut opts_int_dur = opts_base.clone();
+                        opts_int_dur.state_dir = Some(sd_int);
+                        let int_dur_res = run_ports(&opts_int_dur, FakeProcessRunner::new(), true);
+                        let is_dur_int = matches!(
+                            int_dur_res,
+                            Err(AppError::Interrupted { resumability: crate::session::BudgetStopResumability::Resumable })
+                        );
+                        prop_assert!(is_dur_int);
+
+                        // Resume with interrupt=true ALREADY paused (admissions already paused by first interrupt -> line 845)!
+                        let mut opts_int_res = opts_int_dur;
+                        opts_int_res.resume = ResumeMode::Resume;
+                        let int_res2 = run_ports(&opts_int_res, FakeProcessRunner::new(), true);
+                        prop_assert!(int_res2.is_err());
+                    }
+
+                    // 3. validate_fresh_dir_empty, validate_fresh_state_readonly, validate_resume_state_readonly,
+                    //    and open_fresh_persistent_logs_and_bindings_with_* hooks!
+                    let not_a_dir = tmp.0.join("regular_file");
+                    prop_assert!(fs::write(&not_a_dir, "x").is_ok());
+                    if let Ok(sd_file) = StateDirPath::try_new(not_a_dir.to_string_lossy().into_owned()) {
+                        prop_assert!(super::super::validate_fresh_state_readonly(&sd_file).is_err());
+                        prop_assert!(super::super::validate_resume_state_readonly(
+                            &sd_file, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                        ).is_err());
+                    }
+                    // Parent traversal through missing dir in validate_fresh_state_readonly (line 183)
+                    let bad_trav = tmp.0.join("no_such_dir/../x");
+                    if let Ok(sd_trav) = StateDirPath::try_new(bad_trav.to_string_lossy().into_owned()) {
+                        prop_assert!(super::super::validate_fresh_state_readonly(&sd_trav).is_err());
+                    }
+                    // Non-empty dir without event_log.jsonl & with empty event_log.jsonl
+                    let nonempty_dir = tmp.0.join("nonempty");
+                    prop_assert!(fs::create_dir_all(&nonempty_dir).is_ok());
+                    prop_assert!(fs::write(nonempty_dir.join("stray.txt"), "hi").is_ok());
+                    if let Ok(sd_ne) = StateDirPath::try_new(nonempty_dir.to_string_lossy().into_owned()) {
+                        prop_assert!(super::super::validate_fresh_state_readonly(&sd_ne).is_err());
+                        prop_assert!(super::super::validate_resume_state_readonly(
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                        ).is_err());
+                        // Empty event_log.jsonl
+                        prop_assert!(fs::write(nonempty_dir.join("event_log.jsonl"), "").is_ok());
+                        prop_assert!(super::super::validate_fresh_state_readonly(&sd_ne).is_err());
+                        prop_assert!(super::super::validate_resume_state_readonly(
+                            &sd_ne, &compiled, steps.as_slice(), &persisted, PlanCapacity::Default
+                        ).is_err());
+                    }
+                    // Unreadable dir -> read_dir error in validate_fresh_dir_empty (lines 149-151)
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let unread = tmp.0.join("unread_dir");
+                        prop_assert!(fs::create_dir_all(&unread).is_ok());
+                        if let Ok(sd_un) = StateDirPath::try_new(unread.to_string_lossy().into_owned()) {
+                            drop(fs::set_permissions(&unread, fs::Permissions::from_mode(0o000)));
+                            let r = super::super::validate_fresh_state_readonly(&sd_un);
+                            drop(fs::set_permissions(&unread, fs::Permissions::from_mode(0o700)));
+                            prop_assert!(r.is_err());
+                        }
+                    }
+
+                    // validate_fresh_state_under_guard error paths + open_fresh_persistent_logs_and_bindings_with_* hooks
+                    if let Ok(enc) = encoded {
+                        let hook_dir = tmp.0.join("hook_state");
+                        if let Ok(sd_h) = StateDirPath::try_new(hook_dir.to_string_lossy().into_owned())
+                            && let Ok(init_c) = Context::try_new(vec!["init".to_owned()])
+                        {
+                            // after_guard returns Err (line 326)
+                            let ag_res = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                                &sd_h,
+                                &enc,
+                                &init_c,
+                                |_| Err(AppError::MissingConfig("after_guard")),
+                                |_| Ok(()),
+                            );
+                            prop_assert!(ag_res.is_err());
+                            // before_commit returns Err (line 341)
+                            let bc_res = super::super::open_fresh_persistent_logs_and_bindings_with_hooks(
+                                &sd_h,
+                                &enc,
+                                &init_c,
+                                |_| Ok(()),
+                                |_| Err(AppError::MissingConfig("before_commit")),
+                            );
+                            prop_assert!(bc_res.is_err());
+                            // sync_bindings_dir returns Err -> rollback path
+                            let sync_res = super::super::open_fresh_persistent_logs_and_bindings_with_sync_hook(
+                                &sd_h,
+                                &enc,
+                                &init_c,
+                                || {},
+                                |_| Ok(()),
+                                |_| Ok(()),
+                                |_, _| Err(AppError::Io { operation: "sync", detail: "boom".to_owned() }),
+                            );
+                            prop_assert!(sync_res.is_err());
+                            // before_open races by populating dir -> validate_fresh_state_under_guard fails (line 206)!
+                            let race_dir = tmp.0.join("race_state");
+                            if let Ok(sd_r) = StateDirPath::try_new(race_dir.to_string_lossy().into_owned()) {
+                                let rd_clone = race_dir.clone();
+                                let race_res = super::super::open_fresh_persistent_logs_and_bindings_with_race_hooks(
+                                    &sd_r,
+                                    &enc,
+                                    &init_c,
+                                    move || {
+                                        drop(fs::create_dir_all(&rd_clone));
+                                        drop(fs::write(rd_clone.join("raced.txt"), "x"));
+                                    },
+                                    |_| Ok(()),
+                                    |_| Ok(()),
+                                );
+                                prop_assert!(race_res.is_err());
+                            }
+                            // validate_fresh_state_under_guard: non-empty snapshot & full context store (lines 197-207)
+                            if let Ok(e1) = EventId::try_new(1, 1) {
+                                let mut full_cs = ContextStore::with_start_id(
+                                    ContextId::const_new::<9_223_372_036_854_775_807>(),
+                                );
+                                let _ = full_cs.intern(Context::empty());
+                                let empty_d = tmp.0.join("empty_guard");
+                                prop_assert!(fs::create_dir_all(&empty_d).is_ok());
+                                let full_res = super::super::validate_fresh_state_under_guard(
+                                    &sd_h,
+                                    &empty_d,
+                                    &EventLogSnapshot::default(),
+                                    &full_cs,
+                                    &init_c,
+                                );
+                                prop_assert!(full_res.is_err());
+                                let mut snap_ne = EventLogSnapshot::default();
+                                snap_ne.rejected.push(e1);
+                                let ne_res = super::super::validate_fresh_state_under_guard(
+                                    &sd_h,
+                                    &empty_d,
+                                    &snap_ne,
+                                    &ContextStore::new(),
+                                    &init_c,
+                                );
+                                prop_assert!(ne_res.is_err());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn execution_helpers_cover_provenance_terminal_synthetic_telemetry_and_tick_outcomes(
+            oid_hex in "[0-9a-f]{40}",
+        ) {
+            // catalog_for_mode & catalog_ids_for_mode
+            let none_catalog = catalog_for_mode(CatalogMode::None);
+            let starter_catalog = catalog_for_mode(CatalogMode::Starter);
+            let none_ids = catalog_ids_for_mode(CatalogMode::None);
+            let starter_ids = catalog_ids_for_mode(CatalogMode::Starter);
+            prop_assert!(none_ids.is_empty());
+            prop_assert!(!starter_ids.is_empty());
+            for id in &starter_ids {
+                let v1 = symbiote_atlas::PatternVersion::const_new::<1>();
+                prop_assert!(symbiote_atlas::PatternCatalog::get(&none_catalog, id, v1).is_none());
+                prop_assert!(symbiote_atlas::PatternCatalog::get(&starter_catalog, id, v1).is_some());
+            }
+
+            // TelemetryEmissionTracker all branches
+            let mut tracker = TelemetryEmissionTracker::default();
+            let mut emitted = Vec::new();
+            let j1 = JobId::const_new::<1>();
+            // Zero elapsed & zero bytes -> suppressed
+            tracker.emit_active(
+                &[WorkerProgressTelemetry { job_id: j1, elapsed_ms: 0, bytes_observed: 0, idle_ms: 0 }],
+                &mut |line| emitted.push(line.to_owned()),
+            );
+            prop_assert!(emitted.is_empty());
+            // Zero elapsed, non-zero bytes -> emitted; duplicate -> suppressed
+            let snap_b = WorkerProgressTelemetry { job_id: j1, elapsed_ms: 0, bytes_observed: 12, idle_ms: 0 };
+            tracker.emit_active(&[snap_b], &mut |line| emitted.push(line.to_owned()));
+            tracker.emit_active(&[snap_b], &mut |line| emitted.push(line.to_owned()));
+            prop_assert_eq!(emitted.len(), 1);
+            // Completed with same (0, 12) -> suppressed; with different (0, 24) after prior -> emitted!
+            tracker.emit_completed(j1, Some(snap_b), &mut |line| emitted.push(line.to_owned()));
+            prop_assert_eq!(emitted.len(), 1);
+            tracker.emit_active(&[snap_b], &mut |line| emitted.push(line.to_owned()));
+            let snap_b2 = WorkerProgressTelemetry { job_id: j1, elapsed_ms: 0, bytes_observed: 24, idle_ms: 0 };
+            tracker.emit_completed(j1, Some(snap_b2), &mut |line| emitted.push(line.to_owned()));
+            prop_assert_eq!(emitted.len(), 3);
+            // Completed with None -> no-op
+            tracker.emit_completed(j1, None, &mut |line| emitted.push(line.to_owned()));
+            prop_assert_eq!(emitted.len(), 3);
+            // Positive elapsed_ms with zero bytes -> covers elapsed_ms > 0 true branch in emit_active & emit_completed!
+            let j2 = JobId::const_new::<2>();
+            let snap_t = WorkerProgressTelemetry { job_id: j2, elapsed_ms: 250, bytes_observed: 0, idle_ms: 0 };
+            tracker.emit_active(&[snap_t], &mut |line| emitted.push(line.to_owned()));
+            prop_assert_eq!(emitted.len(), 4);
+            let snap_t2 = WorkerProgressTelemetry { job_id: j2, elapsed_ms: 500, bytes_observed: 0, idle_ms: 0 };
+            tracker.emit_completed(j2, Some(snap_t2), &mut |line| emitted.push(line.to_owned()));
+            prop_assert_eq!(emitted.len(), 5);
+
+            if let (Ok(tmp), Ok(oid)) = (PropPlanDir::new(), GitCommitOid::try_new(oid_hex)) {
+                // active_worktree_starts: incomplete span included, completed span excluded
+                let prov_dir = tmp.0.join("prov");
+                prop_assert!(fs::create_dir_all(&prov_dir).is_ok());
+                let mut mem_art = InMemoryArtifactStore::new();
+                let started_span = WorktreeCommitSpan::started(oid.clone());
+                let completed_span = WorktreeCommitSpan::completed(oid.clone(), oid.clone());
+                prop_assert!(record_worktree_commit_provenance(&prov_dir, &mut mem_art, JobId::const_new::<1>(), &started_span).is_ok());
+                prop_assert!(record_worktree_commit_provenance(&prov_dir, &mut mem_art, JobId::const_new::<2>(), &completed_span).is_ok());
+                if let Ok(loaded_idx) = DurableProvenanceIndex::load(&prov_dir) {
+                    let starts = active_worktree_starts(&loaded_idx, &mem_art);
+                    prop_assert_eq!(starts.len(), 1);
+                    prop_assert!(starts.contains_key(&JobId::const_new::<1>()));
+                    // Missing artifact blob -> load_worktree_commit_span returns Unavailable (execution.rs:188 false branch)!
+                    let empty_art = InMemoryArtifactStore::new();
+                    prop_assert!(active_worktree_starts(&loaded_idx, &empty_art).is_empty());
+                }
+
+                // WorktreeProvenanceTracker error paths on JobSubmitted (L133, L176) and JobSucceeded (L151)
+                let single_wt_yaml = "tasks:\n- id: T-WT\n  title: Worktree task\n  status: pending\n  git_worktree_path: repo\n";
+                let single_wt_file = tmp.0.join("single_wt.yaml");
+                let repo_dir = tmp.0.join("repo");
+                prop_assert!(fs::create_dir_all(repo_dir.join(".git")).is_ok());
+                let head_line = format!("{}\n", oid.as_str());
+                prop_assert!(fs::write(repo_dir.join(".git/HEAD"), &head_line).is_ok());
+                prop_assert!(fs::write(&single_wt_file, single_wt_yaml).is_ok());
+                if let Ok(sw_pp) = PlanPath::try_new(single_wt_file.to_string_lossy().into_owned())
+                    && let Ok(sw_compiled) = load_and_compile_plan(&sw_pp, PlanFilterMode::Runnable)
+                    && let Ok((_, sw_steps, _)) = super::super::build_plan_router_with_base(&sw_pp, &sw_compiled, ExecutionMode::Execute)
+                    && let Ok(sw_init) = Context::try_new(vec!["wt".to_owned()])
+                {
+                    let mut sw_coord = Coordinator::with_context_sink(
+                        InMemoryEventLogStore::new(),
+                        symbiote_atlas::InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                        IdlePropWorker,
+                        DeterministicEnv::new(),
+                        SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                        ContextStore::new(),
+                        NoopContextSink,
+                    );
+                    prop_assert!(sw_coord.start_session(
+                        SessionId::const_new::<1>(),
+                        sw_compiled.workflow().clone(),
+                        sw_init,
+                        GuardTag::const_new::<1>(),
+                    ).is_ok());
+                    prop_assert!(sw_coord.tick().is_ok()); // JobCreated (JobId 1)
+                    prop_assert!(sw_coord.tick().is_ok()); // JobSubmitted (JobId 1)
+
+                    let fail_flag = Arc::new(AtomicBool::new(true));
+                    let mut toggle_art = ToggleFailArtifactStore {
+                        inner: InMemoryArtifactStore::new(),
+                        fail_put: Arc::clone(&fail_flag),
+                    };
+                    let mut err_tracker = WorktreeProvenanceTracker::new(
+                        &prov_dir,
+                        &mut toggle_art,
+                        sw_steps.as_slice(),
+                        BTreeMap::new(),
+                    );
+                    let sub_fact = Fact::JobSubmitted {
+                        job: JobId::const_new::<1>(),
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                        consumed_guidance_count: None,
+                        causes: Vec::new(),
+                    };
+                    let ok_fact = Fact::JobSucceeded {
+                        job: JobId::const_new::<1>(),
+                        outcome: GuardTag::const_new::<1>(),
+                        output_context_id: ContextId::const_new::<1>(),
+                        proposed_expansion: None,
+                        causes: Vec::new(),
+                    };
+                    // Fail on JobSubmitted via on_progressed_fact_opt (covers L133 & L176)
+                    prop_assert!(
+                        WorktreeProvenanceTracker::on_progressed_fact_opt(
+                            Some(&mut err_tracker),
+                            sw_coord.view(),
+                            &sub_fact,
+                        )
+                        .is_err()
+                    );
+                    // Succeed on JobSubmitted (populates active_starts), then fail on JobSucceeded (covers L151)!
+                    fail_flag.store(false, Ordering::Release);
+                    prop_assert!(
+                        WorktreeProvenanceTracker::on_progressed_fact_opt(
+                            Some(&mut err_tracker),
+                            sw_coord.view(),
+                            &sub_fact,
+                        )
+                        .is_ok()
+                    );
+                    fail_flag.store(true, Ordering::Release);
+                    prop_assert!(
+                        WorktreeProvenanceTracker::on_progressed_fact_opt(
+                            Some(&mut err_tracker),
+                            sw_coord.view(),
+                            &ok_fact,
+                        )
+                        .is_err()
+                    );
+
+                    // Mark external JobId(1) InDoubt -> covers unrecoverable_in_doubt_at_budget Some (L312-L315),
+                    // classify_budget_stop Stranded via unrecoverable (L477-L478),
+                    // check_normal_in_doubt_halt Err (L920-L924), AND apply_tick_outcome Blocked -> Err (L968)!
+                    prop_assert!(sw_coord.mark_in_doubt(JobId::const_new::<1>()).is_ok());
+                    let sw_policy = *sw_coord.policy();
+                    let unrec = unrecoverable_in_doubt_at_budget(sw_coord.view(), &sw_compiled, sw_policy);
+                    prop_assert!(unrec.is_some());
+                    let bs_unrec = classify_budget_stop(
+                        sw_coord.view(),
+                        &sw_compiled,
+                        sw_policy,
+                        StatePersistenceMode::Transient,
+                    );
+                    let is_bs_stranded = matches!(bs_unrec, BudgetStopDisposition::Stranded(_));
+                    prop_assert!(is_bs_stranded);
+                    let mut halt_lines = Vec::new();
+                    let halt_res = check_normal_in_doubt_halt(
+                        sw_coord.view(),
+                        &sw_compiled,
+                        &mut |l| halt_lines.push(l.to_owned()),
+                    );
+                    let is_halt_err = matches!(halt_res, Err(AppError::JobsInDoubt(_)));
+                    prop_assert!(is_halt_err);
+                    prop_assert_eq!(halt_lines.len(), 1);
+
+                    let opts_sw = base_plan_options(sw_pp);
+                    let sw_params = PlanLoopParams {
+                        options: &opts_sw,
+                        compiled: &sw_compiled,
+                        steps: sw_steps.as_slice(),
+                        effective_capacity: Capacity::const_new::<1>(),
+                        max_ticks: MaxTicks::const_new::<10>(),
+                        poll_ms: PollIntervalMs::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
+                    };
+                    if let Ok(blk_c) = BlockedCounts::try_new(
+                        AdmissionCount::const_new::<1>(),
+                        CreatedJobCount::const_new::<0>(),
+                    ) {
+                        let mut sw_counts = LoopProgress::default();
+                        let mut sw_consec = 0usize;
+                        let blk_id = apply_tick_outcome(
+                            TickOutcome::Blocked(blk_c),
+                            sw_coord.view(),
+                            &sw_params,
+                            LoopMode::Normal,
+                            &mut sw_counts,
+                            &mut sw_consec,
+                            &mut |_, _| {},
+                            &mut |_, _| {},
+                            &mut |_| {},
+                        );
+                        let is_blk_id_err = matches!(blk_id, Err(AppError::JobsInDoubt(_)));
+                        prop_assert!(is_blk_id_err);
+                    }
+                }
+
+                // WorktreeProvenanceTracker: DrainOnly, missing job, non-root scope, fallback probe without pending_start!
+                let yaml = "tasks:\n- id: T-A\n  title: A\n  status: pending\n  git_worktree_path: repo\n- id: T-B\n  title: B\n  status: pending\n  git_worktree_path: repo\n";
+                let pf = tmp.0.join("fork.yaml");
+                prop_assert!(fs::write(&pf, yaml).is_ok());
+                if let Ok(pp) = PlanPath::try_new(pf.to_string_lossy().into_owned())
+                    && let Ok(compiled) = load_and_compile_plan(&pp, PlanFilterMode::Runnable)
+                    && let Ok((_, steps, _)) = super::super::build_plan_router_with_base(&pp, &compiled, ExecutionMode::Execute)
+                {
+                    let policy = SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker);
+                    let mut wt_art = InMemoryArtifactStore::new();
+                    let mut wt_tracker = WorktreeProvenanceTracker::new(&prov_dir, &mut wt_art, steps.as_slice(), BTreeMap::new());
+                    let empty_state = ExecutionState::new();
+                    // DrainOnly returns early
+                    wt_tracker.prepare_for_tick(empty_state.view(), policy, TickMode::DrainOnly);
+                    // Unknown job in on_progressed_fact -> workdir_for_job None (line 86)
+                    let sub_unknown = Fact::JobSubmitted {
+                        job: JobId::const_new::<99>(),
+                        deadline_epoch_ms: None,
+                        producer_descriptor_id: None,
+                        consumed_guidance_count: None,
+                        causes: Vec::new(),
+                    };
+                    prop_assert!(wt_tracker.on_progressed_fact(empty_state.view(), &sub_unknown).is_ok());
+
+                    // Composite workflow: classify_terminal_view None for ready_composite_entries & ready_composite_exits,
+                    // has_drain_work true for ready_composite_exits, AND WorktreeProvenanceTracker non-root scope (line 88)!
+                    let p_in = PlaceId::const_new::<1>();
+                    let p_out = PlaceId::const_new::<2>();
+                    if let Ok(sub_wf) = symbiote_atlas::sequence(vec![CapabilityId::const_new::<1>()])
+                        && let Ok(comp_tr) = Transition::try_composite(
+                            TransitionId::const_new::<1>(),
+                            vec![InputPort::dependency(p_in, None)],
+                            vec![p_out],
+                            sub_wf,
+                        )
+                        && let Ok(net) = PetriNet::try_new(vec![p_in, p_out], vec![comp_tr])
+                        && let Ok(comp_wf) = WorkflowNet::try_new(net, p_in, p_out, Vec::new())
+                        && let (Ok(e1), Ok(e2), Ok(e3), Ok(e4), Ok(e5), Ok(e6)) = (
+                            EventId::try_new(1, 1),
+                            EventId::try_new(1, 2),
+                            EventId::try_new(1, 3),
+                            EventId::try_new(1, 4),
+                            EventId::try_new(1, 5),
+                            EventId::try_new(1, 6),
+                        )
+                    {
+                        let mut cst = ExecutionState::new();
+                        drop(cst.apply(Proposal::new(
+                            e1,
+                            symbiote_kernel::Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: comp_wf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                                run_salt: None,
+                            },
+                        )));
+                        // ready_composite_entries non-empty -> classify_terminal_view None
+                        prop_assert_eq!(classify_terminal_view(cst.view()), None);
+                        drop(cst.apply(Proposal::new(
+                            e2,
+                            symbiote_kernel::Command::EnterComposite {
+                                parent_scope: ROOT_SCOPE_ID,
+                                transition: TransitionId::const_new::<1>(),
+                                child_scope: symbiote_kernel::ScopeInstanceId::const_new::<2>(),
+                                selected_indices: vec![0],
+                                entry_context_id: ContextId::const_new::<1>(),
+                            },
+                        )));
+                        drop(cst.apply(Proposal::new(
+                            e3,
+                            symbiote_kernel::Command::CreateJob {
+                                scope: symbiote_kernel::ScopeInstanceId::const_new::<2>(),
+                                transition: TransitionId::const_new::<1>(),
+                                job: JobId::const_new::<1>(),
+                                selected_indices: vec![0],
+                            },
+                        )));
+                        // Child scope job -> workdir_for_job returns None (line 88)!
+                        let sub_child = Fact::JobSubmitted {
+                            job: JobId::const_new::<1>(),
+                            deadline_epoch_ms: None,
+                            producer_descriptor_id: None,
+                            consumed_guidance_count: None,
+                            causes: Vec::new(),
+                        };
+                        prop_assert!(wt_tracker.on_progressed_fact(cst.view(), &sub_child).is_ok());
+                        drop(cst.apply(Proposal::new(
+                            e4,
+                            symbiote_kernel::Command::SubmitJob {
+                                job: JobId::const_new::<1>(),
+                                deadline_epoch_ms: None,
+                                producer_descriptor_id: None,
+                            },
+                        )));
+                        drop(cst.apply(Proposal::new(
+                            e5,
+                            symbiote_kernel::Command::MarkRunning { job: JobId::const_new::<1>() },
+                        )));
+                        drop(cst.apply(Proposal::new(
+                            e6,
+                            symbiote_kernel::Command::ReportSuccess {
+                                job: JobId::const_new::<1>(),
+                                outcome: GuardTag::const_new::<1>(),
+                                output_context_id: ContextId::const_new::<1>(),
+                                proposed_expansion: None,
+                            },
+                        )));
+                        // ready_composite_exits non-empty -> classify_terminal_view None & has_drain_work true!
+                        prop_assert_eq!(classify_terminal_view(cst.view()), None);
+                        prop_assert!(has_drain_work(cst.view(), &compiled));
+                    }
+
+                    // Stuck & Idle terminal views + classify_budget_stop Halted
+                    let p1 = PlaceId::const_new::<1>();
+                    let p2 = PlaceId::const_new::<2>();
+                    if let Ok(g_tr) = Transition::try_atomic(
+                        TransitionId::const_new::<1>(),
+                        vec![InputPort::dependency(p1, Some(GuardTag::const_new::<2>()))],
+                        vec![p2],
+                        CapabilityId::const_new::<1001>(),
+                    ) && let Ok(gnet) = PetriNet::try_new(vec![p1, p2], vec![g_tr])
+                        && let Ok(gwf) = WorkflowNet::try_new(gnet, p1, p2, Vec::new())
+                        && let Ok(e1) = EventId::try_new(1, 1)
+                    {
+                        let mut sst = ExecutionState::new();
+                        drop(sst.apply(Proposal::new(
+                            e1,
+                            symbiote_kernel::Command::StartSession {
+                                session: SessionId::const_new::<1>(),
+                                workflow: gwf,
+                                initial_context_id: ContextId::const_new::<1>(),
+                                entry_outcome: GuardTag::const_new::<1>(),
+                                run_salt: None,
+                            },
+                        )));
+                        prop_assert_eq!(classify_terminal_view(sst.view()), Some(TerminalViewOutcome::Halted(HaltKind::Stuck)));
+                        let bs_stuck = classify_budget_stop(sst.view(), &compiled, policy, StatePersistenceMode::Transient);
+                        let is_bs_stuck = matches!(bs_stuck, BudgetStopDisposition::Halted(HaltKind::Stuck));
+                        prop_assert!(is_bs_stuck);
+                    }
+                    // Empty unstarted state -> Idle
+                    prop_assert_eq!(classify_terminal_view(empty_state.view()), Some(TerminalViewOutcome::Halted(HaltKind::Idle)));
+
+                    // Synthetic PlanFork InDoubt recovery via real Coordinator (lines 268-271, 314, 326-330, 590-604)!
+                    if let Ok(init_ctx) = Context::try_new(vec!["fork".to_owned()]) {
+                        let mut coord = Coordinator::with_context_sink(
+                            InMemoryEventLogStore::new(),
+                            symbiote_atlas::InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                            IdlePropWorker,
+                            DeterministicEnv::new(),
+                            SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                            ContextStore::new(),
+                            NoopContextSink,
+                        );
+                        prop_assert!(coord.start_session(
+                            SessionId::const_new::<1>(),
+                            compiled.workflow().clone(),
+                            init_ctx,
+                            GuardTag::const_new::<1>(),
+                        ).is_ok());
+                        prop_assert!(coord.tick().is_ok()); // JobCreated (PlanFork)
+                        prop_assert!(coord.tick().is_ok()); // JobSubmitted (PlanFork)
+                        // In-flight cancel-requested job in classify_admitted_jobs (line 282)
+                        prop_assert!(coord.request_cancel(JobId::const_new::<1>()).is_ok());
+                        drop(classify_admitted_jobs(coord.view(), &compiled));
+                        // Cancel-requested synthetic PlanFork marked InDoubt -> hits !record.is_cancel_requested() false (L268)!
+                        prop_assert!(coord.mark_in_doubt(JobId::const_new::<1>()).is_ok());
+                        drop(classify_admitted_jobs(coord.view(), &compiled));
+
+                        // Two simultaneous in-flight external jobs under Transient persistence ->
+                        // classify_budget_stop stranded.sort_by_key(|job| job.job_id) (execution.rs:490)!
+                        if let Ok(init_ctx_par) = Context::try_new(vec!["par".to_owned()]) {
+                            let mut c_par = Coordinator::with_context_sink(
+                                InMemoryEventLogStore::new(),
+                                symbiote_atlas::InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                                QueuePropWorker { reports: VecDeque::new() },
+                                DeterministicEnv::new(),
+                                SchedulerPolicy::new(Capacity::const_new::<2>(), CausalFifoRanker),
+                                ContextStore::new(),
+                                NoopContextSink,
+                            );
+                            prop_assert!(c_par.start_session(
+                                SessionId::const_new::<1>(),
+                                compiled.workflow().clone(),
+                                init_ctx_par,
+                                GuardTag::const_new::<1>(),
+                            ).is_ok());
+                            // Drive synthetic PlanFork JobId(1) to success, then submit BOTH parallel tasks JobId(2) and JobId(3)!
+                            for _ in 0..8 {
+                                prop_assert!(c_par.tick().is_ok());
+                            }
+                            let bs_two = classify_budget_stop(
+                                c_par.view(),
+                                &compiled,
+                                *c_par.policy(),
+                                StatePersistenceMode::Durable,
+                            );
+                            let is_two_stranded = matches!(bs_two, BudgetStopDisposition::Stranded(ref l) if l.len() == 2);
+                            prop_assert!(is_two_stranded);
+                        }
+
+                        // Second coordinator: non-cancelled synthetic PlanFork in InDoubt -> step_synthetic_in_doubt_recovery_dyn!
+                        if let Ok(init_ctx2) = Context::try_new(vec!["fork2".to_owned()]) {
+                            let mut c2 = Coordinator::with_context_sink(
+                                InMemoryEventLogStore::new(),
+                                symbiote_atlas::InMemoryPatternCatalog::<CapabilityId, GuardTag>::new(),
+                                IdlePropWorker,
+                                DeterministicEnv::new(),
+                                SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                                ContextStore::new(),
+                                NoopContextSink,
+                            );
+                            prop_assert!(c2.start_session(
+                                SessionId::const_new::<1>(),
+                                compiled.workflow().clone(),
+                                init_ctx2,
+                                GuardTag::const_new::<1>(),
+                            ).is_ok());
+                            prop_assert!(c2.tick().is_ok());
+                            prop_assert!(c2.tick().is_ok());
+                            prop_assert!(c2.mark_in_doubt(JobId::const_new::<1>()).is_ok());
+                            // Synthetic in-doubt -> check_normal_in_doubt_halt returns Ok(()) (L918 false branch)!
+                            let syn_halt_ok = check_normal_in_doubt_halt(c2.view(), &compiled, &mut |_| {}).is_ok();
+                            prop_assert!(syn_halt_ok);
+                            // Synthetic in-doubt -> unrecoverable_in_doubt_at_budget returns None (line 314)!
+                            prop_assert!(unrecoverable_in_doubt_at_budget(c2.view(), &compiled, *c2.policy()).is_none());
+                            // Tick 1: records retry evidence
+                            let step1 = step_synthetic_in_doubt_recovery_dyn(&mut c2, &compiled);
+                            prop_assert!(step1.is_ok_and(|o| o.is_some()));
+                            // Tick 2: retries job (admits Fact::JobRetried!)
+                            let step2 = step_synthetic_in_doubt_recovery_dyn(&mut c2, &compiled);
+                            prop_assert!(step2.is_ok_and(|o| o.is_some()));
+                            // Now Fact::JobRetried is in accepted log -> classify_admitted_jobs hits line 245!
+                            drop(classify_admitted_jobs(c2.view(), &compiled));
+                        }
+                    }
+
+                    // apply_tick_outcome: ReportRefused, ReportDropped, Blocked (overflow, Normal limit), Stuck, Idle!
+                    let opts_ao = base_plan_options(pp);
+                    let params = PlanLoopParams {
+                        options: &opts_ao,
+                        compiled: &compiled,
+                        steps: steps.as_slice(),
+                        effective_capacity: Capacity::const_new::<1>(),
+                        max_ticks: MaxTicks::const_new::<10>(),
+                        poll_ms: PollIntervalMs::const_new::<1>(),
+                        max_blocked_polls: MaxBlockedPolls::const_new::<2>(),
+                    };
+                    if let (Ok(e1), Ok(blk_counts)) = (
+                        EventId::try_new(1, 1),
+                        BlockedCounts::try_new(
+                            AdmissionCount::const_new::<1>(),
+                            CreatedJobCount::const_new::<0>(),
+                        ),
+                    ) {
+                        let mut counts = LoopProgress::default();
+                        let mut consec = 0usize;
+                        let mut lines = Vec::new();
+                        let r_ref = apply_tick_outcome(
+                            TickOutcome::ReportRefused {
+                                id: e1,
+                                reason: symbiote_runtime::ReportRefusalReason::RepeatedAcceptedId(e1),
+                            },
+                            empty_state.view(),
+                            &params,
+                            LoopMode::Normal,
+                            &mut counts,
+                            &mut consec,
+                            &mut |_, _| {},
+                            &mut |_, _| {},
+                            &mut |s| lines.push(s.to_owned()),
+                        );
+                        prop_assert!(r_ref.is_ok());
+
+                        let r_drop = apply_tick_outcome(
+                            TickOutcome::ReportDropped {
+                                job: JobId::const_new::<1>(),
+                                cause: ReportDropCause::NumberUsed {
+                                    seq: symbiote_runtime::JobReportSeq::INITIAL,
+                                    other_recorded: true,
+                                },
+                            },
+                            empty_state.view(),
+                            &params,
+                            LoopMode::Normal,
+                            &mut counts,
+                            &mut consec,
+                            &mut |_, _| {},
+                            &mut |_, _| {},
+                            &mut |s| lines.push(s.to_owned()),
+                        );
+                        prop_assert!(r_drop.is_ok());
+
+                        // Blocked hitting Normal blocked_limit
+                        consec = 1;
+                        let blk_lim = apply_tick_outcome(
+                            TickOutcome::Blocked(blk_counts),
+                            empty_state.view(),
+                            &params,
+                            LoopMode::Normal,
+                            &mut counts,
+                            &mut consec,
+                            &mut |_, _| {},
+                            &mut |_, _| {},
+                            &mut |s| lines.push(s.to_owned()),
+                        );
+                        let is_blk_err = matches!(blk_lim, Ok(Some(Err(_))));
+                        prop_assert!(is_blk_err);
+
+                        // Blocked hitting MAX_TOTAL_BLOCKED_POLLS overflow (lines 971-973)
+                        counts.blocked_polls = BlockedPollCount::const_new::<10_000_000_000>();
+                        let blk_ovf = apply_tick_outcome(
+                            TickOutcome::Blocked(blk_counts),
+                            empty_state.view(),
+                            &params,
+                            LoopMode::Normal,
+                            &mut counts,
+                            &mut consec,
+                            &mut |_, _| {},
+                            &mut |_, _| {},
+                            &mut |s| lines.push(s.to_owned()),
+                        );
+                        prop_assert!(blk_ovf.is_err());
+
+                        // Stuck & Idle outcomes (lines 995-1000)
+                        let r_stuck = apply_tick_outcome(
+                            TickOutcome::Stuck(Vec::new()),
+                            empty_state.view(),
+                            &params,
+                            LoopMode::Normal,
+                            &mut counts,
+                            &mut consec,
+                            &mut |_, _| {},
+                            &mut |_, _| {},
+                            &mut |s| lines.push(s.to_owned()),
+                        );
+                        prop_assert!(r_stuck.is_err());
+
+                        let r_idle = apply_tick_outcome(
+                            TickOutcome::Idle,
+                            empty_state.view(),
+                            &params,
+                            LoopMode::Normal,
+                            &mut counts,
+                            &mut consec,
+                            &mut |_, _| {},
+                            &mut |_, _| {},
+                            &mut |s| lines.push(s.to_owned()),
+                        );
+                        prop_assert!(r_idle.is_err());
+                    }
+                }
+            }
+        }
+    }
+}

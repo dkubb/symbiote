@@ -540,3 +540,7 @@ impl<S: ProcessSpawner, Clk: ClockPort + Clone, T: TempIdPort> WorkerPort<String
 #[cfg(test)]
 #[path = "../../tests/unit/gate_worker.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/property/gate_worker.rs"]
+mod proptests;

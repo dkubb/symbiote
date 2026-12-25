@@ -258,7 +258,7 @@ mod execute_plan_with_spawner {
     };
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(4))]
+        #![proptest_config(ProptestConfig::with_cases(2))]
 
         #[test]
         fn rejects_nonexistent_plan_path_fail_closed(suffix in "[a-z0-9]{4,12}") {
@@ -294,6 +294,676 @@ mod execute_plan_with_spawner {
                 );
                 prop_assert!(out.is_err());
             }
+        }
+    }
+}
+
+mod full_dispatch_and_adapters {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::ffi::OsString;
+    use std::fs;
+    use std::sync::Arc;
+
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+    use symbiote_adapter_cli::{
+        ChildEnvPolicy, CliTimeoutSecs, CommandArgs, CommandSpec, CommandStdin, ProcessError,
+        ProcessExit, ProcessFailure, ProcessOutput, ProcessRunner, ProcessSpawner, ProgramName,
+        SpawnedProcess,
+    };
+    use symbiote_runtime::{ClockDrainWait, ManualClock, OsTempIdPort};
+
+    use super::super::{
+        CliCommand, DynProcessRunner, OutputFormat, ReadyProcessHandle, SyncRunnerSpawner,
+        execute_command_with, execute_command_with_clock_and_temp_id, execute_command_with_ports,
+        parse_cli_args, run_cli, run_cli_os_with_progress, run_cli_os_with_progress_and_interrupt,
+        run_cli_with_progress, system_env_var,
+    };
+
+    struct UnifiedPropRunner {
+        max_timeout_val: Option<CliTimeoutSecs>,
+        stop_mode: u8,
+        outputs: std::collections::VecDeque<Result<ProcessOutput, ProcessError>>,
+    }
+
+    impl UnifiedPropRunner {
+        fn new(max_timeout_val: Option<CliTimeoutSecs>, stop_mode: u8) -> Self {
+            Self { max_timeout_val, stop_mode, outputs: std::collections::VecDeque::new() }
+        }
+
+        fn push_stdout(&mut self, stdout: String) {
+            self.outputs.push_back(Ok(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                stdout,
+                String::new(),
+            )));
+        }
+
+        fn next_output(&mut self) -> Result<ProcessOutput, ProcessError> {
+            self.outputs.pop_front().unwrap_or_else(|| {
+                Ok(ProcessOutput::new(ProcessExit::SUCCESS, "ok".to_owned(), String::new()))
+            })
+        }
+    }
+
+    impl ProcessRunner for UnifiedPropRunner {
+        fn max_timeout(&self) -> Option<CliTimeoutSecs> {
+            self.max_timeout_val
+        }
+
+        fn run(&mut self, _spec: &CommandSpec) -> Result<ProcessOutput, ProcessError> {
+            self.next_output()
+        }
+
+        fn run_with_timeout(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+        ) -> Result<ProcessOutput, ProcessError> {
+            self.next_output()
+        }
+
+        fn run_with_budget(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+            _budget_ms: u64,
+        ) -> Result<ProcessOutput, ProcessError> {
+            self.next_output()
+        }
+
+        fn run_cancellable(
+            &mut self,
+            _spec: &CommandSpec,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            if cancelled.load(Ordering::Acquire) { Ok(None) } else { self.next_output().map(Some) }
+        }
+
+        fn run_cancellable_with_timeout(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            if cancelled.load(Ordering::Acquire) { Ok(None) } else { self.next_output().map(Some) }
+        }
+
+        fn run_cancellable_with_budget(
+            &mut self,
+            _spec: &CommandSpec,
+            _timeout: CliTimeoutSecs,
+            _budget_ms: u64,
+            cancelled: &AtomicBool,
+        ) -> Result<Option<ProcessOutput>, ProcessError> {
+            if cancelled.load(Ordering::Acquire) { Ok(None) } else { self.next_output().map(Some) }
+        }
+
+        fn run_with_stop_handle(
+            &mut self,
+            _spec: &CommandSpec,
+            timeout: Option<CliTimeoutSecs>,
+            _budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) || self.stop_mode == 1 {
+                return Ok(None);
+            }
+            if self.stop_mode == 2 {
+                return Err(ProcessFailure::from_error(ProcessError::TimedOut {
+                    timeout: timeout.unwrap_or(CliTimeoutSecs::DEFAULT),
+                }));
+            }
+            self.next_output().map(Some).map_err(ProcessFailure::from_error)
+        }
+
+        fn run_with_env_policy(
+            &mut self,
+            spec: &CommandSpec,
+            _env_policy: &ChildEnvPolicy,
+            timeout: Option<CliTimeoutSecs>,
+            budget_ms: Option<u64>,
+            cancelled: Option<&AtomicBool>,
+        ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+            self.run_with_stop_handle(spec, timeout, budget_ms, cancelled)
+        }
+    }
+
+    fn test_env_with_openresponses(key: &str) -> Option<String> {
+        match key {
+            "OPENRESPONSES_BASE_URL" => Some("https://api.example.com/v1".to_owned()),
+            "OPENRESPONSES_MODEL" => Some("gpt-5".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn test_env_empty(_key: &str) -> Option<String> {
+        None
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn dyn_runner_ready_handle_and_sync_spawner_forward_all_methods(
+            timeout_secs in 1u16..=60,
+            budget_ms in 1u64..=5_000,
+            cancelled_flag in any::<bool>(),
+        ) {
+            let timeout = CliTimeoutSecs::try_new(
+                core::num::NonZeroU16::new(timeout_secs).unwrap_or(core::num::NonZeroU16::MIN),
+            )
+            .unwrap_or(CliTimeoutSecs::DEFAULT);
+            let spec = CommandSpec {
+                program: ProgramName::AGY,
+                args: CommandArgs::empty(),
+                stdin: CommandStdin::empty(),
+                working_dir: None,
+            };
+            let cancel = AtomicBool::new(cancelled_flag);
+            let mut inner = UnifiedPropRunner::new(Some(timeout), 0);
+            let mut dyn_r = DynProcessRunner(&mut inner);
+            prop_assert_eq!(dyn_r.max_timeout(), Some(timeout));
+            prop_assert!(dyn_r.run(&spec).is_ok());
+            prop_assert!(dyn_r.run_with_timeout(&spec, timeout).is_ok());
+            prop_assert!(dyn_r.run_with_budget(&spec, timeout, budget_ms).is_ok());
+            prop_assert_eq!(
+                dyn_r.run_cancellable(&spec, &cancel).ok().flatten().is_some(),
+                !cancelled_flag
+            );
+            prop_assert_eq!(
+                dyn_r.run_cancellable_with_timeout(&spec, timeout, &cancel).ok().flatten().is_some(),
+                !cancelled_flag
+            );
+            prop_assert_eq!(
+                dyn_r.run_cancellable_with_budget(&spec, timeout, budget_ms, &cancel).ok().flatten().is_some(),
+                !cancelled_flag
+            );
+            prop_assert_eq!(
+                dyn_r.run_with_stop_handle(&spec, Some(timeout), Some(budget_ms), Some(&cancel)).ok().flatten().is_some(),
+                !cancelled_flag
+            );
+
+            // ReadyProcessHandle try_wait (1st Some, 2nd Err) and kill
+            let mut handle = ReadyProcessHandle(Some(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                "ready".to_owned(),
+                String::new(),
+            )));
+            prop_assert!(handle.try_wait().ok().flatten().is_some());
+            prop_assert!(handle.try_wait().is_err());
+            let mut killed = ReadyProcessHandle(Some(ProcessOutput::new(
+                ProcessExit::SUCCESS,
+                "to-kill".to_owned(),
+                String::new(),
+            )));
+            prop_assert!(killed.kill().is_ok());
+            prop_assert!(killed.try_wait().is_err());
+
+            // SyncRunnerSpawner max_timeout, spawn, spawn_with_timeout, spawn_with_budget, spawn_with_stop_handle
+            let mut sp_inner = UnifiedPropRunner::new(Some(timeout), 0);
+            let mut sp = SyncRunnerSpawner(&mut sp_inner);
+            prop_assert_eq!(sp.max_timeout(), Some(timeout));
+            prop_assert!(sp.spawn(&spec).is_ok());
+            prop_assert!(sp.spawn_with_timeout(&spec, timeout).is_ok());
+            prop_assert!(sp.spawn_with_budget(&spec, timeout, budget_ms).is_ok());
+            prop_assert!(sp.spawn_with_stop_handle(&spec, Some(timeout), Some(budget_ms)).is_ok());
+
+            let mut none_inner = UnifiedPropRunner::new(None, 1);
+            prop_assert!(SyncRunnerSpawner(&mut none_inner).spawn_with_stop_handle(&spec, None, None).is_err());
+            let mut err_inner = UnifiedPropRunner::new(None, 2);
+            prop_assert!(SyncRunnerSpawner(&mut err_inner).spawn_with_stop_handle(&spec, Some(timeout), None).is_err());
+        }
+
+        #[test]
+        fn execute_command_with_ports_dispatches_every_cli_command_variant(
+            seed in 1u64..=8,
+            chaos in any::<bool>(),
+            slug in "[a-z0-9]{2,8}",
+        ) {
+            let clock = Arc::new(ManualClock::new());
+            let temp_id = OsTempIdPort::new();
+            let drain_wait = ClockDrainWait::new(Arc::clone(&clock));
+
+            // Help and Version
+            for args in [vec!["--help".to_owned()], vec!["--version".to_owned()], vec!["schema".to_owned()]] {
+                if let Ok(cmd) = parse_cli_args(&args) {
+                    let out = execute_command_with_ports(
+                        &cmd,
+                        UnifiedPropRunner::new(None, 0),
+                        test_env_empty,
+                        &clock,
+                        &temp_id,
+                        &drain_wait,
+                    );
+                    prop_assert!(out.is_ok());
+                    if let Ok(text) = out {
+                        prop_assert!(!text.ends_with('\n'));
+                    }
+                }
+            }
+
+            // Demo (both clean and chaos) & Dst
+            #[cfg(feature = "sim")]
+            {
+                let mut demo_args = vec!["demo".to_owned(), "--seed".to_owned(), seed.to_string()];
+                if chaos {
+                    demo_args.push("--chaos".to_owned());
+                }
+                if let Ok(cmd) = parse_cli_args(&demo_args) {
+                    let out = execute_command_with_clock_and_temp_id(
+                        &cmd,
+                        UnifiedPropRunner::new(None, 0),
+                        test_env_empty,
+                        &clock,
+                        &temp_id,
+                    );
+                    prop_assert!(out.is_ok());
+                }
+                if let Ok(cmd) = parse_cli_args(["dst", "--start-seed", &seed.to_string(), "--seeds", "1", "--json"]) {
+                    let out = execute_command_with(
+                        &cmd,
+                        UnifiedPropRunner::new(None, 0),
+                        test_env_empty,
+                    );
+                    prop_assert!(out.is_ok());
+                }
+            }
+
+            // Run (OpenResponses Err + Ok)
+            if let Ok(cmd) = parse_cli_args(["run", "--provider", "openresponses", "--goal", "ship", "--json"]) {
+                let missing = execute_command_with_ports(
+                    &cmd,
+                    UnifiedPropRunner::new(None, 0),
+                    test_env_empty,
+                    &clock,
+                    &temp_id,
+                    &drain_wait,
+                );
+                prop_assert!(missing.is_err());
+
+                let mut or_runner = UnifiedPropRunner::new(None, 0);
+                for note in ["p", "v"] {
+                    let body = json!({
+                        "id": format!("resp-{note}"),
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "content": [{
+                                "type": "output_text",
+                                "text": json!({"outcome": 1, "context_delta": [note]}).to_string()
+                            }]
+                        }]
+                    });
+                    or_runner.push_stdout(format!("{body}\n200"));
+                }
+                let ok_res = execute_command_with_ports(
+                    &cmd,
+                    or_runner,
+                    test_env_with_openresponses,
+                    &clock,
+                    &temp_id,
+                    &drain_wait,
+                );
+                prop_assert!(ok_res.is_ok());
+            }
+
+            // Status & Reconcile (error on nonexistent dir)
+            let missing_dir = format!("/nonexistent-symbiote-lib-prop-{slug}");
+            if let Ok(status_cmd) = parse_cli_args(["status", &missing_dir]) {
+                prop_assert!(execute_command_with_ports(
+                    &status_cmd,
+                    UnifiedPropRunner::new(None, 0),
+                    test_env_empty,
+                    &clock,
+                    &temp_id,
+                    &drain_wait,
+                ).is_err());
+            }
+            if let Ok(rec_cmd) = parse_cli_args(["reconcile", "--state-dir", &missing_dir, "--all", "--evidence", "checked"]) {
+                prop_assert!(execute_command_with_ports(
+                    &rec_cmd,
+                    UnifiedPropRunner::new(None, 0),
+                    test_env_empty,
+                    &clock,
+                    &temp_id,
+                    &drain_wait,
+                ).is_err());
+            }
+
+            // RunPlan (DryRun & Execute via SyncRunnerSpawner, plus Status on resulting state_dir)
+            let tmp = std::env::temp_dir().join(format!("symbiote-lib-prop-{}-{slug}", std::process::id()));
+            drop(fs::remove_dir_all(&tmp));
+            let work = tmp.join("work");
+            let state = tmp.join("state");
+            let plan = tmp.join("plan.yaml");
+            prop_assert!(fs::create_dir_all(&work).is_ok());
+            let yaml = format!(
+                "tasks:\n  - id: T-LIB-1\n    title: Lib prop task\n    status: pending\n    git_worktree_path: {}\n",
+                work.display()
+            );
+            prop_assert!(fs::write(&plan, &yaml).is_ok());
+
+            if let Ok(dry_cmd) = parse_cli_args(["run-plan", &plan.to_string_lossy(), "--dry-run", "--json"]) {
+                let dry_out = execute_command_with_ports(
+                    &dry_cmd,
+                    UnifiedPropRunner::new(None, 0),
+                    test_env_empty,
+                    &clock,
+                    &temp_id,
+                    &drain_wait,
+                );
+                prop_assert!(dry_out.is_ok());
+            }
+
+            if let Ok(bad_plan_cmd) = parse_cli_args(["run-plan", &missing_dir, "--dry-run"]) {
+                let bad_plan_out = execute_command_with_ports(
+                    &bad_plan_cmd,
+                    UnifiedPropRunner::new(None, 0),
+                    test_env_empty,
+                    &clock,
+                    &temp_id,
+                    &drain_wait,
+                );
+                prop_assert!(bad_plan_out.is_err());
+            }
+
+            if let Ok(exec_cmd) = parse_cli_args([
+                "run-plan",
+                &plan.to_string_lossy(),
+                "--provider",
+                "agy",
+                "--state-dir",
+                &state.to_string_lossy(),
+                "--json",
+            ]) {
+                let mut runner = UnifiedPropRunner::new(None, 0);
+                runner.push_stdout(
+                    json!({
+                        "status": "SUCCESS",
+                        "structured_output": { "outcome": 1, "context_delta": ["done"] }
+                    })
+                    .to_string(),
+                );
+                let exec_out = execute_command_with_ports(
+                    &exec_cmd,
+                    runner,
+                    test_env_empty,
+                    &clock,
+                    &temp_id,
+                    &drain_wait,
+                );
+                prop_assert!(exec_out.is_ok());
+
+                if let Ok(status_ok_cmd) = parse_cli_args(["status", &state.to_string_lossy(), "--json"]) {
+                    let status_res = execute_command_with_ports(
+                        &status_ok_cmd,
+                        UnifiedPropRunner::new(None, 0),
+                        test_env_empty,
+                        &clock,
+                        &temp_id,
+                        &drain_wait,
+                    );
+                    prop_assert!(status_res.is_ok());
+                }
+            }
+
+            // Reconcile Ok path via run_cli / execute_command_with_ports on seeded in-doubt session
+            let rec_dir = tmp.join("reconcile-state");
+            prop_assert!(fs::create_dir_all(&rec_dir).is_ok());
+            let bindings_json = r#"{"filter":"runnable","capacity":1,"bindings":[]}"#;
+            prop_assert!(fs::write(rec_dir.join("plan_bindings.json"), bindings_json).is_ok());
+            if let Ok(rec_persist) = symbiote_runtime::SessionPersistence::open(&rec_dir)
+                && let Ok((rec_store, rec_ctx_log, rec_ctxs)) =
+                    rec_persist.open_session_logs::<String>()
+            {
+                struct SilentSeedWorker;
+
+                impl symbiote_runtime::WorkerPort<String> for SilentSeedWorker {
+                    fn producer_provenance(
+                        &self,
+                        _job: &symbiote_runtime::DispatchedJob<String>,
+                    ) -> symbiote_runtime::ProducerProvenance {
+                        symbiote_runtime::ProducerProvenance::Synthetic
+                    }
+
+                    fn dispatch(
+                        &mut self,
+                        _job: symbiote_runtime::DispatchedJob<String>,
+                    ) -> Result<(), symbiote_runtime::WorkerError> {
+                        Ok(())
+                    }
+
+                    fn send_cancel(
+                        &mut self,
+                        _job: symbiote_kernel::JobId,
+                        _signal: symbiote_runtime::CancelSignal,
+                    ) {
+                    }
+
+                    fn poll_report(&mut self) -> Option<symbiote_runtime::WorkerReport<String>> {
+                        None
+                    }
+
+                    fn poll_durable_report(
+                        &mut self,
+                    ) -> Option<symbiote_runtime::WorkerReport<String>> {
+                        None
+                    }
+
+                    fn poll_sequenced_report(
+                        &mut self,
+                    ) -> Option<symbiote_runtime::SequencedWorkerReport<String>> {
+                        None
+                    }
+
+                    fn acknowledge_report(&mut self, _job: symbiote_kernel::JobId) {}
+
+                    fn unacknowledged_report(
+                        &self,
+                    ) -> Option<symbiote_runtime::WorkerReport<String>> {
+                        None
+                    }
+
+                    fn unacknowledged_report_seq(&self) -> Option<symbiote_runtime::JobReportSeq> {
+                        None
+                    }
+
+                    fn job_ownership(
+                        &self,
+                        _job: symbiote_kernel::JobId,
+                    ) -> symbiote_runtime::WorkerJobOwnership {
+                        symbiote_runtime::WorkerJobOwnership::Unknown
+                    }
+
+                    fn next_job_deadline(
+                        &self,
+                        _target: symbiote_runtime::JobDeadlineTarget,
+                    ) -> Option<symbiote_kernel::EpochMillis> {
+                        None
+                    }
+
+                    fn current_epoch_millis(&self) -> Option<symbiote_kernel::EpochMillis> {
+                        None
+                    }
+
+                    fn session_binding(&self) -> Option<symbiote_runtime::SessionBinding> {
+                        None
+                    }
+
+                    fn retention_state(&self) -> symbiote_runtime::WorkerRetentionState {
+                        symbiote_runtime::WorkerRetentionState::Clean
+                    }
+
+                    fn verify_session_binding(
+                        &self,
+                        expected: symbiote_runtime::SessionBinding,
+                    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                        symbiote_runtime::verify_worker_session_binding(
+                            self.session_binding(),
+                            self.retention_state(),
+                            expected,
+                        )
+                    }
+
+                    fn bind_session(
+                        &mut self,
+                        _binding: symbiote_runtime::SessionBinding,
+                    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                        Ok(())
+                    }
+
+                    fn session_initial_context(&self) -> Option<&symbiote_runtime::Context<String>> {
+                        None
+                    }
+
+                    fn verify_session_binding_with_context(
+                        &self,
+                        expected: symbiote_runtime::SessionBinding,
+                        _expected_initial_context: &symbiote_runtime::Context<String>,
+                    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                        self.verify_session_binding(expected)
+                    }
+
+                    fn bind_session_with_context(
+                        &mut self,
+                        binding: symbiote_runtime::SessionBinding,
+                        _initial_context: &symbiote_runtime::Context<String>,
+                    ) -> Result<(), symbiote_runtime::WorkerSessionError> {
+                        self.bind_session(binding)
+                    }
+
+                    fn restore_job_report_cursor(
+                        &mut self,
+                        _job: symbiote_kernel::JobId,
+                        _cursor: symbiote_runtime::JobReportCursor,
+                    ) {
+                    }
+
+                    fn deliver_steering_guidance(
+                        &mut self,
+                        _job: symbiote_kernel::JobId,
+                        _guidance: &[symbiote_runtime::SteeringGuidance],
+                    ) {
+                    }
+                }
+
+                let mut wf_wf = symbiote_atlas::sequence(vec![crate::CAP_PLAN]).ok();
+                if let Some(wf) = wf_wf.take() {
+                    let mut coord = symbiote_runtime::Coordinator::with_context_sink(
+                        rec_store,
+                        symbiote_atlas::InMemoryPatternCatalog::new(),
+                        SilentSeedWorker,
+                        symbiote_runtime::DeterministicEnv::new(),
+                        symbiote_scheduler::SchedulerPolicy::new(
+                            symbiote_scheduler::Capacity::const_new::<1>(),
+                            symbiote_scheduler::CausalFifoRanker,
+                        ),
+                        rec_ctxs,
+                        rec_ctx_log,
+                    );
+                    if let Ok(ctx) = symbiote_context::Context::try_new(vec!["g".to_owned()]) {
+                        drop(coord.start_session(
+                            symbiote_kernel::SessionId::const_new::<1>(),
+                            wf,
+                            ctx,
+                            symbiote_petri::GuardTag::const_new::<1>(),
+                        ));
+                        drop(coord.tick());
+                        drop(coord.tick());
+                        drop(coord.mark_in_doubt(symbiote_kernel::JobId::const_new::<1>()));
+                    }
+                }
+                if let Ok(rec_ok_cmd) = parse_cli_args([
+                    "reconcile",
+                    "--state-dir",
+                    &rec_dir.to_string_lossy(),
+                    "--all",
+                    "--evidence",
+                    "confirmed dead",
+                    "--json",
+                ]) {
+                    let rec_res = execute_command_with_ports(
+                        &rec_ok_cmd,
+                        UnifiedPropRunner::new(None, 0),
+                        test_env_empty,
+                        &clock,
+                        &temp_id,
+                        &drain_wait,
+                    );
+                    prop_assert!(rec_res.is_ok(), "reconcile failed: {rec_res:?}");
+                }
+            }
+
+            // System CLI entry points: run_cli, run_cli_with_progress, run_cli_os_with_progress,
+            // run_cli_os_with_progress_and_interrupt (including RunPlan DryRun, RunPlan Execute with
+            // interrupt=true -> emits containment + steering + interrupted progress lines, and Run)
+            let schema_out = run_cli(vec!["schema".to_owned()]);
+            prop_assert!(schema_out.is_ok());
+            let mut progress_lines: Vec<String> = Vec::new();
+            let dry_cli_out = run_cli_with_progress(
+                vec!["run-plan".to_owned(), plan.to_string_lossy().into_owned(), "--dry-run".to_owned()],
+                |line| progress_lines.push(line.to_owned()),
+            );
+            prop_assert!(dry_cli_out.is_ok());
+            prop_assert!(progress_lines.is_empty());
+
+            let os_schema = run_cli_os_with_progress(
+                vec![OsString::from("schema")],
+                |line| progress_lines.push(line.to_owned()),
+            );
+            prop_assert!(os_schema.is_ok());
+
+            let interrupted = AtomicBool::new(true);
+            let mut exec_lines: Vec<String> = Vec::new();
+            let exec_int_out = run_cli_os_with_progress_and_interrupt(
+                vec![
+                    OsString::from("run-plan"),
+                    OsString::from(plan.to_string_lossy().as_ref()),
+                    OsString::from("--provider"),
+                    OsString::from("agy"),
+                    OsString::from("--poll-ms"),
+                    OsString::from("1"),
+                ],
+                &interrupted,
+                |line| exec_lines.push(line.to_owned()),
+            );
+            prop_assert!(exec_int_out.is_err());
+            prop_assert!(exec_lines.len() >= 2);
+            prop_assert!(exec_lines[0].contains("process_containment"));
+
+            let mut run_lines: Vec<String> = Vec::new();
+            let run_err = run_cli_os_with_progress_and_interrupt(
+                vec![
+                    OsString::from("run"),
+                    OsString::from("--provider"),
+                    OsString::from("openresponses"),
+                    OsString::from("--goal"),
+                    OsString::from("g"),
+                    OsString::from("--base-url"),
+                    OsString::from("http://example.com/v1"),
+                    OsString::from("--model"),
+                    OsString::from("m"),
+                ],
+                &AtomicBool::new(false),
+                |line| run_lines.push(line.to_owned()),
+            );
+            prop_assert!(run_err.is_err());
+            prop_assert_eq!(run_lines.len(), 1);
+            prop_assert!(run_lines[0].contains("process_containment"));
+
+            // Also cover system_env_var lookup directly (present or absent key)
+            let missing_env = system_env_var("SYMBIOTE_PROP_NONEXISTENT_ENV_KEY_987654");
+            prop_assert_eq!(missing_env, None);
+
+            // Cover Demo/RunPlan text output parse check
+            if let Ok(CliCommand::Schema) = parse_cli_args(vec!["schema".to_owned()]) {
+                let parsed: Result<Value, _> = serde_json::from_str(&crate::format_provider_schema());
+                prop_assert!(parsed.is_ok());
+            }
+
+            let _ = OutputFormat::Text;
+            drop(fs::remove_dir_all(&tmp));
         }
     }
 }

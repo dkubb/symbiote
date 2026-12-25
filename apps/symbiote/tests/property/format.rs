@@ -522,3 +522,451 @@ mod format_cli_error {
         }
     }
 }
+
+mod complete_text_and_json_formatters {
+    use core::str::FromStr;
+
+    use proptest::prelude::*;
+    use serde_json::Value;
+    use symbiote_adapter_cli::{CliExecutionMode, WorkingDir};
+    use symbiote_atlas::{ModelName, PatternId, PatternVersion};
+    use symbiote_context::{Context, ContextId};
+    use symbiote_event_log::EventId;
+    use symbiote_kernel::{
+        ArtifactDigest, CapabilityId, CoordinatorSteeringState, JobId, JobPhase, ROOT_SCOPE_ID,
+        RetryWitnessId, RevisionId, ScopeDrainState, ScopeInstanceId, ScopeOutputState,
+        ScopeRollup, SessionId, SessionLateNotificationCount, SessionRecord, SessionStatus,
+    };
+    use symbiote_petri::TransitionId;
+    use symbiote_plan::{
+        BoundGate, BoundGatePass, BoundTask, JoinedLeaves, MaxTaskTries, PlanTask, TaskAttempt,
+        TaskId, TaskStatus, TaskTitle, TaskTryNumber,
+    };
+    use symbiote_runtime::{ArtifactStatus, ProducerDescriptor, ProducerPatternRef, ProviderName};
+    use symbiote_scheduler::Capacity;
+    #[cfg(feature = "sim")]
+    use symbiote_sim::{FaultProfile, SimSeed, run_hierarchical_splice_demo, run_seed_sweep};
+
+    #[cfg(feature = "sim")]
+    use super::super::{format_demo_report, format_dst_reports};
+    use super::super::{
+        format_plan_dry_run, format_plan_run_summary, format_provider_schema,
+        format_reconcile_summary, format_session_status, format_session_summary,
+    };
+    use crate::cli::{
+        CliProviderChoice, MaxTicks, OutputFormat, PlanFilterMode, PlanPath, ProviderChoice,
+        ReconcileEvidence, ResumeMode, StateDirPath,
+    };
+    use crate::plan_runner::{
+        BlockedPollCount, CompiledStepList, CompiledStepSummary, PlanDryRunSummary, PlanRunSummary,
+        SyntheticStepPresence,
+    };
+    use crate::provenance::{
+        GitCommitOid, ReconcileProvenanceList, ReconcileRationaleProvenance,
+        WorktreeCommitProvenance, WorktreeCommitSpan,
+    };
+    use crate::reconcile::{
+        ReconcileResolution, ReconcileSummary, ReconciledJobEntry, ReconciledJobList,
+    };
+    use crate::session::{EventCount, ScopeRollupList, SessionSummary};
+    use crate::status::{
+        CancelRequestState, ContextLogTailHealth, ContextRecoveryStatus, JobProducerProvenance,
+        JobStatusList, JobStatusSummary, ProvenanceLogTailHealth, SessionRecordList,
+        SessionStatusSummary, StatusDiagnostic, StatusDisposition,
+    };
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn text_and_json_formatters_preserve_all_optional_and_nested_fields(
+            seed in 1u64..=4,
+            has_model in any::<bool>(),
+            has_end_commit in any::<bool>(),
+            has_witness in any::<bool>(),
+            has_state_dir in any::<bool>(),
+            has_warning in any::<bool>(),
+        ) {
+            // CliOutputFormatVersion FromStr & Display
+            prop_assert_eq!(
+                crate::CliOutputFormatVersion::from_str("1"),
+                Ok(crate::CliOutputFormatVersion::CURRENT)
+            );
+            prop_assert!(crate::CliOutputFormatVersion::from_str("abc").is_err());
+            prop_assert!(crate::CliOutputFormatVersion::from_str("2").is_err());
+            prop_assert_eq!(crate::CliOutputFormatVersion::CURRENT.to_string(), "1");
+
+            // Provider schema is always valid JSON object
+            let schema_str = format_provider_schema();
+            let schema_val = serde_json::from_str::<Value>(&schema_str);
+            prop_assert!(schema_val.is_ok_and(|v| v.is_object()));
+
+            // Demo & DST in Text mode
+            #[cfg(feature = "sim")]
+            {
+                if let Ok(report) = run_hierarchical_splice_demo(seed, FaultProfile::clean()) {
+                    let text = format_demo_report(&report, OutputFormat::Text);
+                    let expected_seed = format!("seed: {seed}");
+                    prop_assert!(text.contains("Symbiote Hierarchical WorkflowNet Splice Demo"));
+                    prop_assert!(text.contains(&expected_seed));
+                    prop_assert!(text.contains("parent=root"));
+                }
+                if let Ok(reports) = run_seed_sweep(seed, 1, FaultProfile::clean()) {
+                    let text = format_dst_reports(SimSeed::new(seed), &reports, OutputFormat::Text);
+                    let expected_start = format!("start_seed: {seed}");
+                    prop_assert!(text.contains("Symbiote DST Chaos Sweep"));
+                    prop_assert!(text.contains(&expected_start));
+                }
+            }
+
+            // SessionSummary in Text mode with both root and child scopes
+            if let (Ok(final_context), Ok(scope_rollup)) = (
+                Context::try_new(vec!["goal".to_owned(), "done".to_owned()]),
+                ScopeRollupList::try_new(vec![
+                    ScopeRollup {
+                        scope_id: ROOT_SCOPE_ID,
+                        parent: None,
+                        session_id: None,
+                        revision: RevisionId::const_new::<1>(),
+                        open_jobs: 0,
+                        completed_jobs: 1,
+                        output_state: ScopeOutputState::Returned,
+                        drain_state: ScopeDrainState::Drained,
+                    },
+                    ScopeRollup {
+                        scope_id: ScopeInstanceId::const_new::<2>(),
+                        parent: Some(ROOT_SCOPE_ID),
+                        session_id: None,
+                        revision: RevisionId::const_new::<1>(),
+                        open_jobs: 0,
+                        completed_jobs: 1,
+                        output_state: ScopeOutputState::Returned,
+                        drain_state: ScopeDrainState::Drained,
+                    },
+                ]),
+            ) {
+                let summary = SessionSummary {
+                    provider: ProviderChoice::Agy,
+                    ticks: MaxTicks::const_new::<4>(),
+                    accepted_events: EventCount::const_new::<3>(),
+                    rejected_events: EventCount::const_new::<0>(),
+                    splices_admitted: EventCount::const_new::<1>(),
+                    final_context,
+                    scope_rollup,
+                };
+                let text = format_session_summary(&summary, OutputFormat::Text);
+                prop_assert!(text.contains("Symbiote Session Summary"));
+                prop_assert!(text.contains("parent=root"));
+                prop_assert!(text.contains("parent=1"));
+            }
+
+            // PlanDryRunSummary with ALL FIVE CompiledStepSummary variants (Text + Json)
+            if let (Ok(plan_path), Ok(t1), Ok(t2), Ok(title1), Ok(wdir)) = (
+                PlanPath::from_str("plan.yaml"),
+                TaskId::from_str("T-1"),
+                TaskId::from_str("T-2"),
+                TaskTitle::from_str("Task 1"),
+                WorkingDir::from_str("."),
+            ) {
+                let base_task = PlanTask::new(t1.clone(), title1, TaskStatus::Pending);
+                if let (Ok(attempt), Ok(bound_no_att), Ok(bound_att_base), Ok(leaves)) = (
+                    TaskAttempt::try_new(
+                        TaskTryNumber::const_new::<1>(),
+                        MaxTaskTries::const_new::<3>(),
+                    ),
+                    BoundTask::try_from_plan_task(CapabilityId::const_new::<1001>(), &base_task),
+                    BoundTask::try_from_plan_task(CapabilityId::const_new::<1002>(), &base_task),
+                    JoinedLeaves::try_new(vec![t1.clone(), t2]),
+                ) && let (Ok(gate), Ok(gate_pass)) = (
+                    BoundGate::try_new(CapabilityId::const_new::<2025>(), t1.clone(), attempt),
+                    BoundGatePass::try_new(CapabilityId::const_new::<3049>(), t1, attempt),
+                ) {
+                    let bound_att = bound_att_base.with_attempt(attempt);
+                    if let Ok(steps) = CompiledStepList::try_new(vec![
+                        CompiledStepSummary::PlanFork { transition_id: TransitionId::const_new::<1>() },
+                        CompiledStepSummary::Task {
+                            transition_id: TransitionId::const_new::<2>(),
+                            task: bound_no_att,
+                            working_dir: wdir.clone(),
+                        },
+                        CompiledStepSummary::Task {
+                            transition_id: TransitionId::const_new::<3>(),
+                            task: bound_att,
+                            working_dir: wdir.clone(),
+                        },
+                        CompiledStepSummary::Gate {
+                            transition_id: TransitionId::const_new::<4>(),
+                            gate,
+                            working_dir: wdir,
+                        },
+                        CompiledStepSummary::GatePass {
+                            transition_id: TransitionId::const_new::<5>(),
+                            gate_pass,
+                        },
+                        CompiledStepSummary::PlanJoin {
+                            transition_id: TransitionId::const_new::<6>(),
+                            leaves,
+                        },
+                    ]) {
+                        let dry = PlanDryRunSummary {
+                            plan_path,
+                            filter: PlanFilterMode::All,
+                            provider: CliProviderChoice::Agy,
+                            worker_mode: CliExecutionMode::ReadOnly,
+                            capacity: Capacity::const_new::<2>(),
+                            task_count: EventCount::const_new::<1>(),
+                            transition_count: EventCount::const_new::<6>(),
+                            place_count: EventCount::const_new::<7>(),
+                            has_plan_fork: SyntheticStepPresence::Present,
+                            has_plan_join: SyntheticStepPresence::Present,
+                            steps,
+                        };
+                        let dry_json = format_plan_dry_run(&dry, OutputFormat::Json);
+                        let dry_val = serde_json::from_str::<Value>(&dry_json);
+                        prop_assert!(dry_val.is_ok());
+                        if let Ok(v) = dry_val {
+                            prop_assert_eq!(v["steps"].as_array().map(Vec::len), Some(6));
+                        }
+                        let dry_text = format_plan_dry_run(&dry, OutputFormat::Text);
+                        prop_assert!(dry_text.contains("Symbiote Compiled Plan (Dry Run)"));
+                        prop_assert!(dry_text.contains("working_dir=synthetic"));
+                    }
+                }
+            }
+
+            // PlanRunSummary with state_dir Some/None in Text + Json
+            if let (Ok(plan_path), Ok(final_context), Ok(sd)) = (
+                PlanPath::from_str("plan.yaml"),
+                Context::try_new(vec!["done".to_owned()]),
+                StateDirPath::from_str(".sym"),
+            ) {
+                let run_sum = PlanRunSummary {
+                    plan_path,
+                    provider: CliProviderChoice::Codex,
+                    worker_mode: CliExecutionMode::WorkspaceWrite,
+                    filter: PlanFilterMode::Runnable,
+                    capacity: Capacity::const_new::<2>(),
+                    resume: ResumeMode::Fresh,
+                    state_dir: if has_state_dir { Some(sd) } else { None },
+                    session_id: SessionId::const_new::<1>(),
+                    ticks: EventCount::const_new::<5>(),
+                    blocked_polls: BlockedPollCount::const_new::<2>(),
+                    accepted_events: EventCount::const_new::<5>(),
+                    rejected_events: EventCount::const_new::<0>(),
+                    splices_admitted: EventCount::const_new::<0>(),
+                    task_count: EventCount::const_new::<1>(),
+                    final_context,
+                    scope_rollup: ScopeRollupList::empty(),
+                };
+                let run_text = format_plan_run_summary(&run_sum, OutputFormat::Text);
+                prop_assert!(run_text.contains("Symbiote Plan Execution Summary"));
+                prop_assert_eq!(run_text.contains("state_dir: .sym"), has_state_dir);
+            }
+
+            // SessionStatusSummary covering EVERY producer, worktree, reconciliation, multi-session, and optional branch
+            if let (
+                Ok(state_dir),
+                Ok(digest_a),
+                Ok(digest_b),
+                Ok(digest_c),
+                Ok(oid_a),
+                Ok(oid_b),
+                Ok(ev_rationale),
+                Ok(diag),
+                Ok(pat_id),
+                Ok(model_name),
+                Ok(provider_name),
+                Ok(final_ctx),
+                Ok(ev_s1),
+                Ok(ev_s2),
+            ) = (
+                StateDirPath::from_str(".sym/status"),
+                ArtifactDigest::from_bytes(b"artifact-a"),
+                ArtifactDigest::from_bytes(b"artifact-b"),
+                ArtifactDigest::from_bytes(b"artifact-c"),
+                GitCommitOid::from_str("1".repeat(40).as_str()),
+                GitCommitOid::from_str("2".repeat(40).as_str()),
+                ReconcileEvidence::from_str("operator confirmed worker exited"),
+                StatusDiagnostic::from_str("artifact digest mismatch"),
+                PatternId::from_str("remediation"),
+                ModelName::from_str("gpt-5"),
+                ProviderName::try_new("codex".to_owned()),
+                Context::try_new(vec!["ctx".to_owned()]),
+                EventId::try_new(1, 1),
+                EventId::try_new(1, 2),
+            ) {
+                let mut desc_full = if has_model {
+                    ProducerDescriptor::new(
+                        provider_name,
+                        Some(model_name),
+                        Some(digest_b.clone()),
+                        Some(digest_c.clone()),
+                    )
+                    .with_pattern(ProducerPatternRef::new(pat_id, PatternVersion::const_new::<1>()))
+                } else {
+                    ProducerDescriptor::new(provider_name, None, None, None)
+                };
+                let _ = &mut desc_full;
+                let witness = if has_witness { Some(RetryWitnessId::const_new::<9>()) } else { None };
+                let recs = ReconcileProvenanceList::try_new(vec![
+                    ReconcileRationaleProvenance::Resolved {
+                        witness_id: witness,
+                        artifact_digest: digest_a.clone(),
+                        rationale: ev_rationale,
+                    },
+                    ReconcileRationaleProvenance::Unavailable {
+                        witness_id: if has_witness { None } else { Some(RetryWitnessId::const_new::<10>()) },
+                        artifact_digest: digest_b.clone(),
+                        status: ArtifactStatus::Invalid,
+                        diagnostic: Some(diag.clone()),
+                    },
+                ]);
+                let jobs = recs.ok().and_then(|reconciliations| {
+                    JobStatusList::try_new(vec![
+                        JobStatusSummary {
+                            job_id: JobId::const_new::<1>(),
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<1>(),
+                            capability: CapabilityId::const_new::<1001>(),
+                            phase: JobPhase::Succeeded,
+                            cancel_state: CancelRequestState::None,
+                            producer: JobProducerProvenance::Resolved {
+                                descriptor_id: digest_a.clone(),
+                                descriptor: desc_full,
+                            },
+                            worktree_commits: WorktreeCommitProvenance::Resolved {
+                                artifact_digest: digest_b.clone(),
+                                span: WorktreeCommitSpan {
+                                    start_commit: oid_a,
+                                    end_commit: if has_end_commit { Some(oid_b) } else { None },
+                                },
+                            },
+                            reconciliations,
+                        },
+                        JobStatusSummary {
+                            job_id: JobId::const_new::<2>(),
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<2>(),
+                            capability: CapabilityId::const_new::<1002>(),
+                            phase: JobPhase::InDoubt,
+                            cancel_state: CancelRequestState::Requested,
+                            producer: JobProducerProvenance::Unavailable {
+                                descriptor_id: digest_c.clone(),
+                                status: ArtifactStatus::DurablyMissing,
+                                diagnostic: Some(diag.clone()),
+                            },
+                            worktree_commits: WorktreeCommitProvenance::Unavailable {
+                                artifact_digest: digest_c,
+                                status: ArtifactStatus::Invalid,
+                                diagnostic: Some(diag.clone()),
+                            },
+                            reconciliations: ReconcileProvenanceList::default(),
+                        },
+                        JobStatusSummary {
+                            job_id: JobId::const_new::<3>(),
+                            scope: ROOT_SCOPE_ID,
+                            transition: TransitionId::const_new::<3>(),
+                            capability: CapabilityId::const_new::<1003>(),
+                            phase: JobPhase::Created,
+                            cancel_state: CancelRequestState::None,
+                            producer: JobProducerProvenance::Unrecorded,
+                            worktree_commits: WorktreeCommitProvenance::Unrecorded,
+                            reconciliations: ReconcileProvenanceList::default(),
+                        },
+                    ])
+                    .ok()
+                });
+                let sessions = SessionRecordList::try_new(vec![
+                    SessionRecord {
+                        session_id: SessionId::const_new::<1>(),
+                        status: SessionStatus::Completed,
+                        initial_context_id: ContextId::const_new::<1>(),
+                        head: ContextId::const_new::<2>(),
+                        run_salt: None,
+                        start_event: ev_s1,
+                        steering_state: CoordinatorSteeringState::Running,
+                        late_notification_count: SessionLateNotificationCount::ZERO,
+                    },
+                    SessionRecord {
+                        session_id: SessionId::const_new::<2>(),
+                        status: SessionStatus::Active,
+                        initial_context_id: ContextId::const_new::<3>(),
+                        head: ContextId::const_new::<3>(),
+                        run_salt: None,
+                        start_event: ev_s2,
+                        steering_state: CoordinatorSteeringState::Paused,
+                        late_notification_count: SessionLateNotificationCount::ZERO,
+                    },
+                ]);
+                if let (Some(jobs), Ok(sessions)) = (jobs, sessions) {
+                    let status = SessionStatusSummary {
+                        state_dir,
+                        session_id: if has_warning { Some(SessionId::const_new::<1>()) } else { None },
+                        sessions,
+                        disposition: StatusDisposition::InDoubt,
+                        context_status: ContextRecoveryStatus::Unavailable,
+                        context_warning: if has_warning { Some(diag) } else { None },
+                        event_log_tail_health: symbiote_runtime::LogTailHealth::Clean,
+                        context_log_tail_health: ContextLogTailHealth::Clean,
+                        provenance_log_tail_health: ProvenanceLogTailHealth::Clean,
+                        accepted_events: EventCount::const_new::<4>(),
+                        rejected_events: EventCount::const_new::<1>(),
+                        admission_count: EventCount::const_new::<2>(),
+                        scope_rollup: ScopeRollupList::empty(),
+                        jobs,
+                        final_context: if has_warning { Some(final_ctx) } else { None },
+                    };
+                    let st_json = format_session_status(&status, OutputFormat::Json);
+                    let st_val = serde_json::from_str::<Value>(&st_json);
+                    prop_assert!(st_val.is_ok());
+                    if let Ok(v) = st_val {
+                        prop_assert_eq!(v["sessions"].as_array().map(Vec::len), Some(2));
+                        prop_assert_eq!(v["jobs"].as_array().map(Vec::len), Some(3));
+                    }
+                    let st_text = format_session_status(&status, OutputFormat::Text);
+                    prop_assert!(st_text.contains("Symbiote Session Status"));
+                    prop_assert!(st_text.contains("sessions:"));
+                    prop_assert!(st_text.contains("reconcile witness="));
+
+                    // Single-session status in Text mode (covers sessions.len() <= 1 false branch & final_context None/Some)
+                    let mut single_status = status;
+                    single_status.sessions = SessionRecordList::default();
+                    let single_text = format_session_status(&single_status, OutputFormat::Text);
+                    prop_assert!(!single_text.contains("\nsessions:\n"));
+                }
+            }
+
+            // ReconcileSummary in Text mode with both Retried and Cancelled
+            if let (Ok(state_dir), Ok(evidence), Ok(ev1), Ok(ev2)) = (
+                StateDirPath::from_str(".sym/rec"),
+                ReconcileEvidence::from_str("confirmed"),
+                EventId::try_new(1, 2),
+                EventId::try_new(1, 3),
+            ) && let Ok(reconciled_jobs) = ReconciledJobList::try_new(vec![
+                ReconciledJobEntry {
+                    original_job: JobId::const_new::<1>(),
+                    resolution: ReconcileResolution::Retried {
+                        replacement_job: JobId::const_new::<2>(),
+                        evidence_event: ev1,
+                    },
+                },
+                ReconciledJobEntry {
+                    original_job: JobId::const_new::<3>(),
+                    resolution: ReconcileResolution::Cancelled { cancelled_event: ev2 },
+                },
+            ]) {
+                let rec = ReconcileSummary {
+                    state_dir,
+                    session_id: SessionId::const_new::<1>(),
+                    evidence,
+                    reconciled_jobs,
+                    remaining_in_doubt: EventCount::const_new::<0>(),
+                    disposition: StatusDisposition::Active,
+                };
+                let text = format_reconcile_summary(&rec, OutputFormat::Text);
+                prop_assert!(text.contains("resolution=retried"));
+                prop_assert!(text.contains("resolution=cancelled"));
+            }
+        }
+    }
+}
