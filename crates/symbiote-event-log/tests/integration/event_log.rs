@@ -782,130 +782,134 @@ fn exhausted_rejected_capacity_with_remaining_acceptance_does_not_consume_overfl
     Ok(())
 }
 
-proptest! {
-    #[test]
-    fn prop_rejected_set_never_exceeds_max_rejected(
-        max_events in 1usize..=6,
-        max_rejected in 1usize..=6,
-        ops in prop::collection::vec((1u16..=4, 1u64..=16, any::<bool>()), 1..40),
-    ) {
-        let Some(max_events_cap) = EventCapacity::try_from_usize(max_events) else {
-            return Ok(());
-        };
-        let Some(max_rejected_cap) = EventCapacity::try_from_usize(max_rejected) else {
-            return Ok(());
-        };
-        let mut log = EventLog::<TestFact>::with_limits(max_events_cap, max_rejected_cap);
-        for (producer, seq, allow_domain) in ops {
-            let Ok(id) = EventId::try_new(producer, seq) else {
-                continue;
+mod proptests {
+    use super::*;
+
+    proptest! {
+            #[test]
+            fn prop_rejected_set_never_exceeds_max_rejected(
+            max_events in 1usize..=6,
+            max_rejected in 1usize..=6,
+            ops in prop::collection::vec((1u16..=4, 1u64..=16, any::<bool>()), 1..40),
+        ) {
+            let Some(max_events_cap) = EventCapacity::try_from_usize(max_events) else {
+                return Ok(());
             };
-            drop(log.admit(Proposal::new(id, TestFact::root("p")), |_, _| {
-                if allow_domain { Ok(()) } else { Err("nope") }
-            }));
-            prop_assert!(log.len() <= max_events);
-            prop_assert!(log.rejected().len() <= max_rejected);
+            let Some(max_rejected_cap) = EventCapacity::try_from_usize(max_rejected) else {
+                return Ok(());
+            };
+            let mut log = EventLog::<TestFact>::with_limits(max_events_cap, max_rejected_cap);
+            for (producer, seq, allow_domain) in ops {
+                let Ok(id) = EventId::try_new(producer, seq) else {
+                    continue;
+                };
+                drop(log.admit(Proposal::new(id, TestFact::root("p")), |_, _| {
+                    if allow_domain { Ok(()) } else { Err("nope") }
+                }));
+                prop_assert!(log.len() <= max_events);
+                prop_assert!(log.rejected().len() <= max_rejected);
+            }
         }
-    }
 
-    #[test]
-    fn prop_admit_preserves_disjointness_and_depth_stability(
-        ops in prop::collection::vec((1u16..=4, 1u64..=8, prop::collection::vec(0usize..8, 0..=3), any::<bool>()), 1..30)
-    ) {
-        let mut log = EventLog::<TestFact>::new();
+        #[test]
+        fn prop_admit_preserves_disjointness_and_depth_stability(
+            ops in prop::collection::vec((1u16..=4, 1u64..=8, prop::collection::vec(0usize..8, 0..=3), any::<bool>()), 1..30)
+        ) {
+            let mut log = EventLog::<TestFact>::new();
 
-        for (producer, seq, cause_picks, allow_domain) in ops {
-            let Ok(id) = EventId::try_new(producer, seq) else {
-                continue;
-            };
-            let accepted_snapshot: Vec<(EventId, CausalDepth)> =
-                log.accepted().iter().map(|a| (a.id(), a.depth())).collect();
-            let rejected_before = log.rejected().clone();
+            for (producer, seq, cause_picks, allow_domain) in ops {
+                let Ok(id) = EventId::try_new(producer, seq) else {
+                    continue;
+                };
+                let accepted_snapshot: Vec<(EventId, CausalDepth)> =
+                    log.accepted().iter().map(|a| (a.id(), a.depth())).collect();
+                let rejected_before = log.rejected().clone();
 
-            let mut causes = Vec::new();
-            for pick in cause_picks {
-                if !accepted_snapshot.is_empty() {
-                    causes.push(accepted_snapshot[pick % accepted_snapshot.len()].0);
+                let mut causes = Vec::new();
+                for pick in cause_picks {
+                    if !accepted_snapshot.is_empty() {
+                        causes.push(accepted_snapshot[pick % accepted_snapshot.len()].0);
+                    }
+                }
+
+                let res = log.admit(Proposal::new(id, TestFact::with_causes("p", causes)), |_, _| {
+                    if allow_domain { Ok(()) } else { Err("nope") }
+                });
+
+                // Disjointness always holds.
+                for item in log.accepted() {
+                    prop_assert!(!log.contains_rejected(item.id()));
+                }
+                // Previously rejected IDs stay rejected forever.
+                for &rej in &rejected_before {
+                    prop_assert!(log.contains_rejected(rej));
+                    prop_assert!(!log.contains_accepted(rej));
+                }
+                // Earlier causal depths are strictly stable.
+                for &(prev_id, prev_depth) in &accepted_snapshot {
+                    prop_assert_eq!(log.causal_depth(prev_id), Some(prev_depth));
+                }
+                // On refusal of a fresh ID, ID is permanently consumed.
+                if let Err(err) = res
+                    && !matches!(err, Refusal::RepeatedAcceptedId(_))
+                {
+                    prop_assert!(log.contains_rejected(id));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_causal_depth_is_invariant_across_valid_linearizations(
+            ops in prop::collection::vec((1u16..=4, 1u64..=10, prop::collection::vec(0usize..10, 0..=3)), 1..20)
+        ) {
+            let mut log = EventLog::<TestFact>::new();
+            for (producer, seq, cause_picks) in ops {
+                let Ok(id) = EventId::try_new(producer, seq) else {
+                    continue;
+                };
+                let existing: Vec<EventId> = log.accepted().iter().map(Accepted::id).collect();
+                let mut causes = Vec::new();
+                for pick in cause_picks {
+                    if !existing.is_empty() {
+                        causes.push(existing[pick % existing.len()]);
+                    }
+                }
+                drop(log.admit(Proposal::new(id, TestFact::with_causes("p", causes)), accept_all()));
+            }
+
+            let original_ids: Vec<EventId> = log.accepted().iter().map(Accepted::id).collect();
+            prop_assert!(log.is_valid_causal_order(&original_ids));
+
+            // Build a reverse-preference valid causal linearization via Kahn's algorithm.
+            let mut remaining: Vec<EventId> = original_ids.clone();
+            remaining.reverse();
+            let mut alt_order = Vec::with_capacity(original_ids.len());
+            while !remaining.is_empty() {
+                let next_pos = remaining.iter().position(|&cand| {
+                    log.get(cand).is_some_and(|acc| {
+                        acc.payload().causes().iter().all(|c| alt_order.contains(c))
+                    })
+                });
+                prop_assert!(next_pos.is_some());
+                if let Some(pos) = next_pos {
+                    alt_order.push(remaining.remove(pos));
                 }
             }
 
-            let res = log.admit(Proposal::new(id, TestFact::with_causes("p", causes)), |_, _| {
-                if allow_domain { Ok(()) } else { Err("nope") }
-            });
+            prop_assert!(log.is_valid_causal_order(&alt_order));
 
-            // Disjointness always holds.
-            for item in log.accepted() {
-                prop_assert!(!log.contains_rejected(item.id()));
-            }
-            // Previously rejected IDs stay rejected forever.
-            for &rej in &rejected_before {
-                prop_assert!(log.contains_rejected(rej));
-                prop_assert!(!log.contains_accepted(rej));
-            }
-            // Earlier causal depths are strictly stable.
-            for &(prev_id, prev_depth) in &accepted_snapshot {
-                prop_assert_eq!(log.causal_depth(prev_id), Some(prev_depth));
-            }
-            // On refusal of a fresh ID, ID is permanently consumed.
-            if let Err(err) = res
-                && !matches!(err, Refusal::RepeatedAcceptedId(_))
-            {
-                prop_assert!(log.contains_rejected(id));
-            }
-        }
-    }
-
-    #[test]
-    fn prop_causal_depth_is_invariant_across_valid_linearizations(
-        ops in prop::collection::vec((1u16..=4, 1u64..=10, prop::collection::vec(0usize..10, 0..=3)), 1..20)
-    ) {
-        let mut log = EventLog::<TestFact>::new();
-        for (producer, seq, cause_picks) in ops {
-            let Ok(id) = EventId::try_new(producer, seq) else {
-                continue;
-            };
-            let existing: Vec<EventId> = log.accepted().iter().map(Accepted::id).collect();
-            let mut causes = Vec::new();
-            for pick in cause_picks {
-                if !existing.is_empty() {
-                    causes.push(existing[pick % existing.len()]);
+            let mut replayed = EventLog::<TestFact>::new();
+            for &id in &alt_order {
+                if let Some(acc) = log.get(id) {
+                    let admitted =
+                        replayed.admit(Proposal::new(id, acc.payload().clone()), accept_all());
+                    prop_assert!(admitted.is_ok());
                 }
             }
-            drop(log.admit(Proposal::new(id, TestFact::with_causes("p", causes)), accept_all()));
-        }
 
-        let original_ids: Vec<EventId> = log.accepted().iter().map(Accepted::id).collect();
-        prop_assert!(log.is_valid_causal_order(&original_ids));
-
-        // Build a reverse-preference valid causal linearization via Kahn's algorithm.
-        let mut remaining: Vec<EventId> = original_ids.clone();
-        remaining.reverse();
-        let mut alt_order = Vec::with_capacity(original_ids.len());
-        while !remaining.is_empty() {
-            let next_pos = remaining.iter().position(|&cand| {
-                log.get(cand).is_some_and(|acc| {
-                    acc.payload().causes().iter().all(|c| alt_order.contains(c))
-                })
-            });
-            prop_assert!(next_pos.is_some());
-            if let Some(pos) = next_pos {
-                alt_order.push(remaining.remove(pos));
+            for &id in &original_ids {
+                prop_assert_eq!(replayed.causal_depth(id), log.causal_depth(id));
             }
-        }
-
-        prop_assert!(log.is_valid_causal_order(&alt_order));
-
-        let mut replayed = EventLog::<TestFact>::new();
-        for &id in &alt_order {
-            if let Some(acc) = log.get(id) {
-                let admitted =
-                    replayed.admit(Proposal::new(id, acc.payload().clone()), accept_all());
-                prop_assert!(admitted.is_ok());
-            }
-        }
-
-        for &id in &original_ids {
-            prop_assert_eq!(replayed.causal_depth(id), log.causal_depth(id));
         }
     }
 }
