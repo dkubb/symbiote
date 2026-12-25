@@ -91,7 +91,9 @@ use source_hygiene::{
 pub(crate) use syn_helpers::{module_search_dirs, unraw_ident};
 #[cfg(test)]
 use test_layout::check_tests_before_proptests_in_source;
-pub(crate) use test_layout::{check_external_test_layout, check_tests_before_proptests};
+pub(crate) use test_layout::{
+    check_external_test_layout, check_proptest_module_isolation, check_tests_before_proptests,
+};
 #[cfg(test)]
 use verin_pin::parse_crate_verus_manifest;
 pub(crate) use verin_pin::{check_verin_pin_parity, check_verus_feature_forwarding};
@@ -157,6 +159,12 @@ pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
         origin_task: "T-REFACTOR-TEST-LAYOUT-UNIT-INTEGRATION-PROPERTY",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/test_layout.rs::check_external_test_layout) (active)",
         revisit_when: "workspace test layout conventions change or cargo-verus-mutants natively isolates inline test modules",
+    },
+    VerifyCheckDescriptor {
+        name: "check_proptest_module_isolation",
+        origin_task: "T-EFF-XTASK-PER-SUITE-COVERAGE",
+        enforcement_owner: "xtask verify (xtask/src/verify_checks/test_layout.rs::check_proptest_module_isolation) (active)",
+        revisit_when: "cargo nextest natively distinguishes property tests via structured test metadata rather than module path",
     },
     VerifyCheckDescriptor {
         name: "check_verus_feature_forwarding",
@@ -336,11 +344,12 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
 
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
-    let checks: [&dyn Fn() -> Result<(), String>; 25] = [
+    let checks: [&dyn Fn() -> Result<(), String>; 26] = [
         &|| check_glossary_forbidden_synonyms(repo_root),
         &|| check_no_personal_paths(repo_root),
         &|| check_tests_before_proptests(repo_root),
         &|| check_external_test_layout(repo_root),
+        &|| check_proptest_module_isolation(repo_root),
         &|| check_verus_feature_forwarding(repo_root),
         &|| check_verin_crates_enable_verus(repo_root),
         &|| check_no_load_snapshot_unwrap_or_default(repo_root),

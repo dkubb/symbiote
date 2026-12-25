@@ -176,11 +176,12 @@ or Verus gates over time. Every ratified entry carries structured provenance
     - `origin_task`: `T-TEST-DETERMINISTIC-COVERAGE-HARDENING` (corrected in
       `T-DOC-PER-SUITE-COVERAGE-PREFERENCES`).
     - `enforcement_owner`: `cargo xtask coverage` combined-suite 100.00% 4-axis
-      gate (`active`, combined suite only today), per-function `cargo xtask rti`
-      (`active`), `prose/rubric` (`active`), per-suite `cargo xtask coverage`
-      modes (`planned (T-EFF-XTASK-PER-SUITE-COVERAGE)`), fixed-suite 100.00%
-      CI enforcement (`planned (T-CI-ENFORCE-FIXED-SUITE-COVERAGE)`), and
-      property-suite seed-0 floor and 100.00% burndown
+      gate (`active`), per-suite `cargo xtask coverage` modes (`--fixed`,
+      `--property`, `--suite`) paired with `xtask verify`
+      (`check_proptest_module_isolation`) (`active`), per-function
+      `cargo xtask rti` (`active`), `prose/rubric` (`active`), fixed-suite
+      100.00% CI enforcement (`planned (T-CI-ENFORCE-FIXED-SUITE-COVERAGE)`),
+      and property-suite seed-0 floor and 100.00% burndown
       (`planned (T-TEST-PROPERTY-COVERAGE-100-BURNDOWN)`).
     - `Revisit when:` `cargo xtask coverage` enforces both the fixed-test suite
       and the seed-0 property-test suite independently at 100.00% across all

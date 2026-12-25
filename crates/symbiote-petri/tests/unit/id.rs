@@ -1,7 +1,6 @@
 use core::num::{NonZeroU8, NonZeroU16};
 use core::str::FromStr;
 
-use proptest::prelude::*;
 use verin::ClosedSet;
 
 use super::{ExitOutputFanout, GuardTag, PlaceId, PortKind, TransitionId, WorkflowEndpoints};
@@ -108,26 +107,6 @@ fn workflow_endpoints_rejects_identical_places() {
     assert!(WorkflowEndpoints::try_new_all(p1, p1).is_err());
     assert!(WorkflowEndpoints::try_new_all_capped(4, p1, p2).is_ok());
     assert!(WorkflowEndpoints::try_new_all_capped(4, p1, p1).is_err());
-}
-
-proptest! {
-    #[test]
-    fn place_id_matches_range(raw in any::<u16>()) {
-        let expected_ok = (1..=4096).contains(&raw);
-        assert_eq!(PlaceId::try_from_u16(raw).is_some(), expected_ok);
-    }
-
-    #[test]
-    fn transition_id_matches_range(raw in any::<u16>()) {
-        let expected_ok = (1..=4096).contains(&raw);
-        assert_eq!(TransitionId::try_from_u16(raw).is_some(), expected_ok);
-    }
-
-    #[test]
-    fn guard_tag_matches_range(raw in any::<u16>()) {
-        let expected_ok = (1..=1024).contains(&raw);
-        assert_eq!(GuardTag::try_from_u16(raw).is_some(), expected_ok);
-    }
 }
 
 mod exit_output_fanout {

@@ -2,7 +2,27 @@ use core::num::NonZeroU8;
 
 use proptest::prelude::*;
 
-use super::ExitOutputFanout;
+use super::{ExitOutputFanout, GuardTag, PlaceId, TransitionId};
+
+proptest! {
+    #[test]
+    fn place_id_matches_range(raw in any::<u16>()) {
+        let expected_ok = (1..=4096).contains(&raw);
+        prop_assert_eq!(PlaceId::try_from_u16(raw).is_some(), expected_ok);
+    }
+
+    #[test]
+    fn transition_id_matches_range(raw in any::<u16>()) {
+        let expected_ok = (1..=4096).contains(&raw);
+        prop_assert_eq!(TransitionId::try_from_u16(raw).is_some(), expected_ok);
+    }
+
+    #[test]
+    fn guard_tag_matches_range(raw in any::<u16>()) {
+        let expected_ok = (1..=1024).contains(&raw);
+        prop_assert_eq!(GuardTag::try_from_u16(raw).is_some(), expected_ok);
+    }
+}
 
 mod exit_output_fanout {
     use super::*;

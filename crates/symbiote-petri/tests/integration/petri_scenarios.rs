@@ -757,97 +757,103 @@ fn petri_10_input_disjoint_transitions_commute() -> TestResult {
     Ok(())
 }
 
-proptest! {
-    #[test]
-    fn prop_fire_preserves_multiset_counts_and_disjoint_commutation(
-        n1 in 1usize..=5,
-        n2 in 1usize..=5,
-        n3 in 0usize..=4,
-        idx1_raw in 0usize..=10,
-        idx2_raw in 0usize..=10,
-    ) {
-        let t1 = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(3)], "a");
-        let t2 = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3), p(4)], "b");
-        prop_assert!(t1.is_ok() && t2.is_ok());
-        if let (Ok(t1), Ok(t2)) = (t1, t2)
-            && let Ok(net) = PetriNet::try_new(vec![p(1), p(2), p(3), p(4)], vec![t1, t2])
-        {
-            let mut m = Marking::empty();
-            for k in 0..n1 {
-                m.push(p(1), ColoredToken::new(k, 1u8, g(1)));
-            }
-            for k in 0..n2 {
-                m.push(p(2), ColoredToken::new(k, 2u8, g(1)));
-            }
-            for k in 0..n3 {
-                m.push(p(3), ColoredToken::new(k, 3u8, g(1)));
-            }
-            let i1 = idx1_raw % n1;
-            let i2 = idx2_raw % n2;
-            let prod_a = ColoredToken::new(100usize, 10u8, g(1));
-            let prod_b = ColoredToken::new(200usize, 20u8, g(1));
+mod fire {
+    mod proptests {
+        use super::super::*;
 
-            let m_a = net.fire(&m, t(1), &[i1], &prod_a);
-            prop_assert!(m_a.is_ok());
-            let m_b = net.fire(&m, t(2), &[i2], &prod_b);
-            prop_assert!(m_b.is_ok());
-            if let (Ok(fa), Ok(fb)) = (m_a, m_b) {
-                prop_assert_eq!(fa.marking().count_at(p(1)), n1 - 1);
-                prop_assert_eq!(fa.marking().count_at(p(3)), n3 + 1);
-                let fab = net.fire(fa.marking(), t(2), &[i2], &prod_b);
-                let fba = net.fire(fb.marking(), t(1), &[i1], &prod_a);
-                prop_assert!(fab.is_ok() && fba.is_ok());
-                if let (Ok(ab), Ok(ba)) = (fab, fba) {
-                    prop_assert_eq!(ab.marking(), ba.marking());
-                    for place in [p(1), p(2), p(3), p(4)] {
-                        prop_assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
+        proptest! {
+                    #[test]
+                    fn prop_fire_preserves_multiset_counts_and_disjoint_commutation(
+                n1 in 1usize..=5,
+                n2 in 1usize..=5,
+                n3 in 0usize..=4,
+                idx1_raw in 0usize..=10,
+                idx2_raw in 0usize..=10,
+            ) {
+                let t1 = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(3)], "a");
+                let t2 = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3), p(4)], "b");
+                prop_assert!(t1.is_ok() && t2.is_ok());
+                if let (Ok(t1), Ok(t2)) = (t1, t2)
+                    && let Ok(net) = PetriNet::try_new(vec![p(1), p(2), p(3), p(4)], vec![t1, t2])
+                {
+                    let mut m = Marking::empty();
+                    for k in 0..n1 {
+                        m.push(p(1), ColoredToken::new(k, 1u8, g(1)));
+                    }
+                    for k in 0..n2 {
+                        m.push(p(2), ColoredToken::new(k, 2u8, g(1)));
+                    }
+                    for k in 0..n3 {
+                        m.push(p(3), ColoredToken::new(k, 3u8, g(1)));
+                    }
+                    let i1 = idx1_raw % n1;
+                    let i2 = idx2_raw % n2;
+                    let prod_a = ColoredToken::new(100usize, 10u8, g(1));
+                    let prod_b = ColoredToken::new(200usize, 20u8, g(1));
+
+                    let m_a = net.fire(&m, t(1), &[i1], &prod_a);
+                    prop_assert!(m_a.is_ok());
+                    let m_b = net.fire(&m, t(2), &[i2], &prod_b);
+                    prop_assert!(m_b.is_ok());
+                    if let (Ok(fa), Ok(fb)) = (m_a, m_b) {
+                        prop_assert_eq!(fa.marking().count_at(p(1)), n1 - 1);
+                        prop_assert_eq!(fa.marking().count_at(p(3)), n3 + 1);
+                        let fab = net.fire(fa.marking(), t(2), &[i2], &prod_b);
+                        let fba = net.fire(fb.marking(), t(1), &[i1], &prod_a);
+                        prop_assert!(fab.is_ok() && fba.is_ok());
+                        if let (Ok(ab), Ok(ba)) = (fab, fba) {
+                            prop_assert_eq!(ab.marking(), ba.marking());
+                            for place in [p(1), p(2), p(3), p(4)] {
+                                prop_assert_eq!(ab.marking().count_at(place), ba.marking().count_at(place));
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    #[test]
-    fn prop_fire_value_selected_commutes_under_cross_write(
-        p1_vals in prop::collection::vec(1u32..=100, 1..=5),
-        p2_vals in prop::collection::vec(1u32..=100, 1..=5),
-        a_out_val in 1u32..=100,
-        b_out_val in 1u32..=100,
-        pick_a_raw in 0usize..=10,
-        pick_b_raw in 0usize..=10,
-    ) {
-        let t_a = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "write_p2");
-        let t_b = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3)], "read_p2");
-        if let (Ok(t_a), Ok(t_b)) = (t_a, t_b)
-            && let Ok(net) = PetriNet::try_new(vec![p(1), p(2), p(3)], vec![t_a, t_b])
-        {
-            let mut m = Marking::empty();
-            for &v in &p1_vals {
-                m.push(p(1), ColoredToken::new(v, v, g(1)));
-            }
-            for &v in &p2_vals {
-                m.push(p(2), ColoredToken::new(v, v, g(1)));
-            }
-            let target_a = m.tokens_at(p(1))[pick_a_raw % m.count_at(p(1))];
-            let target_b = m.tokens_at(p(2))[pick_b_raw % m.count_at(p(2))];
-            let prod_a = ColoredToken::new(a_out_val, a_out_val, g(1));
-            let prod_b = ColoredToken::new(b_out_val, b_out_val, g(1));
+            #[test]
+            fn prop_fire_value_selected_commutes_under_cross_write(
+                p1_vals in prop::collection::vec(1u32..=100, 1..=5),
+                p2_vals in prop::collection::vec(1u32..=100, 1..=5),
+                a_out_val in 1u32..=100,
+                b_out_val in 1u32..=100,
+                pick_a_raw in 0usize..=10,
+                pick_b_raw in 0usize..=10,
+            ) {
+                let t_a = Transition::try_atomic(t(1), vec![dep_un(p(1))], vec![p(2)], "write_p2");
+                let t_b = Transition::try_atomic(t(2), vec![dep_un(p(2))], vec![p(3)], "read_p2");
+                if let (Ok(t_a), Ok(t_b)) = (t_a, t_b)
+                    && let Ok(net) = PetriNet::try_new(vec![p(1), p(2), p(3)], vec![t_a, t_b])
+                {
+                    let mut m = Marking::empty();
+                    for &v in &p1_vals {
+                        m.push(p(1), ColoredToken::new(v, v, g(1)));
+                    }
+                    for &v in &p2_vals {
+                        m.push(p(2), ColoredToken::new(v, v, g(1)));
+                    }
+                    let target_a = m.tokens_at(p(1))[pick_a_raw % m.count_at(p(1))];
+                    let target_b = m.tokens_at(p(2))[pick_b_raw % m.count_at(p(2))];
+                    let prod_a = ColoredToken::new(a_out_val, a_out_val, g(1));
+                    let prod_b = ColoredToken::new(b_out_val, b_out_val, g(1));
 
-            let idx_a0 = m.tokens_at(p(1)).iter().position(|tok| *tok == target_a);
-            let idx_b0 = m.tokens_at(p(2)).iter().position(|tok| *tok == target_b);
-            if let (Some(ia0), Some(ib0)) = (idx_a0, idx_b0)
-                && let (Ok(fa), Ok(fb)) =
-                    (net.fire(&m, t(1), &[ia0], &prod_a), net.fire(&m, t(2), &[ib0], &prod_b))
-            {
-                let ib1 = fa.marking().tokens_at(p(2)).iter().position(|tok| *tok == target_b);
-                let ia1 = fb.marking().tokens_at(p(1)).iter().position(|tok| *tok == target_a);
-                prop_assert!(ib1.is_some() && ia1.is_some());
-                if let (Some(ib1), Some(ia1)) = (ib1, ia1) {
-                    let ab = net.fire(fa.marking(), t(2), &[ib1], &prod_b);
-                    let ba = net.fire(fb.marking(), t(1), &[ia1], &prod_a);
-                    prop_assert!(ab.is_ok() && ba.is_ok());
-                    if let (Ok(ab), Ok(ba)) = (ab, ba) {
-                        prop_assert_eq!(ab.marking(), ba.marking());
+                    let idx_a0 = m.tokens_at(p(1)).iter().position(|tok| *tok == target_a);
+                    let idx_b0 = m.tokens_at(p(2)).iter().position(|tok| *tok == target_b);
+                    if let (Some(ia0), Some(ib0)) = (idx_a0, idx_b0)
+                        && let (Ok(fa), Ok(fb)) =
+                            (net.fire(&m, t(1), &[ia0], &prod_a), net.fire(&m, t(2), &[ib0], &prod_b))
+                    {
+                        let ib1 = fa.marking().tokens_at(p(2)).iter().position(|tok| *tok == target_b);
+                        let ia1 = fb.marking().tokens_at(p(1)).iter().position(|tok| *tok == target_a);
+                        prop_assert!(ib1.is_some() && ia1.is_some());
+                        if let (Some(ib1), Some(ia1)) = (ib1, ia1) {
+                            let ab = net.fire(fa.marking(), t(2), &[ib1], &prod_b);
+                            let ba = net.fire(fb.marking(), t(1), &[ia1], &prod_a);
+                            prop_assert!(ab.is_ok() && ba.is_ok());
+                            if let (Ok(ab), Ok(ba)) = (ab, ba) {
+                                prop_assert_eq!(ab.marking(), ba.marking());
+                            }
+                        }
                     }
                 }
             }
@@ -1325,180 +1331,186 @@ fn assert_terminal_target_isolated_splices_valid(
     Ok(())
 }
 
-proptest! {
-    #[test]
-    fn prop_splice_preserves_validity_and_disjoint_ids(
-        parent_base in 1u16..=500,
-        child_base in 1u16..=500,
-        target_is_terminal in any::<bool>(),
-    ) {
-        let p_in = p(parent_base);
-        let p_mid = p(parent_base + 1);
-        let p_out = p(parent_base + 2);
-        let p_term = p(parent_base + 3);
-        let c_in = p(child_base);
-        let c_mid = p(child_base + 1);
-        let c_out = p(child_base + 2);
-        let c_term = p(child_base + 3);
+mod splice {
+    mod proptests {
+        use super::super::*;
 
-        let ct1 = Transition::try_atomic(
-            t(child_base),
-            vec![dep_un(c_in)],
-            vec![c_mid, c_term],
-            "c1".to_owned(),
-        );
-        let ct2 = Transition::try_atomic(
-            t(child_base + 1),
-            vec![dep_un(c_mid)],
-            vec![c_out],
-            "c2".to_owned(),
-        );
-        let parent_wf = if target_is_terminal {
-            let pt1 = Transition::try_atomic(
-                t(parent_base),
-                vec![InputPort::dependency(p_in, Some(g(1)))],
-                vec![p_out],
-                "a".to_owned(),
-            );
-            let pt2 = Transition::try_atomic(
-                t(parent_base + 1),
-                vec![InputPort::dependency(p_in, Some(g(2)))],
-                vec![p_term],
-                "term".to_owned(),
-            );
-            pt1.ok()
-                .zip(pt2.ok())
-                .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_out, p_term], vec![t1, t2]).ok())
-                .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![p_term]).ok())
-        } else {
-            let pt1 = Transition::try_atomic(
-                t(parent_base),
-                vec![dep_un(p_in)],
-                vec![p_mid],
-                "a".to_owned(),
-            );
-            let pt2 = Transition::try_atomic(
-                t(parent_base + 1),
-                vec![dep_un(p_mid)],
-                vec![p_out],
-                "b".to_owned(),
-            );
-            pt1.ok()
-                .zip(pt2.ok())
-                .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_mid, p_out], vec![t1, t2]).ok())
-                .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![]).ok())
-        };
-        let target_id = if target_is_terminal { t(parent_base + 1) } else { t(parent_base) };
+        proptest! {
+                    #[test]
+                    fn prop_splice_preserves_validity_and_disjoint_ids(
+                parent_base in 1u16..=500,
+                child_base in 1u16..=500,
+                target_is_terminal in any::<bool>(),
+            ) {
+                let p_in = p(parent_base);
+                let p_mid = p(parent_base + 1);
+                let p_out = p(parent_base + 2);
+                let p_term = p(parent_base + 3);
+                let c_in = p(child_base);
+                let c_mid = p(child_base + 1);
+                let c_out = p(child_base + 2);
+                let c_term = p(child_base + 3);
 
-        if let (Some(pwf), Ok(ct1), Ok(ct2)) = (parent_wf, ct1, ct2)
-            && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_mid, c_out, c_term], vec![ct1, ct2])
-            && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![c_term])
-        {
-            let res = pwf.splice(target_id, &cwf);
-            prop_assert!(res.is_ok());
-            if let Ok(spliced) = res {
-                let wf = spliced.workflow();
-                for &fp in spliced.place_map().values() {
-                    prop_assert!(!pwf.net().has_place(fp));
-                }
-                for &ft in spliced.transition_map().values() {
-                    prop_assert!(pwf.net().transition(ft).is_none());
-                }
-                prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(wf).is_ok());
-                #[cfg(feature = "serde")]
-                prop_assert!(assert_workflow_serde_roundtrip(wf).is_ok());
-            }
-        }
-    }
-
-    #[test]
-    fn prop_splice_isolated_preserves_target_outputs_and_disjoint_ids(
-        parent_base in 1u16..=500,
-        child_base in 1u16..=500,
-        target_is_terminal in any::<bool>(),
-    ) {
-        let p_in = p(parent_base);
-        let p_mid = p(parent_base + 1);
-        let p_out = p(parent_base + 2);
-        let p_term = p(parent_base + 3);
-        let c_in = p(child_base);
-        let c_out = p(child_base + 1);
-        let c_term = p(child_base + 2);
-        let ct1 = Transition::try_atomic(
-            t(child_base),
-            vec![dep_un(c_in)],
-            vec![c_out, c_term],
-            "c1".to_owned(),
-        );
-        let parent_wf = if target_is_terminal {
-            let pt1 = Transition::try_atomic(
-                t(parent_base),
-                vec![InputPort::dependency(p_in, Some(g(1)))],
-                vec![p_out],
-                "a".to_owned(),
-            );
-            let pt2 = Transition::try_atomic(
-                t(parent_base + 1),
-                vec![InputPort::dependency(p_in, Some(g(2)))],
-                vec![p_term],
-                "term".to_owned(),
-            );
-            pt1.ok()
-                .zip(pt2.ok())
-                .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_out, p_term], vec![t1, t2]).ok())
-                .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![p_term]).ok())
-        } else {
-            let pt1 = Transition::try_atomic(
-                t(parent_base),
-                vec![dep_un(p_in)],
-                vec![p_mid],
-                "a".to_owned(),
-            );
-            let pt2 = Transition::try_atomic(
-                t(parent_base + 1),
-                vec![dep_un(p_mid)],
-                vec![p_out],
-                "b".to_owned(),
-            );
-            pt1.ok()
-                .zip(pt2.ok())
-                .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_mid, p_out], vec![t1, t2]).ok())
-                .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![]).ok())
-        };
-        let target_id = if target_is_terminal { t(parent_base + 1) } else { t(parent_base) };
-        let expected_out = if target_is_terminal { p_term } else { p_mid };
-
-        if let (Some(pwf), Ok(ct1)) = (parent_wf, ct1)
-            && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_out, c_term], vec![ct1])
-            && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![c_term])
-        {
-            let first = pwf.splice_isolated(target_id, &cwf);
-            prop_assert!(first.is_ok());
-            if let Ok(s1) = first {
-                let res = SpliceReservation::for_siblings([s1.workflow()]);
-                let second = pwf.splice_isolated_with_reservation(
-                    target_id,
-                    &cwf,
-                    &[expected_out],
-                    &res,
+                let ct1 = Transition::try_atomic(
+                    t(child_base),
+                    vec![dep_un(c_in)],
+                    vec![c_mid, c_term],
+                    "c1".to_owned(),
                 );
-                prop_assert!(second.is_ok());
-                if let Ok(s2) = second {
-                    prop_assert_eq!(s1.target_outputs(), &[expected_out]);
-                    prop_assert_eq!(s2.target_outputs(), &[expected_out]);
-                    prop_assert_ne!(s1.spliced_entry(), s2.spliced_entry());
-                    prop_assert_ne!(s1.spliced_exit(), s2.spliced_exit());
-                    let c1_tr = s1.transition_map()[&t(child_base)];
-                    let c2_tr = s2.transition_map()[&t(child_base)];
-                    prop_assert_ne!(c1_tr, c2_tr);
-                    prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(&pwf).is_ok());
-                    prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(s1.workflow()).is_ok());
-                    prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(s2.workflow()).is_ok());
-                    #[cfg(feature = "serde")]
-                    {
-                        prop_assert!(assert_workflow_serde_roundtrip(&pwf).is_ok());
-                        prop_assert!(assert_workflow_serde_roundtrip(s1.workflow()).is_ok());
-                        prop_assert!(assert_workflow_serde_roundtrip(s2.workflow()).is_ok());
+                let ct2 = Transition::try_atomic(
+                    t(child_base + 1),
+                    vec![dep_un(c_mid)],
+                    vec![c_out],
+                    "c2".to_owned(),
+                );
+                let parent_wf = if target_is_terminal {
+                    let pt1 = Transition::try_atomic(
+                        t(parent_base),
+                        vec![InputPort::dependency(p_in, Some(g(1)))],
+                        vec![p_out],
+                        "a".to_owned(),
+                    );
+                    let pt2 = Transition::try_atomic(
+                        t(parent_base + 1),
+                        vec![InputPort::dependency(p_in, Some(g(2)))],
+                        vec![p_term],
+                        "term".to_owned(),
+                    );
+                    pt1.ok()
+                        .zip(pt2.ok())
+                        .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_out, p_term], vec![t1, t2]).ok())
+                        .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![p_term]).ok())
+                } else {
+                    let pt1 = Transition::try_atomic(
+                        t(parent_base),
+                        vec![dep_un(p_in)],
+                        vec![p_mid],
+                        "a".to_owned(),
+                    );
+                    let pt2 = Transition::try_atomic(
+                        t(parent_base + 1),
+                        vec![dep_un(p_mid)],
+                        vec![p_out],
+                        "b".to_owned(),
+                    );
+                    pt1.ok()
+                        .zip(pt2.ok())
+                        .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_mid, p_out], vec![t1, t2]).ok())
+                        .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![]).ok())
+                };
+                let target_id = if target_is_terminal { t(parent_base + 1) } else { t(parent_base) };
+
+                if let (Some(pwf), Ok(ct1), Ok(ct2)) = (parent_wf, ct1, ct2)
+                    && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_mid, c_out, c_term], vec![ct1, ct2])
+                    && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![c_term])
+                {
+                    let res = pwf.splice(target_id, &cwf);
+                    prop_assert!(res.is_ok());
+                    if let Ok(spliced) = res {
+                        let wf = spliced.workflow();
+                        for &fp in spliced.place_map().values() {
+                            prop_assert!(!pwf.net().has_place(fp));
+                        }
+                        for &ft in spliced.transition_map().values() {
+                            prop_assert!(pwf.net().transition(ft).is_none());
+                        }
+                        prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(wf).is_ok());
+                        #[cfg(feature = "serde")]
+                        prop_assert!(assert_workflow_serde_roundtrip(wf).is_ok());
+                    }
+                }
+            }
+
+            #[test]
+            fn prop_splice_isolated_preserves_target_outputs_and_disjoint_ids(
+                parent_base in 1u16..=500,
+                child_base in 1u16..=500,
+                target_is_terminal in any::<bool>(),
+            ) {
+                let p_in = p(parent_base);
+                let p_mid = p(parent_base + 1);
+                let p_out = p(parent_base + 2);
+                let p_term = p(parent_base + 3);
+                let c_in = p(child_base);
+                let c_out = p(child_base + 1);
+                let c_term = p(child_base + 2);
+                let ct1 = Transition::try_atomic(
+                    t(child_base),
+                    vec![dep_un(c_in)],
+                    vec![c_out, c_term],
+                    "c1".to_owned(),
+                );
+                let parent_wf = if target_is_terminal {
+                    let pt1 = Transition::try_atomic(
+                        t(parent_base),
+                        vec![InputPort::dependency(p_in, Some(g(1)))],
+                        vec![p_out],
+                        "a".to_owned(),
+                    );
+                    let pt2 = Transition::try_atomic(
+                        t(parent_base + 1),
+                        vec![InputPort::dependency(p_in, Some(g(2)))],
+                        vec![p_term],
+                        "term".to_owned(),
+                    );
+                    pt1.ok()
+                        .zip(pt2.ok())
+                        .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_out, p_term], vec![t1, t2]).ok())
+                        .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![p_term]).ok())
+                } else {
+                    let pt1 = Transition::try_atomic(
+                        t(parent_base),
+                        vec![dep_un(p_in)],
+                        vec![p_mid],
+                        "a".to_owned(),
+                    );
+                    let pt2 = Transition::try_atomic(
+                        t(parent_base + 1),
+                        vec![dep_un(p_mid)],
+                        vec![p_out],
+                        "b".to_owned(),
+                    );
+                    pt1.ok()
+                        .zip(pt2.ok())
+                        .and_then(|(t1, t2)| PetriNet::try_new(vec![p_in, p_mid, p_out], vec![t1, t2]).ok())
+                        .and_then(|net| WorkflowNet::try_new(net, p_in, p_out, vec![]).ok())
+                };
+                let target_id = if target_is_terminal { t(parent_base + 1) } else { t(parent_base) };
+                let expected_out = if target_is_terminal { p_term } else { p_mid };
+
+                if let (Some(pwf), Ok(ct1)) = (parent_wf, ct1)
+                    && let Ok(cnet) = PetriNet::try_new(vec![c_in, c_out, c_term], vec![ct1])
+                    && let Ok(cwf) = WorkflowNet::try_new(cnet, c_in, c_out, vec![c_term])
+                {
+                    let first = pwf.splice_isolated(target_id, &cwf);
+                    prop_assert!(first.is_ok());
+                    if let Ok(s1) = first {
+                        let res = SpliceReservation::for_siblings([s1.workflow()]);
+                        let second = pwf.splice_isolated_with_reservation(
+                            target_id,
+                            &cwf,
+                            &[expected_out],
+                            &res,
+                        );
+                        prop_assert!(second.is_ok());
+                        if let Ok(s2) = second {
+                            prop_assert_eq!(s1.target_outputs(), &[expected_out]);
+                            prop_assert_eq!(s2.target_outputs(), &[expected_out]);
+                            prop_assert_ne!(s1.spliced_entry(), s2.spliced_entry());
+                            prop_assert_ne!(s1.spliced_exit(), s2.spliced_exit());
+                            let c1_tr = s1.transition_map()[&t(child_base)];
+                            let c2_tr = s2.transition_map()[&t(child_base)];
+                            prop_assert_ne!(c1_tr, c2_tr);
+                            prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(&pwf).is_ok());
+                            prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(s1.workflow()).is_ok());
+                            prop_assert!(assert_workflow_valid_and_terminal_in_degree_one(s2.workflow()).is_ok());
+                            #[cfg(feature = "serde")]
+                            {
+                                prop_assert!(assert_workflow_serde_roundtrip(&pwf).is_ok());
+                                prop_assert!(assert_workflow_serde_roundtrip(s1.workflow()).is_ok());
+                                prop_assert!(assert_workflow_serde_roundtrip(s2.workflow()).is_ok());
+                            }
+                        }
                     }
                 }
             }

@@ -3,8 +3,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
-use proptest::prelude::*;
-
 use super::{CausalDepth, EventCapacity, LocalSeq, ProducerId};
 
 #[test]
@@ -52,18 +50,6 @@ fn producer_id_serde_round_trips_and_rejects_zero() -> Result<(), Box<dyn std::e
     assert_eq!(decoded, id);
     assert!(serde_json::from_str::<ProducerId>("0").is_err());
     Ok(())
-}
-
-proptest! {
-    #[test]
-    fn producer_id_round_trips_nonzero_u16(raw in 1u16..=u16::MAX) {
-        prop_assert_eq!(ProducerId::try_from_u16(raw).map(ProducerId::as_u16), Some(raw));
-    }
-
-    #[test]
-    fn local_seq_round_trips_positive_i64_range(raw in 1u64..=9_223_372_036_854_775_807u64) {
-        prop_assert_eq!(LocalSeq::try_from_u64(raw).map(LocalSeq::as_u64), Some(raw));
-    }
 }
 
 #[test]

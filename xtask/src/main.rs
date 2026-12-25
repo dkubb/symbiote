@@ -153,7 +153,9 @@ fn print_usage() {
     eprintln!("Commands:");
     for &variant in TaskCommand::members() {
         if variant == TaskCommand::Coverage {
-            eprintln!("  coverage [--floor|--report-only]");
+            eprintln!(
+                "  coverage [--floor|--report-only] [--suite <combined|fixed|property>|--fixed|--property|--combined]"
+            );
         } else if variant == TaskCommand::CommitMsg {
             eprintln!("  commit-msg [RANGE]");
         } else if variant == TaskCommand::Dst {

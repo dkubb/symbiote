@@ -1,12 +1,12 @@
 use std::num::{NonZeroU16, NonZeroU32};
 
 use super::{
-    AuditRuleId, AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageToolchain,
-    CoverageTotals, CrateEdge, CrateTier, DEFAULT_MUTANT_TIMEOUT_SECS, DepSection, DstMutantsMode,
-    FullGitSha, GherkinStepKeyword, GitBaseRef, GitOid, GlossaryScope, LeadingDashError,
-    MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs, MutantsPathFilter,
-    NonEmptyProvenanceField, PackageName, ProvenanceKey, PublicTraitKind, ScenarioTag,
-    SourceColumnNumber, SourceLineNumber, StaticCrateEdge, TaskId, TierDependencyKind,
+    AuditRuleId, AxisCounts, CoverageAxis, CoverageFloor, CoverageMode, CoverageSuite,
+    CoverageToolchain, CoverageTotals, CrateEdge, CrateTier, DEFAULT_MUTANT_TIMEOUT_SECS,
+    DepSection, DstMutantsMode, FullGitSha, GherkinStepKeyword, GitBaseRef, GitOid, GlossaryScope,
+    LeadingDashError, MAX_MUTANT_TIMEOUT_SECS, MIN_MUTANT_TIMEOUT_SECS, MutantTimeoutSecs,
+    MutantsPathFilter, NonEmptyProvenanceField, PackageName, ProvenanceKey, PublicTraitKind,
+    ScenarioTag, SourceColumnNumber, SourceLineNumber, StaticCrateEdge, TaskId, TierDependencyKind,
     VerusLinkageTier,
 };
 
@@ -25,6 +25,21 @@ fn coverage_axis_and_mode_closed_sets_round_trip_and_format_display_names() {
     assert_eq!(CoverageMode::parse("floor"), Ok(CoverageMode::Floor));
     assert_eq!(CoverageMode::parse("report-only"), Ok(CoverageMode::ReportOnly));
     assert!(CoverageMode::parse("unknown").is_err());
+
+    for &suite in CoverageSuite::members() {
+        assert_eq!(CoverageSuite::parse(suite.as_str()), Ok(suite));
+    }
+    assert_eq!(CoverageSuite::parse("combined"), Ok(CoverageSuite::Combined));
+    assert_eq!(CoverageSuite::parse("fixed"), Ok(CoverageSuite::Fixed));
+    assert_eq!(CoverageSuite::parse("property"), Ok(CoverageSuite::Property));
+    assert!(CoverageSuite::parse("unknown").is_err());
+
+    assert_eq!(CoverageSuite::Combined.nextest_filter_expr(), None);
+    assert_eq!(CoverageSuite::Combined.proptest_rng_seed(), None);
+    assert_eq!(CoverageSuite::Fixed.nextest_filter_expr(), Some("not test(/(^|::)proptests::/)"));
+    assert_eq!(CoverageSuite::Fixed.proptest_rng_seed(), None);
+    assert_eq!(CoverageSuite::Property.nextest_filter_expr(), Some("test(/(^|::)proptests::/)"));
+    assert_eq!(CoverageSuite::Property.proptest_rng_seed(), Some("0"));
 }
 
 #[test]

@@ -260,3 +260,146 @@ fn has_combined_cfg_all_test(attrs: &[syn::Attribute]) -> bool {
     }
     false
 }
+
+/// Enforce clean module isolation for `proptest!` across `crates/`, `apps/`,
+/// and `xtask/` so fixed-suite (`not test(/(^|::)proptests::/)`) and
+/// property-suite (`test(/(^|::)proptests::/)`) coverage runs partition all
+/// tests without substring ambiguity:
+/// 1. Every out-of-line `#[path = "...tests/property/..."]` declaration must
+///    name the module `proptests`.
+/// 2. No out-of-line `#[path = "...tests/unit/..."]` declaration may name the
+///    module `proptests`, and no file under `tests/unit/` may define
+///    `mod proptests`.
+/// 3. Every `proptest!` macro invocation outside `tests/property/` must live
+///    lexically inside `mod proptests { ... }`.
+pub(crate) fn check_proptest_module_isolation(repo_root: &Path) -> Result<(), String> {
+    for root in ["crates", "apps", "xtask"] {
+        let mut files = Vec::new();
+        collect_files(&repo_root.join(root), &mut files)?;
+        files.sort();
+        for file in files {
+            if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = file.strip_prefix(repo_root).unwrap_or(&file);
+            let in_property_file = path_has_adjacent_components(rel, "tests", "property");
+            let in_unit_file = path_has_adjacent_components(rel, "tests", "unit");
+            let content = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            check_proptest_module_isolation_in_source(
+                &file,
+                &content,
+                in_property_file,
+                in_unit_file,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn path_has_adjacent_components(path: &Path, first: &str, second: &str) -> bool {
+    let mut prev_matched = false;
+    for component in path.components() {
+        let name = component.as_os_str();
+        if prev_matched && name == second {
+            return true;
+        }
+        prev_matched = name == first;
+    }
+    false
+}
+
+fn check_proptest_module_isolation_in_source(
+    file: &Path,
+    content: &str,
+    in_property_file: bool,
+    in_unit_file: bool,
+) -> Result<(), String> {
+    struct ProptestIsolationVisitor<'a> {
+        file: &'a Path,
+        in_property_file: bool,
+        in_unit_file: bool,
+        proptests_mod_depth: usize,
+        violation: Option<String>,
+    }
+
+    impl<'ast> Visit<'ast> for ProptestIsolationVisitor<'_> {
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if self.violation.is_some() {
+                return;
+            }
+            let mod_name = unraw_ident(&node.ident);
+            let line = node.ident.span().start().line;
+            if node.content.is_none() {
+                if let Some(path_val) = extract_mod_path_attr(&node.attrs) {
+                    if path_val.contains("tests/property/") && mod_name != "proptests" {
+                        self.violation = Some(format!(
+                            "out-of-line property test module `mod {mod_name};` in `{}:{line}` points to `{path_val}`: declare it as `mod proptests;`",
+                            self.file.display(),
+                        ));
+                        return;
+                    }
+                    if path_val.contains("tests/unit/") && mod_name == "proptests" {
+                        self.violation = Some(format!(
+                            "out-of-line unit test module `mod proptests;` in `{}:{line}` points to `{path_val}`: unit test modules must not use `mod proptests`",
+                            self.file.display(),
+                        ));
+                        return;
+                    }
+                }
+                return;
+            }
+            let entered_proptests = mod_name == "proptests";
+            if entered_proptests && self.in_unit_file {
+                self.violation = Some(format!(
+                    "`mod proptests` in unit test file `{}:{line}` violates per-suite test isolation: move property tests under `tests/property/`",
+                    self.file.display(),
+                ));
+                return;
+            }
+            if entered_proptests {
+                self.proptests_mod_depth += 1;
+            }
+            visit::visit_item_mod(self, node);
+            if entered_proptests {
+                self.proptests_mod_depth -= 1;
+            }
+        }
+
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            if self.violation.is_some() {
+                return;
+            }
+            let is_proptest = node
+                .path
+                .segments
+                .iter()
+                .rev()
+                .take(1)
+                .any(|seg| unraw_ident(&seg.ident) == "proptest");
+            if is_proptest && !self.in_property_file && self.proptests_mod_depth == 0 {
+                let line = node.bang_token.span.start().line;
+                self.violation = Some(format!(
+                    "`proptest!` in `{}:{line}` must live under `tests/property/` or inside `mod proptests {{ ... }}` so fixed and property coverage suites partition cleanly",
+                    self.file.display(),
+                ));
+            }
+        }
+    }
+
+    let parsed = syn::parse_file(content).map_err(|err| {
+        format!("failed to parse `{}` for proptest module isolation check: {err}", file.display())
+    })?;
+    let mut visitor = ProptestIsolationVisitor {
+        file,
+        in_property_file,
+        in_unit_file,
+        proptests_mod_depth: 0,
+        violation: None,
+    };
+    visitor.visit_file(&parsed);
+    if let Some(err) = visitor.violation {
+        return Err(err);
+    }
+    Ok(())
+}

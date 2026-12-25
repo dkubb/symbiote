@@ -43,10 +43,14 @@ fn causal_depth_serde_round_trips_and_rejects_above_max() -> Result<(), Box<dyn 
     Ok(())
 }
 
-proptest! {
-    #[test]
-    fn causal_depth_round_trips_valid_range(raw in 0u16..=65_535u16) {
-        prop_assert_eq!(CausalDepth::try_new(raw).map(CausalDepth::as_u16), Ok(raw));
-        prop_assert_eq!(CausalDepth::try_new(raw).map(CausalDepth::as_u32), Ok(u32::from(raw)));
+mod proptests {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn causal_depth_round_trips_valid_range(raw in 0u16..=65_535u16) {
+            prop_assert_eq!(CausalDepth::try_new(raw).map(CausalDepth::as_u16), Ok(raw));
+            prop_assert_eq!(CausalDepth::try_new(raw).map(CausalDepth::as_u32), Ok(u32::from(raw)));
+        }
     }
 }

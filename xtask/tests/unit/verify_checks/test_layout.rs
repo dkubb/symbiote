@@ -261,3 +261,101 @@ fn test_layout_checks_cover_nested_block_order_xtask_attrs_and_io_errors() -> Re
 
     Ok(())
 }
+
+#[test]
+fn proptest_module_isolation_accepts_valid_layouts_and_rejects_leaks() -> Result<(), String> {
+    let dir = TempDir::new("proptest-isolation")?;
+    dir.write("crates/demo/README.md", "proptest! { ignored }\n")?;
+    dir.write(
+        "crates/demo/src/lib.rs",
+        concat!(
+            "mod plain_out_of_line;\n",
+            "#[path = \"helper.rs\"]\n",
+            "mod helper;\n",
+            "#[cfg(test)]\n",
+            "#[path = \"../tests/unit/lib.rs\"]\n",
+            "mod tests;\n",
+            "#[cfg(test)]\n",
+            "#[path = \"../tests/property/lib.rs\"]\n",
+            "mod proptests;\n",
+            "fn ok() { println!(\"hi\"); }\n",
+        ),
+    )?;
+    dir.write("crates/demo/tests/unit/lib.rs", "mod helper { #[test] fn ok() { vec![1]; } }\n")?;
+    dir.write(
+        "crates/demo/tests/property/lib.rs",
+        "proptest! { #[test] fn p(_x in 0..1u8) {} }\n",
+    )?;
+    dir.write(
+        "crates/demo/tests/integration/scenarios.rs",
+        "mod proptests { proptest! { #[test] fn p(_x in 0..1u8) {} } }\n",
+    )?;
+    dir.write("apps/cli/src/main.rs", "fn main() {}\n")?;
+    dir.write("xtask/tests/property/domain.rs", "proptest! { #[test] fn p(_x in 0..1u8) {} }\n")?;
+    assert_eq!(check_proptest_module_isolation(&dir.path), Ok(()));
+
+    // Out-of-line `#[path = "../tests/property/..."]` with wrong module name fails (and short-circuits second mod).
+    dir.write(
+        "crates/demo/src/bad_prop_mod.rs",
+        "#[path = \"../tests/property/a.rs\"]\nmod wrong_name;\nmod second;\n",
+    )?;
+    let err = check_proptest_module_isolation(&dir.path)
+        .err()
+        .ok_or("expected non-proptests property module name to fail")?;
+    assert!(err.contains("declare it as `mod proptests;`"), "unexpected error: {err}");
+    fs::remove_file(dir.path.join("crates/demo/src/bad_prop_mod.rs"))
+        .map_err(|e| format!("cleanup failed: {e}"))?;
+
+    // Out-of-line `#[path = "../tests/unit/..."]` named `mod proptests;` fails.
+    dir.write(
+        "crates/demo/src/bad_unit_mod.rs",
+        "#[path = \"../tests/unit/a.rs\"]\nmod proptests;\n",
+    )?;
+    let err = check_proptest_module_isolation(&dir.path)
+        .err()
+        .ok_or("expected unit module named proptests to fail")?;
+    assert!(err.contains("unit test modules must not use `mod proptests`"), "unexpected: {err}");
+    fs::remove_file(dir.path.join("crates/demo/src/bad_unit_mod.rs"))
+        .map_err(|e| format!("cleanup failed: {e}"))?;
+
+    // Inline `mod proptests { ... }` inside `tests/unit/` fails.
+    dir.write(
+        "crates/demo/tests/unit/bad_prop.rs",
+        "mod proptests { proptest! { #[test] fn p(_x in 0..1u8) {} } }\n",
+    )?;
+    let err = check_proptest_module_isolation(&dir.path)
+        .err()
+        .ok_or("expected mod proptests in tests/unit/ to fail")?;
+    assert!(err.contains("violates per-suite test isolation"), "unexpected: {err}");
+    fs::remove_file(dir.path.join("crates/demo/tests/unit/bad_prop.rs"))
+        .map_err(|e| format!("cleanup failed: {e}"))?;
+
+    // Bare `proptest!` outside `tests/property/` and outside `mod proptests` fails (and short-circuits second macro).
+    dir.write(
+        "crates/demo/tests/integration/bare_prop.rs",
+        "proptest! { #[test] fn a(_x in 0..1u8) {} }\nproptest::proptest! { #[test] fn b(_x in 0..1u8) {} }\n",
+    )?;
+    let err = check_proptest_module_isolation(&dir.path)
+        .err()
+        .ok_or("expected bare proptest! in integration test to fail")?;
+    assert!(
+        err.contains("must live under `tests/property/` or inside `mod proptests"),
+        "unexpected: {err}"
+    );
+    fs::remove_file(dir.path.join("crates/demo/tests/integration/bare_prop.rs"))
+        .map_err(|e| format!("cleanup failed: {e}"))?;
+
+    // Syntax error and invalid UTF-8 fail closed.
+    dir.write("crates/demo/src/broken.rs", "mod broken {\n")?;
+    assert!(check_proptest_module_isolation(&dir.path).is_err());
+
+    dir.write_bytes("crates/demo/src/broken.rs", &[0xff])?;
+    assert!(check_proptest_module_isolation(&dir.path).is_err());
+
+    // collect_files error when root is a file fails closed.
+    let file_root = TempDir::new("proptest-isolation-file-root")?;
+    file_root.write("crates", "not a dir")?;
+    assert!(check_proptest_module_isolation(&file_root.path).is_err());
+
+    Ok(())
+}

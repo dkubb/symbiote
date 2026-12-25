@@ -66,23 +66,27 @@ fn event_id_serde_round_trips_and_rejects_invalid_fields() -> Result<(), Box<dyn
     Ok(())
 }
 
-proptest! {
-    #[test]
-    fn event_id_round_trips_parts(
-        p in 1u16..=u16::MAX,
-        s in 1u64..=9_223_372_036_854_775_807u64,
-    ) {
-        prop_assert_eq!(EventId::try_new(p, s).map(EventId::into_parts), Ok((p, s)));
-        prop_assert_eq!(EventId::try_new(p, s).map(|id| id.producer_id().as_u16()), Ok(p));
-        prop_assert_eq!(EventId::try_new(p, s).map(|id| id.local_seq().as_u64()), Ok(s));
-    }
-}
+mod proptests {
+    use super::*;
 
-#[cfg(feature = "proptest")]
-proptest! {
-    #[test]
-    fn event_id_arbitrary_produces_valid_parts(id in proptest::arbitrary::any::<EventId>()) {
-        prop_assert!(*id.producer() >= 1);
-        prop_assert!(*id.seq() >= 1);
+    proptest! {
+        #[test]
+        fn event_id_round_trips_parts(
+            p in 1u16..=u16::MAX,
+            s in 1u64..=9_223_372_036_854_775_807u64,
+        ) {
+            prop_assert_eq!(EventId::try_new(p, s).map(EventId::into_parts), Ok((p, s)));
+            prop_assert_eq!(EventId::try_new(p, s).map(|id| id.producer_id().as_u16()), Ok(p));
+            prop_assert_eq!(EventId::try_new(p, s).map(|id| id.local_seq().as_u64()), Ok(s));
+        }
+    }
+
+    #[cfg(feature = "proptest")]
+    proptest! {
+        #[test]
+        fn event_id_arbitrary_produces_valid_parts(id in proptest::arbitrary::any::<EventId>()) {
+            prop_assert!(*id.producer() >= 1);
+            prop_assert!(*id.seq() >= 1);
+        }
     }
 }
