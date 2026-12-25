@@ -53,11 +53,15 @@ fn write_synthetic_docs_and_provenance(
             "# Preferences\n\n",
             "## 1. Core\n\n",
             "- **Deterministic checks:** Keep checks deterministic.\n",
+            "  - `stratum`: `L4 Governance`\n",
             "  - `origin_task`: `T-1`\n",
             "  - `enforcement_owner`: `xtask verify` (`active`)\n",
             "  - `Revisit when:` replaced by compiler checks\n",
         ),
     )?;
+    let real_deny = fs::read_to_string(real_repo.join(".cargo/deny.toml"))
+        .map_err(|err| format!("read .cargo/deny.toml: {err}"))?;
+    dir.write(".cargo/deny.toml", &real_deny)?;
     dir.write("skills/INDEX.md", "# Skills\n")?;
     dir.write(".github/workflows/actions.lock", "{\"version\": \"1\", \"dependencies\": {}}\n")?;
     dir.write(
@@ -88,8 +92,11 @@ fn write_synthetic_docs_and_provenance(
     for (file, body) in allowlist_stubs {
         dir.write(file, &body)?;
     }
+    let real_ast_grep =
+        fs::read_to_string(real_repo.join("rules/ast-grep/primitive-obsession.yml"))
+            .map_err(|err| format!("read primitive-obsession.yml: {err}"))?;
     for desc in crate::primitive_audit::PRIMITIVE_AUDIT_EXEMPTION_DESCRIPTORS {
-        dir.write(desc.source_file, "id: synthetic\n")?;
+        dir.write(desc.source_file, &real_ast_grep)?;
     }
 
     let lock = sample_verin_lockfile(rev);
@@ -206,8 +213,19 @@ fn write_synthetic_workspace_crates(
     }
     let _ = writeln!(
         root_cargo,
-        "]\n\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{rev}\", default-features = false }}"
+        "]\n\n[workspace.dependencies]\nverin = {{ git = \"https://github.com/dkubb/verin.git\", rev = \"{rev}\", default-features = false }}\n\n[workspace.lints.rust]"
     );
+    for desc in crate::preferences::WORKSPACE_LINT_DESCRIPTORS {
+        if let Some(name) = desc.key.strip_prefix("rust::") {
+            let _ = writeln!(root_cargo, "{name} = \"deny\"");
+        }
+    }
+    root_cargo.push_str("\n[workspace.lints.clippy]\n");
+    for desc in crate::preferences::WORKSPACE_LINT_DESCRIPTORS {
+        if let Some(name) = desc.key.strip_prefix("clippy::") {
+            let _ = writeln!(root_cargo, "{name} = \"deny\"");
+        }
+    }
     dir.write("Cargo.toml", &root_cargo)?;
 
     let mut file_bodies: BTreeMap<String, String> = BTreeMap::new();

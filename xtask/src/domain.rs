@@ -800,6 +800,43 @@ pub enum PrReviewDecision {
     ReviewRequired,
 }
 
+/// Closed set of L4–L1 Work Strata used to group preferences and rubrics.
+#[verin::closed_set]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkStratum {
+    /// Planning, prioritization, merge topology, authority order, and SDLC ratcheting.
+    #[verin(wire = "L4 Governance")]
+    L4Governance,
+    /// Crate layering, injectable ports, supply-chain pinning, and repo tooling baseline.
+    #[verin(wire = "L3 Architecture and Boundaries")]
+    L3ArchitectureAndBoundaries,
+    /// Domain types, formal laws, Gherkin specs, glossary terms, and independent oracles.
+    #[verin(wire = "L2 Contracts and Data Models")]
+    L2ContractsAndDataModels,
+    /// Local code hygiene, test suites, coverage/RTI gates, lint discipline, and tactical fixes.
+    #[verin(wire = "L1 Concrete Execution and Triage")]
+    L1ConcreteExecutionAndTriage,
+}
+
+impl WorkStratum {
+    /// Parse either the full stratum label (`L4 Governance`) or short code (`L4`).
+    pub(crate) fn parse_flexible(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim().trim_matches(['`', '.']);
+        if let Ok(exact) = Self::parse(trimmed) {
+            return Ok(exact);
+        }
+        match trimmed.to_ascii_uppercase().as_str() {
+            "L4" => Ok(Self::L4Governance),
+            "L3" => Ok(Self::L3ArchitectureAndBoundaries),
+            "L2" => Ok(Self::L2ContractsAndDataModels),
+            "L1" => Ok(Self::L1ConcreteExecutionAndTriage),
+            _ => Err(format!(
+                "invalid Work Stratum `{trimmed}` (expected `L4`, `L3`, `L2`, `L1`, or full stratum label)"
+            )),
+        }
+    }
+}
+
 verin::verus! {
     impl AxisCounts {
         /// Specification predicate enforcing exact axis accounting (`covered + notcovered == count`).

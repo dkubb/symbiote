@@ -647,6 +647,14 @@ fn validate_verify_check_descriptors(
         if !seen_names.insert(name.clone()) {
             return Err(format!("duplicate `{manifest_name}` entry `{name}`"));
         }
+        drop(
+            NonEmptyProvenanceField::try_new(descriptor.rule.to_owned()).map_err(|_| {
+                format!("`{manifest_name}` entry `{name}` has an empty `rule` field")
+            })?,
+        );
+        drop(NonEmptyProvenanceField::try_new(descriptor.distinction.to_owned()).map_err(
+            |_| format!("`{manifest_name}` entry `{name}` has an empty `distinction` field"),
+        )?);
         drop(NonEmptyProvenanceField::try_new(descriptor.origin_task.to_owned()).map_err(
             |_| format!("`{manifest_name}` entry `{name}` has an empty `origin_task` field"),
         )?);

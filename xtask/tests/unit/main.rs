@@ -78,6 +78,8 @@ fn command_wire_round_trip() {
     assert!(super::is_valid_xtask_command("dst-mutants"));
     assert_eq!(TaskCommand::parse("merge-pr"), Ok(TaskCommand::MergePr));
     assert!(super::is_valid_xtask_command("merge-pr"));
+    assert_eq!(TaskCommand::parse("preferences"), Ok(TaskCommand::Preferences));
+    assert!(super::is_valid_xtask_command("preferences"));
     super::print_usage();
 }
 
@@ -2130,6 +2132,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
         rti: ok_rti,
         primitive_audit: ok_args,
         merge_pr: ok_args,
+        preferences: ok_args,
     };
 
     for &cmd in TaskCommand::members() {

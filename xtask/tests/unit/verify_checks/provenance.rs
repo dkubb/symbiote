@@ -56,12 +56,18 @@ fn write_valid_constraint_provenance_fixture(dir: &TempDir) -> Result<(), String
 const SAMPLE_VERIFY_DESCRIPTORS: &[super::VerifyCheckDescriptor] = &[
     super::VerifyCheckDescriptor {
         name: "check_alpha",
+        stratum: crate::domain::WorkStratum::L2ContractsAndDataModels,
+        rule: "Enforce alpha invariant.",
+        distinction: "Prevents alpha violations.",
         origin_task: "T-EXAMPLE-1",
         enforcement_owner: "xtask verify (active)",
         revisit_when: "compiler enforces alpha",
     },
     super::VerifyCheckDescriptor {
         name: "check_beta",
+        stratum: crate::domain::WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Enforce beta invariant.",
+        distinction: "Prevents beta violations.",
         origin_task: "T-EXAMPLE-2",
         enforcement_owner: "xtask verify (active)",
         revisit_when: "compiler enforces beta",
@@ -70,6 +76,9 @@ const SAMPLE_VERIFY_DESCRIPTORS: &[super::VerifyCheckDescriptor] = &[
 
 const SAMPLE_TOP_DESCRIPTORS: &[super::VerifyCheckDescriptor] = &[super::VerifyCheckDescriptor {
     name: "check_top",
+    stratum: crate::domain::WorkStratum::L3ArchitectureAndBoundaries,
+    rule: "Enforce top invariant.",
+    distinction: "Prevents top violations.",
     origin_task: "T-EXAMPLE-0",
     enforcement_owner: "xtask verify (active)",
     revisit_when: "compiler enforces top",
@@ -221,6 +230,9 @@ fn constraint_provenance_rejects_missing_stale_and_empty_verify_descriptors() ->
     let mut with_stale = SAMPLE_VERIFY_DESCRIPTORS.to_vec();
     with_stale.push(super::VerifyCheckDescriptor {
         name: "check_ghost",
+        stratum: crate::domain::WorkStratum::L4Governance,
+        rule: "Ghost check.",
+        distinction: "None.",
         origin_task: "T-GHOST",
         enforcement_owner: "xtask verify (active)",
         revisit_when: "never",
@@ -256,6 +268,9 @@ fn constraint_provenance_rejects_missing_stale_and_empty_verify_descriptors() ->
         SAMPLE_TOP_DESCRIPTORS[0],
         super::VerifyCheckDescriptor {
             name: "check_unused_top",
+            stratum: crate::domain::WorkStratum::L4Governance,
+            rule: "Unused top check.",
+            distinction: "None.",
             origin_task: "T-0",
             enforcement_owner: "xtask verify (active)",
             revisit_when: "removed",
@@ -741,23 +756,30 @@ fn constraint_provenance_rejects_invalid_descriptors() -> Result<(), String> {
         &[
             VerifyCheckDescriptor {
                 name: "  ",
+                stratum: crate::domain::WorkStratum::L1ConcreteExecutionAndTriage,
+                rule: "r",
+                distinction: "d",
                 origin_task: "T-1",
                 enforcement_owner: "x",
                 revisit_when: "y",
             },
             SAMPLE_VERIFY_DESCRIPTORS[0],
         ],
+        &[VerifyCheckDescriptor { name: "check_alpha", rule: " ", ..SAMPLE_VERIFY_DESCRIPTORS[0] }],
         &[VerifyCheckDescriptor {
             name: "check_alpha",
-            origin_task: " ",
-            enforcement_owner: "x",
-            revisit_when: "y",
+            distinction: " ",
+            ..SAMPLE_VERIFY_DESCRIPTORS[0]
         }],
         &[VerifyCheckDescriptor {
             name: "check_alpha",
-            origin_task: "T-1",
+            origin_task: " ",
+            ..SAMPLE_VERIFY_DESCRIPTORS[0]
+        }],
+        &[VerifyCheckDescriptor {
+            name: "check_alpha",
             enforcement_owner: " ",
-            revisit_when: "y",
+            ..SAMPLE_VERIFY_DESCRIPTORS[0]
         }],
     ];
     for case in bad_verify_cases {

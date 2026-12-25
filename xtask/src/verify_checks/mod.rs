@@ -75,7 +75,6 @@ use port_parity::{
 pub(crate) use provenance::check_constraint_provenance;
 #[cfg(test)]
 use provenance::check_constraint_provenance_with;
-
 pub(crate) use skills::check_skills_artifacts;
 #[cfg(test)]
 use skills::{extract_relative_markdown_links, parse_skill_frontmatter};
@@ -103,13 +102,24 @@ use verin_verus::source_uses_verin_macros;
 pub(crate) use workflows::check_github_workflows_pinned;
 #[cfg(test)]
 use workflows::find_workflow_pinning_violation;
-pub(crate) use xtask_docs::{check_xtask_command_doc_parity, is_markdown_separator_cell};
+pub(crate) use xtask_docs::{
+    check_xtask_command_doc_parity, is_closing_fence, is_markdown_separator_cell,
+    parse_opening_fence,
+};
+
+use crate::domain::WorkStratum;
 
 /// Structured constraint provenance for a mechanical `cargo xtask verify` check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VerifyCheckDescriptor {
     /// Exact function name invoked by `run_verify` or `verify_checks::run_all`.
     pub(crate) name: &'static str,
+    /// Work Stratum governing this check (`L4`–`L1`).
+    pub(crate) stratum: WorkStratum,
+    /// Plain-language rule enforced by this check.
+    pub(crate) rule: &'static str,
+    /// Concrete bad pattern prevented or expected engineering outcome preserved.
+    pub(crate) distinction: &'static str,
     /// Motivating `Task:` ID (or documented bootstrap commit/incident).
     pub(crate) origin_task: &'static str,
     /// Owning enforcement surface and explicit active status.
@@ -138,156 +148,243 @@ pub(crate) struct AllowlistProvenanceDescriptor {
 pub(crate) const VERIFY_CHECK_DESCRIPTORS: &[VerifyCheckDescriptor] = &[
     VerifyCheckDescriptor {
         name: "check_glossary_forbidden_synonyms",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Use canonical spec/GLOSSARY.md domain terms within each architectural scope and reject forbidden synonyms.",
+        distinction: "Prevents silent vocabulary drift across specs, code, and docs without false positives on external boundaries.",
         origin_task: "T-VERIFY-RATCHET (layer-scoped in T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/glossary.rs::check_glossary_forbidden_synonyms) (active)",
         revisit_when: "a sentence-level STE and glossary linter replaces token-based synonym matching",
     },
     VerifyCheckDescriptor {
         name: "check_no_personal_paths",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Keep committed source, specs, and docs free of machine-specific personal filesystem paths.",
+        distinction: "Prevents unportable local checkout paths from leaking into repository artifacts.",
         origin_task: "T-VERIFY-RATCHET",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/source_hygiene.rs::check_no_personal_paths) (active)",
         revisit_when: "repository artifact generation no longer runs in local developer checkouts",
     },
     VerifyCheckDescriptor {
         name: "check_tests_before_proptests",
+        stratum: WorkStratum::L1ConcreteExecutionAndTriage,
+        rule: "Declare mod tests before mod proptests in every Rust file that defines both.",
+        distinction: "Keeps test layout predictable for RTI isolated unit-vs-property discovery.",
         origin_task: "T-VERIFY-RATCHET",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/test_layout.rs::check_tests_before_proptests) (active)",
         revisit_when: "rti stops depending on module declaration order between tests and proptests",
     },
     VerifyCheckDescriptor {
         name: "check_external_test_layout",
+        stratum: WorkStratum::L1ConcreteExecutionAndTriage,
+        rule: "Keep production src/ modules clean by placing unit, integration, and property test bodies under ./tests/ via #[path].",
+        distinction: "Prevents inline test bloat from crowding single-session working sets while preserving RTI method-scoped paths.",
         origin_task: "T-REFACTOR-TEST-LAYOUT-UNIT-INTEGRATION-PROPERTY",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/test_layout.rs::check_external_test_layout) (active)",
         revisit_when: "workspace test layout conventions change or cargo-verus-mutants natively isolates inline test modules",
     },
     VerifyCheckDescriptor {
         name: "check_proptest_module_isolation",
+        stratum: WorkStratum::L1ConcreteExecutionAndTriage,
+        rule: "Place every proptest! block inside a module named proptests.",
+        distinction: "Allows cargo xtask coverage --fixed and --property to partition fixed and property suites cleanly without incidental overlap.",
         origin_task: "T-EFF-XTASK-PER-SUITE-COVERAGE",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/test_layout.rs::check_proptest_module_isolation) (active)",
         revisit_when: "cargo nextest natively distinguishes property tests via structured test metadata rather than module path",
     },
     VerifyCheckDescriptor {
         name: "check_verus_feature_forwarding",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Forward the verus Cargo feature consistently across all workspace dependencies that enable verin/verus.",
+        distinction: "Prevents silent Verus verification gaps when a crate enables verus without forwarding it to upstream domain crates.",
         origin_task: "T-VERIFY-RATCHET (workspace-dep resolution hardened in T-DEPS-VERIN-PORTABLE-PIN)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/verin_pin.rs::check_verus_feature_forwarding) (active)",
         revisit_when: "Cargo or Verus automatically propagates the verus feature across workspace dependencies",
     },
     VerifyCheckDescriptor {
         name: "check_verin_crates_enable_verus",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Require every crate using verin domain/model/closed_set macros to declare Verus verification metadata and a verus feature.",
+        distinction: "Ensures verin invariants are actually verified by Verus rather than compiled only as plain Rust checks.",
         origin_task: "T-AUDIT-VERIN (commit 278de4ce; migrated to syn AST in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/verin_verus.rs::check_verin_crates_enable_verus) (active)",
         revisit_when: "verin unconditionally requires Verus verification metadata on every consuming package",
     },
     VerifyCheckDescriptor {
         name: "check_no_load_snapshot_unwrap_or_default",
+        stratum: WorkStratum::L1ConcreteExecutionAndTriage,
+        rule: "Never swallow EventLogStore::load_snapshot() or fallible domain errors with .unwrap_or_default().",
+        distinction: "Prevents silent fallback to empty state that masks corrupt persistence or bypasses clippy::unwrap_used.",
         origin_task: "T-SDLC-RATCHET-W2",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/source_hygiene.rs::check_no_load_snapshot_unwrap_or_default) (active)",
         revisit_when: "a workspace-wide Clippy lint rejects all fallible Result unwrap_or_default swallowing",
     },
     VerifyCheckDescriptor {
         name: "check_no_oracle_fingerprint_sort",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Compare raw ExecutionView outputs in replay-confluence oracles and StateFingerprint without local .sort() normalization.",
+        distinction: "Prevents test oracles from masking real arrival-order divergence behind ad-hoc sorting.",
         origin_task: "T-SDLC-RATCHET-W2",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/source_hygiene.rs::check_no_oracle_fingerprint_sort) (active)",
         revisit_when: "ExecutionView outputs are proven canonically ordered in Verus and StateFingerprint takes immutable slices only",
     },
     VerifyCheckDescriptor {
         name: "check_skills_artifacts",
+        stratum: WorkStratum::L4Governance,
+        rule: "Require every repo skill under skills/ to follow symbiote-* naming, valid SKILL.md frontmatter, skills/README.md index parity, and live relative links.",
+        distinction: "Prevents stale skill indexes, broken relative links, and malformed SOP metadata from degrading agent orientation.",
         origin_task: "T-SDLC-RATCHET-W2",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/skills.rs::check_skills_artifacts) (active)",
         revisit_when: "an upstream skills validator enforces symbiote-* naming, frontmatter schema, index parity, and relative links in CI",
     },
     VerifyCheckDescriptor {
         name: "check_gherkin_scenario_tag_parity",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Bind 100% of @TAG scenarios in spec/features/*.feature to executable tests and bind every @DST tag to a crates/symbiote-sim oracle.",
+        distinction: "Prevents unverified behavioral specs and ensures @DST contract changes update simulation oracles in lockstep.",
         origin_task: "T-BACKFILL-GHERKIN-PARITY (commit 8a453d8f; executable-test binding enforced in T-VERIFY-GATE-AND-DOC-HONESTY; @DST oracle linkage enforced in T-VERIFY-DST-FEATURE-TAGS)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/gherkin.rs::check_gherkin_scenario_tag_parity) (active)",
         revisit_when: "behavioral contracts move to a compiler-checked executable specification runner",
     },
     VerifyCheckDescriptor {
         name: "check_gherkin_no_implementation_leakage",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Express Gherkin steps strictly in observable boundary language with zero Rust Type::path symbols, internal helper names, or test-double names.",
+        distinction: "Keeps .feature specs clean-room rebuildable and decoupled from internal Rust implementation names.",
         origin_task: "T-REFACTOR-GHERKIN-CONTRACT-DECOUPLING",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/gherkin.rs::check_gherkin_no_implementation_leakage) (active)",
         revisit_when: "Gherkin steps are parsed against a closed domain DSL grammar that rejects Rust symbols and test-double names",
     },
     VerifyCheckDescriptor {
         name: "check_generic_json_schema_id",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Ensure generic JsonSchema types override schema_id to incorporate generic type arguments without colliding.",
+        distinction: "Prevents silent JSON Schema collisions between distinct instantiations of generic domain containers.",
         origin_task: "T-BUG-SCHEMA-IDENTITY-AND-FEATURES (migrated to syn AST in T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/json_schema.rs::check_generic_json_schema_id) (active)",
         revisit_when: "schemars natively includes generic type arguments in generated schema_id values without collision",
     },
     VerifyCheckDescriptor {
         name: "check_github_workflows_pinned",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Pin all GitHub Actions via explicit version tags backed by .github/workflows/actions.lock and forbid -latest/:latest runners or floating refs.",
+        distinction: "Eliminates supply-chain drift and silent CI environment changes across workflow runs.",
         origin_task: "T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV (YAML parser hardened in T-VERIFY-GATE-HARDENING-CODEX; migrated to actions.lock in T-CHANGE-GH-ACTIONS-LOCKFILE)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/workflows.rs::check_github_workflows_pinned) (active)",
         revisit_when: "GitHub repository rulesets enforce .github/workflows/actions.lock verification and explicit runner versions natively",
     },
     VerifyCheckDescriptor {
         name: "check_verin_pin_parity",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Keep the pinned verin git revision identical across root Cargo.toml, xtask/Cargo.toml, Cargo.lock, and xtask/Cargo.lock.",
+        distinction: "Prevents workspace and xtask proof/macro semantics from diverging across different verin commits.",
         origin_task: "T-DEPS-VERIN-PORTABLE-PIN (hardened in T-VERIFY-VERIN-PIN-CODEX)",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/verin_pin.rs::check_verin_pin_parity) (active)",
         revisit_when: "verin is published as a versioned crate on crates.io and xtask shares the workspace lockfile",
     },
     VerifyCheckDescriptor {
         name: "check_port_parity",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Classify every pub trait in runtime/scheduler/adapter crates in the closed port manifest and require a crates/symbiote-sim implementation for every Port.",
+        distinction: "Prevents simulator lag when new injectable I/O boundaries are introduced in production crates.",
         origin_task: "T-VERIFY-PORT-PARITY",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/port_parity.rs::check_port_parity) (active)",
         revisit_when: "a compiler macro or trait registry guarantees every injectable port trait has a symbiote-sim implementation",
     },
     VerifyCheckDescriptor {
         name: "check_architecture_doc_parity",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Keep docs/architecture.md crate inventory, tiers, and port trait tables synchronized with Cargo.toml and PUBLIC_TRAIT_MANIFEST.",
+        distinction: "Prevents architectural documentation from drifting behind actual workspace crates and injectable seams.",
         origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/architecture.rs::check_architecture_doc_parity) (active)",
         revisit_when: "docs/architecture.md crate and trait tables are generated mechanically from Cargo.toml and PUBLIC_TRAIT_MANIFEST",
     },
     VerifyCheckDescriptor {
         name: "check_crate_tier_dependencies",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Enforce strictly downward workspace crate dependencies by [package.metadata.symbiote] tier (0..=5) with zero Tier 0 workspace deps.",
+        distinction: "Prevents upward layering violations and undocumented lateral coupling between deep library crates.",
         origin_task: "T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/architecture.rs::check_crate_tier_dependencies) (active)",
         revisit_when: "Cargo natively supports declarative workspace dependency layer policies",
     },
     VerifyCheckDescriptor {
         name: "check_composition_root_isolation",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Confine direct construction of concrete real-world port implementations (SystemClock, OsTempIdPort, OS runners, HTTP transports, file stores) to explicit composition roots.",
+        distinction: "Guarantees inner runtime and adapter code remains Sans-I/O and testable under Deterministic Simulation Testing.",
         origin_task: "T-VERIFY-PORT-PARITY",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/composition_root/mod.rs::check_composition_root_isolation) (active)",
         revisit_when: "Rust crate visibility or sealed composition-root capability tokens reject direct concrete port construction at compile time",
     },
     VerifyCheckDescriptor {
         name: "check_xtask_command_doc_parity",
+        stratum: WorkStratum::L4Governance,
+        rule: "Require every cargo xtask <cmd> documented in AGENTS.md, docs/, spec/, and skills/ to match a real TaskCommand unless explicitly marked planned (<TASK-ID>).",
+        distinction: "Enforces gate honesty by preventing unimplemented commands from being documented in present tense.",
         origin_task: "T-VERIFY-GATE-AND-DOC-HONESTY",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/xtask_docs.rs::check_xtask_command_doc_parity) (active)",
         revisit_when: "CLI command documentation is generated directly from TaskCommand metadata",
     },
     VerifyCheckDescriptor {
         name: "check_plan_yaml_provenance",
+        stratum: WorkStratum::L4Governance,
+        rule: "Require every completed task in plan.yaml to record a reachable git_head_revision ancestor of HEAD and non-empty verification evidence.",
+        distinction: "Prevents false-closed tasks and unverified completion claims from entering plan.yaml.",
         origin_task: "T-VERIFY-GATE-AND-DOC-HONESTY",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/plan_provenance.rs::check_plan_yaml_provenance) (active)",
         revisit_when: "dag-chart validate enforces reachable git_head_revision OIDs and mandatory evidence records natively",
     },
     VerifyCheckDescriptor {
         name: "check_constraint_provenance",
+        stratum: WorkStratum::L4Governance,
+        rule: "Require structured provenance (origin_task, enforcement_owner with active/planned status, and Revisit when:) on all preferences, verify descriptors, and allowlists.",
+        distinction: "Prevents undocumented policy rules and fossilized allowlists whose motivating assumption has expired.",
         origin_task: "T-VERIFY-CONSTRAINT-PROVENANCE-SWEEP",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/provenance.rs::check_constraint_provenance) (active)",
         revisit_when: "all preferences, checks, and allowlists are stored in a single schema-validated constraint manifest",
     },
     VerifyCheckDescriptor {
+        name: "check_preferences_union_provenance",
+        stratum: WorkStratum::L4Governance,
+        rule: "Require 1:1 readable prose metadata (rule, distinction, stratum, origin_task, Revisit when:) across workspace lints, cargo-deny rules, ast-grep rules, and spec/PREFERENCES.md strata.",
+        distinction: "Guarantees cargo xtask preferences prints a complete, drift-free prose union of deterministic tools and residual prose.",
+        origin_task: "T-SDLC-PREFERENCES-UNION-AND-GRADUATION",
+        enforcement_owner: "xtask verify (xtask/src/preferences.rs::check_preferences_union_provenance) (active)",
+        revisit_when: "Cargo, cargo-deny, and ast-grep natively carry unified first-class preference metadata schemas",
+    },
+    VerifyCheckDescriptor {
         name: "check_doc_repo_path_references",
+        stratum: WorkStratum::L4Governance,
+        rule: "Verify that repository file paths cited across documentation resolve to real files in the checkout.",
+        distinction: "Prevents stale file citations from misleading fresh agents after refactors or module splits.",
         origin_task: "T-DOC-POST-WAVE5-SYNC-AND-REF-CHECK",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/doc_refs.rs::check_doc_repo_path_references) (active)",
         revisit_when: "documentation path citations are generated mechanically or validated by a workspace-wide link and symbol checker",
     },
     VerifyCheckDescriptor {
         name: "check_no_direct_os_clock_or_sleep",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid direct std::time::Instant::now, SystemTime::now, and std::thread::sleep calls in production library crates outside symbiote-runtime/src/clock.rs.",
+        distinction: "Ensures timeouts and scheduling remain deterministic under DST via injected ClockPort and DrainWaitPort.",
         origin_task: "T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/os_clock.rs::check_no_direct_os_clock_or_sleep) (active)",
         revisit_when: "a workspace-wide Clippy disallowed-methods rule replaces the AST scan for Instant::now, SystemTime::now, and thread::sleep across crates/",
     },
     VerifyCheckDescriptor {
         name: "check_verin_domain_backing",
+        stratum: WorkStratum::L2ContractsAndDataModels,
+        rule: "Use the smallest fixed-width integer and matching NonZero* inner type on every #[verin::domain] whose bounds exclude 0.",
+        distinction: "Minimizes representable invalid state space and eliminates Option<T> size overhead across domain models.",
         origin_task: "T-MODEL-NONZERO-DOMAINS",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/domain_backing.rs::check_verin_domain_backing) (active)",
         revisit_when: "verin automatically infers minimal fixed-width and NonZero* integer backing types directly from declared #[verin::domain] bounds",
     },
     VerifyCheckDescriptor {
         name: "check_no_unbounded_process_helpers",
+        stratum: WorkStratum::L3ArchitectureAndBoundaries,
+        rule: "Forbid unbounded std::process::Command::output, Command::status, and Child::wait_with_output calls in production crates and apps.",
+        distinction: "Prevents hung external helper processes or unbounded stdout/stderr reads from wedging the harness.",
         origin_task: "T-BUG-BOUNDED-CLI-PROCESS-HELPERS",
         enforcement_owner: "xtask verify (xtask/src/verify_checks/source_hygiene.rs::check_no_unbounded_process_helpers) (active)",
         revisit_when: "a workspace-wide Clippy disallowed-methods rule bans std::process::Command::output, Command::status, and Child::wait_with_output across crates/ and apps/",
@@ -344,7 +441,7 @@ pub(crate) const ALLOWLIST_PROVENANCE_DESCRIPTORS: &[AllowlistProvenanceDescript
 
 /// Run all mechanical SDLC ratchet checks against `repo_root`.
 pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
-    let checks: [&dyn Fn() -> Result<(), String>; 26] = [
+    let checks: [&dyn Fn() -> Result<(), String>; 27] = [
         &|| check_glossary_forbidden_synonyms(repo_root),
         &|| check_no_personal_paths(repo_root),
         &|| check_tests_before_proptests(repo_root),
@@ -367,6 +464,7 @@ pub(crate) fn run_all(repo_root: &Path) -> Result<(), String> {
         &|| check_xtask_command_doc_parity(repo_root),
         &|| check_plan_yaml_provenance(repo_root),
         &|| check_constraint_provenance(repo_root),
+        &|| crate::preferences::check_preferences_union_provenance(repo_root),
         &|| check_doc_repo_path_references(repo_root),
         &|| check_no_direct_os_clock_or_sleep(repo_root),
         &|| check_verin_domain_backing(repo_root),
