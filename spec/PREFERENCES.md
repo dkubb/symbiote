@@ -1,9 +1,15 @@
 # Symbiote Engineering Preferences
 
-This file records Dan's ratified engineering preferences for `symbiote`.
-Preferences migrate upward into automated Clippy, `xtask verify`, `ast-grep`,
-or Verus gates over time. Every ratified entry carries structured provenance
-(`stratum`, `origin_task`, `enforcement_owner` with explicit `active` or
+This file records Dan's **residual prose** engineering preferences for
+`symbiote` — rules that still carry human judgment, review rubrics, or
+`planned (<TASK-ID>)` gates. Preferences whose enforcement is 100% mechanized
+graduate out of this file into their enforcing tool descriptors (`xtask verify`,
+`Cargo.toml` workspace lints, `.cargo/deny.toml`, and
+`rules/ast-grep/primitive-obsession.yml`) to keep fresh worker context lean.
+Run `cargo xtask preferences [--stratum <L4|L3|L2|L1>]` to inspect the complete
+prose union (`Deterministic Tools U Residual Prose`) grouped by Work Stratum.
+Every residual entry below carries structured provenance (`stratum`,
+`origin_task`, `enforcement_owner` with explicit `active` or
 `planned (<TASK-ID>)` status, and `Revisit when:`), enforced mechanically by
 `cargo xtask verify`.
 
@@ -21,49 +27,6 @@ stratum rubric plus compact hard constraints:
 
 ## 1. Domain Modeling and Verification
 
-- **Verin and Verus first:** Use `verin` (`#[verin::domain]`,
-    `#[verin::closed_set]`, `#[verin::model]`, `verin::verus!`) across the
-    board so domain bounds and cross-field invariants are verified by Verus and
-    cannot drift during design evolution.
-    - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-PETRI` (initial preferences ratification `20f0b849`).
-    - `enforcement_owner`: `xtask verify` (`check_verin_crates_enable_verus`,
-      `check_verus_feature_forwarding`) and `cargo xtask verus` (`active`).
-    - `Revisit when:` `verin` is retired or a stronger proof-carrying domain
-      modeling framework replaces Verus.
-- **Tightest integer and `NonZero*` backing for `#[verin::domain]`:** Always
-    pick the smallest integer width that covers the declared `min..=max` range
-    (for example, `u16` for `0..=65_535` such as `CausalDepth`, `u32` for
-    `0..=1_000_000`), and whenever the domain excludes `0` (`1..=` or
-    `100..=599`), use the matching `NonZero*` inner type (`NonZeroU16`,
-    `NonZeroU32`, `NonZeroU64`, etc.), which `verin` supports natively across
-    Verus, `const_new`, and `proptest`, minimizing representable state space and
-    eliminating `Option<T>` size overhead.
-    - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-MODEL-NONZERO-DOMAINS` (ratified in `04711006`,
-      `6ba08e88`).
-    - `enforcement_owner`: `xtask verify`
-      (`xtask/src/verify_checks/domain_backing.rs::check_verin_domain_backing`)
-      (`active`).
-    - `Revisit when:` `verin` automatically infers minimal integer and
-      `NonZero*` backing types from declared bounds or the active AST check
-      supersedes manual review.
-- **Zero primitive obsession inside the inner system:** Confine raw primitives
-    (`String`, bare integers, raw booleans, raw paths/bytes) to outer system
-    boundaries (ingress/egress wire DTOs, CLI parsing, and syscall/FFI
-    arguments and returns). Once data passes a boundary and is parsed as valid,
-    wrap it in a constrained domain type with a smart constructor (and matching
-    `#[verifier::type_invariant]`) and carry that typed witness inward without
-    unwrapping until egress. Audit via `cargo xtask primitive-audit` (report
-    mode by default, with opt-in `--strict` burn-down mode).
-    - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-AUDIT-VERIN` (ratified in `caf60384`, refined in
-      `T-SDLC-RATCHET-W2`).
-    - `enforcement_owner`: `cargo xtask primitive-audit` report mode and opt-in
-      `--strict` burn-down mode (`active`).
-    - `Revisit when:` all inner crates reach zero findings under
-      `cargo xtask primitive-audit --strict` or a typed compiler lint replaces
-      `ast-grep` scanning.
 - **Verus constraint completeness (`state-space-minimization`):** Apply
     `state-space-minimization` and `state-space-minimization-formal` to every
     data model and function signature. Always specify `requires` when a
@@ -131,16 +94,6 @@ stratum rubric plus compact hard constraints:
       `check_gherkin_no_implementation_leakage`) (`active`).
     - `Revisit when:` behavioral contracts migrate to another executable
       specification format that preserves 100% scenario-to-test binding.
-- **Oracle honesty:** Replay-confluence oracles and fingerprints must compare
-    raw `ExecutionView` outputs directly without local `.sort()` or ad-hoc
-    normalization that masks arrival-order divergence, and must cover every
-    arrival-order-invariant `ExecutionView` accessor.
-    - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-SDLC-RATCHET-W2` (ratified in `53e41ae9`).
-    - `enforcement_owner`: `xtask verify` (`check_no_oracle_fingerprint_sort`)
-      and `crates/symbiote-sim` independent oracles (`active`).
-    - `Revisit when:` `ExecutionView` outputs are canonically ordered by type
-      invariant and proven arrival-order invariant directly in Verus.
 - **Exhaustive enum matching in `symbiote-sim`:** Enforce
     `#![deny(clippy::wildcard_enum_match_arm)]` in `crates/symbiote-sim`
     generators, oracles, scenario runners, and fault injectors so adding any
@@ -155,19 +108,6 @@ stratum rubric plus compact hard constraints:
       `crates/symbiote-sim`) (`active`).
     - `Revisit when:` `crates/symbiote-sim` replaces hand-written dispatch
       matches with generated exhaustive tables.
-- **Mechanical `@DST` contract tags:** Tag observable contract scenarios
-    governed by DST oracles (exit codes, refusal semantics, status or
-    disposition classification, caps and limits, and recovery outcomes) with
-    `@DST` alongside their scenario `@TAG` ID in `spec/features/*.feature`.
-    Any change to a `@DST`-tagged scenario requires updating and verifying the
-    bound `crates/symbiote-sim` oracle in the same task, enforced mechanically
-    by `cargo xtask verify`.
-    - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-VERIFY-DST-FEATURE-TAGS` (ratified in `0e6ece44`).
-    - `enforcement_owner`: `xtask verify` (`check_gherkin_scenario_tag_parity`
-      `@DST` linkage) (`active`).
-    - `Revisit when:` DST oracles are generated directly from Gherkin
-      `.feature` scenarios rather than bound via explicit `@DST` tags.
 - **Shared constructive and bimodal generators:** Place constructive and
     bimodal `proptest` generators behind each owning crate's `proptest` feature
     surface so crate proptests, RTI, and DST share and continuously strengthen
@@ -211,17 +151,6 @@ stratum rubric plus compact hard constraints:
     - `Revisit when:` `cargo xtask coverage` enforces both the fixed-test suite
       and the seed-0 property-test suite independently at 100.00% across all
       four axes in CI.
-- **Common DDD terms:** Prefer standard, well-known names from Petri net theory
-    and event-sourced systems over bespoke terminology. Enforce one canonical
-    term per concept in `spec/GLOSSARY.md` (scoped by architectural layer so
-    mechanical checks avoid false positives on external adapter boundaries).
-    - `stratum`: `L2 Contracts and Data Models`.
-    - `origin_task`: `T-VERIFY-RATCHET` (ratified in `20f0b849`, layer-scoped
-      in `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`).
-    - `enforcement_owner`: `xtask verify` (`check_glossary_forbidden_synonyms`)
-      (`active`).
-    - `Revisit when:` a sentence-level STE and glossary linter replaces
-      token-level synonym checking or domain boundaries are restructured.
 
 ## 2. Architecture and Modularity
 
@@ -239,90 +168,9 @@ stratum rubric plus compact hard constraints:
       `check_crate_tier_dependencies`) and `prose/rubric` (`active`).
     - `Revisit when:` Symbiote stops targeting independently reusable library
       crates or intentionally consolidates its crate DAG.
-- **Strict layer isolation:** Keep Tier 0 libraries (`symbiote-petri`,
-    `symbiote-event-log`, `symbiote-context`) mutually independent and free of
-    harness vocabulary.
-    - `stratum`: `L3 Architecture and Boundaries`.
-    - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`
-      and `T-DOC-ARCHITECTURE-AND-GLOSSARY-SYNC`).
-    - `enforcement_owner`: `xtask verify` (`check_tier0_isolation`,
-      `check_crate_tier_dependencies`) (`active`).
-    - `Revisit when:` Tier 0 crates merge or the layered architecture in
-      `docs/architecture.md` is formally revised.
-- **Injectable I/O and DST seams:** Keep Tiers 0 and 1 pure and Sans-I/O so
-    Deterministic Simulation Testing runs the exact production kernel and
-    scheduler under seeded faults.
-    - `stratum`: `L3 Architecture and Boundaries`.
-    - `origin_task`: `T-RUNTIME` (ratified in `20f0b849`, enforced in
-      `T-VERIFY-PORT-PARITY`).
-    - `enforcement_owner`: `xtask verify` (`check_port_parity`,
-      `check_composition_root_isolation`) and `test/proof` (`active`).
-    - `Revisit when:` deterministic simulation runs inside a deterministic OS
-      hypervisor that removes the need for injectable port traits.
-- **Composition-root isolation for concrete ports:** Maintain a canonical closed
-    manifest of all 19 injectable port traits (`CgroupV2Fs`,
-    `ManagedChildPort`, `ProcessControlPort`, `ProcessRunner`,
-    `ProcessSpawner`, `SpawnedProcess`, `HttpTransport`,
-    `HttpTransportSpawner`, `SpawnedHttpRequest`, `ArtifactStore`,
-    `ClockPort`, `ContextStoreSink`, `DrainWaitPort`, `EventLogStore`,
-    `RuntimeEnv`, `SoftLimitObserver`, `TempIdPort`, `WorkerPort`, `Ranker`,
-    and any future ports) with simulator implementations in
-    `crates/symbiote-sim`. Confine direct construction of concrete real-world
-    implementations (`SystemClock`, `OsTempIdPort`, OS process runners and
-    spawners, HTTP transports, and file-backed stores) to an explicit allowlist
-    of composition roots. Non-root library and application code must accept
-    injected port traits, enforced mechanically by `cargo xtask verify`.
-    Intra-crate internal ports (`OsCgroupV2Fs` confined to `pub(crate)` with a
-    private unit field and private constructor in
-    `crates/symbiote-adapter-cli/src/cgroup.rs`, plus the five spawned-handle
-    concrete ports with private fields and zero public constructors) are
-    enforced directly by `rustc`; cross-crate concrete ports constructed by
-    `apps/symbiote` and `crates/symbiote-sim` cannot be isolated solely via
-    module visibility or sealed tokens because Rust lacks cross-crate friend
-    visibility and Cargo unifies feature flags across workspace members, so
-    `syn`-based scanning in `xtask/src/verify_checks/composition_root/`
-    remains required.
-    - `stratum`: `L3 Architecture and Boundaries`.
-    - `origin_task`: `T-VERIFY-PORT-PARITY` (ratified in `0e6ece44`; visibility
-      and sealed-token trial settled in
-      `T-REFACTOR-XTASK-VISIBILITY-AND-COMPACTION`; `TempIdPort` and
-      `OsTempIdPort` added in `T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT`;
-      `DrainWaitPort` added and `SessionPersistence` / app composition-root
-      injection completed in `T-SEAM-APP-CLOCK-TEMP-ID-AND-DRAIN-WAIT`).
-    - `enforcement_owner`: `type` (intra-crate visibility on `OsCgroupV2Fs` and
-      private handle constructors) and `xtask verify` (`check_port_parity`,
-      `check_composition_root_isolation`) (`active`).
-    - `Revisit when:` Rust adds cross-crate visibility scoping (friend crates)
-      or composition roots absorb all concrete real-world port implementations.
-- **No direct OS clock or sleep calls in library crates:** Production code under
-    `crates/*/src/**` outside `crates/symbiote-runtime/src/clock.rs` must never
-    call or reference `std::time::Instant::now`, `std::time::SystemTime::now`,
-    or `std::thread::sleep` directly; inject `ClockPort` instead so adapters
-    and simulation harnesses remain deterministic without `#[cfg(test)]`
-    clock workarounds.
-    - `stratum`: `L3 Architecture and Boundaries`.
-    - `origin_task`: `T-SEAM-ADAPTER-CLOCK-AND-TEMP-ID-PORT`.
-    - `enforcement_owner`: `xtask verify` (`check_no_direct_os_clock_or_sleep`)
-      (`active`).
-    - `Revisit when:` a workspace-wide Clippy disallowed-methods rule replaces
-      the `syn` AST check across `crates/`.
 
 ## 3. Code Quality and Tooling
 
-- **Zero `unsafe`:** Enforce `#![forbid(unsafe_code)]` everywhere.
-    - `stratum`: `L3 Architecture and Boundaries`.
-    - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`).
-    - `enforcement_owner`: `type` (`#![forbid(unsafe_code)]`) and `xtask verify`
-      (`check_rust_hygiene`, `check_tcb_manifest`) (`active`).
-    - `Revisit when:` a verified FFI or SIMD path proves impossible in safe Rust
-      and receives explicit ratification plus TCB manifest coverage.
-- **Zero Python:** Implement all repo checks and helpers in Rust (`xtask`) or
-    strict POSIX/bash wrappers.
-    - `stratum`: `L3 Architecture and Boundaries`.
-    - `origin_task`: `T-PETRI` (ratified in `20f0b849`, enforced in `f132ec9d`).
-    - `enforcement_owner`: `xtask verify` (`check_no_python`) (`active`).
-    - `Revisit when:` an indispensable verification tool exists only in Python
-      with no viable Rust or POSIX/bash substitute.
 - **Mirror `vs-next` repo baseline:** Use `cargo xtask` router, `mado`
     Markdown linting, strict Clippy (`all`, `pedantic`, no `unwrap`/`expect`/
     `panic`/`todo`/`unimplemented`/`unreachable`), and tiered verification.
@@ -451,21 +299,6 @@ stratum rubric plus compact hard constraints:
       CLI tests) (`active`).
     - `Revisit when:` the `symbiote` alias is retired after deprecation or
       package distribution renames the primary executable.
-- **GitHub Actions lockfile pinning (`actions.lock`) and zero `latest` tags:**
-    Reference external GitHub Actions in `.github/workflows/*.yml` and `.yaml`
-    by explicit version tags (never floating branches or tags such as `@main`,
-    `@master`, or `@latest`) backed by `.github/workflows/actions.lock`
-    (generated with `gh actions-lock` so direct and transitive actions, owner
-    IDs, and repo IDs resolve to immutable `sha1-<40-char-hex>` commit SHAs),
-    and forbid `-latest`/`:latest` runner or container image tags.
-    - `stratum`: `L3 Architecture and Boundaries`.
-    - `origin_task`: `T-CHANGE-GH-ACTIONS-LOCKFILE` (superseded inline SHA +
-      comment pinning from `T-VERIFY-SYN-ESCAPES-AND-BRANCH-COV`).
-    - `enforcement_owner`: `xtask verify` (`check_github_workflows_pinned`) and
-      CI `github/gh-actions-lock@verify/v0.5.1` (`gh actions-lock --verify`)
-      (`active`).
-    - `Revisit when:` GitHub repository rulesets enforce `actions.lock`
-      verification and explicit runner versions natively without `xtask`.
 
 ## 4. Planning and Task Prioritization
 
