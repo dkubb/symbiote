@@ -153,23 +153,38 @@ or Verus gates over time. Every ratified entry carries structured provenance
     - `enforcement_owner`: `prose/rubric` and `test/proof` (`active`).
     - `Revisit when:` a workspace-wide generator registry or custom lint
       mechanically rejects duplicated domain generators outside owning crates.
-- **Deterministic coverage independence (no random-only branches):** Every
-    production line, region, function, and branch required by the strict
-    100.00% 4-axis coverage gate must be covered by deterministic, non-random
-    unit or integration tests rather than depending on randomized `proptest!`
-    sampling (especially small-case `with_cases(N)` blocks that draw discrete
-    branch selectors) or cross-instantiation generic splits. Randomized
-    `proptest!` suites test invariants and shrinking on top of deterministic
-    coverage; they must never be the sole witness keeping `cargo xtask coverage`
-    at zero misses. Verify independence by running `llvm-cov` with
-    `PROPTEST_CASES=1` and excluding `::proptests::` and property test
-    selectors.
-    - `origin_task`: `T-TEST-DETERMINISTIC-COVERAGE-HARDENING`.
-    - `enforcement_owner`: `test/proof` (`cargo xtask coverage` strict 4-axis
-      gate paired with non-proptest coverage audit) and `prose/rubric`
-      (`active`).
-    - `Revisit when:` `cargo xtask coverage` enforces non-proptest deterministic
-      4-axis coverage directly as a built-in CI sub-stage.
+- **Deterministic coverage independence (both suites at 100%):** Both test
+    suites must reach 100.00% across all four axes (regions, functions, lines,
+    and branches) independently, agreeing with
+    `skills/symbiote-sdlc/references/gates.md` Section 4 and RTI's stricter
+    per-function check (`cargo xtask rti`, which grades every public function
+    independently against its own unit tests and its own property tests):
+    1. **Fixed tests (unit + integration)** must reach 100.00% on all four axes
+       with all property tests excluded.
+    1. **Property tests** must reach 100.00% on all four axes with all fixed
+       tests excluded, measured deterministically with `PROPTEST_RNG_SEED=0`
+       and each test's committed iteration count (`with_cases(N)`). If a
+       property test needs more iterations to cover its target code, raise its
+       committed count or improve its generator. Every property must check real
+       behavior rather than only executing lines.
+    1. **No cross-suite incidental coverage:** Neither suite may rely on
+       incidental coverage from the other; the combined coverage number is not
+       evidence for either suite.
+    1. **Seed 0 is strictly for coverage measurement:** Keep random seeds in
+       normal test runs (`cargo xtask test`, `cargo xtask ci`) so property
+       tests continue discovering new bugs.
+    - `origin_task`: `T-TEST-DETERMINISTIC-COVERAGE-HARDENING` (corrected in
+      `T-DOC-PER-SUITE-COVERAGE-PREFERENCES`).
+    - `enforcement_owner`: `cargo xtask coverage` combined-suite 100.00% 4-axis
+      gate (`active`, combined suite only today), per-function `cargo xtask rti`
+      (`active`), `prose/rubric` (`active`), per-suite `cargo xtask coverage`
+      modes (`planned (T-EFF-XTASK-PER-SUITE-COVERAGE)`), fixed-suite 100.00%
+      CI enforcement (`planned (T-CI-ENFORCE-FIXED-SUITE-COVERAGE)`), and
+      property-suite seed-0 floor and 100.00% burndown
+      (`planned (T-TEST-PROPERTY-COVERAGE-100-BURNDOWN)`).
+    - `Revisit when:` `cargo xtask coverage` enforces both the fixed-test suite
+      and the seed-0 property-test suite independently at 100.00% across all
+      four axes in CI.
 - **Common DDD terms:** Prefer standard, well-known names from Petri net theory
     and event-sourced systems over bespoke terminology. Enforce one canonical
     term per concept in `spec/GLOSSARY.md` (scoped by architectural layer so
