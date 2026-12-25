@@ -329,5 +329,401 @@ mod parse_plan_yaml {
             );
             prop_assert!(is_expected);
         }
+
+        #[test]
+        fn document_structure_line_endings_and_task_schema_invariants_hold(
+            eol_idx in 0usize..3,
+            with_doc_start in any::<bool>(),
+            with_doc_end in any::<bool>(),
+            use_block_dash in any::<bool>(),
+            oid_len_64 in any::<bool>(),
+            id_num in 1u16..200,
+        ) {
+            let eol = ["\n", "\r\n", "\r"][eol_idx];
+            let oid = if oid_len_64 {
+                "0123456789abcdef".repeat(4)
+            } else {
+                "0123456789abcdef0123456789abcdef01234567".to_owned()
+            };
+            let mut doc = String::new();
+            if with_doc_start {
+                doc.push_str("--- # start comment");
+                doc.push_str(eol);
+            }
+            doc.push_str("tasks:");
+            doc.push_str(eol);
+            if use_block_dash {
+                let _ = write!(
+                    doc,
+                    "- # inline comment{eol}  id: T-{id_num}{eol}  title: Title {id_num}{eol}  status: active{eol}"
+                );
+            } else {
+                let _ = write!(
+                    doc,
+                    "- id: T-{id_num}{eol}  title: Title {id_num}{eol}  status: active{eol}"
+                );
+            }
+            let _ = write!(
+                doc,
+                "  description: Some desc{eol}  git_branch: dkubb/add/t-{id_num}{eol}  git_worktree_path: /tmp/wt-{id_num}{eol}  assignee: agent-{id_num}{eol}  error: err note{eol}  evidence: ev note{eol}  evidence_waived: waiver{eol}  git_base_revision: {oid}{eol}  git_head_revision: {oid}{eol}"
+            );
+            if with_doc_end {
+                doc.push_str("... # end comment");
+                doc.push_str(eol);
+            }
+
+            let yaml_obj = PlanYaml::try_new(doc.clone());
+            prop_assert!(yaml_obj.is_ok());
+            if let Ok(yaml_obj) = yaml_obj {
+                let parsed = crate::graph::TaskGraph::from_yaml(&yaml_obj);
+                prop_assert!(parsed.is_ok());
+                let via_from_str = doc.parse::<crate::graph::TaskGraph>();
+                prop_assert_eq!(&via_from_str, &parsed);
+                if let Ok(g) = parsed {
+                    prop_assert_eq!(g.len(), 1);
+                    let t = &g.tasks()[0];
+                    prop_assert_eq!(t.status(), TaskStatus::Active);
+                    prop_assert!(t.description().is_some());
+                    prop_assert!(t.git_branch().is_some());
+                    prop_assert!(t.git_worktree_path().is_some());
+                    prop_assert!(t.assignee().is_some());
+                }
+            }
+
+            // Empty tasks forms: `tasks: []`, `tasks:\n`, `tasks:\n...\n`.
+            for empty_doc in ["tasks: []\n", "tasks:\n", "tasks:\n...\n"] {
+                let parsed = parse_str(empty_doc);
+                prop_assert!(parsed.is_ok_and(|g| g.is_empty()));
+            }
+
+            // Top-level & document structural errors:
+            prop_assert!(parse_str("tasks:\n- id:\tT-1\n  title:\tHi\n  status:\tpending\n").is_ok());
+            assert!(matches!("".parse::<crate::graph::TaskGraph>(), Err(PlanParseError::InvalidYamlDocument(_))));
+            assert!(matches!(parse_str("# only comment\n"), Err(PlanParseError::MissingTasksSection)));
+            assert!(matches!(parse_str("\ttasks: []\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("  tasks: []\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("other: []\n"), Err(PlanParseError::UnknownTopLevelKey { .. })));
+            assert!(matches!(parse_str("tasks: scalar\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\nnot-a-dash\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n  not-a-dash\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\nfoo:bar\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n-x: 1\n"), Err(PlanParseError::UnknownTopLevelKey { .. })));
+            assert!(matches!(parse_str("tasks:\ntasks: []\n"), Err(PlanParseError::DuplicateTopLevelKey { .. })));
+            assert!(matches!(parse_str("tasks:\nother: 1\n"), Err(PlanParseError::UnknownTopLevelKey { .. })));
+            assert!(matches!(parse_str("tasks: []\ntasks: []\n"), Err(PlanParseError::DuplicateTopLevelKey { .. })));
+            assert!(matches!(parse_str("tasks: []\nother: []\n"), Err(PlanParseError::UnknownTopLevelKey { .. })));
+            assert!(matches!(parse_str("tasks: []\n\textra: 1\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks: []\n  indented\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n  - id: T-1\n    title: T\n    status: pending\nother: 1\n"), Err(PlanParseError::UnknownTopLevelKey { .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  indented-not-kv\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n...bad\n"), Err(PlanParseError::YamlSyntax { .. })));
+
+            // Task mapping errors: missing required fields, unknown/duplicate fields, bad k:v, inconsistent indent, tabs.
+            assert!(matches!(parse_str("tasks:\n- title: A\n  status: pending\n"), Err(PlanParseError::MissingRequiredField { field: "id", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  status: pending\n"), Err(PlanParseError::MissingRequiredField { field: "title", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n"), Err(PlanParseError::MissingRequiredField { field: "status", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  bogus: 1\n"), Err(PlanParseError::UnknownTaskField { .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  id: B\n  title: A\n  status: pending\n"), Err(PlanParseError::DuplicateField { .. })));
+            assert!(matches!(parse_str("tasks:\n- : value\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n- id:A\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n-\tid: A\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n- id: 'A'\n\ttitle: A\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n- id: 'A'\n   title: A\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  decision:\n    answer: 'Yes'\n     decision_maker: Dan\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n\t- id: A\n"), Err(PlanParseError::YamlSyntax { .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  id: null\n"), Err(PlanParseError::DuplicateField { .. })));
+
+            // Invalid domain values on required & optional fields:
+            assert!(matches!(parse_str("tasks:\n- id: null\n  title: A\n  status: pending\n"), Err(PlanParseError::InvalidFieldValue { field: "id", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: 'bad id'\n  title: A\n  status: pending\n"), Err(PlanParseError::InvalidFieldValue { field: "id", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: '   '\n  status: pending\n"), Err(PlanParseError::InvalidFieldValue { field: "title", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: null\n"), Err(PlanParseError::InvalidFieldValue { field: "status", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: bogus\n"), Err(PlanParseError::InvalidFieldValue { field: "status", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  description: '   '\n"), Err(PlanParseError::InvalidFieldValue { field: "description", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  git_branch: '   '\n"), Err(PlanParseError::InvalidFieldValue { field: "git_branch", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  git_worktree_path: '   '\n"), Err(PlanParseError::InvalidFieldValue { field: "git_worktree_path", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  assignee: '   '\n"), Err(PlanParseError::InvalidFieldValue { field: "assignee", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  error: '   '\n"), Err(PlanParseError::InvalidFieldValue { field: "error", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  git_base_revision: not-a-sha\n"), Err(PlanParseError::InvalidFieldValue { field: "git_base_revision", .. })));
+            assert!(matches!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  git_head_revision: 0123456789abcdef0123456789abcdef0123456Z\n"), Err(PlanParseError::InvalidFieldValue { field: "git_head_revision", .. })));
+        }
+
+        #[test]
+        fn plain_quoted_and_block_scalars_enforce_yaml_folding_escaping_and_error_laws(
+            blank_count in 0usize..=2,
+            block_style_idx in 0usize..6,
+            word in "[a-zA-Z0-9]{1,8}",
+        ) {
+            let blanks = "\n".repeat(blank_count);
+
+            // 1) Next-line indented scalar & plain multiline continuation (with 0 and >=1 blanks, inline comment, doc marker stop).
+            let plain_yaml = alloc::format!(
+                "tasks:\n- id: T-1\n  title:\n    {word}\n  status: pending # comment\n  description:\n    line1\n{blanks}    line2 # stop\n- id: T-2\n  title: Second\n  status: pending\n  description:\n...\n"
+            );
+            let parsed_plain = parse_str(&plain_yaml);
+            prop_assert!(parsed_plain.is_ok());
+            if let Ok(g) = parsed_plain {
+                prop_assert_eq!(g.len(), 2);
+                let expected_desc = if blank_count == 0 {
+                    "line1 line2".to_owned()
+                } else {
+                    alloc::format!("line1{blanks}line2")
+                };
+                prop_assert_eq!(
+                    g.tasks()[0].description().map(crate::domain::TaskDescription::as_str),
+                    Some(expected_desc.as_str())
+                );
+                prop_assert_eq!(g.tasks()[1].description(), None);
+            }
+            // Plain continuation ending at EOF, `---`, `# comment`, non-ws `:`/`#`, empty-scalar lookahead, and rejections:
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: a:b C#dev\n  status: pending\n  description: # comment only\n  assignee: bob\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description:").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n    world").is_err() || parse_str("tasks:\n- id: T-1\n  title: Hello\n    world\n  status: pending\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start\n    # comment stops plain\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start\n  git_branch: br\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: Hello\n  status: pending\n  description: start").is_ok());
+            for bad_plain in [
+                "tasks:\n- id: T-1\n  title: [bad\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: - bad\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: foo: bar\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: foo:\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: foo\n    bar: baz\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: start\n---\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: start\n\tcont\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description:\n---\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description:\n\tval\n",
+            ] {
+                assert!(matches!(parse_str(bad_plain), Err(PlanParseError::YamlSyntax { .. })));
+            }
+
+            // 2) Block scalars: |, |-, |+, >, >-, >+, explicit indent, leading/interior/trailing blanks,
+            //    more-indented folded lines, tab after base_indent, dedent `#` comment, dedent field, empty block, and error cases!
+            let headers = ["|", "|-", "|+", ">", ">-", ">+"];
+            let hdr = headers[block_style_idx];
+            let block_yaml = alloc::format!(
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: {hdr}\n\n    alpha\n{blanks}    beta\n      indented\n    \twith_tab\n      \n    gamma\n\n  # dedent comment terminates block\n  git_branch: br\n"
+            );
+            let parsed_block = parse_str(&block_yaml);
+            prop_assert!(parsed_block.is_ok());
+            // Explicit indent `|2`, dedented non-comment field, and empty block scalar `|`:
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |2\n      lead\n    body\n  assignee: bob\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: >\n    \n    first\n      more\n\n    after\n").is_ok());
+            assert!(matches!(parse_str("tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |\n"), Err(PlanParseError::InvalidFieldValue { field: "description", .. })));
+            for bad_block in [
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |0\n    a\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |--\n    a\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |++\n    a\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |23\n    a\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |2\n   less\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |\n      \n    less\n",
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: |\n   \tbad\n",
+            ] {
+                assert!(matches!(parse_str(bad_block), Err(PlanParseError::YamlSyntax { .. })));
+            }
+
+            // 3) Single-quoted multiline (trailing space+tab trimmed, blanks folded) + trailing comment + errors!
+            let sq_yaml = alloc::format!(
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: 'part1 \t\n{blanks}    part2''s' # ok\n"
+            );
+            prop_assert!(parse_str(&sq_yaml).is_ok());
+            for bad_sq in [
+                "tasks:\n- id: T-1\n  title: 'unterminated\n",
+                "tasks:\n- id: T-1\n  title: 'unterminated\n...\n",
+                "tasks:\n- id: T-1\n  title: 'unterminated\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: 'a\n\tb'\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: 'ok'extra\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: 'ok'#nospace\n  status: pending\n",
+            ] {
+                assert!(matches!(parse_str(bad_sq), Err(PlanParseError::YamlSyntax { .. })));
+            }
+
+            // 4) Double-quoted: ALL escapes (\", \\, \/, \n, \r, \t, \uXXXX, \UXXXXXXXX), escaped break + blanks,
+            //    unescaped multiline with trailing ws, trailing comment, and all syntax errors!
+            let dq_yaml = alloc::format!(
+                "tasks:\n- id: T-1\n  title: T\n  status: pending\n  description: \"a\\\"b\\\\c\\/d\\ne\\rf\\tg\\u0041\\U00000042 \\\n{blanks}    cont  \n{blanks}    end\" # ok\n"
+            );
+            prop_assert!(parse_str(&dq_yaml).is_ok());
+            for bad_dq in [
+                "tasks:\n- id: T-1\n  title: \"\\x\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\u12\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\u12ZZ\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\U12ZZ\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"\\uD800\"\n  status: pending\n",
+                "tasks:\n- id: T-1\n  title: \"unterminated\n",
+                "tasks:\n- id: T-1\n  title: \"unterminated\\\n",
+                "tasks:\n- id: T-1\n  title: \"unterminated\n---\n",
+                "tasks:\n- id: T-1\n  title: \"ok\"extra\n  status: pending\n",
+            ] {
+                assert!(matches!(parse_str(bad_dq), Err(PlanParseError::YamlSyntax { .. })));
+            }
+        }
+
+        #[test]
+        fn depends_on_and_git_prerequisites_enforce_all_sequence_and_schema_laws(
+            prereq_count in 1usize..=3,
+            inline_prereq in any::<bool>(),
+            same_indent_seq in any::<bool>(),
+        ) {
+            let oid = "0123456789abcdef0123456789abcdef01234567";
+            let seq_pad = if same_indent_seq { "  " } else { "    " };
+            let entry_pad = if same_indent_seq { "    " } else { "      " };
+
+            // Valid depends_on (empty flow, quoted flow, comments in flow, block with same/deeper indent) + git_prerequisites!
+            let mut yaml = String::from("tasks:\n");
+            for i in 0..prereq_count {
+                let _ = writeln!(yaml, "- id: P-{i}\n  title: P {i}\n  status: completed\n  git_prerequisites: []");
+            }
+            yaml.push_str("- id: T-MAIN\n  title: Main\n  status: pending\n  depends_on:\n");
+            for i in 0..prereq_count {
+                let _ = writeln!(yaml, "{seq_pad}- P-{i}");
+            }
+            yaml.push_str("  git_prerequisites:\n");
+            for i in 0..prereq_count {
+                if inline_prereq {
+                    let _ = writeln!(
+                        yaml,
+                        "{seq_pad}- id: P-{i}\n{entry_pad}revision: {oid}\n{entry_pad}first_consumer: {oid}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        yaml,
+                        "{seq_pad}-\n{entry_pad}id: P-{i}\n{entry_pad}revision: {oid}\n{entry_pad}first_consumer: {oid}"
+                    );
+                }
+            }
+            let parsed = parse_str(&yaml);
+            prop_assert!(parsed.is_ok());
+
+            // Flow depends_on variants: empty `[]`, single/double quoted items, inline comments, trailing comment.
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [] # empty\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n- id: B\n  title: B\n  status: pending\n  depends_on: ['A', # c\n    \"A\" ] # ok\n").is_err()); // dup dep after clean parse
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n- id: B\n  title: B\n  status: pending\n  depends_on: [ A # comment\n    ]\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n...\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n- id: B\n  title: B\n  status: pending\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n...\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n- id: B\n  title: B\n  status: pending\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n  assignee: bob\n").is_ok());
+            prop_assert!(parse_str("tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: P-1\n      revision: 0123456789abcdef0123456789abcdef01234567\n      first_consumer: 0123456789abcdef0123456789abcdef01234567\n...\n").is_ok());
+
+            // depends_on error paths:
+            for bad_dep_syntax in [
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: scalar\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n\t- B\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n    not-a-dash\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n    - 'B'\n      - 'C'\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n    - B\n    not-a-dash\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A\n...\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A\n---\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A,\n\tB]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A\n  assignee: x\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: []extra\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A]extra\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [, A]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [[A]]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A{B}]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [!A]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A: B]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: ['unterminated]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [\"\\x\"]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: ['A' 'B']\n",
+            ] {
+                assert!(matches!(parse_str(bad_dep_syntax), Err(PlanParseError::YamlSyntax { .. })));
+            }
+            for bad_dep_val in [
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [null]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: ['bad id']\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [\"bad id\"]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [#x]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on: [A#B]\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n    - null\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n    - 'bad id'\n",
+            ] {
+                assert!(matches!(
+                    parse_str(bad_dep_val),
+                    Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+                ));
+            }
+
+            // git_prerequisites error paths:
+            for bad_gp_syntax in [
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites: scalar\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n\t- id: P-1\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    not-a-dash\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    -\tid: P-1\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - not_a_kv\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: 'P-1'\n\trevision: 0123456789abcdef0123456789abcdef01234567\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: 'P-1'\n      revision: 0123456789abcdef0123456789abcdef01234567\n      first_consumer: 0123456789abcdef0123456789abcdef01234567\n   - id: 'P-2'\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: 'P-1'\n      revision: 0123456789abcdef0123456789abcdef01234567\n      first_consumer: 0123456789abcdef0123456789abcdef01234567\n    not-a-dash\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: 'P-1'\n       revision: 0123456789abcdef0123456789abcdef01234567\n",
+            ] {
+                assert!(matches!(parse_str(bad_gp_syntax), Err(PlanParseError::YamlSyntax { .. })));
+            }
+            for bad_gp_val in [
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: null\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: P-1\n      revision: 0123456789abcdef0123456789abcdef01234567\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: P-1\n      revision: 0123456789abcdef0123456789abcdef01234567\n      first_consumer: 0123456789abcdef0123456789abcdef01234567\n      extra: 1\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: P-1\n      id: P-2\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: 'bad id'\n      revision: 0123456789abcdef0123456789abcdef01234567\n      first_consumer: 0123456789abcdef0123456789abcdef01234567\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: P-1\n      revision: 0123456789abcdef0123456789abcdef01234567\n      first_consumer: 0123456789abcdef0123456789abcdef01234567\n    - id: P-1\n      revision: 0123456789abcdef0123456789abcdef01234567\n      first_consumer: 0123456789abcdef0123456789abcdef01234567\n",
+                "tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n    - id: P-1\n      revision: bad\n      first_consumer: 0123456789abcdef0123456789abcdef01234567\n",
+            ] {
+                assert!(matches!(
+                    parse_str(bad_gp_val),
+                    Err(PlanParseError::InvalidFieldValue { field: "git_prerequisites", .. })
+                ));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn oversized_document_task_count_and_git_prereq_caps_fail_closed(
+            extra in 1usize..=2,
+        ) {
+            // > MAX_PLAN_YAML_BYTES via FromStr:
+            let huge = "a".repeat(crate::domain::MAX_PLAN_YAML_BYTES + extra);
+            let is_huge_err = matches!(
+                huge.parse::<crate::graph::TaskGraph>(),
+                Err(PlanParseError::InvalidYamlDocument(_))
+            );
+            prop_assert!(is_huge_err);
+
+            // > MAX_PLAN_TASKS in YAML:
+            let mut many_tasks = String::from("tasks:\n");
+            for i in 0..=crate::domain::MAX_PLAN_TASKS {
+                let _ = writeln!(many_tasks, "- id: T-{i}\n  title: T {i}\n  status: pending");
+            }
+            let is_too_many = matches!(
+                parse_str(&many_tasks),
+                Err(PlanParseError::InvalidGraph(crate::graph::TaskGraphError::TooManyTasks { .. }))
+            );
+            prop_assert!(is_too_many);
+
+            // > MAX_DEPENDS_PER_TASK in block depends_on:
+            let mut many_deps = String::from("tasks:\n- id: A\n  title: A\n  status: pending\n  depends_on:\n");
+            for i in 0..=crate::domain::MAX_DEPENDS_PER_TASK {
+                let _ = writeln!(many_deps, "    - D-{i}");
+            }
+            let is_too_many_deps = matches!(
+                parse_str(&many_deps),
+                Err(PlanParseError::InvalidFieldValue { field: "depends_on", .. })
+            );
+            prop_assert!(is_too_many_deps);
+
+            // > MAX_DEPENDS_PER_TASK in git_prerequisites:
+            let oid = "0123456789abcdef0123456789abcdef01234567";
+            let mut many_gp = String::from("tasks:\n- id: A\n  title: A\n  status: pending\n  git_prerequisites:\n");
+            for i in 0..=crate::domain::MAX_DEPENDS_PER_TASK {
+                let _ = writeln!(many_gp, "    - id: P-{i}\n      revision: {oid}\n      first_consumer: {oid}");
+            }
+            let is_too_many_gp = matches!(
+                parse_str(&many_gp),
+                Err(PlanParseError::InvalidFieldValue { field: "git_prerequisites", .. })
+            );
+            prop_assert!(is_too_many_gp);
+        }
     }
 }

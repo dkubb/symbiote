@@ -294,3 +294,357 @@ mod gate_loop {
         }
     }
 }
+
+mod binding_and_compile_error_laws {
+    use alloc::format;
+    use alloc::string::ToString;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::str::FromStr;
+
+    use proptest::prelude::*;
+    use symbiote_kernel::CapabilityId;
+    use symbiote_petri::{MAX_INPUT_PORTS, MAX_OUTPUT_PLACES, TransitionId};
+
+    use crate::compile::{
+        BoundGate, BoundGatePass, BoundTask, CompileError, JoinedLeaves, TaskBinding,
+        TaskBindingBody, TaskBindingError,
+    };
+    use crate::domain::{
+        CAP_PLAN_FORK, CAP_PLAN_JOIN, FIRST_GATE_CAPABILITY_ID, FIRST_GATE_PASS_CAPABILITY_ID,
+        FIRST_TASK_CAPABILITY_ID, LAST_GATE_CAPABILITY_ID, LAST_GATE_PASS_CAPABILITY_ID,
+        MAX_DEPENDS_PER_TASK, MaxTaskTries, PlanFilter, PlanStepKind, PlanTask, TaskAssignee,
+        TaskAttempt, TaskBranch, TaskDescription, TaskId, TaskStatus, TaskTitle, TaskTryNumber,
+        TaskWorktreePath,
+    };
+    use crate::graph::TaskGraph;
+
+    proptest! {
+        #[test]
+        fn bound_roles_accessors_serde_and_error_laws_hold(
+            gate_cap_raw in prop_oneof![
+                1u16..FIRST_GATE_CAPABILITY_ID,
+                FIRST_GATE_CAPABILITY_ID..=LAST_GATE_CAPABILITY_ID,
+                (LAST_GATE_CAPABILITY_ID + 1)..=(LAST_GATE_CAPABILITY_ID + 32),
+            ],
+            pass_cap_raw in prop_oneof![
+                1u16..FIRST_GATE_PASS_CAPABILITY_ID,
+                FIRST_GATE_PASS_CAPABILITY_ID..=LAST_GATE_PASS_CAPABILITY_ID,
+                (LAST_GATE_PASS_CAPABILITY_ID + 1)..=(LAST_GATE_PASS_CAPABILITY_ID + 32),
+            ],
+            leaf_count in 0usize..=4,
+        ) {
+            let checked = (|| -> Option<()> {
+                let t1 = TransitionId::const_new::<1>();
+                let tid = TaskId::from_str("T-1").ok()?;
+                let tid2 = TaskId::from_str("T-2").ok()?;
+                let title = TaskTitle::from_str("Main").ok()?;
+                let desc = TaskDescription::from_str("Desc").ok()?;
+                let branch = TaskBranch::from_str("dkubb/add/t1").ok()?;
+                let wt = TaskWorktreePath::from_str("/tmp/wt").ok()?;
+                let who = TaskAssignee::from_str("agent").ok()?;
+                let att = TaskAttempt::try_new(TaskTryNumber::FIRST, MaxTaskTries::DEFAULT).ok()?;
+
+                // BoundGate range invariant.
+                let g_cap = CapabilityId::try_from_u16(gate_cap_raw)?;
+                let g_res = BoundGate::try_new(g_cap, tid.clone(), att);
+                let g_in_range = (FIRST_GATE_CAPABILITY_ID..=LAST_GATE_CAPABILITY_ID).contains(&gate_cap_raw);
+                assert_eq!(g_res.is_ok(), g_in_range);
+                if let Err(err) = g_res {
+                    assert_eq!(err, TaskBindingError::GateCapabilityOutOfRange(g_cap));
+                }
+
+                // BoundGatePass range invariant.
+                let p_cap = CapabilityId::try_from_u16(pass_cap_raw)?;
+                let p_res = BoundGatePass::try_new(p_cap, tid.clone(), att);
+                let p_in_range = (FIRST_GATE_PASS_CAPABILITY_ID..=LAST_GATE_PASS_CAPABILITY_ID).contains(&pass_cap_raw);
+                assert_eq!(p_res.is_ok(), p_in_range);
+                if let Err(err) = p_res {
+                    assert_eq!(err, TaskBindingError::GatePassCapabilityOutOfRange(p_cap));
+                }
+
+                // JoinedLeaves validation + Deref.
+                let mut leaves_vec = Vec::with_capacity(leaf_count);
+                for i in 0..leaf_count {
+                    leaves_vec.push(TaskId::from_str(&format!("L-{i}")).ok()?);
+                }
+                let jl_res = JoinedLeaves::try_new(leaves_vec);
+                assert_eq!(jl_res.is_ok(), leaf_count >= 2);
+                if let Ok(jl) = jl_res {
+                    assert_eq!(&*jl, jl.as_slice());
+                }
+                assert!(matches!(
+                    JoinedLeaves::try_new(vec![tid.clone(), tid.clone()]),
+                    Err(TaskBindingError::DuplicateDependency(_))
+                ));
+                let over_leaves: Vec<TaskId> = (0..=MAX_INPUT_PORTS)
+                    .filter_map(|i| TaskId::from_str(&format!("OV-{i}")).ok())
+                    .collect();
+                assert!(matches!(
+                    JoinedLeaves::try_new(over_leaves),
+                    Err(TaskBindingError::TooManyJoinedLeaves { .. })
+                ));
+
+                // BoundTask validation errors: TooManyDependencies, SelfDependency, DuplicateDependency.
+                let task_cap = CapabilityId::try_from_u16(FIRST_TASK_CAPABILITY_ID)?;
+                let over_deps: Vec<TaskId> = (0..=MAX_DEPENDS_PER_TASK)
+                    .filter_map(|i| TaskId::from_str(&format!("D-{i}")).ok())
+                    .collect();
+                let t_over = PlanTask::new(tid.clone(), title.clone(), TaskStatus::Pending)
+                    .with_depends_on(over_deps);
+                assert!(matches!(
+                    BoundTask::try_from_plan_task(task_cap, &t_over),
+                    Err(TaskBindingError::TooManyDependencies { .. })
+                ));
+                let t_self = PlanTask::new(tid.clone(), title.clone(), TaskStatus::Pending)
+                    .with_depends_on(vec![tid.clone()]);
+                assert!(matches!(
+                    BoundTask::try_from_plan_task(task_cap, &t_self),
+                    Err(TaskBindingError::SelfDependency(_))
+                ));
+                let t_dup = PlanTask::new(tid.clone(), title.clone(), TaskStatus::Pending)
+                    .with_depends_on(vec![tid2.clone(), tid2.clone()]);
+                assert!(matches!(
+                    BoundTask::try_from_plan_task(task_cap, &t_dup),
+                    Err(TaskBindingError::DuplicateDependency(_))
+                ));
+
+                // Full TaskBinding accessors + serde round-trip across ALL 5 variants!
+                let full_plan_task = PlanTask::new(tid.clone(), title, TaskStatus::Active)
+                    .with_description(desc)
+                    .with_depends_on(vec![tid2.clone()])
+                    .with_git_branch(branch)
+                    .with_git_worktree_path(wt)
+                    .with_assignee(who);
+                let bt = BoundTask::try_from_plan_task(task_cap, &full_plan_task)
+                    .ok()?
+                    .with_attempt(att);
+                let bg = BoundGate::try_new(
+                    CapabilityId::try_from_u16(FIRST_GATE_CAPABILITY_ID)?,
+                    tid.clone(),
+                    att,
+                )
+                .ok()?;
+                let bgp = BoundGatePass::try_new(
+                    CapabilityId::try_from_u16(FIRST_GATE_PASS_CAPABILITY_ID)?,
+                    tid.clone(),
+                    att,
+                )
+                .ok()?;
+                let jl_ok = JoinedLeaves::try_new(vec![tid, tid2]).ok()?;
+
+                let b_fork = TaskBinding::plan_fork(t1);
+                let b_task = TaskBinding::for_task(t1, bt);
+                let b_gate = TaskBinding::for_gate(t1, bg);
+                let b_pass = TaskBinding::for_gate_pass(t1, bgp);
+                let b_join = TaskBinding::plan_join(t1, jl_ok);
+
+                assert!(matches!(b_fork.body(), TaskBindingBody::PlanFork));
+                assert_eq!(b_fork.kind(), PlanStepKind::PlanFork);
+                assert_eq!(b_fork.capability_id(), CAP_PLAN_FORK);
+                assert!(b_fork.task().is_none() && b_fork.gate().is_none() && b_fork.gate_pass().is_none());
+                assert!(b_fork.attempt().is_none() && b_fork.task_id().is_none() && b_fork.title().is_none());
+                assert!(b_fork.description().is_none() && b_fork.status().is_none());
+                assert_eq!(b_fork.depends_on().len(), 0);
+                assert!(b_fork.git_branch().is_none() && b_fork.git_worktree_path().is_none() && b_fork.assignee().is_none());
+
+                assert!(b_task.task().is_some() && b_task.gate().is_none() && b_task.gate_pass().is_none());
+                assert_eq!(b_task.attempt(), Some(att));
+                assert!(b_task.title().is_some() && b_task.description().is_some());
+                assert_eq!(b_task.status(), Some(TaskStatus::Active));
+                assert!(b_task.git_branch().is_some() && b_task.git_worktree_path().is_some() && b_task.assignee().is_some());
+
+                assert!(b_gate.task().is_none() && b_gate.gate().is_some() && b_gate.gate_pass().is_none());
+                assert_eq!(b_gate.attempt(), Some(att));
+                assert_eq!(b_gate.depends_on().len(), 0);
+
+                assert!(b_pass.task().is_none() && b_pass.gate().is_none() && b_pass.gate_pass().is_some());
+                assert_eq!(b_pass.attempt(), Some(att));
+                assert_eq!(b_pass.depends_on().len(), 0);
+
+                assert_eq!(b_join.capability_id(), CAP_PLAN_JOIN);
+                assert_eq!(b_join.depends_on().len(), 2);
+
+                #[cfg(feature = "serde")]
+                {
+                    for binding in [&b_fork, &b_task, &b_gate, &b_pass, &b_join] {
+                        let json = serde_json::to_string(binding).ok()?;
+                        let decoded = serde_json::from_str::<TaskBinding>(&json).ok()?;
+                        assert_eq!(&decoded, binding);
+                    }
+                    // Invalid synthetic capabilities & out-of-range gate/pass caps on Deserialize:
+                    let bad_fork = "{\"kind\":\"plan_fork\",\"capability_id\":2,\"transition_id\":1}";
+                    let bad_join = "{\"kind\":\"plan_join\",\"capability_id\":1,\"transition_id\":1,\"depends_on\":[\"A\",\"B\"]}";
+                    let bad_join_leaves = "{\"kind\":\"plan_join\",\"capability_id\":2,\"transition_id\":1,\"depends_on\":[\"A\"]}";
+                    let bad_task_cap = "{\"kind\":\"task\",\"capability_id\":1,\"transition_id\":1,\"task_id\":\"A\",\"title\":\"A\",\"status\":\"pending\"}";
+                    let bad_gate = "{\"kind\":\"gate\",\"capability_id\":1,\"transition_id\":1,\"task_id\":\"A\",\"attempt\":{\"try_number\":1,\"max_tries\":1}}";
+                    let bad_pass = "{\"kind\":\"gate_pass\",\"capability_id\":1,\"transition_id\":1,\"task_id\":\"A\",\"attempt\":{\"try_number\":1,\"max_tries\":1}}";
+                    assert!(serde_json::from_str::<TaskBinding>("{}").is_err());
+                    assert!(serde_json::from_str::<TaskBinding>(bad_fork).is_err());
+                    assert!(serde_json::from_str::<TaskBinding>(bad_join).is_err());
+                    assert!(serde_json::from_str::<TaskBinding>(bad_join_leaves).is_err());
+                    assert!(serde_json::from_str::<TaskBinding>(bad_task_cap).is_err());
+                    assert!(serde_json::from_str::<TaskBinding>(bad_gate).is_err());
+                    assert!(serde_json::from_str::<TaskBinding>(bad_pass).is_err());
+                }
+
+                // assemble_compiled_plan propagates Transition, PetriNet, and WorkflowNet errors.
+                let chain = TaskGraph::try_new(vec![
+                    PlanTask::new(TaskId::from_str("A").ok()?, TaskTitle::from_str("A").ok()?, TaskStatus::Pending),
+                    PlanTask::new(TaskId::from_str("B").ok()?, TaskTitle::from_str("B").ok()?, TaskStatus::Pending)
+                        .with_depends_on(vec![TaskId::from_str("A").ok()?]),
+                ])
+                .ok()?;
+                let links = chain.connections();
+                let size = crate::compile::size_subgraph(&chain, &links, PlanFilter::All).ok()?;
+                let assemble_with = |damage: fn(&mut crate::compile::WiredSteps)| {
+                    let mut wired =
+                        crate::compile::connect_wires(crate::compile::list_wires(&chain, &links, size), size.transitions());
+                    damage(&mut wired);
+                    let bodies = crate::compile::list_bodies(&chain, &links, size);
+                    crate::compile::assemble_compiled_plan(
+                        PlanFilter::All,
+                        &chain,
+                        size.has_fork(),
+                        size.has_join(),
+                        None,
+                        wired,
+                        bodies,
+                    )
+                };
+                assert!(matches!(
+                    assemble_with(|w| w.inputs[1].clear()),
+                    Err(CompileError::Transition(_))
+                ));
+                assert!(matches!(
+                    assemble_with(|w| w.places = symbiote_petri::DensePlaces::with_interior(0)),
+                    Err(CompileError::PetriNet(_))
+                ));
+                assert!(matches!(
+                    assemble_with(|w| w.outputs[1].push(w.places.entry())),
+                    Err(CompileError::WorkflowNet(_))
+                ));
+
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn compile_error_limits_display_and_compiled_plan_accessors_hold(
+            max_tries_raw in 1u8..=3,
+        ) {
+            let checked = (|| -> Option<()> {
+                let mt = MaxTaskTries::try_from_u8(max_tries_raw)?;
+                let mk = |name: &str, status: TaskStatus, deps: Vec<TaskId>| -> Option<PlanTask> {
+                    Some(
+                        PlanTask::new(
+                            TaskId::from_str(name).ok()?,
+                            TaskTitle::from_str(name).ok()?,
+                            status,
+                        )
+                        .with_depends_on(deps),
+                    )
+                };
+
+                // 1) EmptySubgraph in both Direct and GateLoop.
+                let g_done = TaskGraph::try_new(vec![mk("T-1", TaskStatus::Completed, Vec::new())?]).ok()?;
+                assert_eq!(
+                    g_done.compile(PlanFilter::PendingOnly),
+                    Err(CompileError::EmptySubgraph { filter: PlanFilter::PendingOnly })
+                );
+                assert_eq!(
+                    g_done.compile_with_gate_loop(PlanFilter::PendingOnly, mt),
+                    Err(CompileError::EmptySubgraph { filter: PlanFilter::PendingOnly })
+                );
+
+                // 2) CompiledPlan accessors (filter, bindings_for_task, binding_for_transition, gate_loop_max_tries, into_parts, serde).
+                let compiled_gl = g_done.compile_with_gate_loop(PlanFilter::All, mt).ok()?;
+                assert_eq!(compiled_gl.filter(), PlanFilter::All);
+                assert_eq!(compiled_gl.gate_loop_max_tries(), Some(mt));
+                let t1_id = TaskId::from_str("T-1").ok()?;
+                assert_eq!(compiled_gl.bindings_for_task(&t1_id).len(), 3 * mt.as_usize());
+                let first_tr = compiled_gl.workflow().net().transitions()[0].id();
+                assert!(compiled_gl.binding_for_transition(first_tr).is_some());
+                #[cfg(feature = "serde")]
+                assert!(serde_json::to_string(&compiled_gl).is_ok());
+                let (wf_p, binds_p) = compiled_gl.into_parts();
+                assert_eq!(wf_p.net().transitions().len(), binds_p.len());
+
+                // 3) OutputPortLimitExceeded on a single task (65 dependents) in Direct & GateLoop + Display!
+                let root_id = TaskId::from_str("ROOT").ok()?;
+                let mut star_tasks = vec![mk("ROOT", TaskStatus::Pending, Vec::new())?];
+                for i in 0..=MAX_OUTPUT_PLACES {
+                    star_tasks.push(mk(&format!("CH-{i:03}"), TaskStatus::Pending, vec![root_id.clone()])?);
+                }
+                let g_star = TaskGraph::try_new(star_tasks).ok()?;
+                let err_star_dir = g_star.compile(PlanFilter::All).err()?;
+                assert!(matches!(err_star_dir, CompileError::OutputPortLimitExceeded { task_id: Some(_), .. }));
+                assert!(err_star_dir.to_string().contains("task `ROOT`"));
+                let err_star_gl = g_star.compile_with_gate_loop(PlanFilter::All, mt).err()?;
+                assert!(matches!(err_star_gl, CompileError::OutputPortLimitExceeded { task_id: Some(_), .. }));
+
+                // 4) OutputPortLimitExceeded on synthetic PlanFork (65 independent roots -> task_id: None) + Display!
+                let mut wide_roots = Vec::with_capacity(MAX_OUTPUT_PLACES + 1);
+                for i in 0..=MAX_OUTPUT_PLACES {
+                    wide_roots.push(mk(&format!("R-{i:03}"), TaskStatus::Pending, Vec::new())?);
+                }
+                let g_wide = TaskGraph::try_new(wide_roots).ok()?;
+                let err_fork = g_wide.compile(PlanFilter::All).err()?;
+                assert!(matches!(err_fork, CompileError::OutputPortLimitExceeded { task_id: None, .. }));
+                assert!(err_fork.to_string().contains("synthetic plan fork"));
+
+                // 5) InputPortLimitExceeded on synthetic PlanJoin (1 root -> 2 mids -> 65 leaves, no task > 64 out!).
+                let mut fan_join = vec![mk("R0", TaskStatus::Pending, Vec::new())?];
+                let r0 = TaskId::from_str("R0").ok()?;
+                let m1 = TaskId::from_str("M1").ok()?;
+                let m2 = TaskId::from_str("M2").ok()?;
+                fan_join.push(mk("M1", TaskStatus::Pending, vec![r0.clone()])?);
+                fan_join.push(mk("M2", TaskStatus::Pending, vec![r0])?);
+                for i in 0..=MAX_INPUT_PORTS {
+                    let parent = if i < 33 { m1.clone() } else { m2.clone() };
+                    fan_join.push(mk(&format!("LF-{i:03}"), TaskStatus::Pending, vec![parent])?);
+                }
+                let g_join = TaskGraph::try_new(fan_join).ok()?;
+                assert!(matches!(
+                    g_join.compile(PlanFilter::All),
+                    Err(CompileError::InputPortLimitExceeded { .. })
+                ));
+
+                // 6) TransitionLimitExceeded & PlaceLimitExceeded via GateLoop (e.g. 200-task chain with max_tries=3 -> 600 trs, 600+ places; 350-task chain -> 1050 trs!).
+                let mut chain_tr = Vec::with_capacity(350);
+                for i in 0..350usize {
+                    let deps = if i == 0 { Vec::new() } else { vec![TaskId::from_str(&format!("C-{:03}", i - 1)).ok()?] };
+                    chain_tr.push(mk(&format!("C-{i:03}"), TaskStatus::Pending, deps)?);
+                }
+                let g_chain = TaskGraph::try_new(chain_tr).ok()?;
+                assert!(matches!(
+                    g_chain.compile_with_gate_loop(PlanFilter::All, MaxTaskTries::DEFAULT),
+                    Err(CompileError::TransitionLimitExceeded { .. })
+                ));
+                // PlaceLimitExceeded: dense DAG of 100 tasks where each depends on previous 11 -> ~1045 edges > 1024 places, 100 transitions!
+                let mut dense = Vec::with_capacity(100);
+                for i in 0..100usize {
+                    let start = i.saturating_sub(11);
+                    let mut deps = Vec::new();
+                    for j in start..i {
+                        deps.push(TaskId::from_str(&format!("N-{j:03}")).ok()?);
+                    }
+                    dense.push(mk(&format!("N-{i:03}"), TaskStatus::Pending, deps)?);
+                }
+                let g_dense = TaskGraph::try_new(dense).ok()?;
+                assert!(matches!(
+                    g_dense.compile(PlanFilter::All),
+                    Err(CompileError::PlaceLimitExceeded { .. })
+                ));
+
+                Some(())
+            })();
+            prop_assert_eq!(checked, Some(()));
+        }
+    }
+}
