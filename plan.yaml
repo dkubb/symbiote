@@ -2073,10 +2073,14 @@ tasks:
 - id: T-DOC-PER-SUITE-COVERAGE-PREFERENCES
   title: Correct Deterministic coverage independence in spec/PREFERENCES.md and queue per-suite coverage tasks
   description: 'Maturity: publishable. Correct the Deterministic coverage independence preference in spec/PREFERENCES.md to require both fixed tests (unit + integration) and property tests (measured at PROPTEST_RNG_SEED=0 with each test''s committed iteration count) to reach 100.00% on all 4 axes independently with zero cross-suite incidental coverage, removing PROPTEST_CASES=1, preserving random seeds in normal test runs, aligning with skills/symbiote-sdlc/references/gates.md Section 4 and per-function RTI, and stating enforcement status honestly (combined coverage active; per-suite enforcement planned). Queue separate pending plan.yaml tasks for per-suite xtask coverage modes, CI enforcement of fixed-suite 100%, and seed-0 property-suite floor + 100% burndown.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
   depends_on:
   - T-SDLC-PARALLEL-MERGE-AND-FAULT-ASSERTION
+  git_branch: dkubb/change/per-suite-coverage-preferences-and-plan
+  git_base_revision: 1b2b2075cb7e1048a5cb117a931509100fc1bc9a
+  git_head_revision: 57c10f5329ce30ef228ea1d1b7e5d0fc19162ff2
+  evidence: Corrected Deterministic coverage independence in spec/PREFERENCES.md to require both fixed tests (unit + integration) and seed-0 property tests (PROPTEST_RNG_SEED=0 with committed iteration counts) to independently reach 100.00% on all 4 axes with zero cross-suite incidental coverage, removed PROPTEST_CASES=1, preserved random seeds in normal runs, aligned with gates.md Section 4 and per-function RTI, stated enforcement status honestly (combined active; per-suite planned), and queued T-EFF-XTASK-PER-SUITE-COVERAGE, T-CI-ENFORCE-FIXED-SUITE-COVERAGE, and T-TEST-PROPERTY-COVERAGE-100-BURNDOWN in plan.yaml. Passed cargo xtask docs, cargo xtask verify, and cargo xtask commit-msg.
 - id: T-EFF-XTASK-PER-SUITE-COVERAGE
   title: Add reliable fixed-only and seed-0 property-only suite modes to cargo xtask coverage
   description: 'Maturity: publishable. Extend cargo xtask coverage with explicit per-suite modes for both workspace and standalone xtask: (1) fixed-only mode (unit + integration, excluding all property tests); (2) property-only mode (excluding all fixed tests) run with PROPTEST_RNG_SEED=0 and each test''s committed iteration count (keeping random seeds in normal cargo xtask test / ci runs); (3) reliable property-test selection that does not rely on the substring ''proptests'' (which falsely matches three fixed tests named tests_before_proptests_* and misses proptest! blocks in symbiote-event-log and symbiote-petri outside mod proptests). Pass cargo xtask ci, cargo xtask coverage, cargo xtask deny, and cargo xtask verify.'
