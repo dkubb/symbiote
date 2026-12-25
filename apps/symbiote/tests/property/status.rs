@@ -555,3 +555,546 @@ mod session_record_list {
         }
     }
 }
+
+mod complete_status_surface {
+    use core::str::FromStr;
+    use std::fs::{self, File};
+    use std::io;
+
+    use proptest::prelude::*;
+    use symbiote_kernel::{
+        ArtifactDigest, CapabilityId, ExecutionState, JobId, JobPhase, ROOT_SCOPE_ID,
+    };
+    use symbiote_petri::TransitionId;
+    use symbiote_runtime::{
+        ArtifactLookup, ArtifactStatus, ArtifactStore, ArtifactStoreError, ProducerDescriptor,
+        ProviderName, SessionPersistence,
+    };
+    use symbiote_scheduler::{Capacity, CausalFifoRanker, SchedulerPolicy};
+
+    use super::super::{
+        CancelRequestState, CapacityProgressState, JobProducerProvenance, JobStatusSummary,
+        OpenReadOnlyRegularError, StatusDiagnostic, StatusDisposition, WriterLockState,
+        artifact_status_severity, bound_diagnostic, checked_reconcile_provenance_list,
+        classify_capacity_progress, classify_writer_lock_result,
+        format_unavailable_artifact_detail, inspect_session_status,
+        open_readonly_nonblocking_verified, open_readonly_regular_file,
+        open_readwrite_regular_file, probe_writer_lock_state, require_intact_job_artifacts,
+        resolve_job_producer, unavailable_job_artifact, verify_descriptor_leaves,
+    };
+    use crate::cli::StateDirPath;
+    use crate::provenance::{
+        MAX_RECONCILE_PROVENANCE_PER_JOB, ReconcileProvenanceList, ReconcileRationaleProvenance,
+        WorktreeCommitProvenance,
+    };
+
+    struct StatusPropStore {
+        entries: std::collections::BTreeMap<ArtifactDigest, ArtifactLookup>,
+    }
+
+    impl StatusPropStore {
+        fn new() -> Self {
+            Self { entries: std::collections::BTreeMap::new() }
+        }
+    }
+
+    impl ArtifactStore for StatusPropStore {
+        fn put(&mut self, bytes: &[u8]) -> Result<ArtifactDigest, ArtifactStoreError> {
+            let d = ArtifactDigest::from_bytes(bytes).map_err(ArtifactStoreError::InvalidDigest)?;
+            drop(self.entries.insert(d.clone(), ArtifactLookup::Available(bytes.to_vec())));
+            Ok(d)
+        }
+
+        fn get(&self, digest: &ArtifactDigest) -> ArtifactLookup {
+            self.entries
+                .get(digest)
+                .cloned()
+                .unwrap_or(ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing))
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4))]
+
+        #[test]
+        fn covers_bound_diagnostic_file_open_guards_lock_probe_and_artifact_verification(
+            slug in "[a-z0-9]{2,8}",
+            over_len in 1_025usize..1_100,
+        ) {
+            // bound_diagnostic: empty, normal, >1024 truncated
+            prop_assert_eq!(bound_diagnostic("   "), None);
+            prop_assert_eq!(bound_diagnostic("ok").map(|d| d.as_str().to_owned()), Some("ok".to_owned()));
+            prop_assert_eq!(bound_diagnostic(&"x".repeat(over_len)).map(|d| d.as_str().len()), Some(1_024));
+
+            // open_readonly_nonblocking_verified / open_readonly_regular_file / open_readwrite_regular_file
+            let base = std::env::temp_dir().join(format!("sym-status-fs-{}-{slug}", std::process::id()));
+            drop(fs::remove_dir_all(&base));
+            prop_assert!(fs::create_dir_all(&base).is_ok());
+
+            let missing = base.join("missing");
+            let reg = base.join("regular.txt");
+            let sub_dir = base.join("subdir");
+            prop_assert!(fs::write(&reg, "hi").is_ok());
+            prop_assert!(fs::create_dir_all(&sub_dir).is_ok());
+
+            let is_nf1 = matches!(open_readonly_nonblocking_verified(&missing), Err(OpenReadOnlyRegularError::NotFound));
+            prop_assert!(is_nf1);
+            let is_nr1 = matches!(open_readonly_nonblocking_verified(&sub_dir), Err(OpenReadOnlyRegularError::NonRegular));
+            prop_assert!(is_nr1);
+            let is_nf2 = matches!(open_readonly_regular_file(&missing), Err(OpenReadOnlyRegularError::NotFound));
+            prop_assert!(is_nf2);
+            let is_nr2 = matches!(open_readonly_regular_file(&sub_dir), Err(OpenReadOnlyRegularError::NonRegular));
+            prop_assert!(is_nr2);
+            prop_assert!(open_readwrite_regular_file(&reg).is_ok());
+            // Path with NUL byte -> Io error
+            let bad_path = std::path::Path::new("bad\0path");
+            let is_io1 = matches!(open_readonly_nonblocking_verified(bad_path), Err(OpenReadOnlyRegularError::Io(_)));
+            prop_assert!(is_io1);
+            let is_io2 = matches!(open_readonly_regular_file(bad_path), Err(OpenReadOnlyRegularError::Io(_)));
+            prop_assert!(is_io2);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+                let link_reg = base.join("link_reg");
+                let link_dir = base.join("link_dir");
+                let link_dangling = base.join("link_dangling");
+                let link_loop_a = base.join("loop_a");
+                let link_loop_b = base.join("loop_b");
+                prop_assert!(symlink(&reg, &link_reg).is_ok());
+                prop_assert!(symlink(&sub_dir, &link_dir).is_ok());
+                prop_assert!(symlink(base.join("nowhere"), &link_dangling).is_ok());
+                prop_assert!(symlink(&link_loop_b, &link_loop_a).is_ok());
+                prop_assert!(symlink(&link_loop_a, &link_loop_b).is_ok());
+
+                prop_assert!(open_readonly_regular_file(&link_reg).is_ok());
+                let is_link_nr = matches!(open_readonly_regular_file(&link_dir), Err(OpenReadOnlyRegularError::NonRegular));
+                prop_assert!(is_link_nr);
+                let is_dang = matches!(open_readonly_regular_file(&link_dangling), Err(OpenReadOnlyRegularError::DanglingSymlink(_)));
+                prop_assert!(is_dang);
+                let is_loop_io = matches!(open_readonly_regular_file(&link_loop_a), Err(OpenReadOnlyRegularError::Io(_)));
+                prop_assert!(is_loop_io);
+            }
+
+            // classify_writer_lock_result & probe_writer_lock_state
+            if let Ok(f) = File::open(&reg) {
+                prop_assert_eq!(classify_writer_lock_result(&f, &Ok(())), WriterLockState::Inactive);
+                prop_assert_eq!(
+                    classify_writer_lock_result(&f, &Err(std::fs::TryLockError::WouldBlock)),
+                    WriterLockState::Active
+                );
+                prop_assert_eq!(
+                    classify_writer_lock_result(
+                        &f,
+                        &Err(std::fs::TryLockError::Error(io::Error::other("lock err"))),
+                    ),
+                    WriterLockState::Inactive
+                );
+            }
+            prop_assert_eq!(probe_writer_lock_state(&missing), WriterLockState::Inactive);
+
+            // classify_capacity_progress on NotStarted
+            let empty_state = ExecutionState::new();
+            let policy = SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker);
+            prop_assert_eq!(classify_capacity_progress(empty_state.view(), policy), CapacityProgressState::NotStarted);
+
+            // unavailable_job_artifact & format_unavailable_artifact_detail across all 3 artifact kinds
+            if let (Ok(d), Ok(diag)) = (
+                ArtifactDigest::from_bytes(b"u"),
+                StatusDiagnostic::from_str("broken artifact"),
+            ) {
+                let mut job = JobStatusSummary {
+                    job_id: JobId::const_new::<1>(),
+                    scope: ROOT_SCOPE_ID,
+                    transition: TransitionId::const_new::<1>(),
+                    capability: CapabilityId::const_new::<1001>(),
+                    phase: JobPhase::Succeeded,
+                    cancel_state: CancelRequestState::None,
+                    producer: JobProducerProvenance::Unrecorded,
+                    worktree_commits: WorktreeCommitProvenance::Unrecorded,
+                    reconciliations: ReconcileProvenanceList::default(),
+                };
+                prop_assert!(unavailable_job_artifact(&job).is_none());
+                job.worktree_commits = WorktreeCommitProvenance::Unavailable {
+                    artifact_digest: d.clone(),
+                    status: ArtifactStatus::Invalid,
+                    diagnostic: Some(diag.clone()),
+                };
+                prop_assert_eq!(unavailable_job_artifact(&job).map(|(k, _)| k), Some("worktree commit"));
+                job.worktree_commits = WorktreeCommitProvenance::Unrecorded;
+                if let Ok(recs) = ReconcileProvenanceList::try_new(vec![
+                    ReconcileRationaleProvenance::Unavailable {
+                        witness_id: None,
+                        artifact_digest: d.clone(),
+                        status: ArtifactStatus::DurablyMissing,
+                        diagnostic: None,
+                    },
+                ]) {
+                    job.reconciliations = recs;
+                    prop_assert_eq!(unavailable_job_artifact(&job).map(|(k, _)| k), Some("reconciliation rationale"));
+                }
+                let detail_some = format_unavailable_artifact_detail(JobId::const_new::<1>(), "producer", Some(&diag));
+                let detail_none = format_unavailable_artifact_detail(JobId::const_new::<1>(), "producer", None);
+                prop_assert!(detail_some.contains("broken artifact"));
+                prop_assert!(detail_none.contains("no diagnostic"));
+
+                // checked_reconcile_provenance_list overflow
+                let over_rec = vec![
+                    ReconcileRationaleProvenance::Unavailable {
+                        witness_id: None,
+                        artifact_digest: d.clone(),
+                        status: ArtifactStatus::Invalid,
+                        diagnostic: None,
+                    };
+                    MAX_RECONCILE_PROVENANCE_PER_JOB + 1
+                ];
+                prop_assert!(checked_reconcile_provenance_list(over_rec).is_err());
+
+                // artifact_status_severity across all 5 statuses
+                prop_assert!(artifact_status_severity(ArtifactStatus::Available) < artifact_status_severity(ArtifactStatus::Redacted));
+                prop_assert!(artifact_status_severity(ArtifactStatus::Redacted) < artifact_status_severity(ArtifactStatus::DurablyMissing));
+                prop_assert!(artifact_status_severity(ArtifactStatus::DurablyMissing) < artifact_status_severity(ArtifactStatus::TransientlyUnavailable));
+                prop_assert!(artifact_status_severity(ArtifactStatus::TransientlyUnavailable) < artifact_status_severity(ArtifactStatus::Invalid));
+
+                // verify_descriptor_leaves when BOTH instruction & prompt fail (both severity orderings)
+                if let (Ok(d_instr), Ok(d_prompt), Ok(prov)) = (
+                    ArtifactDigest::from_bytes(b"instr"),
+                    ArtifactDigest::from_bytes(b"prompt"),
+                    ProviderName::try_new("codex".to_owned()),
+                ) {
+                    let desc = ProducerDescriptor::new(prov, None, Some(d_instr.clone()), Some(d_prompt.clone()));
+                    let mut store_a = StatusPropStore::new();
+                    drop(store_a.entries.insert(d_instr.clone(), ArtifactLookup::Unavailable(ArtifactStatus::Redacted)));
+                    drop(store_a.entries.insert(d_prompt.clone(), ArtifactLookup::Unavailable(ArtifactStatus::Invalid)));
+                    let res_a = verify_descriptor_leaves(&store_a, &d, &desc);
+                    let a_ok = matches!(res_a, Some(JobProducerProvenance::Unavailable { status: ArtifactStatus::Invalid, .. }));
+                    // Prompt-only unavailable on StatusPropStore (instruction available & matching)
+                    let mut store_p_only = StatusPropStore::new();
+                    drop(store_p_only.entries.insert(d_instr.clone(), ArtifactLookup::Available(b"instr".to_vec())));
+                    drop(store_p_only.entries.insert(d_prompt.clone(), ArtifactLookup::Unavailable(ArtifactStatus::DurablyMissing)));
+                    let res_p_only = verify_descriptor_leaves(&store_p_only, &d, &desc);
+                    let p_only_ok = matches!(res_p_only, Some(JobProducerProvenance::Unavailable { status: ArtifactStatus::DurablyMissing, .. }));
+                    prop_assert!(p_only_ok);
+                    prop_assert!(a_ok);
+
+                    let mut store_b = StatusPropStore::new();
+                    drop(store_b.entries.insert(d_instr, ArtifactLookup::Unavailable(ArtifactStatus::Invalid)));
+                    drop(store_b.entries.insert(d_prompt, ArtifactLookup::Unavailable(ArtifactStatus::Redacted)));
+                    let res_b = verify_descriptor_leaves(&store_b, &d, &desc);
+                    let b_ok = matches!(res_b, Some(JobProducerProvenance::Unavailable { status: ArtifactStatus::Invalid, .. }));
+                    prop_assert!(b_ok);
+                }
+
+                // resolve_job_producer: artifacts=None, Unavailable, InvalidPayload, UnsupportedFormatVersion,
+                // and verify_leaf_artifact digest mismatch (Available with tampered bytes!)
+                let none_store: Option<&StatusPropStore> = None;
+                prop_assert_eq!(resolve_job_producer(none_store, Some(&d)), Ok(JobProducerProvenance::Unrecorded));
+                prop_assert_eq!(resolve_job_producer(Some(&StatusPropStore::new()), None), Ok(JobProducerProvenance::Unrecorded));
+
+                if let (Ok(d_leaf), Ok(prov)) = (
+                    ArtifactDigest::from_bytes(b"expected-leaf"),
+                    ProviderName::try_new("codex".to_owned()),
+                ) {
+                    let desc = ProducerDescriptor::new(prov, None, Some(d_leaf.clone()), None);
+                    let mut s_tamper = StatusPropStore::new();
+                    if let Ok(desc_bytes) = serde_json::to_vec(&serde_json::json!({
+                        "format_version": 1,
+                        "provider": desc.provider().as_str(),
+                        "instruction_digest": d_leaf.as_str(),
+                    })) && let Ok(desc_d) = s_tamper.put(&desc_bytes)
+                    {
+                        // Store tampered bytes under d_leaf so verify_leaf_artifact hits digest mismatch (line 710)!
+                        drop(s_tamper.entries.insert(d_leaf.clone(), ArtifactLookup::Available(b"tampered!".to_vec())));
+                        let res_mis = resolve_job_producer(Some(&s_tamper), Some(&desc_d));
+                        let mis_ok = matches!(res_mis, Ok(JobProducerProvenance::Unavailable { status: ArtifactStatus::Invalid, .. }));
+                        prop_assert!(mis_ok);
+                        // Now store valid bytes under d_leaf so resolve_job_producer hits Resolved on StatusPropStore too!
+                        drop(s_tamper.entries.insert(d_leaf, ArtifactLookup::Available(b"expected-leaf".to_vec())));
+                        let res_ok = resolve_job_producer(Some(&s_tamper), Some(&desc_d));
+                        let is_res = matches!(res_ok, Ok(JobProducerProvenance::Resolved { .. }));
+                        prop_assert!(is_res);
+                    }
+                }
+
+                let mut s_prop = StatusPropStore::new();
+                let res_unavail = resolve_job_producer(Some(&s_prop), Some(&d));
+                let unavail_ok = matches!(res_unavail, Ok(JobProducerProvenance::Unavailable { status: ArtifactStatus::DurablyMissing, .. }));
+                prop_assert!(unavail_ok);
+
+                if let Ok(bad_json_d) = s_prop.put(b"{bad") {
+                    let res_inv = resolve_job_producer(Some(&s_prop), Some(&bad_json_d));
+                    let inv_ok = matches!(res_inv, Ok(JobProducerProvenance::Unavailable { status: ArtifactStatus::Invalid, .. }));
+                    prop_assert!(inv_ok);
+                }
+                if let Ok(fut_ver_d) = s_prop.put(br#"{"format_version":99,"provider":"codex"}"#) {
+                    let res_fut = resolve_job_producer(Some(&s_prop), Some(&fut_ver_d));
+                    let fut_ok = matches!(res_fut, Err(crate::AppError::UnsupportedFormatVersion(_)));
+                    prop_assert!(fut_ok);
+                }
+            }
+
+            // inspect_session_status & require_intact_job_artifacts error paths + worktree_commits & synthetic recovery
+            let unstarted = base.join("unstarted");
+            prop_assert!(fs::create_dir_all(&unstarted).is_ok());
+            if let Ok(persist) = SessionPersistence::open(&unstarted)
+                && let Ok((store, ctx_log, _ctxs)) = persist.open_session_logs::<String>()
+            {
+                drop(store);
+                drop(ctx_log);
+                if let Ok(sd) = StateDirPath::try_new(unstarted.to_string_lossy().into_owned()) {
+                    let st = inspect_session_status(&sd);
+                    prop_assert!(st.is_ok_and(|s| s.disposition == StatusDisposition::NotStarted));
+                }
+                prop_assert!(require_intact_job_artifacts(&unstarted, empty_state.view()).is_ok());
+
+                // Corrupt provenance.jsonl -> both inspect_session_status and require_intact_job_artifacts fail!
+                let bad_jsonl = "{bad\n";
+                prop_assert!(fs::write(unstarted.join("provenance.jsonl"), bad_jsonl).is_ok());
+                prop_assert!(require_intact_job_artifacts(&unstarted, empty_state.view()).is_err());
+                if let Ok(sd) = StateDirPath::try_new(unstarted.to_string_lossy().into_owned()) {
+                    prop_assert!(inspect_session_status(&sd).is_err());
+                }
+                drop(fs::remove_file(unstarted.join("provenance.jsonl")));
+
+                // File at artifacts/ path -> check_directory_health fails!
+                drop(fs::remove_dir_all(unstarted.join("artifacts")));
+                prop_assert!(fs::write(unstarted.join("artifacts"), "not-a-dir").is_ok());
+                prop_assert!(require_intact_job_artifacts(&unstarted, empty_state.view()).is_err());
+                drop(fs::remove_file(unstarted.join("artifacts")));
+
+                // Missing state_dir -> open_readonly fails!
+                let missing_dir = base.join("no-such-state");
+                prop_assert!(require_intact_job_artifacts(&missing_dir, empty_state.view()).is_err());
+                if let Ok(msd) = StateDirPath::try_new(missing_dir.to_string_lossy().into_owned()) {
+                    prop_assert!(inspect_session_status(&msd).is_err());
+                }
+            }
+
+            // Seeded session: damaged worktree_commits artifact -> require_intact_job_artifacts returns Err!
+            // Plus invalid plan_bindings.json -> inspect_session_status returns Err (line 931)
+            // Plus corrupt event_log.jsonl -> inspect_session_status returns Err (line 926)
+            // Plus synthetic step classification (plan.is_synthetic_step -> Active on BlockedByAdmitted!)
+            let seeded_dir = base.join("seeded_status");
+            prop_assert!(fs::create_dir_all(&seeded_dir).is_ok());
+            if let Ok(persist) = SessionPersistence::open(&seeded_dir)
+                && let Ok((store, ctx_log, ctxs)) = persist.open_session_logs::<String>()
+                && let Some(wf) = super::super::tests::one_step_workflow(None)
+                && let Ok(init_ctx) = symbiote_context::Context::try_new(vec!["g".to_owned()])
+            {
+                let mut coord = symbiote_runtime::Coordinator::with_context_sink(
+                    store,
+                    symbiote_atlas::InMemoryPatternCatalog::<CapabilityId, symbiote_petri::GuardTag>::new(),
+                    super::super::tests::ScriptedStatusWorker::new(),
+                    symbiote_runtime::DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    ctxs,
+                    ctx_log,
+                );
+                prop_assert!(coord.start_session(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    wf,
+                    init_ctx,
+                    symbiote_petri::GuardTag::const_new::<1>(),
+                ).is_ok());
+                prop_assert!(coord.tick().is_ok());
+                prop_assert!(coord.tick().is_ok());
+                prop_assert!(coord.mark_in_doubt(JobId::const_new::<1>()).is_ok());
+                // Write a worktree_commits provenance entry pointing at a missing artifact digest
+                if let Ok(missing_wt_d) = ArtifactDigest::from_bytes(b"missing-wt") {
+                    prop_assert!(
+                        crate::provenance::record_reconcile_rationale_provenance(
+                            &seeded_dir,
+                            JobId::const_new::<1>(),
+                            None,
+                            &missing_wt_d,
+                        )
+                        .is_ok()
+                    );
+                    let wt_line = format!(
+                        "{{\"kind\":\"worktree_commits\",\"format_version\":1,\"job_id\":1,\"artifact_digest\":\"{}\"}}\n",
+                        missing_wt_d.as_str()
+                    );
+                    prop_assert!(fs::write(seeded_dir.join("provenance.jsonl"), &wt_line).is_ok());
+                    // Damaged worktree artifact fails require_intact_job_artifacts (lines 824, 901-903)!
+                    prop_assert!(require_intact_job_artifacts(&seeded_dir, coord.view()).is_err());
+                }
+                // Exercise collect_job_summaries::<FileArtifactStore> with:
+                // 1) job_id absent from view (branch 820 false)
+                // 2) artifacts: None + Some(producer_descriptor_id) (branch 770 false)
+                // 3) verify_leaf_artifact::<FileArtifactStore> digest mismatch (branch 707 false)
+                // 4) resolve_job_statuses UnsupportedFormatVersion propagation (lines 821, 878)
+                let empty_view_state = ExecutionState::new();
+                prop_assert!(
+                    super::super::collect_job_summaries::<symbiote_runtime::FileArtifactStore>(
+                        coord.view().event_log().accepted(),
+                        empty_view_state.view(),
+                        None,
+                        None,
+                    )
+                    .is_ok_and(|list| list.is_empty())
+                );
+                if let Ok(art_store) = persist.open_artifact_store() {
+                    let mut art_store = art_store;
+                    let leaf_bytes = b"leaf-payload";
+                    if let Ok(leaf_d) = art_store.put(leaf_bytes)
+                        && let Ok(prov_name) = ProviderName::try_new("codex".to_owned())
+                        && let Ok(desc_d) = ProducerDescriptor::new(
+                            prov_name,
+                            None,
+                            Some(leaf_d.clone()),
+                            None,
+                        )
+                        .store_in(&mut art_store)
+                    {
+                        // Tamper leaf file on disk so FileArtifactStore sees digest mismatch!
+                        let leaf_hex = leaf_d.as_str().trim_start_matches("sha256:");
+                        let leaf_path = seeded_dir.join("artifacts").join(format!("{leaf_hex}.bin"));
+                        let orig_leaf = fs::read(&leaf_path).ok();
+                        if orig_leaf.is_some() {
+                            prop_assert!(fs::write(&leaf_path, b"tampered-leaf").is_ok());
+                            let ro_store = persist.open_readonly_artifact_store();
+                            prop_assert_eq!(
+                                super::super::verify_leaf_artifact(&ro_store, &leaf_d),
+                                Some(ArtifactStatus::Invalid)
+                            );
+                            if let Some(orig) = orig_leaf {
+                                prop_assert!(fs::write(&leaf_path, orig).is_ok());
+                            }
+                        }
+                        // Unrecorded producer when artifacts is None (line 770) on FileArtifactStore
+                        prop_assert_eq!(
+                            resolve_job_producer::<symbiote_runtime::FileArtifactStore>(None, Some(&desc_d)),
+                            Ok(JobProducerProvenance::Unrecorded)
+                        );
+                        // UnsupportedFormatVersion propagation through collect_job_summaries & resolve_job_statuses
+                        let unsup_dir = base.join("unsup_prod");
+                        prop_assert!(fs::create_dir_all(&unsup_dir).is_ok());
+                        if let Ok(up) = SessionPersistence::open(&unsup_dir)
+                            && let Ok(mut u_art) = up.open_artifact_store()
+                            && let Ok(u_desc_d) = u_art.put(b"{\"format_version\":99,\"provider\":\"codex\"}")
+                            && let Some(uwf) = super::super::tests::one_step_workflow(None)
+                            && let Ok(e1) = symbiote_event_log::EventId::try_new(1, 1)
+                            && let Ok(e2) = symbiote_event_log::EventId::try_new(1, 2)
+                            && let Ok(e3) = symbiote_event_log::EventId::try_new(1, 3)
+                        {
+                            let mut ustate = ExecutionState::new();
+                            drop(ustate.apply(symbiote_event_log::Proposal::new(
+                                e1,
+                                symbiote_kernel::Command::StartSession {
+                                    session: symbiote_kernel::SessionId::const_new::<1>(),
+                                    workflow: uwf,
+                                    initial_context_id: symbiote_context::ContextId::const_new::<1>(),
+                                    entry_outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                                    run_salt: None,
+                                },
+                            )));
+                            drop(ustate.apply(symbiote_event_log::Proposal::new(
+                                e2,
+                                symbiote_kernel::Command::CreateJob {
+                                    scope: ROOT_SCOPE_ID,
+                                    transition: TransitionId::const_new::<1>(),
+                                    job: JobId::const_new::<1>(),
+                                    selected_indices: vec![0],
+                                },
+                            )));
+                            drop(ustate.apply(symbiote_event_log::Proposal::new(
+                                e3,
+                                symbiote_kernel::Command::SubmitJob {
+                                    job: JobId::const_new::<1>(),
+                                    deadline_epoch_ms: None,
+                                    producer_descriptor_id: Some(u_desc_d),
+                                },
+                            )));
+                            let res_unsup = super::super::resolve_job_statuses(&unsup_dir, ustate.view());
+                            let is_unsup = matches!(
+                                res_unsup,
+                                Err(crate::session::AppError::UnsupportedFormatVersion(_))
+                            );
+                            prop_assert!(is_unsup);
+                        }
+                    }
+                }
+                // Check classify_status_disposition with recoverable synthetic step (branch 650)
+                let synth_plan_json = r#"{"format_version":2,"filter":"runnable","capacity":1,"bindings":[{"transition_id":1,"capability_id":1001,"kind":"plan_fork"}]}"#;
+                prop_assert!(fs::write(seeded_dir.join("plan_bindings.json"), synth_plan_json).is_ok());
+                drop(fs::remove_file(seeded_dir.join("provenance.jsonl")));
+                drop(coord);
+                if let Ok(sd) = StateDirPath::try_new(seeded_dir.to_string_lossy().into_owned()) {
+                    let synth_st = inspect_session_status(&sd);
+                    prop_assert!(synth_st.is_ok_and(|s| s.disposition == StatusDisposition::Active));
+
+                    // Invalid plan_bindings.json fails load_status_plan (line 931)
+                    let bad_json = "{bad";
+                    let bad_jsonl = "{bad\n";
+                    prop_assert!(fs::write(seeded_dir.join("plan_bindings.json"), bad_json).is_ok());
+                    prop_assert!(inspect_session_status(&sd).is_err());
+
+                    // Corrupt event_log.jsonl fails validate_session_state_readonly (line 926)
+                    prop_assert!(fs::write(seeded_dir.join("event_log.jsonl"), bad_jsonl).is_ok());
+                    prop_assert!(inspect_session_status(&sd).is_err());
+                }
+            }
+
+            // Cover classify_capacity_progress branches for ready composite entry / exit
+            // via a single-composite workflow!
+            let p_in = symbiote_petri::PlaceId::const_new::<1>();
+            let p_out = symbiote_petri::PlaceId::const_new::<2>();
+            if let Ok(sub_wf) = symbiote_atlas::sequence(vec![CapabilityId::const_new::<1>()])
+                && let Ok(comp_tr) = symbiote_petri::Transition::try_composite(
+                    TransitionId::const_new::<1>(),
+                    vec![symbiote_petri::InputPort::dependency(p_in, None)],
+                    vec![p_out],
+                    sub_wf,
+                )
+                && let Ok(net) = symbiote_petri::PetriNet::try_new(vec![p_in, p_out], vec![comp_tr])
+                && let Ok(comp_wf) =
+                    symbiote_petri::WorkflowNet::try_new(net, p_in, p_out, Vec::new())
+                && let Ok(ctx0) = symbiote_context::Context::try_new(vec!["g".to_owned()])
+            {
+                let mut coord = symbiote_runtime::Coordinator::new(
+                    symbiote_runtime::InMemoryEventLogStore::new(),
+                    symbiote_atlas::InMemoryPatternCatalog::<
+                        CapabilityId,
+                        symbiote_petri::GuardTag,
+                    >::new(),
+                    super::super::tests::ScriptedStatusWorker::new(),
+                    symbiote_runtime::DeterministicEnv::new(),
+                    SchedulerPolicy::new(Capacity::const_new::<1>(), CausalFifoRanker),
+                    symbiote_context::ContextStore::new(),
+                );
+                if coord.start_session(
+                    symbiote_kernel::SessionId::const_new::<1>(),
+                    comp_wf,
+                    ctx0,
+                    symbiote_petri::GuardTag::const_new::<1>(),
+                ).is_ok() {
+                    // Ready composite entry -> CanProgress (branch 571)!
+                    prop_assert_eq!(
+                        classify_capacity_progress(coord.view(), policy),
+                        CapacityProgressState::CanProgress
+                    );
+                    // Enter composite, create+submit child job, complete child job -> ready composite exit (branch 572)!
+                    prop_assert!(coord.tick().is_ok()); // CompositeEntered
+                    prop_assert!(coord.tick().is_ok()); // JobCreated (child)
+                    prop_assert!(coord.tick().is_ok()); // JobSubmitted (child)
+                    let child_job = JobId::const_new::<1>();
+                    coord.worker_mut().reports.push_back(symbiote_runtime::WorkerReport::Succeeded {
+                        job: child_job,
+                        outcome: symbiote_petri::GuardTag::const_new::<1>(),
+                        context_delta: vec!["child".to_owned()],
+                        expansion: None,
+                    });
+                    prop_assert!(coord.tick().is_ok()); // JobRunning
+                    prop_assert!(coord.tick().is_ok()); // JobSucceeded -> child exit token ready!
+                    prop_assert!(!coord.view().ready_composite_exits().is_empty());
+                    prop_assert_eq!(
+                        classify_capacity_progress(coord.view(), policy),
+                        CapacityProgressState::CanProgress
+                    );
+                }
+            }
+
+            drop(fs::remove_dir_all(&base));
+        }
+    }
+}

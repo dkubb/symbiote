@@ -86,3 +86,7 @@ pub fn run_main() -> ExitCode {
 #[cfg(test)]
 #[path = "../tests/unit/entry.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/entry.rs"]
+mod proptests;

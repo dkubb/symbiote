@@ -6700,3 +6700,151 @@ fn app_41_multi_session_status_and_reconcile_report_and_isolate_concurrent_sessi
     })();
     assert_eq!(checked, Some(()));
 }
+
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn sym_and_symbiote_binaries_emit_identical_schema_and_progress_errors(
+            goal in "[a-z0-9]{2,10}",
+        ) {
+            let sym_bin = env!("CARGO_BIN_EXE_sym");
+            let alias_bin = env!("CARGO_BIN_EXE_symbiote");
+
+            let schema_a = Command::new(sym_bin).arg("schema").output();
+            let schema_b = Command::new(alias_bin).arg("schema").output();
+            prop_assert!(schema_a.is_ok());
+            prop_assert!(schema_b.is_ok());
+            if let (Ok(out_a), Ok(out_b)) = (schema_a, schema_b) {
+                prop_assert_eq!(out_a.status.code(), Some(0));
+                prop_assert_eq!(out_b.status.code(), Some(0));
+                prop_assert_eq!(&out_a.stdout, &out_b.stdout);
+                let parsed = serde_json::from_slice::<Value>(&out_b.stdout);
+                prop_assert!(parsed.is_ok());
+            }
+
+            let err_a = Command::new(sym_bin)
+                .env_clear()
+                .args(["run", "--provider", "openresponses", "--goal", &goal, "--json"])
+                .output();
+            let err_b = Command::new(alias_bin)
+                .env_clear()
+                .args(["run", "--provider", "openresponses", "--goal", &goal, "--json"])
+                .output();
+            prop_assert!(err_a.is_ok());
+            prop_assert!(err_b.is_ok());
+            if let (Ok(out_a), Ok(out_b)) = (err_a, err_b) {
+                prop_assert_eq!(out_a.status.code(), Some(i32::from(symbiote::EXIT_CODE_FAILURE)));
+                prop_assert_eq!(out_b.status.code(), Some(i32::from(symbiote::EXIT_CODE_FAILURE)));
+                let stderr_a = String::from_utf8_lossy(&out_a.stderr);
+                let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+                prop_assert!(stderr_a.contains("\"event\":\"process_containment\""));
+                prop_assert!(stderr_b.contains("\"event\":\"process_containment\""));
+                prop_assert!(stderr_a.contains("\"kind\": \"missing_config\""));
+                prop_assert!(stderr_b.contains("\"kind\": \"missing_config\""));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1))]
+
+        #[test]
+        fn sym_binary_handles_sigterm_interrupt_cleanly_with_progress_lines(
+            slug in "[a-z0-9]{2,6}",
+        ) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = ScenarioTempDir::new(&format!("prop-sigterm-{slug}"));
+            prop_assert!(dir.is_ok());
+            if let Ok(dir) = dir {
+                let bin_dir = dir.0.join("bin");
+                let work_dir = dir.0.join("work");
+                let state_dir = dir.0.join("state");
+                let pid_file = dir.0.join("worker.pid");
+                let plan_file = dir.0.join("plan.yaml");
+                prop_assert!(fs::create_dir_all(&bin_dir).is_ok());
+                prop_assert!(fs::create_dir_all(&work_dir).is_ok());
+
+                let fake_agy = bin_dir.join("agy");
+                let script = format!(
+                    "#!/bin/sh\necho $$ > \"{}\"\necho \"working\" 1>&2\nsleep 30\n",
+                    pid_file.display()
+                );
+                prop_assert!(fs::write(&fake_agy, script).is_ok());
+                let mut perms = fs::Permissions::from_mode(0o755);
+                perms.set_mode(0o755);
+                prop_assert!(fs::set_permissions(&fake_agy, perms).is_ok());
+
+                let plan_yaml = format!(
+                    "tasks:\n  - id: T-PROP-SIG\n    title: Interruptible task\n    status: pending\n    git_worktree_path: {}\n",
+                    work_dir.display()
+                );
+                prop_assert!(fs::write(&plan_file, plan_yaml).is_ok());
+
+                let orig_path = std::env::var_os("PATH").unwrap_or_default();
+                let mut joined_path = std::ffi::OsString::from(bin_dir.as_os_str());
+                joined_path.push(":");
+                joined_path.push(orig_path);
+
+                let child = Command::new(env!("CARGO_BIN_EXE_sym"))
+                    .env("PATH", joined_path)
+                    .args([
+                        "run-plan",
+                        &plan_file.to_string_lossy(),
+                        "--provider",
+                        "agy",
+                        "--state-dir",
+                        &state_dir.to_string_lossy(),
+                        "--poll-ms",
+                        "20",
+                        "--json",
+                    ])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn();
+                prop_assert!(child.is_ok());
+                if let Ok(child) = child {
+                    let mut worker_pid = String::new();
+                    for _ in 0..200 {
+                        if let Ok(raw) = fs::read_to_string(&pid_file)
+                            && !raw.trim().is_empty()
+                        {
+                            raw.trim().clone_into(&mut worker_pid);
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    prop_assert!(!worker_pid.is_empty());
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+
+                    let sym_pid = child.id().to_string();
+                    let kill_res = Command::new("/bin/kill").args(["-TERM", &sym_pid]).status();
+                    prop_assert!(kill_res.is_ok_and(|s| s.success()));
+
+                    let output = child.wait_with_output();
+                    prop_assert!(output.is_ok());
+                    if let Ok(output) = output {
+                        prop_assert_eq!(
+                            output.status.code(),
+                            Some(i32::from(symbiote::EXIT_CODE_INTERRUPTED))
+                        );
+                        let stderr_text = String::from_utf8_lossy(&output.stderr);
+                        prop_assert!(stderr_text.contains("\"event\":\"process_containment\""));
+                        prop_assert!(stderr_text.contains("\"event\":\"interrupted\""));
+                    }
+                    let alive = Command::new("/bin/kill")
+                        .args(["-0", &worker_pid])
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    prop_assert!(alive.is_ok_and(|s| !s.success()));
+                }
+            }
+        }
+    }
+}
