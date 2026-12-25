@@ -1,12 +1,67 @@
+#[cfg(feature = "schemars")]
 use alloc::borrow::Cow;
+#[cfg(any(feature = "serde", feature = "schemars"))]
 use alloc::string::String;
 use proptest::prelude::*;
+#[cfg(feature = "schemars")]
 use schemars::JsonSchema;
 
-use super::ColoredToken;
+use super::{ColoredToken, GuardedToken};
 use crate::id::GuardTag;
 
+proptest! {
+    #[test]
+    fn accessors_into_parts_and_guard_matching_preserve_fields(
+        origin in any::<u64>(),
+        data in "[a-z0-9_-]{0,16}",
+        raw_tag in 1u16..=1024,
+        raw_other in 1u16..=1024,
+    ) {
+        if let (Some(tag), Some(other)) = (GuardTag::try_from_u16(raw_tag), GuardTag::try_from_u16(raw_other)) {
+            let tok = ColoredToken::new(origin, data.clone(), tag);
+            prop_assert_eq!(*tok.origin(), origin);
+            prop_assert_eq!(tok.data(), &data);
+            prop_assert_eq!(*tok.tag(), tag);
+            prop_assert_eq!(*tok.guard_tag(), tag);
+            prop_assert!(tok.matches_guard(&tag));
+            prop_assert_eq!(tok.matches_guard(&other), tag == other);
+            prop_assert_eq!(tok.clone().into_parts(), (origin, data.clone(), tag));
+
+            #[cfg(feature = "serde")]
+            {
+                if let Ok(wire) = serde_json::to_string(&tok) {
+                    prop_assert_eq!(
+                        serde_json::from_str::<ColoredToken<u64, String, GuardTag>>(&wire).ok(),
+                        Some(tok)
+                    );
+                }
+                let invalid = [
+                    alloc::format!(r#"[{origin},"{data}",{raw_tag}]"#),
+                    "{1: 2}".into(),
+                    alloc::format!(r#"{{"origin":{origin},"origin":{origin},"data":"{data}","tag":{raw_tag}}}"#),
+                    alloc::format!(r#"{{"origin":{origin},"data":"{data}","data":"{data}","tag":{raw_tag}}}"#),
+                    alloc::format!(r#"{{"origin":{origin},"data":"{data}","tag":{raw_tag},"tag":{raw_tag}}}"#),
+                    alloc::format!(r#"{{"origin":{origin},"data":"{data}","tag":{raw_tag},"extra":1}}"#),
+                    alloc::format!(r#"{{"data":"{data}","tag":{raw_tag}}}"#),
+                    alloc::format!(r#"{{"origin":{origin},"tag":{raw_tag}}}"#),
+                    alloc::format!(r#"{{"origin":{origin},"data":"{data}"}}"#),
+                    alloc::format!(r#"{{"origin":"bad","data":"{data}","tag":{raw_tag}}}"#),
+                    alloc::format!(r#"{{"origin":{origin},"data":123,"tag":{raw_tag}}}"#),
+                    alloc::format!(r#"{{"origin":{origin},"data":"{data}","tag":0}}"#),
+                ];
+                for bad in invalid {
+                    prop_assert!(
+                        serde_json::from_str::<ColoredToken<u64, String, GuardTag>>(&bad).is_err()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "schemars")]
 struct CommaLeft;
+#[cfg(feature = "schemars")]
 impl JsonSchema for CommaLeft {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("CommaLeft")
@@ -19,7 +74,9 @@ impl JsonSchema for CommaLeft {
     }
 }
 
+#[cfg(feature = "schemars")]
 struct CommaRight;
+#[cfg(feature = "schemars")]
 impl JsonSchema for CommaRight {
     fn schema_name() -> Cow<'static, str> {
         Cow::Borrowed("CommaRight")
@@ -32,6 +89,7 @@ impl JsonSchema for CommaRight {
     }
 }
 
+#[cfg(feature = "schemars")]
 fn pick_token_id(origin: u8, data: u8, guard: u8) -> Cow<'static, str> {
     match (origin % 3, data % 3, guard % 3) {
         (0, 0, 0) => <ColoredToken<u64, String, GuardTag> as JsonSchema>::schema_id(),
@@ -64,6 +122,7 @@ fn pick_token_id(origin: u8, data: u8, guard: u8) -> Cow<'static, str> {
     }
 }
 
+#[cfg(feature = "schemars")]
 mod colored_token {
     mod json_schema {
         mod schema_id {
@@ -112,6 +171,10 @@ mod colored_token {
                         ),
                     };
                     let value = schema.as_value();
+                    prop_assert_eq!(
+                        <ColoredToken<u64, String, GuardTag> as schemars::JsonSchema>::schema_name(),
+                        "ColoredToken"
+                    );
                     prop_assert_eq!(
                         value.get("additionalProperties").and_then(Value::as_bool),
                         Some(false)

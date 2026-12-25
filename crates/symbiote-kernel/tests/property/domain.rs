@@ -693,3 +693,170 @@ mod session_status {
         }
     }
 }
+
+mod domain_from_str_and_traits {
+    use proptest::prelude::*;
+    #[cfg(feature = "serde")]
+    use symbiote_event_log::EventId;
+
+    use crate::domain::{
+        ArtifactDigest, CapabilityId, ConsumedGuidanceCount, DigestAlgorithm, JobId,
+        LateNotificationCount, PendingSteeringGuidance, RetryEvidenceCount, RetrySafetyEvidence,
+        RetryWitnessId, RevisionId, ScopeInstanceId, SessionId, SessionLateNotificationCount,
+        SessionRunSalt,
+    };
+    #[cfg(feature = "serde")]
+    use crate::domain::{EpochMillis, JobLifecycle, JobPhase};
+
+    proptest! {
+        #[test]
+        fn numeric_domains_parse_from_str_and_reject_non_numeric(
+            raw_u64 in 0u64..=2000,
+            raw_u16 in 0u16..=2000,
+            raw_u8 in 0u8..=128,
+        ) {
+            let s64 = raw_u64.to_string();
+            let bad64 = format!("x{raw_u64}");
+            prop_assert_eq!(s64.parse::<SessionId>().ok(), SessionId::try_from_u64(raw_u64));
+            prop_assert!(bad64.parse::<SessionId>().is_err());
+            prop_assert_eq!(
+                s64.parse::<SessionRunSalt>().ok(),
+                core::num::NonZeroU64::new(raw_u64).and_then(|nz| SessionRunSalt::try_new(nz).ok())
+            );
+            prop_assert!(bad64.parse::<SessionRunSalt>().is_err());
+            prop_assert_eq!(s64.parse::<RevisionId>().ok(), RevisionId::try_from_u64(raw_u64));
+            prop_assert!(bad64.parse::<RevisionId>().is_err());
+            prop_assert_eq!(s64.parse::<JobId>().ok(), JobId::try_from_u64(raw_u64));
+            prop_assert!(bad64.parse::<JobId>().is_err());
+            prop_assert_eq!(s64.parse::<ScopeInstanceId>().ok(), ScopeInstanceId::try_from_u64(raw_u64));
+            prop_assert!(bad64.parse::<ScopeInstanceId>().is_err());
+            prop_assert_eq!(s64.parse::<RetryWitnessId>().ok(), RetryWitnessId::try_from_u64(raw_u64));
+            prop_assert!(bad64.parse::<RetryWitnessId>().is_err());
+
+            let s16 = raw_u16.to_string();
+            let bad16 = format!("x{raw_u16}");
+            prop_assert_eq!(s16.parse::<CapabilityId>().ok(), CapabilityId::try_from_u16(raw_u16));
+            prop_assert!(bad16.parse::<CapabilityId>().is_err());
+            prop_assert_eq!(
+                s16.parse::<SessionLateNotificationCount>().is_ok(),
+                SessionLateNotificationCount::try_new(raw_u16).is_ok()
+            );
+            prop_assert!(bad16.parse::<SessionLateNotificationCount>().is_err());
+
+            let s8 = raw_u8.to_string();
+            let bad8 = format!("x{raw_u8}");
+            prop_assert_eq!(
+                s8.parse::<LateNotificationCount>().is_ok(),
+                LateNotificationCount::try_new(raw_u8).is_ok()
+            );
+            prop_assert!(bad8.parse::<LateNotificationCount>().is_err());
+            prop_assert_eq!(
+                s8.parse::<RetryEvidenceCount>().is_ok(),
+                RetryEvidenceCount::try_new(raw_u8).is_ok()
+            );
+            prop_assert!(bad8.parse::<RetryEvidenceCount>().is_err());
+            prop_assert_eq!(
+                s8.parse::<ConsumedGuidanceCount>().ok(),
+                ConsumedGuidanceCount::from_len(usize::from(raw_u8))
+            );
+            prop_assert!(bad8.parse::<ConsumedGuidanceCount>().is_err());
+        }
+
+        #[test]
+        fn artifact_digest_algorithms_ordering_conversions_and_serde_hold(
+            bytes_a in prop::collection::vec(any::<u8>(), 0..=32),
+            bytes_b in prop::collection::vec(any::<u8>(), 0..=32),
+            alg_idx in 0usize..2,
+        ) {
+            let alg = if alg_idx == 0 {
+                DigestAlgorithm::Fnv1a128
+            } else {
+                DigestAlgorithm::Sha256
+            };
+            let d_a = ArtifactDigest::from_bytes_with_algorithm(alg, &bytes_a);
+            let d_b = ArtifactDigest::from_bytes_with_algorithm(alg, &bytes_b);
+            prop_assert!(d_a.is_ok());
+            prop_assert!(d_b.is_ok());
+            if let (Ok(da), Ok(db)) = (d_a, d_b) {
+                prop_assert_eq!(da.partial_cmp(&db), Some(da.cmp(&db)));
+                prop_assert_eq!(da.cmp(&db), da.as_str().cmp(db.as_str()));
+                let disp = format!("{da}");
+                prop_assert_eq!(disp.as_str(), da.as_str());
+                prop_assert_eq!(disp.parse::<ArtifactDigest>(), Ok(da.clone()));
+                prop_assert_eq!(ArtifactDigest::try_from(disp.clone()), Ok(da.clone()));
+                prop_assert_eq!(ArtifactDigest::try_from(disp.as_str()), Ok(da.clone()));
+                // Raw `:` inside a storage filename must be rejected fail-closed.
+                prop_assert!(ArtifactDigest::from_storage_file_name(da.as_str()).is_err());
+                #[cfg(feature = "serde")]
+                {
+                    if let Ok(wire) = serde_json::to_string(&da) {
+                        prop_assert_eq!(serde_json::from_str::<ArtifactDigest>(&wire).ok(), Some(da));
+                    }
+                    prop_assert!(serde_json::from_str::<ArtifactDigest>(r#""bad""#).is_err());
+                    prop_assert!(serde_json::from_str::<ArtifactDigest>("123").is_err());
+                }
+            }
+        }
+
+        #[test]
+        fn retry_safety_evidence_display_and_pending_guidance_default_hold(
+            witness_raw in 1u64..=10_000,
+            use_policy in any::<bool>(),
+        ) {
+            if let Some(wid) = RetryWitnessId::try_from_u64(witness_raw) {
+                let ev = if use_policy {
+                    RetrySafetyEvidence::explicit_policy(wid)
+                } else {
+                    RetrySafetyEvidence::typed_semantics(wid)
+                };
+                let expected = format!("{}:{}", ev.kind().as_str(), ev.witness_id());
+                prop_assert_eq!(format!("{ev}"), expected);
+            }
+            let pending = PendingSteeringGuidance::default();
+            prop_assert!(pending.is_empty());
+            prop_assert_eq!(pending.len(), 0);
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn job_lifecycle_serde_round_trips_across_all_nine_phases(
+            phase_idx in 0usize..9,
+            cancel_requested in any::<bool>(),
+            deadline_ms in prop::option::of(0u64..=100_000),
+        ) {
+            if let (Ok(in_doubt_ev), Ok(cancel_ev), Ok(ack_ev)) = (
+                EventId::try_new(1, 2),
+                EventId::try_new(1, 3),
+                EventId::try_new(1, 4),
+            ) {
+                let cancel_opt = cancel_requested.then_some(cancel_ev);
+                let deadline = deadline_ms.map(EpochMillis::from_millis);
+                let lifecycle = match JobPhase::members()[phase_idx] {
+                    JobPhase::Created => JobLifecycle::Created,
+                    JobPhase::Submitted => JobLifecycle::Submitted { cancel_request: cancel_opt },
+                    JobPhase::Running => JobLifecycle::Running { cancel_request: cancel_opt },
+                    JobPhase::InDoubt => JobLifecycle::InDoubt {
+                        in_doubt_event: in_doubt_ev,
+                        cancel_request: cancel_opt,
+                    },
+                    JobPhase::CancelObserved => JobLifecycle::CancelObserved {
+                        cancel_event: cancel_ev,
+                        ack_event: ack_ev,
+                        bounding_deadline: deadline,
+                    },
+                    JobPhase::Succeeded => JobLifecycle::Succeeded { cancel_request: cancel_opt },
+                    JobPhase::Failed => JobLifecycle::Failed { cancel_request: cancel_opt },
+                    JobPhase::Cancelled => JobLifecycle::Cancelled { cancel_request: cancel_opt },
+                    JobPhase::Retried => JobLifecycle::Retried,
+                };
+                if let Ok(wire) = serde_json::to_string(&lifecycle) {
+                    prop_assert_eq!(
+                        serde_json::from_str::<JobLifecycle>(&wire).ok(),
+                        Some(lifecycle)
+                    );
+                }
+                prop_assert!(serde_json::from_str::<JobLifecycle>("123").is_err());
+            }
+        }
+    }
+}

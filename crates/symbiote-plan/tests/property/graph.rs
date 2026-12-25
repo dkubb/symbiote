@@ -73,6 +73,155 @@ proptest! {
                 let dep_idx = filtered.index_of(dep);
                 prop_assert!(dep_idx.is_some_and(|d| d < idx));
             }
+            for dependent_id in filtered.dependents(task.id()) {
+                let dependent = filtered.get(dependent_id);
+                prop_assert!(
+                    dependent.is_some_and(|t| t.depends_on().iter().any(|d| d == task.id()))
+                );
+            }
         }
+        let budget = filtered.compiled_budget();
+        prop_assert_eq!(budget.is_some(), !filtered.is_empty());
+
+        #[cfg(feature = "serde")]
+        {
+            let wire = serde_json::to_string(&filtered);
+            prop_assert!(wire.is_ok());
+            if let Ok(json) = wire {
+                let decoded = serde_json::from_str::<TaskGraph>(&json).ok();
+                prop_assert_eq!(decoded.as_ref(), Some(&filtered));
+            }
+        }
+    }
+
+    #[test]
+    fn graph_validation_rejects_every_structural_violation_and_formats_cycles(
+        cycle_len in 2usize..=5,
+        extra_tasks in 1usize..=4,
+    ) {
+        use alloc::string::ToString;
+
+        use crate::domain::{MAX_DEPENDS_PER_TASK, MAX_PLAN_TASKS};
+        use crate::graph::TaskGraphError;
+
+        let make_task = |name: &str, deps: Vec<TaskId>| -> Option<PlanTask> {
+            let tid = TaskId::from_str(name).ok()?;
+            let title = TaskTitle::from_str(name).ok()?;
+            Some(PlanTask::new(tid, title, TaskStatus::Pending).with_depends_on(deps))
+        };
+
+        // Cycle of length `cycle_len` -> CycleDetected with Display listing all members.
+        let mut cyc = Vec::with_capacity(cycle_len);
+        for i in 0..cycle_len {
+            let prev = (i + cycle_len - 1) % cycle_len;
+            if let (Ok(dep), Some(task)) = (
+                TaskId::from_str(&format!("C-{prev:02}")),
+                TaskId::from_str(&format!("C-{i:02}"))
+                    .ok()
+                    .and_then(|_| make_task(&format!("C-{i:02}"), Vec::new())),
+            ) {
+                cyc.push(task.with_depends_on(alloc::vec![dep]));
+            }
+        }
+        let cyc_err = TaskGraph::try_new(cyc);
+        let is_cycle = matches!(cyc_err, Err(TaskGraphError::CycleDetected { .. }));
+        prop_assert!(is_cycle);
+        if let Err(err) = cyc_err {
+            use core::fmt::Write as _;
+
+            struct FailAfter(usize);
+            impl core::fmt::Write for FailAfter {
+                fn write_str(&mut self, _s: &str) -> core::fmt::Result {
+                    if self.0 == 0 {
+                        Err(core::fmt::Error)
+                    } else {
+                        self.0 -= 1;
+                        Ok(())
+                    }
+                }
+            }
+
+            let rendered = err.to_string();
+            prop_assert!(rendered.contains("C-00, C-01"));
+            for limit in 0..=4 {
+                let mut sink = FailAfter(limit);
+                let _ = write!(sink, "{err}");
+            }
+        }
+
+        // DuplicateTaskId, SelfDependency, DuplicateDependency, UnknownDependency.
+        if let (Some(t_a), Some(t_b), Ok(id_a), Ok(id_missing)) = (
+            make_task("T-A", Vec::new()),
+            make_task("T-B", Vec::new()),
+            TaskId::from_str("T-A"),
+            TaskId::from_str("T-MISSING"),
+        ) {
+            let is_dup_id = matches!(
+                TaskGraph::try_new(alloc::vec![t_a.clone(), t_a.clone()]),
+                Err(TaskGraphError::DuplicateTaskId(_))
+            );
+            let is_self_dep = matches!(
+                TaskGraph::try_new(alloc::vec![t_a.clone().with_depends_on(alloc::vec![id_a.clone()])]),
+                Err(TaskGraphError::SelfDependency(_))
+            );
+            let is_dup_dep = matches!(
+                TaskGraph::try_new(alloc::vec![
+                    t_a.clone(),
+                    t_b.clone().with_depends_on(alloc::vec![id_a.clone(), id_a])
+                ]),
+                Err(TaskGraphError::DuplicateDependency { .. })
+            );
+            let is_unk_dep = matches!(
+                TaskGraph::try_new(alloc::vec![t_b.with_depends_on(alloc::vec![id_missing])]),
+                Err(TaskGraphError::UnknownDependency { .. })
+            );
+            prop_assert!(is_dup_id && is_self_dep && is_dup_dep && is_unk_dep);
+
+            #[cfg(feature = "serde")]
+            {
+                let bad_json = "[{\"id\":\"T-A\",\"title\":\"A\",\"status\":\"pending\",\"depends_on\":[\"T-A\"]}]";
+                prop_assert!(serde_json::from_str::<TaskGraph>(bad_json).is_err());
+                prop_assert!(serde_json::from_str::<TaskGraph>("not-an-array").is_err());
+            }
+        }
+
+        // TooManyDependencies (> 64 deps).
+        let mut many_deps = Vec::with_capacity(MAX_DEPENDS_PER_TASK + 1);
+        for i in 0..=MAX_DEPENDS_PER_TASK {
+            if let Ok(id) = TaskId::from_str(&format!("D-{i:03}")) {
+                many_deps.push(id);
+            }
+        }
+        if let Some(over_dep) = make_task("T-OVER", many_deps) {
+            let is_over_deps = matches!(
+                TaskGraph::try_new(alloc::vec![over_dep]),
+                Err(TaskGraphError::TooManyDependencies { .. })
+            );
+            prop_assert!(is_over_deps);
+        }
+
+        // TooManyTasks (> 1024 tasks) — only check once on extra_tasks == 1 to stay super fast.
+        if extra_tasks == 1 {
+            let mut too_many = Vec::with_capacity(MAX_PLAN_TASKS + 1);
+            for i in 0..=MAX_PLAN_TASKS {
+                if let Some(t) = make_task(&format!("M-{i:04}"), Vec::new()) {
+                    too_many.push(t);
+                }
+            }
+            let is_too_many = matches!(
+                TaskGraph::try_new(too_many),
+                Err(TaskGraphError::TooManyTasks { .. })
+            );
+            prop_assert!(is_too_many);
+        }
+
+        // build_proptest_task_graph with truncated edge_mask exercises bit_idx >= edge_mask.len().
+        let built = super::build_proptest_task_graph(
+            &[TaskStatus::Pending, TaskStatus::Active, TaskStatus::Completed],
+            &[],
+            &[0, 15, 0],
+            true,
+        );
+        prop_assert!(built.is_some_and(|g| g.len() == 3));
     }
 }

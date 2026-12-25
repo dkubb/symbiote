@@ -1130,6 +1130,5 @@ where
 mod tests;
 
 #[cfg(test)]
-#[cfg(feature = "schemars")]
 #[path = "../tests/property/net.rs"]
 mod proptests;
