@@ -1557,6 +1557,5 @@ fn is_fresh_refusal<D>(refusal: &Refusal<D>) -> bool {
 mod tests;
 
 #[cfg(test)]
-#[cfg(feature = "serde")]
 #[path = "../tests/property/log.rs"]
 mod proptests;

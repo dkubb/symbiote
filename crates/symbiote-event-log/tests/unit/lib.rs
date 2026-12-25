@@ -185,7 +185,7 @@ fn event_log_wire_types_deny_unknown_fields() {
 
 #[cfg(feature = "serde")]
 #[derive(Debug)]
-struct CompactSerError;
+pub(super) struct CompactSerError;
 
 #[cfg(feature = "serde")]
 impl core::fmt::Display for CompactSerError {
@@ -205,7 +205,7 @@ impl serde::ser::Error for CompactSerError {
 }
 
 #[cfg(feature = "serde")]
-struct CompactStruct {
+pub(super) struct CompactStruct {
     fields: usize,
     fail_at: Option<usize>,
 }
@@ -235,8 +235,8 @@ impl serde::ser::SerializeStruct for CompactStruct {
 }
 
 #[cfg(feature = "serde")]
-struct CompactSerializer {
-    fail_at: Option<usize>,
+pub(super) struct CompactSerializer {
+    pub(super) fail_at: Option<usize>,
 }
 
 #[cfg(feature = "serde")]
