@@ -515,3 +515,7 @@ fn run_dst_coverage_with(
 #[cfg(test)]
 #[path = "../tests/unit/dst_cov.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/dst_cov.rs"]
+mod proptests;

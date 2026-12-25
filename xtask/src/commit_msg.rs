@@ -323,3 +323,7 @@ fn validate_commit_message(
 #[cfg(test)]
 #[path = "../tests/unit/commit_msg.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/commit_msg.rs"]
+mod proptests;

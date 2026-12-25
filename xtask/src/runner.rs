@@ -480,3 +480,7 @@ pub(crate) fn parse_package_name(cargo_toml: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "../tests/unit/runner.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/property/runner.rs"]
+mod proptests;
