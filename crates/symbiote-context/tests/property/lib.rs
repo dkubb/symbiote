@@ -1,11 +1,15 @@
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use proptest::prelude::*;
 
 use super::{
-    Context, ContextError, ContextId, ContextItemBytes, ContextStore, ContextStoreError,
-    MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit, common_prefix_len,
+    BoundedSlices, BoundedStaticStr, Context, ContextError, ContextId, ContextItemBytes,
+    ContextStore, ContextStoreError, EffectiveInput, MAX_CONTEXT_ITEMS, MAX_CONTEXT_STORE_ENTRIES,
+    MAX_CONTEXT_TOTAL_BYTES, check_slices_byte_limit, common_prefix_len,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -880,6 +884,299 @@ proptest! {
                         Ok(max_id + 1)
                     );
                 }
+            }
+        }
+    }
+}
+
+fn canonical_bytes_of<T: ContextItemBytes + ?Sized>(value: &T) -> Vec<u8> {
+    let mut out = Vec::new();
+    value.feed_canonical_bytes(&mut |chunk| out.extend_from_slice(chunk));
+    out
+}
+
+mod context_id_and_item_bytes {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn context_id_from_str_matches_range_and_rejects_non_numeric(
+            raw in prop_oneof![
+                0u64..=1024,
+                9_223_372_036_854_775_800u64..=9_223_372_036_854_775_815u64,
+            ],
+        ) {
+            let expected = (1..=9_223_372_036_854_775_807u64).contains(&raw);
+            let parsed = alloc::format!("{raw}").parse::<ContextId>();
+            prop_assert_eq!(parsed.is_ok(), expected);
+            let non_numeric = alloc::format!("c{raw}");
+            prop_assert!(non_numeric.parse::<ContextId>().is_err());
+        }
+
+        #[test]
+        fn transparent_wrappers_and_primitives_preserve_byte_accounting_and_canonical_encoding(
+            text in ".{0,32}",
+            raw_bytes in prop::collection::vec(any::<u8>(), 0..=32),
+            n_u8 in any::<u8>(),
+            n_u16 in any::<u16>(),
+            n_u32 in any::<u32>(),
+            n_u64 in any::<u64>(),
+            n_u128 in any::<u128>(),
+            n_i8 in any::<i8>(),
+            n_i16 in any::<i16>(),
+            n_i32 in any::<i32>(),
+            n_i64 in any::<i64>(),
+            n_i128 in any::<i128>(),
+            n_usize in any::<usize>(),
+            n_isize in any::<isize>(),
+            flag in any::<bool>(),
+            ch in any::<char>(),
+        ) {
+            let str_ref: &str = text.as_str();
+            let boxed_str: Box<str> = text.clone().into_boxed_str();
+            let cow_borrowed: Cow<'_, str> = Cow::Borrowed(str_ref);
+            let cow_owned: Cow<'_, str> = Cow::Owned(text.clone());
+
+            prop_assert_eq!(text.context_item_bytes(), str_ref.context_item_bytes());
+            prop_assert_eq!(boxed_str.context_item_bytes(), str_ref.context_item_bytes());
+            prop_assert_eq!(cow_borrowed.context_item_bytes(), str_ref.context_item_bytes());
+            prop_assert_eq!(cow_owned.context_item_bytes(), str_ref.context_item_bytes());
+            prop_assert_eq!(
+                <&str as ContextItemBytes>::context_item_bytes(&str_ref),
+                str_ref.context_item_bytes()
+            );
+
+            let expected_str_enc = canonical_bytes_of(str_ref);
+            prop_assert_eq!(canonical_bytes_of(&text), expected_str_enc.clone());
+            prop_assert_eq!(canonical_bytes_of(&boxed_str), expected_str_enc.clone());
+            prop_assert_eq!(canonical_bytes_of(&cow_borrowed), expected_str_enc.clone());
+            prop_assert_eq!(canonical_bytes_of(&cow_owned), expected_str_enc.clone());
+            prop_assert_eq!(canonical_bytes_of(&str_ref), expected_str_enc);
+
+            prop_assert_eq!(raw_bytes.context_item_bytes(), raw_bytes.as_slice().context_item_bytes());
+            prop_assert_eq!(canonical_bytes_of(&raw_bytes), canonical_bytes_of(raw_bytes.as_slice()));
+
+            let none_opt: Option<String> = None;
+            let some_opt: Option<String> = Some(text.clone());
+            prop_assert_eq!(none_opt.context_item_bytes(), 0);
+            prop_assert_eq!(some_opt.context_item_bytes(), text.len());
+            prop_assert_ne!(canonical_bytes_of(&none_opt), canonical_bytes_of(&some_opt));
+
+            prop_assert_eq!(n_u8.context_item_bytes(), 1);
+            prop_assert_eq!(canonical_bytes_of(&n_u8), n_u8.to_le_bytes().to_vec());
+            prop_assert_eq!(n_u16.context_item_bytes(), 2);
+            prop_assert_eq!(canonical_bytes_of(&n_u16), n_u16.to_le_bytes().to_vec());
+            prop_assert_eq!(n_u32.context_item_bytes(), 4);
+            prop_assert_eq!(canonical_bytes_of(&n_u32), n_u32.to_le_bytes().to_vec());
+            prop_assert_eq!(n_u64.context_item_bytes(), 8);
+            prop_assert_eq!(canonical_bytes_of(&n_u64), n_u64.to_le_bytes().to_vec());
+            prop_assert_eq!(n_u128.context_item_bytes(), 16);
+            prop_assert_eq!(canonical_bytes_of(&n_u128), n_u128.to_le_bytes().to_vec());
+            prop_assert_eq!(n_i8.context_item_bytes(), 1);
+            prop_assert_eq!(canonical_bytes_of(&n_i8), n_i8.to_le_bytes().to_vec());
+            prop_assert_eq!(n_i16.context_item_bytes(), 2);
+            prop_assert_eq!(canonical_bytes_of(&n_i16), n_i16.to_le_bytes().to_vec());
+            prop_assert_eq!(n_i32.context_item_bytes(), 4);
+            prop_assert_eq!(canonical_bytes_of(&n_i32), n_i32.to_le_bytes().to_vec());
+            prop_assert_eq!(n_i64.context_item_bytes(), 8);
+            prop_assert_eq!(canonical_bytes_of(&n_i64), n_i64.to_le_bytes().to_vec());
+            prop_assert_eq!(n_i128.context_item_bytes(), 16);
+            prop_assert_eq!(canonical_bytes_of(&n_i128), n_i128.to_le_bytes().to_vec());
+            prop_assert_eq!(n_usize.context_item_bytes(), core::mem::size_of::<usize>());
+            prop_assert_eq!(canonical_bytes_of(&n_usize).len(), 8);
+            prop_assert_eq!(n_isize.context_item_bytes(), core::mem::size_of::<isize>());
+            prop_assert_eq!(canonical_bytes_of(&n_isize).len(), 8);
+            prop_assert_eq!(flag.context_item_bytes(), 1);
+            prop_assert_eq!(canonical_bytes_of(&flag), vec![u8::from(flag)]);
+            prop_assert_eq!(ch.context_item_bytes(), 4);
+            prop_assert_eq!(canonical_bytes_of(&ch), u32::from(ch).to_le_bytes().to_vec());
+            prop_assert_eq!(().context_item_bytes(), 0);
+            prop_assert!(canonical_bytes_of(&()).is_empty());
+
+            let empty_default: Context<u8> = Context::default();
+            prop_assert_eq!(empty_default, Context::empty());
+            if let Some(static_label) = BoundedStaticStr::try_new("symbiote") {
+                let from_static = Context::from_static_str(static_label);
+                prop_assert_eq!(from_static.items(), &[String::from("symbiote")]);
+                prop_assert_eq!(from_static.total_payload_bytes(), 8);
+            }
+        }
+    }
+}
+
+mod effective_input_and_bounds {
+    use super::*;
+
+    fn intern_once<Item: Eq + core::hash::Hash>(
+        store: &mut ContextStore<Item>,
+        ctx: Context<Item>,
+        fail_persist: bool,
+    ) -> Result<Result<ContextId, ContextError>, &'static str> {
+        store.intern_with_persist(ctx, |_, _| if fail_persist { Err("disk") } else { Ok(()) })
+    }
+
+    proptest! {
+        #[test]
+        fn singleton_bounded_slices_effective_input_and_store_eq_preserve_invariants(
+            cap in any::<u32>(),
+            items in prop::collection::vec(0u8..=32, 0..=12),
+            extra_bytes in 1usize..=64,
+        ) {
+            let over = PropSyntheticBytes(MAX_CONTEXT_TOTAL_BYTES + extra_bytes);
+            prop_assert_eq!(
+                Context::try_singleton(over.clone()),
+                Err(ContextError::ByteLimitExceeded)
+            );
+            prop_assert!(Context::try_singleton(PropSyntheticBytes(1)).is_ok());
+            prop_assert_eq!(Context::try_new(vec![over]), Err(ContextError::ByteLimitExceeded));
+            prop_assert_eq!(
+                Context::try_new(vec![PropSyntheticBytes(1); MAX_CONTEXT_ITEMS + 1]),
+                Err(ContextError::LimitExceeded)
+            );
+            prop_assert!(Context::try_new(vec![PropSyntheticBytes(1)]).is_ok());
+
+            let slice_ref = items.as_slice();
+            let bounded = BoundedSlices::try_new(vec![slice_ref]);
+            prop_assert!(bounded.is_ok());
+
+            let ctx = Context::try_new(items.clone());
+            prop_assert!(ctx.is_ok());
+            if let Ok(ctx) = ctx {
+                let eff = EffectiveInput::new(cap, ctx.clone());
+                prop_assert_eq!(*eff.capability(), cap);
+                prop_assert_eq!(eff.context(), &ctx);
+                prop_assert_eq!(eff.clone().into_parts(), (cap, ctx.clone()));
+
+                #[cfg(feature = "serde")]
+                {
+                    if let Ok(ctx_json) = serde_json::to_string(&ctx) {
+                        prop_assert_eq!(
+                            serde_json::from_str::<Context<u8>>(&ctx_json).ok(),
+                            Some(ctx.clone())
+                        );
+                    }
+                    if let Ok(eff_json) = serde_json::to_string(&eff) {
+                        prop_assert_eq!(
+                            serde_json::from_str::<EffectiveInput<u32, u8>>(&eff_json).ok(),
+                            Some(eff)
+                        );
+                    }
+                    prop_assert!(serde_json::from_str::<Context<u8>>("\"not-a-seq\"").is_err());
+                    prop_assert!(serde_json::from_str::<Context<u8>>("[\"bad\"]").is_err());
+                    let too_many = vec![0u8; MAX_CONTEXT_ITEMS + 1];
+                    if let Ok(too_many_json) = serde_json::to_string(&too_many) {
+                        prop_assert!(serde_json::from_str::<Context<u8>>(&too_many_json).is_err());
+                    }
+                    let bad_eff = r#"{"capability":1,"context":[],"extra":true}"#;
+                    prop_assert!(
+                        serde_json::from_str::<EffectiveInput<u32, u8>>(bad_eff).is_err()
+                    );
+                }
+
+                let mut s1 = ContextStore::default();
+                let mut s2 = ContextStore::new();
+                let mut s_diff = ContextStore::new();
+                prop_assert!(s1.is_empty());
+                prop_assert_eq!(s1.max_payload_bytes(), 0);
+                prop_assert_eq!(&s1, &s2);
+                if let Ok(id1) = s1.intern(ctx.clone()) {
+                    prop_assert!(!s1.is_empty());
+                    prop_assert_eq!(s1.max_payload_bytes(), ctx.total_payload_bytes());
+                    // Different lengths with different next_id and same next_id.
+                    prop_assert_ne!(&s1, &s2);
+                    let same_next_empty =
+                        ContextStore::<u8>::with_start_id(ContextId::const_new::<2>());
+                    prop_assert_ne!(&s1, &same_next_empty);
+                    // Same next_id and len, different stored context.
+                    let alt_items = if items.is_empty() { vec![1u8] } else { Vec::new() };
+                    if let Ok(alt_ctx) = Context::try_new(alt_items) {
+                        let _ = s_diff.intern(alt_ctx);
+                        prop_assert_ne!(&s1, &s_diff);
+                    }
+                    prop_assert_eq!(s2.intern(ctx), Ok(id1));
+                    prop_assert_eq!(&s1, &s2);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2))]
+
+        #[test]
+        fn context_store_enforces_max_entries_and_exhausted_next_id(seed_val in 1u32..=16) {
+            #[cfg(feature = "serde")]
+            {
+                let big_str = alloc::format!(
+                    "[\"{}\",\"{}\"]",
+                    "a".repeat(MAX_CONTEXT_TOTAL_BYTES),
+                    "b"
+                );
+                prop_assert!(serde_json::from_str::<Context<String>>(&big_str).is_err());
+            }
+
+            let mut small = ContextStore::<u32>::new();
+            if let Ok(c0) = Context::try_singleton(seed_val) {
+                prop_assert_eq!(intern_once(&mut small, c0.clone(), true), Err("disk"));
+                let ok1 = intern_once(&mut small, c0.clone(), false);
+                prop_assert!(matches!(ok1, Ok(Ok(_))));
+                prop_assert_eq!(intern_once(&mut small, c0, true), ok1);
+            }
+
+            let entries: Vec<(ContextId, Context<u32>)> = (1u64..=(MAX_CONTEXT_STORE_ENTRIES as u64))
+                .filter_map(|raw| {
+                    let id = ContextId::try_from_u64(raw)?;
+                    let val = u32::try_from(raw).ok()?;
+                    let ctx = Context::try_singleton(val).ok()?;
+                    Some((id, ctx))
+                })
+                .collect();
+            let full = ContextStore::from_entries(entries.clone());
+            prop_assert!(full.is_ok());
+            if let (Some(id1), Some(id2), Ok(c1)) = (
+                ContextId::try_from_u64(1),
+                ContextId::try_from_u64(2),
+                Context::try_singleton(seed_val),
+            ) {
+                prop_assert_eq!(
+                    ContextStore::from_entries(vec![(id1, c1.clone()), (id1, c1.clone())]),
+                    Err(ContextStoreError::DuplicateId(id1))
+                );
+                prop_assert_eq!(
+                    ContextStore::from_entries(vec![(id1, c1.clone()), (id2, c1)]),
+                    Err(ContextStoreError::DuplicateContext { existing: id1, duplicate: id2 })
+                );
+            }
+            if let Ok(mut store) = full
+                && let Ok(extra_ctx) = Context::try_singleton(u32::MAX)
+            {
+                prop_assert_eq!(
+                    intern_once(&mut store, extra_ctx.clone(), false),
+                    Ok(Err(ContextError::StoreCapacityExceeded))
+                );
+
+                let mut too_many = entries;
+                if let Some(extra_id) = ContextId::try_from_u64((MAX_CONTEXT_STORE_ENTRIES as u64) + 1) {
+                    too_many.push((extra_id, extra_ctx));
+                    prop_assert_eq!(
+                        ContextStore::from_entries(too_many),
+                        Err(ContextStoreError::CapacityExceeded {
+                            count: MAX_CONTEXT_STORE_ENTRIES + 1,
+                            max: MAX_CONTEXT_STORE_ENTRIES,
+                        })
+                    );
+                }
+            }
+
+            let exhausted = ContextStore::<u32>::from_entries_with_next_id([], None);
+            prop_assert!(exhausted.is_ok());
+            if let Ok(mut exhausted_store) = exhausted
+                && let Ok(ctx) = Context::try_singleton(1u32)
+            {
+                prop_assert_eq!(
+                    intern_once(&mut exhausted_store, ctx, false),
+                    Ok(Err(ContextError::LimitExceeded))
+                );
             }
         }
     }
