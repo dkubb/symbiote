@@ -106,6 +106,14 @@ tasks:
   assignee: https://github.com/dkubb
   depends_on:
   - T-MODEL-BABLF-SIGNAL-EVENT-SCHEMA
+- id: T-ADD-SYM-WATCH-CONTINUOUS-EXPLORATION
+  title: Add persistent seed cursors, dst-cov plateau detection, and diff-scoped dst-mutants to sym watch
+  description: 'Maturity: publishable. Extends sym watch from v0 single-pass post-push checks into uninterrupted continuous state-space hunting between pushes: (1) persist per-commit seed cursors in the babl-f event log so continuous cargo xtask dst sweeps advance non-overlapping (workflow_seed, schedule_seed, fault_seed) windows across idle cycles without repeating already-covered seeds; (2) schedule periodic cargo xtask dst-cov plateau probes and diff-scoped cargo xtask dst-mutants oracle-strength checks on recently changed files, logging newly exposed uncovered plateaus and surviving mutants as ClaimStatus::Observed SignalEvents; (3) enforce strict time/compute budgets and clean preemption when a new push arrives. Pass cargo xtask ci, cargo xtask verus, cargo xtask coverage, cargo xtask verify, and diff-scoped cargo xtask rti.'
+  status: pending
+  assignee: https://github.com/dkubb
+  depends_on:
+  - T-ADD-LIVE-TELEMETRY-SIGNAL-EMITTER
+  - T-ADD-SYM-WATCH-CORE-LOOP
 - id: T-MODEL-CLOSED-STORE-AND-TICK-OUTCOMES
   title: Replace stringly StoreError/ReportRefused variants and fallback TickOutcome arms with closed types
   description: 'Maturity: publishable. Prevention-map Cluster 6 (Tier 3 representation hardening; prevents BUG-002, BUG-036, BUG-037 remainder, PROOF-CANDIDATE-004 residual, and unblocks typed DST oracles for DST-WEAKNESS-037 and -042): eliminate stringly errors and silent fallback arms across runtime and app boundaries: (1) replace StoreError::Backend(String) (~269 sites across symbiote-runtime/src/event_store.rs and file_store.rs) and TickOutcome::ReportRefused { reason: String } with closed, exhaustive typed error and refusal enums (capacity exceeded with closed resource kind, record too large, invalid record with closed reason, typed I/O op, poisoned, lock held) partitioned into permanent vs. transient by a total function; (2) replace fallback arms in Coordinator::diagnose_without_mutation (AdmissionCount::try_new(..).unwrap_or(MAX), CreatedJobCount::try_new(..).unwrap_or(MAX), BlockedCounts::try_new(..).map_or(TickOutcome::Idle, ..)) and empty Selected-batch Idle fallback in schedule_or_diagnose with one Verus-verified total function mapping (disposition, root_exited, scopes_drained, counts) to TickOutcome (BUG-037 remainder, PROOF-CANDIDATE-014); (3) remove silent saturation in BlockedPollCount::saturating_new (apps/symbiote/src/plan_runner.rs, PROOF-CANDIDATE-004 residual). Acceptance: exhaustive matches compile cleanly across runtime and symbiote-sim, cargo xtask ci, cargo xtask verus, cargo xtask coverage, and cargo xtask verify pass.'
