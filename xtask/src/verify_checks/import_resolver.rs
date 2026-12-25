@@ -1502,3 +1502,7 @@ pub(super) fn extend_scope_with_type_aliases(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/import_resolver.rs"]
+mod proptests;

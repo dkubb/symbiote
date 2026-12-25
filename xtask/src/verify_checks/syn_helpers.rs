@@ -417,3 +417,7 @@ pub(super) fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
         _ => &[],
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/syn_helpers.rs"]
+mod proptests;
