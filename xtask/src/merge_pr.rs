@@ -165,6 +165,32 @@ struct RawRequiredStatusCheck {
     context: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct RawCommitCheckRuns {
+    #[serde(default)]
+    check_runs: Vec<RawCommitCheckRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitCheckRun {
+    name: String,
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitCombinedStatus {
+    #[serde(default)]
+    statuses: Vec<RawCommitStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitStatus {
+    context: String,
+    state: String,
+}
+
 /// Entrypoint for `cargo xtask merge-pr <PR> [--base <BRANCH>] [--remote <REMOTE>] [--dry-run]`.
 pub(crate) fn run(repo_root: &Path, extra_args: &[String]) -> Result<(), String> {
     let mut runner = SystemCommandRunner;
@@ -373,11 +399,21 @@ pub(crate) fn encode_branch_path_segment(branch: &GitBranchName) -> String {
 
 /// Validate that a pull request satisfies all fail-closed GitHub readiness
 /// invariants before attempting a fast-forward push.
+#[cfg(test)]
 pub(crate) fn evaluate_pr_readiness(
     snapshot: &PullRequestSnapshot,
     expected_base: Option<&GitBranchName>,
     required_checks: &BTreeSet<String>,
 ) -> Result<usize, String> {
+    evaluate_pr_readiness_with_passing(snapshot, expected_base, required_checks)
+        .map(|(count, _)| count)
+}
+
+fn evaluate_pr_readiness_with_passing(
+    snapshot: &PullRequestSnapshot,
+    expected_base: Option<&GitBranchName>,
+    required_checks: &BTreeSet<String>,
+) -> Result<(usize, BTreeSet<String>), String> {
     let pr = snapshot.number;
     if let Some(expected) = expected_base
         && snapshot.base_ref_name != *expected
@@ -431,7 +467,7 @@ pub(crate) fn evaluate_pr_readiness(
                         "PR #{pr} check `{name}` concluded with `{conclusion}` (expected `SUCCESS`)"
                     ));
                 }
-                passing_checks.insert(name.as_str());
+                passing_checks.insert(name.clone());
             }
             StatusCheck::StatusContext { context, state } => {
                 if state != "SUCCESS" {
@@ -439,7 +475,7 @@ pub(crate) fn evaluate_pr_readiness(
                         "PR #{pr} status context `{context}` is `{state}` (expected `SUCCESS`)"
                     ));
                 }
-                passing_checks.insert(context.as_str());
+                passing_checks.insert(context.clone());
             }
         }
     }
@@ -457,7 +493,7 @@ pub(crate) fn evaluate_pr_readiness(
         ));
     }
 
-    Ok(snapshot.status_checks.len())
+    Ok((snapshot.status_checks.len(), passing_checks))
 }
 
 /// Execute `merge-pr` with an injected [`CommandRunner`].
@@ -496,15 +532,34 @@ pub(crate) fn run_with_runner(
     let rules_json = run_checked(runner, "gh", &["api", &rules_endpoint], repo_root)?;
     let required_checks = parse_required_checks_from_branch_rules(&rules_json)?;
 
-    let passed_checks =
-        evaluate_pr_readiness(&snapshot, args.expected_base.as_ref(), &required_checks)?;
+    let (passed_checks, head_passing_checks) = evaluate_pr_readiness_with_passing(
+        &snapshot,
+        args.expected_base.as_ref(),
+        &required_checks,
+    )?;
 
     let (old_base_sha, fetched_head_sha) =
         fetch_and_verify_fast_forward_shas(runner, repo_root, &args, &snapshot)?;
 
+    verify_ancestor_builds_passing(
+        runner,
+        repo_root,
+        &repo_nwo,
+        &old_base_sha,
+        &fetched_head_sha,
+        &head_passing_checks,
+    )?;
+
     let local_branch_fast_forwarded = if args.dry_run {
         false
     } else {
+        verify_remote_base_unchanged(
+            runner,
+            repo_root,
+            &args.remote,
+            &snapshot.base_ref_name,
+            &old_base_sha,
+        )?;
         let push_refspec = format!("{fetched_head_sha}:refs/heads/{}", snapshot.base_ref_name);
         drop(run_checked(
             runner,
@@ -585,6 +640,15 @@ fn fetch_and_verify_fast_forward_shas(
         args.pr_number,
         &args.remote,
         &snapshot.base_ref_name,
+        &old_base_sha,
+        &fetched_head_sha,
+    )?;
+
+    let base_label = format!("{}/{}", args.remote, snapshot.base_ref_name);
+    verify_minimal_dag_merge_topology(
+        runner,
+        repo_root,
+        &base_label,
         &old_base_sha,
         &fetched_head_sha,
     )?;
@@ -676,6 +740,24 @@ fn parse_fetched_sha(raw: &str, label: &str) -> Result<FullGitSha, String> {
     })
 }
 
+fn is_git_ancestor(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    ancestor: &FullGitSha,
+    descendant: &FullGitSha,
+) -> Result<bool, String> {
+    let output = runner.run(
+        "git",
+        &["merge-base", "--is-ancestor", ancestor.as_str(), descendant.as_str()],
+        repo_root,
+    )?;
+    match output.status_code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!("`git merge-base --is-ancestor` failed: {}", output.stderr.trim())),
+    }
+}
+
 fn verify_fast_forward_ancestry(
     runner: &mut impl CommandRunner,
     repo_root: &Path,
@@ -685,18 +767,197 @@ fn verify_fast_forward_ancestry(
     old_base_sha: &FullGitSha,
     fetched_head_sha: &FullGitSha,
 ) -> Result<(), String> {
-    let output = runner.run(
-        "git",
-        &["merge-base", "--is-ancestor", old_base_sha.as_str(), fetched_head_sha.as_str()],
-        repo_root,
-    )?;
-    match output.status_code {
-        Some(0) => Ok(()),
-        Some(1) => Err(format!(
-            "PR #{pr_number} head `{fetched_head_sha}` is not a fast-forward descendant of `{remote}/{base_branch}` (`{old_base_sha}`); rebase or merge `{base_branch}` into the PR branch first"
-        )),
-        _ => Err(format!("`git merge-base --is-ancestor` failed: {}", output.stderr.trim())),
+    if is_git_ancestor(runner, repo_root, old_base_sha, fetched_head_sha)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "PR #{pr_number} head `{fetched_head_sha}` is not a fast-forward descendant of `{remote}/{base_branch}` (`{old_base_sha}`); merge `{base_branch}` into the PR branch first"
+        ))
     }
+}
+
+/// Parse `git rev-list --merges --parents` output lines into `(commit, parents)` tuples.
+pub(crate) fn parse_merge_parents_lines(
+    raw: &str,
+) -> Result<Vec<(FullGitSha, Vec<FullGitSha>)>, String> {
+    let mut merges = Vec::new();
+    for line in raw.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let Some(commit_raw) = parts.next() else {
+            continue;
+        };
+        let commit = parse_fetched_sha(commit_raw, "merge commit")?;
+        let mut parents = Vec::new();
+        for parent_raw in parts {
+            parents.push(parse_fetched_sha(parent_raw, "merge parent")?);
+        }
+        if parents.len() < 2 {
+            return Err(format!(
+                "invalid `git rev-list --merges --parents` line `{}`: expected at least 2 parents",
+                line.trim()
+            ));
+        }
+        merges.push((commit, parents));
+    }
+    Ok(merges)
+}
+
+/// Parse newline-delimited full Git commit SHAs from `git rev-list`.
+pub(crate) fn parse_commit_sha_lines(raw: &str) -> Result<Vec<FullGitSha>, String> {
+    let mut commits = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        commits.push(parse_fetched_sha(trimmed, "ancestor commit")?);
+    }
+    Ok(commits)
+}
+
+/// Parse the commit SHA from `git ls-remote <remote> refs/heads/<branch>`.
+pub(crate) fn parse_ls_remote_sha(raw: &str, label: &str) -> Result<FullGitSha, String> {
+    let sha_token = raw
+        .lines()
+        .find_map(|line| line.split_ascii_whitespace().next())
+        .ok_or_else(|| format!("`git ls-remote` returned no ref for `{label}`"))?;
+    parse_fetched_sha(sha_token, label)
+}
+
+/// Validate recorded GitHub check runs and status contexts on an ancestor
+/// commit (commits with no recorded checks are permitted).
+///
+/// When `superseded_by_passing_checks` is `Some(descendant_passing)`, a
+/// `completed`/`cancelled` check run is accepted only if a strictly later
+/// descendant commit containing `commit` passed all required checks including
+/// that check name. Real failures (`failure`, `timed_out`, etc.), still-running
+/// checks (`in_progress`, `queued`, etc.), and non-superseded cancelled checks
+/// (such as on `origin/<base>`) always fail closed.
+pub(crate) fn validate_ancestor_commit_checks(
+    commit: &FullGitSha,
+    check_runs_json: &str,
+    status_json: &str,
+    superseded_by_passing_checks: Option<&BTreeSet<String>>,
+) -> Result<usize, String> {
+    let runs: RawCommitCheckRuns = serde_json::from_str(check_runs_json).map_err(|err| {
+        format!("failed to parse GitHub check-runs JSON for ancestor `{commit}`: {err}")
+    })?;
+    let combined: RawCommitCombinedStatus = serde_json::from_str(status_json).map_err(|err| {
+        format!("failed to parse GitHub combined status JSON for ancestor `{commit}`: {err}")
+    })?;
+
+    for run in &runs.check_runs {
+        let name = run.name.trim();
+        let status = run.status.trim();
+        let conclusion = run.conclusion.as_deref().map_or("", str::trim);
+        if status.eq_ignore_ascii_case("completed") && conclusion.eq_ignore_ascii_case("success") {
+            continue;
+        }
+        if status.eq_ignore_ascii_case("completed")
+            && conclusion.eq_ignore_ascii_case("cancelled")
+            && superseded_by_passing_checks.is_some_and(|passing| passing.contains(name))
+        {
+            continue;
+        }
+        return Err(format!(
+            "ancestor commit `{commit}` check run `{name}` is `{status}`/`{conclusion}` (all ancestor builds must pass before merging; cancelled runs are accepted only when superseded by a later passing commit containing the ancestor)"
+        ));
+    }
+
+    for status in &combined.statuses {
+        let context = status.context.trim();
+        let state = status.state.trim();
+        if !state.eq_ignore_ascii_case("success") {
+            return Err(format!(
+                "ancestor commit `{commit}` status `{context}` is `{state}` (all ancestor builds must pass before merging)"
+            ));
+        }
+    }
+
+    Ok(runs.check_runs.len() + combined.statuses.len())
+}
+
+fn verify_minimal_dag_merge_topology(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    base_label: &str,
+    old_base_sha: &FullGitSha,
+    fetched_head_sha: &FullGitSha,
+) -> Result<(), String> {
+    let range = format!("{old_base_sha}..{fetched_head_sha}");
+    let out =
+        run_checked(runner, "git", &["rev-list", "--merges", "--parents", &range], repo_root)?;
+    let merges = parse_merge_parents_lines(&out)?;
+
+    for (commit, parents) in &merges {
+        for (i, parent_a) in parents.iter().enumerate() {
+            for (j, parent_b) in parents.iter().enumerate() {
+                if i != j && is_git_ancestor(runner, repo_root, parent_a, parent_b)? {
+                    return Err(format!(
+                        "redundant merge commit `{commit}`: parent `{parent_a}` is already an ancestor of parent `{parent_b}`"
+                    ));
+                }
+            }
+        }
+        if *commit == *fetched_head_sha && parents[0] != *old_base_sha {
+            return Err(format!(
+                "merge commit HEAD `{fetched_head_sha}` has first parent `{}`, expected `{base_label}` (`{old_base_sha}`); avoid foxtrot merges or reset to `{base_label}` and re-merge",
+                parents[0],
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_ancestor_builds_passing(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    repo_nwo: &str,
+    old_base_sha: &FullGitSha,
+    fetched_head_sha: &FullGitSha,
+    head_passing_checks: &BTreeSet<String>,
+) -> Result<(), String> {
+    let range = format!("{old_base_sha}..{fetched_head_sha}");
+    let rev_list_out = run_checked(runner, "git", &["rev-list", &range], repo_root)?;
+    let range_commits = parse_commit_sha_lines(&rev_list_out)?;
+
+    let mut ancestors: Vec<(FullGitSha, Option<&BTreeSet<String>>)> =
+        Vec::with_capacity(range_commits.len() + 1);
+    ancestors.push((old_base_sha.clone(), None));
+    for sha in range_commits {
+        if sha != *fetched_head_sha {
+            ancestors.push((sha, Some(head_passing_checks)));
+        }
+    }
+
+    for (ancestor, superseded) in &ancestors {
+        let check_runs_endpoint = format!("repos/{repo_nwo}/commits/{ancestor}/check-runs");
+        let check_runs_json = run_checked(runner, "gh", &["api", &check_runs_endpoint], repo_root)?;
+        let status_endpoint = format!("repos/{repo_nwo}/commits/{ancestor}/status");
+        let status_json = run_checked(runner, "gh", &["api", &status_endpoint], repo_root)?;
+        let _ =
+            validate_ancestor_commit_checks(ancestor, &check_runs_json, &status_json, *superseded)?;
+    }
+    Ok(())
+}
+
+fn verify_remote_base_unchanged(
+    runner: &mut impl CommandRunner,
+    repo_root: &Path,
+    remote: &GitRemoteName,
+    base_branch: &GitBranchName,
+    old_base_sha: &FullGitSha,
+) -> Result<(), String> {
+    let ref_name = format!("refs/heads/{base_branch}");
+    let out = run_checked(runner, "git", &["ls-remote", remote.as_str(), &ref_name], repo_root)?;
+    let label = format!("{remote}/{base_branch}");
+    let current_sha = parse_ls_remote_sha(&out, &label)?;
+    if current_sha != *old_base_sha {
+        return Err(format!(
+            "`{label}` moved from `{old_base_sha}` to `{current_sha}` during verification; reset/re-merge onto `{current_sha}` and re-run CI before pushing"
+        ));
+    }
+    Ok(())
 }
 
 fn sync_local_checkout_if_on_clean_base(
