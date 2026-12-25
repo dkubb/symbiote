@@ -6728,12 +6728,20 @@ mod proptests {
                 prop_assert!(parsed.is_ok());
             }
 
-            let err_a = Command::new(sym_bin)
-                .env_clear()
+            let mut cmd_a = Command::new(sym_bin);
+            cmd_a.env_clear();
+            if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
+                cmd_a.env("LLVM_PROFILE_FILE", profile);
+            }
+            let err_a = cmd_a
                 .args(["run", "--provider", "openresponses", "--goal", &goal, "--json"])
                 .output();
-            let err_b = Command::new(alias_bin)
-                .env_clear()
+            let mut cmd_b = Command::new(alias_bin);
+            cmd_b.env_clear();
+            if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
+                cmd_b.env("LLVM_PROFILE_FILE", profile);
+            }
+            let err_b = cmd_b
                 .args(["run", "--provider", "openresponses", "--goal", &goal, "--json"])
                 .output();
             prop_assert!(err_a.is_ok());
