@@ -349,3 +349,7 @@ pub(super) fn find_unbounded_process_helper(
     visitor.visit_file(&parsed);
     Ok(visitor.violation)
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/source_hygiene.rs"]
+mod proptests;

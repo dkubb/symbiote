@@ -403,3 +403,7 @@ fn check_proptest_module_isolation_in_source(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/test_layout.rs"]
+mod proptests;

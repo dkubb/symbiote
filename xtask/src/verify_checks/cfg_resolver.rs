@@ -644,3 +644,7 @@ pub(super) fn resolve_inline_mod_dirs(
     }
     Ok(dirs)
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/cfg_resolver.rs"]
+mod proptests;

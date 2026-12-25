@@ -593,3 +593,7 @@ fn check_verification_doc_verin_pin(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/verin_pin.rs"]
+mod proptests;

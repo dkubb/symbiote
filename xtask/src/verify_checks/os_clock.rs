@@ -205,3 +205,7 @@ pub(super) fn find_direct_os_clock_or_sleep(
     visitor.visit_file(&parsed);
     Ok(visitor.violation)
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/os_clock.rs"]
+mod proptests;

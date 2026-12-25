@@ -1131,3 +1131,7 @@ pub(super) fn source_uses_verin_macros(source: &str) -> Result<bool, String> {
     let root_env = VerinEnv { graph: &graph, mod_id: 0 };
     Ok(attrs_use_verin(&parsed.attrs, root_env) || items_use_verin(&parsed.items, root_env))
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/verin_verus.rs"]
+mod proptests;

@@ -370,3 +370,7 @@ pub(super) fn find_verin_domain_backing_violations(
     }
     Ok(visitor.violations)
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/domain_backing.rs"]
+mod proptests;
