@@ -11,8 +11,9 @@ use symbiote_petri::{GuardTag, PlaceId, TransitionId};
 
 use super::test_support::{build_parallel_state, build_ready_work_state};
 use super::{
-    MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError, SessionDisposition, UnmatchedTokenBatch,
-    UnmatchedTokenBatchError, plan_submissions, rank_created_jobs, verify_ranked_prefix,
+    DiagnosisDisposition, MAX_SELECTED_BATCH, SelectedBatch, SelectedBatchError,
+    SessionDisposition, UnmatchedTokenBatch, UnmatchedTokenBatchError, plan_diagnosis,
+    plan_submissions, rank_created_jobs, verify_ranked_prefix,
 };
 use crate::domain::{AdmissionCount, BlockedCounts, Capacity, CreatedJobCount, DispositionKind};
 use crate::policy::{CapabilityPriorityRanker, CausalFifoRanker, SchedulerPolicy};
@@ -39,6 +40,39 @@ mod selected_batch {
                 prop_assert!(matches!(res, Err(SelectedBatchError::DuplicateJobId(_))));
             } else {
                 prop_assert_eq!(res.as_ref().map(SelectedBatch::as_slice), Ok(jobs.as_slice()));
+                if let Ok(batch) = res {
+                    let deref_slice: &[JobId] = &batch;
+                    let as_ref_slice: &[JobId] = batch.as_ref();
+                    let by_ref: Vec<JobId> = (&batch).into_iter().copied().collect();
+                    let by_val: Vec<JobId> = batch.clone().into_iter().collect();
+                    prop_assert_eq!(batch.first(), jobs[0]);
+                    prop_assert_eq!(deref_slice, jobs.as_slice());
+                    prop_assert_eq!(as_ref_slice, jobs.as_slice());
+                    prop_assert_eq!(by_ref.as_slice(), jobs.as_slice());
+                    prop_assert_eq!(by_val.as_slice(), jobs.as_slice());
+                    #[cfg(feature = "serde")]
+                    {
+                        if let Ok(encoded) = serde_json::to_string(&batch) {
+                            prop_assert_eq!(
+                                serde_json::from_str::<SelectedBatch>(&encoded).ok(),
+                                Some(batch.clone())
+                            );
+                        }
+                    }
+                    let owned = batch.into_vec();
+                    prop_assert_eq!(owned.as_slice(), jobs.as_slice());
+                }
+            }
+            #[cfg(feature = "serde")]
+            {
+                if let Ok(encoded) = serde_json::to_string(&jobs) {
+                    let expected_ok = !jobs.is_empty() && all_unique;
+                    prop_assert_eq!(
+                        serde_json::from_str::<SelectedBatch>(&encoded).is_ok(),
+                        expected_ok
+                    );
+                }
+                prop_assert!(serde_json::from_str::<SelectedBatch>("123").is_err());
             }
         }
 
@@ -96,6 +130,38 @@ mod unmatched_token_batch {
                         res.as_ref().map(UnmatchedTokenBatch::as_slice),
                         Ok(tokens.as_slice())
                     );
+                    if let Ok(batch) = res {
+                        let deref_slice: &[UnmatchedDataToken] = &batch;
+                        let as_ref_slice: &[UnmatchedDataToken] = batch.as_ref();
+                        let by_ref: Vec<UnmatchedDataToken> = (&batch).into_iter().copied().collect();
+                        let by_val: Vec<UnmatchedDataToken> = batch.clone().into_iter().collect();
+                        prop_assert_eq!(deref_slice, tokens.as_slice());
+                        prop_assert_eq!(as_ref_slice, tokens.as_slice());
+                        prop_assert_eq!(by_ref.as_slice(), tokens.as_slice());
+                        prop_assert_eq!(by_val.as_slice(), tokens.as_slice());
+                        #[cfg(feature = "serde")]
+                        {
+                            if let Ok(encoded) = serde_json::to_string(&batch) {
+                                prop_assert_eq!(
+                                    serde_json::from_str::<UnmatchedTokenBatch>(&encoded).ok(),
+                                    Some(batch.clone())
+                                );
+                            }
+                        }
+                        let owned = batch.into_vec();
+                        prop_assert_eq!(owned.as_slice(), tokens.as_slice());
+                    }
+                }
+                #[cfg(feature = "serde")]
+                {
+                    if let Ok(encoded) = serde_json::to_string(&tokens) {
+                        let expected_ok = !tokens.is_empty() && all_unique;
+                        prop_assert_eq!(
+                            serde_json::from_str::<UnmatchedTokenBatch>(&encoded).is_ok(),
+                            expected_ok
+                        );
+                    }
+                    prop_assert!(serde_json::from_str::<UnmatchedTokenBatch>("123").is_err());
                 }
             }
         }
@@ -594,6 +660,53 @@ mod plan_session_submissions {
                 Some(())
             })();
             prop_assert_eq!(checked, Some(()));
+        }
+    }
+}
+
+mod plan_diagnosis_props {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn agrees_with_plan_submissions_across_all_four_dispositions(
+            created_count in 0usize..=6,
+            submitted_count in 0usize..=6,
+            cap_raw in 1usize..=6,
+            ready_mode in 0u8..=4,
+        ) {
+            let cap = Capacity::try_from_usize(cap_raw);
+            prop_assert!(cap.is_some());
+            if let Some(cap) = cap {
+                let policy = SchedulerPolicy::new(cap, CausalFifoRanker);
+                let submitted = submitted_count.min(created_count);
+                let state = if created_count > 0 {
+                    build_parallel_state(created_count, submitted)
+                } else {
+                    build_ready_work_state(ready_mode)
+                };
+                if let Some(state) = state {
+                    let view = state.view();
+                    let sub = plan_submissions(&view, &policy);
+                    let diag = plan_diagnosis(&view, &policy);
+                    match (sub, diag) {
+                        (SessionDisposition::Selected(batch), DiagnosisDisposition::Selected(counts)) => {
+                            let expected_queued = created_count - submitted;
+                            prop_assert_eq!(counts.admitted().as_usize(), submitted);
+                            prop_assert_eq!(counts.queued().as_usize(), expected_queued);
+                            prop_assert_eq!(batch.len(), expected_queued.min(cap_raw - submitted));
+                        }
+                        (SessionDisposition::Blocked(a), DiagnosisDisposition::Blocked(b)) => {
+                            prop_assert_eq!(a, b);
+                        }
+                        (SessionDisposition::Stuck(a), DiagnosisDisposition::Stuck(b)) => {
+                            prop_assert_eq!(a, b);
+                        }
+                        (SessionDisposition::Waiting, DiagnosisDisposition::Waiting) => {}
+                        (s, d) => prop_assert!(false, "mismatch: submissions={s:?} diagnosis={d:?}"),
+                    }
+                }
+            }
         }
     }
 }
