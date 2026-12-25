@@ -185,6 +185,7 @@ fn resolve_repo_root_from(manifest_dir: &Path) -> Result<PathBuf, String> {
 
 struct CommandHandlers {
     check: fn(&Path) -> Result<(), String>,
+    isolated_check: fn(&Path) -> Result<(), String>,
     fmt_check: fn(&Path) -> Result<(), String>,
     lint: fn(&Path) -> Result<(), String>,
     test: fn(&Path) -> Result<(), String>,
@@ -205,6 +206,7 @@ struct CommandHandlers {
 
 const LIVE_COMMAND_HANDLERS: CommandHandlers = CommandHandlers {
     check: runner::run_check,
+    isolated_check: runner::run_isolated_check,
     fmt_check: runner::run_fmt_check,
     lint: runner::run_lint,
     test: runner::run_test,
@@ -254,8 +256,8 @@ fn dispatch_with(
         TaskCommand::MergePr => (handlers.merge_pr)(repo_root, extra_args),
         TaskCommand::Ci => {
             (handlers.fmt_check)(repo_root)?;
-            (handlers.check)(repo_root)?;
             (handlers.lint)(repo_root)?;
+            (handlers.isolated_check)(repo_root)?;
             (handlers.test)(repo_root)?;
             (handlers.docs)(repo_root)?;
             (handlers.doc_build)(repo_root)?;

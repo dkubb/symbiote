@@ -1519,7 +1519,7 @@ fn discovers_isolated_schemars_tests_in_integration_and_legacy_paths() -> Result
 }
 
 #[test]
-fn plans_both_default_and_optional_feature_test_and_doctest_passes() {
+fn plans_each_workspace_test_and_doctest_once_with_optional_features() {
     let with_features = plan_test_invocations(
         &["symbiote-petri/proptest".to_owned(), "symbiote-petri/serde".to_owned()],
         &["symbiote-petri".to_owned()],
@@ -1528,7 +1528,6 @@ fn plans_both_default_and_optional_feature_test_and_doctest_passes() {
     assert_eq!(
         with_features,
         vec![
-            vec!["nextest", "run", "--workspace", "--all-targets"],
             vec![
                 "nextest",
                 "run",
@@ -1548,7 +1547,6 @@ fn plans_both_default_and_optional_feature_test_and_doctest_passes() {
                 "--test",
                 "schema_tests",
             ],
-            vec!["test", "--workspace", "--doc"],
             vec![
                 "test",
                 "--workspace",
@@ -2115,6 +2113,7 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
 
     let ok_handlers = super::CommandHandlers {
         check: ok_path,
+        isolated_check: ok_path,
         fmt_check: ok_path,
         lint: ok_path,
         test: ok_path,
@@ -2140,8 +2139,8 @@ fn dispatch_with_routes_every_command_and_propagates_ci_step_errors() -> Result<
     // Verify every `?` short-circuit inside `TaskCommand::Ci`.
     let ci_fail_variants = [
         super::CommandHandlers { fmt_check: fail_path, ..ok_handlers },
-        super::CommandHandlers { check: fail_path, ..ok_handlers },
         super::CommandHandlers { lint: fail_path, ..ok_handlers },
+        super::CommandHandlers { isolated_check: fail_path, ..ok_handlers },
         super::CommandHandlers { test: fail_path, ..ok_handlers },
         super::CommandHandlers { docs: fail_path, ..ok_handlers },
         super::CommandHandlers { doc_build: fail_path, ..ok_handlers },

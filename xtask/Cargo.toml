@@ -31,6 +31,9 @@ yaml-rust2  = { version = "0.10", default-features = false }
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
 
+[profile.dev]
+opt-level = 1
+
 [lints.rust]
 unsafe_code             = "forbid"
 warnings                = "deny"

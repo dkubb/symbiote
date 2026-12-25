@@ -7,8 +7,9 @@ use super::{
     collect_manifest_feature_flags, discover_isolated_lib_feature_checks,
     discover_isolated_schemars_test_packages, discover_unified_check_features, has_library_crates,
     plan_test_invocations, read_manifest_file, resolve_rti_mutants_bin, rti_env_vars, run_check,
-    run_check_with, run_deny, run_doc_build, run_docs, run_fmt_check, run_fmt_check_with, run_lint,
-    run_lint_with, run_rti, run_rti_with, run_status, run_test, run_test_with,
+    run_check_with, run_deny, run_doc_build, run_docs, run_fmt_check, run_fmt_check_with,
+    run_isolated_check, run_isolated_check_with, run_lint, run_lint_with, run_rti, run_rti_with,
+    run_status, run_test, run_test_with,
 };
 
 static RUNNER_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -111,6 +112,8 @@ fn run_status_and_public_wrappers_handle_spawn_and_exit_errors() -> Result<(), S
     // Nonexistent working directory fails spawn cleanly without executing real tools.
     let missing = Path::new("/nonexistent/symbiote-runner-missing-cwd");
     assert!(run_check(missing).is_err());
+    // Library discovery is skipped when the directory is absent, so nothing is spawned.
+    assert_eq!(run_isolated_check(missing), Ok(()));
     assert!(run_fmt_check(missing).is_err());
     assert!(run_lint(missing).is_err());
     assert!(run_test(missing).is_err());
@@ -170,6 +173,19 @@ fn run_rti_fmt_check_lint_and_test_with_record_and_propagate_failures() -> Resul
     for step in 1..=5 {
         assert!(run_check_with(&dir.path, &mut fail_on_call_runner(Some(step))).is_err());
     }
+
+    // `run_isolated_check_with` type-checks one feature at a time and nothing else.
+    let mut isolated = Vec::new();
+    assert_eq!(
+        run_isolated_check_with(&dir.path, &mut |_, _, args, _| {
+            isolated.push(args.join(" "));
+            Ok(())
+        }),
+        Ok(())
+    );
+    assert_ne!(isolated, Vec::<String>::new());
+    assert!(isolated.iter().all(|cmd| cmd.contains("--lib --no-default-features --features")));
+    assert!(run_isolated_check_with(&dir.path, &mut fail_on_call_runner(Some(1))).is_err());
 
     // `run_lint_with` ok + failure.
     assert_eq!(run_lint_with(&dir.path, &mut fail_on_call_runner(None)), Ok(()));
@@ -297,5 +313,82 @@ fn discovery_helpers_cover_skip_parse_missing_name_and_io_error_paths() -> Resul
         assert!(d3.as_ref().is_err_and(|m| m.contains("failed to read")));
     }
 
+    Ok(())
+}
+
+/// Return the body of every `not(...)`, `cfg!(...)`, or ignoring `cfg_attr(...)` that
+/// mentions one of `features`, because each can drop or change a test when it is on.
+fn feature_off_dependencies(source: &str, features: &[&str]) -> Vec<String> {
+    let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let mut found = Vec::new();
+    for opener in ["not(", "cfg!(", "cfg_attr("] {
+        for (start, open) in compact.match_indices(opener) {
+            let body = &compact[start + open.len()..];
+            let mut depth = 1usize;
+            let end = body.find(|ch: char| {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            let inner = &body[..end.unwrap_or(body.len())];
+            let names_feature =
+                features.iter().any(|name| inner.contains(&format!("feature=\"{name}\"")));
+            if names_feature && (opener != "cfg_attr(" || inner.contains(",ignore")) {
+                found.push(inner.to_owned());
+            }
+        }
+    }
+    found
+}
+
+fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            collect_rust_sources(&path, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_code_or_test_depends_on_a_unified_feature_being_off() -> Result<(), String> {
+    // `plan_test_invocations` runs the workspace tests once, with the unified features on.
+    // That is only complete while no code or test is compiled solely when one of them is off.
+    for dependent in [
+        "#[cfg(all(test, not(\n feature = \"serde\")))]",
+        "#[cfg(not(any(unix, feature = \"serde\")))]",
+        "if cfg!(feature = \"serde\") { 1 } else { 2 }",
+        "#[cfg_attr(feature = \"serde\", ignore)]",
+    ] {
+        assert_ne!(feature_off_dependencies(dependent, &["serde"]), Vec::<String>::new());
+    }
+    for independent in [
+        "#[cfg(all(not(unix), feature = \"serde\"))]",
+        "#[cfg_attr(feature = \"serde\", derive(Clone))]",
+        "#[cfg(not(feature = \"sim\"))]",
+    ] {
+        assert_eq!(feature_off_dependencies(independent, &["serde"]), Vec::<String>::new());
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("xtask has no parent")?;
+    let mut sources = Vec::new();
+    collect_rust_sources(&root.join("crates"), &mut sources)?;
+    collect_rust_sources(&root.join("apps"), &mut sources)?;
+    assert_ne!(sources, Vec::<PathBuf>::new());
+    for path in sources {
+        let source = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        assert_eq!(
+            feature_off_dependencies(&source, UNIFIED_CHECK_FEATURES),
+            Vec::<String>::new(),
+            "{} has code or a test that the unified test build would skip",
+            path.display()
+        );
+    }
     Ok(())
 }

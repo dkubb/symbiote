@@ -501,30 +501,26 @@ pub(crate) struct VerusPackage {
     pub(crate) has_routing: bool,
 }
 
+/// Plan the single largest Verus feature combination for `pkg`.
+///
+/// Optional crate features (`serde`, `schemars`, `routing`) are strictly
+/// additive under `verus` (no crate gates proofs or `verus_keep_ghost` items
+/// behind `not(feature = ...)`), and `cargo xtask ci` already type-checks each
+/// optional feature individually via isolated library checks. Running only the
+/// largest declared combination verifies an equal or strictly larger set of
+/// obligations per crate in one pass (reducing CI from 30 Verus runs to 14).
 pub(crate) fn plan_verus_feature_sets(pkg: &VerusPackage) -> Vec<&'static str> {
-    let mut sets = vec!["verus"];
-    if pkg.has_serde {
-        sets.push("verus,serde");
-    }
-    if pkg.has_schemars {
-        sets.push("verus,schemars");
-        if pkg.has_serde {
-            sets.push("verus,serde,schemars");
-        }
-    }
-    if pkg.has_routing {
-        sets.push("verus,routing");
-        if pkg.has_serde {
-            sets.push("verus,serde,routing");
-        }
-        if pkg.has_schemars {
-            sets.push("verus,schemars,routing");
-            if pkg.has_serde {
-                sets.push("verus,serde,schemars,routing");
-            }
-        }
-    }
-    sets
+    let features = match (pkg.has_serde, pkg.has_schemars, pkg.has_routing) {
+        (false, false, false) => "verus",
+        (true, false, false) => "verus,serde",
+        (false, true, false) => "verus,schemars",
+        (true, true, false) => "verus,serde,schemars",
+        (false, false, true) => "verus,routing",
+        (true, false, true) => "verus,serde,routing",
+        (false, true, true) => "verus,schemars,routing",
+        (true, true, true) => "verus,serde,schemars,routing",
+    };
+    vec![features]
 }
 
 pub(crate) fn discover_verus_packages(repo_root: &Path) -> Result<Vec<VerusPackage>, String> {
