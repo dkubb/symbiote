@@ -75,8 +75,12 @@ tasks:
 - id: T-DOC-CRYPTO-PROVENANCE-AND-GLOSSARY-SCOPE
   title: Record sha256.rs ownership provenance and move crate-local OS structs out of global GLOSSARY.md
   description: 'Maturity: publishable. Closes two conceptual-mass and provenance gaps: (1) record explicit build-vs-depend ownership rationale (why self-hosted pure-Rust FIPS 180-4 crates/symbiote-kernel/src/sha256.rs vs. an audited #![forbid(unsafe_code)] crate such as sha2) plus a concrete Revisit when: trigger in docs/verification.md sections 3 and 6; (2) audit spec/GLOSSARY.md (85+ rows) to keep cross-boundary domain vocabulary (core, runtime, plan, atlas) in global spec/GLOSSARY.md while relocating crate-local OS implementation structs (such as CgroupAttachmentTiming, OperationalEnvVarName, StdinDeliveryState, DrainWaitKind) to owning-crate documentation without losing local naming precision or breaking check_glossary_forbidden_synonyms. Pass cargo xtask ci, cargo xtask docs, and cargo xtask verify.'
-  status: pending
+  status: completed
   assignee: https://github.com/dkubb
+  git_branch: dkubb/change/crypto-provenance-and-glossary-scope
+  git_base_revision: d15085464b9bc3c672afd726d9055ce29401e3cb
+  git_head_revision: ed05f4a7250baf82f0a88025cd8382ff3c0fced0
+  evidence: 'Recorded build-vs-depend ownership rationale and concrete Revisit when trigger for self-hosted pure-Rust FIPS 180-4 crates/symbiote-kernel/src/sha256.rs in docs/verification.md sections 3 and 6; relocated 8 crate-local OS and helper types (DrainWaitKind, EnvVarName, OperationalEnvProfile, OperationalEnvVarName, SecretEnvVarName, StdinDeliveryState, CgroupAttachmentTiming, SessionEscapeStatus) from global spec/GLOSSARY.md into owning crate rustdoc in symbiote-runtime and symbiote-adapter-cli while keeping cross-boundary domain vocabulary in spec/GLOSSARY.md. Verified: cargo xtask docs, cargo xtask verify, and RUSTDOCFLAGS=-D warnings cargo doc PASS.'
 - id: T-EVENT-LOG
   title: Implement symbiote-event-log causal EventLog with Verus proofs
   description: 'Maturity: publishable. Tier 0 zero-harness-vocabulary crate crates/symbiote-event-log + spec/features/event-log.feature. Model ProducerId, LocalSeq, EventId, CausalRecord trait, Proposal, sealed Accepted<E>, Refusal, and EventLog enforcing fresh IDs, causal closure, same-producer causal monotonicity, permanent rejected-ID consumption, and view-independent causal_depth using verin + Verus proofs. Must pass cargo xtask ci (including verus and verify).'
