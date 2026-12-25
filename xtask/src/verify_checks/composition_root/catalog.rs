@@ -1159,3 +1159,7 @@ fn items_define_type(items: &[syn::Item], type_name: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+#[path = "../../../tests/property/verify_checks/composition_root_catalog.rs"]
+mod proptests;

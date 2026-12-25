@@ -1225,3 +1225,7 @@ pub(super) fn find_generic_json_schema_impl_missing_schema_id(
     let root_env = JsonSchemaEnv { graph: &graph, mod_id: 0 };
     Ok(find_missing_schema_id_in_items(&parsed.items, root_env))
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/json_schema.rs"]
+mod proptests;

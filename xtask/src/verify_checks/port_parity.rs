@@ -1304,3 +1304,7 @@ fn collect_sim_impls_in_included_file(
     active_stack.remove(&canonical);
     inc_result
 }
+
+#[cfg(test)]
+#[path = "../../tests/property/verify_checks/port_parity.rs"]
+mod proptests;
