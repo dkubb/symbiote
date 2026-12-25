@@ -88,26 +88,14 @@ pub(super) fn find_matching_indices(
     inputs: &[InputPort<GuardTag>],
     marking: &Marking<KernelToken>,
 ) -> Option<Vec<usize>> {
-    let mut ports_by_place: BTreeMap<PlaceId, Vec<(usize, Option<u16>)>> = BTreeMap::new();
-    for (port_idx, port) in inputs.iter().enumerate() {
-        ports_by_place
-            .entry(port.place())
-            .or_default()
-            .push((port_idx, port.guard().map(|tag| tag.as_u16())));
-    }
-
-    let mut chosen = vec![0; inputs.len()];
-    for (place, ports) in ports_by_place {
-        let tokens = marking.tokens_at(place);
-        let place_guards: Vec<Option<u16>> = ports.iter().map(|&(_, guard)| guard).collect();
-        let token_tags: Vec<u16> = tokens.iter().map(|token| token.tag().as_u16()).collect();
-        let assigned = assign_place_ports_greedy(&place_guards, &token_tags)?;
-        for ((port_idx, _), token_idx) in ports.into_iter().zip(assigned) {
-            chosen[port_idx] = token_idx;
+    let session = SessionId::const_new::<1>();
+    let mut context_to_session = BTreeMap::new();
+    for port in inputs {
+        for token in marking.tokens_at(port.place()) {
+            let _ = context_to_session.insert(*token.data(), session);
         }
     }
-
-    Some(chosen)
+    find_matching_indices_for_session(inputs, marking, &context_to_session, session)
 }
 
 pub(super) fn find_matching_indices_for_session(
